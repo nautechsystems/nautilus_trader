@@ -14,9 +14,13 @@
 // -------------------------------------------------------------------------------------------------
 
 //! Example demonstrating live execution testing with the Coinbase adapter on a
-//! spot product (`BTC-USD`).
+//! spot product (`BTC-USDC`).
 //!
-//! Edit the constants below to change the environment, target instrument, and order size.
+//! Edit the constants below to choose the target instrument and order size.
+//! The Coinbase static REST sandbox does not provide the services this node needs at startup.
+//!
+//! This tester can submit live orders with real funds. Set `DRY_RUN = true` to connect without
+//! sending order or shutdown commands.
 //!
 //! Run with: `cargo run --example coinbase-exec-tester --package nautilus-coinbase --features examples`
 //!
@@ -24,8 +28,8 @@
 //! - `COINBASE_API_KEY`: CDP API key name (`organizations/{org_id}/apiKeys/{key_id}`)
 //! - `COINBASE_API_SECRET`: PEM-encoded EC private key (ECDSA, not Ed25519)
 //!
-//! The CDP key must have View + Trade permissions. See the integration guide
-//! for setup details.
+//! Create the CDP key for the portfolio you intend to trade in, with View and Trade permissions.
+//! See the integration guide for the read-only portfolio and wallet checks.
 
 use ahash::AHashMap;
 use log::LevelFilter;
@@ -54,10 +58,8 @@ const TRADER_ID: &str = "TESTER-001";
 const ACCOUNT_ID: &str = "COINBASE-001";
 const NODE_NAME: &str = "COINBASE-EXEC-TESTER-001";
 const STRATEGY_ID: &str = "EXEC_TESTER-001";
-// Pick the product whose quote currency matches a funded wallet in the bound
-// portfolio. USD and USDC are separate accounts on Coinbase, and `POST /orders`
-// rejects with "account is not available" if the quote currency wallet does not
-// exist or is empty.
+// USD and USDC are separate wallets. In the permissioned portfolio, spot buys
+// require quote currency and spot sells require base currency.
 const INSTRUMENT_ID: &str = "BTC-USDC.COINBASE";
 const ORDER_QTY: &str = "0.0001";
 
@@ -78,8 +80,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let data_config = CoinbaseDataClientConfig {
         environment: coinbase_environment,
-        api_key: None,    // Will use 'COINBASE_API_KEY' env var
-        api_secret: None, // Will use 'COINBASE_API_SECRET' env var
+        api_key: None,
+        api_secret: None,
         ..Default::default()
     };
 
@@ -91,9 +93,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Cash dispatches the spot bootstrap and uses the /accounts endpoint;
         // set to AccountType::Margin for CFM derivatives.
         account_type: AccountType::Cash,
-        // Required when the CDP key is bound to a non-default portfolio,
-        // otherwise Coinbase rejects orders with "account is not available".
-        // Look up via GET /api/v3/brokerage/portfolios.
+        // Coinbase selects the permissioned portfolio from the CDP key
         retail_portfolio_id: None,
         ..Default::default()
     };

@@ -31,7 +31,7 @@ use nautilus_live::{book::recovery::BookRecovery as Recovery, task::TaskSpawner}
 use nautilus_model::identifiers::InstrumentId;
 use ustr::Ustr;
 
-use super::sync::BookSyncTracker;
+use super::{BookSyncSignal, BookSyncSignalKind, sync::BookSyncTracker};
 use crate::websocket::{client::CoinbaseWebSocketClient, error::CoinbaseWsError};
 
 pub(crate) type BookRecovery = Recovery<CoinbaseWsError>;
@@ -52,15 +52,18 @@ pub(crate) fn spawn_recovery_monitor(
             biased;
             () = task_cancel.cancelled() => {}
             () = time::sleep(snapshot_timeout) => {
-                let expired = book_sync.take_expired_snapshots(&book_products, Instant::now());
-
-                for signal in expired {
-                    signal.log();
-                    start_recovery(
-                        signal.instrument_id,
-                        &book_products,
-                        &book_sync,
-                        &ws,
+                for (instrument_id, product_id, recovery) in
+                    book_sync.claim_expired_snapshots(&book_products, Instant::now())
+                {
+                    BookSyncSignal {
+                        instrument_id,
+                        kind: BookSyncSignalKind::SnapshotMissing,
+                    }.log();
+                    spawn_recovery_task(
+                        instrument_id,
+                        product_id,
+                        recovery,
+                        ws.clone(),
                         snapshot_timeout,
                         &spawner,
                     );
@@ -73,16 +76,16 @@ pub(crate) fn spawn_recovery_monitor(
 pub(crate) fn start_recovery(
     instrument_id: InstrumentId,
     book_products: &AtomicMap<InstrumentId, Ustr>,
-    book_sync: &BookSyncTracker,
     ws: &CoinbaseWebSocketClient,
     snapshot_timeout: Duration,
     tasks: &TaskSpawner,
+    claim: impl FnOnce() -> Option<Arc<BookRecovery>>,
 ) {
     let Some(product_id) = book_products.get_cloned(&instrument_id) else {
         return;
     };
 
-    let Some(recovery) = book_sync.claim_recovery(instrument_id) else {
+    let Some(recovery) = claim() else {
         return;
     };
 
@@ -104,6 +107,10 @@ pub(crate) fn spawn_recovery_task(
     snapshot_timeout: Duration,
     tasks: &TaskSpawner,
 ) {
+    if !recovery.is_running() {
+        return;
+    }
+
     let shutdown = tasks.cancellation_token();
 
     // A refused task drops this guard, so the claimed episode cannot keep the book owned

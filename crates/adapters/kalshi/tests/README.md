@@ -132,15 +132,14 @@ recovers from a shared-SID sequence gap and one dropped recovery snapshot per bo
 reconnecting, waits for final independent venue-oracle coverage and incremental publication, and
 stops. Self-check requires no credentials or venue connections.
 
-Reconnect-dependent live scenarios are unavailable while transparent Kalshi WebSocket reconnects
-are disabled: `soak`, `initial`, `turnover`, `boundaries`, and multi-round `churn`. Update-triggered
-and quiet-stream proxy cuts are also unavailable pending the reconnect follow-up.
+Reconnect-dependent live scenarios (`soak`, `initial`, `turnover`, `boundaries`, and multi-round
+`churn`) and proxy cuts remain unavailable pending separate harness work and live validation.
 
 ### Historical live measurements
 
 These measurements apply only to the historical sources identified below. They do not establish
-current reconnect capability. The revised transport and harness require fresh live validation after
-the reconnect follow-up. Historical reconnect scenarios used update-triggered proxy cuts, so they
+current live reconnect behavior. The revised transport and harness require fresh live validation.
+Historical reconnect scenarios used update-triggered proxy cuts, so they
 required venue update activity and could not force a reconnect on a completely quiet stream.
 
 L0-L4 market-data validation passed on 6 November 2026. Kalshi and shared book production sources matched

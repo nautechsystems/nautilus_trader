@@ -18,6 +18,7 @@
 use std::{
     collections::HashMap,
     future::ready,
+    num::NonZeroUsize,
     str::FromStr,
     sync::{
         Arc,
@@ -28,17 +29,20 @@ use std::{
 use ahash::{AHashMap, AHashSet};
 use anyhow::Context;
 use futures_util::{Stream, StreamExt, stream};
-use indexmap::IndexMap;
+use indexmap::{IndexMap, map::Entry};
 use jiff::Timestamp;
 use nautilus_common::cache::InstrumentLookupError;
 use nautilus_core::{
     AtomicMap, AtomicTime, Params,
-    datetime::{NANOSECONDS_IN_DAY, datetime_to_unix_nanos, nanos_to_millis},
+    datetime::{
+        NANOSECONDS_IN_DAY, NANOSECONDS_IN_MILLISECOND, datetime_to_unix_nanos, nanos_to_millis,
+        try_datetime_to_unix_nanos,
+    },
     nanos::{DurationNanos, UnixNanos},
     time::get_atomic_clock_realtime,
 };
 use nautilus_model::{
-    data::{Bar, BarType, InstrumentClose, TradeTick, bar::get_bar_interval_ns},
+    data::{Bar, BarType, FundingRateUpdate, InstrumentClose, TradeTick, bar::get_bar_interval_ns},
     enums::{AggregationSource, BarAggregation, InstrumentCloseType, OptionKind},
     events::AccountState,
     identifiers::{AccountId, ClientOrderId, InstrumentId, Symbol, VenueOrderId},
@@ -66,16 +70,16 @@ use super::{
     models::{
         DeribitAccountSummariesResponse, DeribitBookSummaryRaw, DeribitCombo, DeribitCurrency,
         DeribitDeliveryInstrument, DeribitDeliveryPrices, DeribitExpirationsResponse,
-        DeribitInstrument, DeribitJsonRpcRequest, DeribitJsonRpcResponse, DeribitOptionType,
-        DeribitPosition, DeribitProductType, DeribitTicker, DeribitTransaction,
-        DeribitTransactionLog, DeribitUserTradesResponse,
+        DeribitFundingRateHistoryEntry, DeribitInstrument, DeribitJsonRpcRequest,
+        DeribitJsonRpcResponse, DeribitOptionType, DeribitPosition, DeribitProductType,
+        DeribitTicker, DeribitTransaction, DeribitTransactionLog, DeribitUserTradesResponse,
     },
     query::{
         DeribitExpirationKind, GetAccountSummariesParams, GetBookSummaryByCurrencyParams,
-        GetCombosParams, GetExpirationsParams, GetInstrumentParams, GetInstrumentsParams,
-        GetOpenOrdersByInstrumentParams, GetOpenOrdersParams, GetOrderHistoryByCurrencyParams,
-        GetOrderHistoryByInstrumentParams, GetOrderStateParams, GetPositionsParams,
-        GetTickerParams, GetUserTradesByCurrencyAndTimeParams,
+        GetCombosParams, GetExpirationsParams, GetFundingRateHistoryParams, GetInstrumentParams,
+        GetInstrumentsParams, GetOpenOrdersByInstrumentParams, GetOpenOrdersParams,
+        GetOrderHistoryByCurrencyParams, GetOrderHistoryByInstrumentParams, GetOrderStateParams,
+        GetPositionsParams, GetTickerParams, GetUserTradesByCurrencyAndTimeParams,
         GetUserTradesByInstrumentAndTimeParams,
     },
     reconciliation::{
@@ -158,6 +162,7 @@ impl DeribitRawHttpClient {
     ) -> Result<Self, DeribitHttpError> {
         let base_url = base_url
             .unwrap_or_else(|| format!("{}{}", get_http_base_url(environment), DERIBIT_API_PATH));
+
         let retry_config = RetryConfig {
             max_retries,
             initial_delay_ms: retry_delay_ms,
@@ -288,6 +293,7 @@ impl DeribitRawHttpClient {
     ) -> Result<Self, DeribitHttpError> {
         let base_url = base_url
             .unwrap_or_else(|| format!("{}{}", get_http_base_url(environment), DERIBIT_API_PATH));
+
         let retry_config = RetryConfig {
             max_retries,
             initial_delay_ms: retry_delay_ms,
@@ -441,6 +447,7 @@ impl DeribitRawHttpClient {
             async move {
                 // Build JSON-RPC request
                 let id = self.request_id.fetch_add(1, Ordering::SeqCst);
+
                 let request = DeribitJsonRpcRequest {
                     jsonrpc: JSONRPC_VERSION,
                     id,
@@ -689,6 +696,14 @@ impl DeribitRawHttpClient {
         params: GetExpirationsParams,
     ) -> Result<DeribitJsonRpcResponse<DeribitExpirationsResponse>, DeribitHttpError> {
         self.send_request("public/get_expirations", params, false)
+            .await
+    }
+
+    async fn get_funding_rate_history(
+        &self,
+        params: &GetFundingRateHistoryParams,
+    ) -> Result<DeribitJsonRpcResponse<Vec<DeribitFundingRateHistoryEntry>>, DeribitHttpError> {
+        self.send_request("public/get_funding_rate_history", params, false)
             .await
     }
 
@@ -1054,6 +1069,7 @@ impl DeribitHttpClient {
                     if let Some(combo) = combo_by_id.get(&raw_instrument.instrument_name) {
                         Self::attach_combo_leg_info(&mut instrument, combo);
                     }
+
                     instruments.push(instrument);
                 }
                 Ok(None) => {
@@ -1422,6 +1438,20 @@ impl DeribitHttpClient {
         end: Option<Timestamp>,
         limit: Option<u32>,
     ) -> anyhow::Result<Vec<TradeTick>> {
+        let mut trades = Vec::new();
+        self.collect_trades(instrument_id, start, end, limit, &mut trades)
+            .await?;
+        Ok(trades)
+    }
+
+    pub(crate) async fn collect_trades(
+        &self,
+        instrument_id: InstrumentId,
+        start: Option<Timestamp>,
+        end: Option<Timestamp>,
+        limit: Option<u32>,
+        trades: &mut Vec<TradeTick>,
+    ) -> anyhow::Result<()> {
         // Get instrument from cache to determine precisions
         let (price_precision, size_precision) =
             if let Some(instrument) = self.get_instrument(&instrument_id.symbol.inner()) {
@@ -1445,7 +1475,6 @@ impl DeribitHttpClient {
         let end_ms = end_dt.as_millisecond();
         let start_ns = datetime_to_unix_nanos(start);
         let end_ns = datetime_to_unix_nanos(end);
-        let mut all_trades = Vec::new();
         let mut paginator = TradePaginator::new(start_ms, end_ms);
 
         loop {
@@ -1491,12 +1520,12 @@ impl DeribitHttpClient {
                 ) {
                     Ok(mut trade) if timestamp_in_window(trade.ts_event, start_ns, end_ns) => {
                         trade.ts_init = trade.ts_event;
-                        all_trades.push(trade);
+                        trades.push(trade);
 
                         if let Some(max) = limit
-                            && all_trades.len() >= max as usize
+                            && trades.len() >= max as usize
                         {
-                            return Ok(all_trades);
+                            return Ok(());
                         }
                     }
                     Ok(_) => {}
@@ -1518,13 +1547,155 @@ impl DeribitHttpClient {
 
         log::debug!(
             "Fetched {} historical trades for {} from {} to {}",
-            all_trades.len(),
+            trades.len(),
             instrument_id,
             start_dt,
             end_dt
         );
 
-        Ok(all_trades)
+        Ok(())
+    }
+
+    pub(crate) async fn request_funding_rates(
+        &self,
+        instrument_id: InstrumentId,
+        start: Option<Timestamp>,
+        end: Option<Timestamp>,
+        limit: Option<NonZeroUsize>,
+        cancelled: &CancellationToken,
+    ) -> (Vec<FundingRateUpdate>, anyhow::Result<()>) {
+        let mut rates = Vec::new();
+        let result = tokio::select! {
+            biased;
+            () = cancelled.cancelled() => Err(anyhow::anyhow!("funding rates request cancelled")),
+            result = self.collect_funding_rates(instrument_id, start, end, limit, &mut rates) => result,
+        };
+
+        rates.sort_unstable_by_key(|rate| rate.ts_event);
+        if let Some(limit) = limit
+            && rates.len() > limit.get()
+        {
+            rates.drain(..rates.len() - limit.get());
+        }
+
+        (rates, result)
+    }
+
+    async fn collect_funding_rates(
+        &self,
+        instrument_id: InstrumentId,
+        start: Option<Timestamp>,
+        end: Option<Timestamp>,
+        limit: Option<NonZeroUsize>,
+        rates: &mut Vec<FundingRateUpdate>,
+    ) -> anyhow::Result<()> {
+        // Deribit silently truncates wider funding history queries to the latest 31 days
+        const MAX_WINDOW_MS: i64 = 31 * 24 * 60 * 60 * 1_000;
+
+        let symbol = instrument_id.symbol.inner();
+        let instrument = self
+            .get_instrument(&symbol)
+            .filter(|instrument| instrument.id() == instrument_id)
+            .ok_or_else(|| InstrumentLookupError::not_found(instrument_id))?;
+        anyhow::ensure!(
+            matches!(instrument, InstrumentAny::CryptoPerpetual(_)),
+            "Funding rates are only available for perpetual instruments: {instrument_id}",
+        );
+
+        let end = end.unwrap_or_else(Timestamp::now);
+        try_datetime_to_unix_nanos(end)?;
+
+        let start = start.unwrap_or_else(|| {
+            (end - jiff::SignedDuration::from_hours(1)).max(Timestamp::UNIX_EPOCH)
+        });
+
+        anyhow::ensure!(start <= end, "Invalid time range: start={start} end={end}");
+        let start_ns = try_datetime_to_unix_nanos(start)?;
+
+        // Deribit's lower bound is exclusive. A fractional millisecond is already rounded down
+        let start_on_millisecond = start_ns.as_u64().is_multiple_of(NANOSECONDS_IN_MILLISECOND);
+        let mut start_ms = (start.as_millisecond() - i64::from(start_on_millisecond)).max(0);
+        let end_ms = end.as_millisecond();
+
+        let mut params = GetFundingRateHistoryParams {
+            instrument_name: symbol.to_string(),
+            start_timestamp: start_ms,
+            end_timestamp: end_ms,
+        };
+
+        let mut creation_checked = false;
+
+        while params.end_timestamp > start_ms {
+            params.start_timestamp = (params.end_timestamp - MAX_WINDOW_MS).max(start_ms);
+            let entries = self
+                .inner
+                .get_funding_rate_history(&params)
+                .await?
+                .result
+                .context("No result in response")?;
+            let empty_page = entries.is_empty();
+
+            for entry in entries {
+                if entry.timestamp <= params.start_timestamp
+                    || entry.timestamp > params.end_timestamp
+                {
+                    continue;
+                }
+
+                let ts_event = UnixNanos::from_millis(entry.timestamp.cast_unsigned());
+                rates.push(FundingRateUpdate::new(
+                    instrument_id,
+                    entry.interest_1h,
+                    None,
+                    None,
+                    ts_event,
+                    ts_event,
+                ));
+            }
+
+            if params.start_timestamp == start_ms
+                || limit.is_some_and(|limit| rates.len() >= limit.get())
+            {
+                break;
+            }
+
+            // An empty slice can precede listing or be a gap in the venue's history
+            if empty_page && !creation_checked {
+                creation_checked = true;
+                start_ms = self
+                    .get_instrument_creation_ms(instrument_id)
+                    .await
+                    .map_or(start_ms, |created_ms| {
+                        start_ms.max(created_ms.saturating_sub(1))
+                    });
+            }
+
+            params.end_timestamp = params.start_timestamp;
+        }
+
+        Ok(())
+    }
+
+    async fn get_instrument_creation_ms(&self, instrument_id: InstrumentId) -> Option<i64> {
+        let symbol = instrument_id.symbol.inner();
+
+        let response = self
+            .inner
+            .get_instrument(GetInstrumentParams {
+                instrument_name: symbol.to_string(),
+            })
+            .await;
+
+        match response {
+            Ok(response) => response
+                .result
+                .filter(|definition| definition.instrument_name == symbol)
+                .map(|definition| definition.creation_timestamp),
+            Err(e) => {
+                log::warn!("Failed to read creation time for Deribit {instrument_id}: {e:#}");
+                None
+            }
+        }
     }
 
     /// Requests historical bars (OHLCV) for an instrument.
@@ -1568,6 +1739,7 @@ impl DeribitHttpClient {
         // Convert BarType to Deribit resolution
         let spec = bar_type.spec();
         let step = spec.step.get();
+
         let resolution = match spec.aggregation {
             BarAggregation::Minute => format!("{step}"),
             BarAggregation::Hour => format!("{}", step * 60),
@@ -1593,10 +1765,10 @@ impl DeribitHttpClient {
         };
 
         let instrument_id = bar_type.instrument_id();
-
         let (price_precision, size_precision, use_cost_for_volume) =
             if let Some(instrument) = self.get_instrument(&instrument_id.symbol.inner()) {
                 capabilities::validate_public_trades(&instrument)?;
+
                 (
                     instrument.price_precision(),
                     instrument.size_precision(),
@@ -1767,6 +1939,7 @@ impl DeribitHttpClient {
                 m.insert(inst.raw_symbol().inner(), inst.clone());
             }
         });
+
         self.cache_initialized.store(true, Ordering::Release);
     }
 
@@ -1857,7 +2030,7 @@ impl DeribitHttpClient {
             historical_parse_error: None,
         };
 
-        let mut seen_order_ids = AHashSet::new();
+        let mut reports = IndexMap::new();
 
         let mut parse_and_add = |order: &DeribitOrderMsg, from_history| {
             if client_order_id.is_some_and(|id| order.label.as_deref() != Some(id.as_str())) {
@@ -1873,7 +2046,7 @@ impl DeribitHttpClient {
                 end,
                 ts_init,
                 &scope,
-                &mut seen_order_ids,
+                &mut reports,
                 &mut read,
             )
         };
@@ -1886,6 +2059,7 @@ impl DeribitHttpClient {
                 .await?;
         }
 
+        read.reports = reports.into_values().collect();
         log::debug!("Generated {} order status reports", read.reports.len());
         Ok(read)
     }
@@ -1901,7 +2075,7 @@ impl DeribitHttpClient {
         end: Option<UnixNanos>,
         ts_init: UnixNanos,
         scope: &ReconciliationScope,
-        seen_order_ids: &mut AHashSet<String>,
+        reports: &mut IndexMap<VenueOrderId, OrderStatusReport>,
         read: &mut ReportRead<OrderStatusReport>,
     ) -> anyhow::Result<()> {
         let record_id = instrument_id_from_name(order.instrument_name);
@@ -1938,12 +2112,32 @@ impl DeribitHttpClient {
                 )
             });
 
+        let supersedes = |prior: &OrderStatusReport, ts_last| {
+            prior.instrument_id == record_id
+                && ts_last > prior.ts_last
+                && !timestamp_in_window(prior.ts_last, start, end)
+        };
+
         let report = match report {
             Ok(report) => report,
             Err(e) if from_history && is_historical_order_state(order.order_state.as_str()) => {
-                if millis_in_window(order.last_update_timestamp, start, end) {
-                    log::warn!("{e:#}");
-                    read.historical_parse_error.get_or_insert(e);
+                if !millis_in_window(order.last_update_timestamp, start, end) {
+                    return Ok(());
+                }
+
+                log::warn!("{e:#}");
+                read.historical_parse_error.get_or_insert(e);
+
+                if let Some(ts_last) = order
+                    .last_update_timestamp
+                    .checked_mul(NANOSECONDS_IN_MILLISECOND)
+                    .map(UnixNanos::from)
+                    && let Ok(order_id) = VenueOrderId::new_checked(&order.order_id)
+                    && reports
+                        .get(&order_id)
+                        .is_some_and(|prior| supersedes(prior, ts_last))
+                {
+                    reports.shift_remove(&order_id);
                 }
 
                 return Ok(());
@@ -1951,10 +2145,19 @@ impl DeribitHttpClient {
             Err(e) => return Err(e),
         };
 
-        if timestamp_in_window(report.ts_last, start, end)
-            && seen_order_ids.insert(order.order_id.clone())
-        {
-            read.reports.push(report);
+        if report.order_status.is_closed() && !timestamp_in_window(report.ts_last, start, end) {
+            return Ok(());
+        }
+
+        match reports.entry(report.venue_order_id) {
+            Entry::Vacant(entry) => {
+                entry.insert(report);
+            }
+            // A later report can supersede an active row retained outside the window
+            Entry::Occupied(mut entry) if supersedes(entry.get(), report.ts_last) => {
+                entry.insert(report);
+            }
+            Entry::Occupied(_) => {}
         }
 
         Ok(())
@@ -2220,11 +2423,12 @@ impl DeribitHttpClient {
             return Ok(());
         }
 
-        let Some(instrument) = self.get_instrument(&trade.instrument_name) else {
-            if millis_in_window(trade.timestamp, start, end) {
-                record_historical_miss(historical_misses, record_id);
-            }
+        if !millis_in_window(trade.timestamp, start, end) {
+            return Ok(());
+        }
 
+        let Some(instrument) = self.get_instrument(&trade.instrument_name) else {
+            record_historical_miss(historical_misses, record_id);
             return Ok(());
         };
 
@@ -2350,6 +2554,7 @@ impl DeribitHttpClient {
         let params = GetTickerParams {
             instrument_name: instrument_name.to_string(),
         };
+
         let response = self
             .inner
             .get_ticker(params)
@@ -2392,6 +2597,7 @@ impl DeribitHttpClient {
             currency: currency.to_string(),
             kind: kind.map(str::to_string),
         };
+
         let full_response = self
             .inner
             .get_book_summary_by_currency(params)

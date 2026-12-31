@@ -15,15 +15,19 @@
 
 use std::sync::Arc;
 
+use indexmap::IndexMap;
 use nautilus_common::messages::data::InstrumentsResponse;
+use nautilus_core::Params;
 use nautilus_model::data::BatchView;
 
 use super::{
     BookDeltasResponse, BookType, CustomData, CustomDataResponse, Data, DataEngine, DataResponse,
     DataResponseEnvelope, Display, FromStr, HasTsInit, InstrumentAny, InstrumentId,
     NANOSECONDS_IN_DAY, OrderBook, OrderBookDeltas, RecordFlag, RequestCommand, UUID4, UnixNanos,
-    type_name,
+    requests::request_dates, type_name,
 };
+
+const PARAM_DATA_COUNT: &str = "data_count";
 
 impl DataEngine {
     // Replays a day-start snapshot forward to the request's original start: when the first delta
@@ -127,6 +131,22 @@ pub(super) fn log_if_empty_response<T, I: Display>(
     false
 }
 
+pub(super) fn response_data_count(resp: &DataResponse) -> u64 {
+    resp.params()
+        .and_then(|params| params.get_u64(PARAM_DATA_COUNT))
+        .or_else(|| resp.record_count().map(|count| count as u64))
+        .unwrap_or(0)
+}
+
+pub(super) fn parent_response_params(params: Option<&Params>, data_count: u64) -> Params {
+    let mut params = params.map_or_default(|params| IndexMap::clone(params));
+    if data_count != 0 {
+        params.insert(PARAM_DATA_COUNT.to_string(), serde_json::json!(data_count));
+    }
+
+    Params::new(params)
+}
+
 // A book-delta batch carries one instrument ID, so different instruments must stay separate
 pub(super) fn rebuild_pipeline_response(
     parent_id: UUID4,
@@ -178,11 +198,11 @@ pub(super) fn rebuild_pipeline_response(
             acc.data = merge_series(
                 acc.data,
                 iter.map(|r| {
-                    if let DataResponse::Quotes(r) = r {
-                        Some(r.data)
-                    } else {
-                        None
-                    }
+                    let DataResponse::Quotes(r) = r else {
+                        return None;
+                    };
+
+                    Some(r.data)
                 }),
                 |row| (row.ts_init, row.instrument_id),
             )?;
@@ -199,11 +219,11 @@ pub(super) fn rebuild_pipeline_response(
             acc.data = merge_series(
                 acc.data,
                 iter.map(|r| {
-                    if let DataResponse::Trades(r) = r {
-                        Some(r.data)
-                    } else {
-                        None
-                    }
+                    let DataResponse::Trades(r) = r else {
+                        return None;
+                    };
+
+                    Some(r.data)
                 }),
                 |row| (row.ts_init, row.instrument_id),
             )?;
@@ -220,11 +240,11 @@ pub(super) fn rebuild_pipeline_response(
             acc.data = merge_series(
                 acc.data,
                 iter.map(|r| {
-                    if let DataResponse::FundingRates(r) = r {
-                        Some(r.data)
-                    } else {
-                        None
-                    }
+                    let DataResponse::FundingRates(r) = r else {
+                        return None;
+                    };
+
+                    Some(r.data)
                 }),
                 |row| row.ts_init,
             )?;
@@ -237,11 +257,11 @@ pub(super) fn rebuild_pipeline_response(
             acc.data = merge_series(
                 acc.data,
                 iter.map(|r| {
-                    if let DataResponse::Bars(r) = r {
-                        Some(r.data)
-                    } else {
-                        None
-                    }
+                    let DataResponse::Bars(r) = r else {
+                        return None;
+                    };
+
+                    Some(r.data)
                 }),
                 |row| row.ts_init,
             )?;
@@ -272,11 +292,11 @@ pub(super) fn rebuild_pipeline_response(
             acc.data = merge_series(
                 acc.data,
                 iter.map(|r| {
-                    if let DataResponse::BookDepth(r) = r {
-                        Some(r.data)
-                    } else {
-                        None
-                    }
+                    let DataResponse::BookDepth(r) = r else {
+                        return None;
+                    };
+
+                    Some(r.data)
                 }),
                 |row| row.ts_init,
             )?;
@@ -392,19 +412,8 @@ pub(super) fn parent_request_window(
     };
 
     let (start, end) = match parent {
-        RequestCommand::Data(cmd) => (cmd.start, cmd.end),
-        RequestCommand::Instrument(cmd) => (cmd.start, cmd.end),
-        RequestCommand::Instruments(cmd) => (cmd.start, cmd.end),
-        RequestCommand::BookDeltas(cmd) => (cmd.start, cmd.end),
-        RequestCommand::BookDepth(cmd) => (cmd.start, cmd.end),
-        RequestCommand::Quotes(cmd) => (cmd.start, cmd.end),
-        RequestCommand::Trades(cmd) => (cmd.start, cmd.end),
-        RequestCommand::FundingRates(cmd) => (cmd.start, cmd.end),
-        RequestCommand::Bars(cmd) => (cmd.start, cmd.end),
         RequestCommand::Join(cmd) => (cmd.start, cmd.end),
-        RequestCommand::BookSnapshot(_) | RequestCommand::OptionChainReferencePrice(_) => {
-            return (None, None);
-        }
+        _ => request_dates(parent),
     };
 
     (
@@ -433,63 +442,4 @@ pub(super) fn rebind_response_correlation(mut resp: DataResponse, new_id: UUID4)
     }
 
     resp
-}
-
-#[cfg(test)]
-mod tests {
-    use rstest::rstest;
-
-    use super::*;
-
-    #[rstest]
-    #[case::sorted(vec![9, 1, 2, 8], true)]
-    #[case::unsorted(vec![9, 2, 1, 8], false)]
-    fn test_merge_series_preserves_single_visible_leg(
-        #[case] rows: Vec<u64>,
-        #[case] shared: bool,
-    ) {
-        let backing = Arc::new(rows.clone());
-        let view = BatchView::new(Arc::clone(&backing), 1..3);
-        let empty: BatchView<u64> = Vec::new().into();
-
-        let merged = merge_series(
-            empty.clone(),
-            [Some(view), Some(empty)].into_iter(),
-            |row| *row,
-        )
-        .unwrap();
-
-        assert_eq!(merged.as_ref(), &[1, 2]);
-        assert_eq!(Arc::ptr_eq(merged.arc(), &backing), shared);
-        assert_eq!(merged.range(), if shared { 1..3 } else { 0..2 });
-        assert_eq!(backing.as_slice(), rows.as_slice());
-    }
-
-    #[rstest]
-    fn test_merge_series_materializes_visible_rows_in_stable_leg_order() {
-        let first = Arc::new(vec![(0, 90), (2, 11), (1, 12), (9, 91)]);
-        let second = Arc::new(vec![(0, 92), (1, 21), (2, 22), (9, 93)]);
-
-        let merged = merge_series(
-            BatchView::new(Arc::clone(&first), 1..3),
-            [Some(BatchView::new(Arc::clone(&second), 1..3))].into_iter(),
-            |row| row.0,
-        )
-        .unwrap();
-
-        assert_eq!(merged.as_ref(), &[(1, 12), (1, 21), (2, 11), (2, 22)]);
-        assert_eq!(merged.range(), 0..4);
-        assert_eq!(first.as_slice(), &[(0, 90), (2, 11), (1, 12), (9, 91)]);
-        assert_eq!(second.as_slice(), &[(0, 92), (1, 21), (2, 22), (9, 93)]);
-    }
-
-    #[rstest]
-    fn test_merge_series_rejects_missing_variant_after_empty_legs() {
-        let data: BatchView<u64> = vec![1, 2].into();
-        let empty: BatchView<u64> = Vec::new().into();
-
-        let merged = merge_series(data, [Some(empty), None].into_iter(), |row| *row);
-
-        assert!(merged.is_none());
-    }
 }

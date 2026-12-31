@@ -72,6 +72,27 @@ impl HyperliquidBarInterval {
             Self::OneMonth => "1M",
         }
     }
+
+    pub(crate) const fn default_start_time_ms(self, end_time_ms: u64) -> u64 {
+        let duration_ms = match self {
+            Self::OneMinute => 60_000,
+            Self::ThreeMinutes => 180_000,
+            Self::FiveMinutes => 300_000,
+            Self::FifteenMinutes => 900_000,
+            Self::ThirtyMinutes => 1_800_000,
+            Self::OneHour => 3_600_000,
+            Self::TwoHours => 7_200_000,
+            Self::FourHours => 14_400_000,
+            Self::EightHours => 28_800_000,
+            Self::TwelveHours => 43_200_000,
+            Self::OneDay => 86_400_000,
+            Self::ThreeDays => 259_200_000,
+            Self::OneWeek => 604_800_000,
+            Self::OneMonth => 2_592_000_000,
+        };
+
+        end_time_ms.saturating_sub(1_000 * duration_ms)
+    }
 }
 
 impl FromStr for HyperliquidBarInterval {
@@ -1124,6 +1145,28 @@ mod tests {
     use serde_json;
 
     use super::*;
+
+    #[rstest]
+    #[case::one_minute(HyperliquidBarInterval::OneMinute, 2_999_940_000_000)]
+    #[case::three_minutes(HyperliquidBarInterval::ThreeMinutes, 2_999_820_000_000)]
+    #[case::five_minutes(HyperliquidBarInterval::FiveMinutes, 2_999_700_000_000)]
+    #[case::fifteen_minutes(HyperliquidBarInterval::FifteenMinutes, 2_999_100_000_000)]
+    #[case::thirty_minutes(HyperliquidBarInterval::ThirtyMinutes, 2_998_200_000_000)]
+    #[case::one_hour(HyperliquidBarInterval::OneHour, 2_996_400_000_000)]
+    #[case::two_hours(HyperliquidBarInterval::TwoHours, 2_992_800_000_000)]
+    #[case::four_hours(HyperliquidBarInterval::FourHours, 2_985_600_000_000)]
+    #[case::eight_hours(HyperliquidBarInterval::EightHours, 2_971_200_000_000)]
+    #[case::twelve_hours(HyperliquidBarInterval::TwelveHours, 2_956_800_000_000)]
+    #[case::one_day(HyperliquidBarInterval::OneDay, 2_913_600_000_000)]
+    fn test_bar_interval_default_start_time(
+        #[case] interval: HyperliquidBarInterval,
+        #[case] expected_start_ms: u64,
+    ) {
+        assert_eq!(
+            interval.default_start_time_ms(3_000_000_000_000),
+            expected_start_ms
+        );
+    }
 
     #[rstest]
     fn test_side_serde() {

@@ -33,9 +33,10 @@ use nautilus_core::{AtomicSet, UUID4, UnixNanos};
 use nautilus_live::ExecutionEventEmitter;
 use nautilus_model::{
     enums::{OrderSide, OrderType},
-    events::{OrderAccepted, OrderCanceled, OrderEventAny},
+    events::{OrderAccepted, OrderCanceled, OrderEventAny, OrderUpdated},
     identifiers::{
-        AccountId, ClientOrderId, InstrumentId, PositionId, StrategyId, TradeId, VenueOrderId,
+        AccountId, ClientOrderId, InstrumentId, PositionId, StrategyId, TradeId, TraderId,
+        VenueOrderId,
     },
     orders::{Order, OrderAny},
     reports::{FillReport, OrderStatusReport},
@@ -102,8 +103,26 @@ pub struct OrderIdentity {
 
 #[derive(Clone, Copy, Debug)]
 struct AlgoOrderIds {
-    algo: VenueOrderId,
+    algo: Option<VenueOrderId>,
     current: VenueOrderId,
+    recovered: bool,
+}
+
+impl AlgoOrderIds {
+    fn validate_child(
+        self,
+        parent: Option<VenueOrderId>,
+        child: VenueOrderId,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.algo
+                .zip(parent)
+                .is_none_or(|(known, reported)| known == reported)
+                && (self.algo == Some(self.current) || self.current == child),
+            "Conflicting Binance Futures Algo order IDs for child {child}"
+        );
+        Ok(())
+    }
 }
 
 /// Tracks order lifecycle state for dispatch routing.
@@ -116,6 +135,7 @@ struct AlgoOrderIds {
 pub struct WsDispatchState {
     pub order_identities: DashMap<ClientOrderId, OrderIdentity>,
     pub pending_requests: DashMap<String, PendingRequest>,
+    pub pending_cancel_all_requests: DashMap<String, UUID4>,
     pub(crate) cancels_unresolved: Arc<AtomicSet<ClientOrderId>>,
     pub(crate) order_lists: DashMap<ClientOrderId, OrderListIdentity>,
     algo_order_ids: DashMap<ClientOrderId, AlgoOrderIds>,
@@ -136,6 +156,7 @@ impl Default for WsDispatchState {
         Self {
             order_identities: DashMap::new(),
             pending_requests: DashMap::new(),
+            pending_cancel_all_requests: DashMap::new(),
             cancels_unresolved: Arc::new(AtomicSet::new()),
             order_lists: DashMap::new(),
             algo_order_ids: DashMap::new(),
@@ -200,6 +221,7 @@ impl WsDispatchState {
             self.order_updates.insert(
                 cid,
                 OrderBinding {
+                    published: None,
                     current,
                     superseded,
                 },
@@ -387,38 +409,281 @@ impl WsDispatchState {
     }
 
     pub fn insert_algo_order_id(&self, cid: ClientOrderId, venue_order_id: VenueOrderId) {
-        self.algo_order_ids.entry(cid).or_insert(AlgoOrderIds {
-            algo: venue_order_id,
-            current: venue_order_id,
-        });
+        self.algo_order_ids
+            .entry(cid)
+            .and_modify(|ids| {
+                ids.algo.get_or_insert(venue_order_id);
+            })
+            .or_insert_with(|| AlgoOrderIds {
+                algo: Some(venue_order_id),
+                // Restoration can bind the matching-engine child before the first Algo event
+                current: self.current_venue_order_id(&cid).unwrap_or(venue_order_id),
+                recovered: false,
+            });
+    }
+
+    pub(crate) fn record_recovered_order(
+        &self,
+        cid: ClientOrderId,
+        identity: &mut OrderIdentity,
+        update: Option<&OrderUpdated>,
+        filled: bool,
+    ) {
+        if let Some(update) = update {
+            identity.quantity = update.quantity;
+            if identity.order_type == OrderType::Limit {
+                identity.price = update.price;
+            }
+        }
+
+        self.insert_accepted(cid);
+
+        if filled {
+            self.insert_filled(cid);
+        }
+    }
+
+    pub(crate) fn recover_algo_order_id(
+        &self,
+        order: &OrderAny,
+        parent: Option<VenueOrderId>,
+        child: VenueOrderId,
+        quantity: Quantity,
+        executed: bool,
+        identity: Option<&OrderIdentity>,
+    ) -> anyhow::Result<bool> {
+        let cid = order.client_order_id();
+
+        let Some(identity) = identity else {
+            return self
+                .orders_terminal
+                .lock()
+                .get_mut(&cid)
+                .map_or(Ok(true), |state| {
+                    state.recover_algo_order_id(order.venue_order_id(), parent, child, quantity)
+                });
+        };
+
+        match self.algo_order_ids.entry(cid) {
+            Entry::Occupied(mut entry) => {
+                let ids = entry.get_mut();
+                ids.validate_child(parent, child)?;
+                let changed = ids.current != child || identity.quantity != quantity;
+                ids.current = child;
+                ids.recovered |= executed;
+                Ok(changed)
+            }
+            Entry::Vacant(entry) => {
+                entry.insert(AlgoOrderIds {
+                    algo: parent,
+                    current: child,
+                    recovered: executed,
+                });
+
+                Ok(true)
+            }
+        }
     }
 
     /// Promotes a known Algo order to its matching-engine venue order ID.
     ///
-    /// Returns `None` for an unknown Algo order, `Some(true)` for a new ID, and
-    /// `Some(false)` when the ID was already current.
+    /// Returns `None` for an unknown order or a conflicting child ID, `Some(true)` for a new
+    /// ID, and `Some(false)` when the ID was already current.
     pub fn promote_algo_order_id(
         &self,
         cid: ClientOrderId,
         venue_order_id: VenueOrderId,
     ) -> Option<bool> {
-        let mut ids = self.algo_order_ids.get_mut(&cid)?;
-        let changed = ids.current != venue_order_id;
+        self.promote_algo_order_id_with(cid, venue_order_id, || {})
+            .ok()
+            .flatten()
+    }
+
+    pub(crate) fn promote_algo_order_id_with(
+        &self,
+        cid: ClientOrderId,
+        venue_order_id: VenueOrderId,
+        on_change: impl FnOnce(),
+    ) -> anyhow::Result<Option<bool>> {
+        let Some(mut ids) = self.algo_order_ids.get_mut(&cid) else {
+            return Ok(None);
+        };
+
+        ids.validate_child(None, venue_order_id)?;
+
+        if ids.current == venue_order_id {
+            return Ok(Some(false));
+        }
+
+        // Queue the update before a concurrent recovery can observe the child and send fills
+        on_change();
         ids.current = venue_order_id;
-        Some(changed)
+        ids.recovered = false;
+        Ok(Some(true))
     }
 
     /// Returns the matching-engine venue order ID for a promoted Algo order.
     pub fn promoted_algo_order_id(&self, cid: &ClientOrderId) -> Option<VenueOrderId> {
+        self.promoted_algo_order(cid).map(|(id, _)| id)
+    }
+
+    pub(crate) fn bound_algo_order_id(&self, target: CancelTarget) -> Option<VenueOrderId> {
+        if let Some(child) = self.promoted_algo_order_id(&target.client_order_id) {
+            return Some(child);
+        }
+
+        // FINISHED can retire the active identity before the queued child update reaches callbacks
+        let child = target.venue_order_id?;
+        let terminal = self.orders_terminal.lock();
+        let binding = terminal.get(&target.client_order_id)?.cancel_binding?;
+        let ids = binding.algo_order_ids?;
+        (binding.matches(&target) && ids.algo != Some(child)).then_some(child)
+    }
+
+    pub(crate) fn promoted_algo_order(&self, cid: &ClientOrderId) -> Option<(VenueOrderId, bool)> {
         self.algo_order_ids
             .get(cid)
-            .and_then(|ids| (ids.current != ids.algo).then_some(ids.current))
+            .filter(|ids| Some(ids.current) != ids.algo)
+            .map(|ids| (ids.current, ids.recovered))
     }
 
     pub(crate) fn current_venue_order_id(&self, cid: &ClientOrderId) -> Option<VenueOrderId> {
         self.order_updates
             .get(cid)
             .map(|binding| binding.current.venue_order_id)
+    }
+
+    pub(crate) fn current_order_update(
+        &self,
+        cid: &ClientOrderId,
+    ) -> (Option<OrderUpdate>, Option<UUID4>) {
+        if let Some(binding) = self.order_updates.get(cid) {
+            return (Some(binding.current), binding.published.map(|(id, _)| id));
+        }
+
+        (
+            None,
+            self.orders_terminal
+                .lock()
+                .get(cid)
+                .and_then(|order| order.update_id),
+        )
+    }
+
+    pub(crate) fn has_pending_limit_update(&self, order: &OrderAny) -> bool {
+        if order.order_type() != OrderType::Limit {
+            return false;
+        }
+
+        let (_, published) = self.current_order_update(&order.client_order_id());
+
+        let Some(id) = published else {
+            return false;
+        };
+
+        // An amendment can restore the original price and size before the cache sees either event
+        !order
+            .events_ref()
+            .iter()
+            .rev()
+            .any(|event| matches!(event, OrderEventAny::Updated(update) if update.event_id == id))
+    }
+
+    pub(crate) fn last_order_update_ts(&self, cid: &ClientOrderId) -> Option<UnixNanos> {
+        self.order_updates
+            .get(cid)
+            .and_then(|binding| binding.published)
+            .map(|(_, ts)| ts)
+    }
+
+    pub(crate) fn has_later_order_update(&self, cid: &ClientOrderId, ts: UnixNanos) -> bool {
+        self.last_order_update_ts(cid).is_some_and(|last| last > ts)
+    }
+
+    pub(crate) fn sync_reconciled_limit(&self, order: &OrderAny) {
+        if order.order_type() != OrderType::Limit || order.is_closed() {
+            return;
+        }
+
+        let (Some(venue_id), Some(price)) = (order.venue_order_id(), order.price()) else {
+            return;
+        };
+
+        let latest = order
+            .events_ref()
+            .iter()
+            .rev()
+            .find_map(|event| match event {
+                OrderEventAny::Updated(update) => Some(update),
+                _ => None,
+            });
+
+        let Some(update) =
+            latest.filter(|u| u.reconciliation && u.venue_order_id == Some(venue_id))
+        else {
+            return;
+        };
+
+        let cid = order.client_order_id();
+
+        let Some(mut identity) = self.order_identities.get_mut(&cid) else {
+            return;
+        };
+
+        if identity.order_type != OrderType::Limit
+            || identity.instrument_id != order.instrument_id()
+            || self
+                .current_venue_order_id(&cid)
+                .is_some_and(|id| id != venue_id)
+            || self.has_pending_limit_update(order)
+            || self.has_later_order_update(&cid, update.ts_event)
+        {
+            return;
+        }
+
+        self.record_order_update(cid, venue_id, order.quantity(), price, None);
+
+        if let Some(mut binding) = self.order_updates.get_mut(&cid) {
+            binding.published = Some((update.event_id, update.ts_event));
+            identity.quantity = order.quantity();
+            identity.price = Some(price);
+        }
+    }
+
+    pub(crate) fn send_order_update(
+        &self,
+        emitter: &ExecutionEventEmitter,
+        update: OrderUpdated,
+        ts_transaction: UnixNanos,
+    ) {
+        if let Err(e) = self.try_send_order_update(emitter, update, ts_transaction) {
+            log::warn!("{e}");
+        }
+    }
+
+    pub(crate) fn try_send_order_update(
+        &self,
+        emitter: &ExecutionEventEmitter,
+        update: OrderUpdated,
+        ts_transaction: UnixNanos,
+    ) -> anyhow::Result<()> {
+        let cid = update.client_order_id;
+        let id = update.event_id;
+        let event = OrderEventAny::Updated(update);
+        if let Some(mut binding) = self.order_updates.get_mut(&cid) {
+            emitter.try_send_order_event(event)?;
+            binding.published = Some((id, ts_transaction));
+        } else {
+            let mut terminal = self.orders_terminal.lock();
+            emitter.try_send_order_event(event)?;
+
+            if let Some(order) = terminal.get_mut(&cid) {
+                order.update_id = Some(id);
+                order.qty_pending = None;
+            }
+        }
+
+        Ok(())
     }
 
     /// Returns `None` for a superseded venue order ID.
@@ -457,6 +722,7 @@ impl WsDispatchState {
             }
             Entry::Vacant(entry) => {
                 entry.insert(OrderBinding {
+                    published: None,
                     current: update,
                     superseded: Vec::new(),
                 });
@@ -483,6 +749,7 @@ impl WsDispatchState {
             self.order_updates
                 .entry(cid)
                 .or_insert_with(|| OrderBinding {
+                    published: None,
                     current: OrderUpdate {
                         venue_order_id,
                         quantity: identity.quantity,
@@ -506,7 +773,7 @@ impl WsDispatchState {
         );
     }
 
-    pub(crate) fn defer_replace_cancel(&self, canceled: OrderCanceled) -> bool {
+    pub(crate) fn defer_replace_cancel(&self, canceled: DeferredReplaceCancel) -> bool {
         let cid = canceled.client_order_id;
 
         if self.order_updates.get(&cid).is_some_and(|binding| {
@@ -526,14 +793,39 @@ impl WsDispatchState {
         false
     }
 
-    pub(crate) fn reject_replace(&self, cid: ClientOrderId) -> Option<OrderCanceled> {
+    pub(crate) fn reject_replace(
+        &self,
+        cid: ClientOrderId,
+        causation_id: Option<UUID4>,
+    ) -> Option<OrderCanceled> {
         self.replacements
             .remove(&cid)
             .and_then(|(_, pending)| pending.canceled)
+            .map(|deferred| deferred.into_event(causation_id))
     }
 
     pub(crate) fn is_terminal(&self, cid: &ClientOrderId) -> bool {
         self.orders_terminal.lock().contains_key(cid)
+    }
+
+    pub(crate) fn is_terminal_order(
+        &self,
+        cid: &ClientOrderId,
+        venue_order_id: VenueOrderId,
+    ) -> anyhow::Result<bool> {
+        let terminal = self.orders_terminal.lock();
+
+        let Some(order) = terminal.get(cid) else {
+            return Ok(false);
+        };
+
+        if let Some(binding) = order.cancel_binding
+            && binding.algo_order_ids.is_some()
+        {
+            binding.validate_child(None, venue_order_id)?;
+        }
+
+        Ok(true)
     }
 
     pub(crate) fn register_cancels(&self, targets: impl Iterator<Item = CancelTarget> + Clone) {
@@ -602,21 +894,20 @@ impl WsDispatchState {
         algo_order_id: VenueOrderId,
         actual_order_id: Option<VenueOrderId>,
     ) {
-        let current = actual_order_id
-            .or_else(|| {
-                self.algo_order_ids
-                    .get(&cid)
-                    .filter(|ids| ids.algo == algo_order_id)
-                    .map(|ids| ids.current)
-            })
-            .unwrap_or(algo_order_id);
+        // Keep the reported child separate from the ID already promoted on the stream
+        let current = self
+            .algo_order_ids
+            .get(&cid)
+            .filter(|ids| ids.algo.is_none_or(|id| id == algo_order_id))
+            .map_or(algo_order_id, |ids| ids.current);
 
         let binding = TerminalCancelBinding {
             instrument_id,
-            venue_order_id: None,
+            venue_order_id: actual_order_id,
             algo_order_ids: Some(AlgoOrderIds {
-                algo: algo_order_id,
+                algo: Some(algo_order_id),
                 current,
+                recovered: false,
             }),
         };
 
@@ -637,12 +928,14 @@ impl WsDispatchState {
             .and_then(|order| order.cancel_binding.as_mut())
             && binding.instrument_id == instrument_id
             && binding.venue_order_id == Some(actual_order_id)
-            && binding.algo_order_ids.is_none()
         {
-            binding.algo_order_ids = Some(AlgoOrderIds {
-                algo: algo_order_id,
+            let ids = binding.algo_order_ids.get_or_insert(AlgoOrderIds {
+                algo: None,
                 current: actual_order_id,
+                recovered: false,
             });
+
+            ids.algo.get_or_insert(algo_order_id);
         }
     }
 
@@ -685,7 +978,49 @@ impl WsDispatchState {
         strategy_id: StrategyId,
         qty_pending: Option<Quantity>,
     ) {
-        self.mark_terminal_status(cid, None, Some(strategy_id), qty_pending);
+        self.mark_terminal_status(
+            cid,
+            None,
+            Some(strategy_id),
+            qty_pending.map(|qty| (strategy_id, qty)),
+        );
+    }
+
+    pub(crate) fn mark_terminal_qty_pending(
+        &self,
+        cid: ClientOrderId,
+        child: VenueOrderId,
+        identity: &OrderIdentity,
+    ) {
+        self.algo_order_ids.entry(cid).or_insert(AlgoOrderIds {
+            algo: None,
+            current: child,
+            recovered: false,
+        });
+
+        self.mark_terminal_status(
+            cid,
+            None,
+            None,
+            Some((identity.strategy_id, identity.quantity)),
+        );
+    }
+
+    pub(crate) fn terminal_orders_pending_qty(
+        &self,
+        instrument_id: InstrumentId,
+    ) -> Vec<ClientOrderId> {
+        self.orders_terminal
+            .lock()
+            .iter()
+            .filter(|(_, order)| {
+                order.qty_pending.is_some()
+                    && order
+                        .cancel_binding
+                        .is_some_and(|binding| binding.instrument_id == instrument_id)
+            })
+            .map(|(cid, _)| *cid)
+            .collect()
     }
 
     pub(crate) fn has_terminal_qty_pending(&self, cid: &ClientOrderId) -> bool {
@@ -695,14 +1030,27 @@ impl WsDispatchState {
             .is_some_and(|order| order.qty_pending.is_some())
     }
 
-    pub(crate) fn resolve_terminal_qty(
+    pub(crate) fn take_terminal_update(
         &self,
         cid: &ClientOrderId,
+        child: VenueOrderId,
         quantity: Quantity,
     ) -> Option<StrategyId> {
         let mut terminal = self.orders_terminal.lock();
         let order = terminal.get_mut(cid)?;
         let (strategy_id, previous) = order.qty_pending.take()?;
+
+        if let Some(ids) = order
+            .cancel_binding
+            .as_mut()
+            .and_then(|binding| binding.algo_order_ids.as_mut())
+            && ids.algo == Some(ids.current)
+            && ids.current != child
+        {
+            ids.current = child;
+            return Some(strategy_id);
+        }
+
         (previous != quantity).then_some(strategy_id)
     }
 
@@ -724,10 +1072,16 @@ impl WsDispatchState {
         cid: ClientOrderId,
         cancel_binding: Option<TerminalCancelBinding>,
         strategy_pending: Option<StrategyId>,
-        qty_pending: Option<Quantity>,
+        qty_pending: Option<(StrategyId, Quantity)>,
     ) {
+        let update_id = self
+            .order_updates
+            .get(&cid)
+            .and_then(|binding| binding.published.map(|(id, _)| id));
         let mut terminal = self.orders_terminal.lock();
         if let Some(order) = terminal.get_mut(&cid) {
+            order.update_id = update_id.or(order.update_id);
+
             if cancel_binding.is_some() {
                 order.cancel_binding = cancel_binding;
             }
@@ -742,10 +1096,11 @@ impl WsDispatchState {
         terminal.insert(
             cid,
             TerminalOrderState {
+                update_id,
                 cancel_binding,
                 trade_ids,
                 strategy_pending,
-                qty_pending: strategy_pending.zip(qty_pending),
+                qty_pending,
             },
         );
     }
@@ -753,10 +1108,49 @@ impl WsDispatchState {
 
 #[derive(Debug)]
 struct TerminalOrderState {
+    update_id: Option<UUID4>,
     cancel_binding: Option<TerminalCancelBinding>,
     trade_ids: AHashSet<TradeId>,
     strategy_pending: Option<StrategyId>,
     qty_pending: Option<(StrategyId, Quantity)>,
+}
+
+impl TerminalOrderState {
+    fn recover_algo_order_id(
+        &mut self,
+        cached: Option<VenueOrderId>,
+        parent: Option<VenueOrderId>,
+        child: VenueOrderId,
+        quantity: Quantity,
+    ) -> anyhow::Result<bool> {
+        if let Some(binding) = self.cancel_binding {
+            binding.validate_child(parent, child)?;
+        }
+
+        let resized = self
+            .qty_pending
+            .is_some_and(|(_, previous)| previous != quantity);
+
+        if !resized {
+            self.qty_pending = None;
+        }
+
+        // REST can accept the parent before FINISHED retires it without a stream promotion
+        if let Some(ids) = self
+            .cancel_binding
+            .as_mut()
+            .and_then(|binding| binding.algo_order_ids.as_mut())
+            && ids.algo == parent
+            && cached == parent
+            && Some(ids.current) == parent
+            && ids.current != child
+        {
+            ids.current = child;
+            return Ok(true);
+        }
+
+        Ok(resized)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -767,13 +1161,32 @@ struct TerminalCancelBinding {
 }
 
 impl TerminalCancelBinding {
+    fn validate_child(
+        self,
+        parent: Option<VenueOrderId>,
+        child: VenueOrderId,
+    ) -> anyhow::Result<()> {
+        if let Some(reported) = self.venue_order_id {
+            anyhow::ensure!(
+                reported == child,
+                "Binance Futures child {child} conflicts with terminal order {reported}"
+            );
+        }
+
+        if let Some(ids) = self.algo_order_ids {
+            ids.validate_child(parent, child)?;
+        }
+
+        Ok(())
+    }
+
     fn matches(self, target: &CancelTarget) -> bool {
         self.instrument_id == target.instrument_id
             && target.venue_order_id.is_none_or(|venue_id| {
                 self.venue_order_id == Some(venue_id)
                     || self
                         .algo_order_ids
-                        .is_some_and(|ids| ids.algo == venue_id || ids.current == venue_id)
+                        .is_some_and(|ids| ids.algo == Some(venue_id) || ids.current == venue_id)
             })
     }
 }
@@ -809,14 +1222,46 @@ pub(crate) struct OrderListIdentity {
     pub execution_report_seen: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DeferredReplaceCancel {
+    pub trader_id: TraderId,
+    pub strategy_id: StrategyId,
+    pub instrument_id: InstrumentId,
+    pub client_order_id: ClientOrderId,
+    pub event_id: UUID4,
+    pub ts_event: UnixNanos,
+    pub ts_init: UnixNanos,
+    pub venue_order_id: Option<VenueOrderId>,
+    pub account_id: Option<AccountId>,
+}
+
+impl DeferredReplaceCancel {
+    pub(crate) fn into_event(self, causation_id: Option<UUID4>) -> OrderCanceled {
+        OrderCanceled::new(
+            self.trader_id,
+            self.strategy_id,
+            self.instrument_id,
+            self.client_order_id,
+            self.event_id,
+            self.ts_event,
+            self.ts_init,
+            false,
+            self.venue_order_id,
+            self.account_id,
+            None,
+            causation_id,
+        )
+    }
+}
+
 #[derive(Debug)]
 struct PendingReplacement {
     venue_order_id: VenueOrderId,
-    canceled: Option<OrderCanceled>,
+    canceled: Option<DeferredReplaceCancel>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct OrderUpdate {
+pub(crate) struct OrderUpdate {
     venue_order_id: VenueOrderId,
     quantity: Quantity,
     price: Price,
@@ -825,6 +1270,7 @@ struct OrderUpdate {
 
 #[derive(Debug)]
 struct OrderBinding {
+    published: Option<(UUID4, UnixNanos)>,
     current: OrderUpdate,
     superseded: Vec<VenueOrderId>,
 }
@@ -856,6 +1302,7 @@ pub fn ensure_accepted_emitted(
         ts_init,
         ts_init,
         false,
+        None,
     );
     emitter.send_order_event(OrderEventAny::Accepted(accepted));
 }
@@ -1079,6 +1526,52 @@ mod tests {
     }
 
     #[rstest]
+    fn test_terminal_recovery_keeps_reported_child_on_conflict(
+        #[values(false, true)] promoted: bool,
+    ) {
+        let mut order = OrderTestBuilder::new(OrderType::StopMarket)
+            .instrument_id(InstrumentId::from("BTCUSDT-PERP.BINANCE"))
+            .quantity(Quantity::from("0.003"))
+            .trigger_price(Price::from("7100.50"))
+            .build();
+        let cid = order.client_order_id();
+        let parent = VenueOrderId::from("800");
+        let child = VenueOrderId::from("801");
+        let other = VenueOrderId::from("802");
+        order
+            .apply(TestOrderEventStubs::accepted(
+                &order,
+                AccountId::from("BINANCE-001"),
+                parent,
+            ))
+            .unwrap();
+        let state = WsDispatchState::default();
+        state.restore_order(&order, None, 2);
+        state.insert_algo_order_id(cid, parent);
+
+        if promoted {
+            state.promote_algo_order_id(cid, child);
+        }
+
+        state.cleanup_terminal_with_algo_order(cid, order.instrument_id(), parent, Some(child));
+
+        let result =
+            state.recover_algo_order_id(&order, Some(parent), other, order.quantity(), true, None);
+
+        let cancel = |id| {
+            state.bound_algo_order_id(CancelTarget {
+                client_order_id: cid,
+                instrument_id: order.instrument_id(),
+                venue_order_id: Some(id),
+            })
+        };
+
+        assert!(result.is_err());
+        assert_eq!(cancel(child), Some(child));
+        assert_eq!(cancel(other), None);
+    }
+
+    #[rstest]
     fn test_terminal_eviction_preserves_active_context(
         #[values(false, true)] status_pending: bool,
     ) {
@@ -1227,19 +1720,18 @@ mod tests {
         let state = WsDispatchState::default();
         state.restore_order(&order, None, 2);
 
-        let canceled = OrderCanceled::new(
-            order.trader_id(),
-            order.strategy_id(),
-            order.instrument_id(),
-            order.client_order_id(),
-            UUID4::new(),
-            UnixNanos::default(),
-            UnixNanos::default(),
-            false,
-            Some(current_id),
-            Some(account_id),
-            None,
-        );
+        let canceled = DeferredReplaceCancel {
+            trader_id: order.trader_id(),
+            strategy_id: order.strategy_id(),
+            instrument_id: order.instrument_id(),
+            client_order_id: order.client_order_id(),
+            event_id: UUID4::new(),
+            ts_event: UnixNanos::default(),
+            ts_init: UnixNanos::default(),
+            venue_order_id: Some(current_id),
+            account_id: Some(account_id),
+        };
+
         assert!(!state.defer_replace_cancel(canceled));
         assert_eq!(
             state.record_order_update(
@@ -1262,19 +1754,18 @@ mod tests {
             Some(false)
         );
 
-        let stale_canceled = OrderCanceled::new(
-            order.trader_id(),
-            order.strategy_id(),
-            order.instrument_id(),
-            order.client_order_id(),
-            UUID4::new(),
-            UnixNanos::default(),
-            UnixNanos::default(),
-            false,
-            Some(old_id),
-            Some(account_id),
-            None,
-        );
+        let stale_canceled = DeferredReplaceCancel {
+            trader_id: order.trader_id(),
+            strategy_id: order.strategy_id(),
+            instrument_id: order.instrument_id(),
+            client_order_id: order.client_order_id(),
+            event_id: UUID4::new(),
+            ts_event: UnixNanos::default(),
+            ts_init: UnixNanos::default(),
+            venue_order_id: Some(old_id),
+            account_id: Some(account_id),
+        };
+
         assert!(state.defer_replace_cancel(stale_canceled));
         assert!(!state.defer_replace_cancel(canceled));
     }
@@ -1309,37 +1800,35 @@ mod tests {
         for (venue_order_id, suppressed) in
             [(old_id, true), (current_id, false), (unknown_id, false)]
         {
-            let canceled = OrderCanceled::new(
-                order.trader_id(),
-                order.strategy_id(),
-                order.instrument_id(),
-                order.client_order_id(),
-                UUID4::new(),
-                UnixNanos::default(),
-                UnixNanos::default(),
-                false,
-                Some(venue_order_id),
-                Some(account_id),
-                None,
-            );
+            let canceled = DeferredReplaceCancel {
+                trader_id: order.trader_id(),
+                strategy_id: order.strategy_id(),
+                instrument_id: order.instrument_id(),
+                client_order_id: order.client_order_id(),
+                event_id: UUID4::new(),
+                ts_event: UnixNanos::default(),
+                ts_init: UnixNanos::default(),
+                venue_order_id: Some(venue_order_id),
+                account_id: Some(account_id),
+            };
+
             assert_eq!(state.defer_replace_cancel(canceled), suppressed);
         }
 
         state.begin_replace(order.client_order_id(), current_id);
 
-        let pending = OrderCanceled::new(
-            order.trader_id(),
-            order.strategy_id(),
-            order.instrument_id(),
-            order.client_order_id(),
-            UUID4::new(),
-            UnixNanos::default(),
-            UnixNanos::default(),
-            false,
-            Some(current_id),
-            Some(account_id),
-            None,
-        );
+        let pending = DeferredReplaceCancel {
+            trader_id: order.trader_id(),
+            strategy_id: order.strategy_id(),
+            instrument_id: order.instrument_id(),
+            client_order_id: order.client_order_id(),
+            event_id: UUID4::new(),
+            ts_event: UnixNanos::default(),
+            ts_init: UnixNanos::default(),
+            venue_order_id: Some(current_id),
+            account_id: Some(account_id),
+        };
+
         assert!(state.defer_replace_cancel(pending));
         assert_eq!(
             state.record_order_update(
@@ -1351,7 +1840,11 @@ mod tests {
             ),
             None
         );
-        assert_eq!(state.reject_replace(order.client_order_id()), Some(pending));
+        let cause = UUID4::new();
+        assert_eq!(
+            state.reject_replace(order.client_order_id(), Some(cause)),
+            Some(pending.into_event(Some(cause)))
+        );
 
         let mut report = OrderStatusReport::new(
             account_id,

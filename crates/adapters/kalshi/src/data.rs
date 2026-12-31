@@ -375,6 +375,14 @@ impl DataClient for KalshiDataClient {
             return Ok(());
         }
 
+        if self.session_established.load(Ordering::Acquire)
+            && self.session_tasks.is_open()
+            && !self.sender.is_closed()
+            && self.ws_client.is_some()
+        {
+            anyhow::bail!("Kalshi data client session is not ready (retry later)");
+        }
+
         self.begin_session_shutdown();
         self.session_tasks
             .finish_shutdown(TASK_GRACE, TASK_FORCE)

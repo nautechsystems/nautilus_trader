@@ -2401,6 +2401,10 @@ impl Cache {
     /// encodes only when a consumer asks for the bytes, so this call stays off the encode path
     /// unless a backing database has to persist the frame.
     ///
+    /// Adds no frame when the last one already archives the closed cycle in `position`, but writes
+    /// that frame to the backing again. A backing can hold both after it stores the frame but not
+    /// the position that replaces the cycle.
+    ///
     /// Persistence failures are logged without failing the operation.
     ///
     /// # Errors

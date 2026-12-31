@@ -8,10 +8,18 @@ import typing
 from nautilus_trader import model
 
 __all__ = [
+    "DataTester",
     "DataTesterConfig",
+    "ExecTester",
     "ExecTesterConfig",
     "ensure_file_exists_or_download_http",
 ]
+
+@typing.final
+class DataTester:
+    @property
+    def config(self) -> DataTesterConfig: ...
+    def __new__(cls, config: DataTesterConfig) -> DataTester: ...
 
 @typing.final
 class DataTesterConfig:
@@ -129,6 +137,12 @@ class DataTesterConfig:
         request_limit: int | None = None,
         book_type: model.BookType | None = None,
     ) -> DataTesterConfig: ...
+
+@typing.final
+class ExecTester:
+    @property
+    def config(self) -> ExecTesterConfig: ...
+    def __new__(cls, config: ExecTesterConfig) -> ExecTester: ...
 
 @typing.final
 class ExecTesterConfig:

@@ -30,46 +30,26 @@ use std::{borrow::Cow, string::FromUtf8Error};
 
 use thiserror::Error;
 
-use crate::hex::DECODE_NIBBLE;
+use crate::hex::{DECODE_NIBBLE, encode_pair_table};
 
 const UNRESERVED: [bool; 256] = {
     let mut table = [false; 256];
-    let mut i = b'0';
-    while i <= b'9' {
-        table[i as usize] = true;
-        i += 1;
-    }
+    let mut byte = 0_u8;
+    loop {
+        table[byte as usize] =
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~');
 
-    i = b'A';
-    while i <= b'Z' {
-        table[i as usize] = true;
-        i += 1;
-    }
+        if byte == u8::MAX {
+            break;
+        }
 
-    i = b'a';
-    while i <= b'z' {
-        table[i as usize] = true;
-        i += 1;
-    }
-
-    table[b'-' as usize] = true;
-    table[b'.' as usize] = true;
-    table[b'_' as usize] = true;
-    table[b'~' as usize] = true;
-    table
-};
-
-const ENCODE_PAIR: [[u8; 2]; 256] = {
-    const NIBBLE: [u8; 16] = *b"0123456789ABCDEF";
-    let mut table = [[0_u8; 2]; 256];
-    let mut i = 0_u16;
-    while i < 256 {
-        table[i as usize] = [NIBBLE[(i >> 4) as usize], NIBBLE[(i & 0x0f) as usize]];
-        i += 1;
+        byte += 1;
     }
 
     table
 };
+
+const ENCODE_PAIR: [[u8; 2]; 256] = encode_pair_table(b"0123456789ABCDEF");
 
 /// Percent-encodes a string per RFC 3986.
 ///

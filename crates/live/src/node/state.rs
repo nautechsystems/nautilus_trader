@@ -15,13 +15,20 @@
 
 use std::sync::{
     Arc,
-    atomic::{AtomicU8, Ordering},
+    atomic::{AtomicU16, Ordering},
 };
+
+use nautilus_model::enums::TradingState;
 
 use super::metrics::{RunnerMetrics, RunnerMetricsSnapshot};
 
-const STOP_REQUESTED: u8 = 1 << 7;
-const STATE_MASK: u8 = !STOP_REQUESTED;
+const CONTROL_MASK: u16 = 0x00ff;
+const STOP_REQUESTED: u16 = 1 << 7;
+const STATE_MASK: u16 = CONTROL_MASK & !STOP_REQUESTED;
+const TRADING_STATE_APPLIED_SHIFT: u32 = 8;
+const TRADING_STATE_APPLIED_MASK: u16 = 0x07 << TRADING_STATE_APPLIED_SHIFT;
+const TRADING_STATE_PENDING_SHIFT: u32 = 11;
+const TRADING_STATE_PENDING_MASK: u16 = 0x07 << TRADING_STATE_PENDING_SHIFT;
 
 /// Lifecycle state of the `LiveNode` runner.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -111,11 +118,11 @@ pub(super) enum RunningTransition {
 
 /// A thread-safe handle to control a `LiveNode` from other threads.
 ///
-/// This allows stopping and querying the node's state without requiring the
-/// node itself to be Send + Sync.
+/// This allows stopping, updating risk-engine trading state, and querying the node's state
+/// without requiring the node itself to be Send + Sync.
 #[derive(Clone, Debug)]
 pub struct LiveNodeHandle {
-    control: Arc<AtomicU8>,
+    control: Arc<AtomicU16>,
     pub(crate) metrics: Arc<RunnerMetrics>,
 }
 
@@ -126,13 +133,47 @@ impl Default for LiveNodeHandle {
 }
 
 impl LiveNodeHandle {
-    /// Creates a new handle with default (`Idle`) state.
+    /// Creates a new handle with default (`Idle`, `Active`) state.
     #[must_use]
     pub fn new() -> Self {
+        Self::with_trading_state(TradingState::Active)
+    }
+
+    pub(crate) fn with_trading_state(initial_trading_state: TradingState) -> Self {
+        let initial = u16::from(NodeState::Idle.as_u8())
+            | (u16::from(initial_trading_state as u8) << TRADING_STATE_APPLIED_SHIFT);
+
         Self {
-            control: Arc::new(AtomicU8::new(NodeState::Idle.as_u8())),
+            control: Arc::new(AtomicU16::new(initial)),
             metrics: Arc::new(RunnerMetrics::default()),
         }
+    }
+
+    pub(crate) fn set_trading_state_observed(&self, state: TradingState) {
+        let applied = u16::from(state as u8) << TRADING_STATE_APPLIED_SHIFT;
+        let _ = self
+            .control
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                Some((current & !TRADING_STATE_APPLIED_MASK) | applied)
+            });
+    }
+
+    pub(crate) fn take_pending_trading_state(&self) -> Option<TradingState> {
+        if (self.control.load(Ordering::Acquire) & TRADING_STATE_PENDING_MASK) == 0 {
+            return None;
+        }
+
+        let previous = self
+            .control
+            .fetch_and(!TRADING_STATE_PENDING_MASK, Ordering::AcqRel);
+        let pending = (previous & TRADING_STATE_PENDING_MASK) >> TRADING_STATE_PENDING_SHIFT;
+        if pending == 0 {
+            return None;
+        }
+
+        Some(TradingState::from_repr(usize::from(pending)).expect(
+            "LiveNodeHandle pending trading_state stores a valid TradingState discriminant",
+        ))
     }
 
     pub(crate) fn set_starting(&self) {
@@ -149,32 +190,39 @@ impl LiveNodeHandle {
     }
 
     pub(super) fn try_set_running(&self) -> RunningTransition {
-        match self.control.compare_exchange(
-            NodeState::Starting.as_u8(),
-            NodeState::Running.as_u8(),
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
+        match self
+            .control
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                if (current & CONTROL_MASK) == u16::from(NodeState::Starting.as_u8()) {
+                    Some((current & !STATE_MASK) | u16::from(NodeState::Running.as_u8()))
+                } else {
+                    None
+                }
+            }) {
             Ok(_) => RunningTransition::Entered,
-            Err(control) if control == (NodeState::Starting.as_u8() | STOP_REQUESTED) => {
-                RunningTransition::StopRequested
+            Err(current) => {
+                let control = current & CONTROL_MASK;
+                if control == (u16::from(NodeState::Starting.as_u8()) | STOP_REQUESTED) {
+                    RunningTransition::StopRequested
+                } else {
+                    RunningTransition::Invalid(control as u8)
+                }
             }
-            Err(control) => RunningTransition::Invalid(control),
         }
     }
 
     fn set_state(&self, state: NodeState) {
         let _ = self
             .control
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |control| {
-                Some((control & STOP_REQUESTED) | state.as_u8())
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                Some((current & !STATE_MASK) | u16::from(state.as_u8()))
             });
     }
 
     /// Returns the current node state.
     #[must_use]
     pub fn state(&self) -> NodeState {
-        NodeState::from_u8(self.control.load(Ordering::Acquire) & STATE_MASK)
+        NodeState::from_u8((self.control.load(Ordering::Acquire) & STATE_MASK) as u8)
     }
 
     /// Returns whether the node should stop.
@@ -193,6 +241,46 @@ impl LiveNodeHandle {
     #[must_use]
     pub fn metrics_snapshot(&self) -> RunnerMetricsSnapshot {
         self.metrics.snapshot()
+    }
+
+    /// Returns the last applied risk-engine trading state.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal atomic state stores an invalid [`TradingState`] discriminant.
+    #[must_use]
+    pub fn trading_state(&self) -> TradingState {
+        let value = (self.control.load(Ordering::Acquire) & TRADING_STATE_APPLIED_MASK)
+            >> TRADING_STATE_APPLIED_SHIFT;
+        TradingState::from_repr(usize::from(value))
+            .expect("LiveNodeHandle trading_state stores a valid TradingState discriminant")
+    }
+
+    /// Requests a risk-engine trading state change on the node's event loop.
+    ///
+    /// Only the latest pending request is retained (last-write-wins), so rapid calls before the
+    /// node applies them can skip intermediate states. Requests pending when startup starts the
+    /// trader (`run`, `run_with_mode`, or `start`) apply before strategies start. While the run
+    /// loop executes, pending requests apply before each queued execution command is dispatched
+    /// (commands that already cleared risk still route to execution) and on the 100 ms periodic
+    /// check; `LiveNode::start` does not service that loop, so requests after startup wait until
+    /// shutdown. Read [`Self::trading_state`] to observe the last applied state.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the node is already stopped or disposed.
+    pub fn set_trading_state(&self, state: TradingState) -> anyhow::Result<()> {
+        let pending = u16::from(state as u8) << TRADING_STATE_PENDING_SHIFT;
+        self.control
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                if NodeState::from_u8((current & STATE_MASK) as u8) == NodeState::Stopped {
+                    return None;
+                }
+
+                Some((current & !TRADING_STATE_PENDING_MASK) | pending)
+            })
+            .map(|_| ())
+            .map_err(|_| anyhow::anyhow!("LiveNode is no longer accepting trading state updates"))
     }
 
     /// Signals the node to stop.
@@ -337,5 +425,55 @@ mod tests {
 
         assert_eq!(handle.state(), NodeState::Stopped);
         assert!(handle.should_stop());
+    }
+
+    #[rstest]
+    fn test_handle_trading_state_pending_observed_and_stopped() {
+        let handle = LiveNodeHandle::with_trading_state(TradingState::Halted);
+        let cloned = handle.clone();
+
+        assert_eq!(handle.trading_state(), TradingState::Halted);
+        assert_eq!(handle.take_pending_trading_state(), None);
+
+        cloned.set_trading_state(TradingState::Reducing).unwrap();
+        assert_eq!(handle.trading_state(), TradingState::Halted);
+        assert_eq!(
+            handle.take_pending_trading_state(),
+            Some(TradingState::Reducing)
+        );
+        assert_eq!(handle.take_pending_trading_state(), None);
+
+        handle.set_trading_state_observed(TradingState::Reducing);
+        assert_eq!(cloned.trading_state(), TradingState::Reducing);
+
+        // Concurrent pending request survives an observed-state update
+        cloned.set_trading_state(TradingState::Active).unwrap();
+        handle.set_trading_state_observed(TradingState::Reducing);
+        assert_eq!(
+            handle.take_pending_trading_state(),
+            Some(TradingState::Active)
+        );
+
+        // Accepted request before set_stopped survives into the final drain
+        cloned.set_trading_state(TradingState::Halted).unwrap();
+        handle.set_stopped();
+        let err = cloned.set_trading_state(TradingState::Active).unwrap_err();
+        assert!(err.to_string().contains("no longer accepting"));
+        assert_eq!(
+            handle.take_pending_trading_state(),
+            Some(TradingState::Halted)
+        );
+        assert_eq!(handle.take_pending_trading_state(), None);
+        assert!(cloned.set_trading_state(TradingState::Active).is_err());
+
+        // Retrying startup reopens trading-state updates and try_set_running preserves pending state
+        handle.set_starting();
+        cloned.set_trading_state(TradingState::Reducing).unwrap();
+        assert_eq!(handle.try_set_running(), RunningTransition::Entered);
+        assert_eq!(handle.state(), NodeState::Running);
+        assert_eq!(
+            handle.take_pending_trading_state(),
+            Some(TradingState::Reducing)
+        );
     }
 }

@@ -79,7 +79,7 @@ pub fn format_binance_stream_symbol(instrument_id: &InstrumentId) -> String {
     format_binance_symbol(instrument_id).to_lowercase()
 }
 
-fn is_delivery_symbol(symbol: &str) -> bool {
+pub(crate) fn is_delivery_symbol(symbol: &str) -> bool {
     symbol
         .rsplit_once('_')
         .is_some_and(|(_, expiry)| expiry.len() == 6 && expiry.bytes().all(|b| b.is_ascii_digit()))

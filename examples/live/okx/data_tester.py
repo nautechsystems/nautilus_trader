@@ -35,6 +35,7 @@ from nautilus_trader.model import BarType
 from nautilus_trader.model import ClientId
 from nautilus_trader.model import InstrumentId
 from nautilus_trader.model import TraderId
+from nautilus_trader.testkit import DataTester
 from nautilus_trader.testkit import DataTesterConfig
 
 
@@ -61,28 +62,29 @@ def main() -> None:
         )
         .build()
     )
-    node.add_builtin_actor(
-        "DataTester",
-        DataTesterConfig(
-            client_id=ClientId.from_str(OKX),
-            instrument_ids=[INSTRUMENT_ID],
-            bar_types=[BAR_TYPE],
-            subscribe_book_deltas=True,
-            subscribe_book_depth=True,
-            subscribe_book_at_interval=True,
-            subscribe_quotes=True,
-            subscribe_trades=True,
-            subscribe_mark_prices=True,
-            subscribe_index_prices=True,
-            subscribe_funding_rates=True,
-            subscribe_bars=True,
-            request_instruments=True,
-            request_trades=True,
-            request_bars=True,
-            request_book_snapshot=True,
-            request_funding_rates=True,
-            manage_book=True,
-            log_data=True,
+    node.add_actor(
+        DataTester(
+            DataTesterConfig(
+                client_id=ClientId.from_str(OKX),
+                instrument_ids=[INSTRUMENT_ID],
+                bar_types=[BAR_TYPE],
+                subscribe_book_deltas=True,
+                subscribe_book_depth=True,
+                subscribe_book_at_interval=True,
+                subscribe_quotes=True,
+                subscribe_trades=True,
+                subscribe_mark_prices=True,
+                subscribe_index_prices=True,
+                subscribe_funding_rates=True,
+                subscribe_bars=True,
+                request_instruments=True,
+                request_trades=True,
+                request_bars=True,
+                request_book_snapshot=True,
+                request_funding_rates=True,
+                manage_book=True,
+                log_data=True,
+            ),
         ),
     )
 

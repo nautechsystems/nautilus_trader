@@ -61,6 +61,7 @@ fn main() {
             InstrumentId::from("BTC-PERPETUAL.DERIBIT"),
             InstrumentId::from("ETH-PERPETUAL.DERIBIT"),
         ];
+
         let mut session = DeribitSession::connect(&args).await;
         subscribe_books(&mut session, &ids, args.scenario() == "initial").await;
         if args.scenario() == "edges" {
@@ -195,6 +196,7 @@ async fn interrupt_recovery(session: &mut DeribitSession, ids: &[InstrumentId]) 
 
 async fn recover_stale(session: &mut DeribitSession, ids: &[InstrumentId]) {
     let connections = session.proxy().connections(STREAM);
+
     let before = ids
         .iter()
         .map(|id| {
@@ -358,6 +360,7 @@ async fn recover_budget(session: &mut DeribitSession, ids: &[InstrumentId]) {
     }
 
     session.healthy(ids).await;
+
     for (id, count) in ids.iter().zip(before) {
         assert_eq!(session.fault(id).unsubscribes, count + 8);
     }
@@ -396,6 +399,7 @@ async fn recover_rejected(session: &mut DeribitSession, ids: &[InstrumentId]) {
     }
 
     session.healthy_within(ids, Duration::from_secs(90)).await;
+
     for (id, (count, rejected)) in ids.iter().zip(before) {
         assert_eq!(session.fault(id).unsubscribes, count + 2);
         assert_eq!(session.fault(id).rejected, rejected + 1);
@@ -618,7 +622,6 @@ impl WireConnection for DeribitConnection {
         };
 
         let data = &frame["params"]["data"];
-
         let kind = if data["type"].as_str() == Some("change") {
             FrameKind::Update
         } else {

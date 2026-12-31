@@ -58,6 +58,7 @@ use nautilus_network::{
 use parking_lot::RwLock;
 use rust_decimal::Decimal;
 use serde::{Serialize, de::DeserializeOwned};
+use serde_json::value::RawValue;
 use tokio_util::sync::CancellationToken;
 use ustr::Ustr;
 
@@ -810,12 +811,18 @@ impl KrakenSpotRawHttpClient {
             ));
         }
 
-        let response: KrakenResponse<WebSocketToken> = self
+        // Kraken documents an empty `result` beside an error, which is no token but must not hide
+        // the error from a caller deciding whether to repeat the request
+        let response: KrakenResponse<Box<RawValue>> = self
             .send_request(Method::POST, "/0/private/GetWebSocketsToken", None, true)
             .await?;
 
-        response.result.ok_or_else(|| {
+        let result = response.result.ok_or_else(|| {
             KrakenHttpError::ParseError("Missing result in websockets token response".to_string())
+        })?;
+
+        serde_json::from_str(result.get()).map_err(|e| {
+            KrakenHttpError::ParseError(format!("Failed to deserialize websockets token: {e}"))
         })
     }
 
@@ -3966,7 +3973,7 @@ impl KrakenSpotHttpClient {
             builder.expiretm(expire);
         }
 
-        if let Some(dq) = display_qty {
+        if let Some(dq) = display_qty.filter(|qty| *qty < quantity) {
             builder.displayvol(dq.to_string());
         }
 
@@ -4522,6 +4529,44 @@ mod tests {
         assert_eq!(params.price2, Some("25".to_string()));
         assert_eq!(params.trigger, None);
         assert_eq!(params.displayvol, Some("0.005".to_string()));
+    }
+
+    #[rstest]
+    #[case::below_quantity("0.5", Some("0.4"))]
+    #[case::equal_to_quantity("0.4", None)]
+    #[case::above_quantity("0.3", None)]
+    fn test_build_add_order_params_sends_displayvol_only_below_quantity(
+        #[case] quantity: &str,
+        #[case] expected: Option<&str>,
+    ) {
+        let client = KrakenSpotHttpClient::default();
+        let instrument_id = cache_test_spot_instrument(&client);
+
+        let params = client
+            .build_add_order_params(
+                instrument_id,
+                ClientOrderId::new("spot-display"),
+                OrderSide::Buy,
+                OrderType::Limit,
+                Quantity::from(quantity),
+                TimeInForce::Gtc,
+                None,
+                Some(Price::from("50000")),
+                None,
+                None,
+                None,
+                None,
+                false,
+                false,
+                false,
+                Some(Quantity::from("0.4")),
+                None,
+                AccountType::Cash,
+            )
+            .unwrap();
+
+        assert_eq!(params.volume, quantity);
+        assert_eq!(params.displayvol.as_deref(), expected);
     }
 
     #[rstest]

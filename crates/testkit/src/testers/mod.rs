@@ -18,6 +18,7 @@
 pub mod data;
 pub mod exec;
 
+mod book;
 mod timestamps;
 
 pub use data::{DataTester, DataTesterConfig};

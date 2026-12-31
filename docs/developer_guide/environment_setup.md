@@ -171,7 +171,8 @@ to read current version numbers exists, do not copy them into docs, runner image
 | `tools.toml`                              | NautilusTrader-specific tools without a native manifest. |
 
 The shared catalog includes uv, `prek`, `pip-audit`, `osv-scanner`, and common Cargo
-tools. The local catalog retains the docs.rs nightly, Miri toolchain, and `pypi-attestations` pins.
+tools. The local catalog retains the docs.rs nightly, Miri toolchain, `pypi-attestations`,
+`socket-cli`, and `tokei` pins.
 
 The Makefile reads these via `scripts/cargo-tool-version.sh`, `scripts/tool-version.sh`, and
 `scripts/uv-version.sh`, so bumping a version in the source file is the only required version
@@ -705,8 +706,8 @@ The repository does not ship shared editor settings; `.gitignore` excludes `.vsc
 contributor keeps their own. For VS Code, install the
 [Ruff](https://marketplace.visualstudio.com/items?itemName=charliermarsh.ruff) and
 [Python](https://marketplace.visualstudio.com/items?itemName=ms-python.python) (with Pylance)
-extensions. [Even Better TOML](https://marketplace.visualstudio.com/items?itemName=tamasfe.even-better-toml)
-is optional and formats TOML with taplo, like the pre-commit hook. For Rust, see
+extensions. [Tombi](https://marketplace.visualstudio.com/items?itemName=tombi-toml.tombi) is optional
+and formats TOML with the repository's `tombi.toml`, like the pre-commit hook. For Rust, see
 [Rust analyzer settings](#rust-analyzer-settings).
 
 Add these settings to the workspace `.vscode/settings.json`:

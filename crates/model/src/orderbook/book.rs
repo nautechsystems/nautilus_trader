@@ -252,81 +252,55 @@ impl OrderBook {
             return None;
         }
 
-        let mut removed_levels = Vec::new();
+        let clear_bids = side != Some(OrderSide::Sell);
+        let clear_asks = side != Some(OrderSide::Buy);
 
-        let (clear_bids, clear_asks) = match side {
-            Some(OrderSide::Buy) => (true, false),
-            Some(OrderSide::Sell) => (false, true),
-            None => (true, true),
-        };
+        let stale_bids: Vec<BookPrice> = self
+            .bids
+            .levels
+            .keys()
+            .copied()
+            .take_while(|price| clear_bids && price.value >= best_ask)
+            .collect();
+        let stale_asks: Vec<BookPrice> = self
+            .asks
+            .levels
+            .keys()
+            .copied()
+            .take_while(|price| clear_asks && price.value <= best_bid)
+            .collect();
 
-        // Collect prices to remove for asks (prices <= best_bid)
-        let mut ask_prices_to_remove = Vec::new();
+        let bid_count = stale_bids.len();
+        let ask_count = stale_asks.len();
 
-        if clear_asks {
-            for bp in self.asks.levels.keys() {
-                if bp.value <= best_bid {
-                    ask_prices_to_remove.push(*bp);
-                } else {
-                    break;
-                }
-            }
-        }
-
-        // Collect prices to remove for bids (prices >= best_ask)
-        let mut bid_prices_to_remove = Vec::new();
-
-        if clear_bids {
-            for bp in self.bids.levels.keys() {
-                if bp.value >= best_ask {
-                    bid_prices_to_remove.push(*bp);
-                } else {
-                    break;
-                }
-            }
-        }
-
-        if ask_prices_to_remove.is_empty() && bid_prices_to_remove.is_empty() {
-            return None;
-        }
-
-        let bid_count = bid_prices_to_remove.len();
-        let ask_count = ask_prices_to_remove.len();
-
-        // Remove and collect bid levels
-        for price in bid_prices_to_remove {
-            if let Some(level) = self.bids.remove_level(price) {
-                removed_levels.push(level);
-            }
-        }
-
-        // Remove and collect ask levels
-        for price in ask_prices_to_remove {
-            if let Some(level) = self.asks.remove_level(price) {
-                removed_levels.push(level);
-            }
-        }
+        let mut removed_levels = Vec::with_capacity(bid_count + ask_count);
+        removed_levels.extend(
+            stale_bids
+                .into_iter()
+                .filter_map(|price| self.bids.remove_level(price)),
+        );
+        removed_levels.extend(
+            stale_asks
+                .into_iter()
+                .filter_map(|price| self.asks.remove_level(price)),
+        );
 
         self.increment(self.sequence, self.ts_last, 0);
 
-        if removed_levels.is_empty() {
-            None
-        } else {
-            let total_orders: usize = removed_levels.iter().map(|level| level.orders.len()).sum();
+        let total_orders: usize = removed_levels.iter().map(|level| level.orders.len()).sum();
 
-            log::warn!(
-                "Removed {} stale/crossed levels (instrument_id={}, bid_levels={}, ask_levels={}, total_orders={}), book was crossed with best_bid={} > best_ask={}",
-                removed_levels.len(),
-                self.instrument_id,
-                bid_count,
-                ask_count,
-                total_orders,
-                best_bid,
-                best_ask
-            );
+        log::warn!(
+            "Removed {} stale/crossed levels (instrument_id={}, bid_levels={}, ask_levels={}, total_orders={}), book was crossed with best_bid={} > best_ask={}",
+            removed_levels.len(),
+            self.instrument_id,
+            bid_count,
+            ask_count,
+            total_orders,
+            best_bid,
+            best_ask
+        );
 
-            Some(removed_levels)
-        }
+        Some(removed_levels)
     }
 
     /// Applies a single order book delta operation.
@@ -841,10 +815,7 @@ impl OrderBook {
         accepted_buffer_ns: Option<u64>,
         now: Option<u64>,
     ) -> IndexMap<Decimal, Decimal> {
-        let mut public_map = self
-            .bids(depth)
-            .map(|level| (level.price.value.as_decimal(), level.size_decimal()))
-            .collect::<IndexMap<Decimal, Decimal>>();
+        let mut public_map = self.bids_as_map(depth);
 
         if let Some(own_book) = own_book {
             filter_quantities(
@@ -875,10 +846,7 @@ impl OrderBook {
         accepted_buffer_ns: Option<u64>,
         now: Option<u64>,
     ) -> IndexMap<Decimal, Decimal> {
-        let mut public_map = self
-            .asks(depth)
-            .map(|level| (level.price.value.as_decimal(), level.size_decimal()))
-            .collect::<IndexMap<Decimal, Decimal>>();
+        let mut public_map = self.asks_as_map(depth);
 
         if let Some(own_book) = own_book {
             filter_quantities(
@@ -1161,23 +1129,13 @@ impl OrderBook {
     /// Calculates the average price to fill the specified quantity.
     #[must_use]
     pub fn get_avg_px_for_quantity(&self, qty: Quantity, order_side: OrderSide) -> f64 {
-        let levels = match order_side {
-            OrderSide::Buy => &self.asks.levels,
-            OrderSide::Sell => &self.bids.levels,
-        };
-
-        analysis::get_avg_px_for_quantity(qty, levels)
+        analysis::get_avg_px_for_quantity(qty, &self.opposite_ladder(order_side).levels)
     }
 
     /// Calculates the worst (last-touched) price to fill the specified quantity.
     #[must_use]
     pub fn get_worst_px_for_quantity(&self, qty: Quantity, order_side: OrderSide) -> Option<Price> {
-        let levels = match order_side {
-            OrderSide::Buy => &self.asks.levels,
-            OrderSide::Sell => &self.bids.levels,
-        };
-
-        analysis::get_worst_px_for_quantity(qty, levels)
+        analysis::get_worst_px_for_quantity(qty, &self.opposite_ladder(order_side).levels)
     }
 
     /// Calculates average price and quantity for target exposure.
@@ -1189,12 +1147,10 @@ impl OrderBook {
         target_exposure: Quantity,
         order_side: OrderSide,
     ) -> (f64, f64, f64) {
-        let levels = match order_side {
-            OrderSide::Buy => &self.asks.levels,
-            OrderSide::Sell => &self.bids.levels,
-        };
-
-        analysis::get_avg_px_qty_for_exposure(target_exposure, levels)
+        analysis::get_avg_px_qty_for_exposure(
+            target_exposure,
+            &self.opposite_ladder(order_side).levels,
+        )
     }
 
     /// Returns the cumulative quantity available at or better than the specified price.
@@ -1203,12 +1159,11 @@ impl OrderBook {
     /// For a SELL order, sums bid levels at or above the price.
     #[must_use]
     pub fn get_quantity_for_price(&self, price: Price, order_side: OrderSide) -> f64 {
-        let levels = match order_side {
-            OrderSide::Buy => &self.asks.levels,
-            OrderSide::Sell => &self.bids.levels,
-        };
-
-        analysis::get_quantity_for_price(price, order_side, levels)
+        analysis::get_quantity_for_price(
+            price,
+            order_side,
+            &self.opposite_ladder(order_side).levels,
+        )
     }
 
     /// Returns the quantity at a specific price level only, or 0 if no level exists.
@@ -1250,15 +1205,10 @@ impl OrderBook {
     ) -> CorrectnessResult<Quantity> {
         check_fixed_precision(size_precision)?;
 
-        // For a BUY order, we look in asks (sell side); for SELL order, we look in bids (buy side)
         // BookPrice keys use the side of orders IN the book, not the incoming order side
-        let (levels, book_side) = match order_side {
-            OrderSide::Buy => (&self.asks.levels, OrderSide::Sell),
-            OrderSide::Sell => (&self.bids.levels, OrderSide::Buy),
-        };
-
-        let book_price = BookPrice::new(price, book_side);
-        match levels.get(&book_price) {
+        let ladder = self.opposite_ladder(order_side);
+        let book_price = BookPrice::new(price, ladder.side);
+        match ladder.levels.get(&book_price) {
             Some(level) => level.size_at_precision(size_precision),
             None => Quantity::from_raw_checked(0, size_precision),
         }
@@ -1270,14 +1220,11 @@ impl OrderBook {
     /// order this reads the asks (sell side), for a SELL order the bids.
     #[must_use]
     pub fn get_orders_at_level(&self, price: Price, order_side: OrderSide) -> Vec<BookOrder> {
-        let (levels, book_side) = match order_side {
-            OrderSide::Buy => (&self.asks.levels, OrderSide::Sell),
-            OrderSide::Sell => (&self.bids.levels, OrderSide::Buy),
-        };
+        let ladder = self.opposite_ladder(order_side);
+        let book_price = BookPrice::new(price, ladder.side);
 
-        let book_price = BookPrice::new(price, book_side);
-
-        levels
+        ladder
+            .levels
             .get(&book_price)
             .map_or_else(Vec::new, BookLevel::get_orders)
     }
@@ -1289,10 +1236,8 @@ impl OrderBook {
     /// Panics if `order.side` is `None`.
     #[must_use]
     pub fn simulate_fills(&self, order: &BookOrder) -> Vec<(Price, Quantity)> {
-        match order.side.expect("BookOrder side must be Buy or Sell") {
-            OrderSide::Buy => self.asks.simulate_fills(order),
-            OrderSide::Sell => self.bids.simulate_fills(order),
-        }
+        let order_side = order.side.expect("BookOrder side must be Buy or Sell");
+        self.opposite_ladder(order_side).simulate_fills(order)
     }
 
     /// Returns all price levels crossed by an order at the given price and side.
@@ -1333,12 +1278,20 @@ impl OrderBook {
         price: Price,
         size_precision: u8,
     ) -> CorrectnessResult<Vec<(Price, Quantity)>> {
-        let levels = match order_side {
-            OrderSide::Buy => &self.asks.levels,
-            OrderSide::Sell => &self.bids.levels,
-        };
+        analysis::get_levels_for_price_checked(
+            price,
+            order_side,
+            &self.opposite_ladder(order_side).levels,
+            size_precision,
+        )
+    }
 
-        analysis::get_levels_for_price_checked(price, order_side, levels, size_precision)
+    // Incoming orders execute against resting orders on the other side
+    fn opposite_ladder(&self, order_side: OrderSide) -> &BookLadder {
+        match order_side {
+            OrderSide::Buy => &self.asks,
+            OrderSide::Sell => &self.bids,
+        }
     }
 
     /// Return a formatted string representation of the order book.
@@ -1431,8 +1384,8 @@ impl OrderBook {
             OrderSide::Sell as u64,
         );
 
-        self.update_book_bid(bid);
-        self.update_book_ask(ask);
+        self.bids.replace_l1(bid);
+        self.asks.replace_l1(ask);
 
         self.increment(self.sequence.saturating_add(1), quote.ts_event, 0);
 
@@ -1499,20 +1452,12 @@ impl OrderBook {
         let bid = BookOrder::new(OrderSide::Buy, price, size, OrderSide::Buy as u64);
         let ask = BookOrder::new(OrderSide::Sell, price, size, OrderSide::Sell as u64);
 
-        self.update_book_bid(bid);
-        self.update_book_ask(ask);
+        self.bids.replace_l1(bid);
+        self.asks.replace_l1(ask);
 
         self.increment(self.sequence.saturating_add(1), ts_event, 0);
 
         Ok(())
-    }
-
-    fn update_book_bid(&mut self, order: BookOrder) {
-        self.bids.replace_l1(order);
-    }
-
-    fn update_book_ask(&mut self, order: BookOrder) {
-        self.asks.replace_l1(order);
     }
 
     /// Replays `deltas` through a fresh book of the given type and returns

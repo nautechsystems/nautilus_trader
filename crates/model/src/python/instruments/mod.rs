@@ -22,6 +22,7 @@ use std::{
 
 use jiff::Timestamp;
 use nautilus_core::{
+    Params,
     correctness::check_in_range_inclusive_usize,
     python::{
         IntoPyObjectNautilusExt, serialization::from_dict_pyo3, to_pyruntime_err, to_pyvalue_err,
@@ -29,7 +30,7 @@ use nautilus_core::{
 };
 use pyo3::{
     IntoPyObjectExt, Py, PyAny, PyResult, Python,
-    types::{PyAnyMethods, PyDict, PyDictMethods},
+    types::{PyAnyMethods, PyDict, PyDictMethods, PyModule},
 };
 use rust_decimal::Decimal;
 use serde::de::DeserializeOwned;
@@ -167,6 +168,21 @@ fn instrument_dict_with_tick_scheme_alias(
     Ok(dict.unbind())
 }
 
+pub(crate) fn info_to_pydict(py: Python<'_>, info: Option<&Params>) -> PyResult<Py<PyDict>> {
+    let dict = PyDict::new(py);
+
+    if let Some(info) = info {
+        // `Params::to_pydict` rejects integers above 64 bits, which `json.loads` accepts
+        for (key, value) in info {
+            let json = serde_json::to_string(value).map_err(to_pyvalue_err)?;
+            let value = PyModule::import(py, "json")?.call_method1("loads", (json,))?;
+            dict.set_item(key, value)?;
+        }
+    }
+
+    Ok(dict.unbind())
+}
+
 macro_rules! impl_instrument_common_pymethods {
     ($type:ty) => {
         #[pyo3_stub_gen::derive::gen_stub_pymethods]
@@ -216,6 +232,8 @@ macro_rules! impl_instrument_common_pymethods {
 
             /// Returns prices up to `num_ticks` bid ticks away from value.
             ///
+            /// Omits out-of-range ticks and scheme ticks that the price precision cannot represent.
+            ///
             /// `num_ticks` must be in the range `[0, 100_000]`.
             ///
             /// # Errors
@@ -237,6 +255,8 @@ macro_rules! impl_instrument_common_pymethods {
             }
 
             /// Returns prices up to `num_ticks` ask ticks away from value.
+            ///
+            /// Omits out-of-range ticks and scheme ticks that the price precision cannot represent.
             ///
             /// `num_ticks` must be in the range `[0, 100_000]`.
             ///

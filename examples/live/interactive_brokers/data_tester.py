@@ -34,6 +34,7 @@ from nautilus_trader.model import BarType
 from nautilus_trader.model import ClientId
 from nautilus_trader.model import InstrumentId
 from nautilus_trader.model import TraderId
+from nautilus_trader.testkit import DataTester
 from nautilus_trader.testkit import DataTesterConfig
 
 
@@ -69,22 +70,23 @@ def main() -> None:
         )
         .build()
     )
-    node.add_builtin_actor(
-        "DataTester",
-        DataTesterConfig(
-            client_id=ClientId.from_str(IB),
-            instrument_ids=[INSTRUMENT_ID],
-            bar_types=[BAR_TYPE],
-            subscribe_book_deltas=True,
-            subscribe_quotes=True,
-            subscribe_trades=True,
-            subscribe_bars=True,
-            request_instruments=True,
-            request_quotes=True,
-            request_trades=True,
-            request_bars=True,
-            manage_book=True,
-            log_data=True,
+    node.add_actor(
+        DataTester(
+            DataTesterConfig(
+                client_id=ClientId.from_str(IB),
+                instrument_ids=[INSTRUMENT_ID],
+                bar_types=[BAR_TYPE],
+                subscribe_book_deltas=True,
+                subscribe_quotes=True,
+                subscribe_trades=True,
+                subscribe_bars=True,
+                request_instruments=True,
+                request_quotes=True,
+                request_trades=True,
+                request_bars=True,
+                manage_book=True,
+                log_data=True,
+            ),
         ),
     )
 

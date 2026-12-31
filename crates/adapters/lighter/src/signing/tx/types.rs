@@ -88,20 +88,7 @@ impl L2TxAttributes {
     /// the body hash when this returns true, matching upstream `IsEmpty`.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.integrator_account_index == 0
-            && self.integrator_taker_fee == 0
-            && self.integrator_maker_fee == 0
-            && self.skip_nonce == 0
-            && self
-                .cancel_all_market_index
-                .is_none_or(|v| v == NIL_MARKET_INDEX)
-            && self
-                .self_trade_behavior_mode
-                .is_none_or(|v| v == LighterSelfTradeBehaviorMode::default())
-            && self
-                .self_trade_equality_mode
-                .is_none_or(|v| v == LighterSelfTradeEqualityMode::default())
-            && self.order_version.unwrap_or_default() == 0
+        self.non_nil_pairs().next().is_none()
     }
 
     /// Checks attribute count, ranges, and allowed combinations.
@@ -115,14 +102,7 @@ impl L2TxAttributes {
     /// - Non-default self-trade modes combine with non-zero integrator fees.
     /// - Reduce behavior combines with master-account equality.
     pub fn validate(&self) -> anyhow::Result<()> {
-        let count = usize::from(self.integrator_account_index != 0)
-            + usize::from(self.integrator_taker_fee != 0)
-            + usize::from(self.integrator_maker_fee != 0)
-            + usize::from(self.skip_nonce != 0)
-            + usize::from(self.cancel_all_market_index.is_some())
-            + usize::from(self.self_trade_behavior_mode.is_some())
-            + usize::from(self.self_trade_equality_mode.is_some())
-            + usize::from(self.order_version.is_some());
+        let count = self.wire_pairs().count();
         anyhow::ensure!(
             count <= NB_ATTRIBUTES_PER_TX,
             "Lighter permits at most {NB_ATTRIBUTES_PER_TX} transaction attributes"
@@ -183,8 +163,15 @@ impl L2TxAttributes {
     /// [`NB_ATTRIBUTES_PER_TX`] entries.
     pub(super) fn normalized_pairs(&self) -> [(u8, u64); NB_ATTRIBUTES_PER_TX] {
         let mut filled = [(0_u8, 0_u64); NB_ATTRIBUTES_PER_TX];
+        for (slot, pair) in filled.iter_mut().zip(self.non_nil_pairs()) {
+            *slot = pair;
+        }
 
-        let pairs = self.wire_pairs().filter(|&(kind, value)| {
+        filled
+    }
+
+    fn non_nil_pairs(&self) -> impl Iterator<Item = (u8, u64)> {
+        self.wire_pairs().filter(|&(kind, value)| {
             let nil = if kind == ATTR_TYPE_CANCEL_ALL_MARKET_INDEX {
                 NIL_MARKET_INDEX as u64
             } else {
@@ -192,13 +179,7 @@ impl L2TxAttributes {
             };
 
             value != nil
-        });
-
-        for (slot, pair) in filled.iter_mut().zip(pairs) {
-            *slot = pair;
-        }
-
-        filled
+        })
     }
 
     pub(super) fn wire_pairs(&self) -> impl Iterator<Item = (u8, u64)> {
@@ -271,17 +252,19 @@ pub struct OrderInfo {
 }
 
 impl OrderInfo {
-    fn append_body_elements(&self, elems: &mut Vec<Fp>) {
-        elems.push(field_from_i64(self.market_index));
-        elems.push(field_from_i64(self.client_order_index));
-        elems.push(field_from_i64(self.base_amount));
-        elems.push(field_from_u32(self.price));
-        elems.push(field_from_u8(u8::from(self.is_ask)));
-        elems.push(field_from_u8(self.order_type));
-        elems.push(field_from_u8(self.time_in_force));
-        elems.push(field_from_u8(u8::from(self.reduce_only)));
-        elems.push(field_from_u32(self.trigger_price));
-        elems.push(field_from_i64(self.order_expiry));
+    fn body_elements(&self) -> [Fp; 10] {
+        [
+            field_from_i64(self.market_index),
+            field_from_i64(self.client_order_index),
+            field_from_i64(self.base_amount),
+            field_from_u32(self.price),
+            field_from_u8(u8::from(self.is_ask)),
+            field_from_u8(self.order_type),
+            field_from_u8(self.time_in_force),
+            field_from_u8(u8::from(self.reduce_only)),
+            field_from_u32(self.trigger_price),
+            field_from_i64(self.order_expiry),
+        ]
     }
 }
 
@@ -375,7 +358,8 @@ impl LighterTx for CreateOrderTxInfo {
     }
 
     fn push_body_elements(&self, elems: &mut Vec<Fp>) {
-        self.order.append_body_elements(elems);
+        let body = self.order.body_elements();
+        elems.extend_from_slice(&body);
     }
 }
 
@@ -413,8 +397,7 @@ impl LighterTx for CreateGroupedOrdersTxInfo {
         let mut aggregate = [Fp::ZERO; HASH_OUT];
 
         for (index, order) in self.orders.iter().enumerate() {
-            let mut body = Vec::with_capacity(10);
-            order.append_body_elements(&mut body);
+            let body = order.body_elements();
             let digest = hash_no_pad(&body);
             aggregate = if index == 0 {
                 digest

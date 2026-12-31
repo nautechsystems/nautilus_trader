@@ -405,7 +405,7 @@ def test_account_reconstruction_preserves_missing_field_error(
     ("field", "value"),
     [
         ("account_type", None),
-        ("base_currency", None),
+        ("base_currency", []),
         ("balances", None),
         ("margins", None),
         ("reported", None),

@@ -31,6 +31,7 @@ use nautilus_model::{
         Data, FundingRateUpdate, InstrumentStatus, OrderBookDeltas, greeks::OptionGreekValues,
         option_chain::OptionGreeks,
     },
+    enums::MarketStatusAction,
     events::{
         AccountState, OrderAccepted, OrderCancelDenied, OrderCancelRejected, OrderCanceled,
         OrderExpired, OrderFilled, OrderModifyDenied, OrderModifyRejected, OrderRejected,
@@ -430,6 +431,58 @@ pub struct DeribitInstrumentStateMsg {
     pub timestamp: u64,
 }
 
+#[derive(Debug, Deserialize)]
+pub(super) struct DeribitInstrumentLifecycleMsg {
+    pub(super) instrument_name: Ustr,
+    pub(super) state: DeribitInstrumentLifecycleState,
+    pub(super) timestamp: i64,
+}
+
+#[derive(Debug, strum::Display, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub(super) enum DeribitInstrumentLifecycleState {
+    Open,
+    Settlement,
+    Delivered,
+    Inactive,
+    Locked,
+    Halted,
+    Archivized,
+    Created,
+    Started,
+    Settled,
+    Closed,
+    Terminated,
+    #[serde(other)]
+    Unknown,
+}
+
+impl TryFrom<DeribitInstrumentLifecycleState> for MarketStatusAction {
+    type Error = DeribitInstrumentLifecycleState;
+
+    fn try_from(state: DeribitInstrumentLifecycleState) -> Result<Self, Self::Error> {
+        Ok(match state {
+            DeribitInstrumentLifecycleState::Open => Self::Trading,
+            DeribitInstrumentLifecycleState::Settlement => Self::Pause,
+            DeribitInstrumentLifecycleState::Delivered => Self::Close,
+            DeribitInstrumentLifecycleState::Inactive => Self::Suspend,
+            DeribitInstrumentLifecycleState::Locked | DeribitInstrumentLifecycleState::Halted => {
+                Self::Halt
+            }
+            DeribitInstrumentLifecycleState::Archivized => Self::NotAvailableForTrading,
+            DeribitInstrumentLifecycleState::Created => DeribitInstrumentState::Created.into(),
+            DeribitInstrumentLifecycleState::Started => DeribitInstrumentState::Started.into(),
+            DeribitInstrumentLifecycleState::Settled => DeribitInstrumentState::Settled.into(),
+            DeribitInstrumentLifecycleState::Closed => DeribitInstrumentState::Closed.into(),
+            DeribitInstrumentLifecycleState::Terminated => {
+                DeribitInstrumentState::Terminated.into()
+            }
+            DeribitInstrumentLifecycleState::Unknown => return Err(state),
+        })
+    }
+}
+
 /// Deribit perpetual interest rate message.
 ///
 /// Sent via the `perpetual.{instrument_name}.{interval}` channel.
@@ -647,6 +700,14 @@ pub struct DeribitOrderResponse {
     pub trades: Vec<DeribitUserTradeMsg>,
 }
 
+// Keeps the trades raw, so that an unreadable trade does not hide the order result
+#[derive(Debug, Deserialize)]
+pub(super) struct DeribitSubmitReply<'a> {
+    pub order: DeribitOrderMsg,
+    #[serde(borrow)]
+    pub trades: Option<&'a RawValue>,
+}
+
 /// Order message structure from Deribit.
 ///
 /// Received from order responses and user.orders subscription.
@@ -805,21 +866,61 @@ pub struct DeribitUserTradeMsg {
     pub profit_loss: Option<Decimal>,
 }
 
+// HTTP history and edit replies decode the same trade with different field requirements
+#[derive(Debug, Deserialize)]
+#[serde(remote = "DeribitUserTradeMsg")]
+pub(super) struct DeribitUserTradeNotification {
+    trade_id: String,
+    order_id: String,
+    instrument_name: Ustr,
+    direction: String,
+    #[serde(deserialize_with = "deserialize_decimal_token_borrowed")]
+    price: Decimal,
+    #[serde(deserialize_with = "deserialize_decimal_token_borrowed")]
+    amount: Decimal,
+    #[serde(deserialize_with = "deserialize_decimal_token_borrowed")]
+    fee: Decimal,
+    fee_currency: String,
+    timestamp: u64,
+    trade_seq: u64,
+    #[serde(default)]
+    liquidity: String,
+    #[serde(default)]
+    order_type: String,
+    #[serde(deserialize_with = "deserialize_decimal_token_or_zero_borrowed")]
+    index_price: Decimal,
+    #[serde(deserialize_with = "deserialize_decimal_token_or_zero_borrowed")]
+    mark_price: Decimal,
+    tick_direction: i8,
+    state: String,
+    label: Option<String>,
+    #[serde(default)]
+    reduce_only: bool,
+    #[serde(default)]
+    post_only: bool,
+    liquidation: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_decimal_token_borrowed"
+    )]
+    profit_loss: Option<Decimal>,
+}
+
 /// Portfolio/margin message from user.portfolio subscription.
 #[derive(Clone, Debug, Deserialize)]
 pub struct DeribitPortfolioMsg {
     /// Currency code (e.g., "BTC", "ETH", "USDC", "USDT").
     pub currency: String,
-    /// Account equity (balance + unrealized PnL). Used for zero-balance filtering.
+    /// Account equity in this currency. Supplies `AccountBalance.total` in cross-collateral mode.
     #[serde(deserialize_with = "deserialize_decimal_token_borrowed")]
     pub equity: Decimal,
-    /// Account balance. Used for zero-balance filtering.
+    /// Cash balance in this currency, excluding open futures PnL and options mark value.
     #[serde(deserialize_with = "deserialize_decimal_token_borrowed")]
     pub balance: Decimal,
-    /// Available funds for trading. Maps to AccountBalance.free.
+    /// Funds available for trading. Supplies `AccountBalance.free` in segregated mode.
     #[serde(deserialize_with = "deserialize_decimal_token_borrowed")]
     pub available_funds: Decimal,
-    /// Margin balance. Maps to AccountBalance.total.
+    /// Margin balance. Supplies `AccountBalance.total` in segregated mode.
     #[serde(deserialize_with = "deserialize_decimal_token_borrowed")]
     pub margin_balance: Decimal,
     /// Initial margin requirement. Maps to MarginBalance.initial.
@@ -834,7 +935,7 @@ pub struct DeribitPortfolioMsg {
     /// Whether cross-collateral is enabled for this currency
     #[serde(default)]
     pub cross_collateral_enabled: Option<bool>,
-    /// Available withdrawal funds (per-currency withdrawable amount)
+    /// Withdrawable funds. Supplies `AccountBalance.free` in cross-collateral mode.
     #[serde(
         default,
         deserialize_with = "deserialize_optional_decimal_token_borrowed"
@@ -1028,6 +1129,40 @@ mod tests {
     use super::*;
 
     #[rstest]
+    fn test_user_trade_notification_preserves_exact_trade_fields() {
+        let message = include_str!("../../test_data/ws_user_trades_exact.json");
+        let notification: DeribitSubscriptionNotification<Vec<Box<RawValue>>> =
+            serde_json::from_str(message).unwrap();
+
+        for row in notification.params.data {
+            let expected: DeribitUserTradeMsg = serde_json::from_str(row.get()).unwrap();
+            let trade = DeribitUserTradeNotification::deserialize(row.as_ref()).unwrap();
+
+            assert_eq!(trade.trade_id, expected.trade_id);
+            assert_eq!(trade.order_id, expected.order_id);
+            assert_eq!(trade.instrument_name, expected.instrument_name);
+            assert_eq!(trade.direction, expected.direction);
+            assert_eq!(trade.price, expected.price);
+            assert_eq!(trade.amount, expected.amount);
+            assert_eq!(trade.fee, expected.fee);
+            assert_eq!(trade.fee_currency, expected.fee_currency);
+            assert_eq!(trade.timestamp, expected.timestamp);
+            assert_eq!(trade.trade_seq, expected.trade_seq);
+            assert_eq!(trade.liquidity, expected.liquidity);
+            assert_eq!(trade.order_type, expected.order_type);
+            assert_eq!(trade.index_price, expected.index_price);
+            assert_eq!(trade.mark_price, expected.mark_price);
+            assert_eq!(trade.tick_direction, expected.tick_direction);
+            assert_eq!(trade.state, expected.state);
+            assert_eq!(trade.label, expected.label);
+            assert_eq!(trade.reduce_only, expected.reduce_only);
+            assert_eq!(trade.post_only, expected.post_only);
+            assert_eq!(trade.liquidation, expected.liquidation);
+            assert_eq!(trade.profit_loss, expected.profit_loss);
+        }
+    }
+
+    #[rstest]
     #[case(f64::NAN)]
     #[case(f64::INFINITY)]
     #[case(f64::NEG_INFINITY)]
@@ -1087,7 +1222,6 @@ mod tests {
         let response: serde_json::Value =
             serde_json::from_str(include_str!("../../test_data/ws_portfolio.json")).unwrap();
         let mut data = response["params"]["data"].clone();
-
         if let Some(equity) = equity {
             data["equity"] = serde_json::json!(equity);
         }
@@ -1131,6 +1265,7 @@ mod tests {
             data: SecretString::from("data-value"),
             scope: Some("session:test".to_string()),
         };
+
         let refresh = DeribitRefreshTokenParams {
             grant_type: "refresh_token".to_string(),
             refresh_token: SecretString::from("refresh-token-value"),
@@ -1174,6 +1309,7 @@ mod tests {
             token_type: "bearer".to_string(),
             enabled_features: vec!["feature".to_string()],
         };
+
         let formatted = format!("{result:?}");
 
         assert_eq!(formatted.matches(REDACTED).count(), 2);

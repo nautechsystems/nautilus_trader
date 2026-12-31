@@ -47,8 +47,9 @@ use nautilus_common::{
 };
 use nautilus_core::{
     AtomicMap, Params,
-    datetime::datetime_to_unix_nanos,
+    datetime::{datetime_to_unix_nanos, try_datetime_to_unix_nanos},
     nanos::UnixNanos,
+    string::secret::SecretString,
     time::{AtomicTime, get_atomic_clock_realtime},
 };
 use nautilus_live::{
@@ -80,20 +81,25 @@ use crate::{
         sync::{BookSyncTracker, DepthSequencing, DepthSnapshot, DepthUpdate},
     },
     common::{
-        bar::{binance_bar_data_type, binance_bars_to_custom_data, parse_binance_bar_type},
+        bar::{
+            binance_bar_data_type, binance_bars_to_custom_data, parse_binance_bar_type,
+            validate_kline_limit,
+        },
         consts::{
-            BINANCE_PARTIAL_BOOK_DEPTH,
+            BINANCE_PARTIAL_BOOK_DEPTH, BINANCE_SPOT_DEPTH_DEFAULT, BINANCE_SPOT_KLINE_LIMIT_MAX,
             BINANCE_SPOT_REQUEST_WEIGHT_PER_MINUTE as SNAPSHOT_WEIGHT_PER_MINUTE,
             BINANCE_SPOT_SBE_WS_DEMO_URL, BINANCE_SPOT_SBE_WS_TESTNET_URL, BINANCE_SPOT_SBE_WS_URL,
-            BINANCE_VENUE, BINANCE_WS_HEARTBEAT_SECS,
+            BINANCE_TRADE_LIMIT_MAX, BINANCE_VENUE, BINANCE_WS_HEARTBEAT_SECS,
         },
-        credential::resolve_credentials,
+        credential::{resolve_data_credentials, resolve_spot_sbe_credentials},
         enums::{BinanceEnvironment, BinanceProductType},
         http_weights::depth_weight_spot as depth_request_weight,
+        instruments::spawn_instrument_request,
         parse::{
             bar_spec_to_binance_interval, parse_micros_or_init, parse_millis_or_init,
             quote_to_l1_deltas,
         },
+        requests::spawn_request,
         status::{InstrumentStatusCache, publish_refreshed_instruments},
         urls::{get_http_base_url_with_us, get_ws_base_url_with_us},
         websocket::{chain_command, send_book_snapshot},
@@ -127,7 +133,7 @@ use crate::{
 
 const BOOK_DEPTHS_JSON: [usize; 3] = [5, 10, 20];
 
-// Venue maximum, so seeded books are as deep as REST allows, at the top request weight of 250
+// Recovery uses the 250-weight tier to seed books
 const SNAPSHOT_DEPTH: u32 = 5000;
 
 /// Binance Spot data client for SBE market data.
@@ -164,9 +170,19 @@ impl BinanceSpotDataClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if the client fails to initialize.
+    /// Returns an error if:
+    /// - The configuration is invalid.
+    /// - The configured product differs from [`BinanceProductType::Spot`].
+    /// - A configured API key or secret is blank, or SBE reads a blank environment value.
+    /// - The HTTP or SBE WebSocket client fails to initialize.
     pub fn new(client_id: ClientId, config: BinanceDataClientConfig) -> anyhow::Result<Self> {
         config.validate()?;
+        let product_type = config.product_type;
+        anyhow::ensure!(
+            product_type == BinanceProductType::Spot,
+            "BinanceSpotDataClient requires Spot product type, was {product_type:?}"
+        );
+
         let clock = get_atomic_clock_realtime();
         let spot_market_data_mode = config.spot_market_data_mode;
         let base_url_http = config.base_url_http.clone().or_else(|| {
@@ -174,14 +190,15 @@ impl BinanceSpotDataClient {
                 get_http_base_url_with_us(config.product_type, config.environment, true).to_string()
             })
         });
-        let api_key = config
-            .api_key
-            .as_ref()
-            .map(|value| value.expose_secret().to_owned());
-        let api_secret = config
-            .api_secret
-            .as_ref()
-            .map(|value| value.expose_secret().to_owned());
+
+        let (api_key, api_secret) = resolve_data_credentials(&config)?;
+
+        let sbe_credentials = if spot_market_data_mode == BinanceSpotMarketDataMode::Sbe {
+            resolve_spot_sbe_credentials(&config)?
+        } else {
+            None
+        };
+
         let proxy_url = config
             .proxy_url
             .as_ref()
@@ -190,48 +207,48 @@ impl BinanceSpotDataClient {
         let http_client = BinanceSpotHttpClient::new_with_json_responses(
             config.environment,
             clock,
-            api_key.clone(),
-            api_secret.clone(),
+            api_key,
+            api_secret,
             base_url_http,
             Some(config.recv_window_ms),
             None, // timeout_secs
             proxy_url.clone(),
             config.us,
         )?
+        .with_us_depth_limit(config.us)
         .with_retry_config(config.retry_config());
 
-        let creds = if spot_market_data_mode == BinanceSpotMarketDataMode::Sbe {
-            resolve_credentials(api_key, api_secret, config.environment, config.product_type)
-                .inspect_err(|e| {
-                    log::warn!(
-                        "Failed to resolve Binance API credentials ({e}). \
-                     Spot SBE WebSocket streams require an Ed25519 API key. \
-                     Set the appropriate env vars for your environment, \
-                     or provide api_key/api_secret in the data client config"
-                    );
-                })
-                .ok()
-        } else {
-            None
-        };
-
         let socket_factory = SocketControlFactory::new(client_id, Some(*BINANCE_VENUE));
+
         let ws_client = match spot_market_data_mode {
             // SBE streams require Ed25519 authentication
-            BinanceSpotMarketDataMode::Sbe => SpotWsClient::Sbe(
-                BinanceSpotWebSocketClient::new(
-                    Some(resolve_spot_sbe_ws_url(
-                        config.base_url_ws.clone(),
-                        config.environment,
-                    )),
-                    creds.as_ref().map(|(k, _)| k.clone()),
-                    creds.as_ref().map(|(_, s)| s.clone()),
-                    Some(BINANCE_WS_HEARTBEAT_SECS),
-                    config.transport_backend,
-                )?
-                .with_proxy(proxy_url)
-                .with_socket_control(socket_factory, "binance-spot-sbe-data-streams"),
-            ),
+            BinanceSpotMarketDataMode::Sbe => {
+                if sbe_credentials.is_none() {
+                    log::warn!(
+                        "Binance Spot SBE WebSocket streams require an Ed25519 API key. \
+                         Set the appropriate env vars for your environment, \
+                         or provide api_key/api_secret in the data client config"
+                    );
+                }
+
+                let (api_key, api_secret) = sbe_credentials.unzip();
+                let api_key = api_key.map(SecretString::into_inner);
+                let api_secret = api_secret.map(SecretString::into_inner);
+                SpotWsClient::Sbe(
+                    BinanceSpotWebSocketClient::new(
+                        Some(resolve_spot_sbe_ws_url(
+                            config.base_url_ws.clone(),
+                            config.environment,
+                        )),
+                        api_key,
+                        api_secret,
+                        Some(BINANCE_WS_HEARTBEAT_SECS),
+                        config.transport_backend,
+                    )?
+                    .with_proxy(proxy_url)
+                    .with_socket_control(socket_factory, "binance-spot-sbe-data-streams"),
+                )
+            }
             BinanceSpotMarketDataMode::Json => SpotWsClient::JsonPublic(
                 BinanceSpotPublicJsonWebSocketClient::new(
                     Some(resolve_spot_json_ws_url(
@@ -330,15 +347,6 @@ impl BinanceSpotDataClient {
 
         if let Err(e) = self.command_tasks.spawn(future) {
             log::warn!("Skipping Binance Spot {context} after shutdown began: {e}");
-        }
-    }
-
-    fn spawn_command<F>(&self, future: F)
-    where
-        F: std::future::Future<Output = ()> + Send + 'static,
-    {
-        if let Err(e) = self.command_tasks.spawn(future) {
-            log::warn!("Skipping Binance Spot data command after shutdown began: {e}");
         }
     }
 
@@ -1660,7 +1668,6 @@ impl DataClient for BinanceSpotDataClient {
         let http = self.http_client.clone();
         let ws = self.ws_client.clone();
         let sender = self.data_sender.clone();
-        let instrument_update_lock = self.instrument_update_lock.clone();
         let instrument_publish_lock = self.instrument_publish_lock.clone();
         let cancel = self.command_tasks.cancellation_token();
         let instruments_cache = self.instruments.clone();
@@ -1677,162 +1684,115 @@ impl DataClient for BinanceSpotDataClient {
         let start_nanos = datetime_to_unix_nanos(start);
         let end_nanos = datetime_to_unix_nanos(end);
 
-        self.spawn_command(async move {
-            let Some(_update_guard) = cancel
-                .run_until_cancelled(instrument_update_lock.lock())
-                .await
-            else {
-                return;
-            };
-
-            let Some(result) = cancel
-                .run_until_cancelled(Box::pin(http.request_instruments_in_generation(
+        spawn_instrument_request(
+            &self.command_tasks,
+            sender.clone(),
+            request_id,
+            self.instrument_update_lock.clone(),
+            self.instrument_publish_lock.clone(),
+            Box::pin(async move {
+                http.request_instruments_in_generation(
                     &provider,
                     us,
                     &instrument_publish_lock,
                     &cancel,
                     publish,
-                )))
+                )
                 .await
-            else {
-                return;
-            };
+                .context("failed to fetch Binance Spot instruments")
+            }),
+            move |instruments| {
+                Self::apply_requested_instruments(
+                    &instruments_cache,
+                    &instruments,
+                    &ws,
+                    &sender,
+                    publish,
+                );
 
-            let _publish_guard = instrument_publish_lock.lock();
-
-            if cancel.is_cancelled() {
-                return;
-            }
-
-            match result {
-                Ok(instruments) => {
-                    Self::apply_requested_instruments(
-                        &instruments_cache,
-                        &instruments,
-                        &ws,
-                        &sender,
-                        publish,
-                    );
-
-                    let response = DataResponse::Instruments(InstrumentsResponse::new(
-                        request_id,
-                        client_id,
-                        venue,
-                        instruments,
-                        start_nanos,
-                        end_nanos,
-                        clock.get_time_ns(),
-                        params,
-                    ));
-
-                    if let Err(e) = sender.send(DataEvent::Response(response)) {
-                        log::error!("Failed to send instruments response: {e}");
-                    }
-                }
-                Err(e) => log::error!("Instruments request failed: {e:?}"),
-            }
-        });
-
-        Ok(())
+                DataResponse::Instruments(InstrumentsResponse::new(
+                    request_id,
+                    client_id,
+                    venue,
+                    instruments,
+                    start_nanos,
+                    end_nanos,
+                    clock.get_time_ns(),
+                    params,
+                ))
+            },
+        )
     }
 
     fn request_instrument(&self, request: RequestInstrument) -> anyhow::Result<()> {
         let instrument_id = request.single_instrument_id()?;
+        anyhow::ensure!(
+            instrument_id.venue == self.venue(),
+            "Binance cannot request instrument {instrument_id} from another venue"
+        );
+        let start_nanos = request.start.map(try_datetime_to_unix_nanos).transpose()?;
+        let end_nanos = request.end.map(try_datetime_to_unix_nanos).transpose()?;
+        let publish = start_nanos.is_none() && end_nanos.is_none();
 
         let http = self.http_client.clone();
+        let fetch_http = http.clone();
         let ws = self.ws_client.clone();
         let sender = self.data_sender.clone();
-        let instrument_update_lock = self.instrument_update_lock.clone();
-        let instrument_publish_lock = self.instrument_publish_lock.clone();
-        let cancel = self.command_tasks.cancellation_token();
         let instruments = self.instruments.clone();
         let request_id = request.request_id;
         let client_id = request.client_id.unwrap_or(self.client_id);
-        let start = request.start;
-        let end = request.end;
-        let publish = start.is_none() && end.is_none();
         let params = request.params;
         let clock = self.clock;
         let provider = self.config.instrument_provider.clone();
         let us = self.config.us;
-        let start_nanos = datetime_to_unix_nanos(start);
-        let end_nanos = datetime_to_unix_nanos(end);
 
-        self.spawn_command(async move {
-            let Some(_update_guard) = cancel
-                .run_until_cancelled(instrument_update_lock.lock())
-                .await
-            else {
-                return;
-            };
-
-            let Some(result) = cancel
-                .run_until_cancelled(Box::pin(http.request_instruments_in_generation(
-                    &provider,
-                    us,
-                    &instrument_publish_lock,
-                    &cancel,
-                    publish,
-                )))
-                .await
-            else {
-                return;
-            };
-
-            let _publish_guard = instrument_publish_lock.lock();
-
-            if cancel.is_cancelled() {
-                return;
-            }
-
-            match result {
-                Ok(all_instruments) => {
-                    Self::apply_requested_instruments(
-                        &instruments,
-                        &all_instruments,
-                        &ws,
-                        &sender,
-                        publish,
-                    );
-
-                    let instrument = all_instruments
-                        .into_iter()
-                        .find(|i| i.id() == instrument_id);
-
-                    if let Some(instrument) = instrument {
-                        let response = DataResponse::Instrument(Box::new(InstrumentResponse::new(
-                            request_id,
-                            client_id,
-                            instrument.id(),
-                            instrument,
-                            start_nanos,
-                            end_nanos,
-                            clock.get_time_ns(),
-                            params,
-                        )));
-
-                        if let Err(e) = sender.send(DataEvent::Response(response)) {
-                            log::error!("Failed to send instrument response: {e}");
-                        }
-                    } else {
-                        log::error!("Instrument not found: {instrument_id}");
-                    }
+        spawn_instrument_request(
+            &self.command_tasks,
+            sender.clone(),
+            request_id,
+            self.instrument_update_lock.clone(),
+            self.instrument_publish_lock.clone(),
+            Box::pin(async move {
+                fetch_http
+                    .fetch_instrument(&provider, us, instrument_id)
+                    .await
+                    .with_context(|| format!("failed to fetch Binance instrument {instrument_id}"))
+            }),
+            move |instrument| {
+                if publish {
+                    http.cache_requested_instrument(&instrument);
                 }
-                Err(e) => log::error!("Instrument request failed: {e:?}"),
-            }
-        });
 
-        Ok(())
+                Self::apply_requested_instruments(
+                    &instruments,
+                    std::slice::from_ref(&instrument),
+                    &ws,
+                    &sender,
+                    publish,
+                );
+
+                DataResponse::Instrument(Box::new(InstrumentResponse::new(
+                    request_id,
+                    client_id,
+                    instrument_id,
+                    instrument,
+                    start_nanos,
+                    end_nanos,
+                    clock.get_time_ns(),
+                    params,
+                )))
+            },
+        )
     }
 
     fn request_data(&self, request: RequestCustomData) -> anyhow::Result<()> {
         if request.data_type.type_name() != "BinanceBar" {
-            log::warn!(
-                "Unsupported custom data request: {}",
+            anyhow::bail!(
+                "Unsupported Binance Spot custom data request: {}",
                 request.data_type.type_name()
             );
-            return Ok(());
         }
+
         let bar_type = parse_binance_bar_type(&request.data_type)?;
         anyhow::ensure!(
             bar_type.aggregation_source() == AggregationSource::External,
@@ -1846,110 +1806,99 @@ impl DataClient for BinanceSpotDataClient {
             bar_type.spec().is_time_aggregated(),
             "historical BinanceBar requests require time aggregation"
         );
+        let limit = validate_kline_limit(request.limit, BINANCE_SPOT_KLINE_LIMIT_MAX)?;
         let http = self.http_client.clone();
-        let sender = self.data_sender.clone();
         let request_id = request.request_id;
         let client_id = request.client_id;
         let data_type = request.data_type;
         let start = request.start;
         let end = request.end;
-        let limit = request.limit.map(|value| value.get() as u32);
         let params = request.params;
         let clock = self.clock;
         let venue = self.venue();
         let start_nanos = datetime_to_unix_nanos(start);
         let end_nanos = datetime_to_unix_nanos(end);
 
-        self.spawn_command(async move {
-            match http.request_binance_bars(bar_type, start, end, limit).await {
-                Ok(bars) => {
-                    let response = DataResponse::Data(CustomDataResponse::new(
-                        request_id,
-                        client_id,
-                        Some(venue),
-                        data_type,
-                        binance_bars_to_custom_data(bar_type, bars),
-                        start_nanos,
-                        end_nanos,
-                        clock.get_time_ns(),
-                        params,
-                    ));
-
-                    if let Err(e) = sender.send(DataEvent::Response(response)) {
-                        log::error!("Failed to send BinanceBar response: {e}");
-                    }
-                }
-                Err(e) => log::error!("BinanceBar request failed for {bar_type}: {e:?}"),
-            }
-        });
-        Ok(())
+        spawn_request(
+            &self.command_tasks,
+            self.data_sender.clone(),
+            request_id,
+            "custom bar request",
+            async move {
+                http.request_bar_batch(bar_type, start, end, limit)
+                    .await
+                    .and_then(|batch| {
+                        let batch =
+                            binance_bars_to_custom_data(bar_type, batch, start_nanos, end_nanos);
+                        batch.into_response(|data| {
+                            DataResponse::Data(CustomDataResponse::new(
+                                request_id,
+                                client_id,
+                                Some(venue),
+                                data_type,
+                                data,
+                                start_nanos,
+                                end_nanos,
+                                clock.get_time_ns(),
+                                params,
+                            ))
+                        })
+                    })
+                    .with_context(|| {
+                        format!("failed to request Binance Spot klines for {bar_type}")
+                    })
+            },
+        )
     }
 
     fn request_trades(&self, request: RequestTrades) -> anyhow::Result<()> {
         let instrument_id = request.single_instrument_id()?;
+        let limit = request.limit.map(|n| n.get());
+        anyhow::ensure!(
+            limit.is_none_or(|value| value <= BINANCE_TRADE_LIMIT_MAX as usize),
+            "Binance Spot trade limit must not exceed {BINANCE_TRADE_LIMIT_MAX}"
+        );
 
+        let limit = limit.map(|value| value as u32);
         let http = self.http_client.clone();
-        let sender = self.data_sender.clone();
-        let limit = request.limit.map(|n| n.get() as u32);
         let request_id = request.request_id;
         let client_id = request.client_id.unwrap_or(self.client_id);
         let params = request.params;
         let clock = self.clock;
-        let start_nanos = datetime_to_unix_nanos(request.start);
-        let end_nanos = datetime_to_unix_nanos(request.end);
         let start = request.start;
         let end = request.end;
-        anyhow::ensure!(
-            limit.is_none_or(|value| value <= 1000),
-            "Binance Spot trade limit must not exceed 1000"
-        );
-
-        self.spawn_command(async move {
-            let result = if start.is_some() || end.is_some() {
-                http.request_agg_trades(instrument_id, start, end, limit)
-                    .await
-            } else {
-                http.request_trades(instrument_id, limit).await
-            };
-
-            match result.context("failed to request trades from Binance") {
-                Ok(trades) => {
-                    let response = DataResponse::Trades(TradesResponse::new(
-                        request_id,
-                        client_id,
-                        instrument_id,
-                        trades,
-                        start_nanos,
-                        end_nanos,
-                        clock.get_time_ns(),
-                        params,
-                    ));
-
-                    if let Err(e) = sender.send(DataEvent::Response(response)) {
-                        log::error!("Failed to send trades response: {e}");
-                    }
+        spawn_request(
+            &self.command_tasks,
+            self.data_sender.clone(),
+            request_id,
+            "trade request",
+            async move {
+                let trades = if start.is_some() || end.is_some() {
+                    http.request_agg_trades(instrument_id, start, end, limit)
+                        .await
+                } else {
+                    http.request_trades(instrument_id, limit).await
                 }
-                Err(e) => log::error!("Trade request failed: {e:?}"),
-            }
-        });
+                .with_context(|| {
+                    format!("failed to request Binance Spot trades for {instrument_id}")
+                })?;
 
-        Ok(())
+                Ok(DataResponse::Trades(TradesResponse::new(
+                    request_id,
+                    client_id,
+                    instrument_id,
+                    trades,
+                    datetime_to_unix_nanos(start),
+                    datetime_to_unix_nanos(end),
+                    clock.get_time_ns(),
+                    params,
+                )))
+            },
+        )
     }
 
     fn request_bars(&self, request: RequestBars) -> anyhow::Result<()> {
         let bar_type = request.single_bar_type()?;
-
-        let http = self.http_client.clone();
-        let sender = self.data_sender.clone();
-        let start = request.start;
-        let end = request.end;
-        let limit = request.limit.map(|n| n.get() as u32);
-        let request_id = request.request_id;
-        let client_id = request.client_id.unwrap_or(self.client_id);
-        let params = request.params;
-        let clock = self.clock;
-        let start_nanos = datetime_to_unix_nanos(start);
-        let end_nanos = datetime_to_unix_nanos(end);
         anyhow::ensure!(
             bar_type.aggregation_source() == AggregationSource::External,
             "Binance historical bars require EXTERNAL aggregation"
@@ -1962,79 +1911,87 @@ impl DataClient for BinanceSpotDataClient {
             bar_type.spec().is_time_aggregated(),
             "Binance historical bars require time aggregation"
         );
+        let limit = validate_kline_limit(request.limit, BINANCE_SPOT_KLINE_LIMIT_MAX)?;
+        let http = self.http_client.clone();
+        let request_id = request.request_id;
+        let client_id = request.client_id.unwrap_or(self.client_id);
+        let params = request.params;
+        let clock = self.clock;
+        let start = request.start;
+        let end = request.end;
+        let start_nanos = datetime_to_unix_nanos(start);
+        let end_nanos = datetime_to_unix_nanos(end);
 
-        self.spawn_command(async move {
-            let result = http.request_bars(bar_type, start, end, limit).await;
-
-            match result.context("failed to request bars from Binance") {
-                Ok(bars) => {
-                    let response = DataResponse::Bars(BarsResponse::new(
-                        request_id,
-                        client_id,
-                        bar_type,
-                        bars,
-                        start_nanos,
-                        end_nanos,
-                        clock.get_time_ns(),
-                        params,
-                    ));
-
-                    if let Err(e) = sender.send(DataEvent::Response(response)) {
-                        log::error!("Failed to send bars response: {e}");
-                    }
-                }
-                Err(e) => log::error!("Bar request failed: {e:?}"),
-            }
-        });
-
-        Ok(())
+        spawn_request(
+            &self.command_tasks,
+            self.data_sender.clone(),
+            request_id,
+            "bar request",
+            async move {
+                http.request_bar_batch(bar_type, start, end, limit)
+                    .await
+                    .and_then(|batch| {
+                        batch
+                            .project(start_nanos, end_nanos, |_, bar| bar)
+                            .into_response(|bars| {
+                                DataResponse::Bars(BarsResponse::new(
+                                    request_id,
+                                    client_id,
+                                    bar_type,
+                                    bars,
+                                    start_nanos,
+                                    end_nanos,
+                                    clock.get_time_ns(),
+                                    params,
+                                ))
+                            })
+                    })
+                    .with_context(|| {
+                        format!("failed to request Binance Spot klines for {bar_type}")
+                    })
+            },
+        )
     }
 
     fn request_book_snapshot(&self, request: RequestBookSnapshot) -> anyhow::Result<()> {
         let instrument_id = request.single_instrument_id()?;
 
-        let depth = request.depth.map(|value| value.get() as u32);
-        anyhow::ensure!(
-            depth.is_none_or(|value| (1..=5000).contains(&value)),
-            "Binance Spot order-book depth must be between 1 and 5000"
-        );
+        let depth = self
+            .http_client
+            .validate_book_snapshot_depth(request.depth.map(|value| value.get() as u64))?;
         let http = self.http_client.clone();
         let book_sync = self.book_sync.clone();
-        let sender = self.data_sender.clone();
         let request_id = request.request_id;
         let client_id = request.client_id.unwrap_or(self.client_id);
         let params = request.params;
         let clock = self.clock;
 
-        self.spawn_command(async move {
-            // The venue applies a 100-level limit when none is given
-            let weight = depth_request_weight(depth.unwrap_or(100));
-            let permit = book_sync.pacer().acquire(weight).await;
+        spawn_request(
+            &self.command_tasks,
+            self.data_sender.clone(),
+            request_id,
+            "book snapshot request",
+            async move {
+                let weight = depth_request_weight(depth.unwrap_or(BINANCE_SPOT_DEPTH_DEFAULT));
+                let permit = book_sync.pacer().acquire(weight).await;
 
-            match http
-                .request_book_snapshot_with_permit(instrument_id, depth, Some(permit))
-                .await
-            {
-                Ok(book) => {
-                    let response = DataResponse::Book(BookResponse::new(
-                        request_id,
-                        client_id,
-                        instrument_id,
-                        book,
-                        None,
-                        None,
-                        clock.get_time_ns(),
-                        params,
-                    ));
+                let book = http
+                    .request_book_snapshot_with_permit(instrument_id, depth, Some(permit))
+                    .await
+                    .with_context(|| format!("book snapshot request failed for {instrument_id}"))?;
 
-                    if let Err(e) = sender.send(DataEvent::Response(response)) {
-                        log::error!("Failed to send book snapshot response: {e}");
-                    }
-                }
-                Err(e) => log::error!("Book snapshot request failed for {instrument_id}: {e:?}"),
-            }
-        });
-        Ok(())
+                Ok(DataResponse::Book(BookResponse::new(
+                    request_id,
+                    client_id,
+                    instrument_id,
+                    book,
+                    None,
+                    None,
+                    clock.get_time_ns(),
+                    params,
+                )))
+            },
+        )
     }
 }
 
@@ -2820,6 +2777,7 @@ mod tests {
         let client = BinanceSpotDataClient::new(*BINANCE_CLIENT_ID, config).unwrap();
         let debug = format!("{:?}", client.ws_client);
 
+        assert!(client.ws_client.has_credentials());
         assert!(
             debug.contains(&format!("url: {expected_origin:?}")),
             "unexpected client: {debug}"

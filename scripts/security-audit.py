@@ -33,7 +33,7 @@ __all__: tuple[str, ...] = ()
 
 ADVISORY_ID = re.compile(r"^RUSTSEC-\d{4}-\d{4}$")
 GROUP_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
-PYTHON_VERSION = re.compile(r"^\d+\.\d+$")
+PYTHON_VERSION = re.compile(r"^[0-9]+\.[0-9]+$")
 REPORTED_VERSION = re.compile(
     r"(?<![0-9A-Za-z.])"
     r"([0-9]+\.[0-9]+\.[0-9]+"
@@ -402,9 +402,13 @@ def _parse_osv(root: Path, value: object) -> OsvAudit | None:
     if not lockfiles:
         raise AuditError("osv.lockfiles must contain at least one path")
 
+    paths = tuple(_path(root, item, "osv.lockfiles") for item in lockfiles)
+    if len(set(paths)) != len(paths):
+        raise AuditError("osv.lockfiles contains a duplicate")
+
     return OsvAudit(
         config=_optional_path(root, value, "config", "osv"),
-        lockfiles=tuple(_path(root, item, "osv.lockfiles") for item in lockfiles),
+        lockfiles=paths,
         report=_boolean(value, "report", "osv", default=False),
     )
 
@@ -412,7 +416,8 @@ def _parse_osv(root: Path, value: object) -> OsvAudit | None:
 def _read_policy(root: Path, config_path: Path) -> AuditPolicy:
     data = _read_toml(config_path)
     _reject_unknown(data, {"cargo", "node", "osv", "python", "version"}, str(config_path))
-    if data.get("version") != 1:
+    version = data.get("version")
+    if type(version) is not int or version != 1:
         raise AuditError(f"{config_path}: version must be 1")
     cargo = data.get("cargo", {})
     if not isinstance(cargo, dict):
@@ -674,6 +679,8 @@ def _run_cargo(context: Context, policy: AuditPolicy) -> list[str]:  # noqa: C90
             _run_cargo_vet(context, audit)
         except AuditError as error:
             failures.append(str(error))
+        except (KeyError, OSError, TypeError, ValueError) as error:
+            failures.append(f"cargo vet {audit.manifest.as_posix()} failed: {error!r}")
     return failures
 
 

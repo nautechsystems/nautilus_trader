@@ -51,6 +51,7 @@ fn bench_decode_trade(c: &mut Criterion) {
             black_box(frame);
         });
     });
+
     group.finish();
 }
 
@@ -62,6 +63,7 @@ fn bench_decode_book(c: &mut Criterion) {
             black_box(frame);
         });
     });
+
     group.finish();
 }
 
@@ -75,6 +77,7 @@ fn bench_parse_trade(c: &mut Criterion) {
         OKXWsFrame::Data { data, .. } => serde_json::from_value(data).unwrap(),
         _ => unreachable!(),
     };
+
     let msg = &msgs[0];
 
     let mut group = c.benchmark_group("parse_only");
@@ -91,6 +94,7 @@ fn bench_parse_trade(c: &mut Criterion) {
             black_box(tick);
         });
     });
+
     group.finish();
 }
 
@@ -105,6 +109,7 @@ fn bench_parse_book_deltas(c: &mut Criterion) {
         OKXWsFrame::BookData { data, action, .. } => (data, action),
         _ => unreachable!(),
     };
+
     let msg = &msgs[0];
 
     let mut group = c.benchmark_group("parse_only");
@@ -122,6 +127,7 @@ fn bench_parse_book_deltas(c: &mut Criterion) {
             black_box(deltas);
         });
     });
+
     group.finish();
 }
 

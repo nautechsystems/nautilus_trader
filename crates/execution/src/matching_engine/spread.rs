@@ -30,7 +30,10 @@ use nautilus_model::{
         AccountId, ClientOrderId, InstrumentId, PositionId, VenueOrderId,
         parse_generic_spread_id_legs,
     },
-    instruments::{Instrument, InstrumentAny, TickScheme, get_tick_scheme},
+    instruments::{
+        Instrument, InstrumentAny, TickScheme, TieredTickScheme, get_tick_scheme,
+        tick_scheme::BETFAIR_TICK_SCHEME,
+    },
     orders::{Order, OrderAny},
     position::Position,
     types::{Currency, Money, Price, Quantity, fixed::FIXED_PRECISION, quantity::QuantityRaw},
@@ -111,28 +114,8 @@ impl OrderMatchingEngine {
     ) -> anyhow::Result<()> {
         let reduce_only_remaining = self.reduce_only_remaining(order, position)?;
         self.check_spread_fills(order, fills)?;
-        let required_qty = reduce_only_remaining.map_or(order.leaves_qty(), |remaining| {
-            order.leaves_qty().min(remaining)
-        });
 
-        if self.is_fok_unfillable(order, fills, required_qty) {
-            self.cancel_order(order, None);
-            return Ok(());
-        }
-
-        if fills.is_empty() {
-            match (order.status(), order.time_in_force()) {
-                (OrderStatus::Initialized | OrderStatus::Submitted, time_in_force)
-                    if time_in_force != TimeInForce::Ioc =>
-                {
-                    self.generate_order_rejected(
-                        order,
-                        format!("No market for {}", order.instrument_id()).into(),
-                    );
-                }
-                _ => self.cancel_order(order, None),
-            }
-
+        if self.cancel_or_reject_unfillable_order(order, fills, reduce_only_remaining) {
             return Ok(());
         }
 
@@ -150,8 +133,7 @@ impl OrderMatchingEngine {
             position,
             protection_price,
             from_synthetic,
-            initial_market_to_limit: order.order_type() == OrderType::MarketToLimit
-                && order.filled_qty().is_zero(),
+            initial_market_to_limit: Self::is_initial_market_to_limit(order),
             initial_total_filled: total_filled,
             total_filled,
             reduce_only_remaining,
@@ -290,7 +272,7 @@ impl OrderMatchingEngine {
             prepared,
             context.liquidity_side,
         );
-        self.generate_order_filled(
+        let fill_event_id = self.generate_order_filled(
             context.order,
             venue_order_id,
             context.venue_position_id,
@@ -301,12 +283,14 @@ impl OrderMatchingEngine {
             context.liquidity_side,
         );
 
-        self.complete_order_fill(
-            context.order,
-            context.venue_position_id,
-            context.position,
-            reduce_only_order_ids,
-        )
+        self.with_causation(Some(fill_event_id), |engine| {
+            engine.complete_order_fill(
+                context.order,
+                context.venue_position_id,
+                context.position,
+                reduce_only_order_ids,
+            )
+        })
     }
 
     fn cancel_spread_fill_on_error(&mut self, context: &FillContext<'_>, e: &anyhow::Error) {
@@ -568,54 +552,6 @@ impl OrderMatchingEngine {
         (!leaves_qty.is_zero()).then_some(leaves_qty)
     }
 
-    fn cap_order_fill_quantity(
-        &self,
-        order: &OrderAny,
-        last_qty: Quantity,
-    ) -> anyhow::Result<Option<(Quantity, Quantity)>> {
-        self.check_size_precision(last_qty.precision, "fill quantity")?;
-
-        let (last_qty, new_filled_qty) = if let Some(filled_qty) = self
-            .orders
-            .cached_filled_qty
-            .borrow()
-            .get(&order.client_order_id())
-            .copied()
-        {
-            let leaves_qty = order.quantity().saturating_sub(filled_qty);
-            let last_qty = min(last_qty, leaves_qty);
-            (last_qty, filled_qty + last_qty)
-        } else {
-            let last_qty = min(last_qty, order.quantity());
-            (last_qty, last_qty)
-        };
-
-        if last_qty.is_zero() {
-            return Ok(None);
-        }
-
-        Ok(Some((last_qty, new_filled_qty)))
-    }
-
-    fn begin_order_fill(
-        &mut self,
-        order: &OrderAny,
-        new_filled_qty: Quantity,
-        position: Option<&Position>,
-    ) -> (VenueOrderId, Vec<ClientOrderId>) {
-        // Resolve implicit membership before dispatch can close the cached position
-        let reduce_only_order_ids =
-            position.map_or_default(|position| self.reduce_only_order_ids(position.id));
-
-        self.orders
-            .cached_filled_qty
-            .borrow_mut()
-            .insert(order.client_order_id(), new_filled_qty);
-
-        let venue_order_id = self.ids_generator.get_venue_order_id(order).unwrap();
-        (venue_order_id, reduce_only_order_ids)
-    }
-
     pub(super) fn prepare_spread_leg_fills(
         &mut self,
         order: &OrderAny,
@@ -872,7 +808,8 @@ impl OrderMatchingEngine {
 
         for fill in fills {
             let leg_venue_order_id = spread_leg_venue_order_id(venue_order_id, fill.leg_position);
-            let event = OrderEventAny::Filled(OrderFilled::new(
+
+            let event = OrderFilled::new(
                 order.trader_id(),
                 order.strategy_id(),
                 fill.instrument_id,
@@ -893,9 +830,10 @@ impl OrderMatchingEngine {
                 None,
                 Some(fill.commission),
                 None,
-            ));
+                self.causation_id.get(),
+            );
 
-            self.dispatch_order_event(event);
+            self.dispatch_order_event(OrderEventAny::Filled(event));
         }
     }
 
@@ -1482,11 +1420,15 @@ impl OrderMatchingEngine {
         }
 
         let [left, right] = pair.map(|(id, _)| Self::spread_leg_grid(&legs[&id].instrument));
-        let (index, max_offset) = match (left?, right?) {
-            (SpreadLegGrid::Finite, _) => (0, i32::MAX),
-            (_, SpreadLegGrid::Finite) => (1, i32::MAX),
-            (SpreadLegGrid::SignificantFigures, _) => (0, MAX_SIGNIFICANT_FIGURES_SPREAD_OFFSET),
-            (_, SpreadLegGrid::SignificantFigures) => (1, MAX_SIGNIFICANT_FIGURES_SPREAD_OFFSET),
+        let (index, max_offset, precision) = match (left?, right?) {
+            (SpreadLegGrid::Finite(precision), _) => (0, i32::MAX, precision),
+            (_, SpreadLegGrid::Finite(precision)) => (1, i32::MAX, precision),
+            (SpreadLegGrid::SignificantFigures(precision), _) => {
+                (0, MAX_SIGNIFICANT_FIGURES_SPREAD_OFFSET, precision)
+            }
+            (_, SpreadLegGrid::SignificantFigures(precision)) => {
+                (1, MAX_SIGNIFICANT_FIGURES_SPREAD_OFFSET, precision)
+            }
             _ => return Ok(()),
         };
 
@@ -1496,7 +1438,7 @@ impl OrderMatchingEngine {
         if let Some(search) =
             SpreadPriceSearch::new(prices, legs, leg_tuples, search_id, solve_id, target)
         {
-            Self::search_spread_price_ladder(&search, max_offset, best);
+            Self::search_spread_price_ladder(&search, max_offset, precision, best);
         }
 
         Ok(())
@@ -1505,6 +1447,7 @@ impl OrderMatchingEngine {
     fn search_spread_price_ladder(
         search: &SpreadPriceSearch<'_>,
         max_offset: i32,
+        precision: u8,
         best: &mut Option<(Decimal, IndexMap<InstrumentId, Price>)>,
     ) {
         let SpreadLegReference {
@@ -1513,13 +1456,25 @@ impl OrderMatchingEngine {
             ..
         } = &search.legs[&search.search_id];
 
-        let Some(value) = reference.to_f64() else {
+        let (Some(value), Some(scheme)) = (reference.to_f64(), instrument.tick_scheme_rule())
+        else {
             return;
         };
 
+        let (min_price, max_price) = (instrument.min_price(), instrument.max_price());
+
+        let in_bounds = |price: &Price| {
+            min_price.is_none_or(|min| *price >= min) && max_price.is_none_or(|max| *price <= max)
+        };
+
         for offset in 0..=max_offset {
-            let bid = instrument.next_bid_price(value, offset);
-            let ask = instrument.next_ask_price(value, offset);
+            let bid = scheme
+                .next_bid_price(value, offset, precision)
+                .filter(in_bounds);
+            let ask = scheme
+                .next_ask_price(value, offset, precision)
+                .filter(in_bounds);
+
             if (bid.is_none() && ask.is_none())
                 || Self::spread_search_cannot_improve(search, [bid, ask], best.as_ref())
             {
@@ -1696,7 +1651,7 @@ impl OrderMatchingEngine {
     fn spread_leg_fixed_increment(instrument: &InstrumentAny) -> anyhow::Result<Option<Decimal>> {
         Ok(match Self::spread_leg_grid(instrument)? {
             SpreadLegGrid::Fixed(increment) => Some(increment),
-            SpreadLegGrid::Finite | SpreadLegGrid::SignificantFigures => None,
+            SpreadLegGrid::Finite(_) | SpreadLegGrid::SignificantFigures(_) => None,
         })
     }
 
@@ -1714,11 +1669,24 @@ impl OrderMatchingEngine {
             )
         })?;
 
+        let precision = instrument.price_precision();
+
+        // The search needs a precision that represents every tick, so `None` only marks the end of
+        // the grid. Above `FIXED_PRECISION`, raw values must also share the instrument's scale.
+        let finite = |scheme: &TieredTickScheme| {
+            SpreadLegGrid::Finite(if precision > FIXED_PRECISION {
+                precision
+            } else {
+                scheme.precision()
+            })
+        };
+
         Ok(match scheme {
             TickScheme::Fixed(scheme) => SpreadLegGrid::Fixed(scheme.tick().as_decimal()),
             TickScheme::Crypto => SpreadLegGrid::Fixed(Decimal::new(1, 2)),
-            TickScheme::Tiered(_) | TickScheme::Betfair => SpreadLegGrid::Finite,
-            TickScheme::SignificantFigures => SpreadLegGrid::SignificantFigures,
+            TickScheme::Tiered(scheme) => finite(&scheme),
+            TickScheme::Betfair => finite(&BETFAIR_TICK_SCHEME),
+            TickScheme::SignificantFigures => SpreadLegGrid::SignificantFigures(precision),
         })
     }
 
@@ -1765,11 +1733,52 @@ impl OrderMatchingEngine {
     }
 
     fn make_spread_leg_price(instrument: &InstrumentAny, value: Decimal) -> anyhow::Result<Price> {
-        Self::spread_leg_price_on_grid(
-            instrument,
-            value,
-            Self::spread_leg_fixed_increment(instrument)?,
-        )
+        match Self::spread_leg_grid(instrument)? {
+            SpreadLegGrid::Fixed(increment) => {
+                Self::spread_leg_price_on_grid(instrument, value, Some(increment))
+            }
+            // Adjacent ticks come first because the pair searches cannot recover every allocation
+            // from a tick further away, even when that tick is nearer to the value.
+            SpreadLegGrid::Finite(precision) => {
+                Self::spread_leg_price_on_grid(instrument, value, None)
+                    .or_else(|_| Self::nearest_spread_leg_tick(instrument, value, precision))
+            }
+            SpreadLegGrid::SignificantFigures(_) => {
+                Self::spread_leg_price_on_grid(instrument, value, None)
+            }
+        }
+    }
+
+    /// Returns the finite grid tick nearest to `value` that the instrument can represent.
+    fn nearest_spread_leg_tick(
+        instrument: &InstrumentAny,
+        value: Decimal,
+        precision: u8,
+    ) -> anyhow::Result<Price> {
+        let (Some(value_f64), Some(scheme)) = (value.to_f64(), instrument.tick_scheme_rule())
+        else {
+            anyhow::bail!("Spread leg price {value} cannot use tick scheme navigation");
+        };
+
+        let representable = |price| instrument.try_normalize_price(price).ok();
+        let bid = (0..=i32::MAX)
+            .map_while(|offset| scheme.next_bid_price(value_f64, offset, precision))
+            .find_map(representable);
+        let ask = (0..=i32::MAX)
+            .map_while(|offset| scheme.next_ask_price(value_f64, offset, precision))
+            .find_map(representable);
+
+        [bid, ask]
+            .into_iter()
+            .flatten()
+            .filter(|price| is_price_tradable(instrument, *price))
+            .min_by_key(|price| (price.as_decimal() - value).abs())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Spread leg {} price {value} is outside its tick scheme",
+                    instrument.id()
+                )
+            })
     }
 
     fn spread_leg_price_on_grid(
@@ -1836,8 +1845,8 @@ impl OrderMatchingEngine {
 
 enum SpreadLegGrid {
     Fixed(Decimal),
-    Finite,
-    SignificantFigures,
+    Finite(u8),
+    SignificantFigures(u8),
 }
 
 struct SpreadLegReference {

@@ -202,6 +202,8 @@ fn create_tracked_order_context(
         accepted: false,
         avg_px: None,
         pending_cancel: false,
+        pending_cancel_command_id: None,
+        pending_cancel_ambiguous: false,
         pending_modify: None,
         perm_id: 0,
         spread_fill_ids: ahash::AHashSet::new(),
@@ -803,6 +805,7 @@ fn single_submit_definitive_failure_rejects_and_removes_tracking() {
         &state.0,
         &exec_sender.into(),
         nautilus_core::time::get_atomic_clock_realtime(),
+        None,
     );
 
     assert_eq!(
@@ -861,6 +864,7 @@ async fn single_submit_ambiguous_failure_retains_tracking_for_status_resolution(
         &state.0,
         &exec_sender.clone().into(),
         nautilus_core::time::get_atomic_clock_realtime(),
+        None,
     );
 
     assert_eq!(
@@ -1051,6 +1055,7 @@ async fn inactive_accepted_order_stays_working(#[case] pending_modify: bool, #[c
             limit_price: Some(5000.0),
             aux_price: None,
             trail_stop_price: None,
+            command_id: None,
         });
     }
 
@@ -1361,6 +1366,7 @@ fn order_notice_for_accepted_order_with_pending_modify_emits_modify_rejected() {
             limit_price: Some(5000.0),
             aux_price: None,
             trail_stop_price: None,
+            command_id: None,
         });
     }
 
@@ -1559,6 +1565,7 @@ fn resolve_failed_order_list_predecessors_cancels_and_clears_tracking() {
         account_id,
         &exec_sender.into(),
         nautilus_core::time::get_atomic_clock_realtime(),
+        None,
     )
     .unwrap();
 
@@ -1619,6 +1626,7 @@ fn resolve_failed_order_list_predecessors_skips_failed_cancels() {
         account_id,
         &exec_sender.into(),
         nautilus_core::time::get_atomic_clock_realtime(),
+        None,
     )
     .unwrap();
 
@@ -1788,6 +1796,7 @@ async fn open_order_refresh_clears_pending_modify_only_on_match(
         .build()
         .unwrap();
     instrument_provider.insert_test_instrument(InstrumentAny::from(instrument), 12345, 1);
+    let modify_command_id = UUID4::new();
     let mut tracked = create_tracked_order_context(client_order_id, instrument_id);
     tracked.accepted = true;
     tracked.pending_modify = Some(PendingModifyValues {
@@ -1795,6 +1804,7 @@ async fn open_order_refresh_clears_pending_modify_only_on_match(
         limit_price: Some(101.0),
         aux_price: None,
         trail_stop_price: None,
+        command_id: Some(modify_command_id),
     });
 
     insert_tracked_order(&orders, order_id, tracked);
@@ -1823,10 +1833,59 @@ async fn open_order_refresh_clears_pending_modify_only_on_match(
     .await
     .unwrap();
 
-    while exec_receiver.try_recv().is_ok() {}
+    let mut updated_causation = None;
+
+    while let Ok(event) = exec_receiver.try_recv() {
+        if let ExecutionEvent::Order(OrderEventAny::Updated(updated)) = event {
+            updated_causation = Some(updated.causation_id);
+        }
+    }
+
+    let expected_causation = (!expect_pending_after).then_some(modify_command_id);
+    assert_eq!(updated_causation, Some(expected_causation));
+
     let state = orders.lock().unwrap();
     let order = state.active_orders.get(&order_id).unwrap();
     assert_eq!(order.pending_modify.is_some(), expect_pending_after);
+}
+
+#[rstest]
+fn cancel_all_orders_awaiting_submission_uses_originating_causation_id() {
+    let (client, mut rx, cache) = create_test_execution_client();
+    let order = add_initialized_zc_order(&cache, "O-AWAITING-CANCEL-ALL", OrderSide::Buy);
+    InteractiveBrokersExecutionClient::register_awaiting_submission(
+        order.client_order_id(),
+        awaiting_submission(&order),
+        &client.orders,
+    )
+    .unwrap();
+
+    let originating_cancel_all_id = UUID4::new();
+    let correlation_id = UUID4::new();
+    let child_command_id = UUID4::new();
+
+    let cmd = CancelAllOrders::new(
+        client.core.trader_id,
+        Some(client.core.client_id),
+        order.strategy_id(),
+        order.instrument_id(),
+        None,
+        child_command_id,
+        UnixNanos::default(),
+        None,
+        Some(correlation_id),
+        Some(originating_cancel_all_id),
+    );
+
+    client.cancel_all_orders(cmd).unwrap();
+
+    let canceled = match rx.try_recv().expect("expected OrderCanceled") {
+        ExecutionEvent::Order(OrderEventAny::Canceled(event)) => event,
+        other => panic!("expected OrderCanceled, was {other:?}"),
+    };
+
+    assert_eq!(canceled.client_order_id, order.client_order_id());
+    assert_eq!(canceled.causation_id, Some(originating_cancel_all_id));
 }
 
 #[tokio::test]
@@ -1852,6 +1911,7 @@ async fn trailing_stop_modify_is_acknowledged_by_its_trail_stop_price() {
         limit_price: None,
         aux_price: Some(1.5),
         trail_stop_price: Some(95.0),
+        command_id: None,
     });
 
     insert_tracked_order(&orders, order_id, tracked);
@@ -1939,6 +1999,7 @@ async fn stop_modify_is_acknowledged_by_its_trigger_alone(
             Some(Price::from(trigger_price)),
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         )
@@ -2177,11 +2238,13 @@ fn modify_changes_only_requested_fields_of_the_open_order(
         UnixNanos::default(),
         Some(params),
         None,
+        None,
     );
     let mut modified = original.clone();
 
     InteractiveBrokersExecutionClient::apply_modify_fields_to_ib_order(
         &cmd,
+        None,
         &mut modified,
         &instrument_provider,
     )
@@ -2213,6 +2276,7 @@ fn pending_modify_checks_trailing_trigger_only_when_requested(
         limit_price: None,
         aux_price: Some(1.5),
         trail_stop_price: requested,
+        command_id: None,
     };
 
     let order = IBOrder {
@@ -2246,6 +2310,7 @@ fn pending_modify_matches_quantity_within_rounding_tolerance(
         limit_price: None,
         aux_price: None,
         trail_stop_price: None,
+        command_id: None,
     };
 
     let order = IBOrder {
@@ -2271,6 +2336,7 @@ fn pending_modify_checks_trailing_offset_with_absolute_tolerance(
         limit_price: None,
         aux_price: Some(requested),
         trail_stop_price: Some(95.0),
+        command_id: None,
     };
 
     let order = IBOrder {
@@ -2344,6 +2410,7 @@ fn pending_modify_records_only_requested_fields(
         UnixNanos::default(),
         None,
         None,
+        None,
     );
 
     // The modified copy with every price field populated, as IB can report on any order type
@@ -2373,6 +2440,7 @@ fn pending_modify_records_only_requested_fields(
             limit_price,
             aux_price,
             trail_stop_price,
+            command_id: Some(cmd.command_id),
         }),
     );
 }
@@ -2403,6 +2471,7 @@ fn pending_modify_is_marked_once_for_matching_tracked_order() {
         UnixNanos::default(),
         None,
         None,
+        None,
     );
 
     let ib_order = IBOrder {
@@ -2426,6 +2495,7 @@ fn pending_modify_is_marked_once_for_matching_tracked_order() {
             limit_price: Some(101.0),
             aux_price: None,
             trail_stop_price: None,
+            command_id: Some(cmd.command_id),
         }),
     );
     assert_eq!(
@@ -2587,6 +2657,7 @@ fn list_submit_definitive_partial_failure_preserves_prefix_and_omits_tail() {
         &state.0,
         &exec_sender.into(),
         nautilus_core::time::get_atomic_clock_realtime(),
+        None,
     );
 
     assert_eq!(
@@ -2633,6 +2704,7 @@ fn list_submit_failure_denies_every_unsubmitted_tail_order() {
         strategy_id,
         &exec_sender.into(),
         nautilus_core::time::get_atomic_clock_realtime(),
+        None,
     )
     .unwrap();
 
@@ -2816,6 +2888,7 @@ async fn prepares_occ_spread_orders_only_under_the_reported_leg_ids(
             None,
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
         );
 
@@ -3015,6 +3088,7 @@ async fn prepare_order_list_fails_before_submission_on_an_untransformable_child(
         UUID4::new(),
         UnixNanos::default(),
         None,
+        None,
     );
     let tracker = OrderTracker::new(NATIVE_CLIENT_ID);
 
@@ -3111,6 +3185,7 @@ fn prepare_order_list_fails_before_submission_on_a_child_tagged_with_the_other_s
         UUID4::new(),
         UnixNanos::default(),
         None,
+        None,
     );
     let ib_order_ids = AHashMap::from([
         (entry.client_order_id(), 7411),
@@ -3185,6 +3260,7 @@ async fn list_submit_ambiguous_partial_failure_retains_attempted_children_only()
         &state.0,
         &exec_sender.clone().into(),
         nautilus_core::time::get_atomic_clock_realtime(),
+        None,
     );
 
     assert_eq!(
@@ -3379,6 +3455,7 @@ fn submit_order_list_denies_all_orders_when_reduce_only_is_present() {
         UUID4::new(),
         UnixNanos::default(),
         None,
+        None,
     );
 
     client.submit_order_list(cmd).unwrap();
@@ -3431,6 +3508,7 @@ fn submit_order_list_denies_all_orders_when_client_not_ready() {
         UUID4::new(),
         UnixNanos::default(),
         None,
+        None,
     );
 
     client.submit_order_list(cmd).unwrap();
@@ -3468,6 +3546,7 @@ fn modify_order_denies_when_client_not_ready() {
         UnixNanos::default(),
         None,
         None,
+        None,
     );
 
     let cause = cmd.command_id;
@@ -3495,6 +3574,46 @@ fn modify_order_denies_when_client_not_ready() {
 }
 
 #[rstest]
+#[case::quantity_change(Some(Quantity::from(100)), Some(40))]
+#[case::price_change(None, None)]
+fn modify_display_size_reads_cached_order_for_quantity_changes(
+    #[case] quantity: Option<Quantity>,
+    #[case] expected: Option<i32>,
+) {
+    let (client, _rx, cache) = create_test_execution_client();
+    let order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(create_test_stock_instrument())
+        .price(Price::from("100.00"))
+        .quantity(Quantity::from(40))
+        .display_qty(Quantity::from(40))
+        .build();
+
+    let cmd = ModifyOrder::new(
+        client.core.trader_id,
+        Some(client.core.client_id),
+        order.strategy_id(),
+        order.instrument_id(),
+        order.client_order_id(),
+        None,
+        quantity,
+        Some(Price::from("101.00")),
+        None,
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+        None,
+    );
+
+    cache
+        .borrow_mut()
+        .add_order(order, None, None, false)
+        .unwrap();
+
+    assert_eq!(client.modify_display_size(&cmd).unwrap(), expected);
+}
+
+#[rstest]
 fn cancel_order_denies_when_client_not_ready() {
     let (client, mut rx, cache) = create_test_execution_client();
     let order = create_test_limit_order(ClientOrderId::from("O-IB-001"));
@@ -3509,6 +3628,7 @@ fn cancel_order_denies_when_client_not_ready() {
         UnixNanos::default(),
         UnixNanos::default(),
         false,
+        None,
     ));
     {
         let mut cache = cache.borrow_mut();
@@ -3527,6 +3647,7 @@ fn cancel_order_denies_when_client_not_ready() {
         Some(VenueOrderId::from("1001")),
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     );
@@ -3575,6 +3696,7 @@ fn cancel_order_denies_unknown_order_without_caching_it() {
         UnixNanos::from(17),
         None,
         None,
+        None,
     );
     client.cancel_order(command).unwrap();
 
@@ -3609,6 +3731,7 @@ fn cancel_all_orders_emits_no_events_when_client_not_ready() {
         UnixNanos::default(),
         UnixNanos::default(),
         false,
+        None,
     ));
     {
         let mut cache = cache.borrow_mut();
@@ -3626,6 +3749,7 @@ fn cancel_all_orders_emits_no_events_when_client_not_ready() {
         None,
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     );
@@ -3665,6 +3789,7 @@ fn add_accepted_cache_order(
         UnixNanos::default(),
         UnixNanos::default(),
         false,
+        None,
     ));
     let mut cache = cache.borrow_mut();
     cache
@@ -3724,6 +3849,7 @@ fn test_startup_validates_occ_listings_for_working_spreads(
             UUID4::new(),
             UnixNanos::default(),
             UnixNanos::default(),
+            None,
         ));
         let mut cache = cache.borrow_mut();
         cache
@@ -3915,6 +4041,7 @@ fn cancel_all_targets_select_requested_side_across_sources(
         UnixNanos::default(),
         None,
         None,
+        None,
     );
 
     let targets = client.cancel_all_targets(&cmd).unwrap();
@@ -3951,6 +4078,7 @@ fn cancel_all_targets_sided_request_without_matches_selects_nothing() {
         Some(OrderSide::Sell),
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     );
@@ -4837,13 +4965,125 @@ fn test_track_pending_cancel_marks_once_without_emitting() {
     insert_tracked_order(&orders, order_id, tracked);
 
     let first =
-        InteractiveBrokersExecutionClient::track_pending_cancel(client_order_id, &orders).unwrap();
+        InteractiveBrokersExecutionClient::track_pending_cancel(client_order_id, &orders, None)
+            .unwrap();
     let second =
-        InteractiveBrokersExecutionClient::track_pending_cancel(client_order_id, &orders).unwrap();
+        InteractiveBrokersExecutionClient::track_pending_cancel(client_order_id, &orders, None)
+            .unwrap();
 
     assert_eq!(first, Some((trader_id, strategy_id, instrument_id)));
     assert_eq!(second, None);
     assert!(orders.lock().unwrap().active_orders[&order_id].pending_cancel);
+}
+
+#[tokio::test]
+async fn test_overlapping_pending_cancel_commands_clear_causation_on_cancel() {
+    let instrument_provider = create_test_instrument_provider();
+    let spread = create_test_option_spread();
+    let orders = OrderTracker::new(NATIVE_CLIENT_ID);
+    let (exec_sender, mut exec_receiver) = tokio::sync::mpsc::unbounded_channel();
+    let order_id = 7003;
+    let client_order_id = ClientOrderId::from("O-CANCEL-OVERLAP");
+    let instrument_id = spread.id;
+
+    instrument_provider.insert_test_instrument(InstrumentAny::from(spread), 54321, 1);
+    let mut tracked = create_tracked_order_context(client_order_id, instrument_id);
+    tracked.accepted = true;
+    insert_tracked_order(&orders, order_id, tracked);
+
+    let first_cmd_id = UUID4::new();
+    let second_cmd_id = UUID4::new();
+
+    InteractiveBrokersExecutionClient::emit_order_pending_cancel(
+        order_id,
+        client_order_id,
+        VenueOrderId::from(order_id.to_string()),
+        &orders,
+        &exec_sender.clone().into(),
+        UnixNanos::new(1),
+        AccountId::from("IB-001"),
+        Some(first_cmd_id),
+    )
+    .unwrap();
+
+    // A venue PendingCancel echo (None) must preserve the single pending cancel causation
+    InteractiveBrokersExecutionClient::emit_order_pending_cancel(
+        order_id,
+        client_order_id,
+        VenueOrderId::from(order_id.to_string()),
+        &orders,
+        &exec_sender.clone().into(),
+        UnixNanos::new(2),
+        AccountId::from("IB-001"),
+        None,
+    )
+    .unwrap();
+
+    {
+        let state = orders.lock().unwrap();
+        let tracked = &state.active_orders[&order_id];
+        assert_eq!(tracked.pending_cancel_command_id, Some(first_cmd_id));
+        assert!(!tracked.pending_cancel_ambiguous);
+    }
+
+    // A second distinct cancel command (such as CancelAllOrders) makes causation ambiguous
+    InteractiveBrokersExecutionClient::emit_order_pending_cancel(
+        order_id,
+        client_order_id,
+        VenueOrderId::from(order_id.to_string()),
+        &orders,
+        &exec_sender.clone().into(),
+        UnixNanos::new(3),
+        AccountId::from("IB-001"),
+        Some(second_cmd_id),
+    )
+    .unwrap();
+
+    {
+        let state = orders.lock().unwrap();
+        let tracked = &state.active_orders[&order_id];
+        assert_eq!(tracked.pending_cancel_command_id, None);
+        assert!(tracked.pending_cancel_ambiguous);
+    }
+
+    let pending_cancel = match exec_receiver.try_recv().unwrap() {
+        ExecutionEvent::Order(OrderEventAny::PendingCancel(event)) => event,
+        other => panic!("expected OrderPendingCancel, was {other:?}"),
+    };
+
+    assert_eq!(pending_cancel.causation_id, Some(first_cmd_id));
+    assert!(exec_receiver.try_recv().is_err());
+
+    let status = create_test_order_status(order_id, "Cancelled");
+    InteractiveBrokersExecutionClient::handle_order_status(
+        &status,
+        &orders,
+        &instrument_provider,
+        &exec_sender.into(),
+        UnixNanos::new(4),
+        AccountId::from("IB-001"),
+        Ustr::from("001"),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let canceled = match exec_receiver.try_recv().unwrap() {
+        ExecutionEvent::Order(OrderEventAny::Canceled(event)) => event,
+        other => panic!("expected OrderCanceled, was {other:?}"),
+    };
+
+    assert_eq!(canceled.causation_id, None);
+    let terminal = orders
+        .lock()
+        .unwrap()
+        .terminal_orders
+        .get(&order_id)
+        .unwrap()
+        .clone();
+    assert!(!terminal.pending_cancel);
+    assert!(!terminal.pending_cancel_ambiguous);
+    assert_eq!(terminal.pending_cancel_command_id, None);
 }
 
 #[rstest]
@@ -4867,6 +5107,7 @@ fn test_emit_order_pending_cancel_is_idempotent() {
         &exec_sender.clone().into(),
         UnixNanos::new(1),
         AccountId::from("IB-001"),
+        None,
     )
     .unwrap();
     InteractiveBrokersExecutionClient::emit_order_pending_cancel(
@@ -4877,6 +5118,7 @@ fn test_emit_order_pending_cancel_is_idempotent() {
         &exec_sender.into(),
         UnixNanos::new(1),
         AccountId::from("IB-001"),
+        None,
     )
     .unwrap();
 
@@ -6001,6 +6243,7 @@ fn create_test_held_spread_fill(
         None,
         Some(Money::from("0.00 USD")),
         None,
+        None,
     )
 }
 
@@ -6749,6 +6992,7 @@ fn test_report_hooks_fall_back_to_inline_collection_while_disconnected() {
     let order_cmd = GenerateOrderStatusReport::new(
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
         None,
@@ -8071,6 +8315,7 @@ fn request_cancel_while_awaiting(
                 UnixNanos::default(),
                 None,
                 None,
+                None,
             );
             client.cancel_order(cmd).unwrap();
         }
@@ -8083,6 +8328,7 @@ fn request_cancel_while_awaiting(
                 None,
                 UUID4::new(),
                 UnixNanos::default(),
+                None,
                 None,
                 None,
             );
@@ -8218,6 +8464,7 @@ async fn cancel_while_price_magnifier_loads_stops_the_order_list(
         None,
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
     );
 

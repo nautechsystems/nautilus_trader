@@ -1,0 +1,43 @@
+{
+  "channel": "user",
+  "events": [
+    {
+      "type": "update",
+      "orders": [
+        {
+          "avg_price": "0",
+          "cancel_reason": "Order expired",
+          "client_order_id": "TEST-1",
+          "completion_percentage": "0",
+          "contract_expiry_type": "UNKNOWN_CONTRACT_EXPIRY_TYPE",
+          "creation_time": "2026-12-28T11:53:29.249842Z",
+          "cumulative_quantity": "0",
+          "end_time": "0001-01-01T00:00:00Z",
+          "filled_value": "0",
+          "leaves_quantity": "0.00004",
+          "limit_price": "38052.16",
+          "number_of_fills": "0",
+          "order_id": "00000000-0000-4000-8000-000000000001",
+          "order_side": "BUY",
+          "order_type": "Limit",
+          "outstanding_hold_amount": "0",
+          "post_only": "false",
+          "product_id": "BTC-USDC",
+          "product_type": "SPOT",
+          "reject_Reason": "",
+          "retail_portfolio_id": "REDACTED",
+          "risk_managed_by": "UNKNOWN_RISK_MANAGEMENT_TYPE",
+          "start_time": "0001-01-01T00:00:00Z",
+          "status": "EXPIRED",
+          "stop_price": "",
+          "time_in_force": "GOOD_UNTIL_DATE_TIME",
+          "total_fees": "0",
+          "total_value_after_fees": "0",
+          "trigger_status": "INVALID_ORDER_TYPE"
+        }
+      ]
+    }
+  ],
+  "sequence_num": 99,
+  "timestamp": "2026-12-28T11:54:44.143281111Z"
+}

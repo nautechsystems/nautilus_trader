@@ -125,6 +125,7 @@ impl OrderFillVoided {
         ts_init: UnixNanos,
         reconciliation: bool,
         is_reopened: bool,
+        causation_id: Option<UUID4>,
     ) -> Self {
         Self {
             trader_id,
@@ -150,7 +151,7 @@ impl OrderFillVoided {
             ts_init,
             reconciliation,
             is_reopened,
-            causation_id: None,
+            causation_id,
         }
     }
 }

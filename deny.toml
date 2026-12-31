@@ -117,16 +117,23 @@ skip = [
   { crate = "rand_chacha:<0.9" },
   { crate = "rand_core:<0.10" },
 
-  # Tokio and DataFusion still require the parking_lot 0.12 dependency family
+  # alloy, futures-intrusive, sockudo-ws, and ustr still require the parking_lot 0.12 dependency family
   { crate = "lock_api:<0.5" },
   { crate = "parking_lot:<0.13" },
   { crate = "parking_lot_core:<0.10" },
   { crate = "redox_syscall:<0.9" },
 
+  # Windows bindings - Tokio and object_store use 0.101 alongside mio, socket2, and chrono
+  { crate = "windows-link:<0.101" },
+  { crate = "windows-sys:<0.101" },
+
   # Proc-macro support crates - transitive via derive macros in various crates
   { crate = "darling:<0.24" },
   { crate = "darling_core:<0.24" },
   { crate = "darling_macro:<0.24" },
+
+  # dydx-proto uses prost-build and tonic-build 0.13, which still require prettyplease 0.2
+  { crate = "prettyplease:=0.2.37" },
 
   # syn 1 and strsim 0.10 - transitive via madsim -> darling 0.14 (dev-only simulator)
   { crate = "syn:<3" },

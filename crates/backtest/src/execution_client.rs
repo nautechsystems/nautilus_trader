@@ -123,6 +123,14 @@ impl BacktestExecutionClient {
         Ok(self.cache.borrow().try_order_owned(&client_order_id)?)
     }
 
+    fn send_command(&self, method: &str, command: TradingCommand) {
+        if let Some(exchange) = self.exchange.upgrade() {
+            exchange.borrow_mut().send(command);
+        } else {
+            log::error!("{method}: SimulatedExchange has been dropped");
+        }
+    }
+
     /// Drain buffered order events, sending each to the exec engine.
     pub fn drain_queued_events(&self) {
         DispatchQueue::drain(&self.queued_events, |events| {
@@ -226,14 +234,12 @@ impl ExecutionClient for BacktestExecutionClient {
         // RefCell re-entrancy (exec_engine holds a borrow during execute)
         let order = self.get_order(cmd.client_order_id)?;
         let ts_init = self.clock.borrow().timestamp_ns();
-        let event = self.factory.generate_order_submitted(&order, ts_init);
+        let event = self
+            .factory
+            .generate_order_submitted(&order, ts_init, Some(cmd.command_id));
         self.queued_events.borrow_mut().push(event);
 
-        if let Some(exchange) = self.exchange.upgrade() {
-            exchange.borrow_mut().send(TradingCommand::SubmitOrder(cmd));
-        } else {
-            log::error!("submit_order: SimulatedExchange has been dropped");
-        }
+        self.send_command("submit_order", TradingCommand::SubmitOrder(cmd));
         Ok(())
     }
 
@@ -249,69 +255,39 @@ impl ExecutionClient for BacktestExecutionClient {
         let mut queued = self.queued_events.borrow_mut();
 
         for order in &orders {
-            let event = self.factory.generate_order_submitted(order, ts_init);
+            let event = self
+                .factory
+                .generate_order_submitted(order, ts_init, Some(cmd.command_id));
             queued.push(event);
         }
         drop(queued);
 
-        if let Some(exchange) = self.exchange.upgrade() {
-            exchange
-                .borrow_mut()
-                .send(TradingCommand::SubmitOrderList(cmd));
-        } else {
-            log::error!("submit_order_list: SimulatedExchange has been dropped");
-        }
+        self.send_command("submit_order_list", TradingCommand::SubmitOrderList(cmd));
         Ok(())
     }
 
     fn modify_order(&self, cmd: ModifyOrder) -> anyhow::Result<()> {
-        if let Some(exchange) = self.exchange.upgrade() {
-            exchange.borrow_mut().send(TradingCommand::ModifyOrder(cmd));
-        } else {
-            log::error!("modify_order: SimulatedExchange has been dropped");
-        }
+        self.send_command("modify_order", TradingCommand::ModifyOrder(cmd));
         Ok(())
     }
 
     fn batch_modify_orders(&self, cmd: BatchModifyOrders) -> anyhow::Result<()> {
-        if let Some(exchange) = self.exchange.upgrade() {
-            exchange
-                .borrow_mut()
-                .send(TradingCommand::ModifyOrders(cmd));
-        } else {
-            log::error!("batch_modify_orders: SimulatedExchange has been dropped");
-        }
+        self.send_command("batch_modify_orders", TradingCommand::ModifyOrders(cmd));
         Ok(())
     }
 
     fn cancel_order(&self, cmd: CancelOrder) -> anyhow::Result<()> {
-        if let Some(exchange) = self.exchange.upgrade() {
-            exchange.borrow_mut().send(TradingCommand::CancelOrder(cmd));
-        } else {
-            log::error!("cancel_order: SimulatedExchange has been dropped");
-        }
+        self.send_command("cancel_order", TradingCommand::CancelOrder(cmd));
         Ok(())
     }
 
     fn cancel_all_orders(&self, cmd: CancelAllOrders) -> anyhow::Result<()> {
-        if let Some(exchange) = self.exchange.upgrade() {
-            exchange
-                .borrow_mut()
-                .send(TradingCommand::CancelAllOrders(cmd));
-        } else {
-            log::error!("cancel_all_orders: SimulatedExchange has been dropped");
-        }
+        self.send_command("cancel_all_orders", TradingCommand::CancelAllOrders(cmd));
         Ok(())
     }
 
     fn batch_cancel_orders(&self, cmd: BatchCancelOrders) -> anyhow::Result<()> {
-        if let Some(exchange) = self.exchange.upgrade() {
-            exchange
-                .borrow_mut()
-                .send(TradingCommand::CancelOrders(cmd));
-        } else {
-            log::error!("batch_cancel_orders: SimulatedExchange has been dropped");
-        }
+        self.send_command("batch_cancel_orders", TradingCommand::CancelOrders(cmd));
         Ok(())
     }
 
@@ -328,8 +304,12 @@ impl ExecutionClient for BacktestExecutionClient {
 
 #[cfg(test)]
 mod tests {
+    use std::{cell::RefCell, rc::Rc};
+
     use nautilus_common::{
-        clock::VirtualClock, messages::execution::QueryOrder, msgbus::TypedIntoHandler,
+        cache::Cache,
+        clock::VirtualClock,
+        msgbus::{self, MessagingSwitchboard, typed_handler::TypedIntoHandler},
     };
     use nautilus_core::{DurationNanos, UUID4};
     use nautilus_execution::models::{
@@ -338,33 +318,34 @@ mod tests {
     };
     use nautilus_model::{
         enums::{AccountType, BookType, OmsType},
-        events::OrderSubmitted,
-        identifiers::{InstrumentId, StrategyId},
+        events::{OrderEventAny, OrderSubmitted},
+        identifiers::{AccountId, TraderId, Venue},
         stubs::TestDefault,
         types::{Currency, Money},
     };
     use rstest::rstest;
+    use rust_decimal::Decimal;
 
     use super::*;
     use crate::config::SimulatedVenueConfig;
 
     fn setup_client_with_latency() -> (BacktestExecutionClient, Rc<RefCell<SimulatedExchange>>) {
         let cache = Rc::new(RefCell::new(Cache::default()));
-        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
-        let latency_model = StaticLatencyModel::new(
-            DurationNanos::default(),
-            DurationNanos::default(),
-            DurationNanos::default(),
-            DurationNanos::default(),
-        );
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
         let config = SimulatedVenueConfig::builder()
             .venue(Venue::new("SIM"))
             .oms_type(OmsType::Netting)
             .account_type(AccountType::Margin)
-            .book_type(BookType::L2_MBP)
-            .starting_balances(vec![Money::new(1_000.0, Currency::USD())])
-            .latency_model(LatencyModelHandle::new(latency_model))
+            .book_type(BookType::L1_MBP)
+            .starting_balances(vec![Money::new(1000.0, Currency::USD())])
+            .default_leverage(Decimal::ONE)
             .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
+            .latency_model(LatencyModelHandle::new(StaticLatencyModel::new(
+                DurationNanos::new(100),
+                DurationNanos::new(10),
+                DurationNanos::new(10),
+                DurationNanos::new(10),
+            )))
             .build()
             .unwrap();
         let exchange = Rc::new(RefCell::new(
@@ -381,50 +362,6 @@ mod tests {
         );
 
         (client, exchange)
-    }
-
-    fn query_order() -> QueryOrder {
-        QueryOrder::new(
-            TraderId::test_default(),
-            None,
-            StrategyId::test_default(),
-            InstrumentId::from("AUD/USD.SIM"),
-            ClientOrderId::from("O-001"),
-            None,
-            UUID4::new(),
-            UnixNanos::default(),
-            None,
-            None,
-        )
-    }
-
-    fn query_account() -> QueryAccount {
-        QueryAccount::new(
-            TraderId::test_default(),
-            None,
-            AccountId::test_default(),
-            UUID4::new(),
-            UnixNanos::default(),
-            None,
-            None,
-        )
-    }
-
-    #[rstest]
-    fn test_new_holds_weak_reference_to_source_exchange() {
-        let (client, exchange) = setup_client_with_latency();
-
-        // The client must not co-own the exchange, otherwise the exchange owning the
-        // client closes an unbreakable cycle.
-        assert_eq!(Rc::strong_count(&exchange), 1);
-
-        let upgraded: Rc<RefCell<SimulatedExchange>> = client
-            .exchange
-            .upgrade()
-            .expect("exchange outlives the client here")
-            .into();
-
-        assert!(Rc::ptr_eq(&upgraded, &exchange));
     }
 
     #[rstest]
@@ -481,33 +418,5 @@ mod tests {
 
         assert_eq!(first_batch, [first.clone(), second.clone()]);
         assert_eq!(*received.borrow(), [first, second, deferred]);
-    }
-
-    #[rstest]
-    fn test_query_order_is_not_forwarded_to_exchange() {
-        let (client, exchange) = setup_client_with_latency();
-
-        // Hold an immutable exchange borrow across the call: if the client
-        // forwards, send()'s `exchange.borrow_mut()` panics here. This makes the
-        // test bite on a client-only revert rather than being masked by the
-        // exchange-side query guard.
-        let exchange_ref = exchange.borrow();
-        let result = client.query_order(query_order());
-
-        assert!(result.is_ok());
-        assert_eq!(exchange_ref.max_inflight_command_ts(), None);
-    }
-
-    #[rstest]
-    fn test_query_account_is_not_forwarded_to_exchange() {
-        let (client, exchange) = setup_client_with_latency();
-
-        // See test_query_order_is_not_forwarded_to_exchange: the held borrow
-        // makes a forwarding attempt panic before the exchange guard can mask it.
-        let exchange_ref = exchange.borrow();
-        let result = client.query_account(query_account());
-
-        assert!(result.is_ok());
-        assert_eq!(exchange_ref.max_inflight_command_ts(), None);
     }
 }

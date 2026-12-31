@@ -23,10 +23,12 @@ unless the order has never been accepted and submission retention applies:
 
 - `SUBMITTED`: rejects the order with reason `INFLIGHT_TIMEOUT`.
 - `PENDING_CANCEL` or `PENDING_UPDATE` under `ResolveLocally`: resolves the order to `CANCELED` with reason
-  `INFLIGHT_TIMEOUT`.
+  `INFLIGHT_TIMEOUT`, or closes it as `FILLED` via a reconciliation `OrderUpdated` when `filled_qty` already
+  covers the confirmed quantity.
 - `PENDING_CANCEL` or `PENDING_UPDATE` under `RetainUnresolved`: rejects the pending command with reason
-  `INFLIGHT_TIMEOUT` and restores the order's status from before the command. The order stays open
-  for later venue evidence.
+  `INFLIGHT_TIMEOUT` and restores the order's status from before the command, or the `TRIGGERED` or
+  `PARTIALLY_FILLED` status it reached while the command was pending. The order stays open for later
+  venue evidence.
 
 For orders that have never been accepted, `SubmissionRecoveryPolicy::RetainUnresolved` requires
 retention, as does Polymarket regardless of the configured policy. Retention stops automatic
@@ -34,10 +36,13 @@ per-order recovery queries while allowing later venue evidence to resolve the or
 [Submission recovery](#submission-recovery) for the retention rules.
 
 :::warning[Restored orders rely on later venue evidence]
-Under `RetainUnresolved`, no order closes on a timeout alone. If a venue cancel event is lost, the restored
-order needs a later event or report to close it. When periodic open-order checks are enabled, either mode
-can obtain that report; open-only checks use a targeted query, subject to the adapter's report semantics and
-the configured lookback. Use full-history checks when an adapter supplies closed orders only through bulk
+Under `RetainUnresolved`, no order closes on a timeout alone. If a venue cancel event is lost, or a
+fully filled order defers closure for a timed-out upsize whose outcome is lost, the restored order
+needs a later event or report to close it (continuous open-order checks via
+`open_check_interval_secs` provide that fallback). When periodic open-order checks are enabled,
+either mode can obtain that report; open-only checks use a targeted query, subject to the adapter's
+report semantics and the configured lookback. Use full-history checks when an adapter supplies
+closed orders only through bulk
 history. See [Open-only mode](#open-only-mode).
 :::
 
@@ -83,7 +88,8 @@ Acknowledgement retires it without transferring recovery to an overlapping comma
 A command dispatched after acknowledgement starts its own in-flight check at dispatch, even if its pending
 event has not arrived. It uses the existing command cleanup rules. For example, a `PARTIALLY_FILLED` order
 status report stops a pending cancel's timeout under both policies. That cleanup rule does not apply to
-standalone fill reports.
+standalone fill reports. It also does not apply to `TRIGGERED` order status reports once a `STOP_LIMIT`,
+`TRAILING_STOP_LIMIT`, or `LIMIT_IF_TOUCHED` order is `PENDING_CANCEL`.
 
 Without submission tracking (`ResolveLocally` and no client-required retention), command dispatch
 starts a fresh recovery budget, and native fill or `Triggered` events do not retire the pending command's timeout.
@@ -190,6 +196,7 @@ an unacknowledged `SUBMITTED` order also stays unresolved when the policy or its
 | `ACCEPTED`         | `CANCELED`   | `CANCELED`   | Venue canceled the order (user action or venue-initiated).              |
 | `ACCEPTED`         | `EXPIRED`    | `EXPIRED`    | Venue reported expiry, for example at the GTD deadline.                 |
 | `ACCEPTED`         | `REJECTED`   | `REJECTED`   | Venue rejected after initial acceptance (rare but possible).            |
+| `TRIGGERED`        | *Not found*  | *Unresolved* | Logs a warning and leaves the order open. The venue outcome is unknown. |
 | `PENDING_UPDATE`   | *Not found*  | *Unresolved* | Modification outcome stays unknown.                                     |
 | `PENDING_CANCEL`   | *Not found*  | *Unresolved* | Cancellation outcome stays unknown.                                     |
 | `PARTIALLY_FILLED` | `CANCELED`   | `CANCELED`   | Order canceled at venue with fills preserved.                           |
@@ -303,14 +310,14 @@ pacing delay; the next status attempt uses the configured delay and the remainin
 
 ## Runtime scenarios
 
-| Scenario                            | Description                                               | System behavior                                   |
-| ----------------------------------- | --------------------------------------------------------- | ------------------------------------------------- |
-| **In-flight submit timeout**        | `SUBMITTED` stays unconfirmed beyond retry exhaustion.    | `ResolveLocally` rejects with `INFLIGHT_TIMEOUT`. |
-| **In-flight cancel/update timeout** | `PENDING_CANCEL` or `PENDING_UPDATE` exceeds the retries. | `ResolveLocally` cancels with `INFLIGHT_TIMEOUT`. |
-| **Open orders check discrepancy**   | Periodic poll detects a venue state change.               | Confirms status and applies transitions.          |
-| **Position check discrepancy**      | Periodic poll detects a position mismatch.                | Generates reconciliation events when eligible.    |
-| **Commission construction failure** | A required fill commission cannot be represented.         | Defers the affected work to a later cycle.        |
-| **Own books audit mismatch**        | Own order books diverge from venue public books.          | Audits and logs inconsistencies.                  |
+| Scenario                            | Description                                               | System behavior                                                                      |
+| ----------------------------------- | --------------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| **In-flight submit timeout**        | `SUBMITTED` stays unconfirmed beyond retry exhaustion.    | `ResolveLocally` rejects with `INFLIGHT_TIMEOUT`.                                    |
+| **In-flight cancel/update timeout** | `PENDING_CANCEL` or `PENDING_UPDATE` exceeds the retries. | `ResolveLocally` cancels with `INFLIGHT_TIMEOUT` (or closes as `FILLED` if covered). |
+| **Open orders check discrepancy**   | Periodic poll detects a venue state change.               | Confirms status and applies transitions.                                             |
+| **Position check discrepancy**      | Periodic poll detects a position mismatch.                | Generates reconciliation events when eligible.                                       |
+| **Commission construction failure** | A required fill commission cannot be represented.         | Defers the affected work to a later cycle.                                           |
+| **Own books audit mismatch**        | Own order books diverge from venue public books.          | Audits and logs inconsistencies.                                                     |
 
 The in-flight timeout rows do not apply to an unacknowledged order when the policy or its client requires
 submission retention. That order stays unresolved. Under `RetainUnresolved`, a cancel or update timeout on

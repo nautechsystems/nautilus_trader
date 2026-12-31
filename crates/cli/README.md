@@ -8,14 +8,13 @@
 
 Command-line interface and tools for [NautilusTrader](https://nautilustrader.io).
 
-The `nautilus-cli` crate provides a command-line interface for managing and
-operating NautilusTrader installations. It includes tools for database management,
-system configuration, and operational utilities:
+The `nautilus-cli` crate provides the `nautilus` binary for PostgreSQL administration and
+catalog migration:
 
-- Database initialization and management commands.
-- PostgreSQL schema setup and maintenance.
-- Configuration validation and setup utilities.
-- System administration and operational tools.
+- `nautilus database`: Initializes or drops the PostgreSQL schema and roles, and assigns account
+  events to a trader.
+- `nautilus catalog migrate-parquet`: Converts a Parquet catalog to the current Parquet schema and
+  layout.
 
 The `nautilus-blockchain` binary provides block sync, DEX pool discovery, and pool analysis.
 Build it from the `nautilus-blockchain` crate with the `hypersync` feature.

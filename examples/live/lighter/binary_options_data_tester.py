@@ -45,6 +45,7 @@ from nautilus_trader.live import LiveNode
 from nautilus_trader.model import ClientId
 from nautilus_trader.model import InstrumentId
 from nautilus_trader.model import TraderId
+from nautilus_trader.testkit import DataTester
 from nautilus_trader.testkit import DataTesterConfig
 
 
@@ -82,19 +83,20 @@ def main() -> None:
         )
         .build()
     )
-    node.add_builtin_actor(
-        "DataTester",
-        DataTesterConfig(
-            client_id=ClientId.from_str(LIGHTER),
-            instrument_ids=instrument_ids,
-            subscribe_book_deltas=True,
-            subscribe_quotes=True,
-            subscribe_trades=True,
-            subscribe_instrument_status=True,
-            subscribe_instrument_close=True,
-            request_trades=True,
-            manage_book=True,
-            log_data=True,
+    node.add_actor(
+        DataTester(
+            DataTesterConfig(
+                client_id=ClientId.from_str(LIGHTER),
+                instrument_ids=instrument_ids,
+                subscribe_book_deltas=True,
+                subscribe_quotes=True,
+                subscribe_trades=True,
+                subscribe_instrument_status=True,
+                subscribe_instrument_close=True,
+                request_trades=True,
+                manage_book=True,
+                log_data=True,
+            ),
         ),
     )
 

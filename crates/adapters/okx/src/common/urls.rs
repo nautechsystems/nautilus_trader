@@ -125,6 +125,7 @@ pub fn derive_ws_url(base_url: &str, channel: &str) -> String {
             return format!("{base}/{channel}");
         }
     }
+
     format!("{url}/{channel}")
 }
 

@@ -20,7 +20,10 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import subprocess
+import sys
 from decimal import Decimal
+from pathlib import Path
 from typing import override
 
 import pytest
@@ -575,6 +578,103 @@ def test_reconciliation_rejects_foreign_returned_reports(source) -> None:
     assert clients[0]._runtime.complete is True
     with pytest.raises(RuntimeError, match="disposed"):
         clients[0].cache.instrument(INSTRUMENT_ID)
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_hosted_run_reports_mass_status_failure_cause(cancel) -> None:
+    """
+    A failed hosted startup reports the client's own error, directly or as a cause.
+    """
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    class Client(TemplateExecutionClient):
+        async def _generate_mass_status(self, _lookback_mins):
+            entered.set()
+            await release.wait()
+            raise ValueError("Venue refused the history request")
+
+    class Factory(ExecutionClientFactory):
+        @staticmethod
+        def create(**kwargs: object) -> Client:
+            return Client(
+                **kwargs,
+                venue=VENUE,
+                account_id=AccountId("TEMPLATE-001"),
+                account_type=AccountType.CASH,
+                oms_type=OmsType.NETTING,
+            )
+
+    async def exercise() -> None:
+        task = asyncio.create_task(node.run_async())
+        async with asyncio.timeout(10):
+            await entered.wait()
+
+            if cancel:
+                task.cancel()
+            release.set()
+            await task
+
+    node, _ = build_node(exec_factory=Factory)
+    with pytest.raises(asyncio.CancelledError if cancel else RuntimeError) as exc_info:
+        asyncio.run(exercise())
+
+    error = exc_info.value.__cause__ if cancel else exc_info.value
+    assert isinstance(error, RuntimeError)
+    assert str(error) == (
+        "Failed to get mass status from TEMPLATE: ValueError: Venue refused the history request"
+    )
+
+
+def test_hosted_run_logs_mass_status_failure_cause() -> None:
+    """
+    The log line for a failed hosted startup carries the client's own error.
+    """
+    code = """
+import asyncio
+import sys
+
+sys.path[:] = sys.argv[1:]
+
+import tests.integration.test_python_adapter_template as source
+from nautilus_trader.common import logging_sync_to_disk
+
+class Client(source.TemplateExecutionClient):
+    async def _generate_mass_status(self, _lookback_mins):
+        raise ValueError("Venue refused the history request")
+
+class Factory(source.ExecutionClientFactory):
+    @staticmethod
+    def create(**kwargs):
+        return Client(
+            **kwargs,
+            venue=source.VENUE,
+            account_id=source.AccountId("TEMPLATE-001"),
+            account_type=source.AccountType.CASH,
+            oms_type=source.OmsType.NETTING,
+        )
+
+node, _ = source.build_node(exec_factory=Factory)
+try:
+    asyncio.run(source.run_hosted(node))
+except RuntimeError:
+    assert logging_sync_to_disk()
+"""
+    # The source root goes last so an installed package takes precedence over the source tree
+    python_root = str(Path(__file__).resolve().parents[2])
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", code, *sys.path, python_root],
+        capture_output=True,
+        encoding="utf-8",
+        timeout=30,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert (
+        "Hosted run failed: Failed to get mass status from TEMPLATE: "
+        "ValueError: Venue refused the history request"
+    ) in result.stderr
 
 
 def test_reconciliation_calls_external_order_and_commission_hooks() -> None:

@@ -121,11 +121,15 @@ impl CoinbaseInstrumentProvider {
         Ok(instruments)
     }
 
-    /// Loads a single instrument by product ID from the REST API.
+    /// Loads and caches an instrument by product ID from the REST API.
     ///
     /// # Errors
     ///
-    /// Returns an error if the HTTP request fails or the response cannot be parsed.
+    /// Returns an error if:
+    /// - The HTTP request fails.
+    /// - The response cannot be parsed.
+    /// - The returned product ID differs from the requested product ID.
+    /// - The product is unsupported.
     pub async fn load(&self, product_id: &str) -> anyhow::Result<InstrumentAny> {
         let (instrument, product) = self.fetch_instrument(product_id).await?;
         self.cache_instruments(std::slice::from_ref(&instrument), &[product]);
@@ -143,7 +147,7 @@ impl CoinbaseInstrumentProvider {
             .await
             .map_err(|e| anyhow::anyhow!("Failed to fetch product '{product_id}': {e}"))?;
 
-        Self::parse_product_response(&json, ts_init)
+        Self::parse_product_response(&json, ts_init, Some(product_id))
     }
 
     /// Parses a products list response and caches the instruments.
@@ -190,7 +194,7 @@ impl CoinbaseInstrumentProvider {
         &self,
         json: &serde_json::Value,
     ) -> anyhow::Result<InstrumentAny> {
-        let (instrument, product) = Self::parse_product_response(json, self.client.ts_now())?;
+        let (instrument, product) = Self::parse_product_response(json, self.client.ts_now(), None)?;
         self.cache_instruments(std::slice::from_ref(&instrument), &[product]);
         Ok(instrument)
     }
@@ -248,9 +252,18 @@ impl CoinbaseInstrumentProvider {
     fn parse_product_response(
         json: &serde_json::Value,
         ts_init: UnixNanos,
+        expected_product_id: Option<&str>,
     ) -> anyhow::Result<(InstrumentAny, Product)> {
         let product: Product =
             serde_json::from_value(json.clone()).map_err(|e| anyhow::anyhow!("{e}"))?;
+
+        if let Some(expected) = expected_product_id {
+            anyhow::ensure!(
+                product.product_id.as_str() == expected,
+                "expected product '{expected}', received '{}'",
+                product.product_id,
+            );
+        }
 
         anyhow::ensure!(
             is_supported_product(&product),
@@ -337,15 +350,19 @@ mod tests {
         let mut response: serde_json::Value =
             serde_json::from_str(&load_test_fixture("http_product.json")).unwrap();
         response["price_increment"] = serde_json::json!("0.01");
-        let (latest, product) =
-            CoinbaseInstrumentProvider::parse_product_response(&response, UnixNanos::from(20))
-                .unwrap();
+        let (latest, product) = CoinbaseInstrumentProvider::parse_product_response(
+            &response,
+            UnixNanos::from(20),
+            None,
+        )
+        .unwrap();
         provider.cache_instruments(std::slice::from_ref(&latest), &[product]);
 
         response["price_increment"] = serde_json::json!("0.001");
         let (fetched, product) = CoinbaseInstrumentProvider::parse_product_response(
             &response,
             UnixNanos::from(timestamp),
+            None,
         )
         .unwrap();
 

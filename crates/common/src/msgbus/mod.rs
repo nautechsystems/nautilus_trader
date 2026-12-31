@@ -73,6 +73,7 @@ use nautilus_model::{
 };
 use smallvec::SmallVec;
 
+pub(crate) use self::api::send_response_envelope_direct;
 #[cfg(feature = "live")]
 pub use self::backing::{
     MessageBusExternalIngress, MessageBusExternalReceiver, external_io_from_backing,

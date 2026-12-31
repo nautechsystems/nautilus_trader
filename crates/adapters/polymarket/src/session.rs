@@ -156,8 +156,9 @@ impl PolymarketSessionKeyClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if the request is rejected, confirmation fails, a timeout occurs, or the
-    /// submission outcome is unknown.
+    /// Returns an error if the request is rejected, confirmation fails, a timeout occurs, the
+    /// submission outcome is unknown, or a previous change on this client failed and the wallet
+    /// nonce has not advanced past its batch.
     pub async fn authorize_session_key(&self, address: &str) -> Result<PolymarketSessionKey> {
         self.mutate(address, true).await?.ok_or_else(|| {
             Error::decode("Session authorization completed without registry metadata")
@@ -177,7 +178,7 @@ impl PolymarketSessionKeyClient {
     async fn mutate(&self, address: &str, authorize: bool) -> Result<Option<PolymarketSessionKey>> {
         let address = self.session_address(address)?;
         let mut mutation = self.mutation.lock().await;
-        if let Some(pending) = mutation.as_ref() {
+        if let Some(pending) = mutation.as_ref().filter(|pending| !pending.rejected) {
             if pending.address != address || pending.valid_until.is_some() != authorize {
                 return Err(pending.unresolved("Resume the previous session operation first"));
             }
@@ -195,9 +196,23 @@ impl PolymarketSessionKeyClient {
                 .abi_encode(),
             };
 
-            let request = self.signed_request(address, data, valid_until).await?;
+            let nonce = self.relayer.get_wallet_nonce(self.signer.address()).await?;
+
+            // Revocations may reuse a failed batch's nonce, so an exposed key never waits for expiry
+            if let Some(failed) = mutation.as_ref()
+                && authorize
+                && nonce <= failed.nonce
+            {
+                return Err(Error::exchange(format!(
+                    "Previous session operation failed, but its signed batch (nonce={}) may still execute; confirm that it cannot, then authorize from a new client",
+                    failed.nonce
+                )));
+            }
+
+            let request = self.signed_request(address, data, nonce, valid_until)?;
             *mutation = Some(SessionMutation {
                 address,
+                nonce,
                 valid_until,
                 body: serde_json::to_string(&request)?.into(),
                 idempotency_key: Uuid::new_v4().to_string(),
@@ -214,7 +229,6 @@ impl PolymarketSessionKeyClient {
         let result = self.submit(pending).await;
         if let Err(e) = result {
             if pending.rejected {
-                *mutation = None;
                 return Err(e);
             }
 
@@ -227,10 +241,7 @@ impl PolymarketSessionKeyClient {
                 *mutation = None;
                 Ok(key)
             }
-            Ok(Err(e)) if pending.rejected => {
-                *mutation = None;
-                Err(e)
-            }
+            Ok(Err(e)) if pending.rejected => Err(e),
             Ok(Err(e)) => Err(pending.unresolved(&e.to_string())),
             Err(_) => Err(pending.unresolved("Session confirmation timed out")),
         }
@@ -300,13 +311,13 @@ impl PolymarketSessionKeyClient {
         Ok(address)
     }
 
-    async fn signed_request(
+    fn signed_request(
         &self,
         address: Address,
         data: Vec<u8>,
+        nonce: U256,
         valid_until: Option<u64>,
     ) -> Result<SessionRequest> {
-        let nonce = self.relayer.get_wallet_nonce(self.signer.address()).await?;
         let deadline = U256::from(unix_seconds() + BATCH_DEADLINE_SECS);
 
         let calls = [DepositWalletCall {
@@ -451,6 +462,7 @@ struct RevocationResponse {
 #[derive(Debug)]
 struct SessionMutation {
     address: Address,
+    nonce: U256,
     valid_until: Option<u64>,
     body: SecretString,
     idempotency_key: String,

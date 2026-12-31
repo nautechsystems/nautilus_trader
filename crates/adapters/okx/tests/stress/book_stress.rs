@@ -84,7 +84,6 @@ type OkxSession = Session<Okx>;
 fn main() {
     stress::run::<Okx, _, _>(|args| async move {
         let ids = SYMBOLS.map(|s| InstrumentId::from(format!("{s}.OKX")));
-
         match args.scenario() {
             "churn" => churn(&args, &ids).await,
             "initial" => initial(&args, &ids).await,
@@ -99,7 +98,6 @@ async fn churn(args: &StressArgs, ids: &[InstrumentId; 8]) -> String {
     let timeout = args.timeout_secs();
     let mut total = 0;
     let mut session = OkxSession::connect(args).await;
-
     for id in ids {
         session.subscribe(*id);
     }
@@ -146,7 +144,6 @@ async fn churn(args: &StressArgs, ids: &[InstrumentId; 8]) -> String {
                 session.observe(Duration::from_secs(2)).await;
                 reconnect(&mut session, PUBLIC);
                 session.observe(Duration::from_secs(4)).await;
-
                 for id in &ids[..6] {
                     session.fault(id).hold = false;
                 }
@@ -211,7 +208,6 @@ async fn churn(args: &StressArgs, ids: &[InstrumentId; 8]) -> String {
                     .filter(|id| !targets.contains(id))
                     .collect::<Vec<_>>();
                 session.healthy(&remaining).await;
-
                 for id in &targets {
                     session.subscribe(*id);
                 }
@@ -284,7 +280,6 @@ async fn churn(args: &StressArgs, ids: &[InstrumentId; 8]) -> String {
 
                 total += session.batches();
                 session = session.restart().await;
-
                 for id in ids {
                     session.subscribe(*id);
                 }
@@ -316,7 +311,6 @@ async fn initial(args: &StressArgs, ids: &[InstrumentId; 8]) -> String {
 
     for round in 0..args.rounds() {
         let mut session = OkxSession::connect(args).await;
-
         for id in ids {
             let mut fault = session.fault(id);
             fault.drop_snapshots = 1;
@@ -348,7 +342,6 @@ async fn initial(args: &StressArgs, ids: &[InstrumentId; 8]) -> String {
         }
 
         session.healthy(ids).await;
-
         for id in ids {
             let fault = session.fault(id).clone();
             assert_eq!(fault.corrupted, 0);
@@ -376,7 +369,6 @@ async fn turnover(args: &StressArgs, ids: &[InstrumentId; 8]) -> String {
     let timeout = args.timeout_secs();
     let mut session = OkxSession::connect(args).await;
     let quiet = [ids[0], ids[4], ids[6]];
-
     for id in &quiet {
         session.fault(id).hold = true;
     }
@@ -410,7 +402,6 @@ async fn turnover(args: &StressArgs, ids: &[InstrumentId; 8]) -> String {
     stress::check("initial_silence", "books=3");
     session.proxy().release();
     session.healthy(ids).await;
-
     for round in 0..args.rounds() {
         let id = ids[if round % 2 == 0 { 0 } else { 4 }];
 
@@ -426,7 +417,6 @@ async fn turnover(args: &StressArgs, ids: &[InstrumentId; 8]) -> String {
         session
             .until(Duration::from_secs(30), "turnover recovery boundary", |s| {
                 let fault = s.fault(&id);
-
                 if round % 3 == 0 {
                     fault.corrupted > corrupted
                 } else {
@@ -465,7 +455,6 @@ async fn turnover(args: &StressArgs, ids: &[InstrumentId; 8]) -> String {
 async fn boundaries(args: &StressArgs, ids: &[InstrumentId; 8]) -> String {
     let timeout = args.timeout_secs();
     let mut session = OkxSession::connect(args).await;
-
     for id in ids {
         session.subscribe(*id);
     }
@@ -474,10 +463,10 @@ async fn boundaries(args: &StressArgs, ids: &[InstrumentId; 8]) -> String {
     recover_without_reconnect(&mut session, &ids[..6], if timeout > 0 { 3 } else { 0 }).await;
 
     let targets = [ids[0], ids[4]];
-
     for id in targets {
         let connections = session.proxy().connections(PUBLIC);
         let cuts = session.proxy().cuts();
+
         {
             let mut fault = session.fault(&id);
             fault.corrupt = 1;
@@ -485,7 +474,6 @@ async fn boundaries(args: &StressArgs, ids: &[InstrumentId; 8]) -> String {
         }
 
         session.venue_mut().expected_epochs[0] = connections + 1;
-
         for public_id in &ids[..6] {
             session.expect_snapshot(*public_id);
         }
@@ -593,6 +581,7 @@ async fn recover_without_reconnect(session: &mut OkxSession, ids: &[InstrumentId
             let mut fault = session.fault(id);
             fault.corrupt = 1;
             fault.drop_snapshots = drops;
+
             (
                 *id,
                 fault.corrupted,
@@ -609,7 +598,6 @@ async fn recover_without_reconnect(session: &mut OkxSession, ids: &[InstrumentId
 
     session.healthy(ids).await;
     session.observe(Duration::from_secs(5)).await;
-
     for (id, corrupted, dropped, unsubscribes, snapshots) in before {
         let fault = session.fault(&id).clone();
         assert_eq!(fault.corrupted, corrupted + 1);
@@ -633,7 +621,6 @@ async fn recover_without_reconnect(session: &mut OkxSession, ids: &[InstrumentId
 // from the connection after any pending cuts
 fn reconnect(session: &mut OkxSession, route: &'static str) {
     let business = route == BUSINESS;
-
     let pending = if business {
         0
     } else {
@@ -824,7 +811,6 @@ impl WireConnection for OkxConnection {
         }
 
         let channel = frame["arg"]["channel"].as_str().unwrap_or("");
-
         if !BOOK_CHANNELS.contains(&channel) || !frame["data"].is_array() {
             return Upstream::Other;
         }
@@ -832,7 +818,6 @@ impl WireConnection for OkxConnection {
         let snapshot = frame["action"] == "snapshot" || channel == "sprd-books5";
         let key = symbol(&frame["arg"]).unwrap().to_string();
         let book = self.books.entry(key.clone()).or_default();
-
         for data in frame["data"].as_array().unwrap() {
             apply(book, data, snapshot);
             self.views.record(

@@ -16,10 +16,13 @@
 //! Integration tests for the Coinbase data client.
 
 use std::{
+    cell::{Cell, RefCell},
+    io::ErrorKind,
     net::SocketAddr,
     num::NonZeroUsize,
     ops::Range,
     path::PathBuf,
+    rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -39,32 +42,51 @@ use axum::{
 use futures_util::StreamExt;
 use jiff::Timestamp;
 use nautilus_coinbase::{
-    CoinbaseDataClient, CoinbaseDataClientConfig,
-    common::consts::{COINBASE_CLIENT_ID, COINBASE_VENUE},
+    CoinbaseDataClient, CoinbaseDataClientConfig, CoinbaseDataClientFactory,
+    common::{
+        consts::{COINBASE_CLIENT_ID, COINBASE_VENUE},
+        enums::CoinbaseWsChannel,
+    },
+    http::{models::ProductsResponse, parse::parse_instrument},
+    websocket::{client::CoinbaseWebSocketClient, handler::NautilusWsMessage},
 };
 use nautilus_common::{
+    actor::{DataActor, DataActorConfig, DataActorCore},
     clients::DataClient,
+    config::ConfigError,
+    enums::Environment,
     live::runner::{replace_data_event_sender, replace_system_event_sender},
     messages::{
         DataEvent, DataResponse, SystemEvent,
         data::{
-            RequestBars, RequestBookSnapshot, RequestInstrument, RequestInstruments, RequestTrades,
-            SubscribeBars, SubscribeBookDeltas, SubscribeFundingRates, SubscribeIndexPrices,
+            DataResponseEnvelope, IntoInstrumentIds, RequestBars, RequestBookSnapshot,
+            RequestInstrument, RequestInstruments, RequestTrades, SubscribeBars,
+            SubscribeBookDeltas, SubscribeFundingRates, SubscribeIndexPrices, SubscribeInstrument,
             SubscribeInstrumentStatus, SubscribeQuotes, SubscribeTrades, SubscriptionError,
-            UnsubscribeFundingRates, UnsubscribeIndexPrices, UnsubscribeInstrument,
+            UnsubscribeBars, UnsubscribeBookDeltas, UnsubscribeFundingRates,
+            UnsubscribeIndexPrices, UnsubscribeInstrument, UnsubscribeQuotes, UnsubscribeTrades,
         },
         system::SocketState,
     },
+    nautilus_actor,
     testing::wait_until_async,
 };
 use nautilus_core::{Params, UUID4, UnixNanos, time::get_atomic_clock_realtime};
-use nautilus_live::{SocketReconnectRegistry, SocketReconnectRequestOutcome};
-use nautilus_model::{
-    data::{BarType, Data},
-    enums::BookType,
-    identifiers::{ClientId, InstrumentId},
-    instruments::Instrument,
+use nautilus_live::{
+    SocketReconnectRegistry, SocketReconnectRequestOutcome,
+    node::{LiveNode, LiveNodeHandle},
 };
+use nautilus_model::{
+    data::{
+        Bar, BarType, Data, FundingRateUpdate, IndexPriceUpdate, OrderBookDelta, OrderBookDeltas,
+        QuoteTick, TradeTick,
+    },
+    enums::{AggressorSide, BookAction, BookType, OrderSide},
+    identifiers::{ClientId, InstrumentId, TraderId},
+    instruments::Instrument,
+    types::{Currency, Price, Quantity},
+};
+use nautilus_network::{TransportError, websocket::TransportBackend};
 use rstest::rstest;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -88,33 +110,40 @@ fn load_json_str(filename: &str) -> String {
 #[derive(Clone)]
 struct TestServerState {
     products_response: Option<Value>,
+    product_response: Option<(&'static str, Value)>,
+    product_response_once: Option<(usize, Value)>,
     book_response: Option<Value>,
     ticker_response: Option<Value>,
     candles_response: Option<Value>,
     book_failures: Option<tokio::sync::mpsc::UnboundedSender<()>>,
+    book_requests: Option<tokio::sync::mpsc::UnboundedSender<ProductBookQuery>>,
     // Counts single-product GETs so derivatives-poll tests can assert that
     // the REST path is reached at least once per poll tick.
     product_hits: Arc<AtomicUsize>,
-    product_requests: Option<tokio::sync::mpsc::UnboundedSender<()>>,
+    product_requests: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     // When true, `handle_product` blocks on `product_release` before replying
     // so concurrency tests can deterministically hold a REST call "in flight"
     // while they fire unsubscribe commands. Each successful `add_permits(1)`
     // on the semaphore releases exactly one stalled handler.
     product_stall_enabled: Arc<AtomicBool>,
     product_release: Arc<tokio::sync::Semaphore>,
-    candle_requests: Option<tokio::sync::mpsc::UnboundedSender<(String, String)>>,
+    candle_requests: Option<tokio::sync::mpsc::UnboundedSender<(String, CandlesQuery)>>,
     trade_requests: Option<tokio::sync::mpsc::UnboundedSender<(String, String)>>,
     send_candles_before_ticker: bool,
+    ws_connections: Option<tokio::sync::mpsc::UnboundedSender<WebSocket>>,
 }
 
 impl Default for TestServerState {
     fn default() -> Self {
         Self {
             products_response: None,
+            product_response: None,
+            product_response_once: None,
             book_response: None,
             ticker_response: None,
             candles_response: None,
             book_failures: None,
+            book_requests: None,
             product_hits: Arc::default(),
             product_requests: None,
             product_stall_enabled: Arc::default(),
@@ -122,19 +151,21 @@ impl Default for TestServerState {
             candle_requests: None,
             trade_requests: None,
             send_candles_before_ticker: false,
+            ws_connections: None,
         }
     }
 }
 
 #[derive(Deserialize)]
 struct ProductBookQuery {
-    #[allow(dead_code)]
     product_id: Option<String>,
     limit: Option<u32>,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, PartialEq, Eq, Deserialize)]
 struct CandlesQuery {
+    start: i64,
+    end: i64,
     granularity: String,
 }
 
@@ -149,10 +180,10 @@ async fn handle_product(
     State(state): State<TestServerState>,
     axum::extract::Path(product_id): axum::extract::Path<String>,
 ) -> impl IntoResponse {
-    state.product_hits.fetch_add(1, Ordering::SeqCst);
+    let request_index = state.product_hits.fetch_add(1, Ordering::SeqCst);
 
     if let Some(requests) = &state.product_requests {
-        let _ = requests.send(());
+        let _ = requests.send(product_id.clone());
     }
 
     if state.product_stall_enabled.load(Ordering::SeqCst) {
@@ -164,6 +195,18 @@ async fn handle_product(
         }
     }
 
+    if let Some((index, product)) = state.product_response_once
+        && index == request_index
+    {
+        return Json(product).into_response();
+    }
+
+    if let Some((symbol, product)) = state.product_response
+        && symbol == product_id
+    {
+        return Json(product).into_response();
+    }
+
     if product_id == "BTC-USD" {
         let product = load_json("http_product.json");
         Json(product).into_response()
@@ -173,20 +216,7 @@ async fn handle_product(
         product["product_type"] = json!("UNKNOWN_PRODUCT_TYPE");
         Json(product).into_response()
     } else if product_id == "BIP-20DEC30-CDE" {
-        // Return a perpetual payload with the derivatives fields the poll
-        // manager reads. The shared future fixture has two products and
-        // doesn't populate funding fields on the PERP row, so splice in
-        // explicit values the tests assert against.
-        let payload = load_json("http_products_future.json");
-        let mut product = payload["products"][0].clone();
-        if let Some(details) = product.get_mut("future_product_details") {
-            details["index_price"] = json!("79190.103206");
-            details["funding_rate"] = json!("0.000004");
-            details["funding_time"] = json!("2026-04-22T15:00:00Z");
-            details["funding_interval"] = json!("3600s");
-        }
-
-        Json(product).into_response()
+        Json(perpetual_poll_product("2026-04-22T15:00:00Z")).into_response()
     } else {
         (
             axum::http::StatusCode::NOT_FOUND,
@@ -196,13 +226,24 @@ async fn handle_product(
     }
 }
 
+fn perpetual_poll_product(funding_time: &str) -> Value {
+    let payload = load_json("http_products_future.json");
+    let mut product = payload["products"][0].clone();
+    let details = &mut product["future_product_details"];
+    details["index_price"] = json!("79190.103206");
+    details["funding_rate"] = json!("0.000004");
+    details["funding_time"] = json!(funding_time);
+    details["funding_interval"] = json!("3600s");
+    product
+}
+
 async fn handle_candles(
     State(state): State<TestServerState>,
     Path(product_id): Path<String>,
     Query(query): Query<CandlesQuery>,
 ) -> impl IntoResponse {
     if let Some(tx) = state.candle_requests {
-        tx.send((product_id, query.granularity)).unwrap();
+        tx.send((product_id, query)).unwrap();
     }
 
     let candles = state
@@ -257,6 +298,10 @@ async fn handle_product_book(
         }
     }
 
+    if let Some(tx) = state.book_requests {
+        tx.send(query).unwrap();
+    }
+
     Json(book).into_response()
 }
 
@@ -276,7 +321,13 @@ async fn handle_health() -> impl IntoResponse {
 }
 
 async fn handle_ws_upgrade(ws: WebSocketUpgrade, State(state): State<TestServerState>) -> Response {
-    ws.on_upgrade(move |socket| handle_ws_socket(socket, state.send_candles_before_ticker))
+    ws.on_upgrade(move |socket| async move {
+        if let Some(connections) = state.ws_connections {
+            connections.send(socket).expect("test receives WebSocket");
+        } else {
+            handle_ws_socket(socket, state.send_candles_before_ticker).await;
+        }
+    })
 }
 
 async fn handle_ws_socket(mut socket: WebSocket, send_candles_before_ticker: bool) {
@@ -512,6 +563,91 @@ async fn test_data_client_connect_disconnect() {
 }
 
 #[rstest]
+#[case::default(None, 30)]
+#[case::configured(Some(7), 7)]
+#[tokio::test]
+async fn test_data_client_websocket_connect_timeout(
+    #[case] timeout_secs: Option<u64>,
+    #[case] expected_secs: u64,
+) {
+    let handshake_started = Arc::new(tokio::sync::Notify::new());
+
+    let router = create_test_router(TestServerState::default()).route(
+        "/stalled-ws",
+        get({
+            let handshake_started = Arc::clone(&handshake_started);
+            move |_: WebSocketUpgrade| async move {
+                handshake_started.notify_one();
+                std::future::pending::<Response>().await
+            }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
+    replace_data_event_sender(tx);
+
+    let mut config = create_data_client_config(addr);
+    config.base_url_ws = Some(format!("ws://{addr}/stalled-ws"));
+    if let Some(timeout_secs) = timeout_secs {
+        config.ws_timeout_secs = timeout_secs;
+    }
+
+    let mut client = CoinbaseDataClient::new(*COINBASE_CLIENT_ID, config).unwrap();
+
+    let error = {
+        let connect = client.connect();
+        tokio::pin!(connect);
+        tokio::select! {
+            result = &mut connect => panic!("connection finished before the handshake stalled: {result:?}"),
+            result = tokio::time::timeout(Duration::from_secs(5), handshake_started.notified()) => {
+                result.expect("WebSocket upgrade request did not reach the server");
+            }
+        }
+
+        tokio::time::pause();
+        tokio::time::timeout(Duration::from_secs(expected_secs + 1), connect)
+            .await
+            .expect("connection did not enforce its configured timeout")
+            .unwrap_err()
+    };
+
+    server.abort();
+    assert!(server.await.unwrap_err().is_cancelled());
+
+    let Some(TransportError::Io(error)) = error.downcast_ref::<TransportError>() else {
+        panic!("expected a WebSocket transport I/O error, found {error:#}");
+    };
+
+    assert_eq!(error.kind(), ErrorKind::TimedOut);
+    assert_eq!(
+        error.to_string(),
+        format!("connection timed out after {expected_secs}s")
+    );
+    assert!(client.is_disconnected());
+}
+
+#[rstest]
+fn test_data_client_rejects_zero_websocket_connect_timeout() {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
+    replace_data_event_sender(tx);
+
+    let config = CoinbaseDataClientConfig {
+        ws_timeout_secs: 0,
+        ..CoinbaseDataClientConfig::default()
+    };
+
+    let error = CoinbaseDataClient::new(*COINBASE_CLIENT_ID, config).unwrap_err();
+
+    assert_eq!(
+        error.downcast_ref::<ConfigError>(),
+        Some(&ConfigError::range("ws_timeout_secs", "must be positive"))
+    );
+}
+
+#[rstest]
 #[tokio::test]
 async fn test_data_client_connect_is_idempotent() {
     let state = TestServerState::default();
@@ -659,6 +795,578 @@ async fn test_data_client_subscribe_quotes() {
         matches!(event, DataEvent::Data(Data::Quote(_))),
         "Expected Quote event, was: {event:?}"
     );
+
+    client.disconnect().await.unwrap();
+}
+
+const CANONICAL_TICK_PRODUCT: &str = "BTC-USD";
+const ALIAS_TICK_PRODUCT: &str = "BTC-USDC";
+const TICK_BARRIER_PRODUCT: &str = "ETH-USD";
+const QUOTE_CHANNEL: CoinbaseWsChannel = CoinbaseWsChannel::Ticker;
+const TRADE_CHANNEL: CoinbaseWsChannel = CoinbaseWsChannel::MarketTrades;
+
+async fn tick_client(
+    bootstrap_alias: bool,
+    configure: impl FnOnce(SocketAddr) -> CoinbaseDataClientConfig,
+) -> (
+    CoinbaseDataClient,
+    tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
+    tokio::sync::mpsc::UnboundedReceiver<WebSocket>,
+    SocketReconnectRegistry,
+) {
+    let mut products = load_json("http_products.json");
+    let rows = products["products"].as_array_mut().unwrap();
+    let mut barrier = rows
+        .iter()
+        .find(|product| product["product_id"] == CANONICAL_TICK_PRODUCT)
+        .unwrap()
+        .clone();
+    barrier["product_id"] = json!(TICK_BARRIER_PRODUCT);
+    barrier["base_currency_id"] = json!("ETH");
+    barrier["alias_to"] = json!([]);
+    rows.push(barrier);
+
+    let alias_index = rows
+        .iter()
+        .position(|product| product["product_id"] == ALIAS_TICK_PRODUCT)
+        .unwrap();
+    let alias = &mut rows[alias_index];
+    alias["price_increment"] = json!("0.001");
+    alias["base_increment"] = json!("0.000001");
+
+    let product_response =
+        (!bootstrap_alias).then(|| (ALIAS_TICK_PRODUCT, rows.remove(alias_index)));
+    let (ws_tx, ws_rx) = tokio::sync::mpsc::unbounded_channel();
+
+    let addr = start_mock_server(TestServerState {
+        products_response: Some(products),
+        product_response,
+        ws_connections: Some(ws_tx),
+        ..TestServerState::default()
+    })
+    .await;
+
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    replace_data_event_sender(tx);
+
+    let registry = SocketReconnectRegistry::default();
+    let client = registry
+        .scope(|| CoinbaseDataClient::new(*COINBASE_CLIENT_ID, configure(addr)))
+        .unwrap();
+    (client, rx, ws_rx, registry)
+}
+
+async fn connect_tick_client(
+    client: &mut CoinbaseDataClient,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
+) {
+    client.connect().await.unwrap();
+
+    while rx.try_recv().is_ok() {}
+}
+
+fn subscribe_ticks(client: &mut CoinbaseDataClient, channel: CoinbaseWsChannel, product: &str) {
+    let id = InstrumentId::from(format!("{product}.COINBASE").as_str());
+    let client_id = Some(*COINBASE_CLIENT_ID);
+    let command_id = UUID4::new();
+    let ts = UnixNanos::default();
+
+    match channel {
+        QUOTE_CHANNEL => client.subscribe_quotes(SubscribeQuotes::new(
+            id, client_id, None, command_id, ts, None, None,
+        )),
+        TRADE_CHANNEL => client.subscribe_trades(SubscribeTrades::new(
+            id, client_id, None, command_id, ts, None, None,
+        )),
+        _ => unreachable!(),
+    }
+    .unwrap();
+}
+
+fn unsubscribe_ticks(client: &mut CoinbaseDataClient, channel: CoinbaseWsChannel, product: &str) {
+    let id = InstrumentId::from(format!("{product}.COINBASE").as_str());
+    let client_id = Some(*COINBASE_CLIENT_ID);
+    let command_id = UUID4::new();
+    let ts = UnixNanos::default();
+
+    match channel {
+        QUOTE_CHANNEL => client.unsubscribe_quotes(&UnsubscribeQuotes::new(
+            id, client_id, None, command_id, ts, None, None,
+        )),
+        TRADE_CHANNEL => client.unsubscribe_trades(&UnsubscribeTrades::new(
+            id, client_id, None, command_id, ts, None, None,
+        )),
+        _ => unreachable!(),
+    }
+    .unwrap();
+}
+
+async fn next_tick_socket(
+    sockets: &mut tokio::sync::mpsc::UnboundedReceiver<WebSocket>,
+) -> WebSocket {
+    tokio::time::timeout(Duration::from_secs(5), sockets.recv())
+        .await
+        .expect("WebSocket connection deadline")
+        .expect("WebSocket connection channel open")
+}
+
+async fn next_tick_command(socket: &mut WebSocket) -> Value {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match socket.recv().await.unwrap().unwrap() {
+                Message::Text(text) => {
+                    let command = serde_json::from_str::<Value>(&text).unwrap();
+                    if command["channel"] != "heartbeats" {
+                        return command;
+                    }
+                }
+                Message::Ping(data) => socket.send(Message::Pong(data)).await.unwrap(),
+                message => panic!("Unexpected WebSocket message {message:?}"),
+            }
+        }
+    })
+    .await
+    .expect("tick command deadline")
+}
+
+fn tick_command(action: &str, channel: CoinbaseWsChannel, product: &str) -> Value {
+    json!({"type": action, "channel": channel, "product_ids": [product]})
+}
+
+async fn assert_tick_replay(socket: &mut WebSocket) {
+    let mut replayed = [
+        next_tick_command(socket).await,
+        next_tick_command(socket).await,
+    ];
+
+    replayed.sort_by_cached_key(|command| command["channel"].to_string());
+    assert_eq!(
+        replayed,
+        [
+            tick_command("subscribe", TRADE_CHANNEL, CANONICAL_TICK_PRODUCT),
+            tick_command("subscribe", QUOTE_CHANNEL, CANONICAL_TICK_PRODUCT),
+        ]
+    );
+}
+
+async fn reconnect_tick_socket(
+    registry: &SocketReconnectRegistry,
+    sockets: &mut tokio::sync::mpsc::UnboundedReceiver<WebSocket>,
+) -> WebSocket {
+    let mut socket = reconnect_data_socket(registry, sockets).await;
+    assert_tick_replay(&mut socket).await;
+    socket
+}
+
+async fn reconnect_data_socket(
+    registry: &SocketReconnectRegistry,
+    sockets: &mut tokio::sync::mpsc::UnboundedReceiver<WebSocket>,
+) -> WebSocket {
+    let handle = registry
+        .handle(*COINBASE_CLIENT_ID, Ustr::from("coinbase-data-streams"))
+        .unwrap();
+    assert_eq!(
+        handle.request_reconnect(),
+        SocketReconnectRequestOutcome::Accepted
+    );
+    next_tick_socket(sockets).await
+}
+
+async fn assert_tick_routes(
+    socket: &mut WebSocket,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
+    round: u64,
+    quote_products: &[&str],
+    trade_products: &[&str],
+) {
+    let mut quotes = load_json("ws_ticker.json");
+    quotes["sequence_num"] = json!(round * 3);
+    quotes["timestamp"] = json!(format!("2026-04-07T14:30:03.{round:06}Z"));
+    quotes["events"][0]["type"] = json!("update");
+    let ticker = &mut quotes["events"][0]["tickers"][0];
+    ticker["best_bid"] = json!("68900.004");
+    ticker["best_ask"] = json!("68901.009");
+    ticker["best_bid_quantity"] = json!("1.50000021");
+    ticker["best_ask_quantity"] = json!("0.50000082");
+
+    let mut trades = load_json("ws_market_trades.json");
+    trades["sequence_num"] = json!(round * 3 + 1);
+    let trade_id = 995_098_700 + round * 10;
+    let rows = trades["events"][0]["trades"].as_array_mut().unwrap();
+    for (index, (price, size)) in [("68900.504", "0.00150028"), ("68900.009", "0.05000089")]
+        .into_iter()
+        .enumerate()
+    {
+        rows[index]["trade_id"] = json!((trade_id + index as u64).to_string());
+        rows[index]["price"] = json!(price);
+        rows[index]["size"] = json!(size);
+    }
+
+    // The last quote signals that the handler drained both preceding frames
+    let mut barrier = quotes.clone();
+    barrier["sequence_num"] = json!(round * 3 + 2);
+    barrier["events"][0]["tickers"][0]["product_id"] = json!(TICK_BARRIER_PRODUCT);
+
+    for frame in [quotes, trades, barrier] {
+        socket
+            .send(Message::Text(frame.to_string().into()))
+            .await
+            .unwrap();
+    }
+
+    let mut quotes = Vec::new();
+    let mut trades = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match rx.recv().await.unwrap() {
+                DataEvent::Data(Data::Quote(quote)) => {
+                    if quote.instrument_id.symbol.as_str() == TICK_BARRIER_PRODUCT {
+                        break;
+                    }
+
+                    quotes.push(quote);
+                }
+                DataEvent::Data(Data::Trade(trade)) => trades.push(trade),
+                event => panic!("Unexpected data-client event {event:?}"),
+            }
+        }
+    })
+    .await
+    .expect("tick dispatch deadline");
+
+    assert_quote_destinations(&quotes, quote_products, round);
+    assert_trade_destinations(&trades, trade_products, trade_id);
+}
+
+fn assert_quote_destinations(quotes: &[QuoteTick], products: &[&str], round: u64) {
+    assert_eq!(quotes.len(), products.len());
+
+    for product in products {
+        let quote = quotes
+            .iter()
+            .find(|quote| quote.instrument_id.symbol.as_str() == *product)
+            .expect("quote for subscribed product");
+
+        let expected = if *product == ALIAS_TICK_PRODUCT {
+            ["68900.004", "68901.009", "1.500000", "0.500001"]
+        } else {
+            ["68900.00", "68901.01", "1.50000021", "0.50000082"]
+        };
+
+        assert_eq!(
+            quote.instrument_id.to_string(),
+            format!("{product}.COINBASE")
+        );
+        assert_eq!(
+            [
+                quote.bid_price.to_string(),
+                quote.ask_price.to_string(),
+                quote.bid_size.to_string(),
+                quote.ask_size.to_string()
+            ],
+            expected,
+        );
+        assert_eq!(
+            quote.ts_event,
+            UnixNanos::from(1_775_572_203_000_000_000 + round * 1_000)
+        );
+    }
+}
+
+fn assert_trade_destinations(trades: &[TradeTick], products: &[&str], trade_id: u64) {
+    assert_eq!(trades.len(), products.len() * 2);
+
+    for product in products {
+        let ticks: Vec<_> = trades
+            .iter()
+            .filter(|trade| trade.instrument_id.symbol.as_str() == *product)
+            .collect();
+        assert_eq!(ticks.len(), 2);
+
+        for (index, trade) in ticks.into_iter().enumerate() {
+            let expected = if *product == ALIAS_TICK_PRODUCT {
+                [("68900.504", "0.001500"), ("68900.009", "0.050001")]
+            } else {
+                [("68900.50", "0.00150028"), ("68900.01", "0.05000089")]
+            };
+
+            assert_eq!(
+                trade.instrument_id.to_string(),
+                format!("{product}.COINBASE")
+            );
+            assert_eq!(
+                (trade.price.to_string(), trade.size.to_string()),
+                (expected[index].0.to_string(), expected[index].1.to_string())
+            );
+            assert_eq!(
+                trade.trade_id.as_str(),
+                (trade_id + index as u64).to_string()
+            );
+            assert_eq!(
+                trade.aggressor_side,
+                [AggressorSide::Sell, AggressorSide::Buy][index]
+            );
+            assert_eq!(
+                trade.ts_event,
+                UnixNanos::from([1_775_572_202_789_012_000_u64, 1_775_572_202_800_000_000][index])
+            );
+        }
+    }
+}
+
+#[rstest]
+#[case::alias_quotes(QUOTE_CHANNEL, TRADE_CHANNEL)]
+#[case::alias_trades(TRADE_CHANNEL, QUOTE_CHANNEL)]
+#[tokio::test]
+async fn test_data_client_routes_mixed_tick_aliases(
+    #[case] alias_channel: CoinbaseWsChannel,
+    #[case] canonical_channel: CoinbaseWsChannel,
+) {
+    let (mut client, mut rx, mut sockets, _) = tick_client(true, create_data_client_config).await;
+    connect_tick_client(&mut client, &mut rx).await;
+    let mut socket = next_tick_socket(&mut sockets).await;
+
+    for (channel, local_product, wire_product) in [
+        (
+            canonical_channel,
+            CANONICAL_TICK_PRODUCT,
+            CANONICAL_TICK_PRODUCT,
+        ),
+        (alias_channel, ALIAS_TICK_PRODUCT, CANONICAL_TICK_PRODUCT),
+        (QUOTE_CHANNEL, TICK_BARRIER_PRODUCT, TICK_BARRIER_PRODUCT),
+    ] {
+        subscribe_ticks(&mut client, channel, local_product);
+        assert_eq!(
+            next_tick_command(&mut socket).await,
+            tick_command("subscribe", channel, wire_product)
+        );
+    }
+
+    let (quotes, trades) = if alias_channel == QUOTE_CHANNEL {
+        ([ALIAS_TICK_PRODUCT], [CANONICAL_TICK_PRODUCT])
+    } else {
+        ([CANONICAL_TICK_PRODUCT], [ALIAS_TICK_PRODUCT])
+    };
+
+    assert_tick_routes(&mut socket, &mut rx, 1, &quotes, &trades).await;
+
+    unsubscribe_ticks(&mut client, alias_channel, ALIAS_TICK_PRODUCT);
+    assert_eq!(
+        next_tick_command(&mut socket).await,
+        tick_command("unsubscribe", alias_channel, CANONICAL_TICK_PRODUCT)
+    );
+
+    let (quotes, trades) = if alias_channel == QUOTE_CHANNEL {
+        (&[][..], &trades[..])
+    } else {
+        (&quotes[..], &[][..])
+    };
+
+    assert_tick_routes(&mut socket, &mut rx, 2, quotes, trades).await;
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::alias_only(&[ALIAS_TICK_PRODUCT])]
+#[case::both_owners(&[ALIAS_TICK_PRODUCT, CANONICAL_TICK_PRODUCT])]
+#[tokio::test]
+async fn test_data_client_resolves_tick_aliases_after_bootstrap(#[case] owners: &[&str]) {
+    let (mut client, mut rx, mut sockets, _) = tick_client(true, create_data_client_config).await;
+
+    for channel in [QUOTE_CHANNEL, TRADE_CHANNEL] {
+        for product in owners {
+            subscribe_ticks(&mut client, channel, product);
+        }
+    }
+
+    connect_tick_client(&mut client, &mut rx).await;
+    let mut socket = next_tick_socket(&mut sockets).await;
+    assert_tick_replay(&mut socket).await;
+
+    for channel in [QUOTE_CHANNEL, TRADE_CHANNEL] {
+        subscribe_ticks(&mut client, channel, ALIAS_TICK_PRODUCT);
+    }
+
+    subscribe_ticks(&mut client, QUOTE_CHANNEL, TICK_BARRIER_PRODUCT);
+    assert_eq!(
+        next_tick_command(&mut socket).await,
+        tick_command("subscribe", QUOTE_CHANNEL, TICK_BARRIER_PRODUCT)
+    );
+    assert_tick_routes(&mut socket, &mut rx, 1, owners, owners).await;
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::new_topic(false)]
+#[case::shared_topic(true)]
+#[tokio::test]
+async fn test_data_client_resolves_tick_aliases_on_retry(#[case] canonical_active: bool) {
+    let (mut client, mut rx, mut sockets, registry) =
+        tick_client(false, create_data_client_config).await;
+    connect_tick_client(&mut client, &mut rx).await;
+    let mut socket = next_tick_socket(&mut sockets).await;
+
+    for channel in [QUOTE_CHANNEL, TRADE_CHANNEL] {
+        if canonical_active {
+            subscribe_ticks(&mut client, channel, CANONICAL_TICK_PRODUCT);
+            assert_eq!(
+                next_tick_command(&mut socket).await,
+                tick_command("subscribe", channel, CANONICAL_TICK_PRODUCT)
+            );
+        }
+
+        subscribe_ticks(&mut client, channel, ALIAS_TICK_PRODUCT);
+        assert_eq!(
+            next_tick_command(&mut socket).await,
+            tick_command("subscribe", channel, ALIAS_TICK_PRODUCT)
+        );
+    }
+
+    let alias = InstrumentId::from("BTC-USDC.COINBASE");
+    let request_id = UUID4::new();
+    client
+        .request_instrument(RequestInstrument::new(
+            alias,
+            None,
+            None,
+            Some(*COINBASE_CLIENT_ID),
+            request_id,
+            UnixNanos::default(),
+            None,
+        ))
+        .unwrap();
+    let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let DataEvent::Data(Data::Instrument(instrument)) = event else {
+        panic!("Expected aliased instrument, was {event:?}");
+    };
+
+    assert_eq!(instrument.id(), alias);
+
+    let DataEvent::Response(DataResponse::Instrument(response)) = receive_completion(&mut rx).await
+    else {
+        panic!("Expected completion for aliased instrument");
+    };
+
+    assert_eq!(response.correlation_id, request_id);
+    assert_eq!(response.instrument_id, alias);
+
+    for channel in [QUOTE_CHANNEL, TRADE_CHANNEL] {
+        subscribe_ticks(&mut client, channel, ALIAS_TICK_PRODUCT);
+
+        if !canonical_active {
+            assert_eq!(
+                next_tick_command(&mut socket).await,
+                tick_command("subscribe", channel, CANONICAL_TICK_PRODUCT)
+            );
+        }
+    }
+
+    subscribe_ticks(&mut client, QUOTE_CHANNEL, TICK_BARRIER_PRODUCT);
+    assert_eq!(
+        next_tick_command(&mut socket).await,
+        tick_command("subscribe", QUOTE_CHANNEL, TICK_BARRIER_PRODUCT)
+    );
+
+    let owners = if canonical_active {
+        &[CANONICAL_TICK_PRODUCT, ALIAS_TICK_PRODUCT][..]
+    } else {
+        &[ALIAS_TICK_PRODUCT][..]
+    };
+
+    assert_tick_routes(&mut socket, &mut rx, 1, owners, owners).await;
+
+    unsubscribe_ticks(&mut client, QUOTE_CHANNEL, TICK_BARRIER_PRODUCT);
+    assert_eq!(
+        next_tick_command(&mut socket).await,
+        tick_command("unsubscribe", QUOTE_CHANNEL, TICK_BARRIER_PRODUCT)
+    );
+    let mut socket = reconnect_tick_socket(&registry, &mut sockets).await;
+    subscribe_ticks(&mut client, QUOTE_CHANNEL, TICK_BARRIER_PRODUCT);
+    assert_eq!(
+        next_tick_command(&mut socket).await,
+        tick_command("subscribe", QUOTE_CHANNEL, TICK_BARRIER_PRODUCT)
+    );
+    assert_tick_routes(&mut socket, &mut rx, 2, owners, owners).await;
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::retire_alias(ALIAS_TICK_PRODUCT, CANONICAL_TICK_PRODUCT)]
+#[case::retire_canonical(CANONICAL_TICK_PRODUCT, ALIAS_TICK_PRODUCT)]
+#[tokio::test]
+async fn test_data_client_shares_tick_topics_until_last_owner_leaves(
+    #[case] retiring: &str,
+    #[case] surviving: &str,
+) {
+    let (mut client, mut rx, mut sockets, registry) =
+        tick_client(true, create_data_client_config).await;
+    connect_tick_client(&mut client, &mut rx).await;
+    let mut socket = next_tick_socket(&mut sockets).await;
+    let owners = [CANONICAL_TICK_PRODUCT, ALIAS_TICK_PRODUCT];
+    for channel in [QUOTE_CHANNEL, TRADE_CHANNEL] {
+        for product in owners {
+            subscribe_ticks(&mut client, channel, product);
+        }
+
+        subscribe_ticks(&mut client, channel, retiring);
+    }
+
+    subscribe_ticks(&mut client, QUOTE_CHANNEL, TICK_BARRIER_PRODUCT);
+
+    for (channel, product) in [
+        (QUOTE_CHANNEL, CANONICAL_TICK_PRODUCT),
+        (TRADE_CHANNEL, CANONICAL_TICK_PRODUCT),
+        (QUOTE_CHANNEL, TICK_BARRIER_PRODUCT),
+    ] {
+        assert_eq!(
+            next_tick_command(&mut socket).await,
+            tick_command("subscribe", channel, product)
+        );
+    }
+
+    assert_tick_routes(&mut socket, &mut rx, 1, &owners, &owners).await;
+
+    for channel in [QUOTE_CHANNEL, TRADE_CHANNEL] {
+        unsubscribe_ticks(&mut client, channel, retiring);
+    }
+
+    assert_tick_routes(&mut socket, &mut rx, 2, &[surviving], &[surviving]).await;
+    unsubscribe_ticks(&mut client, QUOTE_CHANNEL, TICK_BARRIER_PRODUCT);
+    assert_eq!(
+        next_tick_command(&mut socket).await,
+        tick_command("unsubscribe", QUOTE_CHANNEL, TICK_BARRIER_PRODUCT)
+    );
+
+    let mut socket = reconnect_tick_socket(&registry, &mut sockets).await;
+    subscribe_ticks(&mut client, QUOTE_CHANNEL, TICK_BARRIER_PRODUCT);
+    assert_eq!(
+        next_tick_command(&mut socket).await,
+        tick_command("subscribe", QUOTE_CHANNEL, TICK_BARRIER_PRODUCT)
+    );
+    assert_tick_routes(&mut socket, &mut rx, 3, &[surviving], &[surviving]).await;
+
+    for channel in [QUOTE_CHANNEL, TRADE_CHANNEL] {
+        unsubscribe_ticks(&mut client, channel, surviving);
+        unsubscribe_ticks(&mut client, channel, surviving);
+    }
+
+    assert_tick_routes(&mut socket, &mut rx, 4, &[], &[]).await;
+    unsubscribe_ticks(&mut client, QUOTE_CHANNEL, TICK_BARRIER_PRODUCT);
+
+    for (channel, product) in [
+        (QUOTE_CHANNEL, CANONICAL_TICK_PRODUCT),
+        (TRADE_CHANNEL, CANONICAL_TICK_PRODUCT),
+        (QUOTE_CHANNEL, TICK_BARRIER_PRODUCT),
+    ] {
+        assert_eq!(
+            next_tick_command(&mut socket).await,
+            tick_command("unsubscribe", channel, product)
+        );
+    }
 
     client.disconnect().await.unwrap();
 }
@@ -819,40 +1527,145 @@ async fn test_data_client_request_instruments_completion(
 #[rstest]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_data_client_request_instrument() {
-    let state = TestServerState::default();
-    let addr = start_mock_server(state).await;
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
-    replace_data_event_sender(tx);
+    let products = load_json("http_products.json");
 
-    let config = create_data_client_config(addr);
-    let mut client = CoinbaseDataClient::new(*COINBASE_CLIENT_ID, config).unwrap();
+    let state = TestServerState {
+        products_response: Some(json!({"products": []})),
+        product_response: Some(("BTC-USDC", products["products"][1].clone())),
+        ..TestServerState::default()
+    };
+
+    let product_hits = state.product_hits.clone();
+    let (mut client, mut rx) = start_request_client(state).await;
     client.connect().await.unwrap();
 
-    while rx.try_recv().is_ok() {}
+    let instrument_id = InstrumentId::from("BTC-USDC.COINBASE");
+    let client_id = ClientId::from("INSTRUMENT-REQUEST");
+    let request_id = UUID4::new();
+    let params = Params::new([("source".to_owned(), json!("request_instrument"))].into());
+    let ts_init = get_atomic_clock_realtime().get_time_ns();
+
+    let request = RequestInstrument::new(
+        instrument_id,
+        None,
+        None,
+        Some(client_id),
+        request_id,
+        ts_init,
+        Some(params.clone()),
+    );
+
+    client.request_instrument(request).unwrap();
+
+    let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("timeout waiting for instrument publication")
+        .expect("channel closed");
+
+    let DataEvent::Data(Data::Instrument(published)) = event else {
+        panic!("Expected instrument publication, was: {event:?}");
+    };
+
+    let response = finish_request(&mut client, &mut rx, request_id, None)
+        .await
+        .unwrap();
+
+    let DataResponse::Instrument(response) = response else {
+        panic!("Expected instrument response, was: {response:?}");
+    };
+
+    assert_eq!(product_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(response.client_id, client_id);
+    assert_eq!(response.instrument_id, instrument_id);
+    assert_eq!(response.data.id(), instrument_id);
+    assert_eq!(response.data.raw_symbol(), instrument_id.symbol);
+    assert_eq!(response.data.base_currency().unwrap().code, "BTC");
+    assert_eq!(response.data.quote_currency().code, "USDC");
+    assert_eq!(response.data.price_increment(), Price::from("0.01"));
+    assert_eq!(response.data.size_increment(), Quantity::from("0.00000001"));
+    assert_eq!(response.start, None);
+    assert_eq!(response.end, None);
+    assert_eq!(response.params, Some(params));
+    assert!(ts_init <= response.data.ts_init());
+    assert!(response.data.ts_init() <= response.ts_init);
+    assert!(published.same_definition(&response.data));
+    assert_eq!(published.ts_init(), response.data.ts_init());
+}
+
+#[rstest]
+#[case::alias("USDC")]
+#[case::unregistered_currency("XCOINBASEIDENTITY")]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_data_client_request_instrument_rejects_foreign_product(#[case] quote: &str) {
+    let products = load_json("http_products.json");
+    let mut product = products["products"][1].clone();
+    product["quote_currency_id"] = json!(quote);
+    let currency = Currency::try_from_str(quote);
+
+    let state = TestServerState {
+        product_response: Some(("BTC-USD", product)),
+        ..TestServerState::default()
+    };
+
+    let product_hits = state.product_hits.clone();
+    let (mut client, mut rx) = start_request_client(state).await;
 
     let instrument_id = InstrumentId::from("BTC-USD.COINBASE");
+    let foreign_id = InstrumentId::from("BTC-USDC.COINBASE");
+    let request_id = UUID4::new();
+    let ts_init = UnixNanos::default();
+
     let request = RequestInstrument::new(
         instrument_id,
         None,
         None,
         Some(*COINBASE_CLIENT_ID),
-        UUID4::new(),
-        UnixNanos::default(),
+        request_id,
+        ts_init,
         None,
     );
-    client.request_instrument(request).unwrap();
 
+    client.request_instrument(request).unwrap();
     let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
         .await
-        .expect("timeout waiting for instrument response")
+        .expect("timeout waiting for instrument failure")
         .expect("channel closed");
 
-    assert!(
-        matches!(event, DataEvent::Response(DataResponse::Instrument(_))),
-        "Expected Instrument response, was: {event:?}"
-    );
-
+    client
+        .subscribe_instrument(SubscribeInstrument::new(
+            vec![instrument_id, foreign_id],
+            Some(*COINBASE_CLIENT_ID),
+            None,
+            UUID4::new(),
+            ts_init,
+            None,
+            None,
+        ))
+        .unwrap();
     client.disconnect().await.unwrap();
+
+    let DataEvent::RequestFailed(failure) = event else {
+        panic!("Expected instrument failure, was: {event:?}");
+    };
+
+    assert_eq!(failure.request_id, request_id);
+    assert!(failure.response.is_none());
+    assert!(
+        failure
+            .reason
+            .contains("expected product 'BTC-USD', received 'BTC-USDC'"),
+        "{}",
+        failure.reason,
+    );
+    assert_eq!(product_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(Currency::try_from_str(quote), currency);
+    assert!(
+        matches!(
+            rx.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ),
+        "unexpected publication or second completion",
+    );
 }
 
 #[rstest]
@@ -960,46 +1773,60 @@ async fn test_data_client_request_instrument_uses_newer_cached_definition() {
 }
 
 #[rstest]
+#[case::wrapped("BTC-USD", false)]
+#[case::bare_alias("BTC-USDC", true)]
 #[tokio::test(flavor = "multi_thread")]
-async fn test_data_client_request_book_snapshot() {
-    let state = TestServerState::default();
-    let addr = start_mock_server(state).await;
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
-    replace_data_event_sender(tx);
+async fn test_data_client_request_book_snapshot(#[case] product: &str, #[case] bare: bool) {
+    let mut book = load_json("http_product_book.json");
+    book["pricebook"]["product_id"] = json!(product);
+    let response = if bare { book["pricebook"].take() } else { book };
+    let (book_requests, mut requests) = tokio::sync::mpsc::unbounded_channel();
 
-    let config = create_data_client_config(addr);
-    let mut client = CoinbaseDataClient::new(*COINBASE_CLIENT_ID, config).unwrap();
+    let state = TestServerState {
+        book_response: Some(response),
+        book_requests: Some(book_requests),
+        ..TestServerState::default()
+    };
+
+    let (mut client, mut rx) = start_request_client(state).await;
     client.connect().await.unwrap();
 
-    while rx.try_recv().is_ok() {}
+    let instrument_id = InstrumentId::from(format!("{product}.COINBASE").as_str());
+    let request_id = UUID4::new();
 
-    let instrument_id = InstrumentId::from("BTC-USD.COINBASE");
     let request = RequestBookSnapshot::new(
         instrument_id,
         None,
         Some(*COINBASE_CLIENT_ID),
-        UUID4::new(),
+        request_id,
         UnixNanos::default(),
         None,
     );
     client.request_book_snapshot(request).unwrap();
+    let response = finish_request(&mut client, &mut rx, request_id, None).await;
 
-    let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
-        .await
-        .expect("timeout waiting for book snapshot response")
-        .expect("channel closed");
+    let Some(DataResponse::Book(response)) = response else {
+        panic!("Expected Book response, was: {response:?}");
+    };
 
-    match event {
-        DataEvent::Response(DataResponse::Book(book_response)) => {
-            assert_eq!(book_response.instrument_id, instrument_id);
-            let book = &book_response.data;
-            assert!(book.best_bid_price().is_some(), "book should have bids");
-            assert!(book.best_ask_price().is_some(), "book should have asks");
-        }
-        other => panic!("Expected Book response, was: {other:?}"),
-    }
-
-    client.disconnect().await.unwrap();
+    let query = requests.try_recv().unwrap();
+    assert_eq!(query.product_id.as_deref(), Some(product));
+    assert_eq!(query.limit, None);
+    assert_eq!(response.client_id, *COINBASE_CLIENT_ID);
+    assert_eq!(response.instrument_id, instrument_id);
+    assert_eq!(response.start, None);
+    assert_eq!(response.end, None);
+    assert_eq!(response.params, None);
+    let book = &response.data;
+    assert_eq!(book.instrument_id, instrument_id);
+    assert_eq!(book.book_type, BookType::L2_MBP);
+    assert_eq!(book.ts_last, UnixNanos::from(1_775_521_739_662_782_000));
+    assert_eq!(book.bids(None).count(), 5);
+    assert_eq!(book.asks(None).count(), 5);
+    assert_eq!(book.best_bid_price(), Some(Price::from("68923.66")));
+    assert_eq!(book.best_ask_price(), Some(Price::from("68923.67")));
+    assert_eq!(book.best_bid_size(), Some(Quantity::from("0.17189468")));
+    assert_eq!(book.best_ask_size(), Some(Quantity::from("0.16987193")));
 }
 
 #[rstest]
@@ -1049,6 +1876,51 @@ async fn test_data_client_request_book_snapshot_with_depth() {
 }
 
 #[rstest]
+#[case::foreign_wrapped("BTC-USD", "BTC-USDC", false)]
+#[case::foreign_bare_before_parsing("BTC-USDC", "BTC-USD", true)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_data_client_request_book_snapshot_rejects_mismatched_product(
+    #[case] requested: &str,
+    #[case] returned: &str,
+    #[case] bare: bool,
+) {
+    let mut book = load_json("http_product_book.json");
+    book["pricebook"]["product_id"] = json!(returned);
+    let response = if bare {
+        book["pricebook"]["time"] = json!("invalid");
+        book["pricebook"].take()
+    } else {
+        book
+    };
+
+    let state = TestServerState {
+        book_response: Some(response),
+        ..TestServerState::default()
+    };
+
+    let (mut client, mut rx) = start_request_client(state).await;
+    client.connect().await.unwrap();
+
+    let instrument_id = InstrumentId::from(format!("{requested}.COINBASE").as_str());
+    let request_id = UUID4::new();
+
+    let request = RequestBookSnapshot::new(
+        instrument_id,
+        None,
+        Some(*COINBASE_CLIENT_ID),
+        request_id,
+        UnixNanos::default(),
+        None,
+    );
+
+    client.request_book_snapshot(request).unwrap();
+
+    let reason = format!("expected product '{requested}', received '{returned}'");
+    let response = finish_request(&mut client, &mut rx, request_id, Some(&reason)).await;
+    assert!(response.is_none());
+}
+
+#[rstest]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_data_client_request_book_snapshot_decode_failure() {
     let state = TestServerState {
@@ -1081,10 +1953,16 @@ async fn test_data_client_request_book_snapshot_decode_failure() {
 }
 
 #[rstest]
-#[case("1-HOUR", "ONE_HOUR")]
-#[case("4-HOUR", "FOUR_HOUR")]
+#[case("1-HOUR", "ONE_HOUR", None, 1_712_204_401)]
+#[case("4-HOUR", "FOUR_HOUR", None, 1_712_193_601)]
+#[case::future_end("5-MINUTE", "FIVE_MINUTE", Some(1_712_211_600), 1_712_207_701)]
 #[tokio::test(flavor = "multi_thread")]
-async fn test_data_client_request_bars(#[case] interval: &str, #[case] granularity: &str) {
+async fn test_data_client_request_bars(
+    #[case] interval: &str,
+    #[case] granularity: &str,
+    #[case] end: Option<i64>,
+    #[case] query_end: i64,
+) {
     let (candle_tx, mut candle_rx) = tokio::sync::mpsc::unbounded_channel();
 
     let state = TestServerState {
@@ -1107,17 +1985,23 @@ async fn test_data_client_request_bars(#[case] interval: &str, #[case] granulari
     let request = RequestBars::new(
         bar_type,
         None,
-        None,
+        end.map(|secs| Timestamp::from_second(secs).unwrap()),
         None,
         Some(*COINBASE_CLIENT_ID),
         UUID4::new(),
         UnixNanos::default(),
         None,
     );
-    client.request_bars(request).unwrap();
 
-    let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
-        .await
+    let clock = get_atomic_clock_realtime();
+    clock.make_static();
+    clock.set_time(UnixNanos::from(1_712_208_001_000_000_000));
+    let submitted = client.request_bars(request);
+    let event = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await;
+    clock.make_realtime();
+
+    submitted.unwrap();
+    let event = event
         .expect("timeout waiting for bars response")
         .expect("channel closed");
 
@@ -1140,11 +2024,259 @@ async fn test_data_client_request_bars(#[case] interval: &str, #[case] granulari
         other => panic!("Expected Bars response, was: {other:?}"),
     }
 
+    let (product_id, query) = candle_rx.try_recv().unwrap();
+    assert_eq!(product_id, "BTC-USD");
+    assert_eq!(query.granularity, granularity);
+    assert_eq!(query.end, query_end);
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::bid("BID")]
+#[case::ask("ASK")]
+#[case::mid("MID")]
+#[case::mark("MARK")]
+#[case::index("INDEX")]
+#[tokio::test]
+async fn test_data_client_request_bars_rejects_unsupported_price_type(#[case] price_type: &str) {
+    let (candle_tx, mut candle_rx) = tokio::sync::mpsc::unbounded_channel();
+
+    let state = TestServerState {
+        candle_requests: Some(candle_tx),
+        ..TestServerState::default()
+    };
+
+    let (mut client, mut rx) = start_request_client(state).await;
+    client.connect().await.unwrap();
+
+    while rx.try_recv().is_ok() {}
+
+    let bar_type =
+        BarType::from(format!("BTC-USD.COINBASE-5-MINUTE-{price_type}-EXTERNAL").as_str());
+
+    let request = RequestBars::new(
+        bar_type,
+        None,
+        None,
+        None,
+        Some(*COINBASE_CLIENT_ID),
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+    );
+
+    let result = client.request_bars(request);
+    client.disconnect().await.unwrap();
+
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        format!("Coinbase candles do not support {price_type} bars"),
+    );
+    assert_eq!(
+        candle_rx.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty),
+    );
+    assert!(matches!(
+        rx.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
+}
+
+#[derive(Debug)]
+struct BarRequestActor {
+    core: DataActorCore,
+    handle: LiveNodeHandle,
+    bar_type: BarType,
+    start: Option<Timestamp>,
+    end: Option<Timestamp>,
+    limit: NonZeroUsize,
+    request_id: Rc<Cell<Option<UUID4>>>,
+    responses: Rc<RefCell<Vec<DataResponseEnvelope>>>,
+}
+
+nautilus_actor!(BarRequestActor);
+
+impl DataActor for BarRequestActor {
+    fn on_start(&mut self) -> anyhow::Result<()> {
+        let request_id = self.request_bars(
+            self.bar_type,
+            self.start,
+            self.end,
+            Some(self.limit),
+            Some(*COINBASE_CLIENT_ID),
+            None,
+        )?;
+        self.request_id.set(Some(request_id));
+        Ok(())
+    }
+
+    fn on_data_response(&mut self, response: &DataResponseEnvelope) -> anyhow::Result<()> {
+        self.responses.borrow_mut().push(response.clone());
+        self.handle.stop();
+        Ok(())
+    }
+}
+
+#[rstest]
+#[case::bounded(
+    Some(0), Some(1_798_019_700), 2, None, None, &[1, 2], (1_798_018_800, 1_798_019_400)
+)]
+#[case::partial(
+    Some(0),
+    Some(1_798_019_700),
+    2,
+    Some(2),
+    Some("failed to decode candles[2]: invalid type: null, expected a string"),
+    &[0, 2],
+    (1_798_018_800, 1_798_019_400)
+)]
+#[case::outside_end(
+    Some(0), Some(1_798_019_700), 2, Some(0), None, &[1, 2], (1_798_018_800, 1_798_019_400)
+)]
+#[case::fractional_start(
+    Some(1), Some(1_798_019_700), 3, Some(3), None, &[1, 2], (1_798_018_800, 1_798_019_400)
+)]
+#[case::start_only(
+    Some(0), None, 3, None, None, &[0, 1, 2], (1_798_018_800, 1_798_019_600)
+)]
+#[case::end_only(
+    None, Some(1_798_019_820), 1, None, None, &[2], (1_798_019_220, 1_798_019_520)
+)]
+#[tokio::test]
+async fn test_data_engine_request_bounded_bars(
+    #[case] start_offset_ns: Option<i32>,
+    #[case] end_secs: Option<i64>,
+    #[case] limit: usize,
+    #[case] invalid_row: Option<usize>,
+    #[case] failure_reason: Option<&str>,
+    #[case] retained: &[usize],
+    #[case] query_bounds: (i64, i64),
+) {
+    let mut candles = load_json("http_candles_five_minute.json");
+    if let Some(index) = invalid_row {
+        candles["candles"][index]["open"] = Value::Null;
+    }
+
+    let (candle_tx, mut candle_rx) = tokio::sync::mpsc::unbounded_channel();
+
+    let addr = start_mock_server(TestServerState {
+        candles_response: Some(candles),
+        candle_requests: Some(candle_tx),
+        ..TestServerState::default()
+    })
+    .await;
+
+    let start = start_offset_ns.map(|nanos| Timestamp::new(1_798_019_100, nanos).unwrap());
+    let end = end_secs.map(|secs| Timestamp::from_second(secs).unwrap());
+    let fetch_time = UnixNanos::from(1_798_019_900_000_000_042);
+    let bar_type = BarType::from("BTC-USD.COINBASE-5-MINUTE-LAST-EXTERNAL");
+    let request_id = Rc::new(Cell::new(None));
+    let responses = Rc::new(RefCell::new(Vec::new()));
+    let mut node = LiveNode::builder(TraderId::from("TESTER-001"), Environment::Live)
+        .unwrap()
+        .with_name("CoinbaseBarRequests")
+        .with_reconciliation(false)
+        .with_delay_post_stop_secs(0)
+        .add_data_client(
+            None,
+            Box::new(CoinbaseDataClientFactory::new()),
+            Box::new(create_data_client_config(addr)),
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+    node.add_actor(BarRequestActor {
+        core: DataActorCore::new(DataActorConfig::default()),
+        handle: node.handle(),
+        bar_type,
+        start,
+        end,
+        limit: NonZeroUsize::new(limit).unwrap(),
+        request_id: request_id.clone(),
+        responses: responses.clone(),
+    })
+    .unwrap();
+
+    let clock = get_atomic_clock_realtime();
+    clock.make_static();
+    clock.set_time(fetch_time);
+    let result = tokio::time::timeout(Duration::from_secs(15), node.run()).await;
+    clock.make_realtime();
+    result.expect("bounded bars request must complete").unwrap();
+
+    let responses = responses.borrow();
+
+    let [envelope] = responses.as_slice() else {
+        panic!("Expected one completed response, was {responses:?}");
+    };
+
+    let request_id = request_id.get().unwrap();
+
+    let Some(DataResponse::Bars(response)) = envelope.response() else {
+        panic!("Expected bars response, was {envelope:?}");
+    };
+
+    let eligible_bars = [
+        Bar::new(
+            bar_type,
+            Price::from("47159.47"),
+            Price::from("47166.50"),
+            Price::from("47125.47"),
+            Price::from("47132.47"),
+            Quantity::from("5.85301358"),
+            UnixNanos::from(1_798_018_800_000_000_000),
+            UnixNanos::from(1_798_019_100_000_000_000),
+        ),
+        Bar::new(
+            bar_type,
+            Price::from("47132.47"),
+            Price::from("47147.08"),
+            Price::from("47099.65"),
+            Price::from("47110.67"),
+            Quantity::from("8.00673737"),
+            UnixNanos::from(1_798_019_100_000_000_000),
+            UnixNanos::from(1_798_019_400_000_000_000),
+        ),
+        Bar::new(
+            bar_type,
+            Price::from("47110.66"),
+            Price::from("47147.31"),
+            Price::from("47078.03"),
+            Price::from("47098.71"),
+            Quantity::from("11.25586641"),
+            UnixNanos::from(1_798_019_400_000_000_000),
+            UnixNanos::from(1_798_019_700_000_000_000),
+        ),
+    ];
+
+    assert_eq!(
+        response.data.as_ref(),
+        retained
+            .iter()
+            .map(|&index| eligible_bars[index])
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(*envelope.correlation_id(), request_id);
+    assert!(envelope.completed());
+    assert_eq!(envelope.failure_reason(), failure_reason);
+    assert_eq!(response.correlation_id, request_id);
+    assert_eq!(response.client_id, *COINBASE_CLIENT_ID);
+    assert_eq!(response.bar_type, bar_type);
+    assert_eq!(response.start, start.map(Into::into));
+    assert_eq!(response.end, end.map(Into::into));
+    assert_eq!(response.ts_init, fetch_time);
+    assert_eq!(response.params, None);
     assert_eq!(
         candle_rx.try_recv().unwrap(),
-        ("BTC-USD".to_owned(), granularity.to_owned()),
+        (
+            "BTC-USD".to_owned(),
+            CandlesQuery {
+                start: query_bounds.0,
+                end: query_bounds.1,
+                granularity: "FIVE_MINUTE".to_owned(),
+            },
+        ),
     );
-    client.disconnect().await.unwrap();
 }
 
 #[rstest]
@@ -1213,6 +2345,7 @@ async fn test_data_client_request_bars_completion(#[case] invalid_start: Option<
 #[case::between_retained("1712190600", Some(json!("invalid")), 2, Some("failed to convert candle"))]
 #[case::newer("1712196000", Some(json!("invalid")), 1, Some("failed to convert candle"))]
 #[case::unknown("invalid", None, 1, Some("Failed to parse epoch seconds"))]
+#[case::overflowing_future("18446744073", None, 1, None)]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_data_client_request_bars_limits_failure_to_selected_rows(
     #[case] invalid_start: &str,
@@ -1465,11 +2598,129 @@ async fn test_data_client_request_trades_completion(
 }
 
 #[rstest]
-#[case::conversion(json!("invalid"))]
-#[case::decode(Value::Null)]
+#[case::mixed(1..2, "BTC-USDC", true)]
+#[case::all_foreign(0..3, "ETH-USD", false)]
 #[tokio::test(flavor = "multi_thread")]
-async fn test_data_client_request_trades_ignores_malformed_out_of_range_rows(#[case] price: Value) {
+async fn test_data_client_request_trades_rejects_unexpected_products(
+    #[case] foreign_rows: Range<usize>,
+    #[case] foreign_product: &str,
+    #[case] expect_partial: bool,
+) {
     let mut ticker = load_json("http_ticker.json");
+    let trades = ticker["trades"].as_array_mut().unwrap();
+    let foreign_index = foreign_rows.start;
+
+    for trade in &mut trades[foreign_rows] {
+        trade["product_id"] = json!(foreign_product);
+    }
+
+    if expect_partial {
+        trades[foreign_index]["price"] = json!("invalid");
+        trades[foreign_index]["size"] = json!("invalid");
+    }
+
+    let state = TestServerState {
+        ticker_response: Some(ticker),
+        ..TestServerState::default()
+    };
+
+    let (mut client, mut rx) = start_request_client(state).await;
+    client.connect().await.unwrap();
+    let instrument_id = InstrumentId::from("BTC-USD.COINBASE");
+    let client_id = ClientId::from("TRADE-REQUEST");
+    let request_id = UUID4::new();
+    let start = "2026-04-07T00:28:57.2Z".parse::<Timestamp>().unwrap();
+    let end = "2026-04-07T00:28:58.6Z".parse::<Timestamp>().unwrap();
+    let params = Params::new([("source".to_owned(), json!("request_trades"))].into());
+    let request_ts = get_atomic_clock_realtime().get_time_ns();
+
+    let request = RequestTrades::new(
+        instrument_id,
+        Some(start),
+        Some(end),
+        None,
+        Some(client_id),
+        request_id,
+        request_ts,
+        Some(params.clone()),
+    );
+
+    client.request_trades(request).unwrap();
+    let reason = format!(
+        "trades[{foreign_index}]: expected product 'BTC-USD', received '{foreign_product}'",
+    );
+    let response = finish_request(&mut client, &mut rx, request_id, Some(&reason)).await;
+
+    if !expect_partial {
+        assert!(
+            response.is_none(),
+            "Unexpected partial response: {response:?}"
+        );
+        return;
+    }
+
+    let Some(DataResponse::Trades(response)) = response else {
+        panic!("Expected trades payload, was: {response:?}");
+    };
+
+    assert_eq!(response.instrument_ids, [instrument_id]);
+    assert_eq!(response.client_id, client_id);
+    assert_eq!(response.start, Some(UnixNanos::from(start)));
+    assert_eq!(response.end, Some(UnixNanos::from(end)));
+    assert_eq!(response.params, Some(params));
+    assert!(response.ts_init >= request_ts);
+
+    let trades: Vec<_> = response
+        .data
+        .iter()
+        .map(|trade| {
+            assert_eq!(trade.instrument_id, instrument_id);
+            assert_eq!(trade.price.precision, 2);
+            assert_eq!(trade.size.precision, 8);
+            assert_eq!(trade.ts_init, trade.ts_event);
+
+            (
+                trade.trade_id.as_str(),
+                trade.price,
+                trade.size,
+                trade.aggressor_side,
+                trade.ts_event.as_u64(),
+            )
+        })
+        .collect();
+
+    assert_eq!(
+        trades,
+        [
+            (
+                "995098661",
+                Price::from("68924.94"),
+                Quantity::from("0.01450854"),
+                AggressorSide::Sell,
+                1_775_521_737_296_283_000,
+            ),
+            (
+                "995098663",
+                Price::from("68923.67"),
+                Quantity::from("0.00064000"),
+                AggressorSide::Buy,
+                1_775_521_738_544_778_000,
+            ),
+        ]
+    );
+}
+
+#[rstest]
+#[case::conversion("BTC-USD", json!("invalid"))]
+#[case::decode("BTC-USD", Value::Null)]
+#[case::foreign_product("ETH-USD", json!("invalid"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_data_client_request_trades_ignores_malformed_out_of_range_rows(
+    #[case] product: &str,
+    #[case] price: Value,
+) {
+    let mut ticker = load_json("http_ticker.json");
+    ticker["trades"][0]["product_id"] = json!(product);
     ticker["trades"][0]["price"] = price;
 
     let state = TestServerState {
@@ -1627,6 +2878,608 @@ async fn test_data_client_subscribe_bars() {
     }
 
     client.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_ws_routes_candles_using_direct_bar_type_registrations() {
+    let addr = start_mock_server(TestServerState::default()).await;
+    let url = format!("ws://{addr}/ws");
+    let mut client = CoinbaseWebSocketClient::new(&url, TransportBackend::default(), None);
+    let products: ProductsResponse =
+        serde_json::from_value(load_json("http_products.json")).unwrap();
+    let canonical = Ustr::from("BTC-USD");
+    let alias = Ustr::from("BTC-USDC");
+    let product = products
+        .products
+        .iter()
+        .find(|p| p.product_id == alias)
+        .unwrap();
+    let instrument = parse_instrument(product, UnixNanos::default()).unwrap();
+    client.initialize_instruments(vec![instrument]).await;
+    client.register_subscription_alias(canonical, alias);
+
+    let persisted = BarType::from("BTC-USDC.COINBASE-1-MINUTE-LAST-EXTERNAL");
+    let added = BarType::from("BTC-USDC.COINBASE-15-MINUTE-LAST-EXTERNAL");
+    client.register_bar_type(canonical.to_string(), persisted);
+    client.connect().await.unwrap();
+
+    for bar_type in [persisted, added] {
+        if bar_type == added {
+            client.add_bar_type(canonical.to_string(), added).await;
+        }
+
+        client
+            .subscribe(CoinbaseWsChannel::Candles, &[canonical])
+            .await
+            .unwrap();
+
+        let bar = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match client.next_message().await.unwrap() {
+                    NautilusWsMessage::Bar(bar) => break bar,
+                    NautilusWsMessage::SequenceGap { .. } => (),
+                    message => panic!("Unexpected WebSocket message {message:?}"),
+                }
+            }
+        })
+        .await
+        .expect("direct candle deadline");
+
+        assert_eq!(bar.bar_type, bar_type);
+        assert_eq!(
+            [
+                bar.open.to_string(),
+                bar.high.to_string(),
+                bar.low.to_string(),
+                bar.close.to_string(),
+                bar.volume.to_string(),
+            ],
+            [
+                "68900.00",
+                "68950.00",
+                "68850.00",
+                "68920.50",
+                "42.15000000"
+            ],
+        );
+        assert_eq!(bar.ts_event, UnixNanos::from(1_775_521_800_000_000_000));
+    }
+
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::retire_alias(ALIAS_TICK_PRODUCT, CANONICAL_TICK_PRODUCT)]
+#[case::retire_canonical(CANONICAL_TICK_PRODUCT, ALIAS_TICK_PRODUCT)]
+#[tokio::test]
+async fn test_data_client_shares_candle_topic_until_last_owner_leaves(
+    #[case] retiring: &str,
+    #[case] surviving: &str,
+) {
+    let (mut client, mut rx, mut sockets, registry) =
+        tick_client(true, create_data_client_config).await;
+    connect_tick_client(&mut client, &mut rx).await;
+    let mut socket = next_tick_socket(&mut sockets).await;
+    let candle_channel = CoinbaseWsChannel::Candles;
+    let owners = [CANONICAL_TICK_PRODUCT, ALIAS_TICK_PRODUCT];
+    let bar_types = owners.map(live_bar_type);
+
+    let subscription = SubscribeBars::new(
+        bar_types,
+        Some(*COINBASE_CLIENT_ID),
+        None,
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+    );
+
+    let duplicate = subscription.with_bar_types(live_bar_type(retiring));
+    client.subscribe_bars(subscription).unwrap();
+    client.subscribe_bars(duplicate).unwrap();
+    subscribe_ticks(&mut client, QUOTE_CHANNEL, TICK_BARRIER_PRODUCT);
+
+    assert_eq!(
+        next_tick_command(&mut socket).await,
+        tick_command("subscribe", candle_channel, CANONICAL_TICK_PRODUCT),
+    );
+    assert_eq!(
+        next_tick_command(&mut socket).await,
+        tick_command("subscribe", QUOTE_CHANNEL, TICK_BARRIER_PRODUCT),
+    );
+
+    let retire = UnsubscribeBars::new(
+        live_bar_type(retiring),
+        Some(*COINBASE_CLIENT_ID),
+        None,
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+    );
+
+    let unsupported = BarType::from(format!("{retiring}.COINBASE-1-MINUTE-LAST-EXTERNAL").as_str());
+    client
+        .unsubscribe_bars(&retire.with_bar_types(unsupported))
+        .unwrap();
+    assert_bar_routes(&mut socket, &mut rx, 1, &owners).await;
+
+    client.unsubscribe_bars(&retire).unwrap();
+    client.unsubscribe_bars(&retire).unwrap();
+    assert_bar_routes(&mut socket, &mut rx, 2, &[surviving]).await;
+    unsubscribe_ticks(&mut client, QUOTE_CHANNEL, TICK_BARRIER_PRODUCT);
+    assert_eq!(
+        next_tick_command(&mut socket).await,
+        tick_command("unsubscribe", QUOTE_CHANNEL, TICK_BARRIER_PRODUCT),
+    );
+
+    let handle = registry
+        .handle(*COINBASE_CLIENT_ID, Ustr::from("coinbase-data-streams"))
+        .unwrap();
+    assert_eq!(
+        handle.request_reconnect(),
+        SocketReconnectRequestOutcome::Accepted
+    );
+    let mut socket = next_tick_socket(&mut sockets).await;
+    assert_eq!(
+        next_tick_command(&mut socket).await,
+        tick_command("subscribe", candle_channel, CANONICAL_TICK_PRODUCT),
+    );
+    subscribe_ticks(&mut client, QUOTE_CHANNEL, TICK_BARRIER_PRODUCT);
+    assert_eq!(
+        next_tick_command(&mut socket).await,
+        tick_command("subscribe", QUOTE_CHANNEL, TICK_BARRIER_PRODUCT),
+    );
+    assert_bar_routes(&mut socket, &mut rx, 3, &[surviving]).await;
+
+    let retire = retire.with_bar_types(live_bar_type(surviving));
+    client.unsubscribe_bars(&retire).unwrap();
+    client.unsubscribe_bars(&retire).unwrap();
+    assert_eq!(
+        next_tick_command(&mut socket).await,
+        tick_command("unsubscribe", candle_channel, CANONICAL_TICK_PRODUCT),
+    );
+    assert_bar_routes(&mut socket, &mut rx, 4, &[]).await;
+    unsubscribe_ticks(&mut client, QUOTE_CHANNEL, TICK_BARRIER_PRODUCT);
+    assert_eq!(
+        next_tick_command(&mut socket).await,
+        tick_command("unsubscribe", QUOTE_CHANNEL, TICK_BARRIER_PRODUCT),
+    );
+
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_preconnect_book_alias_survives_reconnect_and_reset_retires_demand() {
+    let (mut client, mut rx, mut sockets, registry) =
+        tick_client(true, |addr| CoinbaseDataClientConfig {
+            book_snapshot_timeout_secs: 0,
+            ..create_data_client_config(addr)
+        })
+        .await;
+
+    let alias = InstrumentId::from("BTC-USDC.COINBASE");
+    let canonical = InstrumentId::from("BTC-USD.COINBASE");
+
+    let wire_subscribe = tick_command(
+        "subscribe",
+        CoinbaseWsChannel::Level2,
+        CANONICAL_TICK_PRODUCT,
+    );
+    let fixture = "ws_l2_data_snapshot.json";
+
+    client.subscribe_book_deltas(subscribe_book(alias)).unwrap();
+    connect_tick_client(&mut client, &mut rx).await;
+    let mut socket = next_tick_socket(&mut sockets).await;
+    assert_eq!(next_tick_command(&mut socket).await, wire_subscribe);
+    let initial = book_deltas_from_frame(&mut socket, &mut rx, alias, fixture, 0).await;
+
+    let mut socket = reconnect_data_socket(&registry, &mut sockets).await;
+    assert_eq!(next_tick_command(&mut socket).await, wire_subscribe);
+    let replayed = book_deltas_from_frame(&mut socket, &mut rx, alias, fixture, 0).await;
+
+    client.reset().unwrap();
+    connect_tick_client(&mut client, &mut rx).await;
+    let mut socket = next_tick_socket(&mut sockets).await;
+
+    subscribe_ticks(&mut client, QUOTE_CHANNEL, TICK_BARRIER_PRODUCT);
+    assert_eq!(
+        next_tick_command(&mut socket).await,
+        tick_command("subscribe", QUOTE_CHANNEL, TICK_BARRIER_PRODUCT),
+    );
+
+    client
+        .subscribe_book_deltas(subscribe_book(canonical))
+        .unwrap();
+    assert_eq!(next_tick_command(&mut socket).await, wire_subscribe);
+    let fresh = book_deltas_from_frame(&mut socket, &mut rx, canonical, fixture, 0).await;
+
+    assert_eq!(initial.deltas[1].order.price.to_string(), "68900.000");
+    assert_eq!(replayed.deltas[1].order.price.to_string(), "68900.000");
+    assert_eq!(fresh.deltas[1].order.price.to_string(), "68900.00");
+    client.disconnect().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_data_client_retires_book_alias_before_canonical_subscription() {
+    let (mut client, mut rx, mut sockets, _) = tick_client(true, create_data_client_config).await;
+    connect_tick_client(&mut client, &mut rx).await;
+    let mut socket = next_tick_socket(&mut sockets).await;
+    let alias = InstrumentId::from("BTC-USDC.COINBASE");
+    let canonical = InstrumentId::from("BTC-USD.COINBASE");
+    let book_command =
+        |action| tick_command(action, CoinbaseWsChannel::Level2, CANONICAL_TICK_PRODUCT);
+
+    let unsubscribe = |id| {
+        UnsubscribeBookDeltas::new(
+            id,
+            Some(*COINBASE_CLIENT_ID),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        )
+    };
+
+    client.subscribe_book_deltas(subscribe_book(alias)).unwrap();
+    assert_eq!(
+        next_tick_command(&mut socket).await,
+        book_command("subscribe")
+    );
+    let fixture = "ws_l2_data_snapshot.json";
+    let initial = book_deltas_from_frame(&mut socket, &mut rx, alias, fixture, 0).await;
+    assert_eq!(initial.deltas[1].order.price.to_string(), "68900.000");
+    assert_eq!(initial.deltas[1].order.size.to_string(), "1.500000");
+
+    client.unsubscribe_book_deltas(&unsubscribe(alias)).unwrap();
+    assert_eq!(
+        next_tick_command(&mut socket).await,
+        book_command("unsubscribe")
+    );
+    client
+        .subscribe_book_deltas(subscribe_book(canonical))
+        .unwrap();
+    assert_eq!(
+        next_tick_command(&mut socket).await,
+        book_command("subscribe")
+    );
+
+    // The ticker write follows confirmation of the second book write on this socket
+    subscribe_ticks(&mut client, QUOTE_CHANNEL, CANONICAL_TICK_PRODUCT);
+    assert_eq!(
+        next_tick_command(&mut socket).await,
+        tick_command("subscribe", QUOTE_CHANNEL, CANONICAL_TICK_PRODUCT),
+    );
+    let mut fresh = load_json(fixture);
+    fresh["events"][0]["updates"][0]["new_quantity"] = json!("3.12345678");
+    let snapshot = send_book_frame(&mut socket, &mut rx, canonical, fresh, 1).await;
+    let update_fixture = "ws_l2_data_update.json";
+    let updates = load_json(update_fixture);
+    let update = send_book_frame(&mut socket, &mut rx, canonical, updates, 2).await;
+
+    assert_eq!(snapshot.deltas[0].action, BookAction::Clear);
+    assert_book_levels(
+        &snapshot.deltas[1..],
+        &[
+            (BookAction::Add, OrderSide::Buy, "68900.00", "3.12345678"),
+            (BookAction::Add, OrderSide::Buy, "68899.50", "0.75000000"),
+            (BookAction::Add, OrderSide::Buy, "68899.00", "2.30000000"),
+            (BookAction::Add, OrderSide::Sell, "68901.00", "0.50000000"),
+            (BookAction::Add, OrderSide::Sell, "68901.50", "1.20000000"),
+            (BookAction::Add, OrderSide::Sell, "68902.00", "0.80000000"),
+        ],
+    );
+    assert_book_levels(
+        &update.deltas,
+        &[
+            (BookAction::Update, OrderSide::Buy, "68900.00", "2.00000000"),
+            (
+                BookAction::Delete,
+                OrderSide::Sell,
+                "68901.00",
+                "0.00000000",
+            ),
+        ],
+    );
+
+    client
+        .unsubscribe_book_deltas(&unsubscribe(canonical))
+        .unwrap();
+    assert_eq!(
+        next_tick_command(&mut socket).await,
+        book_command("unsubscribe")
+    );
+
+    for (sequence, filename) in [(3, update_fixture), (4, "ws_ticker.json")] {
+        let frame = load_json(filename);
+        send_frame(&mut socket, frame, sequence).await;
+    }
+
+    let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("ticker deadline after book unsubscribe")
+        .expect("data event channel open");
+
+    let DataEvent::Data(Data::Quote(quote)) = event else {
+        panic!("Expected only the ticker after book unsubscribe, received {event:?}");
+    };
+
+    assert_eq!(quote.instrument_id, canonical);
+    unsubscribe_ticks(&mut client, QUOTE_CHANNEL, CANONICAL_TICK_PRODUCT);
+    assert_eq!(
+        next_tick_command(&mut socket).await,
+        tick_command("unsubscribe", QUOTE_CHANNEL, CANONICAL_TICK_PRODUCT),
+    );
+    client.disconnect().await.unwrap();
+}
+
+fn subscribe_book(id: InstrumentId) -> SubscribeBookDeltas {
+    SubscribeBookDeltas::new(
+        id,
+        BookType::L2_MBP,
+        Some(*COINBASE_CLIENT_ID),
+        None,
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        false,
+        None,
+        None,
+    )
+}
+
+async fn book_deltas_from_frame(
+    socket: &mut WebSocket,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
+    id: InstrumentId,
+    filename: &str,
+    sequence: u64,
+) -> OrderBookDeltas {
+    let frame = load_json(filename);
+    let deltas = send_book_frame(socket, rx, id, frame, sequence).await;
+    assert_eq!(deltas.deltas.len(), 7);
+    assert_eq!(deltas.deltas[0].action, BookAction::Clear);
+    deltas
+}
+
+async fn send_book_frame(
+    socket: &mut WebSocket,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
+    id: InstrumentId,
+    frame: Value,
+    sequence: u64,
+) -> OrderBookDeltas {
+    send_frame(socket, frame, sequence).await;
+
+    let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("book deltas deadline")
+        .expect("data event channel open");
+
+    let DataEvent::Data(Data::BookDeltas(deltas)) = event else {
+        panic!("Expected book deltas, received {event:?}");
+    };
+
+    assert_eq!(deltas.instrument_id, id);
+
+    for delta in &deltas.deltas {
+        assert_eq!(delta.instrument_id, id);
+    }
+
+    *deltas
+}
+
+async fn send_frame(socket: &mut WebSocket, mut frame: Value, sequence: u64) {
+    frame["sequence_num"] = json!(sequence);
+    socket
+        .send(Message::Text(frame.to_string().into()))
+        .await
+        .unwrap();
+}
+
+fn assert_book_levels(levels: &[OrderBookDelta], expected: &[(BookAction, OrderSide, &str, &str)]) {
+    assert_eq!(levels.len(), expected.len());
+
+    for (level, &(action, side, price, size)) in levels.iter().zip(expected) {
+        assert_eq!(level.action, action);
+        assert_eq!(level.order.side, Some(side));
+        assert_eq!(level.order.price.to_string(), price);
+        assert_eq!(level.order.size.to_string(), size);
+    }
+}
+
+#[rstest]
+#[case::canonical_book(CANONICAL_TICK_PRODUCT, ALIAS_TICK_PRODUCT, "68900.00", "1.50000000")]
+#[case::aliased_book(ALIAS_TICK_PRODUCT, CANONICAL_TICK_PRODUCT, "68900.000", "1.500000")]
+#[tokio::test]
+async fn test_data_client_routes_candle_and_book_aliases_independently(
+    #[case] book_product: &str,
+    #[case] candle_product: &str,
+    #[case] price: &str,
+    #[case] size: &str,
+) {
+    let (mut client, mut rx, mut sockets, _) = tick_client(true, create_data_client_config).await;
+    connect_tick_client(&mut client, &mut rx).await;
+    let mut socket = next_tick_socket(&mut sockets).await;
+    let book_id = InstrumentId::from(format!("{book_product}.COINBASE").as_str());
+
+    let book = SubscribeBookDeltas::new(
+        book_id,
+        BookType::L2_MBP,
+        Some(*COINBASE_CLIENT_ID),
+        None,
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        false,
+        None,
+        None,
+    );
+
+    client.subscribe_book_deltas(book).unwrap();
+    assert_eq!(
+        next_tick_command(&mut socket).await,
+        tick_command(
+            "subscribe",
+            CoinbaseWsChannel::Level2,
+            CANONICAL_TICK_PRODUCT
+        ),
+    );
+
+    let candle = SubscribeBars::new(
+        live_bar_type(candle_product),
+        Some(*COINBASE_CLIENT_ID),
+        None,
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+    );
+
+    client.subscribe_bars(candle).unwrap();
+    assert_eq!(
+        next_tick_command(&mut socket).await,
+        tick_command(
+            "subscribe",
+            CoinbaseWsChannel::Candles,
+            CANONICAL_TICK_PRODUCT
+        ),
+    );
+
+    let snapshot = load_json_str("ws_l2_data_snapshot.json");
+    socket.send(Message::Text(snapshot.into())).await.unwrap();
+    let mut candle = candle_frame(1);
+    candle["sequence_num"] = json!(1);
+    socket
+        .send(Message::Text(candle.to_string().into()))
+        .await
+        .unwrap();
+
+    let (deltas, bar) = tokio::time::timeout(Duration::from_secs(5), async {
+        let deltas = rx.recv().await.unwrap();
+
+        let DataEvent::Data(Data::BookDeltas(deltas)) = deltas else {
+            panic!("Expected book deltas, received {deltas:?}");
+        };
+
+        let bar = rx.recv().await.unwrap();
+
+        let DataEvent::Data(Data::Bar(bar)) = bar else {
+            panic!("Expected bar, received {bar:?}");
+        };
+
+        (deltas, bar)
+    })
+    .await
+    .expect("book and candle dispatch deadline");
+
+    assert_eq!(deltas.instrument_id, book_id);
+    assert_eq!(deltas.deltas.len(), 7);
+    assert_eq!(deltas.deltas[1].order.price.to_string(), price);
+    assert_eq!(deltas.deltas[1].order.size.to_string(), size);
+    assert_candle_bar(&bar, candle_product, 1);
+
+    client.disconnect().await.unwrap();
+}
+
+fn live_bar_type(product: &str) -> BarType {
+    BarType::from(format!("{product}.COINBASE-5-MINUTE-LAST-EXTERNAL").as_str())
+}
+
+fn candle_frame(round: u64) -> Value {
+    let mut frame = load_json("ws_candles.json");
+    frame["sequence_num"] = json!(round * 2);
+    let candle = &mut frame["events"][0]["candles"][0];
+    candle["start"] = json!((1_775_521_800 + round * 300).to_string());
+    candle["open"] = json!("68900.004");
+    candle["high"] = json!("68950.006");
+    candle["low"] = json!("68849.994");
+    candle["close"] = json!("68920.509");
+    candle["volume"] = json!("42.15000082");
+    frame
+}
+
+async fn assert_bar_routes(
+    socket: &mut WebSocket,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
+    round: u64,
+    products: &[&str],
+) {
+    let mut barrier = load_json("ws_ticker.json");
+    barrier["sequence_num"] = json!(round * 2 + 1);
+    barrier["events"][0]["tickers"][0]["product_id"] = json!(TICK_BARRIER_PRODUCT);
+
+    for frame in [candle_frame(round), barrier] {
+        socket
+            .send(Message::Text(frame.to_string().into()))
+            .await
+            .unwrap();
+    }
+
+    let mut bars = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match rx.recv().await.unwrap() {
+                DataEvent::Data(Data::Bar(bar)) => bars.push(bar),
+                DataEvent::Data(Data::Quote(quote)) => {
+                    assert_eq!(quote.instrument_id.symbol.as_str(), TICK_BARRIER_PRODUCT);
+                    break;
+                }
+                event => panic!("Unexpected data-client event {event:?}"),
+            }
+        }
+    })
+    .await
+    .expect("candle dispatch deadline");
+
+    assert_eq!(bars.len(), products.len());
+
+    for &product in products {
+        let bar = bars
+            .iter()
+            .find(|bar| bar.bar_type.instrument_id().symbol.as_str() == product)
+            .expect("bar for subscribed product");
+        assert_candle_bar(bar, product, round);
+        assert_eq!(bar.ts_init, bars[0].ts_init);
+    }
+}
+
+fn assert_candle_bar(bar: &Bar, product: &str, round: u64) {
+    let expected = if product == ALIAS_TICK_PRODUCT {
+        [
+            "68900.004",
+            "68950.006",
+            "68849.994",
+            "68920.509",
+            "42.150001",
+        ]
+    } else {
+        [
+            "68900.00",
+            "68950.01",
+            "68849.99",
+            "68920.51",
+            "42.15000082",
+        ]
+    };
+
+    assert_eq!(bar.bar_type, live_bar_type(product));
+    assert_eq!(
+        [
+            bar.open.to_string(),
+            bar.high.to_string(),
+            bar.low.to_string(),
+            bar.close.to_string(),
+            bar.volume.to_string(),
+        ],
+        expected,
+    );
+    assert_eq!(
+        bar.ts_event,
+        UnixNanos::from((1_775_521_800 + round * 300) * 1_000_000_000),
+    );
 }
 
 #[rstest]
@@ -1841,9 +3694,9 @@ async fn test_data_client_drop_completes_pending_request() {
 
 // Build the deriv-poll subscribe/unsubscribe commands for the
 // lifecycle tests below. Keeps the individual tests readable.
-fn subscribe_index_cmd(instrument_id: InstrumentId) -> SubscribeIndexPrices {
+fn subscribe_index_cmd(instrument_ids: impl IntoInstrumentIds) -> SubscribeIndexPrices {
     SubscribeIndexPrices::new(
-        instrument_id,
+        instrument_ids,
         Some(*COINBASE_CLIENT_ID),
         None,
         UUID4::new(),
@@ -1853,9 +3706,9 @@ fn subscribe_index_cmd(instrument_id: InstrumentId) -> SubscribeIndexPrices {
     )
 }
 
-fn subscribe_funding_cmd(instrument_id: InstrumentId) -> SubscribeFundingRates {
+fn subscribe_funding_cmd(instrument_ids: impl IntoInstrumentIds) -> SubscribeFundingRates {
     SubscribeFundingRates::new(
-        instrument_id,
+        instrument_ids,
         Some(*COINBASE_CLIENT_ID),
         None,
         UUID4::new(),
@@ -1865,9 +3718,9 @@ fn subscribe_funding_cmd(instrument_id: InstrumentId) -> SubscribeFundingRates {
     )
 }
 
-fn unsubscribe_index_cmd(instrument_id: InstrumentId) -> UnsubscribeIndexPrices {
+fn unsubscribe_index_cmd(instrument_ids: impl IntoInstrumentIds) -> UnsubscribeIndexPrices {
     UnsubscribeIndexPrices::new(
-        instrument_id,
+        instrument_ids,
         Some(*COINBASE_CLIENT_ID),
         None,
         UUID4::new(),
@@ -1877,9 +3730,9 @@ fn unsubscribe_index_cmd(instrument_id: InstrumentId) -> UnsubscribeIndexPrices 
     )
 }
 
-fn unsubscribe_funding_cmd(instrument_id: InstrumentId) -> UnsubscribeFundingRates {
+fn unsubscribe_funding_cmd(instrument_ids: impl IntoInstrumentIds) -> UnsubscribeFundingRates {
     UnsubscribeFundingRates::new(
-        instrument_id,
+        instrument_ids,
         Some(*COINBASE_CLIENT_ID),
         None,
         UUID4::new(),
@@ -1900,16 +3753,18 @@ fn create_deriv_data_client_config(addr: SocketAddr) -> CoinbaseDataClientConfig
     }
 }
 
-async fn start_stalled_poll_server() -> (
+async fn start_stalled_poll_server(
+    state: TestServerState,
+) -> (
     SocketAddr,
     Arc<tokio::sync::Semaphore>,
-    tokio::sync::mpsc::UnboundedReceiver<()>,
+    tokio::sync::mpsc::UnboundedReceiver<String>,
 ) {
     let (product_requests, requests) = tokio::sync::mpsc::unbounded_channel();
 
     let state = TestServerState {
         product_requests: Some(product_requests),
-        ..TestServerState::default()
+        ..state
     };
 
     state.product_stall_enabled.store(true, Ordering::SeqCst);
@@ -1918,14 +3773,42 @@ async fn start_stalled_poll_server() -> (
     (addr, release, requests)
 }
 
-async fn expect_poll_request(requests: &mut tokio::sync::mpsc::UnboundedReceiver<()>) {
+async fn expect_poll_request(
+    requests: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
+) -> String {
     tokio::time::timeout(Duration::from_secs(5), requests.recv())
         .await
         .expect("timeout waiting for derivatives poll request")
-        .expect("product request channel closed");
+        .expect("product request channel closed")
 }
 
-async fn assert_poll_stops(requests: &mut tokio::sync::mpsc::UnboundedReceiver<()>, message: &str) {
+async fn receive_index_and_funding(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
+) -> (IndexPriceUpdate, FundingRateUpdate) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut index = None;
+        let mut funding = None;
+
+        loop {
+            match rx.recv().await.expect("data channel closed") {
+                DataEvent::Data(Data::IndexPrice(update)) => index = Some(update),
+                DataEvent::Data(Data::FundingRate(update)) => funding = Some(update),
+                _ => {}
+            }
+
+            if let (Some(index), Some(funding)) = (index, funding) {
+                break (index, funding);
+            }
+        }
+    })
+    .await
+    .expect("timeout waiting for index price and funding rate")
+}
+
+async fn assert_poll_stops(
+    requests: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
+    message: &str,
+) {
     let window = Duration::from_secs(DERIV_POLL_INTERVAL_SECS) + Duration::from_millis(500);
     tokio::time::timeout(window, requests.recv())
         .await
@@ -1933,9 +3816,98 @@ async fn assert_poll_stops(requests: &mut tokio::sync::mpsc::UnboundedReceiver<(
 }
 
 #[rstest]
+#[case::index(false)]
+#[case::funding(true)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_data_client_derivatives_subscription_eligibility(#[case] funding: bool) {
+    let spot = InstrumentId::from("BTC-USD.COINBASE");
+    let dated = InstrumentId::from("BIT-24APR26-CDE.COINBASE");
+    let perpetual = InstrumentId::from("BIP-20DEC30-CDE.COINBASE");
+    let instruments = [dated, spot, perpetual];
+
+    let accepted = if funding {
+        vec![perpetual]
+    } else {
+        vec![dated, perpetual]
+    };
+
+    let mut products = load_json("http_products_future.json");
+    let spot_product = load_json("http_product.json");
+    products["products"]
+        .as_array_mut()
+        .unwrap()
+        .push(spot_product);
+
+    let state = TestServerState {
+        products_response: Some(products),
+        ..TestServerState::default()
+    };
+
+    let (addr, _release, mut requests) = start_stalled_poll_server(state).await;
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    replace_data_event_sender(tx);
+    let config = create_deriv_data_client_config(addr);
+    let mut client = CoinbaseDataClient::new(*COINBASE_CLIENT_ID, config).unwrap();
+    client.connect().await.unwrap();
+
+    let result = if funding {
+        client.subscribe_funding_rates(subscribe_funding_cmd(instruments))
+    } else {
+        client.subscribe_index_prices(subscribe_index_cmd(instruments))
+    };
+
+    let rejection = result.unwrap_err().downcast::<SubscriptionError>().unwrap();
+    assert_eq!(rejection.instrument_ids_accepted, accepted);
+    assert!(rejection.bar_types_accepted.is_empty());
+
+    let mut polled = Vec::new();
+
+    for _ in &accepted {
+        let product_id = expect_poll_request(&mut requests).await;
+        polled.push(product_id);
+    }
+
+    polled.sort_unstable();
+    let mut expected_products: Vec<_> = accepted.iter().map(|id| id.symbol.as_str()).collect();
+    expected_products.sort_unstable();
+    assert_eq!(polled, expected_products);
+
+    if funding {
+        client
+            .unsubscribe_funding_rates(&unsubscribe_funding_cmd(accepted))
+            .unwrap();
+    } else {
+        client
+            .unsubscribe_index_prices(&unsubscribe_index_cmd(accepted))
+            .unwrap();
+    }
+
+    assert_poll_stops(
+        &mut requests,
+        "unsupported subscriptions must not start polls",
+    )
+    .await;
+
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_data_client_subscribe_index_and_funding_emits_both_kinds() {
-    let (addr, release, mut requests) = start_stalled_poll_server().await;
+    let now = Timestamp::now();
+    let next_funding = now.checked_add(Duration::from_secs(3600)).unwrap();
+    let elapsed_funding_time = now.checked_sub(Duration::from_secs(3600)).unwrap();
+
+    let state = TestServerState {
+        product_response: Some((
+            "BIP-20DEC30-CDE",
+            perpetual_poll_product(&next_funding.to_string()),
+        )),
+        product_response_once: Some((1, perpetual_poll_product(&elapsed_funding_time.to_string()))),
+        ..TestServerState::default()
+    };
+
+    let (addr, release, mut requests) = start_stalled_poll_server(state).await;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
     replace_data_event_sender(tx);
 
@@ -1951,30 +3923,28 @@ async fn test_data_client_subscribe_index_and_funding_emits_both_kinds() {
         .subscribe_funding_rates(subscribe_funding_cmd(instrument_id))
         .unwrap();
 
-    let (ip, fr) = tokio::time::timeout(Duration::from_secs(5), async {
-        let mut index = None;
-        let mut funding = None;
+    // The first poll may snapshot its flags before the second subscription is registered
+    expect_poll_request(&mut requests).await;
+    release.add_permits(1);
+    expect_poll_request(&mut requests).await;
 
-        loop {
-            tokio::select! {
-                request = requests.recv() => {
-                    request.expect("product request channel closed");
-                    release.add_permits(1);
-                }
-                event = rx.recv() => match event.expect("data channel closed") {
-                    DataEvent::Data(Data::IndexPrice(ip)) => index = Some(ip),
-                    DataEvent::Data(Data::FundingRate(fr)) => funding = Some(fr),
-                    _ => {}
-                }
-            }
+    while rx.try_recv().is_ok() {}
 
-            if let (Some(ip), Some(fr)) = (index, funding) {
-                break (ip, fr);
-            }
-        }
-    })
-    .await
-    .expect("timeout waiting for index price and funding rate");
+    release.add_permits(1);
+    let (elapsed_index, elapsed_funding) = receive_index_and_funding(&mut rx).await;
+
+    expect_poll_request(&mut requests).await;
+    release.add_permits(1);
+    let (ip, fr) = receive_index_and_funding(&mut rx).await;
+
+    assert_eq!(elapsed_index.instrument_id, instrument_id);
+    assert_eq!(elapsed_index.value.as_decimal().to_string(), "79190.103206");
+    assert_eq!(elapsed_funding.instrument_id, instrument_id);
+    assert_eq!(elapsed_funding.rate.to_string(), "0.000004");
+    assert_eq!(elapsed_funding.interval, Some(60));
+    assert_eq!(elapsed_funding.next_funding_ns, None);
+    assert_eq!(elapsed_funding.ts_event, elapsed_index.ts_event);
+    assert_eq!(elapsed_funding.ts_init, elapsed_index.ts_init);
 
     assert_eq!(ip.instrument_id, instrument_id);
     assert_eq!(
@@ -1986,10 +3956,7 @@ async fn test_data_client_subscribe_index_and_funding_emits_both_kinds() {
     assert_eq!(fr.instrument_id, instrument_id);
     assert_eq!(fr.rate.to_string(), "0.000004");
     assert_eq!(fr.interval, Some(60));
-    assert_eq!(
-        fr.next_funding_ns,
-        Some(UnixNanos::from("2026-04-22T15:00:00Z"))
-    );
+    assert_eq!(fr.next_funding_ns, Some(UnixNanos::from(next_funding)));
 
     // Park the next request so the watch starts with a known in-flight poll
     expect_poll_request(&mut requests).await;
@@ -2008,6 +3975,92 @@ async fn test_data_client_subscribe_index_and_funding_emits_both_kinds() {
     .await;
 
     client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_data_client_derivatives_poll_skips_foreign_product_and_resumes() {
+    let next_funding = Timestamp::now()
+        .checked_add(Duration::from_secs(3600))
+        .unwrap();
+    let products = load_json("http_products_future.json");
+    let mut foreign_product = products["products"][1].clone();
+    assert_eq!(foreign_product["product_id"], "BIT-24APR26-CDE");
+    let details = &mut foreign_product["future_product_details"];
+    details["index_price"] = json!("70123.456789");
+    details["funding_rate"] = json!("-0.000032");
+    details["funding_time"] = json!("2026-04-22T16:00:00Z");
+    details["funding_interval"] = json!("7200s");
+
+    let (product_requests, mut requests) = tokio::sync::mpsc::unbounded_channel();
+
+    let state = TestServerState {
+        product_response: Some((
+            "BIP-20DEC30-CDE",
+            perpetual_poll_product(&next_funding.to_string()),
+        )),
+        product_response_once: Some((1, foreign_product)),
+        product_requests: Some(product_requests),
+        ..TestServerState::default()
+    };
+
+    state.product_stall_enabled.store(true, Ordering::SeqCst);
+    let release = state.product_release.clone();
+    let addr = start_mock_server(state).await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    replace_data_event_sender(tx);
+
+    let config = create_deriv_data_client_config(addr);
+    let mut client = CoinbaseDataClient::new(*COINBASE_CLIENT_ID, config).unwrap();
+    client.connect().await.unwrap();
+
+    let instrument_id = InstrumentId::from("BIP-20DEC30-CDE.COINBASE");
+    client
+        .subscribe_index_prices(subscribe_index_cmd(instrument_id))
+        .unwrap();
+    client
+        .subscribe_funding_rates(subscribe_funding_cmd(instrument_id))
+        .unwrap();
+
+    // The first poll may snapshot its flags before the second subscription is registered
+    expect_poll_request(&mut requests).await;
+    release.add_permits(1);
+    expect_poll_request(&mut requests).await;
+
+    while rx.try_recv().is_ok() {}
+
+    release.add_permits(1);
+    expect_poll_request(&mut requests).await;
+
+    let foreign_updates: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+        .filter(|event| {
+            matches!(
+                event,
+                DataEvent::Data(Data::IndexPrice(_) | Data::FundingRate(_))
+            )
+        })
+        .collect();
+
+    assert!(
+        foreign_updates.is_empty(),
+        "Foreign product leaked derivatives updates: {foreign_updates:?}"
+    );
+
+    release.add_permits(1);
+
+    let (index, funding) = receive_index_and_funding(&mut rx).await;
+
+    client.disconnect().await.unwrap();
+
+    assert_eq!(index.instrument_id, instrument_id);
+    assert_eq!(index.value.as_decimal().to_string(), "79190.103206");
+    assert_eq!(index.ts_init, index.ts_event);
+    assert_eq!(funding.instrument_id, instrument_id);
+    assert_eq!(funding.rate.to_string(), "0.000004");
+    assert_eq!(funding.interval, Some(60));
+    assert_eq!(funding.next_funding_ns, Some(UnixNanos::from(next_funding)));
+    assert_eq!(funding.ts_event, index.ts_event);
+    assert_eq!(funding.ts_init, index.ts_init);
 }
 
 // Lifecycle regression: disconnect() must stop poll tasks but preserve
@@ -2092,7 +4145,7 @@ async fn test_data_client_reconnect_resumes_derivatives_polls() {
 #[rstest]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_data_client_stop_halts_derivatives_poll() {
-    let (addr, release, mut requests) = start_stalled_poll_server().await;
+    let (addr, release, mut requests) = start_stalled_poll_server(TestServerState::default()).await;
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
     replace_data_event_sender(tx);
 
@@ -2230,7 +4283,7 @@ async fn test_data_client_unsubscribe_during_inflight_poll_masks_dropped_kind() 
 #[rstest]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_data_client_unsubscribe_last_kind_during_inflight_poll_emits_nothing() {
-    let (addr, release, mut requests) = start_stalled_poll_server().await;
+    let (addr, release, mut requests) = start_stalled_poll_server(TestServerState::default()).await;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
     replace_data_event_sender(tx);
 

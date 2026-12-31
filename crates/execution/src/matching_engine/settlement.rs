@@ -749,6 +749,7 @@ impl OrderMatchingEngine {
             Some(position.id),
             Some(Money::zero(self.instrument.quote_currency())),
             None,
+            None,
         )
     }
 
@@ -785,6 +786,7 @@ impl OrderMatchingEngine {
             false,
             None,
             Some(Money::zero(underlying_instrument.quote_currency())),
+            None,
             None,
         )
     }

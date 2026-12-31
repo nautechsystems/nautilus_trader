@@ -164,6 +164,7 @@ pub(crate) fn bench_emitter() -> (
         AccountType::Cash,
         Some(Currency::from("USDT")),
     );
+
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     emitter.set_sender(tx);
     (emitter, rx)

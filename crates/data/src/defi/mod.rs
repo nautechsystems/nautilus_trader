@@ -27,3 +27,7 @@
 
 pub mod client;
 pub mod engine;
+
+#[cfg(test)]
+#[path = "../../tests/common/defi.rs"]
+mod fixtures;

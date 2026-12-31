@@ -152,6 +152,7 @@ impl BinaryOptionCollateralLedger {
 
         let mut affected = AHashSet::new();
         clear_snapshot_positions(&mut inner, &[], &mut affected);
+
         for market_id in affected {
             let _ = recompute_market(&mut inner, market_id);
         }
@@ -322,29 +323,16 @@ impl BinaryOptionCollateralLedger {
         inner.terminal_orders.remove(&key);
         let required_before = inner.total_required;
         let previous = insert_order_raw(&mut inner, key, entry);
-
-        let recomputed = recompute_market(&mut inner, request.market_id);
-        let required_after = match recomputed {
-            Ok(()) => inner.total_required,
-            Err(e) => {
-                restore_order_raw(&mut inner, key, request.market_id, previous);
-                let _ = recompute_market(&mut inner, request.market_id);
-                return Err(e);
-            }
-        };
-
-        if required_after > Decimal::ZERO
-            && let Err(e) = check_free_balance(
-                inner.venue_free_usdc,
-                required_before,
-                required_after,
-                request.instrument_id,
-            )
-        {
-            restore_order_raw(&mut inner, key, request.market_id, previous);
-            let _ = recompute_market(&mut inner, request.market_id);
-            return Err(e);
-        }
+        commit_or_rollback_market(
+            &mut inner,
+            request.market_id,
+            required_before,
+            request.instrument_id,
+            |inner| {
+                restore_order_raw(inner, key, request.market_id, previous);
+                let _ = recompute_market(inner, request.market_id);
+            },
+        )?;
 
         self.sync_active_count(&inner);
         Ok(())
@@ -406,32 +394,27 @@ impl BinaryOptionCollateralLedger {
             insert_order_raw(&mut inner, local_key, order);
         }
 
-        let recomputed = recompute_market(&mut inner, setup.target_market);
-        let required_after = match recomputed {
-            Ok(()) => inner.total_required,
-            Err(e) => {
-                rollback_modify_setup(&mut inner, local_key, setup);
-                return Err(e);
-            }
-        };
-
-        if required_after > Decimal::ZERO
-            && let Err(e) = check_free_balance(
-                inner.venue_free_usdc,
-                required_before,
-                required_after,
-                request.instrument_id,
-            )
-        {
-            rollback_modify_setup(&mut inner, local_key, setup);
-            return Err(e);
-        }
+        commit_or_rollback_market(
+            &mut inner,
+            setup.target_market,
+            required_before,
+            request.instrument_id,
+            |inner| rollback_modify_setup(inner, local_key, setup),
+        )?;
 
         self.sync_active_count(&inner);
         Ok(())
     }
 
     pub(crate) fn rollback_modify(&self, client_order_id: &ClientOrderId, command_id: UUID4) {
+        self.clear_pending_modify_if(client_order_id, Some(command_id));
+    }
+
+    pub(crate) fn clear_pending_modify(&self, client_order_id: &ClientOrderId) {
+        self.clear_pending_modify_if(client_order_id, None);
+    }
+
+    fn clear_pending_modify_if(&self, client_order_id: &ClientOrderId, command_id: Option<UUID4>) {
         if self.active_orders.load(Ordering::Acquire) == 0 {
             return;
         }
@@ -449,30 +432,7 @@ impl BinaryOptionCollateralLedger {
             .and_then(|m| m.orders.get_mut(&key))
             && order
                 .pending_modify
-                .is_some_and(|pending| pending.command_id == command_id)
-        {
-            order.pending_modify = None;
-            let _ = recompute_market(&mut inner, market_id);
-        }
-    }
-
-    pub(crate) fn clear_pending_modify(&self, client_order_id: &ClientOrderId) {
-        if self.active_orders.load(Ordering::Acquire) == 0 {
-            return;
-        }
-
-        let key = CollateralOrderKey::Local(*client_order_id);
-        let mut inner = self.inner.lock();
-
-        let Some(&market_id) = inner.order_markets.get(&key) else {
-            return;
-        };
-
-        if let Some(order) = inner
-            .markets
-            .get_mut(&market_id)
-            .and_then(|m| m.orders.get_mut(&key))
-            && order.pending_modify.is_some()
+                .is_some_and(|pending| command_id.is_none_or(|id| pending.command_id == id))
         {
             order.pending_modify = None;
             let _ = recompute_market(&mut inner, market_id);
@@ -480,7 +440,12 @@ impl BinaryOptionCollateralLedger {
     }
 
     pub(crate) fn release_local_order(&self, client_order_id: &ClientOrderId) {
-        self.release_order_key(CollateralOrderKey::Local(*client_order_id));
+        if self.active_orders.load(Ordering::Acquire) == 0 {
+            return;
+        }
+
+        let mut inner = self.inner.lock();
+        self.remove_key_and_sync(&mut inner, CollateralOrderKey::Local(*client_order_id));
     }
 
     pub(crate) fn release_external_order(&self, venue_order_id: &VenueOrderId) {
@@ -494,22 +459,13 @@ impl BinaryOptionCollateralLedger {
             .get(venue_order_id)
             .copied()
             .unwrap_or(CollateralOrderKey::External(*venue_order_id));
-
-        if let Some(market_id) = inner.order_markets.get(&key).copied() {
-            remove_order_locked(&mut inner, key, market_id);
-            self.sync_active_count(&inner);
-        }
+        self.remove_key_and_sync(&mut inner, key);
     }
 
-    fn release_order_key(&self, key: CollateralOrderKey) {
-        if self.active_orders.load(Ordering::Acquire) == 0 {
-            return;
-        }
-
-        let mut inner = self.inner.lock();
+    fn remove_key_and_sync(&self, inner: &mut CollateralInner, key: CollateralOrderKey) {
         if let Some(market_id) = inner.order_markets.get(&key).copied() {
-            remove_order_locked(&mut inner, key, market_id);
-            self.sync_active_count(&inner);
+            remove_order_locked(inner, key, market_id);
+            self.sync_active_count(inner);
         }
     }
 
@@ -785,6 +741,7 @@ fn peek_prior_order_for_update(
         .copied()
         .and_then(|mid| inner.markets.get(&mid))
         .and_then(|m| m.orders.get(&update.key).copied());
+
     let external = if matches!(update.key, CollateralOrderKey::Local(_)) {
         update.venue_order_id.and_then(|voi| {
             let ext_key = CollateralOrderKey::External(voi);
@@ -863,6 +820,7 @@ fn prepare_modify_target(
 
     if let Some((_, ext_market, existing)) = promoted_external {
         insert_order_raw(inner, local_key, existing);
+
         if ext_market != request.market_id {
             let _ = recompute_market(inner, ext_market);
         }
@@ -889,6 +847,7 @@ fn prepare_modify_target(
         };
 
         insert_order_raw(inner, local_key, seeded);
+
         if let Err(e) = recompute_market(inner, request.market_id) {
             remove_order_locked(inner, local_key, request.market_id);
             return Err(e);
@@ -956,35 +915,46 @@ fn insert_order_raw(
     previous
 }
 
+fn commit_or_rollback_market(
+    inner: &mut CollateralInner,
+    market_id: i64,
+    required_before: Decimal,
+    instrument_id: InstrumentId,
+    rollback: impl FnOnce(&mut CollateralInner),
+) -> anyhow::Result<()> {
+    let required_after = match recompute_market(inner, market_id) {
+        Ok(()) => inner.total_required,
+        Err(e) => {
+            rollback(inner);
+            return Err(e);
+        }
+    };
+
+    if required_after > Decimal::ZERO
+        && let Err(e) = check_free_balance(
+            inner.venue_free_usdc,
+            required_before,
+            required_after,
+            instrument_id,
+        )
+    {
+        rollback(inner);
+        return Err(e);
+    }
+
+    Ok(())
+}
+
 fn restore_order_raw(
     inner: &mut CollateralInner,
     key: CollateralOrderKey,
     inserted_market_id: i64,
     previous: Option<(i64, CollateralOrder)>,
 ) {
-    inner.order_markets.remove(&key);
-    if let Some(removed) = inner
-        .markets
-        .get_mut(&inserted_market_id)
-        .and_then(|market| market.orders.remove(&key))
-        && let Some(voi) = order_venue_id(key, removed)
-        && inner.venue_keys.get(&voi) == Some(&key)
-    {
-        inner.venue_keys.remove(&voi);
-    }
+    detach_order_locked(inner, key, inserted_market_id);
 
     if let Some((old_mid, old_order)) = previous {
-        inner.order_markets.insert(key, old_mid);
-        if let Some(voi) = order_venue_id(key, old_order) {
-            inner.venue_keys.insert(voi, key);
-        }
-
-        inner
-            .markets
-            .entry(old_mid)
-            .or_default()
-            .orders
-            .insert(key, old_order);
+        insert_order_raw(inner, key, old_order);
 
         if old_mid != inserted_market_id {
             let _ = recompute_market(inner, old_mid);
@@ -994,6 +964,7 @@ fn restore_order_raw(
 
 fn detach_order_locked(inner: &mut CollateralInner, key: CollateralOrderKey, market_id: i64) {
     inner.order_markets.remove(&key);
+
     if let Some(removed) = inner
         .markets
         .get_mut(&market_id)
@@ -1016,6 +987,7 @@ fn record_terminal_order_locked(
     external_to_remove: Option<(CollateralOrderKey, i64)>,
 ) {
     inner.terminal_orders.insert(update.key, ());
+
     if let Some(voi) = update.venue_order_id {
         inner
             .terminal_orders
@@ -1128,7 +1100,7 @@ fn check_free_balance(
     Ok(())
 }
 
-pub(crate) fn binary_option_order_cost(
+fn binary_option_order_cost(
     side: OrderSide,
     quantity: Decimal,
     price: Decimal,
@@ -1168,6 +1140,7 @@ fn accumulate_order_exposure(
 ) -> anyhow::Result<()> {
     let base_cost =
         binary_option_order_cost(order.side, order.quantity, order.price, order.full_payout)?;
+
     if exposure.full_payout.is_zero() {
         exposure.full_payout = order.full_payout;
     }
@@ -1755,6 +1728,7 @@ mod tests {
         for idx in 0..8 {
             let ledger = Arc::clone(&ledger);
             let barrier = Arc::clone(&barrier);
+
             handles.push(std::thread::spawn(move || {
                 barrier.wait();
                 ledger.reserve_create(create_reservation(
@@ -2755,6 +2729,139 @@ mod tests {
             is_open: true,
         });
 
+        assert_eq!(ledger.total_required(), Decimal::ZERO);
+    }
+
+    #[rstest]
+    fn rollback_modify_ignores_mismatched_command_id() {
+        let ledger = BinaryOptionCollateralLedger::new();
+        ledger.update_account_state(&account_state_usdc("100.00"));
+        let cloid = ClientOrderId::from("O-MOD-STALE-CMD");
+
+        ledger
+            .reserve_create(create_reservation(
+                "O-MOD-STALE-CMD",
+                4206,
+                OrderSide::Buy,
+                dec!(100),
+                dec!(0.65),
+                dec!(1),
+                true,
+            ))
+            .unwrap();
+
+        let active_cmd = UUID4::new();
+        ledger
+            .reserve_modify(modify_reservation(
+                cloid,
+                active_cmd,
+                4206,
+                OrderSide::Buy,
+                (dec!(100), dec!(0.65)),
+                (dec!(100), dec!(0.75)),
+            ))
+            .unwrap();
+        assert_eq!(ledger.market_required(4206), dec!(75));
+
+        ledger.rollback_modify(&cloid, UUID4::new());
+        assert_eq!(ledger.market_required(4206), dec!(75));
+
+        ledger.rollback_modify(&cloid, active_cmd);
+        assert_eq!(ledger.market_required(4206), dec!(65));
+    }
+
+    #[rstest]
+    fn failed_reserve_create_overwrite_restores_previous_order_and_market() {
+        let ledger = BinaryOptionCollateralLedger::new();
+        ledger.update_account_state(&account_state_usdc("70.00"));
+
+        ledger
+            .reserve_create(create_reservation(
+                "O-DUP",
+                4206,
+                OrderSide::Buy,
+                dec!(100),
+                dec!(0.65),
+                dec!(1),
+                true,
+            ))
+            .unwrap();
+        assert_eq!(ledger.market_required(4206), dec!(65));
+
+        let err = ledger
+            .reserve_create(create_reservation(
+                "O-DUP",
+                4207,
+                OrderSide::Buy,
+                dec!(100),
+                dec!(0.80),
+                dec!(1),
+                true,
+            ))
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("insufficient Lighter USDC collateral")
+        );
+        assert_eq!(ledger.market_required(4206), dec!(65));
+        assert_eq!(ledger.market_required(4207), Decimal::ZERO);
+        assert_eq!(ledger.total_required(), dec!(65));
+    }
+
+    #[rstest]
+    fn release_external_order_releases_unpromoted_and_promoted_orders() {
+        let ledger = BinaryOptionCollateralLedger::new();
+        ledger.update_account_state(&account_state_usdc("200.00"));
+
+        let voi1 = VenueOrderId::from("7001");
+        ledger.apply_order_update(CollateralOrderUpdate {
+            key: CollateralOrderKey::External(voi1),
+            venue_order_id: Some(voi1),
+            market_id: 4206,
+            side: OrderSide::Buy,
+            remaining_qty: dec!(100),
+            price: dec!(0.65),
+            full_payout: dec!(1),
+            order_version: Some(1),
+            updated_at_ns: 1_000,
+            is_resting: true,
+            is_open: true,
+        });
+
+        assert_eq!(ledger.total_required(), dec!(65));
+
+        ledger.release_external_order(&voi1);
+        assert_eq!(ledger.total_required(), Decimal::ZERO);
+
+        let voi2 = VenueOrderId::from("7002");
+        let cloid = ClientOrderId::from("O-PROMOTED");
+        ledger.apply_order_update(CollateralOrderUpdate {
+            key: CollateralOrderKey::External(voi2),
+            venue_order_id: Some(voi2),
+            market_id: 4206,
+            side: OrderSide::Buy,
+            remaining_qty: dec!(100),
+            price: dec!(0.65),
+            full_payout: dec!(1),
+            order_version: Some(1),
+            updated_at_ns: 2_000,
+            is_resting: true,
+            is_open: true,
+        });
+
+        let mut modify = modify_reservation(
+            cloid,
+            UUID4::new(),
+            4206,
+            OrderSide::Buy,
+            (dec!(100), dec!(0.65)),
+            (dec!(100), dec!(0.70)),
+        );
+        modify.venue_order_id = Some(voi2);
+        ledger.reserve_modify(modify).unwrap();
+        assert_eq!(ledger.total_required(), dec!(70));
+
+        ledger.release_external_order(&voi2);
         assert_eq!(ledger.total_required(), Decimal::ZERO);
     }
 }

@@ -87,6 +87,7 @@ impl TwapAlgorithm {
             core.clock_mut().cancel_timer(timer_name);
         }
         core.remove_submit_params(&primary_id);
+        core.remove_submit_command_id(&primary_id);
         self.scheduled_orders.remove(&primary_id);
         log::info!("Completed TWAP execution for {primary_id}");
     }
@@ -1471,6 +1472,7 @@ mod tests {
             None,
             UUID4::new(),
             0.into(),
+            None,
             None,
             None,
         );

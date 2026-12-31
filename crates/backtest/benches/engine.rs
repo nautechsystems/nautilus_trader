@@ -71,7 +71,7 @@ use nautilus_model::{
     enums::{
         AccountType, AggregationSource, AggressorSide, BarAggregation, BookAction, BookType,
         InstrumentCloseType, MarketStatusAction, OmsType, OrderSide, OrderStatus, PriceType,
-        TimeInForce, TrailingOffsetType, TriggerType,
+        TimeInForce, TriggerType,
     },
     identifiers::{InstrumentId, StrategyId, TradeId, Venue},
     instruments::{Instrument, InstrumentAny, stubs::crypto_perpetual_ethusdt},
@@ -1114,18 +1114,14 @@ impl MarketOrders {
             MarketOrderSides::Alternating => OrderSide::Sell,
             MarketOrderSides::Buy => OrderSide::Buy,
         };
-        let order = self.order().market(
-            self.instrument_id,
-            side,
-            self.trade_size,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-        );
+
+        let order = self
+            .order()
+            .market()
+            .instrument_id(self.instrument_id)
+            .order_side(side)
+            .quantity(self.trade_size)
+            .call();
         self.orders_submitted += 1;
         self.submit_order(order, None, None, None)
     }
@@ -1188,24 +1184,14 @@ impl PassiveLimitOrders {
             OrderSide::Sell
         };
         let limit_price = passive_limit_price(side, self.orders_submitted);
-        let order = self.order().limit(
-            self.instrument_id,
-            side,
-            self.trade_size,
-            limit_price,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-        );
+        let order = self
+            .order()
+            .limit()
+            .instrument_id(self.instrument_id)
+            .order_side(side)
+            .quantity(self.trade_size)
+            .price(limit_price)
+            .call();
         self.orders_submitted += 1;
         self.submit_order(order, None, None, None)
     }
@@ -1273,24 +1259,16 @@ impl GtdLimitExpiry {
             OrderSide::Sell
         };
         let limit_price = passive_limit_price(side, self.orders_submitted);
-        let order = self.order().limit(
-            self.instrument_id,
-            side,
-            self.trade_size,
-            limit_price,
-            Some(TimeInForce::Gtd),
-            Some(expire_time),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-        );
+        let order = self
+            .order()
+            .limit()
+            .instrument_id(self.instrument_id)
+            .order_side(side)
+            .quantity(self.trade_size)
+            .price(limit_price)
+            .time_in_force(TimeInForce::Gtd)
+            .expire_time(expire_time)
+            .call();
         self.orders_submitted += 1;
         self.submit_order(order, None, None, None)
     }
@@ -1344,215 +1322,105 @@ impl OrderTypeSweep {
     }
 
     fn submit_order_type_sweep(&mut self) -> anyhow::Result<()> {
-        self.submit_order(
-            self.order().market(
-                self.instrument_id,
-                OrderSide::Buy,
-                self.trade_size,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            ),
-            None,
-            None,
-            None,
-        )?;
-        self.submit_order(
-            self.order().limit(
-                self.instrument_id,
-                OrderSide::Buy,
-                self.trade_size,
-                Price::from("900.00"),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            ),
-            None,
-            None,
-            None,
-        )?;
-        self.submit_order(
-            self.order().market_to_limit(
-                self.instrument_id,
-                OrderSide::Sell,
-                self.trade_size,
-                Some(TimeInForce::Gtc),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            ),
-            None,
-            None,
-            None,
-        )?;
-        self.submit_order(
-            self.order().stop_market(
-                self.instrument_id,
-                OrderSide::Buy,
-                self.trade_size,
-                Price::from("1001.00"),
-                Some(TriggerType::LastPrice),
-                Some(TimeInForce::Gtc),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            ),
-            None,
-            None,
-            None,
-        )?;
-        self.submit_order(
-            self.order().stop_limit(
-                self.instrument_id,
-                OrderSide::Buy,
-                self.trade_size,
-                Price::from("1002.50"),
-                Price::from("1002.00"),
-                Some(TriggerType::LastPrice),
-                Some(TimeInForce::Gtc),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            ),
-            None,
-            None,
-            None,
-        )?;
-        self.submit_order(
-            self.order().market_if_touched(
-                self.instrument_id,
-                OrderSide::Sell,
-                self.trade_size,
-                Price::from("1002.00"),
-                Some(TriggerType::LastPrice),
-                Some(TimeInForce::Gtc),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            ),
-            None,
-            None,
-            None,
-        )?;
-        self.submit_order(
-            self.order().limit_if_touched(
-                self.instrument_id,
-                OrderSide::Sell,
-                self.trade_size,
-                Price::from("1001.50"),
-                Price::from("1001.50"),
-                Some(TriggerType::LastPrice),
-                Some(TimeInForce::Gtc),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            ),
-            None,
-            None,
-            None,
-        )?;
-        self.submit_order(
-            self.order().trailing_stop_market(
-                self.instrument_id,
-                OrderSide::Buy,
-                self.trade_size,
-                Decimal::new(50, 2),
-                Some(TrailingOffsetType::Price),
-                None,
-                Some(Price::from("1001.00")),
-                Some(TriggerType::BidAsk),
-                Some(TimeInForce::Gtc),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            ),
-            None,
-            None,
-            None,
-        )?;
-        self.submit_order(
-            self.order().trailing_stop_limit(
-                self.instrument_id,
-                OrderSide::Buy,
-                self.trade_size,
-                Price::from("1002.00"),
-                Decimal::new(50, 2),
-                Decimal::new(50, 2),
-                Some(TrailingOffsetType::Price),
-                None,
-                Some(Price::from("1001.50")),
-                Some(TriggerType::BidAsk),
-                Some(TimeInForce::Gtc),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            ),
-            None,
-            None,
-            None,
-        )
+        let market = self
+            .order()
+            .market()
+            .instrument_id(self.instrument_id)
+            .order_side(OrderSide::Buy)
+            .quantity(self.trade_size)
+            .call();
+        self.submit_order(market, None, None, None)?;
+
+        let limit = self
+            .order()
+            .limit()
+            .instrument_id(self.instrument_id)
+            .order_side(OrderSide::Buy)
+            .quantity(self.trade_size)
+            .price(Price::from("900.00"))
+            .call();
+        self.submit_order(limit, None, None, None)?;
+
+        let market_to_limit = self
+            .order()
+            .market_to_limit()
+            .instrument_id(self.instrument_id)
+            .order_side(OrderSide::Sell)
+            .quantity(self.trade_size)
+            .call();
+        self.submit_order(market_to_limit, None, None, None)?;
+
+        let stop_market = self
+            .order()
+            .stop_market()
+            .instrument_id(self.instrument_id)
+            .order_side(OrderSide::Buy)
+            .quantity(self.trade_size)
+            .trigger_price(Price::from("1001.00"))
+            .trigger_type(TriggerType::LastPrice)
+            .call();
+        self.submit_order(stop_market, None, None, None)?;
+
+        let stop_limit = self
+            .order()
+            .stop_limit()
+            .instrument_id(self.instrument_id)
+            .order_side(OrderSide::Buy)
+            .quantity(self.trade_size)
+            .price(Price::from("1002.50"))
+            .trigger_price(Price::from("1002.00"))
+            .trigger_type(TriggerType::LastPrice)
+            .call();
+        self.submit_order(stop_limit, None, None, None)?;
+
+        let market_if_touched = self
+            .order()
+            .market_if_touched()
+            .instrument_id(self.instrument_id)
+            .order_side(OrderSide::Sell)
+            .quantity(self.trade_size)
+            .trigger_price(Price::from("1002.00"))
+            .trigger_type(TriggerType::LastPrice)
+            .call();
+        self.submit_order(market_if_touched, None, None, None)?;
+
+        let limit_if_touched = self
+            .order()
+            .limit_if_touched()
+            .instrument_id(self.instrument_id)
+            .order_side(OrderSide::Sell)
+            .quantity(self.trade_size)
+            .price(Price::from("1001.50"))
+            .trigger_price(Price::from("1001.50"))
+            .trigger_type(TriggerType::LastPrice)
+            .call();
+        self.submit_order(limit_if_touched, None, None, None)?;
+
+        let trailing_stop_market = self
+            .order()
+            .trailing_stop_market()
+            .instrument_id(self.instrument_id)
+            .order_side(OrderSide::Buy)
+            .quantity(self.trade_size)
+            .trailing_offset(Decimal::new(50, 2))
+            .trigger_price(Price::from("1001.00"))
+            .trigger_type(TriggerType::BidAsk)
+            .call();
+        self.submit_order(trailing_stop_market, None, None, None)?;
+
+        let trailing_stop_limit = self
+            .order()
+            .trailing_stop_limit()
+            .instrument_id(self.instrument_id)
+            .order_side(OrderSide::Buy)
+            .quantity(self.trade_size)
+            .price(Price::from("1002.00"))
+            .limit_offset(Decimal::new(50, 2))
+            .trailing_offset(Decimal::new(50, 2))
+            .trigger_price(Price::from("1001.50"))
+            .trigger_type(TriggerType::BidAsk)
+            .call();
+        self.submit_order(trailing_stop_limit, None, None, None)
     }
 }
 

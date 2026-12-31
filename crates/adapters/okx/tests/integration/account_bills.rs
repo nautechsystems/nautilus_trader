@@ -65,6 +65,7 @@ async fn bills_client(
                 .unwrap_or_else(|| (StatusCode::OK, bills_response().to_string()))
         }
     });
+
     let router = Router::new()
         .route("/api/v5/account/bills", handler.clone())
         .route("/api/v5/account/bills-archive", handler);
@@ -138,11 +139,13 @@ async fn test_account_bills_signed_single_page(
     let requests = state.requests.lock().await;
     assert_eq!(requests.len(), 1);
     let (headers, uri, body) = &requests[0];
+
     let path = if archive {
         "/api/v5/account/bills-archive"
     } else {
         "/api/v5/account/bills"
     };
+
     assert_eq!(uri.path(), path);
     assert!(body.is_empty());
     let query: HashMap<String, String> = serde_urlencoded::from_str(uri.query().unwrap()).unwrap();
@@ -163,11 +166,13 @@ async fn test_account_bills_signed_single_page(
             .map(|v| v.to_str().unwrap()),
         (environment == OKXEnvironment::Demo).then_some("1")
     );
+
     let credential = Credential::new(
         "test_key".to_string(),
         "test_secret".to_string(),
         "passphrase".to_string(),
     );
+
     assert_eq!(
         headers["ok-access-sign"],
         credential.sign_bytes(
@@ -187,10 +192,12 @@ async fn test_account_bills_optional_filters(
 ) {
     let state = Arc::new(BillsServer::default());
     let client = bills_client(state.clone(), OKXEnvironment::Demo, true).await;
+
     let params = GetAccountBillsParams {
         ccy: ccy.map(String::from),
         ..Default::default()
     };
+
     let bills = request_bills(&client, archive, params).await.unwrap();
 
     assert_eq!(
@@ -219,6 +226,7 @@ async fn test_account_bills_transfer_response(#[values(false, true)] archive: bo
         .unwrap();
 
     assert_eq!(bills.len(), 3);
+
     for (bill, (ccy, amount)) in bills
         .iter()
         .zip([("USDC", "5000"), ("ETH", "1"), ("BTC", "1")])
@@ -239,6 +247,7 @@ async fn test_account_bills_transfer_response(#[values(false, true)] archive: bo
         assert_eq!(bill.earn_apr.as_deref(), Some(""));
         assert_eq!(bill.notes.as_deref(), Some("From Unified account"));
     }
+
     assert_eq!(serde_json::to_value(bills).unwrap(), response["data"]);
     assert_eq!(state.requests.lock().await.len(), 1);
 }
@@ -287,7 +296,6 @@ async fn test_account_bills_exchange_error(
         json!({"code":"50113","msg":"Invalid signature","data":[]}).to_string(),
     ));
     let client = bills_client(state, OKXEnvironment::Demo, true).await;
-
     match request_bills(&client, archive, GetAccountBillsParams::default()).await {
         Err(OKXHttpError::OkxError {
             error_code,
@@ -353,7 +361,6 @@ fn test_account_bill_requires_string_core_fields(
     #[values(None, Some(json!(1)), Some(Value::Null))] replacement: Option<Value>,
 ) {
     let mut value = bills_response()["data"][0].clone();
-
     if let Some(replacement) = replacement {
         value[field] = replacement;
     } else {

@@ -169,6 +169,7 @@ fn build_ws_post_request() -> OKXWsRequest<WsPostOrderParams> {
         .tag("nautilus")
         .build()
         .unwrap();
+
     OKXWsRequest {
         id: Some("req-1".to_string()),
         op: OKXWsOperation::Order,
@@ -183,6 +184,7 @@ fn build_ws_cancel_request() -> OKXWsRequest<WsCancelOrderParams> {
         .cl_ord_id("O-BENCH-CXL")
         .build()
         .unwrap();
+
     OKXWsRequest {
         id: Some("req-1".to_string()),
         op: OKXWsOperation::CancelOrder,
@@ -199,6 +201,7 @@ fn build_ws_amend_request() -> OKXWsRequest<WsAmendOrderParams> {
         .new_sz("0.001")
         .build()
         .unwrap();
+
     OKXWsRequest {
         id: Some("req-1".to_string()),
         op: OKXWsOperation::AmendOrder,
@@ -217,6 +220,7 @@ fn bench_submit_market(c: &mut Criterion) {
             black_box(bytes);
         });
     });
+
     group.finish();
 }
 
@@ -230,6 +234,7 @@ fn bench_submit_limit(c: &mut Criterion) {
             black_box(bytes);
         });
     });
+
     group.finish();
 }
 
@@ -243,6 +248,7 @@ fn bench_submit_stop_market(c: &mut Criterion) {
             black_box(bytes);
         });
     });
+
     group.finish();
 }
 
@@ -256,6 +262,7 @@ fn bench_submit_ws_limit(c: &mut Criterion) {
             black_box(bytes);
         });
     });
+
     group.finish();
 }
 
@@ -269,6 +276,7 @@ fn bench_cancel(c: &mut Criterion) {
             black_box(bytes);
         });
     });
+
     group.finish();
 }
 
@@ -282,6 +290,7 @@ fn bench_modify(c: &mut Criterion) {
             black_box(bytes);
         });
     });
+
     group.finish();
 }
 
@@ -372,6 +381,7 @@ where
             BatchSize::NumIterations(DISPATCH_BATCH_SIZE),
         );
     });
+
     group.finish();
 }
 
@@ -426,7 +436,6 @@ fn tracked_order_msgs(frame: &str) -> Vec<OKXOrderMsg> {
             let mut msg = template.clone();
             msg.cl_ord_id.clone_from(&client_order_ids[i]);
             msg.ord_id = Ustr::from(&venue_order_ids[i]);
-
             if !msg.trade_id.is_empty() {
                 msg.trade_id.clone_from(&trade_ids[i]);
             }
@@ -521,6 +530,7 @@ fn bench_dispatch_ws_orders(
             BatchSize::NumIterations(DISPATCH_BATCH_SIZE),
         );
     });
+
     group.finish();
 }
 
@@ -579,6 +589,7 @@ fn bench_dispatch_ws_account(c: &mut Criterion) {
             BatchSize::NumIterations(DISPATCH_BATCH_SIZE),
         );
     });
+
     group.finish();
 }
 

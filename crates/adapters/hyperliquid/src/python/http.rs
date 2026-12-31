@@ -281,14 +281,20 @@ impl HyperliquidHttpClient {
         })
     }
 
-    /// Request the recent public trade snapshot for an instrument.
+    /// Requests the recent public trade snapshot for an instrument.
     ///
-    /// Hyperliquid's `recentTrades` endpoint is a bounded newest-first snapshot,
-    /// rather than a range-query endpoint. The returned trades are normalized to
-    /// ascending event time and then constrained to the requested window.
+    /// Filters the bounded `recentTrades` snapshot to the inclusive request window
+    /// and returns the trades in ascending event time. A positive `limit` keeps the
+    /// newest matching trades. A zero or omitted `limit` keeps all matching trades.
     ///
-    /// A self-hosted node without the indexer responds with HTTP 422. This is
-    /// treated as no available coverage so requests can still complete.
+    /// Returns no trades if `recentTrades` responds with HTTP 422.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    /// - The instrument cannot be resolved.
+    /// - A supplied bound cannot be expressed in unsigned 64-bit UNIX nanoseconds.
+    /// - `recentTrades` fails with an error other than HTTP 422.
     #[pyo3(name = "request_public_trades", signature = (instrument_id, start=None, end=None, limit=None))]
     #[gen_stub(override_return_type(type_repr = "typing.Any", imports = ("typing",)))]
     fn py_request_public_trades<'py>(
@@ -318,22 +324,24 @@ impl HyperliquidHttpClient {
         })
     }
 
-    /// Request historical bars for an instrument.
+    /// Returns completed historical bars for an instrument.
     ///
-    /// Fetches candle data from the Hyperliquid API and converts it to Nautilus bars.
-    /// Incomplete bars (where `end_timestamp` >= current time) are filtered out.
+    /// The inclusive bounds apply to the exact close (`ts_init`), one millisecond
+    /// after Hyperliquid's inclusive candle end. The bar's `ts_event` labels the open.
     ///
     /// # Errors
     ///
     /// Returns an error if:
     /// - The instrument is not found in cache.
-    /// - The bar aggregation is unsupported by Hyperliquid.
+    /// - The aggregation source differs from `EXTERNAL` or the price type differs from `LAST`.
+    /// - The bar interval is unsupported by Hyperliquid.
+    /// - A supplied bound cannot be expressed in unsigned 64-bit UNIX nanoseconds.
     /// - The API request fails.
     /// - Parsing fails.
     ///
     /// # References
     ///
-    /// <https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint#candles-snapshot>
+    /// <https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint#candle-snapshot>
     #[pyo3(name = "request_bars", signature = (bar_type, start=None, end=None, limit=None))]
     fn py_request_bars<'py>(
         &self,
@@ -503,10 +511,10 @@ impl HyperliquidHttpClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if credentials are missing, order validation fails, serialization fails,
-    /// or the API returns an error. Also returns an error for any quote-denominated quantity:
-    /// this raw path has no cached market data for a quote-to-base conversion, so such orders
-    /// must be submitted through the execution client instead.
+    /// Returns an error if any order cannot be validated or converted before sending, including
+    /// orders with a display quantity, a post-only trigger limit, or a quote-denominated quantity.
+    /// Only the execution client has the market data for quote-to-base conversion.
+    /// Missing credentials, serialization failures, and API failures also return errors.
     #[pyo3(name = "submit_orders")]
     fn py_submit_orders<'py>(
         &self,

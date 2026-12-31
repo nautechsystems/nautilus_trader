@@ -181,6 +181,7 @@ impl OrderInitialized {
         exec_algorithm_params: Option<IndexMap<Ustr, Ustr>>,
         exec_spawn_id: Option<ClientOrderId>,
         tags: Option<Vec<Ustr>>,
+        causation_id: Option<UUID4>,
     ) -> Result<Self, OrderError> {
         check_predicate_false(
             contingency_type.is_some() && linked_order_ids.as_ref().is_none_or(Vec::is_empty),
@@ -226,7 +227,7 @@ impl OrderInitialized {
             exec_algorithm_params,
             exec_spawn_id,
             tags,
-            causation_id: None,
+            causation_id,
         })
     }
 
@@ -277,6 +278,7 @@ impl OrderInitialized {
         exec_algorithm_params: Option<IndexMap<Ustr, Ustr>>,
         exec_spawn_id: Option<ClientOrderId>,
         tags: Option<Vec<Ustr>>,
+        causation_id: Option<UUID4>,
     ) -> Self {
         Self::new_checked(
             trader_id,
@@ -313,6 +315,7 @@ impl OrderInitialized {
             exec_algorithm_params,
             exec_spawn_id,
             tags,
+            causation_id,
         )
         .unwrap_or_else(|e| panic!("{FAILED}: {e}"))
     }

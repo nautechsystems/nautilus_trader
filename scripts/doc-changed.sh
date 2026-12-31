@@ -74,7 +74,7 @@ if [ -z "$changed_files" ]; then
 fi
 
 # Workspace-level files that affect all crates
-if echo "$changed_files" | grep -qE '^(Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|\.cargo/config\.toml|scripts/cargo-features\.bash)'; then
+if grep -qE '^(Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|\.cargo/config\.toml|scripts/cargo-features\.bash)' <<< "$changed_files"; then
   run_full
 fi
 

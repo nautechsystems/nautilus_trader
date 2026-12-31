@@ -21,10 +21,15 @@ so a non-reopened void stays excluded from leaves across subsequent updates with
 to net it out of `quantity` themselves. An adapter that reports `quantity` net of a non-reopened
 void causes leaves to double-subtract that quantity.
 
-**Terminal reconciliation** is the exception. A reconciliation update (`reconciliation=True`) whose `quantity`
-equals the order's non-zero `filled_qty` closes the order as `FILLED`. Here `quantity` is the effective filled
-quantity, net of voided quantity. Thus, an adapter that closes an order at what it filled reports `filled_qty`
-rather than the gross quantity.
+Two cases close the order as `FILLED` when `quantity` is at or below a non-zero `filled_qty`:
+
+- **Amendment acknowledgement**: A non-reconciliation update closes the order as `FILLED` when no
+  higher pending upsize remains.
+- **Terminal reconciliation**: An uncorrelated reconciliation update (`reconciliation=True`
+  without `causation_id`) closes the order as `FILLED` even if a higher pending upsize remains.
+  Here `quantity` is the effective filled quantity net of voided quantity, so an adapter closing an
+  order at what it filled reports `filled_qty` rather than the gross quantity. Working
+  reconciliation updates still report the gross order quantity.
 
 ## Fields
 

@@ -340,6 +340,7 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<TestServerState>) {
     state.authenticated.store(false, Ordering::Relaxed);
     let mut authenticated = false;
     let connection_id = state.next_connection.fetch_add(1, Ordering::Relaxed);
+
     {
         let mut count = state.connection_count.lock().await;
         *count += 1;
@@ -349,7 +350,6 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<TestServerState>) {
 
     while let Some(message) = socket.next().await {
         let Ok(message) = message else { break };
-
         match message {
             Message::Text(text) => {
                 if text == TEXT_PONG {
@@ -375,6 +375,7 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<TestServerState>) {
                     {
                         break;
                     }
+
                     continue;
                 }
 
@@ -523,6 +524,7 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<TestServerState>) {
                                 break;
                             }
                         }
+
                         continue;
                     }
 
@@ -534,6 +536,7 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<TestServerState>) {
                             let mut unsubscriptions = state.unsubscriptions.lock().await;
                             unsubscriptions.push(first.clone());
                         }
+
                         let ack = json!({
                             "event": "unsubscribe",
                             "arg": first,
@@ -649,7 +652,6 @@ async fn start_ws_server(state: Arc<TestServerState>) -> SocketAddr {
         .await
         .expect("failed to bind websocket listener");
     let addr = listener.local_addr().expect("missing local addr");
-
     tokio::spawn(async move {
         axum::serve(listener, router)
             .await
@@ -895,6 +897,7 @@ async fn test_submit_event_post_only_order_omits_speed_bump() {
 #[tokio::test]
 async fn test_rejected_subscription_emits_subscription_failed_message() {
     let state = Arc::new(TestServerState::default());
+
     {
         let mut pending = state.fail_next_subscriptions.lock().await;
         pending.push("books:BTC-USD".to_string());
@@ -921,7 +924,6 @@ async fn test_rejected_subscription_emits_subscription_failed_message() {
     let stream = client.stream();
     pin_mut!(stream);
     let mut failed = None;
-
     if let Ok(message) = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             let message = stream.next().await.expect("stream ended");
@@ -2033,6 +2035,7 @@ async fn test_rpi_websocket_subscription_and_single_batch_order_matrix() {
         Duration::from_secs(1),
     )
     .await;
+
     client
         .unsubscribe_book_rpi(instrument_id)
         .await
@@ -2212,6 +2215,7 @@ async fn test_websocket_connection_uses_default_timeout(
         upgrade_delay: Duration::from_secs(delay_secs),
         ..Default::default()
     });
+
     let addr = start_ws_server(state).await;
     let mut client = connect_client(&format!("ws://{addr}/ws"));
 
@@ -2491,6 +2495,7 @@ async fn test_heartbeat_timeout_reconnection() {
 #[tokio::test]
 async fn test_reconnection_retries_failed_subscriptions() {
     let state = Arc::new(TestServerState::default());
+
     {
         let mut pending = state.fail_next_subscriptions.lock().await;
         pending.push("trades:BTC-USD".to_string());
@@ -2993,6 +2998,7 @@ async fn test_true_auto_reconnect_with_verification() {
             Err(e) => panic!("timeout waiting for data after reconnect: {e}"),
         }
     }
+
     assert!(got_data, "never received data after reconnect");
 
     client.close().await.expect("close failed");
@@ -3247,12 +3253,15 @@ async fn test_multiple_symbols_subscription() {
             let state = state.clone();
             async move {
                 let events = state.subscription_events().await;
+
                 let btc_ok = events.iter().any(|(key, detail, ok)| {
                     key.starts_with("trades") && detail.as_deref() == Some("BTC-USD") && *ok
                 });
+
                 let eth_ok = events.iter().any(|(key, detail, ok)| {
                     key.starts_with("trades") && detail.as_deref() == Some("ETH-USD") && *ok
                 });
+
                 btc_ok && eth_ok
             }
         },
@@ -3359,6 +3368,7 @@ async fn test_unsubscribed_private_channel_not_resubscribed_after_disconnect() {
 
     let (orders_count, trades_count) = {
         let subscriptions = state.subscriptions.lock().await;
+
         (
             subscriptions
                 .iter()
@@ -4198,6 +4208,7 @@ async fn test_index_price_refcount_shares_venue_subscription() {
                 && v.get("instId").and_then(|s| s.as_str()) == Some("BTC-USDT")
         })
         .count();
+
     assert_eq!(
         btc_unsub, 0,
         "last subscriber must still be live, no venue unsubscribe expected yet",
@@ -4855,6 +4866,7 @@ fn test_new_partial_credentials_fails() {
         TransportBackend::default(),
         None,
     );
+
     assert_eq!(
         result.unwrap_err().to_string(),
         "`api_key`, `api_secret`, `api_passphrase` credentials must be provided together"

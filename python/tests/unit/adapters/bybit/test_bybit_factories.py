@@ -16,6 +16,8 @@
 Test bybit factories behavior.
 """
 
+import re
+
 import pytest
 from unit.adapters.example_modules import capture_actor_example_main
 from unit.adapters.example_modules import capture_data_tester_main
@@ -50,6 +52,127 @@ def test_bybit_factories_expose_python_names() -> None:
     """
     assert BybitDataClientFactory().name() == BYBIT
     assert BybitExecutionClientFactory().name() == BYBIT
+
+
+def test_data_config_rejects_public_endpoint_for_multiple_products() -> None:
+    """
+    Reject one official public stream for multiple configured products.
+    """
+    with pytest.raises(
+        ValueError,
+        match=r"^invalid base_url_ws_public: .*single configured product type$",
+    ):
+        BybitDataClientConfig(
+            product_types=[BybitProductType.SPOT, BybitProductType.LINEAR],
+            base_url_ws_public="wss://stream.bybit.com/v5/public/spot",
+        )
+
+
+def test_execution_config_rejects_endpoint_for_another_environment() -> None:
+    """
+    Reject an official private stream for a different environment.
+    """
+    with pytest.raises(
+        ValueError,
+        match=r"^invalid base_url_ws_private: Bybit Testnet endpoint conflicts with Mainnet$",
+    ):
+        BybitExecutionClientConfig(
+            environment=BybitEnvironment.MAINNET,
+            base_url_ws_private="wss://stream-testnet.bybit.com/v5/private",
+        )
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [
+        ({"http_timeout_secs": 0}, "invalid http_timeout_secs: must be positive"),
+        (
+            {"retry_delay_initial_ms": 0},
+            "invalid retry_delay_initial_ms: must be positive",
+        ),
+        (
+            {"retry_delay_max_ms": 999},
+            "invalid retry_delay_max_ms: must be >= retry_delay_initial_ms",
+        ),
+        (
+            {"heartbeat_interval_secs": 0},
+            "invalid heartbeat_interval_secs: must be positive",
+        ),
+        ({"proxy_url": ""}, "proxy_url must not be empty"),
+        ({"base_url_http": " "}, "base_url_http must not be empty"),
+    ],
+)
+@pytest.mark.parametrize("config_type", [BybitDataClientConfig, BybitExecutionClientConfig])
+def test_configs_reject_invalid_transport_settings(
+    config_type: type,
+    kwargs: dict,
+    message: str,
+) -> None:
+    """
+    Reject transport settings that cannot work, naming the field.
+    """
+    with pytest.raises(ValueError, match=f"^{re.escape(message)}$"):
+        config_type(**kwargs)
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [
+        ({"auth_timeout_secs": 0}, "invalid auth_timeout_secs: must be positive"),
+        ({"recv_window_ms": 0}, "invalid recv_window_ms: must be positive"),
+        ({"base_url_ws_private": ""}, "base_url_ws_private must not be empty"),
+        ({"base_url_ws_trade": ""}, "base_url_ws_trade must not be empty"),
+        ({"api_key": ""}, "api_key must not be empty"),
+        ({"api_secret": " "}, "api_secret must not be empty"),
+    ],
+)
+def test_execution_config_rejects_invalid_execution_settings(kwargs: dict, message: str) -> None:
+    """
+    Reject execution settings that cannot work, naming the field.
+    """
+    with pytest.raises(ValueError, match=f"^{re.escape(message)}$"):
+        BybitExecutionClientConfig(**kwargs)
+
+
+def test_data_config_accepts_disabled_and_unused_settings() -> None:
+    """
+    Accept zeros that disable a data feature and values the data client ignores.
+    """
+    config = BybitDataClientConfig(
+        api_key="",
+        api_secret="",
+        base_url_ws_private="",
+        recv_window_ms=0,
+        update_instruments_interval_mins=0,
+        instrument_status_poll_secs=0,
+        book_snapshot_timeout_secs=0,
+    )
+
+    assert config.update_instruments_interval_mins == 0
+    assert config.instrument_status_poll_secs == 0
+    assert config.book_snapshot_timeout_secs == 0
+
+
+def test_execution_client_uses_explicit_credentials_before_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Reject blank environment credentials unless explicit values replace them.
+    """
+    monkeypatch.setenv("BYBIT_API_KEY", " ")
+    monkeypatch.setenv("BYBIT_API_SECRET", SMOKE_API_SECRET)
+
+    def add_client(config: BybitExecutionClientConfig) -> None:
+        LiveNode.builder(
+            "BYBIT-CREDENTIALS-PYTEST-001",
+            TraderId.from_str("TESTER-001"),
+            Environment.LIVE,
+        ).add_exec_client(None, BybitExecutionClientFactory(), config).build()
+
+    with pytest.raises(Exception, match=r"BYBIT_API_KEY must not be empty"):
+        add_client(BybitExecutionClientConfig())
+
+    add_client(BybitExecutionClientConfig(api_key=SMOKE_API_KEY, api_secret=SMOKE_API_SECRET))
 
 
 def test_live_node_builder_accepts_bybit_data_factory() -> None:

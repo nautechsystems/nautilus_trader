@@ -31,7 +31,7 @@ use nautilus_model::{
     enums::{
         AggregationSource, AggressorSide, BarAggregation, BookAction, GreeksConvention,
         LiquiditySide, OrderSide, OrderStatus, OrderType, PositionSide, PriceType, RecordFlag,
-        TimeInForce,
+        TimeInForce, TriggerType,
     },
     events::{OrderAccepted, OrderCanceled, OrderExpired, OrderUpdated},
     identifiers::{
@@ -63,6 +63,7 @@ fn next_8_utc(from_ns: UnixNanos) -> anyhow::Result<UnixNanos> {
     } else {
         dt.date().checked_add(Span::new().days(1))?
     };
+
     let next_8 = Offset::UTC.to_timestamp(date.at(8, 0, 0, 0))?;
     let nanos = u64::try_from(next_8.as_nanosecond())
         .context("GTD expiry timestamp out of UnixNanos range")?;
@@ -291,7 +292,6 @@ pub fn parse_book_snapshot(
 
             let price = Price::from_decimal_dp(price_val, price_precision)?;
             let size = Quantity::from_decimal_dp(amount_val, size_precision)?;
-
             if is_zero_at_size_precision(size, amount_val, side, i, msg.instrument_name.as_str()) {
                 continue;
             }
@@ -717,7 +717,6 @@ pub fn parse_chart_msg(
         Price::from_decimal_dp(chart_msg.low, price_precision).context("Invalid low price")?;
     let close =
         Price::from_decimal_dp(chart_msg.close, price_precision).context("Invalid close price")?;
-
     let raw_volume = if use_cost_for_volume {
         chart_msg.cost
     } else {
@@ -842,12 +841,12 @@ pub fn parse_user_order_msg(
         report = report.with_avg_px(avg_price);
     }
 
-    // Add trigger price for stop/take orders
     if let Some(trigger_price) = msg.trigger_price
         && !trigger_price.is_zero()
     {
-        let trigger = Price::from_decimal_dp(trigger_price, price_precision)?;
-        report = report.with_trigger_price(trigger);
+        let trigger_price = Price::from_decimal_dp(trigger_price, price_precision)?;
+        report = report.with_trigger_price(trigger_price);
+        report.trigger_type = parse_deribit_trigger_type(msg, order_type);
     }
 
     if msg.post_only {
@@ -898,6 +897,11 @@ fn parse_deribit_order_status(msg: &DeribitOrderMsg) -> anyhow::Result<OrderStat
     }
 }
 
+pub(super) fn is_working_order_state(state: &str) -> bool {
+    // Deribit holds a speed-bumped order before it enters the book, and accepts its cancellation
+    matches!(state, "open" | "untriggered" | "triggered" | "speed_bumped")
+}
+
 pub(crate) fn parse_deribit_closed_order_status(state: &str) -> Option<OrderStatus> {
     match state {
         "filled" => Some(OrderStatus::Filled),
@@ -908,11 +912,43 @@ pub(crate) fn parse_deribit_closed_order_status(state: &str) -> Option<OrderStat
     }
 }
 
+fn parse_deribit_trigger_type(msg: &DeribitOrderMsg, order_type: OrderType) -> Option<TriggerType> {
+    if !matches!(
+        order_type,
+        OrderType::StopMarket
+            | OrderType::StopLimit
+            | OrderType::MarketIfTouched
+            | OrderType::LimitIfTouched
+    ) {
+        return None;
+    }
+
+    match msg.trigger.as_deref()? {
+        "last_price" => Some(TriggerType::LastPrice),
+        "mark_price" => Some(TriggerType::MarkPrice),
+        "index_price" => Some(TriggerType::IndexPrice),
+        trigger => {
+            log::warn!(
+                "Unknown Deribit trigger '{trigger}' for order {} on {}",
+                msg.order_id,
+                msg.instrument_name
+            );
+            None
+        }
+    }
+}
+
 /// Parses a Deribit user trade message into a Nautilus `FillReport`.
 ///
 /// # Errors
 ///
-/// Returns an error if the trade data cannot be parsed.
+/// Returns an error if:
+///
+/// - `order_id`, `trade_id`, `direction`, or `fee_currency` is invalid.
+/// - A nonempty `label` is not a valid client order ID.
+/// - `price`, `amount`, or `fee` cannot be represented.
+/// - `amount` is zero or rounds to zero at the instrument's size precision.
+/// - Converting `timestamp` from milliseconds to nanoseconds overflows `u64`.
 pub fn parse_user_trade_msg(
     msg: &DeribitUserTradeMsg,
     instrument: &InstrumentAny,
@@ -933,6 +969,7 @@ pub fn parse_user_trade_msg(
             "MT" => "both",
             _ => liq,
         };
+
         log::warn!(
             "Liquidation trade: {} trade_id={} order_id={} liquidation_side={} direction={} amount={} price={}",
             instrument_id,
@@ -955,6 +992,13 @@ pub fn parse_user_trade_msg(
     let size_precision = instrument.size_precision();
 
     let last_qty = Quantity::from_decimal_dp(msg.amount, size_precision)?;
+    if last_qty.is_zero() {
+        anyhow::bail!(
+            "Deribit fill amount {} rounds to zero at precision {size_precision}",
+            msg.amount
+        );
+    }
+
     let last_px = Price::from_decimal_dp(msg.price, price_precision)?;
 
     let liquidity_side = match msg.liquidity.as_str() {
@@ -975,7 +1019,11 @@ pub fn parse_user_trade_msg(
         .transpose()
         .context("invalid Deribit fill label")?;
 
-    let ts_event = UnixNanos::new(msg.timestamp * NANOSECONDS_IN_MILLISECOND);
+    let ts_event = msg
+        .timestamp
+        .checked_mul(NANOSECONDS_IN_MILLISECOND)
+        .map(UnixNanos::new)
+        .context("Deribit fill timestamp overflows nanoseconds")?;
 
     Ok(FillReport::new(
         account_id,
@@ -1109,9 +1157,11 @@ pub fn parse_order_accepted(
         strategy_id,
         client_order_id,
         ts_init,
+        None,
     )
 }
 
+#[expect(clippy::too_many_arguments)]
 #[must_use]
 pub(crate) fn parse_order_accepted_with_client_order_id(
     msg: &DeribitOrderMsg,
@@ -1121,6 +1171,7 @@ pub(crate) fn parse_order_accepted_with_client_order_id(
     strategy_id: StrategyId,
     client_order_id: ClientOrderId,
     ts_init: UnixNanos,
+    causation_id: Option<nautilus_core::UUID4>,
 ) -> OrderAccepted {
     let instrument_id = instrument.id();
     let venue_order_id = VenueOrderId::new(&msg.order_id);
@@ -1137,6 +1188,7 @@ pub(crate) fn parse_order_accepted_with_client_order_id(
         ts_event,
         ts_init,
         false, // reconciliation
+        causation_id,
     )
 }
 
@@ -1162,9 +1214,11 @@ pub fn parse_order_canceled(
         strategy_id,
         client_order_id,
         ts_init,
+        None,
     )
 }
 
+#[expect(clippy::too_many_arguments)]
 #[must_use]
 pub(crate) fn parse_order_canceled_with_client_order_id(
     msg: &DeribitOrderMsg,
@@ -1174,6 +1228,7 @@ pub(crate) fn parse_order_canceled_with_client_order_id(
     strategy_id: StrategyId,
     client_order_id: ClientOrderId,
     ts_init: UnixNanos,
+    causation_id: Option<nautilus_core::UUID4>,
 ) -> OrderCanceled {
     let instrument_id = instrument.id();
     let venue_order_id = VenueOrderId::new(&msg.order_id);
@@ -1191,6 +1246,7 @@ pub(crate) fn parse_order_canceled_with_client_order_id(
         Some(venue_order_id),
         Some(account_id),
         msg.cancel_reason.as_deref().map(Ustr::from),
+        causation_id,
     )
 }
 
@@ -1245,6 +1301,7 @@ pub(crate) fn parse_order_expired_with_client_order_id(
         false, // reconciliation
         Some(venue_order_id),
         Some(account_id),
+        None,
     )
 }
 
@@ -1270,9 +1327,11 @@ pub fn parse_order_updated(
         strategy_id,
         client_order_id,
         ts_init,
+        None,
     )
 }
 
+#[expect(clippy::too_many_arguments)]
 #[must_use]
 pub(crate) fn parse_order_updated_with_client_order_id(
     msg: &DeribitOrderMsg,
@@ -1282,6 +1341,7 @@ pub(crate) fn parse_order_updated_with_client_order_id(
     strategy_id: StrategyId,
     client_order_id: ClientOrderId,
     ts_init: UnixNanos,
+    causation_id: Option<nautilus_core::UUID4>,
 ) -> OrderUpdated {
     let instrument_id = instrument.id();
     let price_precision = instrument.price_precision();
@@ -1314,6 +1374,7 @@ pub(crate) fn parse_order_updated_with_client_order_id(
         trigger_price,
         None,  // protection_price
         false, // is_quote_quantity
+        causation_id,
     )
 }
 
@@ -1626,6 +1687,7 @@ mod tests {
         let Data::Trade(tick) = &data[0] else {
             panic!("expected Data::Trade");
         };
+
         assert_eq!(tick.instrument_id, combo_inst.id());
         // Exact values from fixture; independent of the instrument under test
         // so a regression in price/size precision is caught here too.
@@ -1658,11 +1720,13 @@ mod tests {
         cache.insert(Ustr::from("BTC-PERPETUAL"), perp_inst.clone());
 
         let mut trades = load_combo_trade_msgs();
+
         let perp_msgs: Vec<DeribitTradeMsg> = {
             let json = load_test_json("ws_trades.json");
             let response: serde_json::Value = serde_json::from_str(&json).unwrap();
             serde_json::from_str(&response["params"]["data"].to_string()).unwrap()
         };
+
         trades.extend(perp_msgs);
 
         let data = parse_trades_data(&trades, &cache, UnixNanos::default());
@@ -1686,6 +1750,7 @@ mod tests {
                 panic!("unexpected instrument_id: {}", tick.instrument_id);
             }
         }
+
         assert_eq!(combo_ticks, 1);
         assert_eq!(perp_ticks, 2);
     }
@@ -2575,8 +2640,73 @@ mod tests {
         assert_eq!(report.order_type, OrderType::StopMarket);
         assert_eq!(report.order_status, OrderStatus::Accepted);
         assert!(report.price.is_none());
-        assert!(report.trigger_price.is_some());
+        assert_eq!(
+            report.trigger_price.map(|price| price.as_decimal()),
+            Some(dec!(2228.0))
+        );
+        assert_eq!(report.trigger_type, Some(TriggerType::MarkPrice));
         assert!(report.reduce_only);
+    }
+
+    #[rstest]
+    #[case(
+        "stop_limit",
+        Some("last_price"),
+        Some("2937.5"),
+        Some(TriggerType::LastPrice)
+    )]
+    #[case(
+        "stop_limit",
+        Some("mark_price"),
+        Some("2937.5"),
+        Some(TriggerType::MarkPrice)
+    )]
+    #[case(
+        "take_limit",
+        Some("index_price"),
+        Some("2937.5"),
+        Some(TriggerType::IndexPrice)
+    )]
+    #[case(
+        "take_market",
+        Some("last_price"),
+        Some("2937.5"),
+        Some(TriggerType::LastPrice)
+    )]
+    #[case("stop_limit", Some("bid_ask"), Some("2937.5"), None)]
+    #[case("stop_limit", None, Some("2937.5"), None)]
+    #[case("stop_limit", Some("mark_price"), None, None)]
+    #[case("stop_limit", Some("mark_price"), Some("0"), None)]
+    fn test_parse_user_order_msg_trigger_type(
+        #[case] order_type: &str,
+        #[case] trigger: Option<&str>,
+        #[case] trigger_price: Option<&str>,
+        #[case] expected: Option<TriggerType>,
+    ) {
+        let json = load_test_json("ws_order_buy_response.json");
+        let mut response: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let row = &mut response["result"]["order"];
+        row["order_type"] = order_type.into();
+        row["order_state"] = "untriggered".into();
+
+        if let Some(trigger) = trigger {
+            row["trigger"] = trigger.into();
+        }
+
+        if let Some(trigger_price) = trigger_price {
+            row["trigger_price"] = trigger_price.into();
+        }
+
+        let order = serde_json::from_str(&row.to_string()).unwrap();
+        let instrument = test_perpetual_instrument();
+        let account_id = AccountId::new("DERIBIT-001");
+
+        let report =
+            parse_user_order_msg(&order, &instrument, account_id, UnixNanos::default()).unwrap();
+
+        let expected_price = trigger_price.filter(|price| *price != "0").map(Price::from);
+        assert_eq!(report.trigger_price, expected_price);
+        assert_eq!(report.trigger_type, expected);
     }
 
     #[rstest]
@@ -2634,6 +2764,8 @@ mod tests {
         // Note: 0.001 truncates to 0.0 due to BTC-PERPETUAL size_precision=0
         assert_eq!(report.quantity.as_f64(), 0.0);
         assert_eq!(report.filled_qty.as_f64(), 0.0);
+        assert_eq!(report.trigger_price, None);
+        assert_eq!(report.trigger_type, None);
         assert!(report.post_only);
         assert!(!report.reduce_only);
     }
@@ -2990,6 +3122,25 @@ mod tests {
         assert_eq!(
             fill.client_order_id.as_ref().map(ClientOrderId::as_str),
             expected
+        );
+    }
+
+    #[rstest]
+    fn test_parse_user_trade_msg_timestamp_boundary() {
+        let [last, overflow]: [DeribitUserTradeMsg; 2] =
+            parse_notification_data("ws_user_trades_timestamps.json");
+        let instrument = test_perpetual_instrument();
+        let account_id = AccountId::from("DERIBIT-001");
+        let ts_init = UnixNanos::new(1_590_484_255_887_000_000);
+
+        let fill = parse_user_trade_msg(&last, &instrument, account_id, ts_init).unwrap();
+        let error = parse_user_trade_msg(&overflow, &instrument, account_id, ts_init).unwrap_err();
+
+        assert_eq!(fill.ts_event, UnixNanos::new(18_446_744_073_709_000_000));
+        assert_eq!(fill.ts_init, ts_init);
+        assert_eq!(
+            error.to_string(),
+            "Deribit fill timestamp overflows nanoseconds"
         );
     }
 

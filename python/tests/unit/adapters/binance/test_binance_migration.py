@@ -320,6 +320,30 @@ def test_load_binance_spot_us_instruments_uses_public_json_without_credentials()
     assert instrument.size_precision == 3
 
 
+@pytest.mark.parametrize(
+    "product_type",
+    [BinanceProductType.SPOT, BinanceProductType.USD_M, BinanceProductType.COIN_M],
+)
+def test_load_binance_instruments_rejects_blank_key_before_request(
+    product_type: BinanceProductType,
+) -> None:
+    """
+    Public discovery validates supplied credentials even though it needs neither field.
+    """
+    with _serve_exchange_info(b"", "/unused") as (base_url, requests):
+        config = BinanceDataClientConfig(
+            product_type=product_type,
+            base_url_http=base_url,
+            api_key=" \n",
+            api_secret="test-secret",
+        )
+
+        with pytest.raises(ValueError, match=r"^`api_key` must not be blank$"):
+            asyncio.run(load_binance_instruments(config))
+
+    assert requests == []
+
+
 def test_load_binance_instruments_rejects_unsupported_product() -> None:
     """
     Test load binance instruments rejects unsupported product.

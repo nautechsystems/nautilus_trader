@@ -368,20 +368,25 @@ async fn handle_all_orders(headers: HeaderMap, State(state): State<TestServerSta
 async fn handle_open_interest_hist(raw_query: RawQuery) -> Response {
     let query = raw_query.0.unwrap_or_default();
     let params: HashMap<String, String> = serde_urlencoded::from_str(&query).unwrap_or_default();
-
     if params
         .get("symbol")
         .is_some_and(|symbol| symbol == "BTCUSDT")
         && params.get("period").is_some_and(|period| period == "5m")
     {
-        return json_response(&json!([
-            {
-                "symbol": "BTCUSDT",
-                "sumOpenInterest": "100.0",
-                "sumOpenInterestValue": "1000.0",
-                "timestamp": 1_700_000_000_000_i64
-            }
-        ]));
+        let valid = json!({
+            "symbol": "BTCUSDT",
+            "sumOpenInterest": "100.0",
+            "sumOpenInterestValue": "1000.0",
+            "timestamp": 1_700_000_000_000_i64
+        });
+
+        if params.get("limit").is_some_and(|limit| limit == "2") {
+            let mut malformed = valid.clone();
+            malformed["sumOpenInterest"] = serde_json::Value::Null;
+            return json_response(&json!([valid, malformed]));
+        }
+
+        return json_response(&json!([valid]));
     }
 
     (
@@ -861,7 +866,8 @@ async fn test_depth() {
 async fn test_open_interest_hist_public_path() {
     let addr = start_test_server(TestServerState::default()).await.unwrap();
     let client = create_raw_client(&addr, None, None);
-    let params = BinanceOpenInterestHistParams {
+
+    let mut params = BinanceOpenInterestHistParams {
         symbol: Some("BTCUSDT".to_string()),
         pair: None,
         contract_type: None,
@@ -871,18 +877,19 @@ async fn test_open_interest_hist_public_path() {
         limit: Some(1),
     };
 
-    let result: serde_json::Value = client
-        .get(
-            "/futures/data/openInterestHist",
-            Some(&params),
-            false,
-            false,
-        )
-        .await
-        .unwrap();
+    let rows = client.open_interest_hist(&params).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].symbol, Some(Ustr::from("BTCUSDT")));
+    assert_eq!(rows[0].sum_open_interest, "100.0");
+    assert_eq!(rows[0].sum_open_interest_value, "1000.0");
+    assert_eq!(rows[0].timestamp, 1_700_000_000_000);
 
-    assert_eq!(result[0]["symbol"], "BTCUSDT");
-    assert_eq!(result[0]["sumOpenInterest"], "100.0");
+    params.limit = Some(2);
+    let error = client.open_interest_hist(&params).await.unwrap_err();
+    assert!(
+        matches!(&error, BinanceFuturesHttpError::JsonError(reason) if reason.contains("invalid type: null")),
+        "{error}"
+    );
 }
 
 #[rstest]

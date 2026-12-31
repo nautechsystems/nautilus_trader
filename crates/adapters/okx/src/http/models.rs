@@ -21,6 +21,7 @@ use nautilus_core::serialization::{
 };
 use rust_decimal::Decimal;
 use serde::{Deserialize, Deserializer, Serialize, de::IntoDeserializer};
+use serde_json::value::RawValue;
 use ustr::Ustr;
 
 use crate::common::{
@@ -471,6 +472,9 @@ pub struct OKXOrderBookSnapshot {
     /// Timestamp in milliseconds.
     #[serde(deserialize_with = "deserialize_string_to_u64")]
     pub ts: u64,
+    /// Snapshot sequence ID, or zero if OKX omits `seqId`.
+    #[serde(default)]
+    pub seq_id: u64,
 }
 
 /// Represents an order book snapshot from the GET /api/v5/market/books-rpi endpoint.
@@ -1442,6 +1446,15 @@ pub struct OKXTransactionDetail {
     pub ts: u64,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct OKXTransactionDetailWithFillTime {
+    #[serde(flatten)]
+    pub(super) detail: OKXTransactionDetail,
+    #[serde(default, deserialize_with = "deserialize_optional_string_to_u64")]
+    pub(super) fill_time: Option<u64>,
+}
+
 /// Represents a single historical position record from `GET /api/v5/account/positions-history`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1621,6 +1634,25 @@ pub struct OKXPlaceAlgoOrderResponse {
     /// Request ID.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub req_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct OKXPlaceAlgoOrderAck {
+    pub(super) algo_id: Option<String>,
+    pub(super) algo_cl_ord_id: Option<String>,
+    pub(super) cl_ord_id: Option<String>,
+    pub(super) s_code: Option<String>,
+    pub(super) s_msg: Option<String>,
+    pub(super) req_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct OKXPlaceAlgoOrderEnvelope<'a> {
+    pub(super) code: String,
+    pub(super) msg: String,
+    #[serde(borrow, default)]
+    pub(super) data: Option<Vec<&'a RawValue>>,
 }
 
 /// Represents the request body for `POST /api/v5/trade/cancel-algos` (cancel algo order).
@@ -1882,6 +1914,17 @@ mod tests {
 
     use super::*;
     use crate::common::enums::OKXChaseType;
+
+    #[rstest]
+    fn test_order_book_snapshot_without_sequence() {
+        let response: serde_json::Value =
+            serde_json::from_str(include_str!("../../test_data/http_get_order_book.json")).unwrap();
+        let snapshot: OKXOrderBookSnapshot =
+            serde_json::from_value(response["data"][0].clone()).unwrap();
+
+        assert_eq!(snapshot.seq_id, 0);
+        assert_eq!(serde_json::to_value(snapshot).unwrap()["seqId"], 0);
+    }
 
     #[rstest]
     fn test_place_chase_trigger_serialization() {

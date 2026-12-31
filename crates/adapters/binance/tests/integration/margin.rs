@@ -107,12 +107,13 @@ fn test_futures_initial_margin_risk_boundary(
         .quantity(quantity)
         .price(price)
         .build();
+    let command_id = UUID4::new();
     let submit = SubmitOrder::from_order(
         &order,
         order.trader_id(),
         None,
         None,
-        UUID4::new(),
+        command_id,
         UnixNanos::default(),
     );
     let command = TradingCommand::SubmitOrder(submit);
@@ -148,7 +149,7 @@ fn test_futures_initial_margin_risk_boundary(
         assert_eq!(event.instrument_id, instrument.id());
         assert_eq!(event.ts_event, UnixNanos::default());
         assert_eq!(event.ts_init, UnixNanos::default());
-        assert_eq!(event.causation_id, None);
+        assert_eq!(event.causation_id, Some(command_id));
         assert_eq!(
             event.reason,
             OrderDeniedReason::InitialMarginExceedsFreeBalance {

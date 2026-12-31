@@ -44,17 +44,17 @@ make purge-services  # Remove everything including data volumes
 
 ## Running tests
 
-Once services are running (and NautilusTrader installed by `uv` or `make`):
+Start the services first. Run these commands from the repository root.
 
 ### Python infrastructure integration tests
 
-```bash
-# Run all infrastructure tests
-uv run --no-sync pytest tests/integration_tests/infrastructure/
+The Python tests require the test dependencies and a built extension module. Pytest skips them when Redis or
+PostgreSQL is not reachable.
 
-# Run specific test file
-uv run --no-sync pytest tests/integration_tests/infrastructure/test_cache_database_redis.py
-uv run --no-sync pytest tests/integration_tests/infrastructure/test_cache_database_postgres.py
+```bash
+make sync
+make build-debug
+uv run --project python --no-sync pytest python/tests/integration/test_live_node_cache.py
 ```
 
 ### Rust infrastructure integration tests
@@ -62,21 +62,23 @@ uv run --no-sync pytest tests/integration_tests/infrastructure/test_cache_databa
 The Rust integration tests are located in `crates/infrastructure/tests/` and require the same services.
 
 ```bash
-# Run all Rust integration tests (includes Redis and PostgreSQL tests)
-make cargo-test-crate-nautilus-infrastructure
+# Run the Rust integration tests (includes Redis, PostgreSQL, and DeFi tests)
+cargo nextest run --test integration --no-fail-fast --cargo-profile nextest -p nautilus-infrastructure --features redis,postgres,defi
 
-# Using cargo nextest directly with the standard profile
-# Run all infrastructure tests with output visible for debugging
-cargo nextest run --lib --no-fail-fast --cargo-profile nextest -p nautilus-infrastructure --features redis,postgres --no-capture
+# Run the same tests with output visible for debugging
+cargo nextest run --test integration --no-fail-fast --cargo-profile nextest -p nautilus-infrastructure --features redis,postgres,defi --no-capture
 
 # Run only Redis integration tests
-cargo nextest run --lib --no-fail-fast --cargo-profile nextest -p nautilus-infrastructure --features redis,postgres -E 'test(test_cache_redis)'
+cargo nextest run --test integration --no-fail-fast --cargo-profile nextest -p nautilus-infrastructure --features redis,postgres,defi -E 'test(redis)'
 
 # Run only PostgreSQL integration tests
-cargo nextest run --lib --no-fail-fast --cargo-profile nextest -p nautilus-infrastructure --features redis,postgres -E 'test(test_cache_postgres) or test(test_cache_database_postgres)'
-
+cargo nextest run --test integration --no-fail-fast --cargo-profile nextest -p nautilus-infrastructure --features redis,postgres,defi -E 'test(postgres)'
 ```
 
-**Note**: Both Redis and PostgreSQL feature flags are in given examples to avoid rebuild.
-Rust infrastructure integration tests are marked with `#[cfg(target_os = "linux")]` and will only run on Linux.
-They use the `serial_test` crate to ensure tests that access the same database don't run concurrently.
+**Note**: The examples enable the Redis, PostgreSQL, and DeFi feature flags together to avoid a rebuild.
+Some Redis tests compile only without `defi`. To run them, use `--features redis,postgres`.
+
+Except for the DeFi tests, Rust infrastructure integration tests are marked with `#[cfg(target_os = "linux")]` and will only run on Linux.
+The nextest test groups in `.config/nextest.toml` prevent tests that share database state from running concurrently.
+
+`make cargo-test-crate-nautilus-infrastructure` runs only the crate's library tests, not these integration tests.

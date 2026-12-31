@@ -49,6 +49,7 @@ pub struct OrderAcceptedSpec {
     pub ts_init: UnixNanos,
     #[builder(default = false)]
     pub reconciliation: bool,
+    pub causation_id: Option<UUID4>,
 }
 
 impl<S: order_accepted_spec_builder::IsComplete> OrderAcceptedSpecBuilder<S> {
@@ -68,6 +69,7 @@ impl<S: order_accepted_spec_builder::IsComplete> OrderAcceptedSpecBuilder<S> {
             spec.ts_event,
             spec.ts_init,
             spec.reconciliation,
+            spec.causation_id,
         )
     }
 }

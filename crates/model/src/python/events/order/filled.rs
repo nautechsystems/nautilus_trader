@@ -37,7 +37,7 @@ impl OrderFilled {
     /// Creates a new `OrderFilled` instance.
     #[expect(clippy::too_many_arguments)]
     #[new]
-    #[pyo3(signature = (trader_id, strategy_id, instrument_id, client_order_id, venue_order_id, account_id, trade_id, order_side, order_type, last_qty, last_px, currency, liquidity_side, event_id, ts_event, ts_init, reconciliation, position_id=None, commission=None, info=None))]
+    #[pyo3(signature = (trader_id, strategy_id, instrument_id, client_order_id, venue_order_id, account_id, trade_id, order_side, order_type, last_qty, last_px, currency, liquidity_side, event_id, ts_event, ts_init, reconciliation, position_id=None, commission=None, info=None, causation_id=None))]
     fn py_new(
         trader_id: TraderId,
         strategy_id: StrategyId,
@@ -59,6 +59,7 @@ impl OrderFilled {
         position_id: Option<PositionId>,
         commission: Option<Money>,
         info: Option<IndexMap<String, String>>,
+        causation_id: Option<UUID4>,
     ) -> Self {
         Self::new(
             trader_id,
@@ -81,6 +82,7 @@ impl OrderFilled {
             position_id,
             commission,
             info.map(str_indexmap_to_ustr),
+            causation_id,
         )
     }
 
@@ -277,34 +279,10 @@ impl OrderFilled {
         dict.set_item("ts_event", self.ts_event.as_u64())?;
         dict.set_item("ts_init", self.ts_init.as_u64())?;
         dict.set_item("reconciliation", self.reconciliation)?;
-
-        match &self.info {
-            Some(info) => {
-                let py_info = PyDict::new(py);
-                for (key, value) in info {
-                    py_info.set_item(key.to_string(), value.to_string())?;
-                }
-
-                dict.set_item("info", py_info)?;
-            }
-            None => dict.set_item("info", py.None())?,
-        }
-
-        match self.position_id {
-            Some(position_id) => dict.set_item("position_id", position_id.to_string())?,
-            None => dict.set_item("position_id", py.None())?,
-        }
-
-        match self.commission {
-            Some(commission) => dict.set_item("commission", commission.to_string())?,
-            None => dict.set_item("commission", py.None())?,
-        }
-
-        match self.causation_id {
-            Some(causation_id) => dict.set_item("causation_id", causation_id.to_string())?,
-            None => dict.set_item("causation_id", py.None())?,
-        }
-
+        dict.set_item("info", self.py_info())?;
+        dict.set_item("position_id", self.position_id.map(|x| x.to_string()))?;
+        dict.set_item("commission", self.commission.map(|x| x.to_string()))?;
+        dict.set_item("causation_id", self.causation_id.map(|x| x.to_string()))?;
         Ok(dict.into())
     }
 }

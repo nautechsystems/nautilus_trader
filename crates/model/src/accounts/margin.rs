@@ -49,7 +49,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     accounts::{
         Account,
-        base::BaseAccount,
+        base::{BaseAccount, calculate_notional},
         fill_position_pnl,
         margin_model::{MarginModel, MarginModelHandle},
     },
@@ -58,7 +58,7 @@ use crate::{
     events::{AccountState, OrderFilled},
     identifiers::InstrumentId,
     instruments::{Instrument, InstrumentAny},
-    position::{Position, amount, decimal_quotient, notional, rounded_quotient},
+    position::{Position, amount, decimal_quotient, rounded_quotient},
     types::{
         AccountBalance, Currency, MarginBalance, Money, Price, Quantity,
         fixed::FIXED_PRECISION,
@@ -449,12 +449,10 @@ impl MarginAccount {
     /// Panics if no margin balance exists for the given `instrument_id`.
     #[must_use]
     pub fn initial_margin(&self, instrument_id: InstrumentId) -> Money {
-        let margin_balance = self.margins.get(&instrument_id);
-        assert!(
-            margin_balance.is_some(),
-            "Cannot get margin_init when no margin_balance"
-        );
-        margin_balance.unwrap().initial
+        self.margins
+            .get(&instrument_id)
+            .expect("Cannot get margin_init when no margin_balance")
+            .initial
     }
 
     /// Updates the maintenance margin for the specified instrument.
@@ -520,12 +518,10 @@ impl MarginAccount {
     /// Panics if no margin balance exists for the given `instrument_id`.
     #[must_use]
     pub fn maintenance_margin(&self, instrument_id: InstrumentId) -> Money {
-        let margin_balance = self.margins.get(&instrument_id);
-        assert!(
-            margin_balance.is_some(),
-            "Cannot get maintenance_margin when no margin_balance"
-        );
-        margin_balance.unwrap().maintenance
+        self.margins
+            .get(&instrument_id)
+            .expect("Cannot get maintenance_margin when no margin_balance")
+            .maintenance
     }
 
     /// Returns the margin balance for the specified instrument.
@@ -856,37 +852,19 @@ impl Account for MarginAccount {
             position.quantity.is_positive() && position.entry != fill.order_side
         });
 
-        let mut pnls: Vec<Money> = Vec::new();
-
         // For premium-based instruments, realize the notional value as a cash flow on every fill
         if instrument.instrument_class().is_premium_based() {
-            let currency = if instrument.is_inverse() {
-                instrument
-                    .base_currency()
-                    .ok_or_else(|| anyhow::anyhow!("inverse instrument has no base currency"))?
-            } else {
-                instrument.cost_currency()
-            };
-
-            let notional = notional(
-                fill.last_qty,
-                fill.last_px,
-                instrument.multiplier(),
-                instrument
-                    .instrument_class()
-                    .divides_notional_by_price(instrument.is_inverse()),
-                currency,
-            )?;
-
+            let notional = calculate_notional(instrument, fill.last_qty, fill.last_px, None)?;
             let pnl = if fill.order_side == OrderSide::Buy {
                 -notional
             } else {
                 notional
             };
 
-            pnls.push(pnl);
-            return Ok(pnls);
+            return Ok(vec![pnl]);
         }
+
+        let mut pnls: Vec<Money> = Vec::new();
 
         if let Some(net_pnl) = net_pnl {
             // Portfolio deducts commission separately, after the commission-inclusive projection

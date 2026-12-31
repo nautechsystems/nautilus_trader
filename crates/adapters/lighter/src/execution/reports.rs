@@ -56,10 +56,9 @@ use zeroize::Zeroizing;
 use super::{
     LOG_TARGET, LighterExecutionClient, ORDER_EVENTS_PATTERN,
     binary_options::{
-        BinaryOptionExecutionState, collect_active_markets_from_inactive_orders,
-        is_binary_option_in_payout, is_binary_option_instrument, is_binary_option_market,
-        is_binary_option_order, is_binary_option_settlement_trade, is_binary_option_trade,
-        mark_missing_payout_cached_bo_positions_skipped,
+        BinaryOptionExecutionState, is_binary_option_in_payout, is_binary_option_instrument,
+        is_binary_option_market, is_binary_option_order, is_binary_option_settlement_trade,
+        is_binary_option_trade, mark_missing_payout_cached_bo_positions_skipped,
         recover_binary_option_instrument_if_needed, recover_binary_option_markets,
         recover_missing_bo_trade_markets, retain_valid_bo_position_reports,
         scope_includes_market_id, sync_binary_option_rest_order_collateral,
@@ -385,6 +384,7 @@ impl LighterExecutionClient {
         let mut fills =
             self.recheck_mass_status_reports(&mut order_reports, fills, &mut reports_complete);
         link_fill_client_order_ids(&order_reports, &mut fills.reports);
+
         if !startup_markets.is_empty() {
             order_reports.retain(|report| startup_markets.contains(&report.instrument_id));
             fills
@@ -429,6 +429,7 @@ impl LighterExecutionClient {
                 false,
                 Some(instrument_id),
                 order_cmd.start,
+                None,
                 None,
                 None,
                 None,
@@ -498,6 +499,7 @@ impl LighterExecutionClient {
                         None,
                         None,
                         None,
+                        None,
                     );
 
                     active_cmd.log_receipt_level = LogLevel::Debug;
@@ -553,6 +555,7 @@ impl LighterExecutionClient {
         let sweep = client.collect_order_status_reports(cmd).await;
         if let Some(context) = self.child_probe_context() {
             request_child_report_recoveries(&self.core, &context, &sweep, fills);
+
             if fills.is_none() {
                 recover_terminal_reports(&sweep, &context).await;
             }
@@ -759,7 +762,7 @@ pub(super) struct LighterReportClient {
     markets: Arc<dashmap::DashSet<i64>>,
     pub(super) dispatch: WsDispatchState,
     binary_options_enabled: bool,
-    pub(super) exclude_binary_options: bool,
+    exclude_binary_options: bool,
 }
 
 #[derive(Default)]
@@ -877,6 +880,7 @@ impl LighterReportClient {
 
         record_child_order_fills(&self.dispatch, &self.registry, credential, order);
         record_observed_order_version(order, &self.dispatch, &self.registry, credential);
+
         if let Some(context) = child_context {
             self.buffer_terminal_modify_query(cmd, order, venue_order_id);
 
@@ -1044,8 +1048,7 @@ impl LighterReportClient {
         // any market is known, one unscoped inactive-order page walk seeds it
         // from historical account activity.
         if cmd.instrument_id.is_none() && sweep.markets.is_empty() {
-            collect_active_markets_from_inactive_orders(
-                self,
+            self.collect_active_markets_from_inactive_orders(
                 &mut sweep.markets,
                 credential,
                 auth,
@@ -1179,43 +1182,139 @@ impl LighterReportClient {
                 }
             };
 
-            for order in &active.orders {
-                if self.exclude_binary_options && is_binary_option_order(order) {
-                    continue;
-                }
-
-                let report = match validate_order_report_owner(order, credential).and_then(|()| {
-                    sync_binary_option_rest_order_collateral(
-                        order,
-                        None,
-                        &self.dispatch,
-                        &self.registry,
-                    );
-                    sweep.markets.insert(order.market_index);
-                    record_child_order_fills(&self.dispatch, &self.registry, credential, order);
-                    self.parse_sweep_order(order, ts_init, "active", market_index)
-                }) {
-                    Ok(report) => report,
-                    Err(e) => {
-                        log::warn!(target: LOG_TARGET, "Skipping Lighter active order: {e:#}");
-                        active_errors.push(e.to_string());
-                        continue;
-                    }
-                };
-
-                let reduced_qty = order.initial_base_amount - report.quantity.as_decimal();
-                if reduced_qty > Decimal::ZERO {
-                    sweep.reductions.insert(report.venue_order_id, reduced_qty);
-                }
-
-                sweep
-                    .orders
-                    .push((order.client_order_index, report, order.order_version));
-            }
+            active_errors.extend(self.collect_active_order_page(
+                &active.orders,
+                credential,
+                ts_init,
+                sweep,
+                market_index,
+            ));
         }
 
         if !active_errors.is_empty() {
             anyhow::bail!(active_errors.join("; "));
+        }
+
+        Ok(())
+    }
+
+    fn collect_active_order_page(
+        &self,
+        orders: &[LighterOrder],
+        credential: &Credential,
+        ts_init: UnixNanos,
+        sweep: &mut OrderReportSweep,
+        market_index: i64,
+    ) -> Vec<String> {
+        let mut active_errors = Vec::new();
+
+        for order in orders {
+            if self.exclude_binary_options && is_binary_option_order(order) {
+                continue;
+            }
+
+            let report = match validate_order_report_owner(order, credential).and_then(|()| {
+                sync_binary_option_rest_order_collateral(
+                    order,
+                    None,
+                    &self.dispatch,
+                    &self.registry,
+                );
+                sweep.markets.insert(order.market_index);
+                record_child_order_fills(&self.dispatch, &self.registry, credential, order);
+                self.parse_sweep_order(order, ts_init, "active", market_index)
+            }) {
+                Ok(report) => report,
+                Err(e) => {
+                    log::warn!(target: LOG_TARGET, "Skipping Lighter active order: {e:#}");
+                    active_errors.push(e.to_string());
+                    continue;
+                }
+            };
+
+            let reduced_qty = order.initial_base_amount - report.quantity.as_decimal();
+            if reduced_qty > Decimal::ZERO {
+                sweep.reductions.insert(report.venue_order_id, reduced_qty);
+            }
+
+            sweep
+                .orders
+                .push((order.client_order_index, report, order.order_version));
+        }
+
+        active_errors
+    }
+
+    async fn collect_active_markets_from_inactive_orders(
+        &self,
+        markets: &mut BTreeSet<i64>,
+        credential: &Credential,
+        auth: &SecretString,
+        cmd: &GenerateOrderStatusReports,
+        ts_init: UnixNanos,
+    ) -> anyhow::Result<()> {
+        let between_timestamps = format_between_timestamps(cmd.start, cmd.end, ts_init);
+        let mut cursor: Option<String> = None;
+        let mut seen_cursors = AHashSet::new();
+        let mut orders_seen = 0_usize;
+        let mut pages = 0_usize;
+        loop {
+            pages += 1;
+            anyhow::ensure!(
+                pages <= MAX_RECONCILIATION_PAGES,
+                "Lighter active-market seed exceeded {MAX_RECONCILIATION_PAGES} pages",
+            );
+
+            let query = Zeroizing::new(LighterAccountInactiveOrdersQuery {
+                authorization: None,
+                auth: Some(auth.clone()),
+                account_index: credential.account_index(),
+                market_id: None,
+                market_type: None,
+                ask_filter: None,
+                between_timestamps: between_timestamps.clone(),
+                cursor: cursor.clone(),
+                limit: LIGHTER_REST_PAGE_SIZE,
+            });
+
+            let response = self
+                .http_client
+                .get_account_inactive_orders(&query)
+                .await
+                .context("failed to seed Lighter active markets from inactive orders")?;
+
+            for order in &response.orders {
+                if self.exclude_binary_options && is_binary_option_order(order) {
+                    continue;
+                }
+
+                record_child_order_fills(&self.dispatch, &self.registry, credential, order);
+
+                if cmd.end.is_some_and(|end| {
+                    parse_optional_order_timestamp(order.updated_at).is_ok_and(|ts| ts > end)
+                }) {
+                    continue;
+                }
+
+                markets.insert(order.market_index);
+                orders_seen += 1;
+            }
+
+            let Some(next) = response.next_cursor.filter(|cursor| !cursor.is_empty()) else {
+                break;
+            };
+
+            anyhow::ensure!(
+                seen_cursors.insert(next.clone()),
+                "Lighter active-market seed repeated cursor `{next}`",
+            );
+            cursor = Some(next);
+        }
+
+        if orders_seen > 0 {
+            log::debug!(
+                target: LOG_TARGET, "Seeded Lighter active markets from {orders_seen} inactive order report(s)"
+            );
         }
 
         Ok(())
@@ -1288,13 +1387,9 @@ impl LighterReportClient {
                     market_id,
                 ));
 
-                let Some(next) = inactive.next_cursor else {
+                let Some(next) = inactive.next_cursor.filter(|cursor| !cursor.is_empty()) else {
                     break;
                 };
-
-                if next.is_empty() {
-                    break;
-                }
 
                 anyhow::ensure!(
                     seen_cursors.insert(next.clone()),
@@ -1329,7 +1424,8 @@ impl LighterReportClient {
 
             record_child_order_fills(&self.dispatch, &self.registry, credential, order);
 
-            if validate_order_report_owner(order, credential).is_ok() {
+            let owner = validate_order_report_owner(order, credential);
+            if owner.is_ok() {
                 sync_binary_option_rest_order_collateral(
                     order,
                     None,
@@ -1344,7 +1440,7 @@ impl LighterReportClient {
                 continue;
             }
 
-            let report = match validate_order_report_owner(order, credential)
+            let report = match owner
                 .and_then(|()| self.parse_sweep_order(order, ts_init, "inactive", market_index))
             {
                 Ok(report) => report,
@@ -2146,6 +2242,7 @@ pub(super) async fn collect_order_for_report(
     if let Some(order) = &order {
         validate_order_report_owner(order, credential)?;
         record_child_order_fills(dispatch, registry, credential, order);
+
         if let Some(context) = child_context {
             recover_report_fills(order, context, false).await?;
         }
@@ -2319,6 +2416,7 @@ pub(super) fn filter_fill_reports(
     mut sweep: FillSweep,
 ) -> FillSweep {
     let mut reports = Vec::with_capacity(sweep.reports.len());
+
     for mut report in sweep.reports {
         let order_version = sweep
             .trade_metadata
@@ -2812,7 +2910,7 @@ mod tests {
     };
     use nautilus_core::{UUID4, UnixNanos, time::AtomicTime};
     use nautilus_model::{
-        enums::{ContingencyType, OrderSide, OrderStatus, OrderType, PositionSide, TimeInForce},
+        enums::{ContingencyType, OrderSide, OrderStatus, OrderType, PositionSide},
         events::{OrderCanceled, OrderEventAny, OrderSubmitted, OrderTriggered},
         identifiers::{ClientOrderId, InstrumentId, TradeId, VenueOrderId},
         orders::{Order, OrderAny, OrderTestBuilder, stubs::TestOrderEventStubs},
@@ -2924,6 +3022,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             ))
             .await
             .unwrap();
@@ -2934,6 +3033,7 @@ mod tests {
                 None,
                 Some(venue_order_id),
                 Some(precise_start),
+                None,
                 None,
                 None,
                 None,
@@ -3108,6 +3208,7 @@ mod tests {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+
         let server = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
@@ -3131,6 +3232,7 @@ mod tests {
             } else {
                 Some(venue_order_id)
             },
+            None,
             None,
             None,
         );
@@ -3288,6 +3390,7 @@ mod tests {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+
         let server = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
@@ -3503,6 +3606,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
 
         let reports = finish_order_reports(
@@ -3640,6 +3744,7 @@ mod tests {
             Some(venue),
             None,
             None,
+            None,
         );
 
         let query_cmd = QueryOrder::new(
@@ -3651,6 +3756,7 @@ mod tests {
             Some(venue),
             UUID4::new(),
             UnixNanos::from(2),
+            None,
             None,
             None,
         );
@@ -3802,6 +3908,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
 
         let reports = finish_order_reports(
@@ -3855,6 +3962,7 @@ mod tests {
                 Some(venue),
                 UUID4::new(),
                 UnixNanos::from(2),
+                None,
                 None,
                 None,
             );
@@ -4160,6 +4268,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             ))
             .await
             .unwrap();
@@ -4236,26 +4345,15 @@ mod tests {
         let (client, cache, _rx) = create_execution_client();
         let instrument_id = register_test_instrument(&client, &cache);
         let mut factory = test_order_factory();
-        let order = factory.stop_limit(
-            instrument_id,
-            OrderSide::Sell,
-            Quantity::from("0.1000"),
-            Price::from("2290.00"),
-            Price::from("2300.00"),
-            None,
-            Some(TimeInForce::Gtc),
-            None,
-            Some(false),
-            Some(false),
-            Some(false),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some(ClientOrderId::from("O-RECON-TRIGGERED")),
-        );
+        let order = factory
+            .stop_limit()
+            .instrument_id(instrument_id)
+            .order_side(OrderSide::Sell)
+            .quantity(Quantity::from("0.1000"))
+            .price(Price::from("2290.00"))
+            .trigger_price(Price::from("2300.00"))
+            .client_order_id(ClientOrderId::from("O-RECON-TRIGGERED"))
+            .call();
         let cloid = order.client_order_id();
         let venue_order_id = VenueOrderId::from("281476929510124");
         cache_accepted_order(&cache, order, venue_order_id, None);
@@ -4270,6 +4368,7 @@ mod tests {
             false,
             Some(venue_order_id),
             Some(account_id()),
+            None,
         ));
         cache.borrow_mut().update_order(&triggered).unwrap();
         let (_, client_order_index) = forced_probed_index(cloid);
@@ -4433,6 +4532,7 @@ mod tests {
             UUID4::new(),
             UnixNanos::from(1),
             UnixNanos::from(2),
+            None,
         );
 
         cache
@@ -4508,6 +4608,7 @@ mod tests {
             false,
             Some(venue_order_id),
             Some(account_id()),
+            None,
             None,
         ));
         cache.borrow_mut().update_order(&canceled).unwrap();
@@ -4597,6 +4698,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
 
         let (reports, complete, coverage) = client.cached_position_reports(&cmd).unwrap();
@@ -4664,6 +4766,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
 
         let (reports, complete, coverage) = client.cached_position_reports(&cmd).unwrap();
@@ -4692,6 +4795,7 @@ mod tests {
         frame.filled_quote_amount = frame.filled_base_amount * frame.price;
         frame.remaining_base_amount = frame.initial_base_amount - frame.filled_base_amount;
         let second_market = (frame.market_index + 1).to_string();
+
         if open_only {
             client.dispatch.note_active_market(frame.market_index + 1);
         }
@@ -4744,6 +4848,7 @@ mod tests {
             None,
             None,
             (!open_only).then_some(UnixNanos::from(1)),
+            None,
             None,
             None,
         );
@@ -4810,6 +4915,7 @@ mod tests {
                 UnixNanos::from(4),
                 true,
                 Some(rig.instrument_id),
+                None,
                 None,
                 None,
                 None,
@@ -4882,6 +4988,7 @@ mod tests {
             UnixNanos::from(4),
             open_only,
             Some(rig.instrument_id),
+            None,
             None,
             None,
             None,
@@ -5131,6 +5238,7 @@ mod tests {
         frame.filled_base_amount = Decimal::new(1, 3);
         frame.filled_quote_amount = frame.filled_base_amount * frame.price;
         frame.remaining_base_amount = Decimal::ZERO;
+
         if unknown_status {
             frame.status = LighterOrderStatus::Unknown;
         } else {
@@ -5154,6 +5262,7 @@ mod tests {
         let server = serve_child_reports(&mut client, routes).await;
         let mut command = child_status_command(&rig, venue);
         command.venue_order_id = None;
+
         let error = if worker {
             let task = client.generate_order_status_report_task(&command).unwrap();
             task.collection.await;
@@ -5268,6 +5377,7 @@ mod tests {
             None,
             None,
             Some(UnixNanos::from(1)),
+            None,
             None,
             None,
         );

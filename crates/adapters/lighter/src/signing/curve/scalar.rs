@@ -257,10 +257,7 @@ impl Scalar {
     /// Poseidon2 digest.
     #[must_use]
     pub fn from_fp5(e: Fp5) -> Self {
-        let mut bytes = [0_u8; SCALAR_BYTES];
-        let encoded = e.to_le_bytes();
-        bytes.copy_from_slice(&encoded);
-        Self::from_le_bytes_reduce(bytes)
+        Self::from_le_bytes_reduce(e.to_le_bytes())
     }
 
     /// Split the canonical scalar value into 80 little-endian 4-bit nibbles.
@@ -575,6 +572,7 @@ mod tests {
             let shifted = (d as i128) << bit_off;
             let lo_mask: i128 = (1_i128 << 64) - 1;
             limbs[limb_idx] += shifted & lo_mask;
+
             if limb_idx + 1 < limbs.len() {
                 limbs[limb_idx + 1] += shifted >> 64;
             }

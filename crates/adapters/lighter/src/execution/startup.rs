@@ -13,12 +13,16 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use std::{collections::hash_map::Entry, sync::Arc};
+use std::{
+    collections::{BTreeSet, hash_map::Entry},
+    sync::Arc,
+};
 
 use ahash::{AHashMap, AHashSet};
 use anyhow::Context;
 use nautilus_common::{
     cache::Cache,
+    live::dst::time,
     messages::{ExecutionReport, execution::GeneratePositionStatusReports},
 };
 use nautilus_core::UnixNanos;
@@ -57,7 +61,7 @@ use crate::{
 struct StartupTradeRecovery {
     cutoff: UnixNanos,
     history_start: Option<UnixNanos>,
-    deadline: tokio::time::Instant,
+    deadline: time::Instant,
     attempted: AHashSet<VenueOrderId>,
 }
 
@@ -102,6 +106,7 @@ fn position_change_fills(
         }
 
         matched.insert(fill.trade_id);
+
         if before == opening {
             return Some(matched);
         }
@@ -350,7 +355,7 @@ impl LighterExecutionClient {
         orders: &[OrderStatusReport],
         fills: &mut FillSweep,
     ) -> bool {
-        if tokio::time::Instant::now() >= recovery.deadline {
+        if time::Instant::now() >= recovery.deadline {
             return false;
         }
 
@@ -413,8 +418,12 @@ impl LighterExecutionClient {
             }
         };
 
-        if tokio::time::timeout_at(deadline, lookup).await.is_err() {
-            log::warn!(target: LOG_TARGET, "Lighter startup trade lookup timed out");
+        tokio::select! {
+            biased;
+            () = lookup => {}
+            () = time::sleep_until(deadline) => {
+                log::warn!(target: LOG_TARGET, "Lighter startup trade lookup timed out");
+            }
         }
 
         true
@@ -490,11 +499,11 @@ impl LighterExecutionClient {
         let mut recovery = StartupTradeRecovery {
             cutoff: UnixNanos::from_seconds(cmd.ts_init.as_seconds()),
             history_start,
-            deadline: tokio::time::Instant::now() + TERMINAL_FILL_DELAY,
+            deadline: time::Instant::now() + TERMINAL_FILL_DELAY,
             attempted: AHashSet::new(),
         };
 
-        loop {
+        let converged = loop {
             let notifier = self.dispatch.startup_evidence_changed.notified();
             tokio::pin!(notifier);
             notifier.as_mut().enable();
@@ -507,7 +516,7 @@ impl LighterExecutionClient {
                 )
             });
 
-            let (mut positions, mut complete, mut coverage) = self.cached_position_reports(cmd)?;
+            let (positions, mut complete, coverage) = self.cached_position_reports(cmd)?;
             if fills.reports.len() != rest_count {
                 self.retain_mass_status_orders(orders, fills, &mut complete);
             }
@@ -594,48 +603,107 @@ impl LighterExecutionClient {
 
             if let Some(instrument) = gap {
                 anyhow::ensure!(
-                    tokio::time::Instant::now() < recovery.deadline,
+                    time::Instant::now() < recovery.deadline,
                     "Lighter startup requires matching position and trade evidence for {instrument}",
                 );
-                let _ = tokio::time::timeout_at(recovery.deadline, notifier).await;
+                tokio::select! {
+                    biased;
+                    () = notifier => {}
+                    () = time::sleep_until(recovery.deadline) => {}
+                }
                 continue;
             }
 
-            let touched = paired.iter().map(|fill| fill.instrument_id);
-            complete &= self.add_flat_mass_status_positions(
-                &mut positions,
-                &coverage,
-                touched,
-                cmd.ts_init,
-                self.clock.get_time_ns(),
+            break StartupConvergedPositions {
+                positions,
+                complete,
+                coverage,
+                paired,
+                paired_ids,
+                opening,
+                queued,
+                live_fills,
+            };
+        };
+
+        self.finalize_startup_positions(cmd.ts_init, scope, orders, fills, converged)
+    }
+
+    fn finalize_startup_positions(
+        &self,
+        ts_init: UnixNanos,
+        scope: &AHashSet<InstrumentId>,
+        orders: &mut Vec<OrderStatusReport>,
+        fills: &mut FillSweep,
+        converged: StartupConvergedPositions<'_>,
+    ) -> anyhow::Result<(Vec<PositionStatusReport>, bool, PositionSnapshotCoverage)> {
+        let StartupConvergedPositions {
+            mut positions,
+            mut complete,
+            mut coverage,
+            paired,
+            paired_ids,
+            mut opening,
+            queued,
+            live_fills,
+        } = converged;
+
+        // A retained perpetual row is not a current position; payouts need the binary option row
+        let mut omitted = BTreeSet::new();
+
+        let mut keep_current = |id: InstrumentId| {
+            let keep = is_binary_option_instrument(id) || self.covers_startup_market(&coverage, id);
+            if !keep && (scope.is_empty() || scope.contains(&id)) {
+                omitted.insert(id);
+            }
+
+            keep
+        };
+
+        positions.retain(|report| keep_current(report.instrument_id));
+        opening.retain(|report| keep_current(report.instrument_id));
+
+        if !omitted.is_empty() {
+            complete = false;
+            log::warn!(
+                target: LOG_TARGET, "Lighter startup omits positions without current venue data: {}",
+                omitted.iter().map(ToString::to_string).collect::<Vec<_>>().join(", "),
             );
-            fills
-                .reports
-                .retain(|fill| !paired_ids.contains(&fill.trade_id));
-            fills
-                .reports
-                .extend(paired.iter().map(|fill| fill.as_ref().clone()));
+        }
 
-            if !queued.is_empty() {
-                complete = false;
-                self.retain_startup_history(orders, fills, &live_fills)?;
-                positions.retain(|report| !queued.contains(&report.instrument_id));
-                positions.extend(opening.into_iter().cloned());
+        let touched = paired.iter().map(|fill| fill.instrument_id);
+        complete &= self.add_flat_mass_status_positions(
+            &mut positions,
+            &coverage,
+            touched,
+            ts_init,
+            self.clock.get_time_ns(),
+        );
+        fills
+            .reports
+            .retain(|fill| !paired_ids.contains(&fill.trade_id));
+        fills
+            .reports
+            .extend(paired.iter().map(|fill| fill.as_ref().clone()));
 
-                for market in &queued {
-                    if let Some(market_id) = self.registry.market_index(market) {
-                        coverage
-                            .mark_market_skipped(market_id, is_binary_option_instrument(*market));
-                    }
+        if !queued.is_empty() {
+            complete = false;
+            self.retain_startup_history(orders, fills, &live_fills)?;
+            positions.retain(|report| !queued.contains(&report.instrument_id));
+            positions.extend(opening.into_iter().cloned());
+
+            for market in &queued {
+                if let Some(market_id) = self.registry.market_index(market) {
+                    coverage.mark_market_skipped(market_id, is_binary_option_instrument(*market));
                 }
             }
-
-            if !scope.is_empty() {
-                positions.retain(|report| scope.contains(&report.instrument_id));
-            }
-
-            return Ok((positions, complete, coverage));
         }
+
+        if !scope.is_empty() {
+            positions.retain(|report| scope.contains(&report.instrument_id));
+        }
+
+        Ok((positions, complete, coverage))
     }
 
     fn retain_startup_inclusions(
@@ -895,12 +963,7 @@ impl LighterExecutionClient {
                     return disagrees.then_some(id);
                 }
 
-                let cached: Decimal = cache
-                    .positions_open_refs(None, Some(&id), None, Some(&self.core.account_id), None)
-                    .into_iter()
-                    .map(|position| position.signed_decimal_qty())
-                    .sum();
-
+                let cached = self.cached_position_exposure(&cache, id);
                 if current != cached {
                     return (!covered || current != cached + qty).then_some(id);
                 }
@@ -979,13 +1042,10 @@ impl LighterExecutionClient {
     ) -> AHashMap<TradeId, UnownedTrade> {
         let _events = self.dispatch.order_events.lock();
         let cache = self.core.cache();
-        let binary_options_enabled = self.binary_options_config().is_some();
         self.dispatch
             .unowned_live_trades()
             .into_iter()
-            .filter(|(_, trade)| {
-                binary_options_enabled || !is_binary_option_instrument(trade.fill.instrument_id)
-            })
+            .filter(|(_, trade)| self.includes_instrument(trade.fill.instrument_id))
             .filter(|(_, trade)| scope.is_empty() || scope.contains(&trade.fill.instrument_id))
             .filter(|(trade_id, trade)| {
                 cache
@@ -1260,7 +1320,7 @@ impl LighterExecutionClient {
         scope: &AHashSet<InstrumentId>,
     ) -> Option<InstrumentId> {
         let cache = self.core.cache();
-        let mut check: AHashSet<_> = executed.keys().copied().collect();
+        let mut check: BTreeSet<_> = executed.keys().copied().collect();
 
         for position in initial.iter().chain(positions) {
             let id = position.instrument_id;
@@ -1284,11 +1344,7 @@ impl LighterExecutionClient {
             .find(|id| {
                 let initial_qty = position_exposure(initial, *id);
                 let exposure = position_exposure(positions, *id);
-                let cached: Decimal = cache
-                    .positions_open_refs(None, Some(id), None, Some(&self.core.account_id), None)
-                    .into_iter()
-                    .map(|position| position.signed_decimal_qty())
-                    .sum();
+                let cached = self.cached_position_exposure(&cache, *id);
                 let covered = self.covers_startup_market(coverage, *id);
 
                 let Some(change) = executed.get(id).copied() else {
@@ -1300,6 +1356,31 @@ impl LighterExecutionClient {
                     || (exposure != cached + change && exposure != initial_qty + change)
             })
     }
+
+    fn cached_position_exposure(&self, cache: &Cache, instrument_id: InstrumentId) -> Decimal {
+        cache
+            .positions_open_refs(
+                None,
+                Some(&instrument_id),
+                None,
+                Some(&self.core.account_id),
+                None,
+            )
+            .into_iter()
+            .map(|position| position.signed_decimal_qty())
+            .sum()
+    }
+}
+
+struct StartupConvergedPositions<'a> {
+    positions: Vec<PositionStatusReport>,
+    complete: bool,
+    coverage: PositionSnapshotCoverage,
+    paired: Vec<Arc<FillReport>>,
+    paired_ids: AHashSet<TradeId>,
+    opening: Vec<&'a PositionStatusReport>,
+    queued: AHashSet<InstrumentId>,
+    live_fills: AHashMap<TradeId, UnownedTrade>,
 }
 
 #[cfg(test)]
@@ -1316,6 +1397,7 @@ mod tests {
 
     use ahash::{AHashMap, AHashSet};
     use axum::{Router, extract::Query, response::IntoResponse, routing::get};
+    use futures_util::FutureExt;
     use nautilus_common::{
         cache::Cache,
         clients::ExecutionClient,
@@ -1360,9 +1442,10 @@ mod tests {
             LighterExecutionClient, ORDER_EVENTS_PATTERN,
             fixtures::{
                 DispatcherRig, TEST_ACCOUNT_INDEX_I64, TEST_MARKET_INDEX, account_id,
-                cache_accepted_order, client_id, consume_reduce_events, create_execution_client,
-                create_execution_client_with_cache, dispatch_reduce_frame, dispatcher_rig,
-                dispatcher_test_order, dispatcher_test_trade, drain_events, forced_probed_index,
+                binary_option_fixture_instrument, cache_accepted_order, client_id,
+                consume_reduce_events, create_execution_client, create_execution_client_with_cache,
+                dispatch_reduce_frame, dispatcher_rig, dispatcher_test_order,
+                dispatcher_test_trade, drain_events, forced_probed_index,
                 reconciliation_fill_report, reconciliation_raw_order, reduce_order_replay,
                 register_test_instrument, replay_startup_execution, replay_startup_trade,
                 serve_child_reports, startup_sell_fill, strategy_id, test_margin_account,
@@ -1378,11 +1461,12 @@ mod tests {
         common::{
             consts::DISCONNECT_TIMEOUT,
             enums::{
-                LighterEnvironment, LighterGroupingType, LighterOrderKind, LighterOrderSide,
-                LighterOrderStatus, LighterOrderTimeInForce, LighterProductType,
+                LighterEnvironment, LighterGroupingType, LighterMarketStatus, LighterOrderKind,
+                LighterOrderSide, LighterOrderStatus, LighterOrderTimeInForce, LighterProductType,
                 LighterTriggerStatus,
             },
         },
+        config::LighterBinaryOptionsConfig,
         http::{
             client::LighterHttpClient,
             models::{LighterOrder, LighterTrade},
@@ -1532,6 +1616,7 @@ mod tests {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+
         let server = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
@@ -1554,6 +1639,7 @@ mod tests {
             Some(venues[0]),
             None,
             None,
+            None,
         );
 
         let parent_report = fresh
@@ -1569,6 +1655,7 @@ mod tests {
                 Some(instrument_id),
                 None,
                 Some(*venue),
+                None,
                 None,
                 None,
             );
@@ -1590,6 +1677,7 @@ mod tests {
                     Some(*venue),
                     UUID4::new(),
                     UnixNanos::from(5),
+                    None,
                     None,
                     None,
                 ))
@@ -1699,6 +1787,7 @@ mod tests {
             });
 
             raw.reduce_only = i > 0;
+
             if i == 0 {
                 raw.status = LighterOrderStatus::Canceled;
                 raw.initial_base_amount = order.quantity().as_decimal();
@@ -1912,6 +2001,7 @@ mod tests {
         }
         .unwrap()
         .unwrap();
+
         server.abort();
         let _ = server.await;
 
@@ -2183,6 +2273,7 @@ mod tests {
         cancel.status = LighterOrderStatus::Canceled;
         cancel.initial_base_amount = trade.size * Decimal::TWO;
         cancel.remaining_base_amount = trade.size;
+
         if whole_second_cancel {
             let second = trade.timestamp.div_euclid(1_000);
             trade.timestamp = second * 1_000 + 750;
@@ -3155,8 +3246,18 @@ mod tests {
 
         let ts_init = client.clock.get_time_ns();
         let lookback_start = ts_init.saturating_sub(DurationNanos::try_from_mins(60).unwrap());
-        let command =
-            GeneratePositionStatusReports::new(UUID4::new(), ts_init, None, None, None, None, None);
+
+        let command = GeneratePositionStatusReports::new(
+            UUID4::new(),
+            ts_init,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+
         let (reports, _, coverage) = client.cached_position_reports(&command).unwrap();
         let initial = (reports, coverage);
         let scope = AHashSet::new();
@@ -3419,6 +3520,7 @@ mod tests {
             .await
             .expect("scoped startup mass status did not complete")
         };
+
         server.abort();
         let _ = server.await;
 
@@ -3746,6 +3848,7 @@ mod tests {
             .await
             .expect("startup mass status did not complete")
         };
+
         server.abort();
         let _ = server.await;
 
@@ -3764,6 +3867,559 @@ mod tests {
                 )
             );
         }
+    }
+
+    fn startup_unfilled_cancel(rig: &DispatcherRig) -> LighterOrder {
+        let (_, mut order, _) = startup_sell_fill(rig);
+        order.status = LighterOrderStatus::Canceled;
+        order.remaining_base_amount = order.initial_base_amount;
+        order.filled_base_amount = Decimal::ZERO;
+        order.filled_quote_amount = Decimal::ZERO;
+        order
+    }
+
+    fn startup_long_position(
+        instrument_id: InstrumentId,
+        qty: &str,
+        ts_event: UnixNanos,
+    ) -> PositionStatusReport {
+        PositionStatusReport::new(
+            account_id(),
+            instrument_id,
+            PositionSide::Long,
+            Quantity::from(qty),
+            ts_event,
+            ts_event,
+            None,
+            None,
+            Some(Decimal::new(236_131, 2)),
+        )
+    }
+
+    fn register_startup_sibling(
+        client: &LighterExecutionClient,
+        cache: &Rc<RefCell<Cache>>,
+        instrument_id: InstrumentId,
+    ) -> InstrumentId {
+        let sibling_id =
+            client
+                .registry
+                .insert(TEST_MARKET_INDEX + 1, "BTC", LighterProductType::Perp);
+
+        let Some(InstrumentAny::CryptoPerpetual(mut sibling)) =
+            cache.borrow().instrument(&instrument_id).cloned()
+        else {
+            panic!("expected a perpetual test instrument");
+        };
+
+        sibling.id = sibling_id;
+        cache
+            .borrow_mut()
+            .add_instrument(InstrumentAny::CryptoPerpetual(sibling))
+            .unwrap();
+        sibling_id
+    }
+
+    fn empty_fill_sweep() -> FillSweep {
+        FillSweep {
+            reports: Vec::new(),
+            trade_metadata: AHashMap::new(),
+            covers_window: true,
+            oldest_served: None,
+            withheld_instruments: AHashSet::new(),
+        }
+    }
+
+    fn mass_status_position_qty(
+        mass: &ExecutionMassStatus,
+        instrument_id: InstrumentId,
+    ) -> Option<Decimal> {
+        let reports = mass.position_reports();
+
+        let [report] = reports.get(&instrument_id)?.as_slice() else {
+            panic!("expected one position report for {instrument_id}");
+        };
+
+        Some(report.signed_decimal_qty)
+    }
+
+    #[rstest]
+    #[case::reconnect(false, None, Decimal::new(2, 1))]
+    #[case::skipped_row(true, Some(Decimal::new(3, 1)), Decimal::new(3, 1))]
+    #[tokio::test]
+    async fn mass_status_withholds_position_without_current_evidence(
+        #[case] skipped_row: bool,
+        #[case] sibling_reported: Option<Decimal>,
+        #[case] sibling_cached: Decimal,
+    ) {
+        let (mut client, cache, _) = create_execution_client();
+        let instrument_id = register_test_instrument(&client, &cache);
+        let sibling_id = register_startup_sibling(&client, &cache, instrument_id);
+        cache
+            .borrow_mut()
+            .add_account(AccountAny::Margin(test_margin_account()))
+            .unwrap();
+
+        let rig = dispatcher_rig("STARTUP-STALE-POSITION");
+        let order = startup_unfilled_cancel(&rig);
+        let ts_event = UnixNanos::from_millis(order.updated_at as u64);
+        set_startup_test_clock(&mut client, ts_event);
+        let server = startup_fill_server(&mut client, vec![order], Vec::new(), || {}).await;
+
+        let opening = [
+            startup_long_position(instrument_id, "1.0000", ts_event),
+            startup_long_position(sibling_id, "0.2000", ts_event),
+        ];
+
+        client
+            .dispatch
+            .replace_position_snapshot(&opening, &[], &[]);
+        let opened = client
+            .generate_mass_status(Some(60))
+            .await
+            .unwrap()
+            .unwrap();
+
+        // The retained row differs from the cached position, so publishing it would change exposure
+        let retained = startup_long_position(instrument_id, "1.5000", ts_event);
+        client.dispatch.replace_position_snapshot(
+            &[
+                retained,
+                startup_long_position(sibling_id, "0.2000", ts_event),
+            ],
+            &[],
+            &[],
+        );
+        let current_sibling = startup_long_position(sibling_id, "0.3000", ts_event);
+
+        let removed_unverified = if skipped_row {
+            client.dispatch.replace_position_snapshot(
+                std::slice::from_ref(&current_sibling),
+                &[instrument_id],
+                &[TEST_MARKET_INDEX],
+            )
+        } else {
+            client.dispatch.invalidate_position_snapshot();
+            Vec::new()
+        };
+
+        let unverified = client
+            .generate_mass_status(Some(60))
+            .await
+            .unwrap()
+            .unwrap();
+
+        let position_command = |id| {
+            GeneratePositionStatusReports::new(
+                UUID4::new(),
+                ts_event,
+                Some(id),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+        };
+
+        let targeted = client
+            .generate_position_status_reports(&position_command(instrument_id))
+            .await;
+        let targeted_sibling = client
+            .generate_position_status_reports(&position_command(sibling_id))
+            .await;
+
+        let streamed = startup_long_position(instrument_id, "0.7000", ts_event);
+        client.dispatch.replace_position_snapshot(
+            &[streamed.clone(), current_sibling.clone()],
+            &[],
+            &[],
+        );
+        let replaced = client
+            .generate_mass_status(Some(60))
+            .await
+            .unwrap()
+            .unwrap();
+
+        let removed_covered =
+            client
+                .dispatch
+                .replace_position_snapshot(&[current_sibling], &[], &[]);
+        let flat = client
+            .generate_mass_status(Some(60))
+            .await
+            .unwrap()
+            .unwrap();
+        server.abort();
+        let _ = server.await;
+
+        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::default()));
+        let engine = RefCell::new(ExecutionEngine::new(clock.clone(), cache.clone(), None));
+        engine
+            .borrow_mut()
+            .register_client(Box::new(client))
+            .unwrap();
+        let mut manager =
+            ExecutionManager::new(clock, cache.clone(), ExecutionManagerConfig::default()).unwrap();
+
+        let mut reconcile = |mass: &ExecutionMassStatus| {
+            let result = manager.reconcile_execution_mass_status(mass, &engine);
+            assert!(result.unresolved_positions.is_empty());
+            let cache = cache.borrow();
+            let exposure = |id: InstrumentId| -> Decimal {
+                cache
+                    .positions_open_refs(None, Some(&id), None, None, None)
+                    .into_iter()
+                    .map(|position| position.signed_decimal_qty())
+                    .sum()
+            };
+
+            (exposure(instrument_id), exposure(sibling_id))
+        };
+
+        assert_eq!(reconcile(&opened), (Decimal::ONE, Decimal::new(2, 1)));
+
+        assert!(!unverified.reports_complete());
+        assert_eq!(mass_status_position_qty(&unverified, instrument_id), None);
+        assert_eq!(
+            mass_status_position_qty(&unverified, sibling_id),
+            sibling_reported
+        );
+        assert!(removed_unverified.is_empty());
+        assert!(targeted.is_err());
+        assert_eq!(
+            targeted_sibling
+                .ok()
+                .map(|reports| reports[0].signed_decimal_qty),
+            sibling_reported,
+        );
+        assert_eq!(reconcile(&unverified), (Decimal::ONE, sibling_cached));
+
+        // A streamed report is only compared, so the next mass status makes the correction
+        engine.borrow_mut().reconcile_position_report(&streamed);
+        assert_eq!(
+            cache
+                .borrow()
+                .positions_open_refs(None, Some(&instrument_id), None, None, None)
+                .into_iter()
+                .map(|position| position.signed_decimal_qty())
+                .collect::<Vec<_>>(),
+            [Decimal::ONE]
+        );
+
+        assert!(replaced.reports_complete());
+        assert_eq!(
+            mass_status_position_qty(&replaced, instrument_id),
+            Some(Decimal::new(7, 1))
+        );
+        assert_eq!(
+            reconcile(&replaced),
+            (Decimal::new(7, 1), Decimal::new(3, 1))
+        );
+
+        assert_eq!(removed_covered, [instrument_id]);
+        assert!(flat.reports_complete());
+        assert_eq!(
+            mass_status_position_qty(&flat, instrument_id),
+            Some(Decimal::ZERO)
+        );
+        assert_eq!(reconcile(&flat), (Decimal::ZERO, Decimal::new(3, 1)));
+    }
+
+    #[rstest]
+    #[case::reconnect(false, None, Vec::new())]
+    #[case::skipped_row(true, None, vec![Decimal::new(3, 1)])]
+    #[case::skipped_row_out_of_scope(true, Some("BTC-PERP.LIGHTER"), vec![Decimal::new(3, 1)])]
+    fn startup_omits_uncovered_positions_without_waiting(
+        #[case] skipped_row: bool,
+        #[case] scope: Option<&str>,
+        #[case] expected: Vec<Decimal>,
+    ) {
+        let (client, cache, _) = create_execution_client();
+        let instrument_id = register_test_instrument(&client, &cache);
+        let sibling_id = register_startup_sibling(&client, &cache, instrument_id);
+        let ts_init = client.clock.get_time_ns();
+        let retained = startup_long_position(instrument_id, "1.5000", ts_init);
+        let sibling = startup_long_position(sibling_id, "0.3000", ts_init);
+        client
+            .dispatch
+            .replace_position_snapshot(&[retained, sibling.clone()], &[], &[]);
+
+        if skipped_row {
+            client.dispatch.replace_position_snapshot(
+                &[sibling],
+                &[instrument_id],
+                &[TEST_MARKET_INDEX],
+            );
+        } else {
+            client.dispatch.invalidate_position_snapshot();
+        }
+
+        let command = GeneratePositionStatusReports::new(
+            UUID4::new(),
+            ts_init,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+
+        let scope: AHashSet<_> = scope.map(InstrumentId::from).into_iter().collect();
+        let (reports, _, coverage) = client.cached_position_reports(&command).unwrap();
+        let initial = (reports, coverage);
+        let (positions, complete, _) = client
+            .startup_positions(
+                &command,
+                &initial,
+                None,
+                &scope,
+                &mut Vec::new(),
+                &mut empty_fill_sweep(),
+            )
+            .now_or_never()
+            .expect("startup waited for position coverage")
+            .unwrap();
+
+        assert!(!complete);
+        assert_eq!(
+            positions
+                .iter()
+                .map(|report| report.signed_decimal_qty)
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+
+    #[rstest]
+    fn startup_reports_incomplete_when_it_omits_a_renamed_market() {
+        let (client, cache, _) = create_execution_client();
+        let instrument_id = register_test_instrument(&client, &cache);
+        let ts_init = client.clock.get_time_ns();
+        client.dispatch.replace_position_snapshot(
+            &[startup_long_position(instrument_id, "1.5000", ts_init)],
+            &[],
+            &[],
+        );
+        client
+            .registry
+            .insert(TEST_MARKET_INDEX, "RENAMED", LighterProductType::Perp);
+
+        let command = GeneratePositionStatusReports::new(
+            UUID4::new(),
+            ts_init,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+
+        let (reports, initial_complete, coverage) =
+            client.cached_position_reports(&command).unwrap();
+        let initial = (reports, coverage);
+        let (positions, complete, _) = client
+            .startup_positions(
+                &command,
+                &initial,
+                None,
+                &AHashSet::new(),
+                &mut Vec::new(),
+                &mut empty_fill_sweep(),
+            )
+            .now_or_never()
+            .expect("startup waited for position coverage")
+            .unwrap();
+
+        assert!(initial_complete);
+        assert_eq!(initial.0.len(), 1);
+        assert!(positions.is_empty());
+        assert!(!complete);
+    }
+
+    #[rstest]
+    #[tokio::test(start_paused = true)]
+    async fn mass_status_with_current_coverage_does_not_wait() {
+        let (mut client, cache, _) = create_execution_client();
+        let instrument_id = register_test_instrument(&client, &cache);
+        let rig = dispatcher_rig("STARTUP-COVERED");
+        let order = startup_unfilled_cancel(&rig);
+        let ts_event = UnixNanos::from_millis(order.updated_at as u64);
+        set_startup_test_clock(&mut client, ts_event);
+        client.dispatch.replace_position_snapshot(
+            &[startup_long_position(instrument_id, "1.5000", ts_event)],
+            &[],
+            &[],
+        );
+        let server = startup_fill_server(&mut client, vec![order], Vec::new(), || {}).await;
+
+        // The held clock never advances, so any timed wait would block startup
+        let (mass, elapsed) = with_clock_hold("covered startup", async {
+            let start = tokio::time::Instant::now();
+            let mass = client.generate_mass_status(Some(60)).await;
+            (mass, start.elapsed())
+        })
+        .await;
+        server.abort();
+        let _ = server.await;
+
+        let mass = mass.unwrap().unwrap();
+        assert_eq!(elapsed, Duration::ZERO);
+        assert!(mass.reports_complete());
+        assert_eq!(
+            mass_status_position_qty(&mass, instrument_id),
+            Some(Decimal::new(15, 1))
+        );
+    }
+
+    #[rstest]
+    #[case::perpetual_omitted(false, None)]
+    #[case::binary_option_kept(true, Some(Decimal::ONE))]
+    #[tokio::test]
+    async fn mass_status_opening_position_after_coverage_is_lost(
+        #[case] binary_option: bool,
+        #[case] expected: Option<Decimal>,
+    ) {
+        let rig = dispatcher_rig("STARTUP-OPENING-RECONNECT");
+        let (_, mut terminal, mut trade) = startup_sell_fill(&rig);
+        trade.taker_position_size_before = Some(Decimal::ONE);
+        let (mut client, cache, _) = create_execution_client();
+        let mut instrument_id = register_test_instrument(&client, &cache);
+        client.dispatch = rig.dispatch.clone();
+        client.emitter = rig.emitter.clone();
+        let ts_fill = UnixNanos::from_millis(trade.timestamp as u64);
+        set_startup_test_clock(&mut client, ts_fill);
+
+        if binary_option {
+            client.config.binary_options = Some(LighterBinaryOptionsConfig::default());
+            let (instrument, _) = binary_option_fixture_instrument(
+                LighterMarketStatus::Active,
+                false,
+                trade.timestamp - 60_000,
+                trade.timestamp + 86_400_000,
+                "1000000.000000",
+                None,
+                ts_fill,
+            );
+            let InstrumentAny::BinaryOption(mut instrument) = instrument else {
+                panic!("expected a binary option");
+            };
+            let market_id = 17_816;
+
+            for registry in [&client.registry, &rig.registry] {
+                instrument_id =
+                    registry.insert(market_id, "OPENING", LighterProductType::BinaryOptions);
+            }
+            instrument.id = instrument_id;
+            let instrument = InstrumentAny::BinaryOption(instrument);
+            LIGHTER_INSTRUMENT_CACHE.insert(instrument_id, instrument.clone());
+            cache.borrow_mut().add_instrument(instrument).unwrap();
+            trade.price = Decimal::new(5, 1);
+            trade.usd_amount = trade.size * trade.price;
+            trade.market_id = market_id;
+            terminal.price = trade.price;
+            terminal.filled_quote_amount = trade.usd_amount;
+            terminal.market_index = market_id;
+        }
+
+        let opening = [startup_long_position(instrument_id, "1.0000", ts_fill)];
+        client.dispatch.replace_position_snapshot(
+            if binary_option { &[] } else { &opening },
+            &[],
+            &[],
+        );
+
+        if binary_option {
+            client
+                .dispatch
+                .replace_bo_position_snapshot(&opening, &[], &[]);
+        }
+
+        dispatch_reduce_frame(&rig, &terminal, false);
+        replay_startup_trade(
+            &trade,
+            None,
+            &rig.dispatch,
+            &rig.emitter,
+            &rig.registry,
+            ts_fill,
+        );
+
+        let dispatch = rig.dispatch.clone();
+        let server = startup_fill_server(&mut client, vec![terminal], Vec::new(), move || {
+            dispatch.invalidate_position_snapshot();
+        })
+        .await;
+
+        let mass = client.generate_mass_status(Some(60)).await;
+        server.abort();
+        let _ = server.await;
+
+        let mass = mass.unwrap().unwrap();
+        assert_eq!(mass_status_position_qty(&mass, instrument_id), expected);
+        assert!(!mass.reports_complete());
+    }
+
+    #[rstest]
+    #[case::perpetual(false)]
+    #[case::binary_option_discovered_during_queries(true)]
+    #[tokio::test(start_paused = true)]
+    async fn mass_status_rejects_unexplained_position_change_during_queries(
+        #[case] binary_option: bool,
+    ) {
+        let (mut client, cache, _) = create_execution_client();
+        client.config.binary_options = binary_option.then(LighterBinaryOptionsConfig::default);
+        let instrument_id = register_test_instrument(&client, &cache);
+        let ts_event = client.clock.get_time_ns();
+        let retained: Vec<_> = (!binary_option)
+            .then(|| startup_long_position(instrument_id, "1.5000", ts_event))
+            .into_iter()
+            .collect();
+        client
+            .dispatch
+            .replace_position_snapshot(&retained, &[], &[]);
+        client.dispatch.invalidate_position_snapshot();
+        let server = startup_fill_server(&mut client, Vec::new(), Vec::new(), || {}).await;
+
+        let (changed_id, mass) = with_clock_hold("position change", async {
+            let mut startup = std::pin::pin!(client.generate_mass_status(Some(60)));
+            assert!(futures_util::poll!(startup.as_mut()).is_pending());
+
+            let changed_id = if binary_option {
+                let id = client
+                    .registry
+                    .insert(5, "EVENT-5", LighterProductType::BinaryOptions);
+                client.dispatch.replace_bo_position_snapshot(
+                    &[startup_long_position(id, "1", ts_event)],
+                    &[],
+                    &[],
+                );
+                client.dispatch.replace_position_snapshot(&[], &[], &[]);
+                id
+            } else {
+                client.dispatch.replace_position_snapshot(
+                    &[startup_long_position(instrument_id, "2.0000", ts_event)],
+                    &[],
+                    &[],
+                );
+                instrument_id
+            };
+
+            tokio::time::resume();
+            (changed_id, startup.await)
+        })
+        .await;
+        server.abort();
+        let _ = server.await;
+
+        assert_eq!(
+            mass.unwrap_err().to_string(),
+            format!(
+                "Lighter startup requires matching position and trade evidence for {changed_id}"
+            )
+        );
     }
 
     #[rstest]
@@ -3802,6 +4458,7 @@ mod tests {
                             let mut requests = requests.lock();
                             let first = requests.is_empty();
                             requests.push(("active", requested));
+
                             async move {
                                 if requested != market || first && retry_active {
                                     axum::http::StatusCode::BAD_REQUEST.into_response()
@@ -4163,6 +4820,7 @@ mod tests {
         }
         .unwrap()
         .unwrap();
+
         server.abort();
         let _ = server.await;
 
@@ -4224,6 +4882,7 @@ mod tests {
         let cmd = GenerateFillReports::new(
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
             None,

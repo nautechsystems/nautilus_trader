@@ -669,40 +669,26 @@ impl ScheduledOrders {
         } else {
             OrderSide::Sell
         };
+
         let order = match self.kind {
-            ScheduledOrderKind::Market => self.order().market(
-                self.instrument_id,
-                side,
-                Quantity::from(TRADE_SIZE),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            ),
-            ScheduledOrderKind::Passive => self.order().limit(
-                self.instrument_id,
-                side,
-                Quantity::from(TRADE_SIZE),
-                match side {
+            ScheduledOrderKind::Market => self
+                .order()
+                .market()
+                .instrument_id(self.instrument_id)
+                .order_side(side)
+                .quantity(Quantity::from(TRADE_SIZE))
+                .call(),
+            ScheduledOrderKind::Passive => self
+                .order()
+                .limit()
+                .instrument_id(self.instrument_id)
+                .order_side(side)
+                .quantity(Quantity::from(TRADE_SIZE))
+                .price(match side {
                     OrderSide::Buy => Price::from("30000.00"),
                     OrderSide::Sell => Price::from("70000.00"),
-                },
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            ),
+                })
+                .call(),
         };
         self.submitted += 1;
         self.submit_order(order, None, None, None)
@@ -769,18 +755,13 @@ impl BarEmaCross {
     }
 
     fn enter(&mut self, side: OrderSide) -> anyhow::Result<()> {
-        let order = self.order().market(
-            self.instrument_id,
-            side,
-            Quantity::from(TRADE_SIZE),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-        );
+        let order = self
+            .order()
+            .market()
+            .instrument_id(self.instrument_id)
+            .order_side(side)
+            .quantity(Quantity::from(TRADE_SIZE))
+            .call();
         self.submit_order(order, None, None, None)
     }
 }

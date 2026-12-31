@@ -78,17 +78,21 @@ use crate::{
     logging::{CMD, RECV},
     messages::{
         data::{
-            DataResponseEnvelope, IntoBarTypes, IntoInstrumentIds, ensure_routable_bar_types,
-            ensure_routable_instrument_ids, ensure_subscription_routes, quote_routing,
+            DataResponseEnvelope, IntoBarTypes, IntoInstrumentIds, QuoteRouting, SpreadQuoteParams,
+            ensure_routable_bar_types, ensure_routable_instrument_ids, ensure_subscription_routes,
+            ensure_valid_quote_bar_params, quote_routing,
         },
         execution::TradingCommand,
-        system::{QueueStateChanged, SocketStateChanged},
+        system::{ComponentStateChanged, QueueStateChanged, SocketStateChanged},
     },
     msgbus::{self, ShareableMessageHandler, TypedHandler},
     python::{
         cache::PyCache,
         clock::PyClock,
-        delivery::{DataDelivery, DataInvocation, HookCall, HookOwner, call_data_hook, queue},
+        delivery::{
+            DataDelivery, DataInvocation, HookCall, HookOwner, call_data_hook,
+            component_state_hook, queue,
+        },
         entry::{
             call_on_order, call_order_list_hooks, direct_call_error, lifecycle_hook,
             lifecycle_hook_name, load_state, load_state_pydict, save_state, save_state_pydict,
@@ -97,6 +101,7 @@ use crate::{
         indicators::{registered_python_indicators, wrap_python_indicator},
         logging::{PyLogger, format_exception},
         response::{PyDataResponse, request_handler, request_join_actor_id, response_handler},
+        system::extract_component_id,
         wrappers::{get_python_message_bus, retain_python_wrapper},
     },
     reject_direct_hooks,
@@ -572,7 +577,8 @@ impl PyDataActor {
 
     fn with_retained_config(config: Option<DataActorConfig>, retained: Option<Py<PyAny>>) -> Self {
         let config = config.unwrap_or_default();
-        let core = DataActorCore::new(config);
+        let mut core = DataActorCore::new(config);
+        core.set_component_type(Ustr::from("DataActor"));
         let clock = PyClock::new_test(); // Temporary clock, will be updated on registration
         let logger = PyLogger::new(core.actor_id().as_str());
 
@@ -603,7 +609,11 @@ impl PyDataActor {
     ///
     /// Returns an error if `py_obj` cannot be weakly referenced.
     pub fn set_python_instance(&mut self, py_obj: &Bound<'_, PyAny>) -> PyResult<()> {
-        self.inner_mut()?.py_self = Some(Rc::new(PyWeakrefReference::new(py_obj)?.unbind()));
+        let type_name = py_obj.get_type().name()?.to_string();
+        let py_self = PyWeakrefReference::new(py_obj)?.unbind();
+        let mut inner = self.inner_mut()?;
+        inner.core.set_component_type(Ustr::from(&type_name));
+        inner.py_self = Some(Rc::new(py_self));
         Ok(())
     }
 
@@ -694,12 +704,12 @@ impl PyDataActor {
         Ok(self.inner()?.core.is_registered())
     }
 
-    /// Register the actor with a trader.
+    /// Register the actor with a trader without transitioning to `Ready`.
     ///
     /// # Errors
     ///
     /// Returns an error if the actor is already registered or if the registration process fails.
-    pub fn register(
+    pub fn register_without_initialize(
         &mut self,
         trader_id: TraderId,
         clock: Rc<RefCell<dyn Clock>>,
@@ -719,8 +729,22 @@ impl PyDataActor {
         });
 
         inner.clock.inner_mut().register_default_handler(callback);
+        Ok(())
+    }
 
-        inner.initialize()
+    /// Register the actor with a trader.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the actor is already registered or if the registration process fails.
+    pub fn register(
+        &mut self,
+        trader_id: TraderId,
+        clock: Rc<RefCell<dyn Clock>>,
+        cache: Rc<RefCell<Cache>>,
+    ) -> anyhow::Result<()> {
+        self.register_without_initialize(trader_id, clock, cache)?;
+        self.inner_mut()?.initialize()
     }
 
     /// Registers this actor in the global component, actor, and wrapper registries.
@@ -834,6 +858,13 @@ impl DataActor for PyDataActorInner {
         Some(lifecycle_hook(Ok(()), call))
     }
 
+    fn detached_component_state_hook(
+        &mut self,
+        event: &ComponentStateChanged,
+    ) -> Option<DetachedHook> {
+        Some(component_state_hook(self, event))
+    }
+
     fn save_state(entry: &ActorEntry<Self>) -> anyhow::Result<IndexMap<String, Vec<u8>>> {
         save_state(entry)
     }
@@ -872,6 +903,10 @@ impl DataActor for PyDataActorInner {
 
     fn on_signal(&mut self, signal: &Signal) -> anyhow::Result<()> {
         call_data_hook(self.python_instance(), signal)
+    }
+
+    fn on_component_state(&mut self, event: &ComponentStateChanged) -> anyhow::Result<()> {
+        call_data_hook(self.python_instance(), event)
     }
 
     fn on_queue_state(&mut self, event: &QueueStateChanged) -> anyhow::Result<()> {
@@ -1429,6 +1464,10 @@ impl PyDataActor {
     fn py_on_signal(_slf: &Bound<'_, Self>, signal: &Signal) {}
 
     #[allow(unused_variables, clippy::needless_pass_by_value)]
+    #[pyo3(name = "on_component_state")]
+    fn py_on_component_state(_slf: &Bound<'_, Self>, event: ComponentStateChanged) {}
+
+    #[allow(unused_variables, clippy::needless_pass_by_value)]
     #[pyo3(name = "on_queue_state")]
     fn py_on_queue_state(_slf: &Bound<'_, Self>, event: QueueStateChanged) {}
 
@@ -1517,6 +1556,22 @@ impl PyDataActor {
         let actor = borrow_actor_mut(slf, "subscribe_signal")?;
         actor.ensure_registered()?;
         DataActor::subscribe_signal(&mut *actor.inner_mut()?, name, priority);
+        Ok(())
+    }
+
+    #[pyo3(name = "subscribe_component_state")]
+    #[pyo3(signature = (component_id=None, priority=None))]
+    fn py_subscribe_component_state(
+        &mut self,
+        #[gen_stub(override_type(
+            type_repr = "model.ComponentId | model.ActorId | model.StrategyId | model.ExecAlgorithmId | None"
+        ))]
+        component_id: Option<&Bound<'_, PyAny>>,
+        priority: Option<u32>,
+    ) -> PyResult<()> {
+        self.ensure_registered()?;
+        let component_id = component_id.map(extract_component_id).transpose()?;
+        DataActor::subscribe_component_state(&mut *self.inner_mut()?, component_id, priority);
         Ok(())
     }
 
@@ -1733,13 +1788,18 @@ impl PyDataActor {
         ensure_routable_instrument_ids(&instrument_ids, client_id.is_some())
             .map_err(to_pyvalue_err)?;
         let params = dict_to_params(py, params)?;
-        quote_routing(
+        let routing = quote_routing(
             &instrument_ids,
             client_id.as_ref(),
             params.as_ref(),
             &DataActorNative::cache_ref(&*self.inner()?),
         )
         .map_err(to_pyvalue_err)?;
+
+        if routing == QuoteRouting::Spread {
+            SpreadQuoteParams::from_params(params.as_ref()).map_err(to_pyvalue_err)?;
+        }
+
         DataActor::subscribe_quotes(&mut *self.inner_mut()?, instrument_ids, client_id, params);
         Ok(())
     }
@@ -1779,6 +1839,17 @@ impl PyDataActor {
         let bar_types = extract_bar_types(bar_type)?;
         ensure_routable_bar_types(&bar_types, client_id.is_some()).map_err(to_pyvalue_err)?;
         let params = dict_to_params(py, params)?;
+
+        for bar_type in &bar_types {
+            ensure_valid_quote_bar_params(
+                *bar_type,
+                client_id.as_ref(),
+                params.as_ref(),
+                &DataActorNative::cache_ref(&*self.inner()?),
+            )
+            .map_err(to_pyvalue_err)?;
+        }
+
         DataActor::subscribe_bars(&mut *self.inner_mut()?, bar_types, client_id, params);
         Ok(())
     }
@@ -2006,6 +2077,21 @@ impl PyDataActor {
         let actor = borrow_actor_mut(slf, "unsubscribe_signal")?;
         actor.ensure_registered()?;
         DataActor::unsubscribe_signal(&mut *actor.inner_mut()?, name);
+        Ok(())
+    }
+
+    #[pyo3(name = "unsubscribe_component_state")]
+    #[pyo3(signature = (component_id=None))]
+    fn py_unsubscribe_component_state(
+        &mut self,
+        #[gen_stub(override_type(
+            type_repr = "model.ComponentId | model.ActorId | model.StrategyId | model.ExecAlgorithmId | None"
+        ))]
+        component_id: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<()> {
+        self.ensure_registered()?;
+        let component_id = component_id.map(extract_component_id).transpose()?;
+        DataActor::unsubscribe_component_state(&mut *self.inner_mut()?, component_id);
         Ok(())
     }
 
@@ -3513,11 +3599,11 @@ mod tests {
         events::{OrderAccepted, OrderEventAny, OrderInitialized},
         identifiers::{
             ActorId, ClientId, ClientOrderId, ComponentId, InstrumentId, OptionSeriesId,
-            OrderListId, TradeId, TraderId, Venue,
+            OrderListId, StrategyId, TradeId, TraderId, Venue,
         },
         instruments::{
             CurrencyPair, InstrumentAny,
-            stubs::{audusd_sim, gbpusd_sim},
+            stubs::{audusd_sim, futures_spread_es, gbpusd_sim},
         },
         orderbook::OrderBook,
         orders::{Order, OrderList, builder::OrderTestBuilder},
@@ -3567,11 +3653,12 @@ mod tests {
             },
             execution::{SubmitOrder, SubmitOrderList, TradingCommand},
             system::{
-                QueueCondition, QueueState, QueueStateChanged, SocketState, SocketStateChanged,
+                ComponentStateChanged, QueueCondition, QueueState, QueueStateChanged, SocketState,
+                SocketStateChanged,
             },
         },
         msgbus::{
-            self, MessageBus, MessagingSwitchboard, get_message_bus,
+            self, MessageBus, MessagingSwitchboard, ShareableMessageHandler, get_message_bus,
             stubs::get_typed_into_message_saving_handler,
             switchboard::{get_bars_topic, get_quotes_topic, get_trades_topic},
         },
@@ -3871,6 +3958,92 @@ mod tests {
                 .call_method(unsubscribe.as_str(), (&ids,), Some(&kwargs))
                 .unwrap();
             assert_eq!(saver.get_messages().len(), if external { 2 } else { 0 });
+        });
+    }
+
+    #[rstest]
+    #[case::max_quote_age(
+        "max_quote_age_ns",
+        5e8,
+        "`max_quote_age_ns` parameter must be an unsigned 64-bit integer number of nanoseconds"
+    )]
+    #[case::vega_pricing_timeout(
+        "vega_pricing_timeout_seconds",
+        30.0,
+        "`vega_pricing_timeout_seconds` parameter must be an unsigned 64-bit integer number of seconds"
+    )]
+    #[case::aggregate_spread_quotes(
+        "aggregate_spread_quotes",
+        1.0,
+        "`aggregate_spread_quotes` parameter must be a boolean"
+    )]
+    fn test_python_subscribe_rejects_invalid_spread_quote_param(
+        #[case] key: &str,
+        #[case] value: f64,
+        #[case] expected_error: &str,
+        #[values(("quotes", false), ("bars", false), ("bars", true))] subscription: (&str, bool),
+        clock: Rc<RefCell<VirtualClock>>,
+        cache: Rc<RefCell<Cache>>,
+        trader_id: TraderId,
+    ) {
+        let (family, continuous) = subscription;
+        Python::initialize();
+        Python::attach(|py| {
+            let spread = futures_spread_es();
+            let spread_id = spread.id;
+            cache
+                .borrow_mut()
+                .add_instrument(InstrumentAny::FuturesSpread(spread))
+                .unwrap();
+            let actor = Py::new(py, create_registered_actor(clock, cache, trader_id)).unwrap();
+            let (handler, saver) = get_typed_into_message_saving_handler::<DataCommand>(None);
+            msgbus::register_data_command_endpoint(
+                MessagingSwitchboard::data_engine_queue_execute(),
+                handler,
+            );
+            let kwargs = PyDict::new(py);
+            let params = PyDict::new(py);
+            params.set_item("aggregate_spread_quotes", true).unwrap();
+            params.set_item(key, value).unwrap();
+
+            if continuous {
+                params
+                    .set_item("continuous_future_transitions", PyList::empty(py))
+                    .unwrap();
+            }
+            kwargs.set_item("params", &params).unwrap();
+            let target = if continuous {
+                BarType::from("ES.GLBX-1-MINUTE-BID-INTERNAL")
+                    .into_py_any(py)
+                    .unwrap()
+            } else if family == "bars" {
+                BarType::from(format!("{spread_id}-1-MINUTE-BID-INTERNAL").as_str())
+                    .into_py_any(py)
+                    .unwrap()
+            } else {
+                spread_id.into_py_any(py).unwrap()
+            };
+            let subscribe = format!("subscribe_{family}");
+
+            let error = actor
+                .bind(py)
+                .call_method(subscribe.as_str(), (&target,), Some(&kwargs))
+                .unwrap_err();
+
+            assert!(error.is_instance_of::<pyo3::exceptions::PyValueError>(py));
+            assert_eq!(error.value(py).to_string(), expected_error);
+            actor
+                .bind(py)
+                .call_method(format!("unsubscribe_{family}").as_str(), (&target,), None)
+                .unwrap();
+            assert!(saver.get_messages().is_empty());
+
+            params.set_item(key, py.None()).unwrap();
+            actor
+                .bind(py)
+                .call_method(subscribe.as_str(), (&target,), Some(&kwargs))
+                .unwrap();
+            assert_eq!(saver.get_messages().len(), 1);
         });
     }
 
@@ -4618,6 +4791,468 @@ class PreparedActor(DataActor):
     }
 
     #[rstest]
+    #[case::all(None, false)]
+    #[case::component_id(Some("Strategy-001"), false)]
+    #[case::strategy_id(Some("Strategy-001"), true)]
+    fn test_component_state_changed_subscription_dispatches_and_unsubscribes(
+        clock: Rc<RefCell<VirtualClock>>,
+        cache: Rc<RefCell<Cache>>,
+        trader_id: TraderId,
+        #[case] component_id: Option<&str>,
+        #[case] as_strategy_id: bool,
+    ) {
+        *get_message_bus().borrow_mut() = MessageBus::default();
+
+        pyo3::Python::initialize();
+
+        Python::attach(|py| {
+            let py_actor = create_tracking_python_actor(py).unwrap();
+
+            let mut rust_actor = PyDataActor::new(None);
+            rust_actor.set_python_instance(py_actor.bind(py)).unwrap();
+            rust_actor.register(trader_id, clock, cache).unwrap();
+            rust_actor.register_in_global_registries().unwrap();
+            PyDataActor::run(&rust_actor.component(), Lifecycle::Start).unwrap();
+
+            let filter = component_id.map(|id| {
+                if as_strategy_id {
+                    Py::new(py, StrategyId::from(id)).unwrap().into_any()
+                } else {
+                    Py::new(py, ComponentId::from(id)).unwrap().into_any()
+                }
+            });
+
+            let filter_bound = filter.as_ref().map(|obj| obj.bind(py));
+
+            rust_actor
+                .py_subscribe_component_state(filter_bound, Some(50))
+                .unwrap();
+
+            let topic = MessagingSwitchboard::component_state_changed_topic(ComponentId::from(
+                "Strategy-001",
+            ));
+            let subscriptions = get_message_bus().borrow_mut().matching_subscriptions(topic);
+            assert_eq!(subscriptions.len(), 1);
+            assert_eq!(subscriptions[0].priority, 50);
+            let unrelated = MessagingSwitchboard::component_state_changed_topic(ComponentId::from(
+                "Strategy-002",
+            ));
+            assert_eq!(
+                get_message_bus()
+                    .borrow_mut()
+                    .matching_subscriptions(unrelated)
+                    .len(),
+                usize::from(component_id.is_none())
+            );
+
+            let running = sample_component_state_changed(ComponentState::Running);
+            msgbus::publish_any(topic, &running);
+
+            let (received,) = py_actor
+                .call_method1(py, "last_call_args", ("on_component_state",))
+                .unwrap()
+                .extract::<(ComponentStateChanged,)>(py)
+                .unwrap();
+            assert_eq!(received, running);
+
+            rust_actor
+                .py_unsubscribe_component_state(filter_bound)
+                .unwrap();
+            let stopped = sample_component_state_changed(ComponentState::Stopped);
+            msgbus::publish_any(topic, &stopped);
+
+            assert_eq!(
+                python_method_call_count(&py_actor, py, "on_component_state"),
+                1
+            );
+        });
+    }
+
+    #[rstest]
+    fn test_set_python_instance_failure_preserves_component_type(
+        clock: Rc<RefCell<VirtualClock>>,
+        cache: Rc<RefCell<Cache>>,
+        trader_id: TraderId,
+    ) {
+        *get_message_bus().borrow_mut() = MessageBus::default();
+        let types: Rc<RefCell<Vec<Ustr>>> = Rc::new(RefCell::new(Vec::new()));
+        let sink = types.clone();
+        msgbus::subscribe_any(
+            MessagingSwitchboard::component_state_changed_pattern(None),
+            ShareableMessageHandler::from_typed(move |event: &ComponentStateChanged| {
+                sink.borrow_mut().push(event.component_type);
+            }),
+            None,
+        );
+
+        pyo3::Python::initialize();
+
+        Python::attach(|py| {
+            let py_actor = create_tracking_python_actor(py).unwrap();
+            let non_weakref = pyo3::types::PyInt::new(py, 42_i32).into_any();
+
+            let mut rust_actor = PyDataActor::new(None);
+            rust_actor.set_python_instance(py_actor.bind(py)).unwrap();
+            assert!(rust_actor.set_python_instance(&non_weakref).is_err());
+
+            rust_actor.register(trader_id, clock, cache).unwrap();
+            assert_eq!(*types.borrow(), vec![Ustr::from("TrackingActor")]);
+        });
+    }
+
+    #[rstest]
+    fn test_python_sync_on_component_state_detaches_and_preserves_target_reentry_guard(
+        clock: Rc<RefCell<VirtualClock>>,
+        cache: Rc<RefCell<Cache>>,
+        trader_id: TraderId,
+    ) {
+        *get_message_bus().borrow_mut() = MessageBus::default();
+
+        pyo3::Python::initialize();
+
+        Python::attach(|py| {
+            let code = c_str!(
+                r#"
+class SelfStoppingObserver:
+    def __init__(self, core):
+        self.core = core
+        self.logged = False
+        self.observed_actor_id = None
+        self.observed_state = None
+        self.saved = None
+        self.unsubscribed = False
+        self.stopped = False
+
+    def on_start(self): pass
+    def on_stop(self): pass
+    def on_resume(self): pass
+    def on_reset(self): pass
+    def on_dispose(self): pass
+    def on_degrade(self): pass
+    def on_fault(self): pass
+    def on_save(self): return {"ok": b"1"}
+
+    def on_component_state(self, event):
+        self.core.log.info(f"observed {event.component_id} {event.state}")
+        self.logged = True
+        self.observed_actor_id = str(self.core.actor_id)
+        self.observed_state = self.core.state()
+        self.saved = self.core.save()
+        self.core.unsubscribe_component_state()
+        self.unsubscribed = True
+        self.core.stop()
+        self.stopped = True
+"#
+            );
+
+            let module = PyModule::from_code(py, code, c_str!("obs.py"), c_str!("obs")).unwrap();
+
+            let rust_actor = PyDataActor::new(Some(DataActorConfig {
+                actor_id: Some(ActorId::new("PY-SYNC-OBS")),
+                ..Default::default()
+            }));
+
+            let rust_actor_py = Py::new(py, rust_actor).unwrap();
+            let py_obs = module
+                .getattr("SelfStoppingObserver")
+                .unwrap()
+                .call1((rust_actor_py.clone_ref(py),))
+                .unwrap();
+
+            {
+                let mut actor = rust_actor_py.borrow_mut(py);
+                actor.set_python_instance(&py_obs).unwrap();
+                actor
+                    .register(trader_id, clock.clone(), cache.clone())
+                    .unwrap();
+                actor.register_in_global_registries().unwrap();
+                PyDataActor::run(&actor.component(), Lifecycle::Start).unwrap();
+                actor.py_subscribe_component_state(None, None).unwrap();
+            }
+
+            let emitted: Rc<RefCell<Vec<(Ustr, ComponentState)>>> =
+                Rc::new(RefCell::new(Vec::new()));
+            let emitted_sink = emitted.clone();
+            msgbus::subscribe_any(
+                MessagingSwitchboard::component_state_changed_pattern(Some(ComponentId::from(
+                    "PY-SYNC-OBS",
+                ))),
+                ShareableMessageHandler::from_typed(move |ev: &ComponentStateChanged| {
+                    emitted_sink.borrow_mut().push((ev.component_id, ev.state));
+                }),
+                None,
+            );
+
+            let topic =
+                MessagingSwitchboard::component_state_changed_topic(ComponentId::from("PEER-001"));
+            let event = sample_component_state_changed(ComponentState::Running);
+            msgbus::publish_any(topic, &event);
+
+            assert!(py_obs.getattr("logged").unwrap().extract::<bool>().unwrap());
+            assert_eq!(
+                py_obs
+                    .getattr("observed_actor_id")
+                    .unwrap()
+                    .extract::<String>()
+                    .unwrap(),
+                "PY-SYNC-OBS"
+            );
+            assert_eq!(
+                py_obs
+                    .getattr("observed_state")
+                    .unwrap()
+                    .extract::<ComponentState>()
+                    .unwrap(),
+                ComponentState::Running
+            );
+            assert!(
+                py_obs
+                    .getattr("unsubscribed")
+                    .unwrap()
+                    .extract::<bool>()
+                    .unwrap()
+            );
+            assert!(
+                py_obs
+                    .getattr("stopped")
+                    .unwrap()
+                    .extract::<bool>()
+                    .unwrap()
+            );
+            assert_eq!(
+                *emitted.borrow(),
+                vec![
+                    (Ustr::from("PY-SYNC-OBS"), ComponentState::Stopping),
+                    (Ustr::from("PY-SYNC-OBS"), ComponentState::Stopped),
+                ]
+            );
+            assert_eq!(
+                rust_actor_py.borrow(py).py_state().unwrap(),
+                ComponentState::Stopped
+            );
+
+            // Direct synchronous peer facade stop while target publishes Resuming must reject reentry
+            let target_actor = PyDataActor::new(Some(DataActorConfig {
+                actor_id: Some(ActorId::new("PY-SYNC-TARGET")),
+                ..Default::default()
+            }));
+
+            let target_py = Py::new(py, target_actor).unwrap();
+            let py_target_obj = create_tracking_python_actor(py).unwrap();
+
+            {
+                let mut target = target_py.borrow_mut(py);
+                target.set_python_instance(py_target_obj.bind(py)).unwrap();
+                target.register(trader_id, clock, cache).unwrap();
+                target.register_in_global_registries().unwrap();
+                PyDataActor::run(&target.component(), Lifecycle::Start).unwrap();
+                PyDataActor::run(&target.component(), Lifecycle::Stop).unwrap();
+            }
+
+            let reentry_errors: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+            let reentry_sink = reentry_errors.clone();
+            let target_for_cb = target_py.clone_ref(py);
+            let direct_response_handler = crate::python::response::response_handler::<
+                PyDataActorInner,
+            >(Ustr::from("PY-SYNC-TARGET"), None);
+            let completed_request: Rc<RefCell<Vec<UUID4>>> = Rc::new(RefCell::new(Vec::new()));
+            let completed_sink = completed_request.clone();
+            let completion_cb =
+                crate::msgbus::TypedHandler::from(move |envelope: &DataResponseEnvelope| {
+                    completed_sink.borrow_mut().push(*envelope.correlation_id());
+                });
+
+            let pending_handler = crate::python::response::response_handler::<PyDataActorInner>(
+                Ustr::from("PY-SYNC-TARGET"),
+                Some(completion_cb),
+            );
+            let pending_request_id = target_py
+                .borrow(py)
+                .inner()
+                .unwrap()
+                .core
+                .request_data(
+                    DataType::new("SyncResume", None, None),
+                    ClientId::from("TEST"),
+                    None,
+                    None,
+                    None,
+                    None,
+                    pending_handler,
+                )
+                .unwrap();
+            assert!(
+                target_py
+                    .borrow(py)
+                    .inner()
+                    .unwrap()
+                    .core
+                    .is_pending_request(&pending_request_id)
+            );
+
+            msgbus::subscribe_any(
+                MessagingSwitchboard::component_state_changed_pattern(Some(ComponentId::from(
+                    "PY-SYNC-TARGET",
+                ))),
+                ShareableMessageHandler::from_typed(move |ev: &ComponentStateChanged| {
+                    if ev.state == ComponentState::Resuming {
+                        let synthetic = DataResponseEnvelope::terminal(UUID4::new(), None);
+                        direct_response_handler.handle(&synthetic);
+
+                        msgbus::send_response_envelope(&DataResponseEnvelope::terminal(
+                            pending_request_id,
+                            None,
+                        ));
+
+                        Python::attach(|py| {
+                            if let Err(e) = target_for_cb.call_method0(py, "stop") {
+                                reentry_sink.borrow_mut().push(e.to_string());
+                            }
+                        });
+                    }
+                }),
+                None,
+            );
+
+            target_py.call_method0(py, "resume").unwrap();
+            let reentry = reentry_errors.borrow();
+            assert_eq!(reentry.len(), 1);
+            assert!(reentry[0].contains("already borrowed"), "{}", reentry[0]);
+            assert_eq!(*completed_request.borrow(), vec![pending_request_id]);
+            assert!(
+                !target_py
+                    .borrow(py)
+                    .inner()
+                    .unwrap()
+                    .core
+                    .is_pending_request(&pending_request_id)
+            );
+
+            // Synchronous Python on_signal triggered from detached on_component_state must keep
+            // self.* facade access working (log, actor_id, state)
+            let sig_code = c_str!(
+                r#"
+class SignalReceiver:
+    def __init__(self, core):
+        self.core = core
+        self.seen = []
+
+    def on_start(self): pass
+    def on_stop(self): pass
+    def on_resume(self): pass
+    def on_reset(self): pass
+    def on_dispose(self): pass
+    def on_degrade(self): pass
+    def on_fault(self): pass
+
+    def on_signal(self, signal):
+        self.core.log.info(f"signal {signal.name}")
+        self.seen.append((signal.name, str(self.core.actor_id), self.core.state()))
+
+class SignalPublishingObserver:
+    def __init__(self, core):
+        self.core = core
+
+    def on_start(self): pass
+    def on_stop(self): pass
+    def on_resume(self): pass
+    def on_reset(self): pass
+    def on_dispose(self): pass
+    def on_degrade(self): pass
+    def on_fault(self): pass
+
+    def on_component_state(self, event):
+        self.core.publish_signal("from_state_cb", "ok")
+"#
+            );
+
+            let sig_mod =
+                PyModule::from_code(py, sig_code, c_str!("sig_cb.py"), c_str!("sig_cb")).unwrap();
+            let sig_clock = Rc::new(RefCell::new(VirtualClock::new()));
+            let sig_cache = Rc::new(RefCell::new(Cache::new(None, None)));
+
+            let receiver_py = Py::new(
+                py,
+                PyDataActor::new(Some(DataActorConfig {
+                    actor_id: Some(ActorId::new("PY-SYNC-SIG-RECV")),
+                    ..Default::default()
+                })),
+            )
+            .unwrap();
+
+            let py_recv = sig_mod
+                .getattr("SignalReceiver")
+                .unwrap()
+                .call1((receiver_py.clone_ref(py),))
+                .unwrap();
+
+            {
+                let mut recv = receiver_py.borrow_mut(py);
+                recv.set_python_instance(&py_recv).unwrap();
+                recv.register(trader_id, sig_clock.clone(), sig_cache.clone())
+                    .unwrap();
+                recv.register_in_global_registries().unwrap();
+                PyDataActor::run(&recv.component(), Lifecycle::Start).unwrap();
+            }
+
+            PyDataActor::py_subscribe_signal(receiver_py.bind(py), "from_state_cb", None).unwrap();
+
+            let pub_py = Py::new(
+                py,
+                PyDataActor::new(Some(DataActorConfig {
+                    actor_id: Some(ActorId::new("PY-SYNC-SIG-PUB")),
+                    ..Default::default()
+                })),
+            )
+            .unwrap();
+
+            let py_pub = sig_mod
+                .getattr("SignalPublishingObserver")
+                .unwrap()
+                .call1((pub_py.clone_ref(py),))
+                .unwrap();
+
+            {
+                let mut publisher = pub_py.borrow_mut(py);
+                publisher.set_python_instance(&py_pub).unwrap();
+                publisher.register(trader_id, sig_clock, sig_cache).unwrap();
+                publisher.register_in_global_registries().unwrap();
+                PyDataActor::run(&publisher.component(), Lifecycle::Start).unwrap();
+                publisher
+                    .py_subscribe_component_state(
+                        Some(&ComponentId::from("SIG-PEER").into_bound_py_any(py).unwrap()),
+                        None,
+                    )
+                    .unwrap();
+            }
+
+            let sig_event = ComponentStateChanged::new(
+                trader_id,
+                Ustr::from("SIG-PEER"),
+                Ustr::from("TestActor"),
+                ComponentState::Running,
+                IndexMap::new(),
+                UUID4::new(),
+                UnixNanos::from(1),
+                UnixNanos::from(1),
+            );
+
+            crate::component::publish_component_state_changed(&sig_event);
+
+            let seen: Vec<(String, String, ComponentState)> =
+                py_recv.getattr("seen").unwrap().extract().unwrap();
+            assert_eq!(
+                seen,
+                vec![(
+                    "from_state_cb".to_string(),
+                    "PY-SYNC-SIG-RECV".to_string(),
+                    ComponentState::Running,
+                )]
+            );
+        });
+    }
+
+    #[rstest]
     #[case(None)]
     #[case(Some(SystemChannel::ExecCommands))]
     fn test_queue_state_changed_subscription_dispatches_and_unsubscribes(
@@ -5241,6 +5876,19 @@ class CapturingActor:
             "1.0".to_string(),
             UnixNanos::default(),
             UnixNanos::default(),
+        )
+    }
+
+    fn sample_component_state_changed(state: ComponentState) -> ComponentStateChanged {
+        ComponentStateChanged::new(
+            TraderId::from("TRADER-001"),
+            Ustr::from("Strategy-001"),
+            Ustr::from("Strategy"),
+            state,
+            IndexMap::new(),
+            UUID4::from("00000000-0000-4000-8000-000000000001"),
+            UnixNanos::from(1_700_000_000_000_000_001),
+            UnixNanos::from(1_700_000_000_000_000_002),
         )
     }
 
@@ -6480,6 +7128,7 @@ class TrackingActor:
         "on_time_event",
         "on_data",
         "on_signal",
+        "on_component_state",
         "on_queue_state",
         "on_socket_state",
         "on_instrument",
@@ -7205,6 +7854,7 @@ class IndicatorEventActor:
     #[case("on_time_event")]
     #[case("on_data")]
     #[case("on_signal")]
+    #[case("on_component_state")]
     #[case("on_queue_state")]
     #[case("on_socket_state")]
     #[case("on_instrument")]
@@ -7243,6 +7893,10 @@ class IndicatorEventActor:
                     "on_signal" => {
                         let signal = sample_signal();
                         rust_actor.inner_mut().unwrap().on_signal(&signal)
+                    }
+                    "on_component_state" => {
+                        let event = sample_component_state_changed(ComponentState::Running);
+                        rust_actor.inner_mut().unwrap().on_component_state(&event)
                     }
                     "on_queue_state" => {
                         let event = sample_queue_state_changed(QueueState::Triggered);
@@ -7759,6 +8413,7 @@ class IndicatorEventActor:
     #[case("on_time_event")]
     #[case("on_data")]
     #[case("on_signal")]
+    #[case("on_component_state")]
     #[case("on_queue_state")]
     #[case("on_socket_state")]
     #[case("on_instrument")]
@@ -7794,6 +8449,11 @@ class IndicatorEventActor:
                 "on_time_event" => Some(sample_time_event().into_py_any(py).unwrap()),
                 "on_data" | "on_instrument" | "on_historical_data" => Some(py.None()),
                 "on_signal" => Some(sample_signal().into_py_any(py).unwrap()),
+                "on_component_state" => Some(
+                    sample_component_state_changed(ComponentState::Running)
+                        .into_py_any(py)
+                        .unwrap(),
+                ),
                 "on_queue_state" => Some(
                     sample_queue_state_changed(QueueState::Triggered)
                         .into_py_any(py)
@@ -8756,6 +9416,10 @@ setattr(RecordingActor, hook, record)
     #[case::signal("on_signal", "Signal", |id| {
         deliver(id, &sample_signal(), PyDataActorInner::handle_signal)
     })]
+    #[case::component_state("on_component_state", "ComponentStateChanged", |id| {
+        let event = sample_component_state_changed(ComponentState::Running);
+        deliver(id, &event, PyDataActorInner::handle_component_state)
+    })]
     #[case::queue_state("on_queue_state", "QueueStateChanged", |id| {
         let event = sample_queue_state_changed(QueueState::Triggered);
         deliver(id, &event, PyDataActorInner::handle_queue_state)
@@ -9607,6 +10271,7 @@ class OwnerIndicator:
                     None,
                     UUID4::new(),
                     UnixNanos::default(),
+                    None,
                     None,
                 ))
             } else {

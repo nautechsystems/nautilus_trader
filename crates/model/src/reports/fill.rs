@@ -68,7 +68,11 @@ pub struct FillReport {
     /// The position ID (assigned by the venue).
     pub venue_position_id: Option<PositionId>,
     /// Whether the venue settled the account's entire position in the instrument.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(
+        default,
+        deserialize_with = "crate::reports::deserialize_null_as_default",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
     pub is_settlement: bool,
 }
 
@@ -269,6 +273,27 @@ mod tests {
         let json = serde_json::to_string(&original).unwrap();
         let deserialized: FillReport = serde_json::from_str(&json).unwrap();
         assert_eq!(original, deserialized);
+    }
+
+    #[rstest]
+    #[case::missing(None, false)]
+    #[case::null(Some(serde_json::Value::Null), false)]
+    #[case::settlement(Some(serde_json::Value::Bool(true)), true)]
+    fn test_deserialize_is_settlement(
+        #[case] value: Option<serde_json::Value>,
+        #[case] expected: bool,
+    ) {
+        let mut json = serde_json::to_value(test_fill_report()).unwrap();
+        let object = json.as_object_mut().unwrap();
+        object.remove("is_settlement");
+
+        if let Some(value) = value {
+            object.insert("is_settlement".to_string(), value);
+        }
+
+        let deserialized: FillReport = serde_json::from_value(json).unwrap();
+
+        assert_eq!(deserialized.is_settlement, expected);
     }
 
     #[rstest]

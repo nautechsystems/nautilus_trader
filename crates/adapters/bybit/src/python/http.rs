@@ -847,17 +847,23 @@ impl BybitHttpClient {
         })
     }
 
-    /// Cancel all orders for an instrument.
+    /// Cancels all orders for an instrument.
     ///
-    /// Returns available order history after Bybit accepts the request. The reports may omit
-    /// recent cancellations. Use `query_order` to confirm an order's status.
+    /// For Spot, the client requests cancellation of waiting stops first and active orders
+    /// second. Both requests and the history lookup share the HTTP timeout. The first request
+    /// can use up to half the remaining time.
+    ///
+    /// Returns available order history after Bybit accepts the cancel requests. The reports
+    /// may omit recent cancellations. Use `query_order` to confirm an
+    /// order's status.
     ///
     /// # Errors
     ///
     /// Returns an error if:
-    /// - Credentials are missing.
-    /// - The request fails.
-    /// - The API returns an error.
+    /// - Credentials are missing, the instrument is not in the cache, or its symbol is invalid.
+    /// - A cancel request fails, even if the other Spot request succeeds.
+    /// - The shared Spot timeout expires.
+    /// - The history lookup or report parsing fails after Bybit accepts the cancel requests.
     #[pyo3(name = "cancel_all_orders")]
     fn py_cancel_all_orders<'py>(
         &self,
@@ -924,14 +930,14 @@ impl BybitHttpClient {
         })
     }
 
-    /// Request recent trade tick history for a given symbol.
+    /// Requests a sample of recent public trades for a symbol.
     ///
-    /// Returns the most recent public trades from Bybit's `/v5/market/recent-trade` endpoint.
-    /// This endpoint only provides recent trades (up to 1000 most recent), typically covering
-    /// only the last few minutes for active markets.
+    /// Returns trades in ascending `ts_init` order. Trades with the same timestamp keep
+    /// their order in the venue response.
     ///
-    /// **Note**: For historical trade data with time ranges, use the klines endpoint instead.
-    /// The Bybit public API does not support fetching historical trades by time range.
+    /// Bybit selects trades by recency and caps samples at 60 trades for Spot and 1,000
+    /// for other products. The kline endpoint accepts time ranges and returns aggregated
+    /// candles for Spot, Linear, and Inverse.
     ///
     /// # Errors
     ///
@@ -1013,12 +1019,16 @@ impl BybitHttpClient {
         })
     }
 
-    /// Request an orderbook snapshot for a given symbol.
+    /// Requests an order book snapshot for an instrument.
     ///
-    /// Bybit limits the amount of levels (depth) for each product type to:
-    /// - Spot: `1..=200` (default: `1`)
-    /// - Linear & Inverse: `1..=500` (default: `25`)
-    /// - Options: `1..=25` (default: `1`)
+    /// `limit` sets the maximum number of price levels per side. The adapter clamps
+    /// values above the product maximum. Bybit uses the default when `limit` is omitted.
+    ///
+    /// | Product            | Accepted range | Default |
+    /// | ------------------ | -------------- | ------- |
+    /// | Spot               | `[1, 1000]`    | `1`     |
+    /// | Linear and inverse | `[1, 1000]`    | `25`    |
+    /// | Options            | `[1, 25]`      | `1`     |
     ///
     /// # Errors
     ///
@@ -1029,7 +1039,7 @@ impl BybitHttpClient {
     ///
     /// # References
     ///
-    /// <https://bybit-exchange.github.io/docs/v5/market/orderbook>
+    /// [Bybit Get Orderbook request parameters](https://bybit-exchange.github.io/docs/v5/market/orderbook#request-parameters)
     #[pyo3(name = "request_orderbook_snapshot")]
     #[pyo3(signature = (product_type, instrument_id, limit=None))]
     fn py_request_orderbook_snapshot<'py>(
@@ -1051,11 +1061,12 @@ impl BybitHttpClient {
         })
     }
 
-    /// Request bar/kline history for a given symbol.
+    /// Requests historical trade bars from Bybit klines for an instrument.
     ///
     /// # Errors
     ///
     /// Returns an error if:
+    /// - `bar_type` specifies a price type other than `LAST`.
     /// - The instrument is not found in cache.
     /// - The request fails.
     /// - Parsing fails.

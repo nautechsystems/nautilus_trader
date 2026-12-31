@@ -32,7 +32,7 @@ for cases where a docs example is missing or stale.
 
 | Surface             | Parser functions                                                                                                                                                                                                   | Primary source                                                                                         |
 | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------ |
-| Futures HTTP        | HTTP model and response fixtures under `src/futures/http`.                                                                                                                                                         | Official Binance Futures REST docs for each endpoint we cover.                                         |
+| Futures HTTP        | HTTP models under `src/futures/http` and response fixtures under `test_data/futures/http_json`.                                                                                                                    | Official Binance Futures REST docs for each endpoint we cover.                                         |
 | Market data streams | `parse_agg_trade`, `parse_trade`, `parse_book_ticker`, `parse_depth_update`, `parse_mark_price`, `parse_kline`, `extract_symbol`, `extract_event_type`                                                             | USD-M Futures market stream docs for aggregate trade, book ticker, diff depth, mark price, and klines. |
 | User data streams   | `parse_futures_order_update_to_order_status`, `parse_futures_order_update_to_fill`, `parse_futures_algo_update_to_order_status`, `parse_futures_account_update`, `decode_order_client_id`, `decode_algo_client_id` | USD-M Futures user-data docs for balance and position updates, order updates, and algo order updates.  |
 
@@ -132,6 +132,12 @@ for cases where a docs example is missing or stale.
   with matching order IDs and fills between creation and update times.
 - The fixture `futures/http_json/algo_order_response.json` uses distinct creation
   and update times to test acceptance timestamps.
+- The funding rate history fixtures are public Testnet responses captured on 2026-12-27 UTC
+  with `limit=5`. Each date bound is at 00:00 UTC.
+  - `futures/http_json/funding_rate_usdm.json` uses `GET /fapi/v1/fundingRate` for `BTCUSDT`
+    from 2026-12-20 to 2026-12-27.
+  - `futures/http_json/funding_rate_coinm.json` uses `GET /dapi/v1/fundingRate` for `BTCUSD_PERP`
+    from 2026-06-16 to 2026-06-20.
 - The fixtures `spot/user_data_sbe/list_status_executing.sbe` and
   `spot/user_data_sbe/list_status_rejected.sbe` contain synthetic template-606 payloads
   with distinct child identities and microsecond timestamps, encoded from the

@@ -40,6 +40,7 @@ fn test_python_proxy_url_validation(
     Python::attach(|py| {
         let kwargs = PyDict::new(py);
         kwargs.set_item("proxy_url", value).unwrap();
+
         let class = if execution {
             kwargs
                 .set_item("account_id", AccountId::from("LIGHTER-123"))

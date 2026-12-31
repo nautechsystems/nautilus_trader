@@ -18,10 +18,11 @@
 use std::{
     cell::RefCell,
     collections::HashMap,
+    future::Future,
     net::SocketAddr,
     rc::Rc,
     sync::{
-        Arc,
+        Arc, Once,
         atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -33,7 +34,7 @@ use axum::{
         Query, Request, State,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
-    http::{HeaderMap, Method, StatusCode},
+    http::{HeaderMap, Method, StatusCode, Uri},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{delete, get, post},
@@ -46,20 +47,26 @@ use nautilus_binance::{
             BINANCE_UNEXPECTED_RESPONSE_CODE, BINANCE_VENUE,
         },
         encoder::encode_broker_id,
-        enums::{BinanceEnvironment, BinanceProductType},
-        parse::parse_usdm_instrument,
+        enums::{BinanceEnvironment, BinanceMarginType, BinanceProductType},
+        parse::{parse_coinm_instrument, parse_usdm_instrument},
+        symbol::format_binance_symbol,
     },
     config::{BinanceExecutionClientConfig, BinanceInstrumentProviderConfig},
+    factories::BinanceExecutionClientFactory,
     futures::{
         execution::{BINANCE_VENUE_ORDER_ID_IS_ALGO_ID_PARAM, BinanceFuturesExecutionClient},
-        http::{client::BinanceRawFuturesHttpClient, models::BinanceFuturesUsdExchangeInfo},
+        http::{
+            client::BinanceRawFuturesHttpClient,
+            models::{BinanceFuturesCoinExchangeInfo, BinanceFuturesUsdExchangeInfo},
+        },
     },
 };
 use nautilus_common::{
     cache::Cache,
-    clients::ExecutionClient,
+    clients::{ExecutionClient, ExecutionReportTask},
     clock::VirtualClock,
     enums::LogLevel,
+    factories::ExecutionClientFactory,
     live::{
         get_runtime,
         runner::{replace_system_event_sender, set_exec_event_sender},
@@ -79,7 +86,7 @@ use nautilus_core::{DurationNanos, Params, UnixNanos, time::get_atomic_clock_rea
 use nautilus_execution::engine::ExecutionEngine;
 use nautilus_live::{
     ExecutionClientCore, SocketReconnectRegistry, SocketReconnectRequestOutcome,
-    manager::{ExecutionManager, ExecutionManagerConfig},
+    manager::{ExecutionManager, ExecutionManagerConfig, PositionFillReportPreparation},
 };
 use nautilus_model::{
     accounts::{AccountAny, MarginAccount},
@@ -90,7 +97,8 @@ use nautilus_model::{
     events::{
         AccountState, OrderAccepted, OrderCanceled, OrderEventAny, OrderFilled, OrderUpdated,
         order::spec::{
-            OrderFilledSpec, OrderPendingCancelSpec, OrderPendingUpdateSpec, OrderRejectedSpec,
+            OrderCancelRejectedSpec, OrderFilledSpec, OrderPendingCancelSpec,
+            OrderPendingUpdateSpec, OrderRejectedSpec, OrderUpdatedSpec,
         },
     },
     identifiers::{
@@ -112,6 +120,7 @@ use rstest::rstest;
 use rust_decimal_macros::dec;
 use serde_json::json;
 
+use self::CommandResponse::{AmbiguousFailure, DelayedSuccess, Success};
 use crate::{execution_reconciliation, run_report_task};
 
 const SEED_CLIENT_ORDER_ID: &str = "completed-seed";
@@ -161,6 +170,7 @@ enum CommandResponse {
     AmbiguousFailure,
     TransportFailure,
     DelayedSuccess,
+    SuccessAfter(Duration),
     Throttled { status: u16 },
     BatchPerOrderReject { code: i64, msg: &'static str },
     VenueReject { code: i64, msg: &'static str },
@@ -169,10 +179,20 @@ enum CommandResponse {
 #[derive(Clone, Copy)]
 struct CommandResponses {
     submit: CommandResponse,
+    completed_qty: &'static str,
+    trade_qty: Option<&'static str>,
+    algo_quantity: Option<&'static str>,
+    omit_algo_position_side: bool,
+    algo_side: Option<&'static str>,
+    algo_executed_qty: Option<&'static str>,
     actual_order_query: CommandResponse,
     actual_order_status: &'static str,
+    actual_order_orig_qty: Option<&'static str>,
+    actual_order_reduce_only: bool,
     actual_order_client_id: Option<&'static str>,
     algo_order_query: bool,
+    algo_order_response: CommandResponse,
+    algo_order_after_regular: bool,
     algo_order_status: Option<&'static str>,
     invalid_actual_order: bool,
     cancel: CommandResponse,
@@ -186,10 +206,20 @@ impl Default for CommandResponses {
     fn default() -> Self {
         Self {
             submit: CommandResponse::Success,
+            completed_qty: "0.001",
+            trade_qty: None,
+            algo_quantity: None,
+            omit_algo_position_side: false,
+            algo_side: None,
+            algo_executed_qty: None,
             actual_order_query: CommandResponse::Success,
             actual_order_status: "FILLED",
+            actual_order_orig_qty: None,
+            actual_order_reduce_only: false,
             actual_order_client_id: None,
             algo_order_query: false,
+            algo_order_response: CommandResponse::Success,
+            algo_order_after_regular: false,
             algo_order_status: None,
             invalid_actual_order: false,
             cancel: CommandResponse::Success,
@@ -222,6 +252,7 @@ type CapturedWsTradingMessages = Arc<parking_lot::Mutex<Vec<serde_json::Value>>>
 
 #[derive(Clone, Copy, Debug)]
 enum ReportFixtureMode {
+    Closing,
     Completed,
     CompletedAlgo,
     CompletedAlgoMissingChild,
@@ -483,6 +514,7 @@ fn create_exec_test_router_with_command_responses(state: CommandResponseState) -
             delete(|| async { json_response(&json!({"code": 200, "msg": "success"})) }),
         )
         .route("/fapi/v1/allOrders", get(handle_all_orders_query))
+        .route("/dapi/v1/allOrders", get(handle_all_orders_query))
         .route("/fapi/v1/allAlgoOrders", get(handle_all_algo_orders_query))
         .route(
             "/fapi/v1/userTrades",
@@ -571,9 +603,10 @@ async fn handle_position_risk_query(
             positions[0]["positionSide"] = json!(if state.hedge_mode { "LONG" } else { "BOTH" });
             json_response(&positions)
         }
-        ReportFixtureMode::Empty | ReportFixtureMode::FillsOnly | ReportFixtureMode::Gtd => {
-            json_response(&json!([]))
-        }
+        ReportFixtureMode::Closing
+        | ReportFixtureMode::Empty
+        | ReportFixtureMode::FillsOnly
+        | ReportFixtureMode::Gtd => json_response(&json!([])),
         ReportFixtureMode::ClosePosition
         | ReportFixtureMode::HedgePositions
         | ReportFixtureMode::HedgePositionsWithFills
@@ -650,8 +683,10 @@ async fn handle_open_orders_query(
         return unauthorized_response();
     }
     record_query(&state, "openOrders", query);
+
     match state.report_fixture_mode {
-        ReportFixtureMode::Completed
+        ReportFixtureMode::Closing
+        | ReportFixtureMode::Completed
         | ReportFixtureMode::CompletedAlgo
         | ReportFixtureMode::CompletedAlgoMissingChild => json_response(&json!([])),
         ReportFixtureMode::ClosePosition
@@ -694,8 +729,10 @@ async fn handle_open_algo_orders_query(
         return unauthorized_response();
     }
     record_query(&state, "openAlgoOrders", query);
+
     match state.report_fixture_mode {
-        ReportFixtureMode::Completed
+        ReportFixtureMode::Closing
+        | ReportFixtureMode::Completed
         | ReportFixtureMode::CompletedAlgo
         | ReportFixtureMode::CompletedAlgoMissingChild => json_response(&json!([])),
         ReportFixtureMode::Empty
@@ -804,22 +841,73 @@ async fn handle_algo_order_query(
         return json_response(&order);
     }
 
-    if matches!(state.report_fixture_mode, ReportFixtureMode::DirectAlgo) {
-        let mut orders = load_fixture("open_algo_orders.json");
-        orders[0]["actualOrderId"] = json!(22_542_179_i64.to_string());
-        orders[0]["actualQty"] = json!("0.001");
-        orders[0]["actualPrice"] = json!("50000.00");
-        orders[0]["algoStatus"] = json!("FINISHED");
+    let mut orders = match state.report_fixture_mode {
+        ReportFixtureMode::Completed => {
+            let mut orders = load_fixture("open_algo_orders.json");
+            orders[0]["algoId"] = completed_order(&state)["orderId"].clone();
+            return json_response(&orders[0]);
+        }
+        ReportFixtureMode::DirectAlgo => load_fixture("open_algo_orders.json"),
+        _ => {
+            return command_response(
+                CommandResponse::VenueReject {
+                    code: -2013,
+                    msg: "Order does not exist.",
+                },
+                &json!({}),
+            );
+        }
+    };
+
+    if query
+        .get("clientAlgoId")
+        .is_some_and(|id| id.ends_with("dormant-stop"))
+    {
+        orders[0]["algoId"] = json!(123_456_781);
+        orders[0]["clientAlgoId"] = json!("dormant-stop");
         return json_response(&orders[0]);
     }
 
-    command_response(
-        CommandResponse::VenueReject {
-            code: -2013,
-            msg: "Order does not exist.",
-        },
-        &json!({}),
-    )
+    if state.responses.algo_order_status == Some("FINISHED") {
+        orders[0]["actualOrderId"] = json!("22542179");
+        orders[0]["actualQty"] = json!(state.responses.algo_executed_qty);
+    }
+
+    if let Some(status) = state.responses.algo_order_status
+        && status != "TRIGGERED"
+    {
+        if state.responses.algo_order_after_regular {
+            wait_for_query(state.captured_queries.as_ref().unwrap(), "order").await;
+        }
+
+        orders[0]["algoStatus"] = json!(status);
+        return command_response(state.responses.algo_order_response, &orders[0]);
+    }
+
+    if let Some(quantity) = state.responses.algo_quantity {
+        orders[0]["quantity"] = json!(quantity);
+        orders[0]["reduceOnly"] = json!(true);
+    } else if orders[0]["quantity"] != state.responses.completed_qty {
+        orders[0]["closePosition"] = json!(true);
+        orders[0]["quantity"] = json!("0");
+    }
+
+    orders[0]["actualOrderId"] = json!(22_542_179_i64.to_string());
+
+    if let Some(side) = state.responses.algo_side {
+        orders[0]["side"] = json!(side);
+    }
+
+    if state.responses.omit_algo_position_side {
+        orders[0].as_object_mut().unwrap().remove("positionSide");
+    } else {
+        orders[0]["positionSide"] = json!(if state.hedge_mode { "SHORT" } else { "BOTH" });
+    }
+
+    orders[0]["actualQty"] = json!(state.responses.completed_qty);
+    orders[0]["actualPrice"] = json!("50000.00");
+    orders[0]["algoStatus"] = json!(state.responses.algo_order_status.unwrap_or("FINISHED"));
+    json_response(&orders[0])
 }
 
 async fn handle_algo_order_cancel(
@@ -907,7 +995,8 @@ async fn handle_all_algo_orders_query(
     };
 
     match state.report_fixture_mode {
-        ReportFixtureMode::Completed
+        ReportFixtureMode::Closing
+        | ReportFixtureMode::Completed
         | ReportFixtureMode::CompletedAlgo
         | ReportFixtureMode::CompletedAlgoMissingChild => json_response(&json!([])),
         ReportFixtureMode::Delivery
@@ -971,34 +1060,40 @@ async fn handle_all_orders_query(
             | ReportFixtureMode::CompletedAlgo
             | ReportFixtureMode::CompletedAlgoMissingChild
     ) {
-        let mut order = load_fixture("order_response.json");
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as i64
-            - 30_000;
-        order["orderId"] = json!(8_886_774);
-        order["clientOrderId"] = json!(encode_broker_id(
-            &ClientOrderId::from(SEED_CLIENT_ORDER_ID),
-            BINANCE_NAUTILUS_FUTURES_BROKER_ID
-        ));
-
-        if matches!(state.report_fixture_mode, ReportFixtureMode::CompletedAlgo) {
-            order["clientOrderId"] = json!("venue-trigger-child");
-            order["type"] = json!("MARKET");
-            order["origType"] = json!("MARKET");
-        }
-
-        order["positionSide"] = json!(if state.hedge_mode { "LONG" } else { "BOTH" });
-        order["status"] = json!("FILLED");
-        order["executedQty"] = json!("0.001");
-        order["avgPrice"] = json!("50000.00");
-        order["time"] = json!(now);
-        order["updateTime"] = json!(now);
+        let order = completed_order(&state);
         return json_response(&json!([order]));
     }
 
     json_response(&json!([]))
+}
+
+fn completed_order(state: &CommandResponseState) -> serde_json::Value {
+    let mut order = load_fixture("order_response.json");
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+        - 30_000;
+    order["orderId"] = json!(8_886_774);
+    order["clientOrderId"] = json!(encode_broker_id(
+        &ClientOrderId::from(SEED_CLIENT_ORDER_ID),
+        BINANCE_NAUTILUS_FUTURES_BROKER_ID
+    ));
+
+    if matches!(state.report_fixture_mode, ReportFixtureMode::CompletedAlgo) {
+        order["clientOrderId"] = json!("venue-trigger-child");
+        order["type"] = json!("MARKET");
+        order["origType"] = json!("MARKET");
+    }
+
+    order["positionSide"] = json!(if state.hedge_mode { "LONG" } else { "BOTH" });
+    order["status"] = json!("FILLED");
+    order["origQty"] = json!(state.responses.completed_qty);
+    order["executedQty"] = json!(state.responses.completed_qty);
+    order["avgPrice"] = json!("50000.00");
+    order["time"] = json!(now);
+    order["updateTime"] = json!(now);
+    order
 }
 
 async fn handle_user_trades_query(
@@ -1013,9 +1108,15 @@ async fn handle_user_trades_query(
     let from_id = query
         .get("fromId")
         .and_then(|value| value.parse::<i64>().ok());
+    let coinm = query
+        .get("symbol")
+        .is_some_and(|symbol| symbol.starts_with("BTCUSD_"));
+    let child = query.get("orderId").map(String::as_str) == Some("22542179");
     record_query(&state, "userTrades", query);
+
     match state.report_fixture_mode {
-        ReportFixtureMode::Completed
+        ReportFixtureMode::Closing
+        | ReportFixtureMode::Completed
         | ReportFixtureMode::CompletedAlgo
         | ReportFixtureMode::CompletedAlgoMissingChild => {
             let mut trade = load_fixture("user_trade.json");
@@ -1023,6 +1124,24 @@ async fn handle_user_trades_query(
             trade["price"] = json!("50000.00");
             trade["quoteQty"] = json!("50.00");
             trade["time"] = json!(trade_time);
+
+            if matches!(state.report_fixture_mode, ReportFixtureMode::Closing) {
+                if coinm {
+                    trade["symbol"] = json!("BTCUSD_260925");
+                    trade["qty"] = json!("1");
+                    trade["commission"] = json!("0.000001");
+                    trade["commissionAsset"] = json!("BTC");
+                }
+
+                let mut close = trade.clone();
+                close["id"] = json!(12_345_679);
+                close["orderId"] = json!(8_886_775);
+                close["side"] = json!("SELL");
+                close["buyer"] = json!(false);
+                close["commission"] = json!(if coinm { "0.000002" } else { "0.02" });
+                return json_response(&json!([trade, close]));
+            }
+
             json_response(&json!([trade]))
         }
         ReportFixtureMode::ClosePosition
@@ -1039,6 +1158,7 @@ async fn handle_user_trades_query(
                 ReportFixtureMode::HedgePositionsWithPartialFills
             );
             let mut long = load_fixture("user_trade.json");
+            long["symbol"] = json!(if coinm { "BTCUSD_260925" } else { "BTCUSDT" });
             long["price"] = json!("50000.0");
             long["qty"] = json!(if partial { "0.001" } else { "0.005" });
             long["quoteQty"] = json!(if partial { "50.0" } else { "250.0" });
@@ -1063,6 +1183,18 @@ async fn handle_user_trades_query(
         | ReportFixtureMode::MismatchedAlgoId
         | ReportFixtureMode::DirectAlgo => {
             let mut trade = load_fixture("user_trade.json");
+            if child || matches!(state.report_fixture_mode, ReportFixtureMode::DirectAlgo) {
+                trade["orderId"] = json!(22_542_179);
+                trade["qty"] = json!(
+                    state
+                        .responses
+                        .trade_qty
+                        .unwrap_or(state.responses.completed_qty)
+                );
+                trade["positionSide"] = json!(if state.hedge_mode { "SHORT" } else { "BOTH" });
+                trade["price"] = json!("50000.00");
+            }
+
             trade["time"] = json!(trade_time);
             json_response(&json!([trade]))
         }
@@ -1160,28 +1292,73 @@ async fn handle_order_query(
     if !has_auth_headers(&headers) {
         return unauthorized_response();
     }
-    let is_actual_order = query.get("orderId").map(String::as_str) == Some("22542179");
+
+    let is_actual_order = query.get("orderId").map(String::as_str) == Some("22542179")
+        || (state.responses.actual_order_client_id == Some("test-algo-order-1")
+            && query
+                .get("origClientOrderId")
+                .is_some_and(|id| id.ends_with("test-algo-order-1")));
     let coinm = query
         .get("symbol")
         .is_some_and(|symbol| symbol.starts_with("BTCUSD_"));
     record_query(&state, "order", query);
     state.request_count.fetch_add(1, Ordering::Relaxed);
 
+    if matches!(state.report_fixture_mode, ReportFixtureMode::Completed) {
+        return json_response(&completed_order(&state));
+    }
+
+    if matches!(state.report_fixture_mode, ReportFixtureMode::Closing) {
+        let mut order = load_fixture("order_response.json");
+        if coinm {
+            order["symbol"] = json!("BTCUSD_260925");
+            order["origQty"] = json!("1");
+        }
+
+        order["orderId"] = json!(8_886_775);
+        order["clientOrderId"] = json!(encode_broker_id(
+            &ClientOrderId::from("close-order"),
+            BINANCE_NAUTILUS_FUTURES_BROKER_ID,
+        ));
+        order["side"] = json!("SELL");
+        order["positionSide"] = json!("BOTH");
+        order["reduceOnly"] = json!(true);
+        order["status"] = json!(state.responses.actual_order_status);
+
+        order["executedQty"] = json!(state.responses.completed_qty);
+
+        return command_response(state.responses.actual_order_query, &order);
+    }
+
     if is_actual_order {
         let mut order = load_fixture("order_response.json");
         order["orderId"] = json!(22_542_179_i64);
+        order["positionSide"] = json!(if state.hedge_mode { "SHORT" } else { "BOTH" });
         order["status"] = json!(state.responses.actual_order_status);
+        order["reduceOnly"] = json!(state.responses.actual_order_reduce_only);
+
         if let Some(client_order_id) = state.responses.actual_order_client_id {
             order["clientOrderId"] = json!(client_order_id);
         }
 
         if coinm {
+            order["symbol"] = json!("BTCUSD_260925");
             order["origQty"] = json!("1");
+        } else {
+            order["origQty"] = json!(
+                state
+                    .responses
+                    .actual_order_orig_qty
+                    .unwrap_or(state.responses.completed_qty)
+            );
         }
 
         order["executedQty"] = json!(match (state.responses.actual_order_status, coinm) {
             ("FILLED", true) => "1",
-            ("FILLED", false) => "0.001",
+            ("FILLED", false) => state.responses.completed_qty,
+            ("CANCELED" | "EXPIRED" | "PARTIALLY_FILLED", false)
+                if state.responses.actual_order_orig_qty.is_some() =>
+                state.responses.completed_qty,
             _ => "0",
         });
         order["avgPrice"] = json!(if state.responses.invalid_actual_order {
@@ -1287,12 +1464,16 @@ fn command_response(response: CommandResponse, success: &serde_json::Value) -> R
                 Err::<axum::body::Bytes, _>(std::io::Error::other("injected connection EOF"))
             }),
         )),
-        CommandResponse::DelayedSuccess => {
+        CommandResponse::DelayedSuccess => command_response(
+            CommandResponse::SuccessAfter(Duration::from_secs(3)),
+            success,
+        ),
+        CommandResponse::SuccessAfter(delay) => {
             let body = serde_json::to_vec(success).unwrap();
             (
                 [("content-type", "application/json")],
                 axum::body::Body::from_stream(futures_util::stream::once(async move {
-                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    tokio::time::sleep(delay).await;
                     Ok::<_, std::io::Error>(axum::body::Bytes::from(body))
                 })),
             )
@@ -1386,44 +1567,44 @@ async fn start_exec_test_server() -> SocketAddr {
     addr
 }
 
-async fn start_exec_test_server_with_leverage_reject() -> SocketAddr {
-    // Only the leverage route rejects; the rest mirror the base server.
-    let router = create_exec_test_router().route(
-        "/fapi/v1/leverage",
-        post(|headers: HeaderMap| async move {
+async fn start_exec_test_server_with_settings_reject(
+    leverage_message: &'static str,
+) -> (SocketAddr, Arc<Mutex<Vec<Uri>>>) {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let captured = requests.clone();
+
+    let reject = |code, msg| {
+        post(move |headers: HeaderMap| async move {
             if !has_auth_headers(&headers) {
                 return unauthorized_response();
             }
-            (
-                StatusCode::BAD_REQUEST,
-                [("content-type", "application/json")],
-                json!({"code": -4028, "msg": "Leverage 75 is not valid"}).to_string(),
+
+            command_response(
+                CommandResponse::VenueReject { code, msg },
+                &serde_json::Value::Null,
             )
-                .into_response()
-        }),
-    );
+        })
+    };
+
+    let leverage = reject(-4028, leverage_message);
+    let margin_type = reject(-4046, "No need to change margin type");
+
+    let router = create_exec_test_router()
+        .route("/fapi/v1/leverage", leverage.clone())
+        .route("/dapi/v1/leverage", leverage)
+        .route("/fapi/v1/marginType", margin_type.clone())
+        .route("/dapi/v1/marginType", margin_type)
+        .layer(middleware::from_fn(move |request: Request, next: Next| {
+            captured.lock().push(request.uri().clone());
+            next.run(request)
+        }));
+
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
 
-    tokio::spawn(async move {
-        axum::serve(listener, router.into_make_service())
-            .await
-            .unwrap();
-    });
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
 
-    let health_url = format!("http://{addr}/fapi/v1/ping");
-    let http_client = HttpClient::builder().build().unwrap();
-    wait_until_async(
-        || {
-            let url = health_url.clone();
-            let client = http_client.clone();
-            async move { client.get(url, None, None, Some(1), None).await.is_ok() }
-        },
-        Duration::from_secs(5),
-    )
-    .await;
-
-    addr
+    (addr, requests)
 }
 
 async fn start_exec_test_server_with_command_responses(
@@ -1999,6 +2180,38 @@ fn create_test_execution_client_with_config(
     (client, rx, cache)
 }
 
+fn create_test_execution_client_from_config(
+    config: &BinanceExecutionClientConfig,
+    cache: Rc<RefCell<Cache>>,
+    use_factory: bool,
+) -> anyhow::Result<Box<dyn ExecutionClient>> {
+    let trader_id = test_trader_id();
+
+    if use_factory {
+        return BinanceExecutionClientFactory::new().create(
+            trader_id,
+            "BINANCE",
+            config,
+            cache.into(),
+            Rc::new(RefCell::new(VirtualClock::new())),
+        );
+    }
+
+    let core = ExecutionClientCore::new(
+        trader_id,
+        *BINANCE_CLIENT_ID,
+        *BINANCE_VENUE,
+        OmsType::Netting,
+        config.account_id,
+        AccountType::Margin,
+        None,
+        cache,
+    );
+
+    let client = BinanceFuturesExecutionClient::new(core, config.clone())?;
+    Ok(Box::new(client))
+}
+
 fn add_test_account_to_cache(cache: &Rc<RefCell<Cache>>, account_id: AccountId) {
     let account_state = AccountState::new(
         account_id,
@@ -2028,6 +2241,51 @@ fn add_test_instrument_to_cache(cache: &Rc<RefCell<Cache>>) {
         parse_usdm_instrument(symbol, UnixNanos::default(), UnixNanos::default()).unwrap();
 
     cache.borrow_mut().add_instrument(instrument).unwrap();
+}
+
+fn add_recovery_stop_to_cache(
+    cache: &Rc<RefCell<Cache>>,
+    client_order_id: ClientOrderId,
+    initial_id: Option<VenueOrderId>,
+    short_qty: Option<Quantity>,
+) {
+    let close_position = short_qty.is_some();
+    let order =
+        add_stop_market_order_to_cache(cache, client_order_id, OrderSide::Buy, close_position);
+    let account_id = AccountId::from("BINANCE-001");
+    let event = match initial_id {
+        Some(id) => TestOrderEventStubs::accepted(&order, account_id, id),
+        None => TestOrderEventStubs::submitted(&order, account_id),
+    };
+
+    cache.borrow_mut().update_order(&event).unwrap();
+
+    let Some(quantity) = short_qty else {
+        return;
+    };
+
+    let instrument_id = test_instrument_id();
+    let instrument = cache.borrow().instrument(&instrument_id).unwrap().clone();
+    let strategy_id = test_strategy_id();
+    let opening_fill = OrderFilledSpec::builder()
+        .trader_id(test_trader_id())
+        .strategy_id(strategy_id)
+        .instrument_id(instrument_id)
+        .client_order_id(ClientOrderId::from("open-short"))
+        .venue_order_id(VenueOrderId::from("8886774"))
+        .account_id(AccountId::from("BINANCE-001"))
+        .trade_id(TradeId::from("12345677"))
+        .order_side(OrderSide::Sell)
+        .last_qty(quantity)
+        .last_px(Price::from("51000.00"))
+        .currency(Currency::USDT())
+        .position_id(PositionId::new(format!("{instrument_id}-{strategy_id}")))
+        .build();
+    let position = Position::new(&instrument, opening_fill);
+    cache
+        .borrow_mut()
+        .add_position(&position, OmsType::Netting)
+        .unwrap();
 }
 
 fn add_legacy_hedge_position_to_cache(cache: &Rc<RefCell<Cache>>) {
@@ -2100,6 +2358,27 @@ fn test_client_creation_rejects_spot_product_type() {
     assert_eq!(
         e.to_string(),
         "BinanceFuturesExecutionClient requires UsdM or CoinM product type, was Spot",
+    );
+}
+
+#[rstest]
+fn test_client_creation_rejects_coinm_trade_lite(#[values(false, true)] use_factory: bool) {
+    let config = BinanceExecutionClientConfig::builder()
+        .product_type(BinanceProductType::CoinM)
+        .environment(BinanceEnvironment::Testnet)
+        .use_trade_lite(true)
+        .build();
+    let cache = Rc::new(RefCell::new(Cache::default()));
+
+    let result = create_test_execution_client_from_config(&config, cache, use_factory);
+
+    let Err(e) = result else {
+        panic!("COIN-M execution client should reject use_trade_lite");
+    };
+
+    assert_eq!(
+        e.to_string(),
+        "use_trade_lite is not supported for COIN-M Futures clients"
     );
 }
 
@@ -2710,9 +2989,84 @@ async fn test_disconnect_succeeds_when_listen_key_is_already_absent() {
 }
 
 #[rstest]
+#[case(BinanceProductType::UsdM, "BTCUSDT", "ETHUSDT", "fapi")]
+#[case(BinanceProductType::CoinM, "BTCUSD_PERP", "ETHUSD_PERP", "dapi")]
+#[tokio::test]
+async fn test_futures_settings_rejected_before_account_requests(
+    #[case] product_type: BinanceProductType,
+    #[case] symbol: &str,
+    #[case] other: &str,
+    #[case] api: &str,
+    #[values(false, true)] use_factory: bool,
+) {
+    let (addr, requests) =
+        start_exec_test_server_with_settings_reject("Leverage 17 is not valid").await;
+
+    let mut config = BinanceExecutionClientConfig {
+        product_type,
+        base_url_http: Some(format!("http://{addr}")),
+        base_url_ws: Some(format!("ws://{addr}/ws")),
+        use_ws_trading: false,
+        api_key: Some("test_api_key".into()),
+        api_secret: Some("test_api_secret".into()),
+        futures_leverages: Some(HashMap::from([(symbol.to_string(), 17)])),
+        futures_margin_types: Some(HashMap::from([
+            (symbol.to_string(), BinanceMarginType::Cross),
+            (other.to_string(), BinanceMarginType::Unknown),
+        ])),
+        ..Default::default()
+    };
+
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    add_test_account_to_cache(&cache, config.account_id);
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    set_exec_event_sender(tx);
+
+    let error = match create_test_execution_client_from_config(&config, cache.clone(), use_factory)
+    {
+        Err(e) => e,
+        Ok(mut client) => {
+            let _ = client.connect().await;
+            panic!(
+                "invalid margin type reached startup with {} requests",
+                requests.lock().len()
+            );
+        }
+    };
+
+    assert_eq!(
+        error.to_string(),
+        format!("futures_margin_types[{other:?}] must specify cross or isolated margin")
+    );
+    assert!(requests.lock().is_empty());
+
+    config.futures_margin_types.as_mut().unwrap().remove(other);
+    let mut client = create_test_execution_client_from_config(&config, cache, use_factory).unwrap();
+    client.connect().await.unwrap();
+    assert!(client.is_connected());
+    client.disconnect().await.unwrap();
+
+    let requests = requests.lock();
+    let settings: Vec<_> = requests
+        .iter()
+        .filter(|uri| uri.path().ends_with("/leverage") || uri.path().ends_with("/marginType"))
+        .collect();
+    assert_eq!(settings.len(), 2);
+    assert_eq!(settings[0].path(), format!("/{api}/v1/leverage"));
+    assert_eq!(settings[1].path(), format!("/{api}/v1/marginType"));
+    let Query(leverage) = Query::<HashMap<String, String>>::try_from_uri(settings[0]).unwrap();
+    let Query(margin) = Query::<HashMap<String, String>>::try_from_uri(settings[1]).unwrap();
+    assert_eq!(leverage["symbol"], symbol);
+    assert_eq!(leverage["leverage"], "17");
+    assert_eq!(margin["symbol"], symbol);
+    assert_eq!(margin["marginType"], "CROSSED");
+}
+
+#[rstest]
 #[tokio::test]
 async fn test_connect_succeeds_when_set_leverage_rejected() {
-    let addr = start_exec_test_server_with_leverage_reject().await;
+    let (addr, _requests) =
+        start_exec_test_server_with_settings_reject("Leverage 75 is not valid").await;
     let base_url_http = format!("http://{addr}");
     let base_url_ws = format!("ws://{addr}/ws");
 
@@ -2792,6 +3146,7 @@ async fn test_submit_order_generates_submitted_event() {
         nautilus_core::UUID4::new(),
         UnixNanos::default(),
         None, // correlation_id
+        None, // causation_id
     );
 
     client.submit_order(submit_cmd).unwrap();
@@ -3338,6 +3693,7 @@ async fn test_submit_trailing_stop_order_uses_activate_price_and_precise_callbac
         nautilus_core::UUID4::new(),
         UnixNanos::default(),
         None, // correlation_id
+        None, // causation_id
     );
 
     client.submit_order(submit_cmd).unwrap();
@@ -3430,6 +3786,7 @@ async fn test_submit_algo_order_in_hedge_mode_omits_reduce_only() {
         None,
         nautilus_core::UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
     );
 
@@ -3757,6 +4114,7 @@ async fn test_cancel_all_orders_completes() {
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
 
     // Futures cancel_all returns success code via HTTP; cancel events arrive through WS
@@ -3781,6 +4139,7 @@ async fn test_unsided_cancel_all_hits_cancel_all_endpoint() {
             None,
             nautilus_core::UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         ))
@@ -3854,6 +4213,7 @@ async fn test_cancel_order_completes() {
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
 
     // Futures cancel queues an async HTTP task. The actual OrderCanceled event
@@ -3864,10 +4224,19 @@ async fn test_cancel_order_completes() {
 }
 
 #[rstest]
-#[case::http_first(false)]
-#[case::stream_first(true)]
+#[case::http_first(false, false, None, "0.002", "51000.00")]
+#[case::stream_first(true, false, None, "0.002", "51000.00")]
+#[case::same_millisecond(true, false, Some(0), "0.002", "51000.00")]
+#[case::older_http(true, false, Some(1), "0.003", "52000.00")]
+#[case::terminal(true, true, None, "0.002", "51000.00")]
 #[tokio::test]
-async fn test_modify_order_http_and_stream_emit_once(#[case] stream_first: bool) {
+async fn test_modify_order_http_and_stream_emit_once(
+    #[case] stream_first: bool,
+    #[case] terminal: bool,
+    #[case] stream_offset_ms: Option<u64>,
+    #[case] quantity: &str,
+    #[case] price: &str,
+) {
     let (addr, injector) = start_injectable_test_server().await;
     let (mut client, mut rx, cache) =
         create_test_execution_client(format!("http://{addr}"), format!("ws://{addr}/ws-inject"));
@@ -3892,8 +4261,16 @@ async fn test_modify_order_http_and_stream_emit_once(#[case] stream_first: bool)
     update["o"]["ps"] = json!("BOTH");
     update["o"]["x"] = json!("AMENDMENT");
     update["o"]["i"] = json!(12_345_678);
-    update["o"]["q"] = json!("0.002");
-    update["o"]["p"] = json!("51000.00");
+    update["o"]["q"] = json!(quantity);
+    update["o"]["p"] = json!(price);
+    let http_ts = 1_625_474_304_765_u64;
+
+    if let Some(offset) = stream_offset_ms {
+        update["T"] = json!(http_ts + offset);
+        update["E"] = update["T"].clone();
+        update["o"]["T"] = update["T"].clone();
+    }
+
     let mut command = modify_order_command(cid);
     command.venue_order_id = Some(VenueOrderId::from("12345678"));
 
@@ -3906,6 +4283,16 @@ async fn test_modify_order_http_and_stream_emit_once(#[case] stream_first: bool)
         matches!(e, ExecutionEvent::Order(OrderEventAny::Updated(_)))
     })
     .await;
+
+    if terminal {
+        update["o"]["x"] = json!("CANCELED");
+        update["o"]["X"] = json!("CANCELED");
+        injector.send(update.to_string()).unwrap();
+        recv_until(&mut rx, |e| {
+            matches!(e, ExecutionEvent::Order(OrderEventAny::Canceled(_)))
+        })
+        .await;
+    }
 
     if stream_first {
         client.modify_order(command).unwrap();
@@ -3925,9 +4312,232 @@ async fn test_modify_order_http_and_stream_emit_once(#[case] stream_first: bool)
     };
     assert_eq!(event.client_order_id, cid);
     assert_eq!(event.venue_order_id, Some(VenueOrderId::from("12345678")));
-    assert_eq!(event.quantity, Quantity::from("0.002"));
-    assert_eq!(event.price, Some(Price::from("51000.00")));
+    assert_eq!(event.quantity, Quantity::from(quantity));
+    assert_eq!(event.price, Some(Price::from(price)));
+
+    if !stream_first {
+        assert_eq!(event.ts_event, UnixNanos::from_millis(http_ts));
+    }
+
     client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::upsize("0.005", "0.004", false)]
+#[case::at_cached_quantity("0.005", "0.002", false)]
+#[case::original_size("0.006", "0.004", false)]
+#[case::older_reply("0.005", "0.004", true)]
+#[tokio::test]
+async fn test_modify_order_after_query_reduction(
+    #[case] quantity: &str,
+    #[case] filled: &'static str,
+    #[case] older_reply: bool,
+) {
+    let delay = Arc::new(SnapshotDelay::default());
+    let modify = delay.clone();
+    let ts = get_atomic_clock_realtime().get_time_ns().as_millis() as i64 - 30_000;
+
+    let router = create_exec_test_router().layer(middleware::from_fn(
+        move |request: Request, next: Next| {
+            let modify = modify.clone();
+
+            async move {
+                if request.uri().path() == "/fapi/v1/order" {
+                    let mut response = load_fixture("order_response.json");
+                    response["origQty"] = json!("0.002");
+                    response["updateTime"] = json!(ts);
+
+                    if request.method() == Method::PUT {
+                        let Query(query) =
+                            Query::<HashMap<String, String>>::try_from_uri(request.uri()).unwrap();
+                        response = amended_order_response(&json!(query));
+                        response["updateTime"] = json!(if older_reply { ts - 1 } else { ts + 1 });
+                        modify.requested.notify_one();
+                        modify.release.notified().await;
+                    }
+
+                    return json_response(&response);
+                }
+
+                if request.uri().path() == "/fapi/v1/userTrades" {
+                    let mut trade = snapshot_fill("BTCUSDT", 12_345_678, 12_345_679, ts + 2);
+                    trade["positionSide"] = json!("BOTH");
+                    trade["price"] = json!("50000.00");
+                    trade["qty"] = json!(filled);
+                    trade["quoteQty"] = json!(if filled == "0.002" {
+                        "100.00"
+                    } else {
+                        "200.00"
+                    });
+                    return json_response(&json!([trade]));
+                }
+
+                next.run(request).await
+            }
+        },
+    ));
+
+    let (router, injector) = with_ws_injector(router);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let (mut client, mut rx, cache) =
+        create_test_execution_client(format!("http://{addr}"), format!("ws://{addr}/ws-inject"));
+    let id = ClientOrderId::from("testOrder123");
+    let venue_id = VenueOrderId::from("12345678");
+    let account = AccountId::from("BINANCE-001");
+    add_test_account_to_cache(&cache, account);
+    add_test_instrument_to_cache(&cache);
+    let order = OrderTestBuilder::new(OrderType::Limit)
+        .trader_id(test_trader_id())
+        .strategy_id(test_strategy_id())
+        .instrument_id(test_instrument_id())
+        .client_order_id(id)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("0.006"))
+        .price(Price::from("50000.00"))
+        .build();
+    let accepted = TestOrderEventStubs::accepted(&order, account, venue_id);
+    cache
+        .borrow_mut()
+        .add_order(order, None, Some(*BINANCE_CLIENT_ID), false)
+        .unwrap();
+    cache.borrow_mut().update_order(&accepted).unwrap();
+    client.start().unwrap();
+    client.connect().await.unwrap();
+    let fills = position_fill_command(&client, test_instrument_id()).await;
+    client
+        .query_order(QueryOrder::new(
+            test_trader_id(),
+            Some(*BINANCE_CLIENT_ID),
+            test_strategy_id(),
+            test_instrument_id(),
+            id,
+            Some(venue_id),
+            nautilus_core::UUID4::new(),
+            get_atomic_clock_realtime().get_time_ns(),
+            None,
+            None,
+            None,
+        ))
+        .unwrap();
+    let (mut manager, engine) =
+        execution_reconciliation(cache.clone(), test_trader_id(), Box::new(client));
+
+    let ExecutionEvent::Report(report @ ExecutionReport::Order(_)) =
+        recv_until(&mut rx, is_order_or_report).await
+    else {
+        panic!("Expected the working order");
+    };
+
+    manager.reconcile_execution_report(&report, &engine);
+    assert_eq!(
+        cache.borrow().order(&id).unwrap().quantity(),
+        Quantity::from("0.002")
+    );
+
+    let mut command = modify_order_command(id);
+    command.venue_order_id = Some(venue_id);
+    command.quantity = Some(Quantity::from(quantity));
+    command.price = Some(Price::from("50000.00"));
+    let pending = OrderPendingUpdateSpec::builder()
+        .trader_id(test_trader_id())
+        .strategy_id(test_strategy_id())
+        .instrument_id(test_instrument_id())
+        .client_order_id(id)
+        .account_id(account)
+        .venue_order_id(venue_id)
+        .quantity(Quantity::from(quantity))
+        .causation_id(command.command_id)
+        .build();
+    manager.process_order_event(&OrderEventAny::PendingUpdate(pending), &engine);
+    engine
+        .borrow_mut()
+        .execute(TradingCommand::ModifyOrder(command));
+    tokio::time::timeout(Duration::from_secs(5), delay.requested.notified())
+        .await
+        .unwrap();
+
+    if older_reply {
+        delay.release.notify_one();
+        assert_no_order_event_matching(&mut rx, |e| matches!(e, OrderEventAny::Updated(_))).await;
+        assert_eq!(
+            cache.borrow().order(&id).unwrap().quantity(),
+            Quantity::from("0.002")
+        );
+        return;
+    }
+
+    let mut canceled: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../test_data/futures/user_data_json/order_update_new.json"
+    ))
+    .unwrap();
+    canceled["T"] = json!(ts + 3);
+    canceled["E"] = json!(ts + 4);
+    canceled["o"]["T"] = json!(ts + 3);
+    canceled["o"]["c"] = json!(id.as_str());
+    canceled["o"]["i"] = json!(12_345_678);
+    canceled["o"]["o"] = json!("LIMIT");
+    canceled["o"]["ot"] = json!("LIMIT");
+    canceled["o"]["ps"] = json!("BOTH");
+    canceled["o"]["sp"] = json!("0");
+    canceled["o"]["x"] = json!("CANCELED");
+    canceled["o"]["X"] = json!("CANCELED");
+    canceled["o"]["p"] = json!("50000.00");
+    canceled["o"]["q"] = json!(quantity);
+    canceled["o"]["z"] = json!(filled);
+    injector.send(canceled.to_string()).unwrap();
+
+    let ExecutionEvent::Order(update @ OrderEventAny::Updated(_)) =
+        recv_until(&mut rx, is_order_or_report).await
+    else {
+        panic!("Expected the missed upsize before cancellation");
+    };
+
+    manager.process_order_event(&update, &engine);
+    assert_eq!(
+        cache.borrow().order(&id).unwrap().quantity(),
+        Quantity::from(quantity)
+    );
+
+    let ExecutionEvent::Order(cancel @ OrderEventAny::Canceled(_)) =
+        recv_until(&mut rx, is_order_or_report).await
+    else {
+        panic!("Expected cancellation");
+    };
+
+    manager.process_order_event(&cancel, &engine);
+    delay.release.notify_one();
+    assert_no_order_event_matching(&mut rx, |e| matches!(e, OrderEventAny::Updated(_))).await;
+    let task = engine
+        .borrow()
+        .get_client(&BINANCE_CLIENT_ID)
+        .unwrap()
+        .generate_fill_reports_task(&fills)
+        .unwrap();
+    let [fill] = run_report_task(task)
+        .await
+        .unwrap()
+        .try_into()
+        .expect("Expected one fill");
+    assert_eq!(fill.venue_order_id, venue_id);
+    assert_eq!(fill.last_qty, Quantity::from(filled));
+    assert_eq!(fill.last_px, Price::from("50000.00"));
+    assert_eq!(fill.commission, Money::from("0.01 USDT"));
+    let report = ExecutionReport::Fill(Box::new(fill));
+    manager.reconcile_execution_report(&report, &engine);
+    manager.reconcile_execution_report(&report, &engine);
+    let order = cache.borrow().order_owned(&id).unwrap();
+    assert_eq!(order.filled_qty(), Quantity::from(filled));
+    assert_eq!(order.trade_ids(), vec![&TradeId::from("12345679")]);
+    assert_eq!(order.avg_px(), Some(dec!(50000.00)));
+    assert_eq!(
+        order.commissions()[&Currency::USDT()],
+        Money::from("0.01 USDT")
+    );
+    assert_eq!(order.quantity(), Quantity::from(quantity));
+    assert_eq!(order.status(), OrderStatus::Canceled);
 }
 
 #[tokio::test]
@@ -4011,6 +4621,13 @@ async fn test_late_modify_rejection_before_acceptance() {
         OrderStatus::Submitted
     );
     assert_eq!(cache.borrow().order(&cid).unwrap().venue_order_id(), None);
+    let mut first = modify_order_command(cid);
+    first.venue_order_id = None;
+    first.quantity = Some(Quantity::from("0.003"));
+    first.price = Some(Price::from("52000.00"));
+    let mut second = modify_order_command(cid);
+    second.venue_order_id = None;
+
     engine.process(&OrderEventAny::PendingUpdate(
         OrderPendingUpdateSpec::builder()
             .trader_id(order.trader_id())
@@ -4018,19 +4635,14 @@ async fn test_late_modify_rejection_before_acceptance() {
             .instrument_id(order.instrument_id())
             .client_order_id(cid)
             .account_id(account_id)
+            .causation_id(second.command_id)
             .build(),
     ));
 
-    let mut first = modify_order_command(cid);
-    first.venue_order_id = None;
-    first.quantity = Some(Quantity::from("0.003"));
-    first.price = Some(Price::from("52000.00"));
     engine.execute(TradingCommand::ModifyOrder(first));
     tokio::time::timeout(Duration::from_secs(5), request_received.notified())
         .await
         .unwrap();
-    let mut second = modify_order_command(cid);
-    second.venue_order_id = None;
     engine.execute(TradingCommand::ModifyOrder(second));
 
     let ExecutionEvent::Order(updated) = recv_until(&mut rx, |event| {
@@ -4161,6 +4773,7 @@ async fn test_modify_order_completes() {
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
 
     client.modify_order(modify_cmd).unwrap();
@@ -4553,6 +5166,7 @@ async fn test_shutdown_reports_ambiguous_cancel_until_terminal_evidence(
                 UnixNanos::default(),
                 None,
                 None,
+                None,
             ))
             .unwrap(),
         "all" => client
@@ -4564,6 +5178,7 @@ async fn test_shutdown_reports_ambiguous_cancel_until_terminal_evidence(
                 None,
                 nautilus_core::UUID4::new(),
                 UnixNanos::default(),
+                None,
                 None,
                 None,
             ))
@@ -4744,6 +5359,7 @@ async fn test_shutdown_preserves_ambiguous_submit_list_during_cancel_all(
             UnixNanos::default(),
             None,
             None,
+            None,
         ))
         .unwrap();
     wait_for_command_requests(&requests, 2).await;
@@ -4869,6 +5485,7 @@ async fn test_shutdown_retains_explicit_external_cancel(#[values(false, true)] t
             Some(OrderSide::Buy),
             nautilus_core::UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         ))
@@ -5064,6 +5681,7 @@ async fn test_shutdown_verifies_inferred_terminal_against_venue(
             UnixNanos::default(),
             None,
             None,
+            None,
         ))
         .unwrap();
     wait_for_command_requests(&request_count, 1).await;
@@ -5225,6 +5843,7 @@ async fn test_shutdown_preserves_ambiguous_cancel_after_fallback_or_other_reject
                 UnixNanos::default(),
                 None,
                 None,
+                None,
             ))
             .unwrap();
         wait_for_command_requests(&request_count, 1).await;
@@ -5259,6 +5878,7 @@ async fn test_shutdown_preserves_ambiguous_cancel_after_fallback_or_other_reject
                 vec![command],
                 nautilus_core::UUID4::new(),
                 UnixNanos::default(),
+                None,
                 None,
                 None,
             ))
@@ -5361,6 +5981,7 @@ async fn test_cancel_order_http_local_venue_order_id_parse_failure_falls_back_to
         Some(VenueOrderId::from("not-a-number")),
         nautilus_core::UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     );
@@ -5993,6 +6614,7 @@ async fn test_batch_cancel_failure_preserves_owning_strategies(
                 UnixNanos::default(),
                 None,
                 None,
+                None,
             )
         })
         .collect::<Vec<_>>();
@@ -6102,6 +6724,7 @@ async fn test_sided_cancel_all_routes_matching_side_through_batch(
             order_side,
             nautilus_core::UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         ))
@@ -6229,6 +6852,7 @@ async fn test_sided_cancel_all_routes_algo_orders_individually() {
             Some(OrderSide::Buy),
             nautilus_core::UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         ))
@@ -6401,6 +7025,7 @@ async fn test_sided_cancel_all_scopes_requests_and_events_to_account(
             UnixNanos::default(),
             None,
             None,
+            None,
         ))
         .unwrap();
 
@@ -6497,6 +7122,7 @@ async fn test_sided_cancel_all_with_empty_cache_sends_nothing() {
             Some(OrderSide::Buy),
             nautilus_core::UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         ))
@@ -6636,6 +7262,7 @@ async fn test_query_order_uses_binance_symbol_for_futures_symbol() {
         UnixNanos::default(),
         None,
         None,
+        None,
     );
 
     client.query_order(cmd).unwrap();
@@ -6701,6 +7328,7 @@ async fn test_delivery_reports_use_raw_binance_symbol() {
             UnixNanos::default(),
             None,
             None,
+            None,
         ))
         .unwrap();
     let query = wait_for_query(&captured_queries, "order").await;
@@ -6715,6 +7343,7 @@ async fn test_delivery_reports_use_raw_binance_symbol() {
             None,
             None,
             None,
+            None,
         ))
         .await
         .unwrap();
@@ -6725,6 +7354,7 @@ async fn test_delivery_reports_use_raw_binance_symbol() {
             nautilus_core::UUID4::new(),
             UnixNanos::default(),
             Some(instrument_id),
+            None,
             None,
             None,
             None,
@@ -6766,6 +7396,7 @@ async fn test_delivery_reconciliation_emits_open_order_and_position_reports() {
             None,
             None,
             None,
+            None,
         ))
         .await
         .unwrap();
@@ -6773,6 +7404,7 @@ async fn test_delivery_reconciliation_emits_open_order_and_position_reports() {
         .generate_position_status_reports(&GeneratePositionStatusReports::new(
             nautilus_core::UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
             None,
@@ -6831,6 +7463,7 @@ async fn test_open_reconciliation_applies_only_explicit_load_id_scope(
             None,
             None,
             None,
+            None,
         ))
         .await;
 
@@ -6881,6 +7514,7 @@ async fn test_bounded_mass_status_marks_unresolved_historical_fills_incomplete()
             UnixNanos::default(),
             UnixNanos::default(),
             false,
+            None,
         )))
         .unwrap();
 
@@ -6930,6 +7564,7 @@ async fn test_futures_reconciliation_rejects_spot_identity_before_query() {
             None,
             None,
             None,
+            None,
         ))
         .await
         .unwrap();
@@ -6939,6 +7574,7 @@ async fn test_futures_reconciliation_rejects_spot_identity_before_query() {
             UnixNanos::default(),
             true,
             Some(spot_id),
+            None,
             None,
             None,
             None,
@@ -6994,6 +7630,7 @@ async fn test_historical_reconciliation_skips_unresolved_instrument_before_query
             Some(VenueOrderId::from("12345")),
             None,
             None,
+            None,
         ))
         .await
         .unwrap_err();
@@ -7007,6 +7644,7 @@ async fn test_historical_reconciliation_skips_unresolved_instrument_before_query
             None,
             None,
             None,
+            None,
         ))
         .await
         .unwrap();
@@ -7015,6 +7653,7 @@ async fn test_historical_reconciliation_skips_unresolved_instrument_before_query
             nautilus_core::UUID4::new(),
             UnixNanos::default(),
             Some(instrument_id),
+            None,
             None,
             None,
             None,
@@ -7067,6 +7706,7 @@ async fn test_position_reconciliation_rejects_unresolved_instrument_before_query
             None,
             None,
             None,
+            None,
         ))
         .await
         .unwrap_err();
@@ -7110,6 +7750,7 @@ async fn test_historical_algo_report_bypasses_regular_order_id_collision(
         None,
         Some(venue_order_id),
         Some(algo_order_query_params()),
+        None,
         None,
     );
 
@@ -7189,6 +7830,7 @@ async fn test_historical_algo_report_rejects_non_matching_history_result() {
         Some(VenueOrderId::from("123456789")),
         Some(algo_order_query_params()),
         None,
+        None,
     );
 
     let result = client.generate_order_status_report(&report).await.unwrap();
@@ -7237,6 +7879,7 @@ async fn test_historical_algo_report_client_id_not_found_returns_none() {
         None,
         None,
         None,
+        None,
     );
 
     let result = client.generate_order_status_report(&report).await.unwrap();
@@ -7281,6 +7924,7 @@ async fn test_unknown_order_id_collision_does_not_query_algo_by_venue_id() {
         Some(test_instrument_id()),
         Some(ClientOrderId::from("unknown-order-id")),
         Some(VenueOrderId::from("123456789")),
+        None,
         None,
         None,
     );
@@ -7336,6 +7980,7 @@ async fn test_cached_regular_order_id_collision_skips_algo_fallback() {
         Some(VenueOrderId::from("123456789")),
         None,
         None,
+        None,
     );
 
     let result = client.generate_order_status_report(&report).await.unwrap();
@@ -7351,10 +7996,18 @@ async fn test_cached_regular_order_id_collision_skips_algo_fallback() {
 }
 
 #[rstest]
+#[case::matching_size(None, "0.001")]
+#[case::zero_size(Some("0"), "0.001")]
+#[case::insufficient_size(Some("0.001"), "0.002")]
 #[tokio::test]
-async fn test_algo_report_by_client_id_enriches_from_actual_order() {
+async fn test_algo_report_by_client_id_enriches_from_actual_order(
+    #[case] actual_order_orig_qty: Option<&'static str>,
+    #[case] completed_qty: &'static str,
+) {
     let (addr, captured_queries) = start_exec_test_server_with_query_capture_and_responses(
         CommandResponses {
+            actual_order_orig_qty,
+            completed_qty,
             submit: CommandResponse::VenueReject {
                 code: -2013,
                 msg: "Order does not exist.",
@@ -7367,8 +8020,9 @@ async fn test_algo_report_by_client_id_enriches_from_actual_order() {
     let base_url_http = format!("http://{addr}");
     let base_url_ws = format!("ws://{addr}/ws");
 
-    let (mut client, _rx, cache) = create_test_execution_client(base_url_http, base_url_ws);
+    let (mut client, mut rx, cache) = create_test_execution_client(base_url_http, base_url_ws);
     add_test_account_to_cache(&cache, AccountId::from("BINANCE-001"));
+    add_test_instrument_to_cache(&cache);
     client.start().unwrap();
     client.connect().await.unwrap();
 
@@ -7380,13 +8034,29 @@ async fn test_algo_report_by_client_id_enriches_from_actual_order() {
         None,
         None,
         None,
+        None,
     );
 
-    let result = client
-        .generate_order_status_report(&report)
-        .await
-        .unwrap()
-        .unwrap();
+    let result = client.generate_order_status_report(&report).await;
+
+    if actual_order_orig_qty.is_some() {
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "Binance Futures filled quantity exceeds order quantity for 22542179"
+        );
+        let id = ClientOrderId::from("test-algo-order-1");
+        add_recovery_stop_to_cache(&cache, id, None, Some(Quantity::from(completed_qty)));
+        let cmd = position_fill_command(&client, test_instrument_id()).await;
+        let result = run_report_task(client.generate_fill_reports_task(&cmd).unwrap()).await;
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "Binance Futures filled quantity exceeds order quantity for 22542179"
+        );
+        assert!(std::iter::from_fn(|| rx.try_recv().ok()).all(|event| !is_order_or_report(&event)));
+        return;
+    }
+
+    let result = result.unwrap().unwrap();
 
     assert_eq!(
         result.client_order_id,
@@ -7435,6 +8105,7 @@ async fn test_algo_report_by_client_id_falls_back_when_actual_order_enrichment_f
         UnixNanos::default(),
         Some(test_instrument_id()),
         Some(ClientOrderId::from("test-algo-order-1")),
+        None,
         None,
         None,
         None,
@@ -7494,6 +8165,7 @@ async fn test_algo_report_falls_back_when_actual_order_conversion_fails() {
         None,
         None,
         None,
+        None,
     );
 
     let result = client
@@ -7517,6 +8189,68 @@ async fn test_algo_report_falls_back_when_actual_order_conversion_fails() {
             .iter()
             .any(|query| query.query.get("orderId").map(String::as_str) == Some("22542179"))
     );
+}
+
+#[rstest]
+#[case::matching_child("test-algo-order-1", None, true)]
+#[case::regular_id_collision("other-parent", None, false)]
+#[case::conflicting_side("test-algo-order-1", Some("SELL"), false)]
+#[tokio::test]
+async fn test_targeted_status_verifies_conditional_child(
+    #[case] parent: &str,
+    #[case] algo_side: Option<&'static str>,
+    #[case] matches: bool,
+) {
+    let (addr, _) = start_exec_test_server_with_query_capture_and_responses(
+        CommandResponses {
+            algo_side,
+            actual_order_client_id: Some("venue-trigger-child"),
+            actual_order_status: "FILLED",
+            ..Default::default()
+        },
+        ReportFixtureMode::DirectAlgo,
+    )
+    .await;
+
+    let (mut client, _rx, cache) =
+        create_test_execution_client(format!("http://{addr}"), format!("ws://{addr}/ws"));
+    let id = ClientOrderId::from(parent);
+    let child = VenueOrderId::from("22542179");
+    add_test_account_to_cache(&cache, AccountId::from("BINANCE-001"));
+    add_accepted_stop_market_order_to_cache(
+        &cache,
+        test_instrument_id(),
+        id,
+        test_strategy_id(),
+        OrderSide::Buy,
+        child,
+    );
+    client.start().unwrap();
+    client.connect().await.unwrap();
+
+    let cmd = GenerateOrderStatusReport::new(
+        nautilus_core::UUID4::new(),
+        UnixNanos::default(),
+        Some(test_instrument_id()),
+        Some(id),
+        Some(child),
+        None,
+        None,
+        None,
+    );
+
+    let result = run_report_task(client.generate_order_status_report_task(&cmd).unwrap()).await;
+    if matches {
+        let report = result.unwrap().unwrap();
+        assert_eq!(report.client_order_id, Some(id));
+        assert_eq!(report.venue_order_id, child);
+        assert_eq!(report.order_status, OrderStatus::Filled);
+    } else {
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "Binance Futures child order does not match its conditional order"
+        );
+    }
 }
 
 #[rstest]
@@ -7556,6 +8290,7 @@ async fn test_cached_algo_actual_order_id_uses_client_id_fallback() {
         Some(test_instrument_id()),
         Some(client_order_id),
         Some(actual_order_id),
+        None,
         None,
         None,
     );
@@ -7610,6 +8345,7 @@ async fn test_query_order_bypasses_regular_order_id_collision() {
         UnixNanos::default(),
         Some(algo_order_query_params()),
         None,
+        None,
     );
 
     client.query_order(command).unwrap();
@@ -7618,8 +8354,9 @@ async fn test_query_order_bypasses_regular_order_id_collision() {
         .await
         .expect("timed out waiting for query_order report")
         .expect("execution event channel closed");
-    let ExecutionEvent::Report(ExecutionReport::Order(report)) = event else {
-        panic!("Expected OrderStatusReport, was {event:?}");
+
+    let ExecutionEvent::Report(ExecutionReport::OrderWithFills(report, fills)) = event else {
+        panic!("Expected order and covering trades, was {event:?}");
     };
     assert_eq!(
         report.client_order_id,
@@ -7631,6 +8368,11 @@ async fn test_query_order_bypasses_regular_order_id_collision() {
     assert_eq!(report.filled_qty, Quantity::from("0.001"));
     assert_eq!(report.avg_px, Some(rust_decimal_macros::dec!(50000.00)));
 
+    assert_eq!(fills.len(), 1);
+    assert_eq!(fills[0].venue_order_id, report.venue_order_id);
+    assert_eq!(fills[0].last_qty, report.filled_qty);
+    assert_eq!(fills[0].trade_id, TradeId::from("12345678"));
+    assert_eq!(fills[0].commission, Money::from("0.01 USDT"));
     let algo_query = wait_for_query(&captured_queries, "algoOrder").await;
     assert_eq!(
         algo_query.query.get("algoId").map(String::as_str),
@@ -7657,36 +8399,70 @@ async fn test_query_order_bypasses_regular_order_id_collision() {
 }
 
 #[rstest]
+#[case::missing_child(Some("22542179"), CommandResponse::VenueReject {
+    code: -2013,
+    msg: "Order does not exist.",
+}, true)]
+#[case::client_only(None, Success, true)]
+#[case::child_alias(Some("022542179"), Success, true)]
+#[case::missed_parent(None, Success, false)]
 #[tokio::test]
-async fn test_query_order_cached_algo_actual_id_uses_client_id_fallback() {
+async fn test_query_order_cached_algo_actual_id_uses_client_id_fallback(
+    #[case] venue_id: Option<&str>,
+    #[case] actual_order_query: CommandResponse,
+    #[case] parent_accepted: bool,
+) {
     let (addr, captured_queries) = start_exec_test_server_with_query_capture_and_responses(
         CommandResponses {
-            actual_order_query: CommandResponse::VenueReject {
-                code: -2013,
-                msg: "Order does not exist.",
-            },
+            actual_order_query,
             ..Default::default()
         },
         ReportFixtureMode::Populated,
     )
     .await;
     let base_url_http = format!("http://{addr}");
-    let base_url_ws = format!("ws://{addr}/ws");
+
+    let (base_url_ws, injector) = if parent_accepted {
+        (format!("ws://{addr}/ws"), None)
+    } else {
+        let (ws_addr, injector) = start_injectable_test_server().await;
+        (format!("ws://{ws_addr}/ws-inject"), Some(injector))
+    };
 
     let (mut client, mut rx, cache) = create_test_execution_client(base_url_http, base_url_ws);
-    add_test_account_to_cache(&cache, AccountId::from("BINANCE-001"));
+    let account = AccountId::from("BINANCE-001");
+    add_test_account_to_cache(&cache, account);
     let client_order_id = ClientOrderId::new("triggered-query-algo-order-id");
     let actual_order_id = VenueOrderId::from("22542179");
-    add_triggered_stop_market_order_to_cache(
-        &cache,
-        client_order_id,
-        VenueOrderId::from("123456789"),
-        actual_order_id,
-    );
+
+    if parent_accepted {
+        add_triggered_stop_market_order_to_cache(
+            &cache,
+            client_order_id,
+            VenueOrderId::from("123456789"),
+            actual_order_id,
+        );
+    } else {
+        add_stream_stop_to_cache(&cache, client_order_id, account, "0.001", None);
+    }
+
     client.start().unwrap();
     client.connect().await.unwrap();
 
     while rx.try_recv().is_ok() {}
+
+    if let Some(injector) = injector {
+        wait_until_async(
+            || async { injector.receiver_count() > 0 },
+            Duration::from_secs(5),
+        )
+        .await;
+        let mut algo = stop_algo_update(client_order_id, "0.001", false);
+        algo["o"]["X"] = json!("TRIGGERED");
+        algo["o"]["ai"] = json!(actual_order_id);
+        injector.send(algo.to_string()).unwrap();
+        apply_stop_update(&cache, &mut rx, actual_order_id, "0.001").await;
+    }
 
     let command = QueryOrder::new(
         test_trader_id(),
@@ -7694,14 +8470,43 @@ async fn test_query_order_cached_algo_actual_id_uses_client_id_fallback() {
         test_strategy_id(),
         test_instrument_id(),
         client_order_id,
-        Some(actual_order_id),
+        venue_id.map(VenueOrderId::from),
         nautilus_core::UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     );
 
     client.query_order(command).unwrap();
+    let query = wait_for_query(&captured_queries, "order").await;
+    assert_eq!(
+        query.query.get("orderId").map(String::as_str),
+        Some("22542179")
+    );
+
+    if matches!(actual_order_query, Success) {
+        let event = recv_until(&mut rx, is_order_or_report).await;
+
+        let ExecutionEvent::Report(ExecutionReport::OrderWithFills(report, fills)) = event else {
+            panic!("Expected child and trades, was {event:?}");
+        };
+
+        assert_eq!(report.client_order_id, Some(client_order_id));
+        assert_eq!(report.venue_order_id, actual_order_id);
+        assert_eq!(report.filled_qty, Quantity::from("0.001"));
+        assert_eq!(fills.len(), 1);
+        assert_eq!(fills[0].venue_order_id, actual_order_id);
+        assert_eq!(fills[0].trade_id, TradeId::from("12345678"));
+        assert!(
+            captured_queries
+                .lock()
+                .iter()
+                .all(|query| query.path != "algoOrder")
+        );
+        return;
+    }
+
     let algo_query = wait_for_query(&captured_queries, "algoOrder").await;
 
     assert!(
@@ -7761,6 +8566,7 @@ async fn test_query_order_cached_regular_id_collision_skips_algo_fallback() {
         UnixNanos::default(),
         None,
         None,
+        None,
     );
 
     client.query_order(command).unwrap();
@@ -7801,6 +8607,7 @@ async fn test_report_generation_uses_binance_symbol_for_futures_symbol() {
         Some(VenueOrderId::from("12345")),
         None,
         None,
+        None,
     );
 
     client
@@ -7814,6 +8621,7 @@ async fn test_report_generation_uses_binance_symbol_for_futures_symbol() {
         UnixNanos::default(),
         true,
         Some(instrument_id),
+        None,
         None,
         None,
         None,
@@ -7840,6 +8648,7 @@ async fn test_report_generation_uses_binance_symbol_for_futures_symbol() {
         None,
         None,
         None,
+        None,
     );
 
     let task = client
@@ -7858,6 +8667,7 @@ async fn test_report_generation_uses_binance_symbol_for_futures_symbol() {
         None,
         None,
         None,
+        None,
     );
 
     client.generate_fill_reports(fills).await.unwrap();
@@ -7867,6 +8677,7 @@ async fn test_report_generation_uses_binance_symbol_for_futures_symbol() {
         nautilus_core::UUID4::new(),
         UnixNanos::default(),
         Some(instrument_id),
+        None,
         None,
         None,
         None,
@@ -7919,6 +8730,7 @@ async fn test_generate_mass_status_includes_stable_fill_identity(
             UnixNanos::default(),
             UnixNanos::default(),
             false,
+            None,
         );
         cache
             .borrow_mut()
@@ -7933,6 +8745,7 @@ async fn test_generate_mass_status_includes_stable_fill_identity(
             .unwrap();
         let spot_client_order_id = ClientOrderId::new("retained-spot-order");
         add_limit_order_for_instrument_to_cache(&cache, spot_instrument_id, spot_client_order_id);
+
         let spot_accepted = OrderAccepted::new(
             test_trader_id(),
             test_strategy_id(),
@@ -7944,12 +8757,15 @@ async fn test_generate_mass_status_includes_stable_fill_identity(
             UnixNanos::default(),
             UnixNanos::default(),
             false,
+            None,
         );
+
         cache
             .borrow_mut()
             .update_order(&OrderEventAny::Accepted(spot_accepted))
             .unwrap();
     }
+
     client.start().unwrap();
     client.connect().await.unwrap();
 
@@ -7972,6 +8788,2768 @@ async fn test_generate_mass_status_includes_stable_fill_identity(
             .filter(|query| query.path == "userTrades")
             .count(),
         1
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_position_fill_rejects_algo_parent_collision(#[values(false, true)] submitted: bool) {
+    let (addr, queries) = start_exec_test_server_with_query_capture_and_responses(
+        CommandResponses::default(),
+        ReportFixtureMode::Completed,
+    )
+    .await;
+    let (mut client, mut rx, cache) =
+        create_test_execution_client(format!("http://{addr}"), format!("ws://{addr}/ws"));
+    let account_id = AccountId::from("BINANCE-001");
+    let client_order_id = ClientOrderId::from(SEED_CLIENT_ORDER_ID);
+    let venue_order_id = VenueOrderId::from("8886774");
+    add_test_account_to_cache(&cache, account_id);
+    add_test_instrument_to_cache(&cache);
+    client.start().unwrap();
+    client.connect().await.unwrap();
+
+    add_recovery_stop_to_cache(
+        &cache,
+        ClientOrderId::from("test-algo-order-1"),
+        Some(venue_order_id),
+        None,
+    );
+
+    if submitted {
+        let order = add_limit_order_to_cache(&cache, client_order_id);
+        cache
+            .borrow_mut()
+            .update_order(&TestOrderEventStubs::submitted(&order, account_id))
+            .unwrap();
+    }
+
+    let command = position_fill_command(&client, test_instrument_id()).await;
+    queries.lock().clear();
+
+    while rx.try_recv().is_ok() {}
+
+    let result = run_report_task(client.generate_fill_reports_task(&command).unwrap()).await;
+
+    let expected = if submitted {
+        format!(
+            "Binance Futures fill conflicts with the cached venue order ID for {client_order_id}"
+        )
+    } else {
+        "Binance Futures fill may belong to an unresolved submitted order".to_string()
+    };
+
+    assert_eq!(result.unwrap_err().to_string(), expected);
+    assert_eq!(
+        queries.lock().iter().any(|request| request.path == "order"
+            && request
+                .query
+                .get("origClientOrderId")
+                .is_some_and(|id| id.ends_with(SEED_CLIENT_ORDER_ID))),
+        submitted
+    );
+    assert!(!std::iter::from_fn(|| rx.try_recv().ok()).any(|event| is_order_or_report(&event)));
+    assert_eq!(
+        cache.borrow().client_order_id(&venue_order_id),
+        Some(&ClientOrderId::from("test-algo-order-1"))
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_futures_recovers_submitted_order_with_venue_fill(
+    #[values(false, true)] fill_first: bool,
+    #[values(OrderType::Limit, OrderType::StopMarket)] order_type: OrderType,
+) {
+    let (addr, queries) = start_exec_test_server_with_query_capture_and_responses(
+        CommandResponses::default(),
+        ReportFixtureMode::Completed,
+    )
+    .await;
+    let (mut client, mut rx, cache) =
+        create_test_execution_client(format!("http://{addr}"), format!("ws://{addr}/ws"));
+    let account_id = AccountId::from("BINANCE-001");
+    let client_order_id = ClientOrderId::from(SEED_CLIENT_ORDER_ID);
+    let venue_order_id = VenueOrderId::from("8886774");
+    add_test_account_to_cache(&cache, account_id);
+    add_test_instrument_to_cache(&cache);
+    client.start().unwrap();
+    client.connect().await.unwrap();
+    let command = position_fill_command(&client, test_instrument_id()).await;
+    let before_submission = client.generate_fill_reports_task(&command).unwrap();
+
+    let order = match order_type {
+        OrderType::Limit => add_limit_order_to_cache(&cache, client_order_id),
+        OrderType::StopMarket => {
+            add_stop_market_order_to_cache(&cache, client_order_id, OrderSide::Buy, false)
+        }
+        _ => unreachable!(),
+    };
+
+    let submitted = TestOrderEventStubs::submitted(&order, account_id);
+    cache.borrow_mut().update_order(&submitted).unwrap();
+
+    let error = run_report_task(before_submission).await.unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Binance Futures fill may belong to an unresolved submitted order"
+    );
+
+    queries.lock().clear();
+    let task = client.generate_fill_reports_task(&command).unwrap();
+    let fills = run_report_task(task).await.unwrap();
+    assert!(queries.lock().iter().all(|query| query.path != "algoOrder"));
+    assert_eq!(fills.len(), 1);
+    assert_eq!(fills[0].client_order_id, Some(client_order_id));
+
+    client
+        .query_order(QueryOrder::new(
+            test_trader_id(),
+            Some(*BINANCE_CLIENT_ID),
+            test_strategy_id(),
+            test_instrument_id(),
+            client_order_id,
+            None,
+            nautilus_core::UUID4::new(),
+            command.ts_init,
+            None,
+            None,
+            None,
+        ))
+        .unwrap();
+    let event = recv_until(&mut rx, |event| matches!(event, ExecutionEvent::Report(_))).await;
+
+    let ExecutionEvent::Report(ExecutionReport::OrderWithFills(report, trades)) = event else {
+        panic!("Expected order and trades, was {event:?}");
+    };
+
+    let (mut manager, engine) =
+        execution_reconciliation(cache.clone(), test_trader_id(), Box::new(client));
+    engine
+        .borrow_mut()
+        .register_oms_type(test_strategy_id(), OmsType::Netting);
+    let fill = ExecutionReport::Fill(Box::new(fills.into_iter().next().unwrap()));
+    if fill_first {
+        manager.reconcile_execution_report(&fill, &engine);
+    } else {
+        manager.reconcile_execution_report(&ExecutionReport::Order(report.clone()), &engine);
+        let pending = cache.borrow().order_owned(&client_order_id).unwrap();
+        assert_eq!(pending.status(), OrderStatus::Accepted);
+        assert_eq!(pending.filled_qty(), Quantity::from("0.000"));
+        assert!(pending.trade_ids().is_empty());
+    }
+
+    let bundle = ExecutionReport::OrderWithFills(report, trades);
+    manager.reconcile_execution_report(&bundle, &engine);
+    assert_eq!(
+        cache.borrow().order(&client_order_id).unwrap().status(),
+        OrderStatus::Filled
+    );
+    manager.reconcile_execution_report(&fill, &engine);
+
+    let cache = cache.borrow();
+    let order = cache.order(&client_order_id).unwrap();
+    assert_eq!(cache.orders(None, None, None, None, None).len(), 1);
+    assert_eq!(order.venue_order_id(), Some(venue_order_id));
+    assert_eq!(order.status(), OrderStatus::Filled);
+    assert_eq!(order.filled_qty(), Quantity::from("0.001"));
+    assert_eq!(order.trade_ids(), vec![&TradeId::from("12345678")]);
+    let positions = cache.positions_open(None, None, None, None, None);
+    assert_eq!(positions.len(), 1);
+    assert_eq!(positions[0].quantity, Quantity::from("0.001"));
+    assert_eq!(positions[0].events.len(), 1);
+    let event = &positions[0].events[0];
+    assert_eq!(event.client_order_id, client_order_id);
+    assert_eq!(event.trade_id, TradeId::from("12345678"));
+    assert_eq!(event.last_px, Price::from("50000.00"));
+    assert_eq!(event.commission, Some(Money::from("0.01 USDT")));
+}
+
+#[rstest]
+#[case::canonical("8886774")]
+#[case::numeric_alias("08886774")]
+#[tokio::test]
+async fn test_futures_recovers_partial_fill_outside_trade_history(#[case] query_id: &str) {
+    let (addr, _) = start_exec_test_server_with_query_capture_and_responses(
+        CommandResponses {
+            completed_qty: "0.002",
+            ..Default::default()
+        },
+        ReportFixtureMode::Completed,
+    )
+    .await;
+
+    let (mut client, mut rx, cache) =
+        create_test_execution_client(format!("http://{addr}"), format!("ws://{addr}/ws"));
+    let account_id = AccountId::from("BINANCE-001");
+    let client_order_id = ClientOrderId::from(SEED_CLIENT_ORDER_ID);
+    let venue_order_id = VenueOrderId::from("8886774");
+    add_test_account_to_cache(&cache, account_id);
+    client.start().unwrap();
+    client.connect().await.unwrap();
+    let order = OrderTestBuilder::new(OrderType::Limit)
+        .trader_id(test_trader_id())
+        .strategy_id(test_strategy_id())
+        .instrument_id(test_instrument_id())
+        .client_order_id(client_order_id)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("0.002"))
+        .price(Price::from("50000.00"))
+        .build();
+    accept_cached_order(&cache, &order, venue_order_id, true);
+    let prior = OrderFilledSpec::builder()
+        .trader_id(test_trader_id())
+        .strategy_id(test_strategy_id())
+        .instrument_id(test_instrument_id())
+        .client_order_id(client_order_id)
+        .venue_order_id(venue_order_id)
+        .account_id(account_id)
+        .trade_id(TradeId::from("12345677"))
+        .order_side(OrderSide::Buy)
+        .last_qty(Quantity::from("0.001"))
+        .last_px(Price::from("50000.00"))
+        .currency(Currency::USDT())
+        .build();
+    cache
+        .borrow_mut()
+        .update_order(&OrderEventAny::Filled(prior))
+        .unwrap();
+    client
+        .query_order(QueryOrder::new(
+            test_trader_id(),
+            Some(*BINANCE_CLIENT_ID),
+            test_strategy_id(),
+            test_instrument_id(),
+            client_order_id,
+            Some(VenueOrderId::from(query_id)),
+            nautilus_core::UUID4::new(),
+            get_atomic_clock_realtime().get_time_ns(),
+            None,
+            None,
+            None,
+        ))
+        .unwrap();
+    let event = recv_until(&mut rx, |event| matches!(event, ExecutionEvent::Report(_))).await;
+
+    let ExecutionEvent::Report(ExecutionReport::OrderWithFills(report, trades)) = event else {
+        panic!("Expected order and trades, was {event:?}");
+    };
+
+    assert_eq!(report.venue_order_id, venue_order_id);
+    assert_eq!(report.filled_qty, Quantity::from("0.002"));
+    assert_eq!(trades.len(), 1);
+    assert_eq!(trades[0].trade_id, TradeId::from("12345678"));
+    assert_eq!(trades[0].last_qty, Quantity::from("0.001"));
+}
+
+async fn start_delayed_trade_server(
+    completed_qty: &'static str,
+    algo_quantity: Option<&'static str>,
+    actual_order: Option<(&'static str, &'static str, bool)>,
+    conflicting_trade: Option<&'static str>,
+) -> (SocketAddr, WsInjector, Arc<SnapshotDelay>, CapturedQueries) {
+    let queries = CapturedQueries::default();
+    let delay = Arc::new(SnapshotDelay::default());
+    let trades = delay.clone();
+
+    let router = create_exec_test_router_with_command_responses(CommandResponseState {
+        responses: CommandResponses {
+            completed_qty,
+            actual_order_orig_qty: actual_order.map(|(_, qty, _)| qty),
+            actual_order_status: actual_order.map_or("FILLED", |(status, _, _)| status),
+            actual_order_reduce_only: actual_order.is_some_and(|(_, _, reduce_only)| reduce_only),
+            algo_quantity,
+            actual_order_client_id: Some("venue-trigger-child"),
+            submit: CommandResponse::VenueReject {
+                code: -2013,
+                msg: "Order does not exist.",
+            },
+            ..Default::default()
+        },
+        request_count: Arc::new(AtomicUsize::new(0)),
+        captured_queries: Some(queries.clone()),
+        captured_ws_trading_messages: None,
+        report_fixture_mode: ReportFixtureMode::DirectAlgo,
+        hedge_mode: false,
+    })
+    .layer(middleware::from_fn(move |request: Request, next: Next| {
+        let trades = trades.clone();
+
+        async move {
+            if request.uri().path().ends_with("/userTrades") {
+                trades.requested.notify_one();
+                trades.release.notified().await;
+
+                if let Some(field) = conflicting_trade {
+                    let now = get_atomic_clock_realtime().get_time_ns().as_millis() as i64;
+                    let mut fill = snapshot_fill("BTCUSDT", 22_542_179, 12_345_678, now);
+                    fill["qty"] = json!(completed_qty);
+                    fill["positionSide"] = json!("BOTH");
+                    let mut other = fill.clone();
+                    other["id"] = json!(12_345_679);
+
+                    if field == "side" {
+                        other["side"] = json!("SELL");
+                        other["buyer"] = json!(false);
+                    } else if field == "position" {
+                        other["positionSide"] = json!("SHORT");
+                    } else if field == "split" {
+                        fill["qty"] = json!("0.001");
+                        other["qty"] = json!("0.001");
+                    }
+
+                    return json_response(&json!([fill, other]));
+                }
+            }
+
+            next.run(request).await
+        }
+    }));
+
+    let (router, injector) = with_ws_injector(router);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    (addr, injector, delay, queries)
+}
+
+fn add_stream_stop_to_cache(
+    cache: &Rc<RefCell<Cache>>,
+    id: ClientOrderId,
+    account: AccountId,
+    submitted_qty: &str,
+    restored: Option<VenueOrderId>,
+) {
+    let order = OrderTestBuilder::new(OrderType::StopMarket)
+        .trader_id(test_trader_id())
+        .strategy_id(test_strategy_id())
+        .instrument_id(test_instrument_id())
+        .client_order_id(id)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from(submitted_qty))
+        .reduce_only(true)
+        .trigger_price(Price::from("45000.00"))
+        .trigger_type(TriggerType::MarkPrice)
+        .build();
+
+    let initial = match restored {
+        Some(parent) => TestOrderEventStubs::accepted(&order, account, parent),
+        None => TestOrderEventStubs::submitted(&order, account),
+    };
+
+    cache
+        .borrow_mut()
+        .add_order(order, None, Some(*BINANCE_CLIENT_ID), false)
+        .unwrap();
+    cache.borrow_mut().update_order(&initial).unwrap();
+}
+
+fn stop_algo_update(id: ClientOrderId, submitted_qty: &str, close_all: bool) -> serde_json::Value {
+    let mut algo: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../test_data/futures/user_data_json/algo_update_new.json"
+    ))
+    .unwrap();
+    algo["o"]["caid"] = json!(id);
+    algo["o"]["aid"] = json!(123_456_789);
+    algo["o"]["s"] = json!("BTCUSDT");
+    algo["o"]["S"] = json!("BUY");
+    algo["o"]["o"] = json!("STOP_MARKET");
+    algo["o"]["q"] = json!(if close_all { "0" } else { submitted_qty });
+    algo["o"]["R"] = json!(true);
+    algo["o"]["cp"] = json!(close_all);
+    algo["o"]["tp"] = json!("45000.00");
+    algo
+}
+
+fn is_order_or_report(event: &ExecutionEvent) -> bool {
+    matches!(event, ExecutionEvent::Order(_) | ExecutionEvent::Report(_))
+}
+
+async fn apply_stop_acceptance(
+    cache: &Rc<RefCell<Cache>>,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+    parent: VenueOrderId,
+) {
+    let ExecutionEvent::Order(accepted @ OrderEventAny::Accepted(_)) =
+        recv_until(rx, is_order_or_report).await
+    else {
+        panic!("Expected parent acceptance");
+    };
+
+    let order = cache.borrow_mut().update_order(&accepted).unwrap();
+    assert_eq!(order.venue_order_id(), Some(parent));
+}
+
+async fn apply_stop_update(
+    cache: &Rc<RefCell<Cache>>,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+    child: VenueOrderId,
+    quantity: &str,
+) {
+    let ExecutionEvent::Order(updated @ OrderEventAny::Updated(_)) =
+        recv_until(rx, is_order_or_report).await
+    else {
+        panic!("Expected matching-engine ID or quantity update");
+    };
+
+    let order = cache.borrow_mut().update_order(&updated).unwrap();
+    assert_eq!(order.venue_order_id(), Some(child));
+    assert_eq!(order.quantity(), Quantity::from(quantity));
+}
+
+async fn position_fill_command(
+    client: &dyn ExecutionClient,
+    instrument_id: InstrumentId,
+) -> GenerateFillReports {
+    let ts = get_atomic_clock_realtime().get_time_ns();
+
+    let positions = GeneratePositionStatusReports::new(
+        nautilus_core::UUID4::new(),
+        ts,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+
+    run_report_task(
+        client
+            .generate_position_status_reports_task(&positions)
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+
+    GenerateFillReports::new(
+        nautilus_core::UUID4::new(),
+        ts,
+        Some(instrument_id),
+        None,
+        None,
+        None,
+        None,
+        Some(positions.command_id),
+        None,
+    )
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_query_order_child_id_allows_finished_resize_before_trade() {
+    let (addr, _) = start_exec_test_server_with_query_capture_and_responses(
+        CommandResponses {
+            algo_order_status: Some("TRIGGERED"),
+            algo_quantity: Some("0.005"),
+            completed_qty: "0",
+            actual_order_query: CommandResponse::VenueReject {
+                code: -2013,
+                msg: "Order does not exist.",
+            },
+            ..Default::default()
+        },
+        ReportFixtureMode::DirectAlgo,
+    )
+    .await;
+
+    let (ws_addr, injector) = start_injectable_test_server().await;
+    let (mut client, mut rx, cache) = create_test_execution_client(
+        format!("http://{addr}"),
+        format!("ws://{ws_addr}/ws-inject"),
+    );
+    let id = ClientOrderId::from("test-algo-order-1");
+    let account = AccountId::from("BINANCE-001");
+    let parent = VenueOrderId::from("123456789");
+    let child = VenueOrderId::from("22542179");
+    add_test_account_to_cache(&cache, account);
+    add_test_instrument_to_cache(&cache);
+    add_stream_stop_to_cache(&cache, id, account, "0.005", Some(parent));
+    client.start().unwrap();
+    client.connect().await.unwrap();
+    client
+        .query_order(QueryOrder::new(
+            test_trader_id(),
+            Some(*BINANCE_CLIENT_ID),
+            test_strategy_id(),
+            test_instrument_id(),
+            id,
+            Some(parent),
+            nautilus_core::UUID4::new(),
+            get_atomic_clock_realtime().get_time_ns(),
+            Some(algo_order_query_params()),
+            None,
+            None,
+        ))
+        .unwrap();
+    apply_stop_update(&cache, &mut rx, child, "0.005").await;
+
+    let ExecutionEvent::Report(ExecutionReport::Order(report)) =
+        recv_until(&mut rx, is_order_or_report).await
+    else {
+        panic!("Expected the triggered parent without executions");
+    };
+
+    assert_eq!(report.venue_order_id, child);
+    assert_eq!(report.filled_qty, Quantity::from("0.000"));
+    let mut finished = stop_algo_update(id, "0.003", false);
+    finished["o"]["X"] = json!("FINISHED");
+    finished["o"]["aq"] = json!("0.003");
+    finished["o"]["ai"] = json!(child);
+    let mut trade: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../test_data/futures/user_data_json/order_update_trade.json"
+    ))
+    .unwrap();
+    trade["o"]["c"] = json!(id);
+    trade["o"]["i"] = json!(22_542_179);
+    trade["o"]["X"] = json!("FILLED");
+    trade["o"]["ps"] = json!("BOTH");
+    trade["o"]["R"] = json!(true);
+
+    for field in ["q", "l", "z"] {
+        trade["o"][field] = json!("0.003");
+    }
+
+    wait_until_async(
+        || async { injector.receiver_count() > 0 },
+        Duration::from_secs(5),
+    )
+    .await;
+    injector.send(finished.to_string()).unwrap();
+    injector.send(trade.to_string()).unwrap();
+    apply_stop_update(&cache, &mut rx, child, "0.003").await;
+    let (mut manager, engine) =
+        execution_reconciliation(cache.clone(), test_trader_id(), Box::new(client));
+
+    let ExecutionEvent::Report(report @ ExecutionReport::Fill(_)) =
+        recv_until(&mut rx, is_order_or_report).await
+    else {
+        panic!("Expected the delayed child trade");
+    };
+
+    manager.reconcile_execution_report(&report, &engine);
+    let order = cache.borrow().order_owned(&id).unwrap();
+    assert_eq!(order.status(), OrderStatus::Filled);
+    assert_eq!(order.venue_order_id(), Some(child));
+    assert_eq!(order.quantity(), Quantity::from("0.003"));
+    assert_eq!(order.filled_qty(), Quantity::from("0.003"));
+    assert_eq!(order.trade_ids(), vec![&TradeId::from("12345678")]);
+}
+
+#[rstest]
+#[case::stream_first(true, "TRIGGERED", false, "0.001")]
+#[case::http_first(false, "TRIGGERED", false, "0.001")]
+#[case::http_before_finished(false, "FINISHED", false, "0.001")]
+#[case::stream_terminal(true, "TRIGGERED", true, "0.001")]
+#[case::finished_without_trigger(true, "FINISHED", false, "0.001")]
+#[case::finished_close_all(true, "FINISHED", false, "0.002")]
+#[tokio::test]
+async fn test_query_order_recovers_fills_across_stream_promotion(
+    #[case] stream_first: bool,
+    #[case] status: &str,
+    #[case] cancel: bool,
+    #[case] completed_qty: &'static str,
+) {
+    let close_all = completed_qty != "0.001";
+
+    let submitted_qty = if stream_first { "0.001" } else { "0.005" };
+    let (addr, injector, delay, _) = start_delayed_trade_server(
+        completed_qty,
+        (!close_all).then_some(submitted_qty),
+        None,
+        None,
+    )
+    .await;
+    let (mut client, mut rx, cache) =
+        create_test_execution_client(format!("http://{addr}"), format!("ws://{addr}/ws-inject"));
+    let id = ClientOrderId::from("test-algo-order-1");
+    let account = AccountId::from("BINANCE-001");
+    let parent = VenueOrderId::from("123456789");
+    let child = VenueOrderId::from("22542179");
+    add_test_account_to_cache(&cache, account);
+    add_test_instrument_to_cache(&cache);
+    add_stream_stop_to_cache(&cache, id, account, submitted_qty, None);
+    client.start().unwrap();
+    client.connect().await.unwrap();
+    wait_until_async(
+        || async { injector.receiver_count() > 0 },
+        Duration::from_secs(5),
+    )
+    .await;
+
+    let algo = stop_algo_update(id, submitted_qty, close_all);
+    if stream_first {
+        injector.send(algo.to_string()).unwrap();
+        apply_stop_acceptance(&cache, &mut rx, parent).await;
+    }
+
+    client
+        .query_order(QueryOrder::new(
+            test_trader_id(),
+            Some(*BINANCE_CLIENT_ID),
+            test_strategy_id(),
+            test_instrument_id(),
+            id,
+            stream_first.then_some(parent),
+            nautilus_core::UUID4::new(),
+            get_atomic_clock_realtime().get_time_ns(),
+            None,
+            None,
+            None,
+        ))
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), delay.requested.notified())
+        .await
+        .unwrap();
+    let mut update = algo.clone();
+    update["o"]["X"] = json!(status);
+    update["o"]["aq"] = json!(completed_qty);
+    update["o"]["ai"] = json!(child);
+    let mut canceled = update.clone();
+    canceled["o"]["X"] = json!("CANCELED");
+
+    if stream_first {
+        injector.send(update.to_string()).unwrap();
+    } else {
+        delay.release.notify_one();
+    }
+
+    apply_stop_update(&cache, &mut rx, child, "0.001").await;
+
+    if cancel {
+        injector.send(canceled.to_string()).unwrap();
+        assert!(matches!(
+            recv_until(&mut rx, is_order_or_report).await,
+            ExecutionEvent::Order(OrderEventAny::Canceled(_))
+        ));
+    }
+
+    if stream_first {
+        delay.release.notify_one();
+    }
+
+    if close_all {
+        apply_stop_update(&cache, &mut rx, child, completed_qty).await;
+    }
+
+    let event = recv_until(&mut rx, is_order_or_report).await;
+
+    let ExecutionEvent::Report(ExecutionReport::OrderWithFills(report, fills)) = event else {
+        panic!("Expected recovered trades immediately after promotion, was {event:?}");
+    };
+
+    assert_eq!(report.client_order_id, Some(id));
+    assert_eq!(report.venue_order_id, child);
+    assert_eq!(fills.len(), 1);
+    assert_eq!(fills[0].venue_order_id, child);
+    assert_eq!(fills[0].trade_id, TradeId::from("12345678"));
+    assert_eq!(fills[0].last_qty, Quantity::from(completed_qty));
+    assert_eq!(fills[0].last_px, Price::from("50000.00"));
+    assert_eq!(fills[0].commission, Money::from("0.01 USDT"));
+
+    if !stream_first {
+        injector.send(algo.to_string()).unwrap();
+        injector.send(update.to_string()).unwrap();
+
+        if status == "FINISHED" {
+            canceled["o"]["caid"] = json!("stream-marker");
+            canceled["o"]["aid"] = json!(123_456_790);
+            canceled["o"]["ai"] = json!("");
+            injector.send(canceled.to_string()).unwrap();
+
+            let marker = recv_until(&mut rx, is_order_or_report).await;
+
+            let ExecutionEvent::Report(ExecutionReport::Order(marker)) = marker else {
+                panic!("Unexpected update after child size recovery: {marker:?}");
+            };
+
+            assert_eq!(
+                marker.client_order_id,
+                Some(ClientOrderId::from("stream-marker"))
+            );
+            return;
+        }
+
+        injector.send(canceled.to_string()).unwrap();
+        let next = recv_until(&mut rx, is_order_or_report).await;
+        assert!(
+            matches!(next, ExecutionEvent::Order(OrderEventAny::Canceled(_))),
+            "Unexpected late update {next:?}"
+        );
+    }
+}
+
+#[rstest]
+#[case::unacknowledged(None, None, false)]
+#[case::queued_parent(None, Some("NEW"), false)]
+#[case::queued_child(None, Some("FINISHED"), false)]
+#[case::pending_cancel(None, None, true)]
+#[case::wrong_side(Some("side"), None, false)]
+#[case::wrong_position(Some("position"), None, false)]
+#[case::excess_quantity(Some("quantity"), None, false)]
+#[tokio::test]
+async fn test_futures_recovers_partial_stop_before_parent_acceptance(
+    #[case] conflicting_trade: Option<&'static str>,
+    #[case] queued: Option<&str>,
+    #[case] cancel: bool,
+    #[values(true, false)] use_position_ids: bool,
+) {
+    let (addr, injector, delay, queries) = start_delayed_trade_server(
+        "0.001",
+        Some("0.003"),
+        Some(("EXPIRED", "0.003", false)),
+        conflicting_trade,
+    )
+    .await;
+    let (mut client, mut rx, cache) = create_test_execution_client_with_position_ids(
+        format!("http://{addr}"),
+        format!("ws://{addr}/ws-inject"),
+        use_position_ids,
+    );
+    let id = ClientOrderId::from("test-algo-order-1");
+    let account = AccountId::from("BINANCE-001");
+    let child = VenueOrderId::from("22542179");
+    add_test_account_to_cache(&cache, account);
+    add_test_instrument_to_cache(&cache);
+    add_stream_stop_to_cache(&cache, id, account, "0.003", None);
+    client.start().unwrap();
+    client.connect().await.unwrap();
+    wait_until_async(
+        || async { injector.receiver_count() > 0 },
+        Duration::from_secs(5),
+    )
+    .await;
+
+    let cmd = position_fill_command(&client, test_instrument_id()).await;
+
+    let algo = stop_algo_update(id, "0.003", false);
+
+    if cancel {
+        let pending = OrderPendingCancelSpec::builder()
+            .trader_id(test_trader_id())
+            .strategy_id(test_strategy_id())
+            .instrument_id(test_instrument_id())
+            .client_order_id(id)
+            .account_id(account)
+            .build();
+        cache
+            .borrow_mut()
+            .update_order(&OrderEventAny::PendingCancel(pending))
+            .unwrap();
+    }
+
+    let acceptance = queue_stop_acceptance(&injector, &mut rx, &algo, child, queued).await;
+
+    delay.release.notify_one();
+    let result = run_report_task(client.generate_fill_reports_task(&cmd).unwrap()).await;
+
+    let expected = match conflicting_trade {
+        Some("quantity") => {
+            format!("Binance Futures trades exceed terminal executed quantity for {id}")
+        }
+        Some(_) => format!("Binance Futures fill conflicts with the side or position of {id}"),
+        None => "Binance Futures fill awaits order reconciliation".to_string(),
+    };
+
+    assert_eq!(result.unwrap_err().to_string(), expected);
+
+    if conflicting_trade.is_some() {
+        injector.send(algo.to_string()).unwrap();
+        apply_stop_acceptance(&cache, &mut rx, VenueOrderId::from("123456789")).await;
+        return;
+    }
+
+    let (mut manager, engine) =
+        execution_reconciliation(cache.clone(), test_trader_id(), Box::new(client));
+    engine
+        .borrow_mut()
+        .register_oms_type(test_strategy_id(), OmsType::Netting);
+
+    if let Some(event) = acceptance {
+        manager.process_order_event(&event, &engine);
+        assert_eq!(
+            cache.borrow().order(&id).unwrap().venue_order_id(),
+            Some(if queued == Some("NEW") {
+                VenueOrderId::from("123456789")
+            } else {
+                child
+            })
+        );
+    }
+
+    let poll = || {
+        delay.release.notify_one();
+        let task = engine
+            .borrow()
+            .get_client(&BINANCE_CLIENT_ID)
+            .unwrap()
+            .generate_fill_reports_task(&cmd)
+            .unwrap();
+        run_report_task(task)
+    };
+
+    let ExecutionEvent::Order(update @ OrderEventAny::Updated(_)) =
+        recv_until(&mut rx, is_order_or_report).await
+    else {
+        panic!("Expected child binding before acknowledgment");
+    };
+
+    manager.process_order_event(&update, &engine);
+    let bound = cache.borrow().order_owned(&id).unwrap();
+    assert_eq!(bound.venue_order_id(), Some(child));
+
+    if cancel {
+        assert_eq!(bound.status(), OrderStatus::PendingCancel);
+        assert!(bound.has_pending_cancel_command());
+    } else {
+        if queued.is_none() {
+            assert_eq!(bound.status(), OrderStatus::Submitted);
+        }
+
+        if queued != Some("NEW") {
+            engine
+                .borrow()
+                .get_client(&BINANCE_CLIENT_ID)
+                .unwrap()
+                .cancel_order(cancel_order_command_without_venue_id(id))
+                .unwrap();
+            let request = wait_for_query(&queries, "orderCancel").await;
+            assert_eq!(request.query["orderId"], "22542179");
+            assert!(!queries.lock().iter().any(|q| q.path == "algoOrderCancel"));
+        }
+
+        let ExecutionEvent::Report(status @ ExecutionReport::Order(_)) =
+            recv_until(&mut rx, is_order_or_report).await
+        else {
+            panic!("Expected matching-engine order report");
+        };
+
+        manager.reconcile_execution_report(&status, &engine);
+        assert_eq!(
+            cache.borrow().order(&id).unwrap().status(),
+            OrderStatus::Accepted
+        );
+    }
+
+    let ready = cache.borrow().order_owned(&id).unwrap();
+    assert_eq!(ready.venue_order_id(), Some(child));
+    assert_eq!(ready.filled_qty(), Quantity::from("0.000"));
+
+    // The node can discard a completed collection after unrelated position activity
+    let discarded = poll().await.unwrap();
+    let fills = poll().await.unwrap();
+    assert_eq!(discarded[0].trade_id, fills[0].trade_id);
+    let [fill] = fills.try_into().expect("Expected one partial fill");
+    assert_eq!(fill.client_order_id, Some(id));
+    assert_eq!(fill.venue_order_id, child);
+    manager.reconcile_execution_report(&ExecutionReport::Fill(Box::new(fill)), &engine);
+
+    if queued != Some("FINISHED") {
+        assert_late_stop_updates_ignored(&injector, &mut rx, algo, id).await;
+    }
+
+    if cancel {
+        let pending = cache.borrow().order_owned(&id).unwrap();
+        assert_eq!(pending.status(), OrderStatus::PendingCancel);
+        assert_eq!(pending.filled_qty(), Quantity::from("0.001"));
+        let rejected = OrderCancelRejectedSpec::builder()
+            .trader_id(test_trader_id())
+            .strategy_id(test_strategy_id())
+            .instrument_id(test_instrument_id())
+            .client_order_id(id)
+            .venue_order_id(child)
+            .account_id(account)
+            .build();
+        manager.process_order_event(&OrderEventAny::CancelRejected(rejected), &engine);
+    }
+
+    let cache = cache.borrow();
+    let order = cache.order(&id).unwrap();
+    assert_eq!(order.status(), OrderStatus::PartiallyFilled);
+    assert_eq!(order.venue_order_id(), Some(child));
+    assert_eq!(order.filled_qty(), Quantity::from("0.001"));
+    assert_eq!(order.trade_ids(), vec![&TradeId::from("12345678")]);
+}
+
+async fn queue_stop_acceptance(
+    injector: &WsInjector,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+    algo: &serde_json::Value,
+    child: VenueOrderId,
+    queued: Option<&str>,
+) -> Option<OrderEventAny> {
+    let status = queued?;
+    let mut algo = algo.clone();
+    if status == "FINISHED" {
+        algo["o"]["X"] = json!(status);
+        algo["o"]["aq"] = json!("0.001");
+        algo["o"]["ai"] = json!(child);
+    }
+
+    injector.send(algo.to_string()).unwrap();
+
+    let ExecutionEvent::Order(event @ OrderEventAny::Accepted(_)) =
+        recv_until(rx, is_order_or_report).await
+    else {
+        panic!("Expected queued acceptance");
+    };
+
+    Some(event)
+}
+
+async fn assert_late_stop_updates_ignored(
+    injector: &WsInjector,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+    mut algo: serde_json::Value,
+    id: ClientOrderId,
+) {
+    injector.send(algo.to_string()).unwrap();
+    let mut new_child: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../test_data/futures/user_data_json/order_update_new.json"
+    ))
+    .unwrap();
+    new_child["o"]["c"] = json!(id);
+    new_child["o"]["i"] = json!(22_542_179);
+    new_child["o"]["o"] = json!("MARKET");
+    new_child["o"]["ot"] = json!("STOP_MARKET");
+    new_child["o"]["q"] = json!("0.005");
+    new_child["o"]["sp"] = json!("45000.00");
+    new_child["o"]["ps"] = json!("BOTH");
+    new_child["o"]["R"] = json!(true);
+    injector.send(new_child.to_string()).unwrap();
+    algo["o"]["caid"] = json!("stream-marker");
+    algo["o"]["aid"] = json!(123_456_790);
+    algo["o"]["X"] = json!("CANCELED");
+    injector.send(algo.to_string()).unwrap();
+    let event = recv_until(rx, is_order_or_report).await;
+
+    let ExecutionEvent::Report(ExecutionReport::Order(marker)) = event else {
+        panic!("Unexpected event after partial fill: {event:?}");
+    };
+
+    assert_eq!(
+        marker.client_order_id,
+        Some(ClientOrderId::from("stream-marker"))
+    );
+}
+
+#[rstest]
+#[case::trade("0", false)]
+#[case::cancel("0.001", true)]
+#[tokio::test]
+async fn test_finished_stop_promotes_reconciled_parent_before_child_execution(
+    #[case] executed: &str,
+    #[case] canceled: bool,
+    #[values(false, true)] close_all: bool,
+) {
+    let (addr, injector, delay, _) = start_delayed_trade_server(
+        "0.001",
+        Some("0.003"),
+        Some(("EXPIRED", "0.003", false)),
+        None,
+    )
+    .await;
+    let (mut client, mut rx, cache) =
+        create_test_execution_client(format!("http://{addr}"), format!("ws://{addr}/ws-inject"));
+    let id = ClientOrderId::from("test-algo-order-1");
+    let account = AccountId::from("BINANCE-001");
+    let parent = VenueOrderId::from("123456789");
+    let child = VenueOrderId::from("22542179");
+    add_test_account_to_cache(&cache, account);
+    add_test_instrument_to_cache(&cache);
+    add_stream_stop_to_cache(&cache, id, account, "0.003", None);
+    client.start().unwrap();
+    client.connect().await.unwrap();
+    wait_until_async(
+        || async { injector.receiver_count() > 0 },
+        Duration::from_secs(5),
+    )
+    .await;
+    let order = cache.borrow().order_owned(&id).unwrap();
+    let accepted = TestOrderEventStubs::accepted(&order, account, parent);
+    cache.borrow_mut().update_order(&accepted).unwrap();
+    let mut algo = stop_algo_update(id, "0.003", close_all);
+    algo["o"]["X"] = json!("FINISHED");
+    algo["o"]["aq"] = json!(executed);
+    algo["o"]["ai"] = json!(child);
+    injector.send(algo.to_string()).unwrap();
+    let mut trade: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../test_data/futures/user_data_json/order_update_trade.json"
+    ))
+    .unwrap();
+    trade["o"]["c"] = json!(id);
+    trade["o"]["i"] = json!(22_542_179);
+    trade["o"]["o"] = json!("MARKET");
+    trade["o"]["ot"] = json!("STOP_MARKET");
+    trade["o"]["q"] = json!("0.003");
+    trade["o"]["ps"] = json!("BOTH");
+    trade["o"]["R"] = json!(true);
+    trade["o"]["cp"] = json!(close_all);
+
+    if canceled {
+        trade["o"]["x"] = json!("CANCELED");
+        trade["o"]["X"] = json!("CANCELED");
+        trade["o"]["l"] = json!("0");
+        trade["o"]["t"] = json!(0);
+    }
+
+    injector.send(trade.to_string()).unwrap();
+    let cmd = position_fill_command(&client, test_instrument_id()).await;
+    let (mut manager, engine) =
+        execution_reconciliation(cache.clone(), test_trader_id(), Box::new(client));
+    engine
+        .borrow_mut()
+        .register_oms_type(test_strategy_id(), OmsType::Netting);
+
+    let report = loop {
+        match recv_until(&mut rx, is_order_or_report).await {
+            ExecutionEvent::Order(event @ OrderEventAny::Canceled(_)) if canceled => {
+                manager.process_order_event(&event, &engine);
+                delay.release.notify_one();
+                let task = engine
+                    .borrow()
+                    .get_client(&BINANCE_CLIENT_ID)
+                    .unwrap()
+                    .generate_fill_reports_task(&cmd)
+                    .unwrap();
+                let [fill] = run_report_task(task)
+                    .await
+                    .unwrap()
+                    .try_into()
+                    .expect("Expected a single child trade");
+                break ExecutionReport::Fill(Box::new(fill));
+            }
+            ExecutionEvent::Order(event) => {
+                manager.process_order_event(&event, &engine);
+            }
+            ExecutionEvent::Report(report @ ExecutionReport::Fill(_)) if !canceled => break report,
+            other => panic!("Unexpected event {other:?}"),
+        }
+    };
+
+    manager.reconcile_execution_report(&report, &engine);
+    let order = cache.borrow().order_owned(&id).unwrap();
+    assert_eq!(order.venue_order_id(), Some(child));
+    assert_eq!(order.trade_ids(), vec![&TradeId::from("12345678")]);
+    assert_eq!(order.filled_qty(), Quantity::from("0.001"));
+    assert_eq!(
+        order.status(),
+        if canceled {
+            OrderStatus::Canceled
+        } else {
+            OrderStatus::PartiallyFilled
+        }
+    );
+}
+
+#[rstest]
+#[case::restored(Some("0.001"), None, true, false, "0.001")]
+#[case::reconciled(Some("0.001"), None, false, true, "0.001")]
+#[case::partial(Some("0.003"), Some("0.003"), false, true, "0.001")]
+#[case::close_all(None, None, false, true, "0.001")]
+#[case::partial_close_all(None, Some("0.004"), false, true, "0.002")]
+#[case::before_execution(Some("0.003"), Some("0.003"), false, true, "0")]
+#[case::reduced(Some("0.005"), None, false, false, "0.001")]
+#[case::reduced_before_execution(Some("0.005"), None, false, false, "0")]
+#[tokio::test]
+async fn test_position_poll_recovers_finished_stop_without_private_fill(
+    #[case] algo_qty: Option<&'static str>,
+    #[case] partial_qty: Option<&'static str>,
+    #[case] restored: bool,
+    #[case] reconciled: bool,
+    #[case] executed_qty: &'static str,
+) {
+    let trade_qty = if executed_qty == "0" {
+        "0.001"
+    } else {
+        executed_qty
+    };
+
+    let submitted_qty = algo_qty.unwrap_or("0.001");
+    let child_qty = partial_qty.unwrap_or("0.001");
+    let pending = partial_qty.is_some() || algo_qty.is_none();
+    let (addr, injector, delay, queries) = start_delayed_trade_server(
+        trade_qty,
+        algo_qty,
+        partial_qty.map(|qty| ("EXPIRED", qty, false)),
+        None,
+    )
+    .await;
+    let (mut client, mut rx, cache) =
+        create_test_execution_client(format!("http://{addr}"), format!("ws://{addr}/ws-inject"));
+    let id = ClientOrderId::from("test-algo-order-1");
+    let account = AccountId::from("BINANCE-001");
+    let parent = VenueOrderId::from("123456789");
+    let child = VenueOrderId::from("22542179");
+    add_test_account_to_cache(&cache, account);
+    add_test_instrument_to_cache(&cache);
+    add_stream_stop_to_cache(
+        &cache,
+        id,
+        account,
+        submitted_qty,
+        restored.then_some(parent),
+    );
+    client.start().unwrap();
+    client.connect().await.unwrap();
+    wait_until_async(
+        || async { injector.receiver_count() > 0 },
+        Duration::from_secs(5),
+    )
+    .await;
+
+    let mut algo = stop_algo_update(id, submitted_qty, algo_qty.is_none());
+
+    if reconciled {
+        let order = cache.borrow().order_owned(&id).unwrap();
+        let accepted = TestOrderEventStubs::accepted(&order, account, parent);
+        cache.borrow_mut().update_order(&accepted).unwrap();
+    } else if !restored {
+        injector.send(algo.to_string()).unwrap();
+        apply_stop_acceptance(&cache, &mut rx, parent).await;
+    }
+
+    algo["o"]["X"] = json!("FINISHED");
+    algo["o"]["aq"] = json!(executed_qty);
+    algo["o"]["ai"] = json!(child);
+    injector.send(algo.to_string()).unwrap();
+
+    if pending {
+        let ExecutionEvent::Order(accepted @ OrderEventAny::Accepted(_)) =
+            recv_until(&mut rx, is_order_or_report).await
+        else {
+            panic!("Expected late acceptance");
+        };
+
+        assert!(cache.borrow_mut().update_order(&accepted).is_err());
+        assert_eq!(
+            cache.borrow().order(&id).unwrap().venue_order_id(),
+            Some(parent)
+        );
+    } else {
+        apply_stop_update(&cache, &mut rx, child, submitted_qty).await;
+    }
+
+    let cmd = position_fill_command(&client, test_instrument_id()).await;
+
+    if submitted_qty != child_qty || pending {
+        delay.release.notify_one();
+        let error = run_report_task(client.generate_fill_reports_task(&cmd).unwrap())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Binance Futures fill awaits order reconciliation"
+        );
+
+        apply_stop_update(&cache, &mut rx, child, child_qty).await;
+    }
+
+    if partial_qty.is_some() {
+        client
+            .cancel_order(cancel_order_command_without_venue_id(id))
+            .unwrap();
+        let cancel = wait_for_query(&queries, "orderCancel").await;
+        assert_eq!(cancel.query["orderId"], "22542179");
+        assert!(!queries.lock().iter().any(|q| q.path == "algoOrderCancel"));
+    }
+
+    delay.release.notify_one();
+    let fills = run_report_task(client.generate_fill_reports_task(&cmd).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(fills.len(), 1);
+    assert_eq!(fills[0].client_order_id, Some(id));
+    assert_eq!(fills[0].venue_order_id, child);
+    assert_eq!(fills[0].trade_id, TradeId::from("12345678"));
+    assert_eq!(fills[0].last_qty, Quantity::from(trade_qty));
+    assert_eq!(fills[0].commission, Money::from("0.01 USDT"));
+    let (mut manager, engine) =
+        execution_reconciliation(cache.clone(), test_trader_id(), Box::new(client));
+    engine
+        .borrow_mut()
+        .register_oms_type(test_strategy_id(), OmsType::Netting);
+    let fill = ExecutionReport::Fill(Box::new(fills.into_iter().next().unwrap()));
+    manager.reconcile_execution_report(&fill, &engine);
+    manager.reconcile_execution_report(&fill, &engine);
+    let cache = cache.borrow();
+    let order = cache.order(&id).unwrap();
+    assert_eq!(order.venue_order_id(), Some(child));
+    assert_eq!(order.quantity(), Quantity::from(child_qty));
+    assert_eq!(order.filled_qty(), Quantity::from(trade_qty));
+    assert_eq!(order.trade_ids(), vec![&TradeId::from("12345678")]);
+    assert_eq!(
+        order.status(),
+        if partial_qty.is_some() {
+            OrderStatus::PartiallyFilled
+        } else {
+            OrderStatus::Filled
+        }
+    );
+}
+
+#[rstest]
+#[case::parent(
+    Some("123456789"),
+    false,
+    false,
+    "venue-trigger-child",
+    Some("0.001"),
+    false
+)]
+#[case::client(None, false, false, "venue-trigger-child", Some("0.001"), false)]
+#[case::child(
+    Some("22542179"),
+    false,
+    true,
+    "venue-trigger-child",
+    Some("0.001"),
+    false
+)]
+#[case::child_first(
+    Some("22542179"),
+    false,
+    false,
+    "venue-trigger-child",
+    Some("0.001"),
+    false
+)]
+#[case::position_poll(None, true, false, "venue-trigger-child", Some("0.001"), false)]
+#[case::missing_actual_qty(None, true, false, "venue-trigger-child", None, false)]
+#[case::zero_actual_qty(None, true, false, "venue-trigger-child", Some("0"), false)]
+#[case::shared_client_id(None, true, false, "test-algo-order-1", Some("0.001"), false)]
+#[case::close_query(
+    Some("123456789"),
+    false,
+    false,
+    "venue-trigger-child",
+    Some("0.002"),
+    false
+)]
+#[case::close_poll(None, true, false, "venue-trigger-child", Some("0.002"), false)]
+#[case::close_bound(
+    Some("22542179"),
+    true,
+    false,
+    "venue-trigger-child",
+    Some("0.002"),
+    false
+)]
+#[case::late_parent(None, false, false, "venue-trigger-child", Some("0.001"), true)]
+#[case::late_parent_regular(None, false, false, "test-algo-order-1", Some("0.001"), true)]
+#[tokio::test]
+async fn test_futures_recovers_triggered_order_with_matching_engine_fills(
+    #[case] venue_id: Option<&str>,
+    #[case] position_poll: bool,
+    #[case] promoted: bool,
+    #[case] child_client_id: &'static str,
+    #[case] actual_qty: Option<&'static str>,
+    #[case] late_parent: bool,
+) {
+    let completed_qty = actual_qty.filter(|qty| *qty != "0").unwrap_or("0.001");
+    let close_position = completed_qty != "0.001";
+    let incomplete = actual_qty != Some(completed_qty);
+    let needs_child = close_position || incomplete;
+
+    let (addr, queries) = start_exec_test_server_with_query_capture_and_responses(
+        CommandResponses {
+            actual_order_client_id: Some(child_client_id),
+            completed_qty,
+            algo_order_status: incomplete.then_some("FINISHED"),
+            algo_executed_qty: actual_qty,
+            actual_order_query: match (position_poll, needs_child) {
+                (true, false) => DelayedSuccess,
+                _ => Success,
+            },
+            submit: CommandResponse::VenueReject {
+                code: -2013,
+                msg: "Order does not exist.",
+            },
+            ..Default::default()
+        },
+        ReportFixtureMode::DirectAlgo,
+    )
+    .await;
+
+    let (mut client, mut rx, cache) =
+        create_test_execution_client(format!("http://{addr}"), format!("ws://{addr}/ws"));
+    let client_order_id = ClientOrderId::from("test-algo-order-1");
+    let parent = VenueOrderId::from("123456789");
+    add_test_account_to_cache(&cache, AccountId::from("BINANCE-001"));
+    add_test_instrument_to_cache(&cache);
+    let child = VenueOrderId::from("22542179");
+    let venue_id = venue_id.map(VenueOrderId::from);
+    let initial_id = venue_id.unwrap_or(parent);
+
+    if promoted {
+        add_triggered_stop_market_order_to_cache(&cache, client_order_id, parent, child);
+    } else {
+        add_recovery_stop_to_cache(
+            &cache,
+            client_order_id,
+            (!late_parent).then_some(initial_id),
+            close_position.then(|| Quantity::from(completed_qty)),
+        );
+    }
+
+    client.start().unwrap();
+    client.connect().await.unwrap();
+
+    let command = position_fill_command(&client, test_instrument_id()).await;
+
+    if position_poll {
+        queries.lock().clear();
+        let task = client.generate_fill_reports_task(&command).unwrap();
+        let err = run_report_task(task).await.unwrap_err();
+        let lookups: Vec<_> = queries
+            .lock()
+            .iter()
+            .filter(|query| query.path == "order")
+            .map(|query| query.query["orderId"].clone())
+            .collect();
+        assert_eq!(lookups, vec![child.to_string(); usize::from(needs_child)]);
+        assert_eq!(
+            err.to_string(),
+            "Binance Futures fill awaits order reconciliation"
+        );
+        assert_eq!(
+            cache
+                .borrow()
+                .order(&client_order_id)
+                .unwrap()
+                .venue_order_id(),
+            Some(initial_id)
+        );
+    } else {
+        client
+            .query_order(QueryOrder::new(
+                test_trader_id(),
+                Some(*BINANCE_CLIENT_ID),
+                test_strategy_id(),
+                test_instrument_id(),
+                client_order_id,
+                venue_id,
+                nautilus_core::UUID4::new(),
+                command.ts_init,
+                None,
+                None,
+                None,
+            ))
+            .unwrap();
+    }
+
+    if late_parent {
+        let order = cache.borrow().order_owned(&client_order_id).unwrap();
+        let accepted =
+            TestOrderEventStubs::accepted(&order, AccountId::from("BINANCE-001"), parent);
+        cache.borrow_mut().update_order(&accepted).unwrap();
+    }
+
+    let update = if initial_id == child && !position_poll {
+        None
+    } else {
+        let event = recv_until(&mut rx, |event| {
+            matches!(event, ExecutionEvent::Order(_) | ExecutionEvent::Report(_))
+        })
+        .await;
+
+        let ExecutionEvent::Order(update @ OrderEventAny::Updated(_)) = event else {
+            panic!("Expected venue ID update before fill, was {event:?}");
+        };
+
+        Some(update)
+    };
+
+    let bundle = if position_poll {
+        assert!(
+            std::iter::from_fn(|| rx.try_recv().ok()).all(|event| !matches!(
+                event,
+                ExecutionEvent::Order(_) | ExecutionEvent::Report(_)
+            ))
+        );
+
+        None
+    } else {
+        let event = recv_until(&mut rx, |event| matches!(event, ExecutionEvent::Report(_))).await;
+
+        let ExecutionEvent::Report(ExecutionReport::OrderWithFills(report, trades)) = event else {
+            panic!("Expected order and trades, was {event:?}");
+        };
+
+        assert_eq!(report.client_order_id, Some(client_order_id));
+        assert_eq!(report.venue_order_id, VenueOrderId::from("22542179"));
+        assert_eq!(trades.len(), 1);
+        assert_eq!(trades[0].venue_order_id, report.venue_order_id);
+        assert_eq!(trades[0].trade_id, TradeId::from("12345678"));
+
+        Some(ExecutionReport::OrderWithFills(report, trades))
+    };
+
+    let replay = client.generate_fill_reports_task(&command).unwrap();
+    let (mut manager, engine) =
+        execution_reconciliation(cache.clone(), test_trader_id(), Box::new(client));
+    engine
+        .borrow_mut()
+        .register_oms_type(test_strategy_id(), OmsType::Netting);
+
+    if let Some(update) = update {
+        manager.process_order_event(&update, &engine);
+        assert_eq!(
+            cache.borrow().order(&client_order_id).unwrap().quantity(),
+            Quantity::from(completed_qty)
+        );
+    }
+
+    let mut fills = run_report_task(replay).await.unwrap();
+    assert_eq!(fills.len(), 1);
+    let mut fill = fills.pop().unwrap();
+    assert_eq!(fill.venue_order_id, child);
+    assert_eq!(fill.client_order_id, Some(client_order_id));
+    assert!(matches!(
+        manager
+            .prepare_position_fill_report(&mut fill, &[])
+            .unwrap(),
+        PositionFillReportPreparation::Ready,
+    ));
+    let fill = ExecutionReport::Fill(Box::new(fill));
+
+    manager.reconcile_execution_report(bundle.as_ref().unwrap_or(&fill), &engine);
+
+    assert_eq!(
+        cache.borrow().order(&client_order_id).unwrap().status(),
+        OrderStatus::Filled
+    );
+    manager.reconcile_execution_report(&fill, &engine);
+    let cache = cache.borrow();
+    let order = cache.order(&client_order_id).unwrap();
+    assert_eq!(order.venue_order_id(), Some(VenueOrderId::from("22542179")));
+    assert_eq!(order.status(), OrderStatus::Filled);
+    assert_eq!(order.filled_qty(), Quantity::from(completed_qty));
+    assert_eq!(cache.orders(None, None, None, None, None).len(), 1);
+    assert_eq!(order.trade_ids(), vec![&TradeId::from("12345678")]);
+    let positions = cache.positions(None, None, None, None, None);
+    assert_eq!(positions.len(), 1);
+    assert_eq!(positions[0].is_closed(), close_position);
+    assert_eq!(positions[0].events.len(), 1 + usize::from(close_position));
+    let trade = positions[0].events.last().unwrap();
+    assert_eq!(trade.commission, Some(Money::from("0.01 USDT")));
+    assert_eq!(trade.venue_order_id, child);
+}
+
+#[rstest]
+#[case::promoted_without_algo_service(false, false)]
+#[case::hedge_leg(true, false)]
+#[case::hedge_leg_without_parent_side(true, true)]
+#[tokio::test]
+async fn test_futures_recovers_child_by_venue_id(
+    #[case] hedge: bool,
+    #[case] omit_algo_position_side: bool,
+) {
+    let missing = CommandResponse::VenueReject {
+        code: -2013,
+        msg: "Order does not exist.",
+    };
+
+    let (addr, queries) = start_exec_test_server_with_query_capture_and_responses_and_hedge_mode(
+        CommandResponses {
+            actual_order_client_id: Some("venue-trigger-child"),
+            submit: missing,
+            omit_algo_position_side,
+            algo_order_status: (!hedge).then_some("NEW"),
+            algo_order_response: missing,
+            ..Default::default()
+        },
+        ReportFixtureMode::DirectAlgo,
+        hedge,
+    )
+    .await;
+
+    let (mut client, _rx, cache) =
+        create_test_execution_client(format!("http://{addr}"), format!("ws://{addr}/ws"));
+    let id = ClientOrderId::from("test-algo-order-1");
+    let child = VenueOrderId::from("22542179");
+    add_test_account_to_cache(&cache, AccountId::from("BINANCE-001"));
+    add_test_instrument_to_cache(&cache);
+    add_recovery_stop_to_cache(
+        &cache,
+        id,
+        Some(if hedge {
+            child
+        } else {
+            VenueOrderId::from("123456789")
+        }),
+        Some(Quantity::from("0.001")),
+    );
+
+    if !hedge {
+        update_cached_venue_order_id(&cache, test_instrument_id(), id, child);
+    }
+
+    client.start().unwrap();
+    client.connect().await.unwrap();
+    queries.lock().clear();
+
+    let cmd = position_fill_command(&client, test_instrument_id()).await;
+
+    let fills = run_report_task(client.generate_fill_reports_task(&cmd).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(fills.len(), 1);
+    assert_eq!(fills[0].client_order_id, Some(id));
+    assert_eq!(fills[0].venue_order_id, child);
+    assert_eq!(fills[0].trade_id, TradeId::from("12345678"));
+    assert_eq!(
+        fills[0].venue_position_id,
+        hedge.then(|| PositionId::from("BTCUSDT-PERP.BINANCE-SHORT"))
+    );
+    assert!(queries.lock().iter().any(|q| q.path == "order"
+        && q.query.get("orderId").map(String::as_str) == Some("22542179")
+        && !q.query.contains_key("origClientOrderId")));
+}
+
+#[rstest]
+#[case::submitted(None, None, None, "0.002", Success, Success, false)]
+#[case::reduced_with_dormant_stop(
+    Some("22542179"),
+    Some("0.005"),
+    None,
+    "0.001",
+    Success,
+    Success,
+    false
+)]
+#[case::child_timeout(
+    Some("22542179"),
+    Some("0.005"),
+    Some("order"),
+    "0.002",
+    DelayedSuccess,
+    Success,
+    false
+)]
+#[case::close_all_child_timeout(
+    Some("123456789"),
+    None,
+    Some("order"),
+    "0.002",
+    DelayedSuccess,
+    Success,
+    false
+)]
+#[case::parent_timeout(
+    Some("22542179"),
+    None,
+    Some("algoOrder"),
+    "0.002",
+    DelayedSuccess,
+    DelayedSuccess,
+    false
+)]
+#[case::regular_unavailable(None, None, None, "0.002", AmbiguousFailure, Success, false)]
+#[case::regular_stalled(None, None, None, "0.002", DelayedSuccess, Success, false)]
+#[case::algo_unavailable(
+    Some("22542179"),
+    None,
+    None,
+    "0.001",
+    Success,
+    AmbiguousFailure,
+    false
+)]
+#[case::algo_stalled(Some("22542179"), None, None, "0.001", Success, DelayedSuccess, false)]
+#[case::partial(None, None, None, "0.002", Success, Success, true)]
+#[case::stale_parent(
+    Some("22542179"),
+    None,
+    Some("order"),
+    "0.002",
+    DelayedSuccess,
+    Success,
+    false
+)]
+#[tokio::test]
+async fn test_futures_recovers_reduce_only_stop_with_child_quantity(
+    #[case] initial_id: Option<&str>,
+    #[case] algo_quantity: Option<&'static str>,
+    #[case] delayed: Option<&'static str>,
+    #[case] completed_qty: &'static str,
+    #[case] regular: CommandResponse,
+    #[case] algo: CommandResponse,
+    #[case] partial: bool,
+) {
+    let dormant_stop = algo_quantity.is_some() && delayed.is_none();
+    let regular_only = matches!((initial_id, regular), (None, Success));
+
+    // A lookup by the submitted ID can stall while the child remains available by orderId
+    let (child_client_id, submit, actual_order_query) = match (initial_id, regular) {
+        (None, AmbiguousFailure | DelayedSuccess) => ("venue-trigger-child", regular, Success),
+        _ if dormant_stop => ("test-algo-order-1", DelayedSuccess, regular),
+        _ => ("test-algo-order-1", regular, regular),
+    };
+
+    let (addr, queries) = start_exec_test_server_with_query_capture_and_responses(
+        CommandResponses {
+            actual_order_client_id: Some(child_client_id),
+            submit,
+            actual_order_query,
+            algo_order_response: algo,
+            algo_order_status: match (delayed, initial_id, algo_quantity) {
+                (Some("order"), Some("22542179"), None) => Some("NEW"),
+                _ if regular_only || !matches!(algo, Success) => Some("TRIGGERING"),
+                _ => None,
+            },
+            completed_qty,
+            trade_qty: partial.then_some("0.001"),
+            algo_quantity,
+            ..Default::default()
+        },
+        ReportFixtureMode::DirectAlgo,
+    )
+    .await;
+
+    let (mut client, mut rx, cache) =
+        create_test_execution_client(format!("http://{addr}"), format!("ws://{addr}/ws"));
+    let id = ClientOrderId::from("test-algo-order-1");
+    let child = VenueOrderId::from("22542179");
+    let quantity = Quantity::from(completed_qty);
+    add_test_account_to_cache(&cache, AccountId::from("BINANCE-001"));
+    add_test_instrument_to_cache(&cache);
+    add_recovery_stop_to_cache(
+        &cache,
+        id,
+        initial_id.map(VenueOrderId::from),
+        Some(quantity),
+    );
+
+    if dormant_stop {
+        add_recovery_stop_to_cache(&cache, ClientOrderId::from("dormant-stop"), None, None);
+    }
+
+    client.start().unwrap();
+    client.connect().await.unwrap();
+    queries.lock().clear();
+
+    let cmd = position_fill_command(&client, test_instrument_id()).await;
+    if let Some(path) = delayed {
+        let task = client.generate_fill_reports_task(&cmd).unwrap();
+        let request = async move {
+            task.collection.await;
+            (task.finish)()
+        };
+
+        tokio::pin!(request);
+        tokio::select! {
+            _ = wait_for_query(&queries, path) => {}
+            _ = &mut request => panic!("Expected delayed {path} lookup"),
+        }
+        tokio::time::pause();
+        let err = tokio::time::timeout(Duration::from_secs(1), request)
+            .await
+            .expect("Identity lookup exhausted the reconciliation deadline")
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Binance Futures fill may belong to an unresolved submitted order"
+        );
+        let order = cache.borrow().order_owned(&id).unwrap();
+        assert_eq!(order.quantity(), Quantity::from("0.001"));
+        assert_eq!(order.filled_qty(), Quantity::from("0.000"));
+        assert!(
+            std::iter::from_fn(|| rx.try_recv().ok()).all(|event| !matches!(
+                event,
+                ExecutionEvent::Order(_) | ExecutionEvent::Report(_)
+            ))
+        );
+        return;
+    }
+
+    let request = run_report_task(client.generate_fill_reports_task(&cmd).unwrap());
+    let (mut manager, engine) =
+        execution_reconciliation(cache.clone(), test_trader_id(), Box::new(client));
+    engine
+        .borrow_mut()
+        .register_oms_type(test_strategy_id(), OmsType::Netting);
+
+    let fills = if initial_id.is_none() {
+        assert_eq!(
+            request.await.unwrap_err().to_string(),
+            "Binance Futures fill awaits order reconciliation"
+        );
+        let event = recv_until(&mut rx, |event| matches!(event, ExecutionEvent::Order(_))).await;
+
+        let ExecutionEvent::Order(update @ OrderEventAny::Updated(_)) = event else {
+            panic!("Expected a quantity update, was {event:?}");
+        };
+
+        manager.process_order_event(&update, &engine);
+        assert_eq!(cache.borrow().order(&id).unwrap().quantity(), quantity);
+        assert_eq!(
+            cache.borrow().order(&id).unwrap().venue_order_id(),
+            Some(child)
+        );
+
+        if partial {
+            let first = OrderFilledSpec::builder()
+                .trader_id(test_trader_id())
+                .strategy_id(test_strategy_id())
+                .instrument_id(test_instrument_id())
+                .client_order_id(id)
+                .venue_order_id(child)
+                .account_id(AccountId::from("BINANCE-001"))
+                .trade_id(TradeId::from("12345679"))
+                .order_side(OrderSide::Buy)
+                .last_qty(Quantity::from("0.001"))
+                .last_px(Price::from("50500.00"))
+                .currency(Currency::USDT())
+                .commission(Money::from("0.02 USDT"))
+                .build();
+            manager.process_order_event(&OrderEventAny::Filled(first), &engine);
+            assert_eq!(
+                cache.borrow().order(&id).unwrap().status(),
+                OrderStatus::PartiallyFilled
+            );
+        }
+
+        queries.lock().clear();
+        let task = engine
+            .borrow()
+            .get_client(&BINANCE_CLIENT_ID)
+            .unwrap()
+            .generate_fill_reports_task(&cmd)
+            .unwrap();
+        let reports = run_report_task(task).await.unwrap();
+        assert_eq!(
+            queries.lock().iter().any(|query| query.path == "algoOrder"),
+            !regular_only
+        );
+        reports
+    } else {
+        request.await.unwrap()
+    };
+
+    if dormant_stop {
+        assert!(queries.lock().iter().any(|q| {
+            q.query
+                .get("clientAlgoId")
+                .is_some_and(|id| id.ends_with("dormant-stop"))
+        }));
+    }
+
+    let [mut fill] = fills.try_into().expect("expected the closing trade");
+    assert_eq!(fill.client_order_id, Some(id));
+    assert_eq!(fill.venue_order_id, child);
+    assert!(matches!(
+        manager
+            .prepare_position_fill_report(&mut fill, &[])
+            .unwrap(),
+        PositionFillReportPreparation::Ready
+    ));
+    let trade = ExecutionReport::Fill(Box::new(fill));
+    manager.reconcile_execution_report(&trade, &engine);
+    manager.reconcile_execution_report(&trade, &engine);
+    let cache = cache.borrow();
+    let order = cache.order(&id).unwrap();
+    assert_eq!(order.status(), OrderStatus::Filled);
+    assert_eq!(order.quantity(), quantity);
+    assert_eq!(order.filled_qty(), quantity);
+
+    let (trades, fee) = if partial {
+        (
+            vec![TradeId::from("12345679"), TradeId::from("12345678")],
+            "0.03 USDT",
+        )
+    } else {
+        (vec![TradeId::from("12345678")], "0.01 USDT")
+    };
+
+    assert_eq!(order.trade_ids(), trades.iter().collect::<Vec<_>>());
+    assert_eq!(
+        order.commissions().values().copied().collect::<Vec<_>>(),
+        [Money::from(fee)]
+    );
+    assert!(
+        cache
+            .positions_open(None, None, None, None, None)
+            .is_empty()
+    );
+}
+
+#[rstest]
+#[case::dormant(
+    "NEW",
+    CommandResponse::SuccessAfter(Duration::from_millis(375)),
+    Success,
+    false
+)]
+#[case::triggering(
+    "TRIGGERING",
+    CommandResponse::SuccessAfter(Duration::from_millis(375)),
+    Success,
+    false
+)]
+#[case::unavailable("NEW", AmbiguousFailure, Success, true)]
+#[case::regular_first(
+    "NEW",
+    CommandResponse::SuccessAfter(Duration::from_millis(325)),
+    CommandResponse::SuccessAfter(Duration::from_millis(125)),
+    true
+)]
+#[case::algo_first(
+    "NEW",
+    CommandResponse::SuccessAfter(Duration::from_millis(375)),
+    Success,
+    true
+)]
+#[case::invalid_algo_status(
+    "UNKNOWN",
+    CommandResponse::SuccessAfter(Duration::from_millis(375)),
+    Success,
+    false
+)]
+#[tokio::test]
+async fn test_futures_recovers_submitted_stop_with_delayed_child(
+    #[case] status: &'static str,
+    #[case] regular: CommandResponse,
+    #[case] algo: CommandResponse,
+    #[case] invalid_child: bool,
+) {
+    let id = ClientOrderId::from("test-algo-order-1");
+
+    let (addr, queries) = start_exec_test_server_with_query_capture_and_responses(
+        CommandResponses {
+            actual_order_client_id: Some("test-algo-order-1"),
+            actual_order_query: regular,
+            invalid_actual_order: invalid_child,
+            algo_order_response: algo,
+            algo_order_status: Some(status),
+            ..Default::default()
+        },
+        ReportFixtureMode::DirectAlgo,
+    )
+    .await;
+
+    let config = BinanceExecutionClientConfig {
+        account_id: AccountId::from("BINANCE-001"),
+        product_type: BinanceProductType::UsdM,
+        base_url_http: Some(format!("http://{addr}")),
+        base_url_ws: Some(format!("ws://{addr}/ws")),
+        use_ws_trading: false,
+        api_key: Some("test_api_key".into()),
+        api_secret: Some("test_api_secret".into()),
+        max_retries: 0,
+        ..Default::default()
+    };
+
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    set_exec_event_sender(tx);
+    let mut client =
+        create_test_execution_client_from_config(&config, cache.clone(), false).unwrap();
+    add_test_account_to_cache(&cache, config.account_id);
+    add_test_instrument_to_cache(&cache);
+    client.start().unwrap();
+    client.connect().await.unwrap();
+    add_recovery_stop_to_cache(&cache, id, None, None);
+    queries.lock().clear();
+
+    let command = position_fill_command(client.as_ref(), test_instrument_id()).await;
+    let history = client.generate_fill_reports(command.clone()).await.unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].venue_order_id, VenueOrderId::from("22542179"));
+    assert_eq!(history[0].client_order_id, None);
+    assert!(
+        queries
+            .lock()
+            .iter()
+            .all(|q| !matches!(q.path, "order" | "algoOrder"))
+    );
+    let task = client.generate_fill_reports_task(&command).unwrap();
+    let request = async move {
+        task.collection.await;
+        (task.finish)()
+    };
+
+    tokio::pin!(request);
+
+    if matches!(regular, CommandResponse::SuccessAfter(_)) {
+        let start = tokio::time::Instant::now();
+        tokio::select! {
+            _ = wait_for_query(&queries, "order") => {}
+            _ = &mut request => panic!("Expected a delayed child lookup"),
+        }
+        tokio::time::pause();
+        // Include time spent observing the first request so its delayed response stays pending
+        tokio::time::advance(Duration::from_millis(275).saturating_sub(start.elapsed())).await;
+        tokio::time::resume();
+    }
+
+    let result = request.await;
+    assert!(queries.lock().iter().any(|query| query.path == "algoOrder"));
+
+    if invalid_child || status == "UNKNOWN" {
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "Binance Futures fill may belong to an unresolved submitted order"
+        );
+    } else {
+        let reports = result.unwrap();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].venue_order_id, VenueOrderId::from("22542179"));
+        assert_eq!(reports[0].client_order_id, Some(id));
+    }
+}
+
+#[rstest]
+#[case::dormant(None, Some("NEW"), true, false)]
+#[case::canceled(None, Some("CANCELED"), true, false)]
+#[case::expired(None, Some("EXPIRED"), true, false)]
+#[case::triggering(None, Some("TRIGGERING"), true, false)]
+#[case::bound(Some(true), Some("TRIGGERING"), true, false)]
+#[case::retained(Some(false), Some("TRIGGERING"), true, false)]
+#[case::regular_only(None, None, true, false)]
+#[case::submitted(None, Some("NEW"), false, false)]
+#[case::delayed_parent(None, Some("TRIGGERING"), true, true)]
+#[tokio::test]
+async fn test_futures_recovers_fills_with_unrelated_stop(
+    #[case] owner_open: Option<bool>,
+    #[case] status: Option<&'static str>,
+    #[case] accepted: bool,
+    #[case] delayed: bool,
+) {
+    let (mode, stop_id, trade_id) = if status.is_some() {
+        (ReportFixtureMode::DirectAlgo, "123456789", "22542179")
+    } else {
+        (ReportFixtureMode::FillsOnly, "22542179", "8886774")
+    };
+
+    let missing = CommandResponse::VenueReject {
+        code: -2013,
+        msg: "Order does not exist.",
+    };
+
+    let (submit, algo_order_response) = match (delayed, owner_open) {
+        (true, _) => (DelayedSuccess, Success),
+        (_, Some(false)) => (missing, DelayedSuccess),
+        _ => (missing, Success),
+    };
+
+    let (addr, queries) = start_exec_test_server_with_query_capture_and_responses(
+        CommandResponses {
+            submit,
+            algo_order_response,
+            algo_order_after_regular: delayed,
+            algo_order_status: status,
+            actual_order_client_id: status.is_none().then_some("test-algo-order-1"),
+            ..Default::default()
+        },
+        mode,
+    )
+    .await;
+
+    let (mut client, _rx, cache) =
+        create_test_execution_client(format!("http://{addr}"), format!("ws://{addr}/ws"));
+    add_test_account_to_cache(&cache, AccountId::from("BINANCE-001"));
+    add_test_instrument_to_cache(&cache);
+    add_recovery_stop_to_cache(
+        &cache,
+        ClientOrderId::from("test-algo-order-1"),
+        accepted.then(|| VenueOrderId::from(stop_id)),
+        None,
+    );
+
+    if let Some(open) = owner_open {
+        add_accepted_limit_order_to_cache(
+            &cache,
+            test_instrument_id(),
+            ClientOrderId::from("other-buy"),
+            test_strategy_id(),
+            OrderSide::Buy,
+            VenueOrderId::from(trade_id),
+            open,
+        );
+
+        if !open {
+            cache
+                .borrow_mut()
+                .purge_order(ClientOrderId::from("other-buy"), false)
+                .unwrap();
+        }
+    }
+
+    client.start().unwrap();
+    client.connect().await.unwrap();
+    queries.lock().clear();
+    let command = position_fill_command(&client, test_instrument_id()).await;
+    let task = client.generate_fill_reports_task(&command).unwrap();
+    let request = async move {
+        task.collection.await;
+        (task.finish)()
+    };
+
+    let result = if owner_open == Some(false) || delayed {
+        tokio::pin!(request);
+        tokio::select! {
+            _ = wait_for_query(&queries, "algoOrder") => {}
+            _ = &mut request => panic!("Expected a delayed order lookup"),
+        }
+        tokio::time::pause();
+
+        let timeout = if delayed {
+            tokio::time::advance(Duration::from_millis(275)).await;
+            tokio::time::resume();
+            Duration::from_millis(700)
+        } else {
+            Duration::from_millis(2500)
+        };
+
+        tokio::time::timeout(timeout, request).await.unwrap()
+    } else {
+        request.await
+    };
+
+    if owner_open.is_none() && status == Some("TRIGGERING") {
+        assert_eq!(
+            queries.lock().iter().any(|query| query.path == "order"),
+            delayed
+        );
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "Binance Futures fill may belong to an unresolved submitted order"
+        );
+    } else {
+        let reports = result.unwrap();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].venue_order_id, VenueOrderId::from(trade_id));
+        assert_eq!(reports[0].client_order_id, None);
+    }
+
+    assert_eq!(
+        queries
+            .lock()
+            .iter()
+            .any(|query| matches!(query.path, "order" | "algoOrder")),
+        owner_open != Some(true)
+    );
+}
+
+#[rstest]
+#[case::older(1, "NEW", OrderStatus::Accepted, "0.003", "50100.00")]
+#[case::tie(0, "NEW", OrderStatus::Accepted, "0.003", "50100.00")]
+#[case::cancel(0, "CANCELED", OrderStatus::Canceled, "0.003", "50100.00")]
+#[case::filled(0, "FILLED", OrderStatus::Filled, "0.001", "50100.00")]
+#[case::newer(-1, "NEW", OrderStatus::Accepted, "0.001", "50000.00")]
+#[tokio::test]
+async fn test_query_order_preserves_amended_limit_without_trades(
+    #[case] offset: i64,
+    #[case] status: &'static str,
+    #[case] expected_status: OrderStatus,
+    #[case] quantity: &str,
+    #[case] price: &str,
+) {
+    let completed_qty = if expected_status == OrderStatus::Filled {
+        "0.001"
+    } else {
+        "0"
+    };
+
+    let (addr, _, _, _) =
+        start_delayed_trade_server(completed_qty, None, Some((status, "0.001", false)), None).await;
+    let (mut client, mut rx, cache) =
+        create_test_execution_client(format!("http://{addr}"), format!("ws://{addr}/ws"));
+    let id = ClientOrderId::from("venue-trigger-child");
+    let venue_id = VenueOrderId::from("22542179");
+    let account = AccountId::from("BINANCE-001");
+    add_test_account_to_cache(&cache, account);
+    add_test_instrument_to_cache(&cache);
+    let order = add_limit_order_to_cache(&cache, id);
+    let accepted = TestOrderEventStubs::accepted(&order, account, venue_id);
+    cache.borrow_mut().update_order(&accepted).unwrap();
+    let ts = load_fixture("order_response.json")["updateTime"]
+        .as_u64()
+        .unwrap();
+    let update = OrderUpdatedSpec::builder()
+        .trader_id(test_trader_id())
+        .strategy_id(test_strategy_id())
+        .instrument_id(test_instrument_id())
+        .client_order_id(id)
+        .account_id(account)
+        .venue_order_id(venue_id)
+        .quantity(Quantity::from("0.003"))
+        .price(Price::from("50100.00"))
+        .ts_event(UnixNanos::from_millis(
+            ts.checked_add_signed(offset).unwrap(),
+        ))
+        .build();
+    cache
+        .borrow_mut()
+        .update_order(&OrderEventAny::Updated(update))
+        .unwrap();
+
+    if expected_status == OrderStatus::Filled {
+        let fill = OrderFilledSpec::builder()
+            .trader_id(test_trader_id())
+            .strategy_id(test_strategy_id())
+            .instrument_id(test_instrument_id())
+            .client_order_id(id)
+            .venue_order_id(venue_id)
+            .account_id(account)
+            .trade_id(TradeId::from("12345678"))
+            .order_side(OrderSide::Buy)
+            .last_qty(Quantity::from("0.001"))
+            .last_px(Price::from("50000.00"))
+            .currency(Currency::USDT())
+            .ts_event(UnixNanos::from_millis(ts))
+            .build();
+        let partial = cache
+            .borrow_mut()
+            .update_order(&OrderEventAny::Filled(fill))
+            .unwrap();
+        assert_eq!(partial.status(), OrderStatus::PartiallyFilled);
+    }
+
+    client.start().unwrap();
+    client.connect().await.unwrap();
+    client
+        .query_order(QueryOrder::new(
+            test_trader_id(),
+            Some(*BINANCE_CLIENT_ID),
+            test_strategy_id(),
+            test_instrument_id(),
+            id,
+            Some(venue_id),
+            nautilus_core::UUID4::new(),
+            get_atomic_clock_realtime().get_time_ns(),
+            None,
+            None,
+            None,
+        ))
+        .unwrap();
+
+    let ExecutionEvent::Report(ExecutionReport::Order(report)) =
+        recv_until(&mut rx, is_order_or_report).await
+    else {
+        panic!("Expected an order status report");
+    };
+
+    assert_eq!(report.client_order_id, Some(id));
+    assert_eq!(report.venue_order_id, venue_id);
+    assert_eq!(report.order_status, expected_status);
+    assert_eq!(report.quantity, Quantity::from(quantity));
+    assert_eq!(report.filled_qty, Quantity::from(completed_qty));
+    assert_eq!(report.price, Some(Price::from(price)));
+    assert_eq!(report.ts_last, UnixNanos::from_millis(ts));
+
+    if expected_status == OrderStatus::Filled {
+        let (mut manager, engine) =
+            execution_reconciliation(cache.clone(), test_trader_id(), Box::new(client));
+        manager.reconcile_execution_report(&ExecutionReport::Order(report), &engine);
+        let order = cache.borrow().order_owned(&id).unwrap();
+        assert_eq!(order.status(), OrderStatus::Filled);
+        assert_eq!(order.quantity(), Quantity::from("0.001"));
+        assert_eq!(order.trade_ids(), vec![&TradeId::from("12345678")]);
+    }
+}
+
+#[rstest]
+#[case::same_millisecond(0, false, ("0.001", "0.003"), OrderStatus::Filled, "0.004", "50100.00")]
+#[case::partial_at_amended_quantity(0, false, ("0.001", "0.004"), OrderStatus::PartiallyFilled, "0.005", "50100.00")]
+#[case::terminal_downsize(0, true, ("0.004", "0.005"), OrderStatus::Filled, "0.004", "50100.00")]
+#[case::after_amendment(1, false, ("0.001", "0.003"), OrderStatus::Filled, "0.004", "50000.00")]
+#[case::newer_reconciliation(1, false, ("0.001", "0.003"), OrderStatus::PartiallyFilled, "0.006", "50200.00")]
+#[case::newer_close_reconciliation(1, true, ("0.001", "0.003"), OrderStatus::PartiallyFilled, "0.006", "50200.00")]
+#[case::newer_pending_cancel_reconciliation(1, false, ("0.001", "0.004"), OrderStatus::PendingCancel, "0.006", "50200.00")]
+#[tokio::test]
+async fn test_query_order_reconciles_amended_limit_with_trade(
+    #[case] elapsed_ms: u64,
+    #[case] reduce_only: bool,
+    #[case] quantities: (&str, &str),
+    #[case] final_status: OrderStatus,
+    #[case] final_qty: &str,
+    #[case] final_price: &str,
+) {
+    let (initial_qty, amended_qty) = quantities;
+    let pending_cancel = final_status == OrderStatus::PendingCancel;
+    let filled_qty = if pending_cancel { "0.002" } else { "0.004" };
+    let partial = final_status == OrderStatus::PartiallyFilled || pending_cancel;
+    let actual = if partial {
+        ("PARTIALLY_FILLED", "0.005", reduce_only)
+    } else {
+        ("FILLED", "0.004", reduce_only)
+    };
+
+    let (addr, injector, trades, _) =
+        start_delayed_trade_server(filled_qty, None, Some(actual), None).await;
+    let (mut client, mut rx, cache) =
+        create_test_execution_client(format!("http://{addr}"), format!("ws://{addr}/ws-inject"));
+    let id = ClientOrderId::from("venue-trigger-child");
+    let venue_id = VenueOrderId::from("22542179");
+    let account = AccountId::from("BINANCE-001");
+    add_test_account_to_cache(&cache, account);
+    add_test_instrument_to_cache(&cache);
+    let order = OrderTestBuilder::new(OrderType::Limit)
+        .trader_id(test_trader_id())
+        .strategy_id(test_strategy_id())
+        .instrument_id(test_instrument_id())
+        .client_order_id(id)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from(initial_qty))
+        .price(Price::from("50000.00"))
+        .reduce_only(reduce_only)
+        .build();
+    let accepted = TestOrderEventStubs::accepted(&order, account, venue_id);
+    cache
+        .borrow_mut()
+        .add_order(order, None, Some(*BINANCE_CLIENT_ID), false)
+        .unwrap();
+    cache.borrow_mut().update_order(&accepted).unwrap();
+    client.start().unwrap();
+    client.connect().await.unwrap();
+    let ts = load_fixture("order_response.json")["updateTime"]
+        .as_u64()
+        .unwrap();
+    let mut update: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../test_data/futures/user_data_json/order_update_new.json"
+    ))
+    .unwrap();
+    update["T"] = json!(ts - elapsed_ms);
+    update["E"] = json!(ts + 1);
+    update["o"]["T"] = json!(ts - elapsed_ms);
+    update["o"]["c"] = json!(encode_broker_id(&id, BINANCE_NAUTILUS_FUTURES_BROKER_ID));
+    update["o"]["i"] = json!(22_542_179);
+    update["o"]["o"] = json!("LIMIT");
+    update["o"]["ot"] = json!("LIMIT");
+    update["o"]["sp"] = json!("0");
+    update["o"]["ps"] = json!("BOTH");
+    update["o"]["x"] = json!("AMENDMENT");
+    update["o"]["q"] = json!(amended_qty);
+    update["o"]["p"] = json!("50100.00");
+    update["o"]["R"] = json!(reduce_only);
+    wait_until_async(
+        || async { injector.receiver_count() > 0 },
+        Duration::from_secs(5),
+    )
+    .await;
+    injector.send(update.to_string()).unwrap();
+
+    let ExecutionEvent::Order(amendment @ OrderEventAny::Updated(_)) =
+        recv_until(&mut rx, is_order_or_report).await
+    else {
+        panic!("Expected limit amendment");
+    };
+
+    let amended = cache.borrow_mut().update_order(&amendment).unwrap();
+    assert_eq!(amended.quantity(), Quantity::from(amended_qty));
+    assert_eq!(amended.price(), Some(Price::from("50100.00")));
+
+    if pending_cancel {
+        let pending = OrderPendingCancelSpec::builder()
+            .trader_id(test_trader_id())
+            .strategy_id(test_strategy_id())
+            .instrument_id(test_instrument_id())
+            .client_order_id(id)
+            .venue_order_id(venue_id)
+            .account_id(account)
+            .build();
+        cache
+            .borrow_mut()
+            .update_order(&OrderEventAny::PendingCancel(pending))
+            .unwrap();
+    }
+
+    client
+        .query_order(QueryOrder::new(
+            test_trader_id(),
+            Some(*BINANCE_CLIENT_ID),
+            test_strategy_id(),
+            test_instrument_id(),
+            id,
+            Some(venue_id),
+            nautilus_core::UUID4::new(),
+            get_atomic_clock_realtime().get_time_ns(),
+            None,
+            None,
+            None,
+        ))
+        .unwrap();
+    let (mut manager, engine) =
+        execution_reconciliation(cache.clone(), test_trader_id(), Box::new(client));
+
+    if partial && elapsed_ms > 0 {
+        tokio::time::timeout(Duration::from_secs(5), trades.requested.notified())
+            .await
+            .unwrap();
+        let newer = OrderUpdatedSpec::builder()
+            .trader_id(test_trader_id())
+            .strategy_id(test_strategy_id())
+            .instrument_id(test_instrument_id())
+            .client_order_id(id)
+            .account_id(account)
+            .venue_order_id(venue_id)
+            .quantity(Quantity::from("0.006"))
+            .price(Price::from("50200.00"))
+            .ts_event(UnixNanos::from_millis(ts + 2))
+            .reconciliation(true)
+            .build();
+        manager.process_order_event(&OrderEventAny::Updated(newer), &engine);
+    }
+
+    trades.release.notify_one();
+
+    let ExecutionEvent::Report(report @ ExecutionReport::OrderWithFills(..)) =
+        recv_until(&mut rx, is_order_or_report).await
+    else {
+        panic!("Expected recovered trade");
+    };
+
+    manager.reconcile_execution_report(&report, &engine);
+    let order = cache.borrow().order_owned(&id).unwrap();
+    assert_eq!(order.status(), final_status);
+    assert_eq!(order.venue_order_id(), Some(venue_id));
+    assert_eq!(order.quantity(), Quantity::from(final_qty));
+    assert_eq!(order.price(), Some(Price::from(final_price)));
+    assert_eq!(order.filled_qty(), Quantity::from(filled_qty));
+    assert_eq!(order.trade_ids(), vec![&TradeId::from("12345678")]);
+    assert_eq!(amended.ts_last(), UnixNanos::from_millis(ts - elapsed_ms));
+}
+
+#[rstest]
+#[case::close(true, "0.005", "0.001", OrderStatus::Filled, "0.001")]
+#[case::missed_upsize(false, "0.002", "0.006", OrderStatus::Canceled, "0.002")]
+#[tokio::test]
+async fn test_query_order_recovers_pending_cancel_trades(
+    #[case] reduce_only: bool,
+    #[case] initial_qty: &str,
+    #[case] venue_qty: &'static str,
+    #[case] expected_status: OrderStatus,
+    #[case] filled_qty: &str,
+) {
+    let (addr, id, venue_id, side) = if reduce_only {
+        let (addr, _) = start_exec_test_server_with_query_capture_and_responses(
+            CommandResponses::default(),
+            ReportFixtureMode::Closing,
+        )
+        .await;
+        (addr, "close-order", "8886775", OrderSide::Sell)
+    } else {
+        let (addr, _, trades, _) = start_delayed_trade_server(
+            "0.002",
+            None,
+            Some(("CANCELED", venue_qty, false)),
+            Some("split"),
+        )
+        .await;
+        trades.release.notify_one();
+        (addr, "venue-trigger-child", "22542179", OrderSide::Buy)
+    };
+
+    let (mut client, mut rx, cache) =
+        create_test_execution_client(format!("http://{addr}"), format!("ws://{addr}/ws"));
+    let account = AccountId::from("BINANCE-001");
+    let id = ClientOrderId::from(id);
+    let venue_id = VenueOrderId::from(venue_id);
+    add_test_account_to_cache(&cache, account);
+    add_test_instrument_to_cache(&cache);
+
+    let order = OrderTestBuilder::new(OrderType::Limit)
+        .trader_id(test_trader_id())
+        .strategy_id(test_strategy_id())
+        .instrument_id(test_instrument_id())
+        .client_order_id(id)
+        .side(side)
+        .quantity(Quantity::from(initial_qty))
+        .price(Price::from(if reduce_only {
+            "50000.00"
+        } else {
+            "50100.00"
+        }))
+        .reduce_only(reduce_only)
+        .build();
+
+    let accepted = TestOrderEventStubs::accepted(&order, account, venue_id);
+    let pending = OrderPendingCancelSpec::builder()
+        .trader_id(test_trader_id())
+        .strategy_id(test_strategy_id())
+        .instrument_id(test_instrument_id())
+        .client_order_id(id)
+        .venue_order_id(venue_id)
+        .account_id(account)
+        .build();
+    cache
+        .borrow_mut()
+        .add_order(order, None, Some(*BINANCE_CLIENT_ID), false)
+        .unwrap();
+    cache.borrow_mut().update_order(&accepted).unwrap();
+    cache
+        .borrow_mut()
+        .update_order(&OrderEventAny::PendingCancel(pending))
+        .unwrap();
+    client.start().unwrap();
+    client.connect().await.unwrap();
+    client
+        .query_order(QueryOrder::new(
+            test_trader_id(),
+            Some(*BINANCE_CLIENT_ID),
+            test_strategy_id(),
+            test_instrument_id(),
+            id,
+            Some(venue_id),
+            nautilus_core::UUID4::new(),
+            get_atomic_clock_realtime().get_time_ns(),
+            None,
+            None,
+            None,
+        ))
+        .unwrap();
+    let (mut manager, engine) =
+        execution_reconciliation(cache.clone(), test_trader_id(), Box::new(client));
+
+    if reduce_only {
+        let ExecutionEvent::Order(update @ OrderEventAny::Updated(_)) =
+            recv_until(&mut rx, is_order_or_report).await
+        else {
+            panic!("Expected resize before query fills");
+        };
+
+        manager.process_order_event(&update, &engine);
+        let resized = cache.borrow().order_owned(&id).unwrap();
+        assert_eq!(resized.status(), OrderStatus::PendingCancel);
+        assert_eq!(resized.quantity(), Quantity::from(venue_qty));
+    }
+
+    let ExecutionEvent::Report(report @ ExecutionReport::OrderWithFills(..)) =
+        recv_until(&mut rx, is_order_or_report).await
+    else {
+        panic!("Expected recovered trades");
+    };
+
+    manager.reconcile_execution_report(&report, &engine);
+    assert_eq!(
+        cache.borrow().order(&id).unwrap().filled_qty(),
+        Quantity::from(filled_qty)
+    );
+    manager.reconcile_execution_report(&report, &engine);
+    let order = cache.borrow().order_owned(&id).unwrap();
+    assert_eq!(order.status(), expected_status);
+    assert_eq!(order.quantity(), Quantity::from(venue_qty));
+    assert_eq!(order.price(), Some(Price::from("50000.00")));
+    assert_eq!(order.filled_qty(), Quantity::from(filled_qty));
+
+    if reduce_only {
+        assert_eq!(order.trade_ids(), vec![&TradeId::from("12345679")]);
+    } else {
+        assert_eq!(
+            order.trade_ids(),
+            vec![&TradeId::from("12345678"), &TradeId::from("12345679")]
+        );
+        assert_eq!(order.leaves_qty(), Quantity::from("0.004"));
+    }
+}
+
+#[rstest]
+#[case::stale(
+    BinanceProductType::UsdM,
+    CommandResponse::Success,
+    OrderStatus::Submitted,
+    false
+)]
+#[case::bound(
+    BinanceProductType::UsdM,
+    CommandResponse::Success,
+    OrderStatus::Submitted,
+    true
+)]
+#[case::accepted(
+    BinanceProductType::UsdM,
+    CommandResponse::Success,
+    OrderStatus::Accepted,
+    true
+)]
+#[case::cancel_before_ack(
+    BinanceProductType::CoinM,
+    CommandResponse::Success,
+    OrderStatus::PendingCancel,
+    false
+)]
+#[case::cancel_bound(
+    BinanceProductType::CoinM,
+    CommandResponse::Success,
+    OrderStatus::PendingCancel,
+    true
+)]
+#[case::accepted_coin(
+    BinanceProductType::CoinM,
+    CommandResponse::Success,
+    OrderStatus::Accepted,
+    true
+)]
+#[case::missing(BinanceProductType::UsdM, CommandResponse::VenueReject { code: -2013, msg: "Order does not exist." }, OrderStatus::Submitted, false)]
+#[case::unavailable(BinanceProductType::UsdM, CommandResponse::VenueReject { code: -1121, msg: "Invalid symbol." }, OrderStatus::Submitted, false)]
+#[tokio::test]
+async fn test_futures_recovers_reduce_only_fill_before_order_status(
+    #[case] product: BinanceProductType,
+    #[case] actual_order_query: CommandResponse,
+    #[case] initial: OrderStatus,
+    #[case] bound: bool,
+) {
+    let responses = CommandResponses {
+        actual_order_query,
+        actual_order_status: "NEW",
+        completed_qty: "0",
+        ..Default::default()
+    };
+
+    let (addr, _) = start_exec_test_server_with_query_capture_and_responses(
+        responses,
+        ReportFixtureMode::Closing,
+    )
+    .await;
+    let (mut client, mut rx, cache) = create_test_execution_client_for_product(
+        format!("http://{addr}"),
+        format!("ws://{addr}/ws"),
+        product,
+    );
+    let account_id = AccountId::from("BINANCE-001");
+    let open_id = ClientOrderId::from(SEED_CLIENT_ORDER_ID);
+    let close_id = ClientOrderId::from("close-order");
+    add_test_account_to_cache(&cache, account_id);
+
+    let (instrument_id, qty, commission) = if product == BinanceProductType::CoinM {
+        let info: BinanceFuturesCoinExchangeInfo =
+            serde_json::from_value(exchange_info_coinm_response()).unwrap();
+        let ts = UnixNanos::default();
+        let instrument = parse_coinm_instrument(&info.symbols[0], ts, ts).unwrap();
+        let id = instrument.id();
+        cache.borrow_mut().add_instrument(instrument).unwrap();
+        (id, Quantity::from("1"), Money::from("0.000002 BTC"))
+    } else {
+        add_test_instrument_to_cache(&cache);
+
+        (
+            test_instrument_id(),
+            Quantity::from("0.001"),
+            Money::from("0.02 USDT"),
+        )
+    };
+
+    let original = if product == BinanceProductType::CoinM {
+        Quantity::from("5")
+    } else {
+        Quantity::from("0.005")
+    };
+
+    let add_order = |id, side| {
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .trader_id(test_trader_id())
+            .strategy_id(test_strategy_id())
+            .instrument_id(instrument_id)
+            .client_order_id(id)
+            .side(side)
+            .quantity(if side == OrderSide::Sell {
+                original
+            } else {
+                qty
+            })
+            .price(Price::from("50000.00"))
+            .reduce_only(side == OrderSide::Sell)
+            .build();
+
+        cache
+            .borrow_mut()
+            .add_order(order.clone(), None, Some(*BINANCE_CLIENT_ID), false)
+            .unwrap();
+        order
+    };
+
+    let open = add_order(open_id, OrderSide::Buy);
+    let close = add_order(close_id, OrderSide::Sell);
+    cache
+        .borrow_mut()
+        .update_order(&TestOrderEventStubs::submitted(&close, account_id))
+        .unwrap();
+
+    if initial == OrderStatus::Accepted {
+        let accepted =
+            TestOrderEventStubs::accepted(&close, account_id, VenueOrderId::from("8886775"));
+        cache.borrow_mut().update_order(&accepted).unwrap();
+    } else if bound {
+        let event = OrderUpdatedSpec::builder()
+            .trader_id(test_trader_id())
+            .strategy_id(test_strategy_id())
+            .instrument_id(instrument_id)
+            .client_order_id(close_id)
+            .account_id(account_id)
+            .venue_order_id(VenueOrderId::from("8886775"))
+            .quantity(original)
+            .price(Price::from("50000.00"))
+            .build();
+        cache
+            .borrow_mut()
+            .update_order(&OrderEventAny::Updated(event))
+            .unwrap();
+    }
+
+    if initial == OrderStatus::PendingCancel {
+        let pending = OrderPendingCancelSpec::builder()
+            .trader_id(test_trader_id())
+            .strategy_id(test_strategy_id())
+            .instrument_id(instrument_id)
+            .client_order_id(close_id)
+            .account_id(account_id)
+            .build();
+        cache
+            .borrow_mut()
+            .update_order(&OrderEventAny::PendingCancel(pending))
+            .unwrap();
+    }
+
+    client.start().unwrap();
+    client.connect().await.unwrap();
+
+    let mut command = position_fill_command(&client, instrument_id).await;
+    if initial == OrderStatus::Accepted {
+        let mut history = command.clone();
+        let direct = client.generate_fill_reports(history.clone()).await.unwrap();
+        assert_eq!(direct.len(), 2);
+        history.start = Some(direct[1].ts_event + DurationNanos::new(1));
+        let outside = run_report_task(client.generate_fill_reports_task(&history).unwrap())
+            .await
+            .unwrap();
+        assert!(outside.is_empty());
+        history.correlation_id = Some(nautilus_core::UUID4::new());
+        let worker = run_report_task(client.generate_fill_reports_task(&history).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(worker.len(), 2);
+        assert_eq!(direct[1].trade_id, TradeId::from("12345679"));
+        assert_eq!(worker[1].client_order_id, None);
+        assert_eq!(direct[1].client_order_id, None);
+
+        let previous = command.clone();
+        let superseded = client.generate_fill_reports_task(&command).unwrap();
+        command = position_fill_command(&client, instrument_id).await;
+        command.start = Some(direct[1].ts_event);
+        command.end = command.start;
+        let stale = run_report_task(client.generate_fill_reports_task(&previous).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(stale.len(), 2);
+        assert_eq!(stale[1].trade_id, TradeId::from("12345679"));
+        assert_eq!(stale[1].client_order_id, None);
+        let err = run_report_task(superseded).await.unwrap_err();
+        assert_eq!(err.to_string(), "Binance Futures position check superseded");
+        assert!(std::iter::from_fn(|| rx.try_recv().ok()).all(|event| !is_order_or_report(&event)));
+    }
+
+    let result = run_report_task(client.generate_fill_reports_task(&command).unwrap()).await;
+
+    if !matches!(actual_order_query, CommandResponse::Success) {
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "Binance Futures fill may belong to an unresolved submitted order"
+        );
+        let task = client.generate_fill_reports_task(&command).unwrap();
+        add_accepted_limit_order_to_cache(
+            &cache,
+            instrument_id,
+            ClientOrderId::from("other-sell"),
+            test_strategy_id(),
+            OrderSide::Sell,
+            VenueOrderId::from("8886775"),
+            true,
+        );
+        let reports = run_report_task(task).await.unwrap();
+        assert_eq!(reports.len(), 2);
+        assert_eq!(reports[1].trade_id, TradeId::from("12345679"));
+        assert_eq!(reports[1].client_order_id, None);
+        return;
+    }
+
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        "Binance Futures fill awaits order reconciliation"
+    );
+    let (mut manager, engine) =
+        execution_reconciliation(cache.clone(), test_trader_id(), Box::new(client));
+    engine
+        .borrow_mut()
+        .register_oms_type(test_strategy_id(), OmsType::Netting);
+
+    let ExecutionEvent::Order(update @ OrderEventAny::Updated(_)) =
+        recv_until(&mut rx, is_order_or_report).await
+    else {
+        panic!("Expected reduce-only resize before fill");
+    };
+
+    manager.process_order_event(&update, &engine);
+    assert_eq!(cache.borrow().order(&close_id).unwrap().quantity(), qty);
+
+    if initial == OrderStatus::Submitted {
+        let ExecutionEvent::Report(status @ ExecutionReport::Order(_)) =
+            recv_until(&mut rx, is_order_or_report).await
+        else {
+            panic!("Expected venue order report");
+        };
+
+        manager.reconcile_execution_report(&status, &engine);
+    }
+
+    let current = cache.borrow().order_owned(&close_id).unwrap();
+    assert_eq!(
+        current.status(),
+        if initial == OrderStatus::PendingCancel {
+            OrderStatus::PendingCancel
+        } else {
+            OrderStatus::Accepted
+        }
+    );
+    assert_eq!(current.filled_qty(), Quantity::zero(qty.precision));
+    let task = engine
+        .borrow()
+        .get_client(&BINANCE_CLIENT_ID)
+        .unwrap()
+        .generate_fill_reports_task(&command)
+        .unwrap();
+    let [mut opening, closing] = run_report_task(task)
+        .await
+        .unwrap()
+        .try_into()
+        .expect("expected two fills");
+    assert_eq!(opening.client_order_id, None);
+    assert_eq!(closing.client_order_id, Some(close_id));
+
+    manager.process_order_event(&TestOrderEventStubs::submitted(&open, account_id), &engine);
+    opening.client_order_id = Some(open_id);
+    manager.reconcile_execution_report(&ExecutionReport::Fill(Box::new(opening)), &engine);
+    assert_eq!(
+        cache
+            .borrow()
+            .positions_open(None, None, None, None, None)
+            .len(),
+        1
+    );
+
+    let report = ExecutionReport::Fill(Box::new(closing));
+    manager.reconcile_execution_report(&report, &engine);
+    manager.reconcile_execution_report(&report, &engine);
+
+    let cache = cache.borrow();
+    let order = cache.order(&close_id).unwrap();
+    assert_eq!(cache.orders(None, None, None, None, None).len(), 2);
+    assert_eq!(order.status(), OrderStatus::Filled);
+    assert_eq!(order.venue_order_id(), Some(VenueOrderId::from("8886775")));
+    assert_eq!(order.trade_ids(), vec![&TradeId::from("12345679")]);
+    assert_eq!(order.quantity(), qty);
+    assert_eq!(order.filled_qty(), qty);
+    assert_eq!(
+        order.commissions().values().copied().collect::<Vec<_>>(),
+        [commission]
+    );
+    assert!(
+        cache
+            .positions_open(None, None, None, None, None)
+            .is_empty()
     );
 }
 
@@ -8328,7 +11906,7 @@ async fn test_generate_mass_status_uses_execution_instruments_without_shared_cac
     assert_eq!(fill.last_px.precision, 2);
     assert_eq!(fill.commission, Money::from("0.01000000 USDT"));
     assert!(mass_status.lookback_start().is_some());
-    assert!(mass_status.reports_complete());
+    assert!(!mass_status.reports_complete());
 }
 
 #[rstest]
@@ -8379,7 +11957,7 @@ async fn test_generate_mass_status_restores_close_position_quantities() {
 #[rstest]
 #[tokio::test]
 async fn test_generate_open_order_reports_restores_close_position_quantities() {
-    let logger = install_position_log_capture();
+    let logger = capture_position_logs();
     let (addr, _captured_queries) = start_exec_test_server_with_query_capture_and_responses(
         CommandResponses::default(),
         ReportFixtureMode::ClosePosition,
@@ -8402,12 +11980,15 @@ async fn test_generate_open_order_reports_restores_close_position_quantities() {
         None,
         None,
         None,
+        None,
     );
     cmd.log_receipt_level = LogLevel::Off;
-    logger.take_records();
-    let reports = client.generate_order_status_reports(&cmd).await.unwrap();
+    let reports = logger
+        .scope(client.generate_order_status_reports(&cmd))
+        .await
+        .unwrap();
     let task = client.generate_order_status_reports_task(&cmd).unwrap();
-    let mut worker = run_report_task(task).await.unwrap();
+    let mut worker = logger.run_report_task(task).await.unwrap();
     for (actual, expected) in worker.iter_mut().zip(&reports) {
         actual.report_id = expected.report_id;
         actual.ts_init = expected.ts_init;
@@ -8506,6 +12087,1803 @@ async fn test_generate_mass_status_fails_on_invalid_fill() {
     assert!(error.to_string().contains("commission"));
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SnapshotFault {
+    None,
+    MissingOrder,
+    MalformedOrder,
+    MalformedFill,
+    OrderSource,
+    FillSource,
+    FillPageSource,
+    AlgoSource,
+    MalformedAlgo,
+    ForeignHistoryRows,
+    InvalidHistoryTimes,
+    InvalidFillTime,
+    Commission,
+    CommissionAndMalformedFill,
+    CommissionAndMissingSymbol,
+    CommissionAndInvalidTime,
+    WrongInstrumentLinkage,
+    HistoricalCollision,
+    ClosedOrderCollision,
+    OrphanCollision,
+    EarlierCollidingFill,
+    ActiveCollision,
+    HistoricalClientOrderCollision,
+    ActiveClientOrderCollision,
+    ReusedClientOrderId,
+    HistoricalAlgoPromotion,
+    ActiveAlgoPromotion,
+    FinishedAlgoPromotion,
+    StaleAlgoHistory,
+    InvalidAlgoChildQty,
+    MissingActiveAlgoChild,
+}
+
+impl SnapshotFault {
+    fn has_finished_algo(self) -> bool {
+        matches!(
+            self,
+            Self::FinishedAlgoPromotion | Self::StaleAlgoHistory | Self::InvalidAlgoChildQty
+        )
+    }
+}
+
+#[derive(Default)]
+struct SnapshotDelay {
+    requested: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+fn snapshot_instruments(product: BinanceProductType) -> [InstrumentId; 2] {
+    match product {
+        BinanceProductType::UsdM => ["BTCUSDT-PERP.BINANCE", "BTCUSDT_260925.BINANCE"],
+        BinanceProductType::CoinM => ["BTCUSD_260925.BINANCE", "BTCUSD_261225.BINANCE"],
+        _ => unreachable!(),
+    }
+    .map(InstrumentId::from)
+}
+
+fn snapshot_order(symbol: &str, order_id: i64, time: i64) -> serde_json::Value {
+    let mut row = load_fixture("order_response.json");
+    row["symbol"] = json!(symbol);
+    row["orderId"] = json!(order_id);
+    row["clientOrderId"] = json!(format!("snapshot-{symbol}-{order_id}"));
+    row["status"] = json!("FILLED");
+    row["origQty"] = json!(if symbol.starts_with("BTCUSD_") {
+        "1"
+    } else {
+        "0.003"
+    });
+    row["executedQty"] = row["origQty"].clone();
+    row["avgPrice"] = json!("7100.5");
+    row["time"] = json!(time);
+    row["updateTime"] = json!(time);
+    row
+}
+
+fn snapshot_fill(symbol: &str, order_id: i64, trade_id: i64, time: i64) -> serde_json::Value {
+    let mut row = load_fixture("user_trade.json");
+    let coin_m = symbol.starts_with("BTCUSD_");
+    row["symbol"] = json!(symbol);
+    row["orderId"] = json!(order_id);
+    row["id"] = json!(trade_id);
+    row["time"] = json!(time);
+    row["qty"] = json!(if coin_m { "1" } else { "0.003" });
+    row["commissionAsset"] = json!(if coin_m { "BTC" } else { "USDT" });
+    row
+}
+
+#[derive(Clone)]
+struct SnapshotFixture {
+    symbols: [String; 2],
+    fault: SnapshotFault,
+    recent: i64,
+    requests: CapturedQueries,
+    cutoff: Arc<std::sync::OnceLock<i64>>,
+    delay: Option<Arc<SnapshotDelay>>,
+}
+
+async fn start_mass_status_snapshot_server(
+    product: BinanceProductType,
+    fault: SnapshotFault,
+    delay: Option<Arc<SnapshotDelay>>,
+) -> (SocketAddr, CapturedQueries, tokio::task::JoinHandle<()>) {
+    let requests = CapturedQueries::default();
+
+    let fixture = SnapshotFixture {
+        symbols: snapshot_instruments(product).map(|id| format_binance_symbol(&id)),
+        fault,
+        recent: get_atomic_clock_realtime().get_time_ns().as_millis() as i64 - 60_000,
+        requests: requests.clone(),
+        cutoff: Arc::new(std::sync::OnceLock::new()),
+        delay,
+    };
+
+    let router = create_exec_test_router().layer(middleware::from_fn_with_state(
+        fixture,
+        handle_mass_status_snapshot,
+    ));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    (addr, requests, server)
+}
+
+async fn handle_mass_status_snapshot(
+    State(fixture): State<SnapshotFixture>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let endpoint = match request.uri().path() {
+        "/fapi/v1/openOrders" if fixture.fault == SnapshotFault::ActiveAlgoPromotion => {
+            let mut child = snapshot_order(&fixture.symbols[0], 10_001, fixture.recent);
+            child["clientOrderId"] = json!("venue-trigger-child");
+            child["status"] = json!("PARTIALLY_FILLED");
+            child["origQty"] = json!("0.005");
+            child["reduceOnly"] = json!(true);
+            return json_response(&json!([child]));
+        }
+        "/fapi/v1/openOrders"
+            if fixture.fault == SnapshotFault::MissingActiveAlgoChild
+                || fixture.fault.has_finished_algo() =>
+        {
+            return json_response(&json!([]));
+        }
+        "/fapi/v1/openAlgoOrders"
+            if fixture.fault.has_finished_algo()
+                || matches!(
+                    fixture.fault,
+                    SnapshotFault::ActiveAlgoPromotion | SnapshotFault::MissingActiveAlgoChild
+                ) =>
+        {
+            let mut parent = snapshot_algo_parent(&fixture);
+            parent["algoStatus"] = json!(if fixture.fault.has_finished_algo() {
+                "FINISHED"
+            } else {
+                "TRIGGERED"
+            });
+
+            if fixture.fault == SnapshotFault::StaleAlgoHistory {
+                parent["updateTime"] = json!(fixture.recent);
+            }
+
+            parent["actualOrderId"] = json!("10001");
+            parent["actualQty"] = json!("0.003");
+            return json_response(&json!([parent]));
+        }
+        "/dapi/v1/exchangeInfo" => return snapshot_coinm_exchange_info(&fixture.symbols[1]),
+        "/fapi/v1/openOrders" | "/dapi/v1/openOrders"
+            if matches!(
+                fixture.fault,
+                SnapshotFault::ActiveCollision
+                    | SnapshotFault::ActiveClientOrderCollision
+                    | SnapshotFault::ReusedClientOrderId
+                    | SnapshotFault::HistoricalCollision
+                    | SnapshotFault::WrongInstrumentLinkage
+            ) =>
+        {
+            return snapshot_open_orders(&fixture);
+        }
+        "/fapi/v1/allOrders" | "/dapi/v1/allOrders" => "allOrders",
+        "/fapi/v1/allAlgoOrders" => "allAlgoOrders",
+        "/fapi/v1/userTrades" | "/dapi/v1/userTrades" => "userTrades",
+        _ => return next.run(request).await,
+    };
+
+    let Query(query) = Query::<HashMap<String, String>>::try_from_uri(request.uri()).unwrap();
+    let end = query
+        .get("endTime")
+        .map(|value| value.parse::<i64>().unwrap());
+    let from_id = query
+        .get("fromId")
+        .map(|value| value.parse::<i64>().unwrap());
+    let order_cursor = query.contains_key("orderId");
+    let limit = query["limit"].parse::<usize>().unwrap();
+    let symbol = query["symbol"].clone();
+    let index = fixture
+        .symbols
+        .iter()
+        .position(|value| value == &symbol)
+        .unwrap();
+    fixture.requests.lock().push(CapturedQuery {
+        path: endpoint,
+        query,
+    });
+
+    if end.is_some_and(|end| end < fixture.recent) {
+        return json_response(&json!([]));
+    }
+
+    if endpoint == "allOrders"
+        && let Some(end) = end
+        && fixture.cutoff.set(end).is_ok()
+        && let Some(delay) = &fixture.delay
+    {
+        delay.requested.notify_one();
+        delay.release.notified().await;
+    }
+
+    let time = fixture.cutoff.get().copied().unwrap_or(fixture.recent);
+    let collision = matches!(
+        fixture.fault,
+        SnapshotFault::HistoricalCollision
+            | SnapshotFault::WrongInstrumentLinkage
+            | SnapshotFault::ClosedOrderCollision
+            | SnapshotFault::OrphanCollision
+    );
+    let order_id = 10_001 + if collision { 0 } else { index as i64 };
+
+    let fault = if index == 0 || fixture.fault == SnapshotFault::HistoricalClientOrderCollision {
+        Some(fixture.fault)
+    } else {
+        collision.then_some(SnapshotFault::EarlierCollidingFill)
+    };
+
+    match endpoint {
+        "allAlgoOrders" if fault == Some(SnapshotFault::StaleAlgoHistory) => {
+            json_response(&json!([snapshot_algo_parent(&fixture)]))
+        }
+        "allAlgoOrders" => snapshot_algo_history(&symbol, order_id, time, fault),
+        "allOrders" => {
+            let wrong_instrument = fixture.fault == SnapshotFault::OrphanCollision
+                || fixture.fault == SnapshotFault::WrongInstrumentLinkage && index == 1;
+            snapshot_order_history(
+                &symbol,
+                order_id,
+                time,
+                fault,
+                wrong_instrument,
+                order_cursor,
+                limit,
+            )
+        }
+        _ => snapshot_fill_history(
+            &symbol,
+            order_id,
+            20_001 + index as i64,
+            time,
+            from_id,
+            fault,
+            limit,
+        ),
+    }
+}
+
+fn snapshot_coinm_exchange_info(symbol: &str) -> Response {
+    let mut info = exchange_info_coinm_response();
+    let mut second = info["symbols"][0].clone();
+    second["symbol"] = json!(symbol);
+    second["contractType"] = json!("NEXT_QUARTER");
+    second["deliveryDate"] = json!(1_798_156_800_000_i64);
+    info["symbols"].as_array_mut().unwrap().push(second);
+    json_response(&info)
+}
+
+fn snapshot_open_orders(fixture: &SnapshotFixture) -> Response {
+    let shared_client_id = fixture.fault == SnapshotFault::ActiveClientOrderCollision;
+    let count = if fixture.fault == SnapshotFault::ActiveCollision || shared_client_id {
+        2
+    } else {
+        1
+    };
+
+    let orders: Vec<_> = fixture.symbols[..count]
+        .iter()
+        .enumerate()
+        .map(|(index, symbol)| {
+            let order_id = 10_001 + if shared_client_id { index as i64 } else { 0 };
+            let mut row = snapshot_order(symbol, order_id, fixture.recent);
+            if shared_client_id {
+                row["clientOrderId"] = json!("shared-client-order");
+            }
+
+            row["status"] = json!("NEW");
+            row["executedQty"] = json!("0");
+            row["avgPrice"] = json!("0");
+            row
+        })
+        .collect();
+
+    json_response(&json!(orders))
+}
+
+fn snapshot_algo_parent(fixture: &SnapshotFixture) -> serde_json::Value {
+    let mut parent = load_fixture("open_algo_orders.json")[0].clone();
+    parent["clientAlgoId"] = json!("snapshot-BTCUSDT-10001");
+    parent["type"] = json!("STOP");
+    parent["price"] = json!("50000.00");
+    parent["quantity"] = json!("0.008");
+    parent["reduceOnly"] = json!(true);
+
+    if fixture.fault == SnapshotFault::StaleAlgoHistory {
+        parent["createTime"] = json!(fixture.recent - 60_000);
+        parent["updateTime"] = parent["createTime"].clone();
+    }
+
+    parent
+}
+
+fn snapshot_algo_history(
+    symbol: &str,
+    order_id: i64,
+    time: i64,
+    fault: Option<SnapshotFault>,
+) -> Response {
+    if fault == Some(SnapshotFault::AlgoSource) {
+        return snapshot_history_unavailable();
+    }
+
+    if !matches!(
+        fault,
+        Some(SnapshotFault::MalformedAlgo | SnapshotFault::HistoricalAlgoPromotion)
+    ) {
+        return json_response(&json!([]));
+    }
+
+    let mut row = load_fixture("open_algo_orders.json")[0].clone();
+    row["symbol"] = json!(symbol);
+    row["algoStatus"] = json!("FINISHED");
+    if fault == Some(SnapshotFault::HistoricalAlgoPromotion) {
+        row["clientAlgoId"] = json!(format!("snapshot-{symbol}-{order_id}"));
+    } else {
+        row["side"] = json!("SELL");
+    }
+
+    row["actualOrderId"] = json!(order_id.to_string());
+    row["quantity"] = json!("0.003");
+    row["actualQty"] = json!("0.003");
+    row["actualPrice"] = json!("7100.5");
+    row["createTime"] = json!(time);
+    row["updateTime"] = json!(time);
+    json_response(&json!([row]))
+}
+
+fn snapshot_malformed_history_page(
+    row: serde_json::Value,
+    id_field: &str,
+    limit: usize,
+    fault: SnapshotFault,
+) -> Response {
+    let mut malformed = row.clone();
+    malformed[id_field] = json!(99_001);
+    let mut later = malformed.clone();
+    if fault == SnapshotFault::ForeignHistoryRows {
+        malformed["symbol"] = json!("FOREIGN");
+        later["symbol"] = json!("FOREIGN");
+        later["time"] = json!(row["time"].as_i64().unwrap() + 1);
+    } else {
+        malformed["time"] = json!(-1);
+        later["time"] = json!(i64::MAX);
+    }
+
+    let mut rows = vec![row; limit - 2];
+    rows.extend([malformed, later]);
+    json_response(&json!(rows))
+}
+
+fn snapshot_order_history(
+    symbol: &str,
+    order_id: i64,
+    time: i64,
+    fault: Option<SnapshotFault>,
+    wrong_instrument: bool,
+    order_cursor: bool,
+    limit: usize,
+) -> Response {
+    if wrong_instrument || fault == Some(SnapshotFault::MissingOrder) {
+        return json_response(&json!([]));
+    }
+
+    if fault == Some(SnapshotFault::OrderSource) {
+        return snapshot_history_unavailable();
+    }
+
+    if let Some(fault @ (SnapshotFault::ForeignHistoryRows | SnapshotFault::InvalidHistoryTimes)) =
+        fault
+    {
+        if order_cursor {
+            return json_response(&json!([snapshot_order(symbol, order_id + 500, time)]));
+        }
+
+        return snapshot_malformed_history_page(
+            snapshot_order(symbol, order_id, time),
+            "orderId",
+            limit,
+            fault,
+        );
+    }
+
+    let mut orders = vec![snapshot_order(symbol, order_id, time)];
+    if fault.is_some_and(SnapshotFault::has_finished_algo) {
+        orders[0]["clientOrderId"] = json!("venue-trigger-child");
+        orders[0]["reduceOnly"] = json!(true);
+    }
+
+    if fault == Some(SnapshotFault::InvalidAlgoChildQty) {
+        orders[0]["origQty"] = json!("0.001");
+    }
+
+    if fault == Some(SnapshotFault::HistoricalClientOrderCollision) {
+        orders[0]["clientOrderId"] = json!("shared-client-order");
+    }
+
+    if fault == Some(SnapshotFault::ReusedClientOrderId) {
+        let mut older = snapshot_order(symbol, order_id + 500, time - 1);
+        older["clientOrderId"] = orders[0]["clientOrderId"].clone();
+        orders.push(older);
+    }
+
+    if fault == Some(SnapshotFault::FillPageSource) {
+        orders[0]["origQty"] = json!(if symbol.starts_with("BTCUSD_") {
+            "1000"
+        } else {
+            "3.000"
+        });
+        orders[0]["executedQty"] = orders[0]["origQty"].clone();
+    }
+
+    let mut later = snapshot_order(symbol, order_id + 1_000, time);
+    later["updateTime"] = json!(time + 1);
+    later["origQty"] = json!(["after cutoff"]);
+    orders.push(later);
+
+    if fault == Some(SnapshotFault::MalformedOrder) {
+        let mut invalid = snapshot_order(symbol, 13_001, time);
+        invalid["origQty"] = json!("wrong quantity");
+        let mut malformed = snapshot_order(symbol, 13_002, time);
+        malformed["origQty"] = json!(["invalid wire quantity"]);
+        orders.extend([invalid, malformed]);
+    }
+
+    json_response(&json!(orders))
+}
+
+fn snapshot_fill_history(
+    symbol: &str,
+    order_id: i64,
+    trade_id: i64,
+    time: i64,
+    from_id: Option<i64>,
+    fault: Option<SnapshotFault>,
+    limit: usize,
+) -> Response {
+    if fault == Some(SnapshotFault::FillSource) {
+        return snapshot_history_unavailable();
+    }
+
+    if fault == Some(SnapshotFault::FillPageSource) {
+        if from_id.is_some() {
+            return snapshot_history_unavailable();
+        }
+
+        let fills: Vec<_> = (trade_id..trade_id + 1_000)
+            .map(|id| snapshot_fill(symbol, order_id, id, time))
+            .collect();
+        return json_response(&json!(fills));
+    }
+
+    if let Some(fault @ (SnapshotFault::ForeignHistoryRows | SnapshotFault::InvalidHistoryTimes)) =
+        fault
+    {
+        if from_id.is_some() {
+            return json_response(&json!([snapshot_fill(
+                symbol,
+                order_id + 500,
+                trade_id + 500,
+                time
+            )]));
+        }
+
+        return snapshot_malformed_history_page(
+            snapshot_fill(symbol, order_id, trade_id, time),
+            "id",
+            limit,
+            fault,
+        );
+    }
+
+    let trade_time = time - i64::from(fault == Some(SnapshotFault::EarlierCollidingFill));
+    let mut trades = vec![snapshot_fill(symbol, order_id, trade_id, trade_time)];
+    let mut later = snapshot_fill(symbol, order_id, trade_id + 1_000, time + 1);
+    later["commission"] = json!("after cutoff");
+    trades.push(later);
+
+    match fault {
+        Some(SnapshotFault::MalformedFill) => {
+            let mut invalid = snapshot_fill(symbol, order_id, 23_001, time);
+            invalid["qty"] = json!("wrong quantity");
+            let mut malformed = snapshot_fill(symbol, order_id, 23_002, time);
+            malformed["qty"] = json!(["invalid wire quantity"]);
+            trades.extend([invalid, malformed]);
+        }
+        Some(SnapshotFault::InvalidFillTime) => {
+            trades.push(snapshot_fill(symbol, order_id, trade_id + 1, i64::MAX));
+        }
+        Some(SnapshotFault::ReusedClientOrderId) => {
+            trades.push(snapshot_fill(
+                symbol,
+                order_id + 500,
+                trade_id + 500,
+                time - 1,
+            ));
+        }
+        Some(SnapshotFault::Commission) => {
+            trades[0]["commission"] = json!("999999999999999999999");
+        }
+        Some(SnapshotFault::CommissionAndMalformedFill) => {
+            trades[0]["qty"] = json!(["invalid wire quantity"]);
+            trades[0]["commission"] = json!("invalid commission");
+        }
+        Some(SnapshotFault::CommissionAndMissingSymbol) => {
+            trades[0].as_object_mut().unwrap().remove("symbol");
+            trades[0]["commission"] = json!("invalid commission");
+        }
+        Some(SnapshotFault::CommissionAndInvalidTime) => {
+            trades[0]["time"] = json!(i64::MAX);
+            trades[0]["commission"] = json!("invalid commission");
+        }
+        _ => {}
+    }
+
+    json_response(&json!(trades))
+}
+
+fn snapshot_history_unavailable() -> Response {
+    command_response(
+        CommandResponse::VenueReject {
+            code: -1121,
+            msg: "History unavailable",
+        },
+        &json!([]),
+    )
+}
+
+async fn connect_snapshot_client(
+    addr: SocketAddr,
+    product: BinanceProductType,
+    instruments: &[InstrumentId],
+) -> (BinanceFuturesExecutionClient, Rc<RefCell<Cache>>) {
+    let provider = BinanceInstrumentProviderConfig {
+        load_all: false,
+        load_ids: Some(instruments.iter().map(ToString::to_string).collect()),
+        ..Default::default()
+    };
+
+    connect_snapshot_client_with_provider(addr, product, provider).await
+}
+
+async fn connect_snapshot_client_with_provider(
+    addr: SocketAddr,
+    product: BinanceProductType,
+    provider: BinanceInstrumentProviderConfig,
+) -> (BinanceFuturesExecutionClient, Rc<RefCell<Cache>>) {
+    let (mut client, _rx, cache) = create_test_execution_client_with_config(
+        format!("http://{addr}"),
+        format!("ws://{addr}/ws"),
+        product,
+        None,
+        provider,
+        true,
+    );
+    add_test_account_to_cache(&cache, AccountId::from("BINANCE-001"));
+    client.start().unwrap();
+    client.connect().await.unwrap();
+    (client, cache)
+}
+
+#[rstest]
+#[case::usd_m(BinanceProductType::UsdM)]
+#[case::coin_m(BinanceProductType::CoinM)]
+#[tokio::test]
+async fn test_mass_status_uses_one_history_cutoff(
+    #[case] product: BinanceProductType,
+    #[values(Some(60), None)] lookback: Option<u64>,
+) {
+    let instruments = snapshot_instruments(product);
+    let delay = Arc::new(SnapshotDelay::default());
+    let (addr, requests, server) =
+        start_mass_status_snapshot_server(product, SnapshotFault::None, Some(delay.clone())).await;
+    let (client, _cache) = connect_snapshot_client(addr, product, &instruments).await;
+
+    let release = async {
+        tokio::time::timeout(Duration::from_secs(5), delay.requested.notified())
+            .await
+            .unwrap();
+        let cutoff = requests.lock().last().unwrap().query["endTime"]
+            .parse::<u64>()
+            .unwrap();
+        wait_until_async(
+            || async { get_atomic_clock_realtime().get_time_ns().as_millis() > cutoff },
+            Duration::from_secs(5),
+        )
+        .await;
+        delay.release.notify_one();
+    };
+
+    let (status, ()) = tokio::join!(client.generate_mass_status(lookback), release);
+    let status = status.unwrap().unwrap();
+    let cutoff = status.ts_init.as_millis();
+    let orders = status.order_reports();
+    let fills = status.fill_reports();
+    let requests = requests.lock();
+
+    assert_eq!(status.reports_complete(), lookback.is_some());
+    assert_eq!(orders.len(), instruments.len());
+    assert_eq!(fills.len(), instruments.len());
+
+    for (index, id) in instruments.into_iter().enumerate() {
+        let symbol = format_binance_symbol(&id);
+        let order_id = VenueOrderId::new((10_001 + index).to_string());
+        let order = &orders[&order_id];
+        let trades = &fills[&order_id];
+        assert_eq!(order.instrument_id, id);
+        assert_eq!(order.ts_last, UnixNanos::from_millis(cutoff));
+        assert_eq!(trades.len(), 1);
+        assert_eq!(trades[0].instrument_id, id);
+        assert_eq!(trades[0].ts_event, UnixNanos::from_millis(cutoff));
+        assert_eq!(
+            trades[0].trade_id,
+            TradeId::new((20_001 + index).to_string())
+        );
+
+        for endpoint in ["allOrders", "allAlgoOrders"] {
+            if product == BinanceProductType::CoinM && endpoint == "allAlgoOrders" {
+                assert!(requests.iter().all(|request| request.path != endpoint));
+                continue;
+            }
+
+            let last = requests
+                .iter()
+                .rfind(|request| request.path == endpoint && request.query["symbol"] == symbol)
+                .unwrap();
+            assert_eq!(last.query["endTime"], cutoff.to_string());
+        }
+
+        let fills: Vec<_> = requests
+            .iter()
+            .filter(|request| request.path == "userTrades" && request.query["symbol"] == symbol)
+            .collect();
+        assert_eq!(fills.len(), 1);
+
+        if lookback.is_some() {
+            assert_eq!(fills[0].query["endTime"], cutoff.to_string());
+            assert_eq!(
+                fills[0].query["startTime"],
+                status.lookback_start().unwrap().as_millis().to_string()
+            );
+            assert!(!fills[0].query.contains_key("fromId"));
+        } else {
+            assert_eq!(fills[0].query["fromId"], "0");
+            assert!(!fills[0].query.contains_key("startTime"));
+            assert!(!fills[0].query.contains_key("endTime"));
+        }
+    }
+
+    server.abort();
+}
+
+#[rstest]
+#[case::missing_order(SnapshotFault::MissingOrder, false, 1)]
+#[case::bad_order(SnapshotFault::MalformedOrder, true, 1)]
+#[case::bad_fill(SnapshotFault::MalformedFill, true, 1)]
+#[case::order_source(SnapshotFault::OrderSource, false, 1)]
+#[case::fill_source(SnapshotFault::FillSource, true, 0)]
+#[case::fill_cursor_source(SnapshotFault::FillPageSource, true, 1_000)]
+#[case::invalid_fill_time(SnapshotFault::InvalidFillTime, true, 1)]
+#[tokio::test]
+async fn test_mass_status_preserves_partial_history(
+    #[case] fault: SnapshotFault,
+    #[case] first_order: bool,
+    #[case] first_fill_count: i64,
+    #[values(BinanceProductType::UsdM, BinanceProductType::CoinM)] product: BinanceProductType,
+) {
+    let instruments = snapshot_instruments(product);
+    let (addr, _requests, server) = start_mass_status_snapshot_server(product, fault, None).await;
+    let (client, _cache) = connect_snapshot_client(addr, product, &instruments).await;
+
+    let status = client
+        .generate_mass_status(Some(60))
+        .await
+        .unwrap()
+        .unwrap();
+    let orders = status.order_reports();
+    let fills = status.fill_reports();
+    let first = VenueOrderId::from("10001");
+    let second = VenueOrderId::from("10002");
+
+    assert!(!status.reports_complete());
+    assert_eq!(orders.len(), 1 + usize::from(first_order));
+    assert_eq!(
+        orders.get(&first).map(|row| row.instrument_id),
+        first_order.then_some(instruments[0])
+    );
+    assert_eq!(orders[&second].instrument_id, instruments[1]);
+    assert_eq!(orders[&second].order_status, OrderStatus::Filled);
+    assert_eq!(fills.len(), 1 + usize::from(first_fill_count > 0));
+    assert_eq!(
+        fills
+            .get(&first)
+            .map(|rows| rows.iter().map(|row| row.trade_id).collect::<Vec<_>>()),
+        (first_fill_count > 0).then(|| {
+            (20_001..20_001 + first_fill_count)
+                .map(|id| TradeId::new(id.to_string()))
+                .collect::<Vec<_>>()
+        }),
+    );
+    assert_eq!(fills[&second].len(), 1);
+    assert_eq!(fills[&second][0].instrument_id, instruments[1]);
+    assert_eq!(fills[&second][0].trade_id, TradeId::from("20002"));
+
+    server.abort();
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_mass_status_preserves_history_when_algo_source_fails() {
+    let product = BinanceProductType::UsdM;
+    let instruments = snapshot_instruments(product);
+    let (addr, requests, server) =
+        start_mass_status_snapshot_server(product, SnapshotFault::AlgoSource, None).await;
+    let (client, _cache) = connect_snapshot_client(addr, product, &instruments).await;
+
+    let status = client
+        .generate_mass_status(Some(60))
+        .await
+        .unwrap()
+        .unwrap();
+    let orders = status.order_reports();
+    let fills = status.fill_reports();
+
+    assert!(!status.reports_complete());
+    assert_eq!(orders.len(), 2);
+    assert_eq!(fills.len(), 2);
+
+    for (id, symbol, trade) in [
+        ("10001", instruments[0], "20001"),
+        ("10002", instruments[1], "20002"),
+    ] {
+        let id = VenueOrderId::from(id);
+        assert_eq!(orders[&id].instrument_id, symbol);
+        assert_eq!(orders[&id].order_status, OrderStatus::Filled);
+        assert_eq!(fills[&id].len(), 1);
+        assert_eq!(fills[&id][0].instrument_id, symbol);
+        assert_eq!(fills[&id][0].trade_id, TradeId::from(trade));
+    }
+
+    assert_eq!(
+        requests
+            .lock()
+            .iter()
+            .filter(|request| request.path == "allAlgoOrders")
+            .count(),
+        2
+    );
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn test_generate_fill_reports_rejects_foreign_symbol() {
+    let product = BinanceProductType::UsdM;
+    let instruments = snapshot_instruments(product);
+    let (addr, _, server) =
+        start_mass_status_snapshot_server(product, SnapshotFault::ForeignHistoryRows, None).await;
+    let (client, _cache) = connect_snapshot_client(addr, product, &instruments).await;
+
+    let command = GenerateFillReports::new(
+        nautilus_core::UUID4::new(),
+        get_atomic_clock_realtime().get_time_ns(),
+        Some(instruments[0]),
+        Some(VenueOrderId::from("10001")),
+        Some(
+            get_atomic_clock_realtime()
+                .get_time_ns()
+                .saturating_sub(DurationNanos::from_secs(120)),
+        ),
+        None,
+        None,
+        None,
+        None,
+    );
+
+    let err = client.generate_fill_reports(command).await.unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "Binance Futures fill history returned an unexpected symbol for BTCUSDT"
+    );
+    server.abort();
+}
+
+#[rstest]
+#[case::foreign_symbol(SnapshotFault::ForeignHistoryRows)]
+#[case::invalid_time(SnapshotFault::InvalidHistoryTimes)]
+#[tokio::test]
+async fn test_mass_status_malformed_rows_do_not_control_history_pagination(
+    #[case] fault: SnapshotFault,
+    #[values(BinanceProductType::UsdM, BinanceProductType::CoinM)] product: BinanceProductType,
+) {
+    let instruments = snapshot_instruments(product);
+    let (addr, requests, server) = start_mass_status_snapshot_server(product, fault, None).await;
+    let (client, _cache) = connect_snapshot_client(addr, product, &instruments).await;
+
+    let status = client
+        .generate_mass_status(Some(60))
+        .await
+        .unwrap()
+        .unwrap();
+    let orders = status.order_reports();
+    let fills = status.fill_reports();
+
+    let cursors: Vec<_> = requests
+        .lock()
+        .iter()
+        .filter_map(|request| {
+            request
+                .query
+                .get("orderId")
+                .or_else(|| request.query.get("fromId"))
+                .map(|id| (request.path, id.clone()))
+        })
+        .collect();
+
+    assert!(!status.reports_complete());
+    assert_eq!(orders.len(), 3);
+    assert_eq!(fills.len(), 3);
+    assert_eq!(
+        cursors,
+        [
+            ("allOrders", "10002".to_string()),
+            ("userTrades", "20002".to_string())
+        ]
+    );
+
+    for (id, symbol, trade) in [
+        ("10001", instruments[0], "20001"),
+        ("10002", instruments[1], "20002"),
+        ("10501", instruments[0], "20501"),
+    ] {
+        let id = VenueOrderId::from(id);
+        assert_eq!(orders[&id].instrument_id, symbol);
+        assert_eq!(orders[&id].order_status, OrderStatus::Filled);
+        assert_eq!(fills[&id].len(), 1);
+        assert_eq!(fills[&id][0].instrument_id, symbol);
+        assert_eq!(fills[&id][0].trade_id, TradeId::from(trade));
+    }
+
+    server.abort();
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_mass_status_uses_retained_order_linkage(
+    #[values(BinanceProductType::UsdM, BinanceProductType::CoinM)] product: BinanceProductType,
+) {
+    let instruments = snapshot_instruments(product);
+    let (addr, _requests, server) =
+        start_mass_status_snapshot_server(product, SnapshotFault::MissingOrder, None).await;
+    let (client, cache) = connect_snapshot_client(addr, product, &instruments).await;
+    let order_id = VenueOrderId::from("10001");
+    add_accepted_limit_order_to_cache(
+        &cache,
+        instruments[0],
+        ClientOrderId::from("retained"),
+        test_strategy_id(),
+        OrderSide::Buy,
+        order_id,
+        false,
+    );
+
+    let status = client
+        .generate_mass_status(Some(60))
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert!(status.reports_complete());
+    assert_eq!(status.order_reports().len(), 1);
+    assert_eq!(
+        status.fill_reports()[&order_id][0].instrument_id,
+        instruments[0]
+    );
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn test_mass_status_preserves_regular_history_when_algo_enrichment_conflicts() {
+    let product = BinanceProductType::UsdM;
+    let instruments = snapshot_instruments(product);
+    let (addr, _requests, server) =
+        start_mass_status_snapshot_server(product, SnapshotFault::MalformedAlgo, None).await;
+    let (client, _cache) = connect_snapshot_client(addr, product, &instruments).await;
+
+    let status = client
+        .generate_mass_status(Some(60))
+        .await
+        .unwrap()
+        .unwrap();
+    let orders = status.order_reports();
+    let fills = status.fill_reports();
+    let id = VenueOrderId::from("10001");
+
+    assert!(!status.reports_complete());
+    assert_eq!(orders.len(), 2);
+    assert_eq!(orders[&id].instrument_id, instruments[0]);
+    assert_eq!(orders[&id].order_status, OrderStatus::Filled);
+    assert_eq!(orders[&id].order_side, Some(OrderSide::Buy));
+    assert_eq!(orders[&id].order_type, OrderType::Limit);
+    assert_eq!(fills[&id][0].trade_id, TradeId::from("20001"));
+
+    server.abort();
+}
+
+#[rstest]
+#[case::wrong_instrument(SnapshotFault::WrongInstrumentLinkage)]
+#[case::historical_collision(SnapshotFault::HistoricalCollision)]
+#[tokio::test]
+async fn test_mass_status_uses_instrument_in_order_linkage(
+    #[case] fault: SnapshotFault,
+    #[values(BinanceProductType::UsdM, BinanceProductType::CoinM)] product: BinanceProductType,
+) {
+    let instruments = snapshot_instruments(product);
+    let (addr, _requests, server) = start_mass_status_snapshot_server(product, fault, None).await;
+    let (client, cache) = connect_snapshot_client(addr, product, &instruments).await;
+    let ts = UnixNanos::default();
+
+    let instrument = match product {
+        BinanceProductType::UsdM => {
+            let info: BinanceFuturesUsdExchangeInfo =
+                serde_json::from_value(exchange_info_response()).unwrap();
+            parse_usdm_instrument(&info.symbols[0], ts, ts).unwrap()
+        }
+        BinanceProductType::CoinM => {
+            let info: BinanceFuturesCoinExchangeInfo =
+                serde_json::from_value(exchange_info_coinm_response()).unwrap();
+            parse_coinm_instrument(&info.symbols[0], ts, ts).unwrap()
+        }
+        _ => unreachable!(),
+    };
+
+    assert_eq!(instrument.id(), instruments[0]);
+    cache.borrow_mut().add_instrument(instrument).unwrap();
+    let shared = VenueOrderId::from("10001");
+    let client_order_id = ClientOrderId::from(format!(
+        "snapshot-{}-{shared}",
+        format_binance_symbol(&instruments[0])
+    ));
+    add_accepted_limit_order_to_cache(
+        &cache,
+        instruments[0],
+        client_order_id,
+        test_strategy_id(),
+        OrderSide::Buy,
+        shared,
+        true,
+    );
+
+    let status = client
+        .generate_mass_status(Some(60))
+        .await
+        .unwrap()
+        .unwrap();
+    let orders = status.order_reports();
+    let fills = status.fill_reports();
+    let (mut manager, engine) =
+        super::super::execution_reconciliation(cache.clone(), test_trader_id(), Box::new(client));
+    manager
+        .try_reconcile_execution_mass_status(&status, &engine)
+        .unwrap();
+    let cache = cache.borrow();
+    let order = cache.order(&client_order_id).unwrap();
+
+    assert_eq!(order.trade_ids(), [&TradeId::from("20001")]);
+    assert!(!status.reports_complete());
+    assert_eq!(orders.len(), 1);
+    assert_eq!(orders[&shared].instrument_id, instruments[0]);
+    assert_eq!(orders[&shared].order_status, OrderStatus::Accepted);
+    assert_eq!(
+        fills[&shared]
+            .iter()
+            .map(|fill| fill.instrument_id)
+            .collect::<Vec<_>>(),
+        [instruments[0]],
+    );
+
+    server.abort();
+}
+
+#[rstest]
+#[case::bare_alias(false)]
+#[case::explicit_client_id(true)]
+#[tokio::test]
+async fn test_mass_status_rejects_an_incompatible_cached_active_order(
+    #[case] explicit: bool,
+    #[values(BinanceProductType::UsdM, BinanceProductType::CoinM)] product: BinanceProductType,
+) {
+    let instruments = snapshot_instruments(product);
+    let (addr, _, server) =
+        start_mass_status_snapshot_server(product, SnapshotFault::WrongInstrumentLinkage, None)
+            .await;
+    let (client, cache) = connect_snapshot_client(addr, product, &instruments).await;
+
+    let client_order_id = if explicit {
+        ClientOrderId::from(format!(
+            "snapshot-{}-10001",
+            format_binance_symbol(&instruments[0])
+        ))
+    } else {
+        ClientOrderId::from("different-order")
+    };
+
+    let cached_venue_id = VenueOrderId::from(if explicit { "9999" } else { "10001" });
+    add_accepted_limit_order_to_cache(
+        &cache,
+        instruments[1],
+        client_order_id,
+        test_strategy_id(),
+        OrderSide::Buy,
+        cached_venue_id,
+        true,
+    );
+
+    let error = client.generate_mass_status(Some(60)).await.unwrap_err();
+
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "Binance Futures active order 10001 for {} conflicts with cached order",
+            instruments[0]
+        )
+    );
+    assert_eq!(
+        cache.borrow().order(&client_order_id).unwrap().status(),
+        OrderStatus::Accepted
+    );
+
+    server.abort();
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_mass_status_prefers_a_matching_client_order_id_to_the_cached_venue_alias(
+    #[values(BinanceProductType::UsdM, BinanceProductType::CoinM)] product: BinanceProductType,
+) {
+    let instruments = snapshot_instruments(product);
+    let (addr, _, server) =
+        start_mass_status_snapshot_server(product, SnapshotFault::WrongInstrumentLinkage, None)
+            .await;
+    let (client, cache) = connect_snapshot_client(addr, product, &instruments).await;
+    let client_order_id = ClientOrderId::from(format!(
+        "snapshot-{}-10001",
+        format_binance_symbol(&instruments[0])
+    ));
+    let shared = VenueOrderId::from("10001");
+    add_accepted_limit_order_to_cache(
+        &cache,
+        instruments[0],
+        client_order_id,
+        test_strategy_id(),
+        OrderSide::Buy,
+        VenueOrderId::from("9999"),
+        true,
+    );
+    add_accepted_limit_order_to_cache(
+        &cache,
+        instruments[1],
+        ClientOrderId::from("different-order"),
+        test_strategy_id(),
+        OrderSide::Buy,
+        shared,
+        true,
+    );
+
+    let status = client
+        .generate_mass_status(Some(60))
+        .await
+        .unwrap()
+        .unwrap();
+    let orders = status.order_reports();
+    let fills = status.fill_reports();
+
+    assert!(!status.reports_complete());
+    assert_eq!(orders.len(), 1);
+    assert_eq!(orders[&shared].client_order_id, Some(client_order_id));
+    assert_eq!(orders[&shared].instrument_id, instruments[0]);
+    assert_eq!(fills[&shared].len(), 1);
+    assert_eq!(fills[&shared][0].trade_id, TradeId::from("20001"));
+
+    server.abort();
+}
+
+#[rstest]
+#[case::unrelated_history(SnapshotFault::None, "10002", false)]
+#[case::compatible_collision(SnapshotFault::ClosedOrderCollision, "10001", false)]
+#[case::explicit_cached_order(SnapshotFault::None, "10002", true)]
+#[case::cached_orphan(SnapshotFault::MissingOrder, "10002", false)]
+#[tokio::test]
+async fn test_mass_status_withholds_history_that_would_bind_to_a_different_cached_instrument(
+    #[case] fault: SnapshotFault,
+    #[case] retained_id: &str,
+    #[case] explicit: bool,
+    #[values(BinanceProductType::UsdM, BinanceProductType::CoinM)] product: BinanceProductType,
+) {
+    let instruments = snapshot_instruments(product);
+    let (addr, _, server) = start_mass_status_snapshot_server(product, fault, None).await;
+    let (client, cache) = connect_snapshot_client(addr, product, &instruments).await;
+
+    let client_order_id = if explicit {
+        ClientOrderId::from(format!(
+            "snapshot-{}-10001",
+            format_binance_symbol(&instruments[0])
+        ))
+    } else {
+        ClientOrderId::from("different-order")
+    };
+
+    let cached_venue_id = VenueOrderId::from(if explicit { "9999" } else { "10001" });
+    add_accepted_limit_order_to_cache(
+        &cache,
+        instruments[1],
+        client_order_id,
+        test_strategy_id(),
+        OrderSide::Buy,
+        cached_venue_id,
+        false,
+    );
+
+    let status = client
+        .generate_mass_status(Some(60))
+        .await
+        .unwrap()
+        .unwrap();
+    let orders = status.order_reports();
+    let fills = status.fill_reports();
+    let id = VenueOrderId::from(retained_id);
+
+    assert!(!status.reports_complete());
+    assert_eq!(orders.len(), 1);
+    assert_eq!(orders[&id].instrument_id, instruments[1]);
+    assert_eq!(orders[&id].order_status, OrderStatus::Filled);
+    assert_eq!(fills.len(), 1);
+    assert_eq!(fills[&id].len(), 1);
+    assert_eq!(fills[&id][0].instrument_id, instruments[1]);
+    assert_eq!(fills[&id][0].trade_id, TradeId::from("20002"));
+
+    server.abort();
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_mass_status_withholds_mixed_instrument_orphans_with_a_shared_venue_id(
+    #[values(BinanceProductType::UsdM, BinanceProductType::CoinM)] product: BinanceProductType,
+) {
+    let instruments = snapshot_instruments(product);
+    let (addr, _, server) =
+        start_mass_status_snapshot_server(product, SnapshotFault::OrphanCollision, None).await;
+    let (client, _) = connect_snapshot_client(addr, product, &instruments).await;
+
+    let status = client
+        .generate_mass_status(Some(60))
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert!(!status.reports_complete());
+    assert!(status.order_reports().is_empty());
+    assert!(status.fill_reports().is_empty());
+
+    server.abort();
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_mass_status_withholds_history_with_a_conflicting_client_order_id(
+    #[values(BinanceProductType::UsdM, BinanceProductType::CoinM)] product: BinanceProductType,
+) {
+    let instruments = snapshot_instruments(product);
+    let (addr, _, server) = start_mass_status_snapshot_server(
+        product,
+        SnapshotFault::HistoricalClientOrderCollision,
+        None,
+    )
+    .await;
+    let (client, _) = connect_snapshot_client(addr, product, &instruments).await;
+
+    let status = client
+        .generate_mass_status(Some(60))
+        .await
+        .unwrap()
+        .unwrap();
+    let orders = status.order_reports();
+    let fills = status.fill_reports();
+    let id = VenueOrderId::from("10001");
+
+    assert!(!status.reports_complete());
+    assert_eq!(orders.len(), 1);
+    assert_eq!(orders[&id].instrument_id, instruments[0]);
+    assert_eq!(
+        orders[&id].client_order_id,
+        Some(ClientOrderId::from("shared-client-order"))
+    );
+    assert_eq!(fills.len(), 1);
+    assert_eq!(fills[&id].len(), 1);
+    assert_eq!(fills[&id][0].trade_id, TradeId::from("20001"));
+
+    server.abort();
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_mass_status_keeps_active_order_when_a_closed_order_reused_its_client_id(
+    #[values(BinanceProductType::UsdM, BinanceProductType::CoinM)] product: BinanceProductType,
+    #[values(false, true)] persisted_alias: bool,
+) {
+    let instruments = snapshot_instruments(product);
+    let (addr, _, server) =
+        start_mass_status_snapshot_server(product, SnapshotFault::ReusedClientOrderId, None).await;
+    let (client, cache) = connect_snapshot_client(addr, product, &instruments).await;
+    let current = VenueOrderId::from("10001");
+    let old = VenueOrderId::from("10501");
+
+    if persisted_alias {
+        let client_order_id = ClientOrderId::from(format!(
+            "snapshot-{}-{current}",
+            format_binance_symbol(&instruments[0]),
+        ));
+        add_accepted_limit_order_to_cache(
+            &cache,
+            instruments[0],
+            client_order_id,
+            test_strategy_id(),
+            OrderSide::Buy,
+            old,
+            true,
+        );
+        update_cached_venue_order_id(&cache, instruments[0], client_order_id, current);
+    }
+
+    let status = client
+        .generate_mass_status(Some(60))
+        .await
+        .unwrap()
+        .unwrap();
+    let orders = status.order_reports();
+    let fills = status.fill_reports();
+    let unrelated = VenueOrderId::from("10002");
+
+    assert_eq!(status.reports_complete(), persisted_alias);
+    assert_eq!(orders.len(), 2 + usize::from(persisted_alias));
+    assert_eq!(
+        orders.get(&old).map(|order| order.order_status),
+        persisted_alias.then_some(OrderStatus::Filled)
+    );
+    assert_eq!(orders[&current].order_status, OrderStatus::Accepted);
+    assert_eq!(orders[&unrelated].instrument_id, instruments[1]);
+    assert_eq!(fills.len(), 2 + usize::from(persisted_alias));
+    assert_eq!(
+        fills.get(&old).map(|rows| rows[0].trade_id),
+        persisted_alias.then_some(TradeId::from("20501"))
+    );
+    assert_eq!(fills[&current].len(), 1);
+    assert_eq!(fills[&current][0].trade_id, TradeId::from("20001"));
+    assert_eq!(fills[&unrelated].len(), 1);
+    assert_eq!(fills[&unrelated][0].trade_id, TradeId::from("20002"));
+
+    server.abort();
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CachedAliasEvidence {
+    Absent,
+    Index,
+    Event,
+}
+
+#[rstest]
+#[case::absent(SnapshotFault::None, CachedAliasEvidence::Absent)]
+#[case::stale_index(SnapshotFault::None, CachedAliasEvidence::Index)]
+#[case::stale_orphan_index(SnapshotFault::MissingOrder, CachedAliasEvidence::Index)]
+#[case::persisted_history(SnapshotFault::None, CachedAliasEvidence::Event)]
+#[case::persisted_orphan_history(SnapshotFault::MissingOrder, CachedAliasEvidence::Event)]
+#[tokio::test]
+async fn test_mass_status_requires_evidence_for_cached_historical_venue_ids(
+    #[case] fault: SnapshotFault,
+    #[case] evidence: CachedAliasEvidence,
+    #[values(BinanceProductType::UsdM, BinanceProductType::CoinM)] product: BinanceProductType,
+) {
+    let instruments = snapshot_instruments(product);
+    let (addr, _, server) = start_mass_status_snapshot_server(product, fault, None).await;
+    let (client, cache) = connect_snapshot_client(addr, product, &instruments).await;
+    let old = VenueOrderId::from("10001");
+    let current = VenueOrderId::from("99001");
+    let client_order_id = ClientOrderId::from(format!(
+        "snapshot-{}-{old}",
+        format_binance_symbol(&instruments[0])
+    ));
+    let persisted = evidence == CachedAliasEvidence::Event;
+    add_accepted_limit_order_to_cache(
+        &cache,
+        instruments[0],
+        client_order_id,
+        test_strategy_id(),
+        OrderSide::Buy,
+        if persisted { old } else { current },
+        true,
+    );
+
+    match evidence {
+        CachedAliasEvidence::Absent => {}
+        CachedAliasEvidence::Index => cache
+            .borrow_mut()
+            .index_venue_order_id(&client_order_id, &old)
+            .unwrap(),
+        CachedAliasEvidence::Event => {
+            update_cached_venue_order_id(&cache, instruments[0], client_order_id, current);
+        }
+    }
+
+    let status = client
+        .generate_mass_status(Some(60))
+        .await
+        .unwrap()
+        .unwrap();
+    let orders = status.order_reports();
+    let fills = status.fill_reports();
+    let unrelated = VenueOrderId::from("10002");
+    let expected_history = persisted && fault == SnapshotFault::None;
+
+    assert_eq!(status.reports_complete(), persisted);
+    assert_eq!(orders.len(), 1 + usize::from(expected_history));
+    assert_eq!(orders.contains_key(&old), expected_history);
+    assert_eq!(orders[&unrelated].instrument_id, instruments[1]);
+    assert_eq!(fills.len(), 1 + usize::from(persisted));
+    assert_eq!(
+        fills.get(&old).map(|rows| rows[0].trade_id),
+        persisted.then_some(TradeId::from("20001"))
+    );
+    assert_eq!(fills[&unrelated][0].trade_id, TradeId::from("20002"));
+
+    server.abort();
+}
+
+fn update_cached_venue_order_id(
+    cache: &Rc<RefCell<Cache>>,
+    instrument_id: InstrumentId,
+    client_order_id: ClientOrderId,
+    venue_order_id: VenueOrderId,
+) {
+    let event = OrderUpdated::new(
+        test_trader_id(),
+        test_strategy_id(),
+        instrument_id,
+        client_order_id,
+        Quantity::from("0.001"),
+        nautilus_core::UUID4::new(),
+        UnixNanos::default(),
+        UnixNanos::default(),
+        true,
+        Some(venue_order_id),
+        Some(AccountId::from("BINANCE-001")),
+        None,
+        None,
+        None,
+        false,
+        None,
+    );
+
+    cache
+        .borrow_mut()
+        .update_order(&OrderEventAny::Updated(event))
+        .unwrap();
+}
+
+#[tokio::test]
+async fn test_open_conditional_fill_requires_matching_child() {
+    let product = BinanceProductType::UsdM;
+    let instruments = snapshot_instruments(product);
+    let (addr, _, server) =
+        start_mass_status_snapshot_server(product, SnapshotFault::MissingActiveAlgoChild, None)
+            .await;
+    let (client, _cache) = connect_snapshot_client(addr, product, &instruments).await;
+
+    let cmd = GenerateOrderStatusReports::new(
+        nautilus_core::UUID4::new(),
+        UnixNanos::default(),
+        true,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+
+    let startup = client.generate_mass_status(Some(60)).await.unwrap_err();
+    let periodic = client
+        .generate_order_status_reports(&cmd)
+        .await
+        .unwrap_err();
+    let expected = "Binance Futures reduce-only fill has no matching-engine quantity";
+    assert_eq!(startup.to_string(), expected);
+    assert_eq!(periodic.to_string(), expected);
+    server.abort();
+}
+
+#[rstest]
+#[case::open(
+    SnapshotFault::ActiveAlgoPromotion,
+    Some((OrderStatus::PartiallyFilled, "0.005"))
+)]
+#[case::finished(SnapshotFault::FinishedAlgoPromotion, Some((OrderStatus::Filled, "0.003")))]
+#[case::stale_history(SnapshotFault::StaleAlgoHistory, Some((OrderStatus::Filled, "0.003")))]
+#[case::invalid_qty(SnapshotFault::InvalidAlgoChildQty, None)]
+#[tokio::test]
+async fn test_mass_status_preserves_open_conditional_order_identity(
+    #[case] fault: SnapshotFault,
+    #[case] expected: Option<(OrderStatus, &str)>,
+) {
+    let product = BinanceProductType::UsdM;
+    let instruments = snapshot_instruments(product);
+    let (addr, _, server) = start_mass_status_snapshot_server(product, fault, None).await;
+    let (client, cache) = connect_snapshot_client(addr, product, &instruments).await;
+    let child = VenueOrderId::from("10001");
+    let cid = ClientOrderId::from("snapshot-BTCUSDT-10001");
+    let order = OrderTestBuilder::new(OrderType::StopLimit)
+        .trader_id(test_trader_id())
+        .strategy_id(test_strategy_id())
+        .instrument_id(instruments[0])
+        .client_order_id(cid)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("0.008"))
+        .price(Price::from("50000.00"))
+        .trigger_price(Price::from("45000.00"))
+        .reduce_only(true)
+        .build();
+    accept_cached_order(&cache, &order, VenueOrderId::from("123456789"), true);
+
+    let status = client
+        .generate_mass_status(Some(60))
+        .await
+        .unwrap()
+        .unwrap();
+    let orders = status.order_reports();
+    let fills = status.fill_reports();
+
+    let Some((expected_status, expected_quantity)) = expected else {
+        let other = VenueOrderId::from("10002");
+        assert!(!status.reports_complete());
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[&other].instrument_id, instruments[1]);
+        assert_eq!(fills.len(), 1);
+        assert_eq!(fills[&other].len(), 1);
+        assert_eq!(fills[&other][0].trade_id, TradeId::from("20002"));
+        server.abort();
+        return;
+    };
+
+    if expected_status == OrderStatus::Filled {
+        assert!(status.reports_complete());
+    }
+
+    let report = &orders[&child];
+    assert_eq!(orders.len(), 2);
+    assert_eq!(report.client_order_id, Some(cid));
+    assert_eq!(report.venue_order_id, child);
+    assert_eq!(report.order_type, OrderType::StopLimit);
+    assert_eq!(report.order_status, expected_status);
+    assert_eq!(report.quantity, Quantity::from(expected_quantity));
+    assert_eq!(report.filled_qty, Quantity::from("0.003"));
+    assert!(report.reduce_only);
+    assert_eq!(fills[&child][0].trade_id, TradeId::from("20001"));
+    server.abort();
+}
+
+#[tokio::test]
+async fn test_mass_status_preserves_a_proven_algo_promotion_from_a_cached_parent() {
+    let product = BinanceProductType::UsdM;
+    let instruments = snapshot_instruments(product);
+    let (addr, _, server) =
+        start_mass_status_snapshot_server(product, SnapshotFault::HistoricalAlgoPromotion, None)
+            .await;
+    let (client, cache) = connect_snapshot_client(addr, product, &instruments).await;
+    let actual = VenueOrderId::from("10001");
+    let client_order_id = ClientOrderId::from(format!(
+        "snapshot-{}-{actual}",
+        format_binance_symbol(&instruments[0])
+    ));
+    add_accepted_stop_market_order_to_cache(
+        &cache,
+        instruments[0],
+        client_order_id,
+        test_strategy_id(),
+        OrderSide::Buy,
+        VenueOrderId::from("123456789"),
+    );
+
+    let status = client
+        .generate_mass_status(Some(60))
+        .await
+        .unwrap()
+        .unwrap();
+    let orders = status.order_reports();
+    let fills = status.fill_reports();
+
+    assert!(status.reports_complete());
+    assert_eq!(orders.len(), 2);
+    assert_eq!(orders[&actual].client_order_id, Some(client_order_id));
+    assert_eq!(orders[&actual].order_status, OrderStatus::Filled);
+    assert_eq!(orders[&actual].order_type, OrderType::StopMarket);
+    assert_eq!(fills[&actual].len(), 1);
+    assert_eq!(fills[&actual][0].trade_id, TradeId::from("20001"));
+
+    server.abort();
+}
+
+#[rstest]
+#[case::active(SnapshotFault::WrongInstrumentLinkage)]
+#[case::historical(SnapshotFault::None)]
+#[case::orphan(SnapshotFault::MissingOrder)]
+#[tokio::test]
+async fn test_mass_status_respects_cached_order_origins(
+    #[case] fault: SnapshotFault,
+    #[values(BinanceProductType::UsdM, BinanceProductType::CoinM)] product: BinanceProductType,
+) {
+    let instruments = snapshot_instruments(product);
+    let (addr, _, server) = start_mass_status_snapshot_server(product, fault, None).await;
+    let (client, cache) = connect_snapshot_client(addr, product, &instruments).await;
+    let client_order_id = ClientOrderId::from(format!(
+        "snapshot-{}-10001",
+        format_binance_symbol(&instruments[0])
+    ));
+    let alias = ClientOrderId::from("other-origin");
+    add_accepted_limit_order_to_cache(
+        &cache,
+        instruments[0],
+        client_order_id,
+        test_strategy_id(),
+        OrderSide::Buy,
+        VenueOrderId::from("9999"),
+        false,
+    );
+    add_accepted_limit_order_to_cache(
+        &cache,
+        instruments[0],
+        alias,
+        test_strategy_id(),
+        OrderSide::Buy,
+        VenueOrderId::from("10001"),
+        false,
+    );
+    let order = cache.borrow().order_owned(&alias).unwrap();
+    cache
+        .borrow_mut()
+        .add_order(order, None, Some(ClientId::from("BINANCE-OTHER")), true)
+        .unwrap();
+
+    let result = client.generate_mass_status(Some(60)).await;
+
+    if fault == SnapshotFault::WrongInstrumentLinkage {
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            format!(
+                "Binance Futures active order 10001 for {} conflicts with cached order",
+                instruments[0]
+            )
+        );
+    } else {
+        let status = result.unwrap().unwrap();
+        let (mut manager, engine) =
+            super::super::execution_reconciliation(cache, test_trader_id(), Box::new(client));
+        manager
+            .try_reconcile_execution_mass_status(&status, &engine)
+            .unwrap();
+        let orders = status.order_reports();
+        let fills = status.fill_reports();
+        let id = VenueOrderId::from("10002");
+
+        assert!(!status.reports_complete());
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[&id].instrument_id, instruments[1]);
+        assert_eq!(fills.len(), 1);
+        assert_eq!(fills[&id].len(), 1);
+        assert_eq!(fills[&id][0].trade_id, TradeId::from("20002"));
+    }
+
+    server.abort();
+}
+
+#[rstest]
+#[case::venue_order_id(SnapshotFault::ActiveCollision)]
+#[case::client_order_id(SnapshotFault::ActiveClientOrderCollision)]
+#[tokio::test]
+async fn test_mass_status_fails_on_active_order_collision(
+    #[case] fault: SnapshotFault,
+    #[values(BinanceProductType::UsdM, BinanceProductType::CoinM)] product: BinanceProductType,
+) {
+    let instruments = snapshot_instruments(product);
+    let (addr, requests, server) = start_mass_status_snapshot_server(product, fault, None).await;
+    let (client, _cache) = connect_snapshot_client(addr, product, &instruments).await;
+
+    let error = client.generate_mass_status(Some(60)).await.unwrap_err();
+
+    if fault == SnapshotFault::ActiveCollision {
+        assert_eq!(
+            error.to_string(),
+            "Binance Futures active order 10001 is shared by multiple instruments"
+        );
+        assert!(requests.lock().is_empty());
+    } else {
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Binance Futures active order 10002 for {} shares a client order ID with another order",
+                instruments[1]
+            )
+        );
+    }
+
+    server.abort();
+}
+
+#[rstest]
+#[case::unrepresentable_money(SnapshotFault::Commission, false)]
+#[case::commission_on_malformed_fill(SnapshotFault::CommissionAndMalformedFill, false)]
+#[case::commission_on_missing_symbol(SnapshotFault::CommissionAndMissingSymbol, false)]
+#[case::commission_on_invalid_time(SnapshotFault::CommissionAndInvalidTime, false)]
+#[case::commission_on_conflicting_history(SnapshotFault::Commission, true)]
+#[tokio::test]
+async fn test_mass_status_fails_on_required_commission(
+    #[case] fault: SnapshotFault,
+    #[case] conflicting_history: bool,
+    #[values(BinanceProductType::UsdM, BinanceProductType::CoinM)] product: BinanceProductType,
+) {
+    let instruments = snapshot_instruments(product);
+    let (addr, requests, server) = start_mass_status_snapshot_server(product, fault, None).await;
+    let (client, cache) = connect_snapshot_client(addr, product, &instruments).await;
+
+    if conflicting_history {
+        add_accepted_limit_order_to_cache(
+            &cache,
+            instruments[1],
+            ClientOrderId::from("different-order"),
+            test_strategy_id(),
+            OrderSide::Buy,
+            VenueOrderId::from("10001"),
+            false,
+        );
+    }
+
+    let error = client.generate_mass_status(Some(60)).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .starts_with("invalid Binance Futures fill commission:")
+    );
+
+    if fault == SnapshotFault::Commission {
+        let end = requests
+            .lock()
+            .iter()
+            .find(|request| request.path == "userTrades")
+            .unwrap()
+            .query["endTime"]
+            .parse::<u64>()
+            .map(UnixNanos::from_millis)
+            .unwrap();
+
+        let command = GenerateFillReports::new(
+            nautilus_core::UUID4::new(),
+            end,
+            Some(instruments[0]),
+            None,
+            Some(end - DurationNanos::from_secs(60)),
+            Some(end),
+            None,
+            None,
+            None,
+        );
+
+        let direct = client
+            .generate_fill_reports(command.clone())
+            .await
+            .unwrap_err();
+        let worker = run_report_task(client.generate_fill_reports_task(&command).unwrap())
+            .await
+            .unwrap_err();
+
+        assert_eq!(direct.to_string(), error.to_string());
+        assert_eq!(worker.to_string(), error.to_string());
+    }
+
+    server.abort();
+}
+
+#[rstest]
+#[case::load_ids(false)]
+#[case::symbol_filter(true)]
+#[tokio::test]
+async fn test_fill_reports_distinguish_excluded_and_unresolved_instruments(
+    #[case] symbol_filter: bool,
+    #[values(BinanceProductType::UsdM, BinanceProductType::CoinM)] product: BinanceProductType,
+) {
+    let instruments = snapshot_instruments(product);
+
+    let [missing, excluded_missing] = if product == BinanceProductType::UsdM {
+        ["UNKNOWN-PERP.BINANCE", "OMITTED-PERP.BINANCE"]
+    } else {
+        ["UNKNOWNUSD_PERP.BINANCE", "OMITTEDUSD_PERP.BINANCE"]
+    }
+    .map(InstrumentId::from);
+
+    let spot = InstrumentId::from("ETHUSDT.BINANCE");
+    let selected = [instruments[0], missing, spot];
+    let (addr, requests, server) =
+        start_mass_status_snapshot_server(product, SnapshotFault::None, None).await;
+
+    let (client, _cache) = if symbol_filter {
+        let provider = BinanceInstrumentProviderConfig {
+            filters: HashMap::from([(
+                "symbols".to_string(),
+                json!(selected.map(|id| format_binance_symbol(&id))),
+            )]),
+            ..Default::default()
+        };
+
+        connect_snapshot_client_with_provider(addr, product, provider).await
+    } else {
+        connect_snapshot_client(addr, product, &selected).await
+    };
+
+    let command = |instrument| {
+        GenerateFillReports::new(
+            nautilus_core::UUID4::new(),
+            get_atomic_clock_realtime().get_time_ns(),
+            Some(instrument),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+    };
+
+    for instrument in [instruments[1], spot, excluded_missing] {
+        let excluded = command(instrument);
+        let direct = client
+            .generate_fill_reports(excluded.clone())
+            .await
+            .unwrap();
+        let worker = run_report_task(client.generate_fill_reports_task(&excluded).unwrap())
+            .await
+            .unwrap();
+        assert!(direct.is_empty());
+        assert!(worker.is_empty());
+    }
+
+    let unresolved = command(missing);
+    let direct_error = client
+        .generate_fill_reports(unresolved.clone())
+        .await
+        .unwrap_err();
+    let worker_error = run_report_task(client.generate_fill_reports_task(&unresolved).unwrap())
+        .await
+        .unwrap_err();
+
+    assert_eq!(
+        direct_error.to_string(),
+        format!("Binance Futures fill report request has unresolved instrument {missing}")
+    );
+    assert_eq!(worker_error.to_string(), direct_error.to_string());
+    assert!(requests.lock().is_empty());
+
+    server.abort();
+}
+
 #[rstest]
 #[tokio::test]
 async fn test_generate_mass_status_rejects_overflowing_lookback() {
@@ -8558,11 +13936,13 @@ async fn test_generate_fill_reports_filters_venue_order_id(
     client.start().unwrap();
     client.connect().await.unwrap();
     captured_queries.lock().clear();
+
     let instrument_id = match product_type {
         BinanceProductType::UsdM => test_instrument_id(),
         BinanceProductType::CoinM => InstrumentId::from("BTCUSD_260925.BINANCE"),
         _ => unreachable!(),
     };
+
     let now = UnixNanos::from(
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -8577,6 +13957,7 @@ async fn test_generate_fill_reports_filters_venue_order_id(
         Some(VenueOrderId::from("8886775")),
         bounded.then(|| now.saturating_sub(DurationNanos::from_secs(60))),
         bounded.then_some(now),
+        None,
         None,
         None,
     );
@@ -8643,6 +14024,7 @@ async fn test_generate_fill_reports_enforces_complete_history_boundary(
         .unwrap();
     let complete_start = mass_status.lookback_start().unwrap();
     let one_millisecond = DurationNanos::from_millis(1);
+
     let (start, end) = match coverage {
         FillRangeCoverage::WhollyBefore => (
             complete_start.saturating_sub(one_millisecond * 2),
@@ -8654,11 +14036,13 @@ async fn test_generate_fill_reports_enforces_complete_history_boundary(
         ),
         FillRangeCoverage::ExactBoundary => (complete_start, complete_start + one_millisecond),
     };
+
     let instrument_id = match product_type {
         BinanceProductType::UsdM => test_instrument_id(),
         BinanceProductType::CoinM => InstrumentId::from("BTCUSD_260925.BINANCE"),
         _ => unreachable!(),
     };
+
     captured_queries.lock().clear();
 
     let result = client
@@ -8669,6 +14053,7 @@ async fn test_generate_fill_reports_enforces_complete_history_boundary(
             None,
             Some(start),
             Some(end),
+            None,
             None,
             None,
         ))
@@ -8726,6 +14111,7 @@ async fn test_generate_fill_reports_rejects_end_only_range() {
             Some(UnixNanos::from(1_800_000_000_000_000_000)),
             None,
             None,
+            None,
         ))
         .await;
 
@@ -8774,6 +14160,7 @@ async fn test_generate_fill_reports_rejects_stale_command_boundary() {
             None,
             Some(start),
             Some(start + DurationNanos::from_millis(1)),
+            None,
             None,
             None,
         ))
@@ -8893,7 +14280,7 @@ async fn test_generate_mass_status_exposes_fill_history_coverage(
 ) {
     let (addr, captured_queries) = start_exec_test_server_with_query_capture_and_responses(
         CommandResponses::default(),
-        ReportFixtureMode::Populated,
+        ReportFixtureMode::Completed,
     )
     .await;
     let base_url_http = format!("http://{addr}");
@@ -9038,6 +14425,7 @@ async fn test_report_generation_without_instrument_matches_raw_symbol_responses(
         None,
         None,
         None,
+        None,
     );
 
     let order_reports = client
@@ -9064,6 +14452,7 @@ async fn test_report_generation_without_instrument_matches_raw_symbol_responses(
             None,
             None,
             None,
+            None,
         ))
         .await
         .unwrap();
@@ -9077,6 +14466,7 @@ async fn test_report_generation_without_instrument_matches_raw_symbol_responses(
     let positions = GeneratePositionStatusReports::new(
         nautilus_core::UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
         None,
@@ -9130,6 +14520,7 @@ async fn test_position_report_generation_preserves_hedge_legs(
         .generate_position_status_reports(&GeneratePositionStatusReports::new(
             nautilus_core::UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
             None,
@@ -9364,6 +14755,7 @@ async fn test_position_report_task_uses_instrument_update_during_collection() {
         None,
         None,
         None,
+        None,
     );
 
     let task = client
@@ -9420,6 +14812,7 @@ async fn test_position_report_task_matches_inline_and_checks_cache_at_finish() {
         None,
         None,
         None,
+        None,
     );
 
     let inline = client
@@ -9463,7 +14856,7 @@ async fn test_position_report_task_matches_inline_and_checks_cache_at_finish() {
 #[rstest]
 #[tokio::test]
 async fn test_position_report_failures_warn_with_count_and_mass_status_counts_hedge_legs() {
-    let logger = install_position_log_capture();
+    let logger = capture_position_logs();
     let (addr, _captured_queries) = start_exec_test_server_with_query_capture_and_responses(
         CommandResponses::default(),
         ReportFixtureMode::InvalidPositions,
@@ -9489,7 +14882,10 @@ async fn test_position_report_failures_warn_with_count_and_mass_status_counts_he
     client.start().unwrap();
     client.connect().await.unwrap();
 
-    let error = client.generate_mass_status(None).await.unwrap_err();
+    let error = logger
+        .scope(client.generate_mass_status(None))
+        .await
+        .unwrap_err();
     let records = logger.take_records();
     let position_warnings: Vec<_> = records
         .iter()
@@ -9538,12 +14934,13 @@ async fn test_position_report_failures_warn_with_count_and_mass_status_counts_he
         None,
         None,
         None,
+        None,
     );
 
     let task = client
         .generate_position_status_reports_task(&command)
         .unwrap();
-    let worker = run_report_task(task).await.unwrap_err();
+    let worker = logger.run_report_task(task).await.unwrap_err();
     let worker_records = logger.take_records();
     let mut worker_warnings: Vec<_> = worker_records
         .iter()
@@ -9601,8 +14998,11 @@ async fn test_position_report_failures_warn_with_count_and_mass_status_counts_he
     let mut engine = ExecutionEngine::new(clock, count_cache, None);
     engine.register_client(Box::new(client)).unwrap();
     engine.register_oms_type(StrategyId::from("EXTERNAL"), OmsType::Hedging);
-    let result =
-        manager.reconcile_execution_mass_status(&mass_status, &Rc::new(RefCell::new(engine)));
+
+    let result = POSITION_LOG_CAPTURE.sync_scope(Arc::clone(&logger), || {
+        manager.reconcile_execution_mass_status(&mass_status, &Rc::new(RefCell::new(engine)))
+    });
+
     let records = logger.take_records();
 
     assert_eq!(result.events.len(), 4);
@@ -9616,36 +15016,58 @@ struct PositionLogCapture {
 }
 
 impl PositionLogCapture {
+    fn scope<F: Future>(self: &Arc<Self>, future: F) -> impl Future<Output = F::Output> + use<F> {
+        POSITION_LOG_CAPTURE.scope(Arc::clone(self), future)
+    }
+
+    async fn run_report_task<T>(
+        self: &Arc<Self>,
+        mut task: ExecutionReportTask<T>,
+    ) -> anyhow::Result<T> {
+        task.collection = Box::pin(self.scope(task.collection));
+        self.scope(run_report_task(task)).await
+    }
+
     fn take_records(&self) -> Vec<(Level, String)> {
         std::mem::take(&mut self.records.lock())
     }
 }
 
-impl Log for PositionLogCapture {
+struct PositionLogger;
+
+impl Log for PositionLogger {
     fn enabled(&self, metadata: &Metadata<'_>) -> bool {
         metadata.level() <= Level::Info
     }
 
     fn log(&self, record: &Record<'_>) {
         if self.enabled(record.metadata()) {
-            self.records
-                .lock()
-                .push((record.level(), record.args().to_string()));
+            let _ = POSITION_LOG_CAPTURE.try_with(|capture| {
+                capture
+                    .records
+                    .lock()
+                    .push((record.level(), record.args().to_string()));
+            });
         }
     }
 
     fn flush(&self) {}
 }
 
-static POSITION_LOG_CAPTURE: PositionLogCapture = PositionLogCapture {
-    records: Mutex::new(Vec::new()),
-};
+tokio::task_local! {
+    static POSITION_LOG_CAPTURE: Arc<PositionLogCapture>;
+}
 
-fn install_position_log_capture() -> &'static PositionLogCapture {
-    log::set_logger(&POSITION_LOG_CAPTURE).expect("position log capture installs");
-    log::set_max_level(LevelFilter::Info);
-    POSITION_LOG_CAPTURE.take_records();
-    &POSITION_LOG_CAPTURE
+fn capture_position_logs() -> Arc<PositionLogCapture> {
+    static INSTALL: Once = Once::new();
+    INSTALL.call_once(|| {
+        log::set_logger(&PositionLogger).expect("position log capture installs");
+        log::set_max_level(LevelFilter::Info);
+    });
+
+    Arc::new(PositionLogCapture {
+        records: Mutex::new(Vec::new()),
+    })
 }
 
 fn create_test_execution_client_with_position_ids(
@@ -10016,6 +15438,7 @@ fn add_triggered_stop_market_order_to_cache(
         UnixNanos::default(),
         UnixNanos::default(),
         true,
+        None,
     );
     order_any.apply(OrderEventAny::Accepted(accepted)).unwrap();
     let updated = OrderUpdated::new(
@@ -10034,6 +15457,7 @@ fn add_triggered_stop_market_order_to_cache(
         Some(Price::from("45000.00")),
         None,
         false,
+        None,
     );
     order_any.apply(OrderEventAny::Updated(updated)).unwrap();
 
@@ -10233,6 +15657,7 @@ fn submit_order_command_with_params(order: &OrderAny, params: Option<Params>) ->
         nautilus_core::UUID4::new(),
         UnixNanos::default(),
         None,
+        None,
     )
 }
 
@@ -10261,6 +15686,7 @@ fn submit_order_list_command(orders: &[OrderAny]) -> SubmitOrderList {
         nautilus_core::UUID4::new(),
         UnixNanos::default(),
         None,
+        None,
     )
 }
 
@@ -10276,6 +15702,7 @@ fn cancel_order_command(client_order_id: ClientOrderId) -> CancelOrder {
         UnixNanos::default(),
         None,
         None,
+        None,
     )
 }
 
@@ -10289,6 +15716,7 @@ fn cancel_order_command_without_venue_id(client_order_id: ClientOrderId) -> Canc
         None,
         nautilus_core::UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     )
@@ -10307,6 +15735,7 @@ fn modify_order_command(client_order_id: ClientOrderId) -> ModifyOrder {
         None,
         nautilus_core::UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     )
@@ -10330,6 +15759,7 @@ fn batch_cancel_order_command_from_cancels(cancels: Vec<CancelOrder>) -> BatchCa
         cancels,
         nautilus_core::UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     )
@@ -10595,6 +16025,7 @@ async fn test_cancel_order_ws_uses_binance_symbol_for_futures_symbol() {
         UnixNanos::default(),
         None,
         None,
+        None,
     );
 
     client.cancel_order(cancel_cmd).unwrap();
@@ -10764,6 +16195,7 @@ async fn test_cancel_order_ws_rejection_emits_cancel_rejected() {
         nautilus_core::UUID4::new(),
         UnixNanos::default(),
         None, // correlation_id
+        None, // causation_id
     );
 
     client.submit_order(submit_cmd).unwrap();
@@ -10779,6 +16211,7 @@ async fn test_cancel_order_ws_rejection_emits_cancel_rejected() {
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
 
     client.cancel_order(cancel_cmd).unwrap();
@@ -10829,6 +16262,7 @@ async fn test_cancel_order_ws_local_venue_order_id_parse_failure_does_not_emit_c
         Some(VenueOrderId::from("not-a-number")),
         nautilus_core::UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     );
@@ -10925,6 +16359,7 @@ async fn test_modify_order_ws_rejection_emits_modify_rejected() {
         nautilus_core::UUID4::new(),
         UnixNanos::default(),
         None, // correlation_id
+        None, // causation_id
     );
 
     client.submit_order(submit_cmd).unwrap();
@@ -10943,6 +16378,7 @@ async fn test_modify_order_ws_rejection_emits_modify_rejected() {
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
 
     client.modify_order(modify_cmd).unwrap();
@@ -11098,6 +16534,7 @@ async fn test_submit_order_with_price_match_sends_price_match_and_omits_price() 
         nautilus_core::UUID4::new(),
         UnixNanos::default(),
         None, // correlation_id
+        None, // causation_id
     );
 
     client.submit_order(submit_cmd).unwrap();
@@ -11403,6 +16840,7 @@ async fn test_connect_restores_active_order_ownership(
                     None,
                     None,
                     false,
+                    None,
                 );
                 assert_eq!(event, expected);
             }
@@ -11428,6 +16866,7 @@ async fn test_connect_restores_active_order_ownership(
                     Some(PositionId::from(format!("{instrument}-LONG"))),
                     Some(Money::from("0 USDT")),
                     None,
+                    None,
                 );
 
                 assert_eq!(event, expected);
@@ -11444,6 +16883,7 @@ async fn test_connect_restores_active_order_ownership(
                     false,
                     Some(VenueOrderId::from("8886774")),
                     Some(account_id),
+                    None,
                     None,
                 );
                 assert_eq!(event, expected);
@@ -11474,6 +16914,277 @@ async fn test_connect_restores_active_order_ownership(
     }
 
     client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_tracked_trade_fill_at_amended_quantity_stays_open() {
+    let (addr, injector) = start_injectable_test_server().await;
+    let (mut client, mut rx, cache) =
+        create_test_execution_client(format!("http://{addr}"), format!("ws://{addr}/ws-inject"));
+    let account = AccountId::from("BINANCE-001");
+    let id = ClientOrderId::from("TEST");
+    let venue_id = VenueOrderId::from("8886774");
+    add_test_account_to_cache(&cache, account);
+    add_test_instrument_to_cache(&cache);
+    let order = OrderTestBuilder::new(OrderType::Limit)
+        .trader_id(test_trader_id())
+        .strategy_id(test_strategy_id())
+        .instrument_id(test_instrument_id())
+        .client_order_id(id)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("0.004"))
+        .price(Price::from("7100.50"))
+        .build();
+    let accepted = TestOrderEventStubs::accepted(&order, account, venue_id);
+    cache
+        .borrow_mut()
+        .add_order(order, None, Some(*BINANCE_CLIENT_ID), false)
+        .unwrap();
+    cache.borrow_mut().update_order(&accepted).unwrap();
+    client.start().unwrap();
+    client.connect().await.unwrap();
+    let (mut manager, engine) =
+        execution_reconciliation(cache.clone(), test_trader_id(), Box::new(client));
+    wait_until_async(
+        || async { injector.receiver_count() > 0 },
+        Duration::from_secs(5),
+    )
+    .await;
+    let mut trade: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../test_data/futures/user_data_json/order_update_trade.json"
+    ))
+    .unwrap();
+    trade["o"]["ps"] = json!("BOTH");
+    trade["o"]["q"] = json!("0.004");
+    let mut amendment = trade.clone();
+    amendment["o"]["x"] = json!("AMENDMENT");
+    amendment["o"]["X"] = json!("NEW");
+    amendment["o"]["q"] = json!("0.003");
+    amendment["o"]["p"] = json!("7200.00");
+
+    for field in ["l", "z", "L", "ap", "n"] {
+        amendment["o"][field] = json!("0");
+    }
+
+    amendment["o"]["t"] = json!(0);
+    injector.send(amendment.to_string()).unwrap();
+
+    for (status, last, total, trade_id, expected) in [
+        (
+            "PARTIALLY_FILLED",
+            "0.003",
+            "0.003",
+            12_345_678,
+            OrderStatus::PartiallyFilled,
+        ),
+        ("FILLED", "0.001", "0.004", 12_345_679, OrderStatus::Filled),
+    ] {
+        trade["o"]["X"] = json!(status);
+        trade["o"]["l"] = json!(last);
+        trade["o"]["z"] = json!(total);
+        trade["o"]["t"] = json!(trade_id);
+        injector.send(trade.to_string()).unwrap();
+
+        loop {
+            let ExecutionEvent::Order(event) = recv_until(&mut rx, is_order_or_report).await else {
+                panic!("Expected a tracked order event");
+            };
+
+            manager.process_order_event(&event, &engine);
+
+            if matches!(event, OrderEventAny::Filled(_)) {
+                break;
+            }
+        }
+
+        let order = cache.borrow().order_owned(&id).unwrap();
+        assert_eq!(order.status(), expected);
+        assert_eq!(order.quantity(), Quantity::from("0.004"));
+        assert_eq!(order.price(), Some(Price::from("7200.00")));
+        assert_eq!(order.filled_qty(), Quantity::from(total));
+    }
+
+    let order = cache.borrow().order_owned(&id).unwrap();
+    assert_eq!(
+        order.trade_ids(),
+        vec![&TradeId::from("12345678"), &TradeId::from("12345679")]
+    );
+}
+
+#[rstest]
+#[case::coinm_default(BinanceProductType::CoinM, None, Some(Money::from("0.00012 BTC")))]
+#[case::coinm_full(
+    BinanceProductType::CoinM,
+    Some(false),
+    Some(Money::from("0.00012 BTC"))
+)]
+#[case::usdm_default(BinanceProductType::UsdM, None, Some(Money::from("0.01 USDT")))]
+#[case::usdm_full(BinanceProductType::UsdM, Some(false), Some(Money::from("0.01 USDT")))]
+#[case::usdm_lite(BinanceProductType::UsdM, Some(true), None)]
+#[tokio::test]
+async fn test_tracked_trade_fill(
+    #[case] product_type: BinanceProductType,
+    #[case] use_trade_lite: Option<bool>,
+    #[case] commission: Option<Money>,
+    #[values(false, true)] use_factory: bool,
+) {
+    let (symbol, instrument_id, quantity, currency) = match product_type {
+        BinanceProductType::CoinM => (
+            "BTCUSD_260925",
+            InstrumentId::from("BTCUSD_260925.BINANCE"),
+            Quantity::from("1"),
+            Currency::USD(),
+        ),
+        BinanceProductType::UsdM => (
+            "BTCUSDT",
+            test_instrument_id(),
+            Quantity::from("0.001"),
+            Currency::USDT(),
+        ),
+        _ => unreachable!(),
+    };
+
+    let (addr, injector) = start_injectable_test_server().await;
+
+    let mut config = BinanceExecutionClientConfig {
+        product_type,
+        environment: BinanceEnvironment::Testnet,
+        base_url_http: Some(format!("http://{addr}")),
+        base_url_ws: Some(format!("ws://{addr}/ws-inject")),
+        use_ws_trading: false,
+        api_key: Some("test_api_key".into()),
+        api_secret: Some("test_api_secret".into()),
+        ..Default::default()
+    };
+
+    if let Some(enabled) = use_trade_lite {
+        config.use_trade_lite = enabled;
+    }
+
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    set_exec_event_sender(tx);
+    let mut client =
+        create_test_execution_client_from_config(&config, cache.clone(), use_factory).unwrap();
+    add_test_account_to_cache(&cache, config.account_id);
+    let cid = ClientOrderId::from("TEST");
+    let venue_order_id = VenueOrderId::from("8886774");
+    let price = Price::from("7100.50");
+    let order = OrderTestBuilder::new(OrderType::Limit)
+        .trader_id(test_trader_id())
+        .strategy_id(test_strategy_id())
+        .instrument_id(instrument_id)
+        .client_order_id(cid)
+        .side(OrderSide::Buy)
+        .quantity(quantity)
+        .price(price)
+        .build();
+    let accepted = TestOrderEventStubs::accepted(&order, config.account_id, venue_order_id);
+    cache
+        .borrow_mut()
+        .add_order(order, None, Some(*BINANCE_CLIENT_ID), false)
+        .unwrap();
+    cache.borrow_mut().update_order(&accepted).unwrap();
+
+    client.start().unwrap();
+    client.connect().await.unwrap();
+    wait_until_async(
+        || async { injector.receiver_count() == 1 },
+        Duration::from_secs(5),
+    )
+    .await;
+
+    let mut full: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../test_data/futures/user_data_json/order_update_trade.json"
+    ))
+    .unwrap();
+    full["o"]["X"] = json!("FILLED");
+    full["o"]["ps"] = json!("BOTH");
+
+    if product_type == BinanceProductType::CoinM {
+        full["o"]["s"] = json!(symbol);
+
+        for field in ["q", "l", "z"] {
+            full["o"][field] = json!("1");
+        }
+
+        full["o"]["N"] = json!("BTC");
+        full["o"]["n"] = json!("0.00012000");
+    } else {
+        let lite = include_str!("../../../test_data/futures/user_data_json/trade_lite.json");
+        injector.send(lite.to_string()).unwrap();
+    }
+
+    if !config.use_trade_lite {
+        injector.send(full.to_string()).unwrap();
+    }
+
+    let non_account = |event: &ExecutionEvent| !matches!(event, ExecutionEvent::Account(_));
+    let event = recv_until(&mut rx, non_account).await;
+
+    let ExecutionEvent::Order(OrderEventAny::Filled(fill)) = event else {
+        panic!("Expected a tracked fill, received {event:?}");
+    };
+
+    let expected = OrderFilled::new(
+        test_trader_id(),
+        test_strategy_id(),
+        instrument_id,
+        cid,
+        venue_order_id,
+        config.account_id,
+        TradeId::from("12345678"),
+        OrderSide::Buy,
+        OrderType::Limit,
+        quantity,
+        price,
+        currency,
+        LiquiditySide::Maker,
+        fill.event_id,
+        UnixNanos::from_millis(1_568_879_465_651),
+        fill.ts_init,
+        false,
+        None,
+        commission,
+        None,
+        None,
+    );
+
+    assert_eq!(fill, expected);
+
+    if config.use_trade_lite {
+        injector.send(full.to_string()).unwrap();
+    }
+
+    // The next order on the same stream bounds the check for duplicate fills and reports
+    let mut marker: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../test_data/futures/user_data_json/order_update_new.json"
+    ))
+    .unwrap();
+    marker["o"]["s"] = json!(symbol);
+    marker["o"]["c"] = json!("other-order");
+    marker["o"]["i"] = json!(8_886_775);
+    marker["o"]["q"] = json!(quantity.to_string());
+    injector.send(marker.to_string()).unwrap();
+    let next = recv_until(&mut rx, non_account).await;
+    client.disconnect().await.unwrap();
+
+    let ExecutionEvent::Report(ExecutionReport::Order(report)) = next else {
+        panic!("Expected the next order, received {next:?}");
+    };
+
+    let order = cache
+        .borrow_mut()
+        .update_order(&OrderEventAny::Filled(fill))
+        .unwrap();
+    assert_eq!(
+        report.client_order_id,
+        Some(ClientOrderId::from("other-order"))
+    );
+    assert_eq!(report.venue_order_id, VenueOrderId::from("8886775"));
+    assert_eq!(order.status(), OrderStatus::Filled);
+    assert_eq!(order.filled_qty(), quantity);
 }
 
 async fn handle_ws_injectable_connection(mut socket: WebSocket, injector: WsInjector) {
@@ -11654,6 +17365,7 @@ async fn test_query_account_does_not_block_within_runtime() {
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
 
     let result = client.query_account(cmd);

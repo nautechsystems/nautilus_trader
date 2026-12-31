@@ -139,8 +139,8 @@ user-login = "epage"
 user-name = "Ed Page"
 
 [[publisher.toml_edit]]
-version = "0.25.20+spec-1.1.0"
-when = "2026-11-21"
+version = "0.25.22+spec-1.1.0"
+when = "2026-12-17"
 user-id = 6743
 user-login = "epage"
 user-name = "Ed Page"
@@ -1914,12 +1914,6 @@ aggregated-from = "https://raw.githubusercontent.com/mozilla-firefox/firefox/mai
 who = "Mike Hommey <mh+mozilla@glandium.org>"
 criteria = "safe-to-deploy"
 delta = "0.1.4 -> 0.1.5"
-aggregated-from = "https://raw.githubusercontent.com/mozilla-firefox/firefox/main/supply-chain/audits.toml"
-
-[[audits.mozilla.audits.arraydeque]]
-who = "Lars Eggert <lars@eggert.org>"
-criteria = "safe-to-deploy"
-version = "0.5.1"
 aggregated-from = "https://raw.githubusercontent.com/mozilla-firefox/firefox/main/supply-chain/audits.toml"
 
 [[audits.mozilla.audits.bit-vec]]

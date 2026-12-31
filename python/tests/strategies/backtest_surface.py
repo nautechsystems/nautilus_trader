@@ -414,6 +414,7 @@ class RoutedOrderProbeConfig(StrategyConfig):
         instrument_id: str,
         trade_size: str,
         exec_algorithm_id: str,
+        exec_algorithm_params: dict[str, str] | None = None,
         **_kwargs: object,
     ) -> None:
         """
@@ -423,6 +424,7 @@ class RoutedOrderProbeConfig(StrategyConfig):
         self.instrument_id = instrument_id
         self.trade_size = trade_size
         self.exec_algorithm_id = exec_algorithm_id
+        self.exec_algorithm_params = exec_algorithm_params
 
 
 class RoutedOrderProbe(Strategy):
@@ -438,6 +440,7 @@ class RoutedOrderProbe(Strategy):
         self._instrument_id = InstrumentId.from_str(config.instrument_id)
         self._qty = Quantity.from_str(config.trade_size)
         self._exec_algorithm_id = ExecAlgorithmId(config.exec_algorithm_id)
+        self._exec_algorithm_params = config.exec_algorithm_params
         self._sent = False
 
     def on_start(self) -> None:
@@ -468,6 +471,7 @@ class RoutedOrderProbe(Strategy):
                     quote_quantity=False,
                     contingency_type=None,
                     exec_algorithm_id=self._exec_algorithm_id,
+                    exec_algorithm_params=self._exec_algorithm_params,
                     exec_spawn_id=client_order_id,
                 ),
             )

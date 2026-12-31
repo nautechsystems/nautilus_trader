@@ -21,6 +21,7 @@
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
+    future::{Future, poll_fn},
     net::SocketAddr,
     path::PathBuf,
     rc::Rc,
@@ -28,6 +29,7 @@ use std::{
         Arc, Once,
         atomic::{AtomicUsize, Ordering},
     },
+    task::Poll,
     time::Duration,
 };
 
@@ -41,11 +43,12 @@ use axum::{
     response::{IntoResponse, Json, Response},
     routing::post,
 };
-use futures_util::StreamExt;
+use futures_util::{StreamExt, poll};
 use nautilus_common::{
     cache::Cache,
     clients::{ExecutionClient, ExecutionReportTask},
     clock::VirtualClock,
+    factories::OrderFactory,
     live::runner::{replace_system_event_sender, set_exec_event_sender},
     messages::{
         ExecutionEvent, ExecutionReport, SystemEvent,
@@ -91,13 +94,14 @@ use nautilus_model::{
         OrderType, PositionSide, TimeInForce, TriggerType,
     },
     events::{
-        AccountState, OrderAccepted, OrderEventAny, OrderEventType, OrderFilled, OrderInitialized,
-        OrderPendingCancel, OrderPendingUpdate, OrderSubmitted, OrderUpdated, PositionEvent,
-        order::spec::OrderFilledSpec,
+        AccountState, OrderAccepted, OrderDeniedReason, OrderEventAny, OrderEventType, OrderFilled,
+        OrderInitialized, OrderPendingCancel, OrderPendingUpdate, OrderSubmitted, OrderUpdated,
+        PositionEvent,
+        order::spec::{OrderCanceledSpec, OrderFilledSpec},
     },
     identifiers::{
-        AccountId, ClientOrderId, InstrumentId, OrderListId, PositionId, StrategyId, Symbol,
-        TradeId, TraderId, VenueOrderId,
+        AccountId, ClientId, ClientOrderId, ExecAlgorithmId, InstrumentId, OrderListId, PositionId,
+        StrategyId, Symbol, TradeId, TraderId, VenueOrderId,
     },
     instruments::{CryptoPerpetual, CurrencyPair, Instrument, InstrumentAny},
     orders::{
@@ -111,10 +115,12 @@ use nautilus_network::{
     http::{HttpClient, Method},
     websocket::TransportBackend,
 };
+use nautilus_testkit::clock::with_clock_hold;
 use parking_lot::Mutex;
 use rstest::rstest;
 use rust_decimal_macros::dec;
 use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
 use ustr::Ustr;
 
 #[derive(Clone)]
@@ -126,6 +132,8 @@ struct TestServerState {
     ws_connections: Arc<AtomicUsize>,
     reject_ws_connections: Arc<std::sync::atomic::AtomicBool>,
     ws_subscriptions: Arc<tokio::sync::Mutex<Vec<Value>>>,
+    ws_omit_open_orders_snapshot: Arc<std::sync::atomic::AtomicBool>,
+    ws_snapshot_closed: Arc<tokio::sync::Notify>,
     last_exchange_action: Arc<tokio::sync::Mutex<Option<Value>>>,
     scheduled_cancel_requests: Arc<tokio::sync::Mutex<Vec<Value>>>,
     reject_next_order: Arc<std::sync::atomic::AtomicBool>,
@@ -151,6 +159,7 @@ struct TestServerState {
     frontend_open_orders_dex_responses: Arc<tokio::sync::Mutex<HashMap<String, Value>>>,
     /// Optional override for `orderStatus` info responses.
     order_status_response: Arc<tokio::sync::Mutex<Option<Value>>>,
+    order_status_cloid_responses: Arc<tokio::sync::Mutex<HashMap<String, Value>>>,
     outcome_meta_response: Arc<tokio::sync::Mutex<Option<Value>>>,
     /// Optional override for `spotClearinghouseState` info responses;
     /// defaults to `{"balances": []}` when unset.
@@ -182,11 +191,15 @@ struct TestServerState {
     /// observe the response.
     pause_next_exchange: Arc<std::sync::atomic::AtomicBool>,
     pause_release: Arc<tokio::sync::Notify>,
+    ws_post_paused: Arc<tokio::sync::Notify>,
+    frame_during_paused_post:
+        Arc<tokio::sync::Mutex<Option<tokio::sync::oneshot::Receiver<Value>>>>,
     pause_next_info: Arc<std::sync::atomic::AtomicBool>,
     pause_next_order_status: Arc<std::sync::atomic::AtomicBool>,
     pause_next_user_fills: Arc<std::sync::atomic::AtomicBool>,
     info_started: Arc<tokio::sync::Notify>,
     info_release: Arc<tokio::sync::Notify>,
+    paused_info_finished: CancellationToken,
     stream_frames: tokio::sync::broadcast::Sender<Value>,
     /// Acknowledges WebSocket subscribe requests while set (the default), as the venue does.
     ack_subscriptions: Arc<std::sync::atomic::AtomicBool>,
@@ -205,6 +218,8 @@ impl Default for TestServerState {
             ws_connections: Arc::new(AtomicUsize::new(0)),
             reject_ws_connections: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             ws_subscriptions: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            ws_omit_open_orders_snapshot: Arc::default(),
+            ws_snapshot_closed: Arc::default(),
             last_exchange_action: Arc::new(tokio::sync::Mutex::new(None)),
             scheduled_cancel_requests: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             reject_next_order: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -216,6 +231,7 @@ impl Default for TestServerState {
             frontend_open_orders_response: Arc::new(tokio::sync::Mutex::new(None)),
             frontend_open_orders_dex_responses: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             order_status_response: Arc::new(tokio::sync::Mutex::new(None)),
+            order_status_cloid_responses: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             outcome_meta_response: Arc::new(tokio::sync::Mutex::new(None)),
             spot_clearinghouse_response: Arc::new(tokio::sync::Mutex::new(None)),
             user_abstraction_response: Arc::new(tokio::sync::Mutex::new(None)),
@@ -233,11 +249,14 @@ impl Default for TestServerState {
             rate_limit_after: Arc::new(AtomicUsize::new(usize::MAX)),
             pause_next_exchange: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             pause_release: Arc::new(tokio::sync::Notify::new()),
+            ws_post_paused: Arc::default(),
+            frame_during_paused_post: Arc::default(),
             pause_next_info: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             pause_next_order_status: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             pause_next_user_fills: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             info_started: Arc::new(tokio::sync::Notify::new()),
             info_release: Arc::new(tokio::sync::Notify::new()),
+            paused_info_finished: CancellationToken::new(),
             stream_frames: tokio::sync::broadcast::channel(16).0,
             ack_subscriptions: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             frame_after_user_events_ack: Arc::new(tokio::sync::Mutex::new(None)),
@@ -394,6 +413,7 @@ async fn handle_info(State(state): State<TestServerState>, body: axum::body::Byt
     }
 
     if state.pause_next_info.swap(false, Ordering::AcqRel) {
+        let _finished = state.paused_info_finished.clone().drop_guard();
         state.info_started.notify_one();
         state.info_release.notified().await;
     }
@@ -491,7 +511,17 @@ async fn handle_info(State(state): State<TestServerState>, body: axum::body::Byt
                 state.info_release.notified().await;
             }
 
-            if let Some(body) = state.order_status_response.lock().await.clone() {
+            let cloid_response = match request_body.get("oid").and_then(Value::as_str) {
+                Some(cloid) => {
+                    let responses = state.order_status_cloid_responses.lock().await;
+                    responses.get(cloid).cloned()
+                }
+                None => None,
+            };
+
+            if let Some(body) = cloid_response {
+                Json(body).into_response()
+            } else if let Some(body) = state.order_status_response.lock().await.clone() {
                 Json(body).into_response()
             } else {
                 Json(json!({"status": "unknownOid"})).into_response()
@@ -852,8 +882,8 @@ async fn handle_ws_post(socket: &mut WebSocket, state: &TestServerState, payload
     // Gate before the reject/inner-error returns (not just the success path)
     // so a test can hold any response shape while it asserts on state the
     // calling thread set synchronously, before the spawned task sees the reply.
-    if state.pause_next_exchange.swap(false, Ordering::Relaxed) {
-        state.pause_release.notified().await;
+    if !wait_for_ws_post_release(socket, state).await {
+        return false;
     }
 
     if state.reject_next_order.swap(false, Ordering::Relaxed) {
@@ -1035,10 +1065,12 @@ async fn send_ws_subscription_response(
         return false;
     }
 
-    let streamed = if payload["subscription"]["type"] == "userEvents" {
-        state.frame_after_user_events_ack.lock().await.take()
-    } else {
-        None
+    let streamed = match payload["subscription"]["type"].as_str() {
+        Some("userEvents") => state.frame_after_user_events_ack.lock().await.take(),
+        Some("openOrders" | "allDexsClearinghouseState") => {
+            ws_reconciliation_snapshot(state, &payload["subscription"]).await
+        }
+        _ => None,
     };
 
     match streamed {
@@ -1050,8 +1082,59 @@ async fn send_ws_subscription_response(
     }
 }
 
+async fn ws_reconciliation_snapshot(
+    state: &TestServerState,
+    subscription: &Value,
+) -> Option<Value> {
+    let user = &subscription["user"];
+
+    if let Some(dex) = subscription["dex"].as_str() {
+        if state.ws_omit_open_orders_snapshot.load(Ordering::Relaxed) {
+            return None;
+        }
+
+        let orders = state
+            .frontend_open_orders_dex_responses
+            .lock()
+            .await
+            .get(dex)
+            .cloned()
+            .unwrap_or_else(|| json!([]));
+        return Some(json!({
+            "channel": "openOrders",
+            "data": {"user": user, "dex": dex, "orders": orders},
+        }));
+    }
+
+    let primary = state
+        .perp_clearinghouse_response
+        .lock()
+        .await
+        .clone()
+        .unwrap_or_else(|| json!({"assetPositions": []}));
+    let dexes = state.perp_dexs_response.lock().await.clone().unwrap();
+    let states = state.perp_clearinghouse_dex_responses.lock().await;
+    let mut clearinghouse_states = vec![json!(["", primary])];
+
+    for dex in dexes.as_array().unwrap().iter().skip(1) {
+        let name = dex["name"].as_str().unwrap();
+        let snapshot = states
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| json!({"assetPositions": []}));
+        clearinghouse_states.push(json!([name, snapshot]));
+    }
+
+    Some(json!({
+        "channel": "allDexsClearinghouseState",
+        "data": {"user": user, "clearinghouseStates": clearinghouse_states},
+    }))
+}
+
 async fn handle_ws_socket(mut socket: WebSocket, state: TestServerState) {
     let mut frames = state.stream_frames.subscribe();
+    let mut subscribed = false;
+    let mut reconciliation = false;
 
     loop {
         let message = tokio::select! {
@@ -1059,7 +1142,8 @@ async fn handle_ws_socket(mut socket: WebSocket, state: TestServerState) {
                 let Some(message) = message else { break };
                 message
             }
-            Ok(frame) = frames.recv() => {
+            // The client drops frames that arrive before it loads instruments and subscribes
+            Ok(frame) = frames.recv(), if subscribed => {
                 if socket.send(Message::Text(frame.to_string().into())).await.is_err() {
                     break;
                 }
@@ -1067,38 +1151,18 @@ async fn handle_ws_socket(mut socket: WebSocket, state: TestServerState) {
             }
         };
         let Ok(message) = message else { break };
-
         match message {
-            Message::Text(text) => {
-                if let Ok(payload) = serde_json::from_str::<Value>(&text) {
-                    let method = payload.get("method").and_then(|m| m.as_str());
-                    match method {
-                        Some("ping") => {
-                            let pong = json!({"channel": "pong"});
-
-                            if socket
-                                .send(Message::Text(pong.to_string().into()))
-                                .await
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                        Some("subscribe")
-                            if !send_ws_subscription_response(&mut socket, &state, &payload)
-                                .await =>
-                        {
-                            break;
-                        }
-                        Some("subscribe") => {}
-                        Some("unsubscribe") => {}
-                        Some("post") if !handle_ws_post(&mut socket, &state, &payload).await => {
-                            break;
-                        }
-                        Some("post") => {}
-                        _ => {}
-                    }
-                }
+            Message::Text(text)
+                if !handle_ws_command(
+                    &mut socket,
+                    &state,
+                    &text,
+                    &mut subscribed,
+                    &mut reconciliation,
+                )
+                .await =>
+            {
+                break;
             }
             // Inner if consumes `data`, cannot hoist into a match guard
             #[allow(clippy::collapsible_match)]
@@ -1110,6 +1174,66 @@ async fn handle_ws_socket(mut socket: WebSocket, state: TestServerState) {
             Message::Close(_) => break,
             _ => {}
         }
+    }
+
+    if reconciliation {
+        state.ws_snapshot_closed.notify_one();
+    }
+}
+
+async fn wait_for_ws_post_release(socket: &mut WebSocket, state: &TestServerState) -> bool {
+    if !state.pause_next_exchange.swap(false, Ordering::Relaxed) {
+        return true;
+    }
+
+    let frame = state.frame_during_paused_post.lock().await.take();
+    state.ws_post_paused.notify_one();
+
+    if let Some(frame) = frame {
+        let Ok(frame) = frame.await else { return false };
+
+        if socket
+            .send(Message::Text(frame.to_string().into()))
+            .await
+            .is_err()
+        {
+            return false;
+        }
+    }
+
+    state.pause_release.notified().await;
+    true
+}
+
+async fn handle_ws_command(
+    socket: &mut WebSocket,
+    state: &TestServerState,
+    text: &str,
+    subscribed: &mut bool,
+    reconciliation: &mut bool,
+) -> bool {
+    let Ok(payload) = serde_json::from_str::<Value>(text) else {
+        return true;
+    };
+
+    match payload["method"].as_str() {
+        Some("ping") => {
+            let pong = json!({"channel": "pong"});
+            socket
+                .send(Message::Text(pong.to_string().into()))
+                .await
+                .is_ok()
+        }
+        Some("subscribe") => {
+            *subscribed = true;
+            *reconciliation |= matches!(
+                payload["subscription"]["type"].as_str(),
+                Some("openOrders" | "allDexsClearinghouseState")
+            );
+            send_ws_subscription_response(socket, state, &payload).await
+        }
+        Some("post") => handle_ws_post(socket, state, &payload).await,
+        _ => true,
     }
 }
 
@@ -1435,7 +1559,7 @@ fn create_test_exec_config(addr: SocketAddr) -> HyperliquidExecutionClientConfig
         base_url_exchange: Some(format!("http://{addr}/exchange")),
         base_url_ws: Some(format!("ws://{addr}/ws")),
         environment: HyperliquidEnvironment::Mainnet,
-        ws_post_timeout_secs: 1,
+        ws_post_timeout_secs: 15,
         ..HyperliquidExecutionClientConfig::default()
     }
 }
@@ -1452,7 +1576,7 @@ async fn create_test_trade_signer(addr: SocketAddr) -> HyperliquidHttpClient {
         TEST_PRIVATE_KEY,
         None,
         HyperliquidEnvironment::Mainnet,
-        1,
+        15,
         None,
     )
     .unwrap();
@@ -1466,6 +1590,336 @@ async fn create_test_trade_signer(addr: SocketAddr) -> HyperliquidHttpClient {
     }
 
     signer
+}
+
+#[rstest]
+#[case::normalized(
+    true,
+    OrderType::StopLimit,
+    Some("54321.9"),
+    "56789.6",
+    "54322",
+    "56790"
+)]
+#[case::passthrough(
+    false,
+    OrderType::StopLimit,
+    Some("4321.700"),
+    "6789.400",
+    "4321.7",
+    "6789.4"
+)]
+#[case::trigger_market(true, OrderType::MarketIfTouched, None, "56789.6", "56506", "56790")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_direct_submit_order_reports_submitted_prices(
+    #[values(false, true)] websocket: bool,
+    #[case] normalize_prices: bool,
+    #[case] order_type: OrderType,
+    #[case] price: Option<&str>,
+    #[case] trigger_price: &str,
+    #[case] submitted_price: &str,
+    #[case] submitted_trigger_price: &str,
+) {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let mut client = create_test_trade_signer(addr).await;
+    client.set_normalize_prices(normalize_prices);
+    client.set_include_builder_attribution(false);
+    let ws_client = connect_direct_submit_ws(addr, websocket).await;
+
+    let instrument_id = InstrumentId::from(HYPERLIQUID_TEST_INSTRUMENT);
+    let client_order_id = ClientOrderId::new("O-DIRECT-STOP-LIMIT");
+    let quantity = Quantity::from("0.00024");
+
+    let report = if let Some(ws_client) = &ws_client {
+        ws_client
+            .submit_order(
+                &client,
+                instrument_id,
+                client_order_id,
+                OrderSide::Sell,
+                order_type,
+                quantity,
+                TimeInForce::Gtc,
+                price.map(Price::from),
+                Some(Price::from(trigger_price)),
+                false,
+                true,
+            )
+            .await
+            .unwrap()
+            .unwrap()
+    } else {
+        client
+            .submit_order(
+                instrument_id,
+                client_order_id,
+                OrderSide::Sell,
+                order_type,
+                quantity,
+                TimeInForce::Gtc,
+                price.map(Price::from),
+                Some(Price::from(trigger_price)),
+                false,
+                true,
+            )
+            .await
+            .unwrap()
+    };
+
+    if let Some(mut ws_client) = ws_client {
+        ws_client.disconnect().await.unwrap();
+    }
+
+    let cloid = client
+        .cached_client_order_id_cloid(&client_order_id)
+        .unwrap()
+        .to_hex();
+    let is_market = order_type == OrderType::MarketIfTouched;
+    assert_eq!(
+        *state.last_exchange_action.lock().await,
+        Some(json!({
+            "type": "order",
+            "grouping": "na",
+            "orders": [{
+                "a": 0, "b": false, "p": submitted_price, "s": "0.00024", "r": true,
+                "t": {"trigger": {
+                    "isMarket": is_market, "triggerPx": submitted_trigger_price,
+                    "tpsl": if is_market { "tp" } else { "sl" }
+                }},
+                "c": cloid
+            }]
+        }))
+    );
+    assert_eq!(report.account_id, AccountId::from("HYPERLIQUID-001"));
+    assert_eq!(report.instrument_id, instrument_id);
+    assert_eq!(report.client_order_id, Some(client_order_id));
+    assert_eq!(report.venue_order_id, VenueOrderId::from("12345"));
+    assert_eq!(report.order_status, OrderStatus::Accepted);
+    assert_eq!(report.order_type, order_type);
+    assert_eq!(report.time_in_force, TimeInForce::Gtc);
+    assert_eq!(report.order_side, Some(OrderSide::Sell));
+    assert_eq!(report.quantity, quantity);
+    assert_eq!(report.filled_qty, Quantity::zero(5));
+    assert_eq!(report.trigger_type, Some(TriggerType::Default));
+    assert_eq!(report.price, price.map(|_| Price::from(submitted_price)));
+    assert_eq!(
+        report.trigger_price,
+        Some(Price::from(submitted_trigger_price))
+    );
+
+    let precision = if normalize_prices { 1 } else { 3 };
+    assert_eq!(
+        report.price.map(|price| price.precision),
+        price.map(|_| precision)
+    );
+    assert_eq!(report.trigger_price.unwrap().precision, precision);
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_direct_submit_orders_reports_submitted_prices_and_identity(
+    #[values(false, true)] websocket: bool,
+    #[values(false, true)] linked: bool,
+) {
+    let state = TestServerState::default();
+    let statuses = json!([
+        {"filled": {"oid": 101, "totalSz": "0.0012", "avgPx": "57000"}},
+        if linked { json!("waitingForFill") } else { json!({"resting": {"oid": 202}}) },
+        {"resting": {"oid": 303}}
+    ]);
+    *state.order_response_override.lock().await = Some(json!({
+        "status": "ok",
+        "response": {"type": "order", "data": {"statuses": statuses}}
+    }));
+    let addr = start_mock_server(state.clone()).await;
+    let mut client = create_test_trade_signer(addr).await;
+    client.set_include_builder_attribution(false);
+    let ws_client = connect_direct_submit_ws(addr, websocket).await;
+
+    let instrument_id = InstrumentId::from(HYPERLIQUID_TEST_INSTRUMENT);
+    let parent_id = ClientOrderId::new("O-DIRECT-BATCH-ENTRY");
+    let stop_id = ClientOrderId::new("O-DIRECT-BATCH-STOP");
+    let touched_id = ClientOrderId::new("O-DIRECT-BATCH-TOUCHED");
+    let mut entry = OrderTestBuilder::new(OrderType::Market);
+    entry
+        .instrument_id(instrument_id)
+        .client_order_id(parent_id)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("0.00120"))
+        .time_in_force(TimeInForce::Ioc);
+    let mut stop = OrderTestBuilder::new(OrderType::StopLimit);
+    stop.instrument_id(instrument_id)
+        .client_order_id(stop_id)
+        .side(OrderSide::Sell)
+        .quantity(Quantity::from("0.00110"))
+        .price(Price::from("54321.9"))
+        .trigger_price(Price::from("54325.8"))
+        .trigger_type(TriggerType::LastPrice)
+        .reduce_only(true)
+        .time_in_force(TimeInForce::Gtc);
+    let mut touched = OrderTestBuilder::new(OrderType::MarketIfTouched);
+    touched
+        .instrument_id(instrument_id)
+        .client_order_id(touched_id)
+        .side(OrderSide::Sell)
+        .quantity(Quantity::from("0.00100"))
+        .trigger_price(Price::from("58234.7"))
+        .trigger_type(TriggerType::LastPrice)
+        .reduce_only(true)
+        .time_in_force(TimeInForce::Gtc);
+
+    if linked {
+        entry
+            .contingency_type(ContingencyType::Oto)
+            .linked_order_ids(vec![stop_id, touched_id]);
+        stop.contingency_type(ContingencyType::Ouo)
+            .parent_order_id(parent_id)
+            .linked_order_ids(vec![touched_id]);
+        touched
+            .contingency_type(ContingencyType::Ouo)
+            .parent_order_id(parent_id)
+            .linked_order_ids(vec![stop_id]);
+    }
+
+    let orders = [entry.build(), stop.build(), touched.build()];
+    let orders = [&orders[0], &orders[1], &orders[2]];
+    let reports = if let Some(mut ws_client) = ws_client {
+        let reports = ws_client.submit_orders(&client, &orders).await.unwrap();
+        ws_client.disconnect().await.unwrap();
+        reports
+    } else {
+        client.submit_orders(&orders).await.unwrap()
+    };
+
+    let [entry_cloid, stop_cloid, touched_cloid] = orders.map(|order| {
+        client
+            .cached_client_order_id_cloid(&order.client_order_id())
+            .unwrap()
+            .to_hex()
+    });
+
+    assert_eq!(
+        *state.last_exchange_action.lock().await,
+        Some(json!({
+            "type": "order",
+            "grouping": if linked { "normalTpsl" } else { "na" },
+            "orders": [
+                {
+                    "a": 0, "b": true, "p": "0", "s": "0.0012", "r": false,
+                    "t": {"limit": {"tif": "Ioc"}}, "c": entry_cloid
+                },
+                {
+                    "a": 0, "b": false, "p": "54322", "s": "0.0011", "r": true,
+                    "t": {"trigger": {"isMarket": false, "triggerPx": "54326", "tpsl": "sl"}},
+                    "c": stop_cloid
+                },
+                {
+                    "a": 0, "b": false, "p": "57944", "s": "0.001", "r": true,
+                    "t": {"trigger": {"isMarket": true, "triggerPx": "58235", "tpsl": "tp"}},
+                    "c": touched_cloid
+                }
+            ]
+        }))
+    );
+
+    assert_eq!(reports.len(), if linked { 2 } else { 3 });
+    let entry = &reports[0];
+    assert_eq!(entry.client_order_id, Some(parent_id));
+    assert_eq!(entry.venue_order_id, VenueOrderId::from("101"));
+    assert_eq!(entry.order_status, OrderStatus::Filled);
+    assert_eq!(entry.order_type, OrderType::Market);
+    assert_eq!(entry.quantity, Quantity::from("0.00120"));
+    assert_eq!(entry.filled_qty, Quantity::from("0.00120"));
+    assert_eq!(entry.price, None);
+    assert_eq!(entry.trigger_price, None);
+
+    if !linked {
+        let stop = &reports[1];
+        assert_eq!(stop.client_order_id, Some(stop_id));
+        assert_eq!(stop.venue_order_id, VenueOrderId::from("202"));
+        assert_eq!(stop.order_status, OrderStatus::Accepted);
+        assert_eq!(stop.order_type, OrderType::StopLimit);
+        assert_eq!(stop.quantity, Quantity::from("0.00110"));
+        assert_eq!(stop.filled_qty, Quantity::zero(5));
+        assert_eq!(stop.price, Some(Price::from("54322")));
+        assert_eq!(stop.trigger_price, Some(Price::from("54326")));
+    }
+
+    let touched = reports.last().unwrap();
+    assert_eq!(touched.client_order_id, Some(touched_id));
+    assert_eq!(touched.venue_order_id, VenueOrderId::from("303"));
+    assert_eq!(touched.order_status, OrderStatus::Accepted);
+    assert_eq!(touched.order_type, OrderType::MarketIfTouched);
+    assert_eq!(touched.quantity, Quantity::from("0.00100"));
+    assert_eq!(touched.filled_qty, Quantity::zero(5));
+    assert_eq!(touched.price, None);
+    assert_eq!(touched.trigger_price, Some(Price::from("58235")));
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_direct_submit_orders_preserves_venue_rejection(
+    #[values(false, true)] websocket: bool,
+) {
+    let state = TestServerState::default();
+    *state.order_response_override.lock().await = Some(json!({
+        "status": "ok",
+        "response": {
+            "type": "order",
+            "data": {"statuses": [
+                {"resting": {"oid": 101}},
+                {"error": "Order rejected: insufficient margin"}
+            ]}
+        }
+    }));
+    let addr = start_mock_server(state.clone()).await;
+    let client = create_test_trade_signer(addr).await;
+    let ws_client = connect_direct_submit_ws(addr, websocket).await;
+
+    let first = make_limit_order("O-BATCH-FIRST");
+    let second = make_limit_order("O-BATCH-REJECTED");
+    let orders = [&first, &second];
+    let response = if let Some(mut ws_client) = ws_client {
+        let response = ws_client.submit_orders(&client, &orders).await;
+        ws_client.disconnect().await.unwrap();
+        response
+    } else {
+        client.submit_orders(&orders).await
+    };
+
+    let error = response.unwrap_err().to_string();
+    assert!(
+        error.contains("Order rejected: insufficient margin"),
+        "{error}"
+    );
+    assert_eq!(
+        state.last_exchange_action.lock().await.as_ref().unwrap()["orders"]
+            .as_array()
+            .map(Vec::len),
+        Some(2)
+    );
+}
+
+async fn connect_direct_submit_ws(
+    addr: SocketAddr,
+    websocket: bool,
+) -> Option<HyperliquidWebSocketClient> {
+    if !websocket {
+        return None;
+    }
+
+    let mut client = HyperliquidWebSocketClient::new(
+        Some(format!("ws://{addr}/ws")),
+        HyperliquidEnvironment::Mainnet,
+        None,
+        TransportBackend::default(),
+        None,
+    );
+
+    client.set_post_timeout(Duration::from_secs(15));
+    client.connect().await.unwrap();
+    Some(client)
 }
 
 #[rstest]
@@ -1619,7 +2073,8 @@ async fn test_ws_trading_submit_order_sends_builder_and_cloid() {
         TransportBackend::default(),
         None,
     );
-    ws_client.set_post_timeout(Duration::from_secs(1));
+
+    ws_client.set_post_timeout(Duration::from_secs(15));
     ws_client.connect().await.unwrap();
 
     let client_order_id = ClientOrderId::new("O-WS-HIGH-LEVEL");
@@ -1693,7 +2148,8 @@ async fn test_ws_trading_submit_order_omits_builder_when_attribution_disabled() 
         TransportBackend::default(),
         None,
     );
-    ws_client.set_post_timeout(Duration::from_secs(1));
+
+    ws_client.set_post_timeout(Duration::from_secs(15));
     ws_client.connect().await.unwrap();
 
     ws_client
@@ -1745,7 +2201,8 @@ async fn test_ws_trading_cancel_and_modify_send_expected_actions() {
         TransportBackend::default(),
         None,
     );
-    ws_client.set_post_timeout(Duration::from_secs(1));
+
+    ws_client.set_post_timeout(Duration::from_secs(15));
     ws_client.connect().await.unwrap();
 
     let cancel_coid = ClientOrderId::new("O-WS-CANCEL");
@@ -1862,7 +2319,8 @@ async fn test_ws_modify_order_uses_cached_cloid_target_without_venue_order_id() 
         TransportBackend::default(),
         None,
     );
-    ws_client.set_post_timeout(Duration::from_secs(1));
+
+    ws_client.set_post_timeout(Duration::from_secs(15));
     ws_client.connect().await.unwrap();
 
     let modify_coid = ClientOrderId::new("O-WS-MODIFY-CLOID-NO-VOI");
@@ -1919,7 +2377,8 @@ async fn test_ws_cancel_orders_keeps_valid_cancel_when_one_venue_id_is_invalid()
         TransportBackend::default(),
         None,
     );
-    ws_client.set_post_timeout(Duration::from_secs(1));
+
+    ws_client.set_post_timeout(Duration::from_secs(15));
     ws_client.connect().await.unwrap();
 
     let valid_coid = ClientOrderId::new("O-WS-BATCH-CANCEL-OK");
@@ -1980,7 +2439,8 @@ async fn test_ws_cancel_orders_keeps_valid_cancel_when_one_asset_index_is_missin
         TransportBackend::default(),
         None,
     );
-    ws_client.set_post_timeout(Duration::from_secs(1));
+
+    ws_client.set_post_timeout(Duration::from_secs(15));
     ws_client.connect().await.unwrap();
 
     let valid_coid = ClientOrderId::new("O-WS-BATCH-CANCEL-ASSET-OK");
@@ -2042,7 +2502,8 @@ async fn test_ws_cancel_orders_returns_err_on_post_failure() {
         TransportBackend::default(),
         None,
     );
-    ws_client.set_post_timeout(Duration::from_secs(1));
+
+    ws_client.set_post_timeout(Duration::from_secs(15));
     ws_client.connect().await.unwrap();
 
     let coid = ClientOrderId::new("O-WS-BATCH-CANCEL-POST-FAIL");
@@ -2086,7 +2547,8 @@ async fn test_ws_cancel_orders_returns_per_item_errors_for_mixed_venue_statuses(
         TransportBackend::default(),
         None,
     );
-    ws_client.set_post_timeout(Duration::from_secs(1));
+
+    ws_client.set_post_timeout(Duration::from_secs(15));
     ws_client.connect().await.unwrap();
 
     let first_coid = ClientOrderId::new("O-WS-BATCH-CANCEL-MIXED-OK");
@@ -2138,7 +2600,8 @@ async fn test_ws_cancel_orders_returns_err_when_second_route_post_fails() {
         TransportBackend::default(),
         None,
     );
-    ws_client.set_post_timeout(Duration::from_secs(1));
+
+    ws_client.set_post_timeout(Duration::from_secs(15));
     ws_client.connect().await.unwrap();
 
     let cloid_coid = ClientOrderId::new("O-WS-BATCH-CANCEL-CLOID-ERR-FIRST");
@@ -2184,7 +2647,8 @@ async fn test_ws_cancel_orders_sends_oid_route_when_cloid_route_is_rejected() {
         TransportBackend::default(),
         None,
     );
-    ws_client.set_post_timeout(Duration::from_secs(1));
+
+    ws_client.set_post_timeout(Duration::from_secs(15));
     ws_client.connect().await.unwrap();
 
     let cloid_coid = ClientOrderId::new("O-WS-BATCH-CLOID-FAIL");
@@ -2252,7 +2716,8 @@ async fn test_ws_cancel_orders_sends_oid_route_when_cloid_status_count_mismatche
         TransportBackend::default(),
         None,
     );
-    ws_client.set_post_timeout(Duration::from_secs(1));
+
+    ws_client.set_post_timeout(Duration::from_secs(15));
     ws_client.connect().await.unwrap();
 
     let cloid_coid_a = ClientOrderId::new("O-WS-BATCH-CLOID-SHORT-A");
@@ -2515,6 +2980,7 @@ async fn test_execution_info_retry_configuration(
         UUID4::new(),
         UnixNanos::default(),
         true,
+        None,
         None,
         None,
         None,
@@ -3140,7 +3606,7 @@ async fn test_reconnect_replays_order_events_missed_while_disconnected() {
     *user_fills.lock().await = Some(json!([fill]));
     *historical_orders.lock().await = Some(json!([canceled_order]));
 
-    request_user_streams_reconnect(&registry);
+    request_user_streams_reconnect(&registry).await;
     let events =
         recv_order_events_until(&mut rx, |event| matches!(event, OrderEventAny::Canceled(_))).await;
 
@@ -3217,7 +3683,7 @@ async fn test_reconnect_replayed_parent_fill_submits_staged_bracket_children() {
     fill["cloid"] = json!(Cloid::from_client_order_id(cid_p).to_hex());
     *user_fills.lock().await = Some(json!([fill]));
 
-    request_user_streams_reconnect(&registry);
+    request_user_streams_reconnect(&registry).await;
     wait_until_async(
         || {
             let last_action = last_action.clone();
@@ -3260,10 +3726,7 @@ async fn test_reconnect_reads_history_after_subscription_wait_times_out() {
     // Unacknowledged resubscriptions hold the history read until the confirmation
     // timeout, after which the missed fill is still recovered.
     let state = TestServerState::default();
-    let user_fills = state.user_fills_response.clone();
-    let info_requests = state.info_requests.clone();
-    let ack_subscriptions = state.ack_subscriptions.clone();
-    let addr = start_mock_server(state).await;
+    let addr = start_mock_server(state.clone()).await;
     let registry = SocketReconnectRegistry::default();
     let (mut client, mut rx, cache) = registry.scope(|| create_test_execution_client(addr));
     add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
@@ -3276,17 +3739,31 @@ async fn test_reconnect_reads_history_after_subscription_wait_times_out() {
     fill["sz"] = json!("0.0001");
     fill["time"] = json!(get_atomic_clock_realtime().get_time_ns().as_millis());
     fill["cloid"] = json!(Cloid::from_client_order_id(order.client_order_id()).to_hex());
-    *user_fills.lock().await = Some(json!([fill]));
-    ack_subscriptions.store(false, Ordering::Relaxed);
+    *state.user_fills_response.lock().await = Some(json!([fill]));
+    wait_until_async(
+        || async { state.ws_subscriptions.lock().await.len() == 4 },
+        Duration::from_secs(5),
+    )
+    .await;
+    state.ack_subscriptions.store(false, Ordering::Relaxed);
+    state.pause_next_user_fills.store(true, Ordering::Release);
 
-    request_user_streams_reconnect(&registry);
-    tokio::time::sleep(Duration::from_secs(5)).await;
-    let fill_reads_before_timeout = info_requests
-        .lock()
+    request_user_streams_reconnect(&registry).await;
+    wait_until_async(
+        || async { state.ws_subscriptions.lock().await.len() == 8 },
+        Duration::from_secs(5),
+    )
+    .await;
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), state.info_started.notified())
+            .await
+            .is_err(),
+        "history read began before the subscription confirmation deadline"
+    );
+    tokio::time::timeout(Duration::from_secs(10), state.info_started.notified())
         .await
-        .iter()
-        .filter(|request| request["type"] == "userFills")
-        .count();
+        .expect("subscription confirmation timeout did not start the history read");
+    state.info_release.notify_one();
     let events =
         recv_order_events_until(&mut rx, |event| matches!(event, OrderEventAny::Filled(_))).await;
 
@@ -3298,7 +3775,6 @@ async fn test_reconnect_reads_history_after_subscription_wait_times_out() {
         panic!("unexpected recovered events: {events:?}");
     };
 
-    assert_eq!(fill_reads_before_timeout, 0);
     assert_eq!(accepted.client_order_id, order.client_order_id());
     assert_eq!(filled.client_order_id, order.client_order_id());
     assert_eq!(filled.venue_order_id, VenueOrderId::from("12345"));
@@ -3357,7 +3833,7 @@ async fn test_reconnect_recovers_after_failed_history_read(
     *historical_orders.lock().await = Some(json!([canceled]));
     failures.store(failed_reads, Ordering::Relaxed);
 
-    request_user_streams_reconnect(&registry);
+    request_user_streams_reconnect(&registry).await;
     wait_until_async(
         || {
             let failures = failures.clone();
@@ -3386,7 +3862,7 @@ async fn test_reconnect_recovers_after_failed_history_read(
         )
         .await;
 
-        request_user_streams_reconnect(&registry);
+        request_user_streams_reconnect(&registry).await;
     }
 
     let events =
@@ -3398,7 +3874,7 @@ async fn test_reconnect_recovers_after_failed_history_read(
             999,
             ts_ms + 60_001,
         )]));
-    request_user_streams_reconnect(&registry);
+    request_user_streams_reconnect(&registry).await;
     let replayed = recv_order_report(&mut rx, "999").await;
 
     let [
@@ -3445,7 +3921,7 @@ async fn test_reconnect_follow_up_recovers_retained_window_after_lagging_initial
     *state.frame_after_user_events_ack.lock().await =
         Some(order_updates_frame(&[external_canceled_order(996, ts_ms)]));
     state.pause_next_user_fills.store(true, Ordering::Release);
-    request_user_streams_reconnect(&registry);
+    request_user_streams_reconnect(&registry).await;
     tokio::time::timeout(Duration::from_secs(10), state.info_started.notified())
         .await
         .unwrap();
@@ -3481,7 +3957,7 @@ async fn test_reconnect_follow_up_recovers_retained_window_after_lagging_initial
     *state.user_fills_response.lock().await = Some(json!([fill]));
 
     // The reused window must survive another initial failure and reach its follow-up
-    request_user_streams_reconnect(&registry);
+    request_user_streams_reconnect(&registry).await;
     wait_until_async(
         || async { state.fail_user_fills_count.load(Ordering::Relaxed) == 0 },
         Duration::from_secs(10),
@@ -3494,7 +3970,7 @@ async fn test_reconnect_follow_up_recovers_retained_window_after_lagging_initial
             999,
             ts_ms + 60_001,
         )]));
-    request_user_streams_reconnect(&registry);
+    request_user_streams_reconnect(&registry).await;
     let replayed = recv_order_report(&mut rx, "999").await;
 
     let [
@@ -3615,9 +4091,12 @@ async fn test_reconnect_follow_up_fill_precedes_resumed_partial_cancel() {
     let ts_ms = get_atomic_clock_realtime().get_time_ns().as_millis();
     let (canceled, fill) = partial_cancel_and_fill(order.client_order_id(), ts_ms);
 
-    *state.frame_after_user_events_ack.lock().await = Some(order_updates_frame(&[canceled]));
+    *state.frame_after_user_events_ack.lock().await = Some(order_updates_frame(&[
+        canceled,
+        external_canceled_order(998, ts_ms),
+    ]));
     state.pause_next_user_fills.store(true, Ordering::Release);
-    request_user_streams_reconnect(&registry);
+    request_user_streams_reconnect(&registry).await;
     tokio::time::timeout(Duration::from_secs(10), state.info_started.notified())
         .await
         .unwrap();
@@ -3625,17 +4104,24 @@ async fn test_reconnect_follow_up_fill_precedes_resumed_partial_cancel() {
     // Arm the follow-up pause before letting the empty initial read succeed
     state.pause_next_user_fills.store(true, Ordering::Release);
     state.info_release.notify_one();
-    tokio::time::timeout(Duration::from_secs(10), state.info_started.notified())
-        .await
-        .unwrap();
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    let parked = recv_order_report(&mut rx, "998").await;
+
+    let [OrderEventAny::Accepted(accepted)] = parked.as_slice() else {
+        panic!("expected acceptance when the cancel was parked: {parked:?}");
+    };
+
+    assert_eq!(accepted.client_order_id, order.client_order_id());
+    let (follow_up, ()) = tokio::join!(
+        tokio::time::timeout(Duration::from_secs(10), state.info_started.notified()),
+        assert_partial_cancel_stays_parked(&mut rx),
+    );
+    follow_up.expect("the follow-up history request did not arrive");
     *state.user_fills_response.lock().await = Some(json!([fill]));
     state.info_release.notify_one();
     let events =
         recv_order_events_until(&mut rx, |event| matches!(event, OrderEventAny::Canceled(_))).await;
 
     let [
-        OrderEventAny::Accepted(_),
         OrderEventAny::Filled(filled),
         OrderEventAny::Canceled(canceled),
     ] = events.as_slice()
@@ -3677,9 +4163,8 @@ async fn test_partial_cancel_waits_out_stream_outage() {
         .unwrap();
     let parked = recv_order_report(&mut rx, "998").await;
     state.reject_ws_connections.store(true, Ordering::Relaxed);
-    request_user_streams_reconnect(&registry);
-    // Keep the stream down past the pending-cancel timeout
-    tokio::time::sleep(Duration::from_secs(6)).await;
+    request_user_streams_reconnect(&registry).await;
+    assert_partial_cancel_stays_parked(&mut rx).await;
     let mut unrelated = user_fill("BTC", 888);
     unrelated["time"] = json!(ts_ms - 60_001);
     *state.user_fills_response.lock().await = Some(json!([unrelated, fill]));
@@ -3857,7 +4342,7 @@ async fn test_reconnect_older_follow_up_preserves_newer_failed_window() {
     let order = submit_resting_limit_order(&client, &mut rx, &cache, "O-RECONNECT-OVERLAP").await;
     let ts_ms = get_atomic_clock_realtime().get_time_ns().as_millis();
     state.fail_user_fills_count.store(1, Ordering::Relaxed);
-    request_user_streams_reconnect(&registry);
+    request_user_streams_reconnect(&registry).await;
     wait_until_async(
         || async { state.fail_user_fills_count.load(Ordering::Relaxed) == 0 },
         Duration::from_secs(10),
@@ -3880,7 +4365,7 @@ async fn test_reconnect_older_follow_up_preserves_newer_failed_window() {
         .unwrap();
     recv_order_report(&mut rx, "997").await;
     state.fail_user_fills_count.store(2, Ordering::Relaxed);
-    request_user_streams_reconnect(&registry);
+    request_user_streams_reconnect(&registry).await;
     wait_until_async(
         || async { state.fail_user_fills_count.load(Ordering::Relaxed) == 0 },
         Duration::from_secs(10),
@@ -3896,7 +4381,7 @@ async fn test_reconnect_older_follow_up_preserves_newer_failed_window() {
     fill["cloid"] = json!(Cloid::from_client_order_id(order.client_order_id()).to_hex());
     *state.user_fills_response.lock().await = Some(json!([fill]));
     *state.historical_orders_response.lock().await = Some(json!([]));
-    request_user_streams_reconnect(&registry);
+    request_user_streams_reconnect(&registry).await;
     let events =
         recv_order_events_until(&mut rx, |event| matches!(event, OrderEventAny::Filled(_))).await;
 
@@ -3911,7 +4396,7 @@ async fn test_reconnect_older_follow_up_preserves_newer_failed_window() {
             1001,
             ts_ms + 60_003,
         )]));
-    request_user_streams_reconnect(&registry);
+    request_user_streams_reconnect(&registry).await;
     let mut replayed = Vec::new();
     tokio::time::timeout(Duration::from_secs(10), async {
         while let Some(event) = rx.recv().await {
@@ -3978,7 +4463,7 @@ async fn test_reconnect_follow_up_read_recovers_fill_missing_from_lagging_histor
     *historical_orders.lock().await = Some(json!([open_order]));
     let reads_before = history_reads(&info_requests).await.len();
 
-    request_user_streams_reconnect(&registry);
+    request_user_streams_reconnect(&registry).await;
     recv_order_events_until(&mut rx, |event| matches!(event, OrderEventAny::Accepted(_))).await;
     wait_until_async(
         || {
@@ -4036,14 +4521,14 @@ async fn test_reconnect_ignores_stream_copy_of_recovered_bracket_child_fill() {
     let last_action = state.last_exchange_action.clone();
     let user_fills = state.user_fills_response.clone();
     let frame_after_user_events_ack = state.frame_after_user_events_ack.clone();
-    let addr = start_mock_server(state).await;
+    let addr = start_mock_server(state.clone()).await;
     let registry = SocketReconnectRegistry::default();
     let (mut client, mut rx, cache) = registry.scope(|| create_test_execution_client(addr));
     add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
     client.start().unwrap();
     client.connect().await.unwrap();
 
-    let (cmd, cid_p, cid_tp, _) = add_normal_tpsl_bracket(&cache);
+    let (cmd, cid_p, cid_tp, cid_sl) = add_normal_tpsl_bracket(&cache);
     client.submit_order_list(cmd).unwrap();
     wait_until_async(
         || async { client.pending_tasks_all_finished() },
@@ -4058,7 +4543,7 @@ async fn test_reconnect_ignores_stream_copy_of_recovered_bracket_child_fill() {
     parent_fill["time"] = json!(ts_ms);
     parent_fill["cloid"] = json!(Cloid::from_client_order_id(cid_p).to_hex());
     *user_fills.lock().await = Some(json!([parent_fill]));
-    request_user_streams_reconnect(&registry);
+    request_user_streams_reconnect(&registry).await;
     wait_until_async(
         || {
             let last_action = last_action.clone();
@@ -4090,7 +4575,7 @@ async fn test_reconnect_ignores_stream_copy_of_recovered_bracket_child_fill() {
     }));
     let requests_before = *exchange_request_count.lock().await;
 
-    request_user_streams_reconnect(&registry);
+    request_user_streams_reconnect(&registry).await;
     tokio::time::timeout(Duration::from_secs(15), async {
         while let Some(event) = rx.recv().await {
             if let ExecutionEvent::Report(ExecutionReport::Fill(fill)) = event
@@ -4103,9 +4588,19 @@ async fn test_reconnect_ignores_stream_copy_of_recovered_bracket_child_fill() {
     .await
     .expect("timed out waiting for the external marker fill");
 
-    tokio::time::sleep(Duration::from_millis(500)).await;
-
+    assert_eq!(
+        client.ws_dispatch_state().previous_filled_qty(&cid_tp),
+        Some(Quantity::from("0.5"))
+    );
     assert_eq!(*exchange_request_count.lock().await, requests_before);
+
+    // A later partial fill must still be able to resize the active stop-loss.
+    let mut next_fill = child_fill;
+    next_fill["tid"] = json!(778);
+    next_fill["sz"] = json!("0.25");
+    next_fill["time"] = json!(ts_ms + 4);
+    assert_stop_loss_resized_after_take_profit(&state, &mut rx, cid_sl, next_fill, "0.25").await;
+    assert_eq!(*exchange_request_count.lock().await, requests_before + 1);
 
     client.disconnect().await.unwrap();
 }
@@ -4121,14 +4616,14 @@ async fn test_stream_old_leg_cancels_leave_bracket_intact() {
     let user_fills = state.user_fills_response.clone();
     let historical_orders = state.historical_orders_response.clone();
     let frame_after_user_events_ack = state.frame_after_user_events_ack.clone();
-    let addr = start_mock_server(state).await;
+    let addr = start_mock_server(state.clone()).await;
     let registry = SocketReconnectRegistry::default();
     let (mut client, mut rx, cache) = registry.scope(|| create_test_execution_client(addr));
     add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
     client.start().unwrap();
     client.connect().await.unwrap();
 
-    let (cmd, cid_p, cid_tp, _) = add_normal_tpsl_bracket(&cache);
+    let (cmd, cid_p, cid_tp, cid_sl) = add_normal_tpsl_bracket(&cache);
     client.submit_order_list(cmd).unwrap();
     wait_until_async(
         || async { client.pending_tasks_all_finished() },
@@ -4144,7 +4639,7 @@ async fn test_stream_old_leg_cancels_leave_bracket_intact() {
         parent_old_leg,
         external_canceled_order(998, ts_ms),
     ]));
-    request_user_streams_reconnect(&registry);
+    request_user_streams_reconnect(&registry).await;
     recv_order_report(&mut rx, "998").await;
 
     let mut parent_fill = user_fill("ETH", 556);
@@ -4153,7 +4648,7 @@ async fn test_stream_old_leg_cancels_leave_bracket_intact() {
     parent_fill["time"] = json!(ts_ms + 1);
     parent_fill["cloid"] = json!(Cloid::from_client_order_id(cid_p).to_hex());
     *user_fills.lock().await = Some(json!([parent_fill]));
-    request_user_streams_reconnect(&registry);
+    request_user_streams_reconnect(&registry).await;
     wait_until_async(
         || {
             let last_action = last_action.clone();
@@ -4179,13 +4674,68 @@ async fn test_stream_old_leg_cancels_leave_bracket_intact() {
     ]));
     let requests_before = *exchange_request_count.lock().await;
 
-    request_user_streams_reconnect(&registry);
+    request_user_streams_reconnect(&registry).await;
     recv_order_report(&mut rx, "999").await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
-
     assert_eq!(*exchange_request_count.lock().await, requests_before);
 
+    let mut replacement_fill = user_fill("ETH", 558);
+    replacement_fill["side"] = json!("A");
+    replacement_fill["px"] = json!("3200.0");
+    replacement_fill["sz"] = json!("0.5");
+    replacement_fill["time"] = json!(ts_ms + 5);
+    replacement_fill["cloid"] = json!(Cloid::from_client_order_id(cid_tp).to_hex());
+    assert_stop_loss_resized_after_take_profit(&state, &mut rx, cid_sl, replacement_fill, "0.5")
+        .await;
+    assert_eq!(*exchange_request_count.lock().await, requests_before + 1);
+
     client.disconnect().await.unwrap();
+}
+
+async fn assert_stop_loss_resized_after_take_profit(
+    state: &TestServerState,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+    stop_loss_id: ClientOrderId,
+    fill: Value,
+    remaining_qty: &str,
+) {
+    let timestamp = fill["time"].as_u64().unwrap() - 1;
+    let stop_loss_cloid = Cloid::from_client_order_id(stop_loss_id).to_hex();
+    let mut stop_loss = historical_order("ETH", 800);
+    stop_loss["order"]["side"] = json!("A");
+    stop_loss["order"]["sz"] = json!("1.0");
+    stop_loss["order"]["origSz"] = json!("1.0");
+    stop_loss["order"]["limitPx"] = json!("2800.0");
+    stop_loss["order"]["reduceOnly"] = json!(true);
+    stop_loss["order"]["cloid"] = json!(stop_loss_cloid);
+    stop_loss["status"] = json!("open");
+    stop_loss["statusTimestamp"] = json!(timestamp);
+    state
+        .stream_frames
+        .send(order_updates_frame(&[stop_loss]))
+        .unwrap();
+    recv_order_events_until(rx, |event| {
+        matches!(event, OrderEventAny::Accepted(accepted) if accepted.client_order_id == stop_loss_id)
+    })
+    .await;
+
+    let frame = json!({"channel": "user", "data": {"fills": [fill]}});
+    state.stream_frames.send(frame).unwrap();
+    wait_until_async(
+        || async {
+            state
+                .last_exchange_action
+                .lock()
+                .await
+                .as_ref()
+                .is_some_and(|action| action["type"] == "modify")
+        },
+        Duration::from_secs(5),
+    )
+    .await;
+
+    let action = state.last_exchange_action.lock().await.clone().unwrap();
+    assert_eq!(action["oid"], json!(stop_loss_cloid));
+    assert_eq!(action["order"]["s"], json!(remaining_qty));
 }
 
 #[rstest]
@@ -4220,7 +4770,7 @@ async fn test_reconnect_rebinds_modified_bracket_child_before_its_fill() {
     parent_fill["time"] = json!(ts_ms);
     parent_fill["cloid"] = json!(Cloid::from_client_order_id(cid_p).to_hex());
     *user_fills.lock().await = Some(json!([parent_fill]));
-    request_user_streams_reconnect(&registry);
+    request_user_streams_reconnect(&registry).await;
     wait_until_async(
         || {
             let last_action = last_action.clone();
@@ -4255,7 +4805,7 @@ async fn test_reconnect_rebinds_modified_bracket_child_before_its_fill() {
     while rx.try_recv().is_ok() {}
     *historical_orders.lock().await =
         Some(json!([tp_leg(700, "3200.0", "open", ts_ms + 1, ts_ms + 1)]));
-    request_user_streams_reconnect(&registry);
+    request_user_streams_reconnect(&registry).await;
     recv_order_events_until(&mut rx, |event| {
         matches!(event, OrderEventAny::Accepted(accepted) if accepted.client_order_id == cid_tp)
     })
@@ -4276,7 +4826,7 @@ async fn test_reconnect_rebinds_modified_bracket_child_before_its_fill() {
     ]));
     *user_fills.lock().await = Some(json!([parent_fill, tp_fill]));
 
-    request_user_streams_reconnect(&registry);
+    request_user_streams_reconnect(&registry).await;
     let events =
         recv_order_events_until(&mut rx, |event| matches!(event, OrderEventAny::Filled(_))).await;
     wait_until_async(
@@ -4338,7 +4888,6 @@ async fn test_reconnect_holds_recovered_cancel_until_its_modify_resolves() {
     // so the read that shows the replacement rebinds the order instead of it being closed.
     let state = TestServerState::default();
     let historical_orders = state.historical_orders_response.clone();
-    let info_requests = state.info_requests.clone();
     let addr = start_mock_server(state).await;
     let registry = SocketReconnectRegistry::default();
     let (mut client, mut rx, cache) = registry.scope(|| create_test_execution_client(addr));
@@ -4356,7 +4905,7 @@ async fn test_reconnect_holds_recovered_cancel_until_its_modify_resolves() {
     open_order["status"] = json!("open");
     open_order["statusTimestamp"] = json!(ts_ms);
     *historical_orders.lock().await = Some(json!([open_order]));
-    request_user_streams_reconnect(&registry);
+    request_user_streams_reconnect(&registry).await;
     recv_order_events_until(&mut rx, |event| matches!(event, OrderEventAny::Accepted(_))).await;
 
     let order = accept_order_in_cache(&cache, order, VenueOrderId::from("12345"));
@@ -4372,33 +4921,18 @@ async fn test_reconnect_holds_recovered_cancel_until_its_modify_resolves() {
     let mut canceled_order = open_order.clone();
     canceled_order["status"] = json!("canceled");
     canceled_order["statusTimestamp"] = json!(ts_ms + 1);
-    *historical_orders.lock().await = Some(json!([canceled_order]));
-    let reads_before = history_reads(&info_requests).await.len();
-    request_user_streams_reconnect(&registry);
-    wait_until_async(
-        || {
-            let info_requests = info_requests.clone();
-            async move { history_reads(&info_requests).await.len() >= reads_before + 2 }
-        },
-        Duration::from_secs(10),
-    )
-    .await;
-
-    tokio::time::sleep(Duration::from_millis(500)).await;
-
-    let mut events_while_held = Vec::new();
-
-    while let Ok(event) = rx.try_recv() {
-        if let ExecutionEvent::Order(event) = event {
-            events_while_held.push(event);
-        }
-    }
+    *historical_orders.lock().await = Some(json!([
+        canceled_order,
+        external_canceled_order(999, ts_ms + 2)
+    ]));
+    request_user_streams_reconnect(&registry).await;
+    let events_while_held = recv_order_report(&mut rx, "999").await;
 
     let mut replacement = open_order.clone();
     replacement["order"]["oid"] = json!(12346);
     replacement["statusTimestamp"] = json!(ts_ms + 1);
     *historical_orders.lock().await = Some(json!([canceled_order, replacement]));
-    request_user_streams_reconnect(&registry);
+    request_user_streams_reconnect(&registry).await;
     let events =
         recv_order_events_until(&mut rx, |event| matches!(event, OrderEventAny::Updated(_))).await;
 
@@ -4451,7 +4985,7 @@ async fn test_reconnect_ignores_stream_accepts_of_superseded_legs() {
     };
 
     *historical_orders.lock().await = Some(json!([leg(12345, "open", ts_ms, ts_ms)]));
-    request_user_streams_reconnect(&registry);
+    request_user_streams_reconnect(&registry).await;
     recv_order_events_until(&mut rx, |event| matches!(event, OrderEventAny::Accepted(_))).await;
 
     while rx.try_recv().is_ok() {}
@@ -4467,7 +5001,7 @@ async fn test_reconnect_ignores_stream_accepts_of_superseded_legs() {
         leg(12347, "open", ts_ms + 2, ts_ms + 2),
         external_canceled_order(999, ts_ms + 3),
     ]));
-    request_user_streams_reconnect(&registry);
+    request_user_streams_reconnect(&registry).await;
     let mut events = Vec::new();
     tokio::time::timeout(Duration::from_secs(15), async {
         while let Some(event) = rx.recv().await {
@@ -4538,7 +5072,7 @@ async fn test_reconnect_rebinds_through_queued_modifies_before_the_close() {
     };
 
     *historical_orders.lock().await = Some(json!([leg(12345, "open", ts_ms, ts_ms)]));
-    request_user_streams_reconnect(&registry);
+    request_user_streams_reconnect(&registry).await;
     recv_order_events_until(&mut rx, |event| matches!(event, OrderEventAny::Accepted(_))).await;
 
     let order = accept_order_in_cache(&cache, order, VenueOrderId::from("12345"));
@@ -4557,6 +5091,7 @@ async fn test_reconnect_rebinds_through_queued_modifies_before_the_close() {
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
     client
         .modify_order(make_modify_cmd(&order, Some(VenueOrderId::from("12345"))))
@@ -4574,7 +5109,7 @@ async fn test_reconnect_rebinds_through_queued_modifies_before_the_close() {
         leg(12346, "canceled", ts_ms + 1, ts_ms + 2),
         leg(12347, "canceled", ts_ms + 2, ts_ms + 3),
     ]));
-    request_user_streams_reconnect(&registry);
+    request_user_streams_reconnect(&registry).await;
     let events =
         recv_order_events_until(&mut rx, |event| matches!(event, OrderEventAny::Canceled(_))).await;
 
@@ -4654,7 +5189,7 @@ async fn test_reconnect_reduces_oversized_replacement_after_middle_leg_fill(
     *historical_orders.lock().await = Some(json!([leg(
         12345, "56730.0", "0.0001", "open", ts_ms, ts_ms
     )]));
-    request_user_streams_reconnect(&registry);
+    request_user_streams_reconnect(&registry).await;
     recv_order_events_until(&mut rx, |event| matches!(event, OrderEventAny::Accepted(_))).await;
 
     let order = accept_order_in_cache(&cache, order, VenueOrderId::from("12345"));
@@ -4673,6 +5208,7 @@ async fn test_reconnect_reduces_oversized_replacement_after_middle_leg_fill(
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
     client
         .modify_order(make_modify_cmd(&order, Some(VenueOrderId::from("12345"))))
@@ -4696,7 +5232,7 @@ async fn test_reconnect_reduces_oversized_replacement_after_middle_leg_fill(
         leg(12347, "56900.0", "0.0002", "open", ts_ms + 3, ts_ms + 3),
     ]));
     *user_fills.lock().await = Some(json!([middle_fill]));
-    request_user_streams_reconnect(&registry);
+    request_user_streams_reconnect(&registry).await;
     let events =
         recv_order_events_until(&mut rx, |event| matches!(event, OrderEventAny::Updated(updated) if updated.venue_order_id == Some(VenueOrderId::from("12347")))).await;
     wait_until_async(
@@ -4753,9 +5289,12 @@ async fn test_reconnect_applies_replacement_cancel_once_reduce_and_modify_fail()
     let pause_next_exchange = state.pause_next_exchange.clone();
     let pause_release = state.pause_release.clone();
     let inner_order_error_next = state.inner_order_error_next.clone();
-    let addr = start_mock_server(state).await;
+    let addr = start_mock_server(state.clone()).await;
     let registry = SocketReconnectRegistry::default();
-    let (mut client, mut rx, cache) = registry.scope(|| create_test_execution_client(addr));
+    let mut config = create_test_exec_config(addr);
+    config.ws_post_timeout_secs = 15;
+    let (mut client, mut rx, cache) =
+        registry.scope(|| create_test_execution_client_from_config(config));
     add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
     client.start().unwrap();
     client.connect().await.unwrap();
@@ -4780,7 +5319,7 @@ async fn test_reconnect_applies_replacement_cancel_once_reduce_and_modify_fail()
     *historical_orders.lock().await = Some(json!([leg(
         12345, "56730.0", "0.0001", "open", ts_ms, ts_ms
     )]));
-    request_user_streams_reconnect(&registry);
+    request_user_streams_reconnect(&registry).await;
     recv_order_events_until(&mut rx, |event| matches!(event, OrderEventAny::Accepted(_))).await;
 
     let order = accept_order_in_cache(&cache, order, VenueOrderId::from("12345"));
@@ -4799,6 +5338,7 @@ async fn test_reconnect_applies_replacement_cancel_once_reduce_and_modify_fail()
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
     client
         .modify_order(make_modify_cmd(&order, Some(VenueOrderId::from("12345"))))
@@ -4834,7 +5374,7 @@ async fn test_reconnect_applies_replacement_cancel_once_reduce_and_modify_fail()
     pause_next_exchange.store(true, Ordering::Relaxed);
     inner_order_error_next.store(true, Ordering::Relaxed);
 
-    request_user_streams_reconnect(&registry);
+    request_user_streams_reconnect(&registry).await;
     let recovered_events = recv_order_report(&mut rx, "999").await;
     wait_until_async(
         || {
@@ -4850,10 +5390,15 @@ async fn test_reconnect_applies_replacement_cancel_once_reduce_and_modify_fail()
     .await;
 
     let corrective = last_action.lock().await.clone().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), state.ws_post_paused.notified())
+        .await
+        .expect("the corrective reduce was not held");
+    let (send_marker, marker) = tokio::sync::oneshot::channel();
+    *state.frame_during_paused_post.lock().await = Some(marker);
     pause_next_exchange.store(true, Ordering::Relaxed);
-    client
-        .modify_order(make_modify_cmd(&order, Some(VenueOrderId::from("12347"))))
-        .unwrap();
+    let command = make_modify_cmd(&order, Some(VenueOrderId::from("12347")));
+    let modified_size = command.quantity.unwrap().as_decimal();
+    client.modify_order(command).unwrap();
     pause_release.notify_one();
     wait_until_async(
         || {
@@ -4869,15 +5414,20 @@ async fn test_reconnect_applies_replacement_cancel_once_reduce_and_modify_fail()
     )
     .await;
 
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    wait_until_async(
+        || async {
+            client
+                .ws_dispatch_state()
+                .modify_request(&order.client_order_id())
+                .is_some_and(|request| request.size == modified_size)
+        },
+        Duration::from_secs(5),
+    )
+    .await;
 
-    let mut events_after_reduce = Vec::new();
-
-    while let Ok(event) = rx.try_recv() {
-        if let ExecutionEvent::Order(event) = event {
-            events_after_reduce.push(event);
-        }
-    }
+    let marker = order_updates_frame(&[external_canceled_order(998, ts_ms + 6)]);
+    send_marker.send(marker).unwrap();
+    let events_after_reduce = recv_order_report(&mut rx, "998").await;
 
     inner_order_error_next.store(true, Ordering::Relaxed);
     pause_release.notify_one();
@@ -4956,7 +5506,7 @@ async fn test_reconnect_applies_stop_loss_cancel_after_failed_resize() {
     parent_fill["time"] = json!(ts_ms);
     parent_fill["cloid"] = json!(Cloid::from_client_order_id(cid_p).to_hex());
     *user_fills.lock().await = Some(json!([parent_fill]));
-    request_user_streams_reconnect(&registry);
+    request_user_streams_reconnect(&registry).await;
     wait_until_async(
         || {
             let last_action = last_action.clone();
@@ -4990,7 +5540,7 @@ async fn test_reconnect_applies_stop_loss_cancel_after_failed_resize() {
     };
 
     *historical_orders.lock().await = Some(json!([sl_leg("open", ts_ms + 1)]));
-    request_user_streams_reconnect(&registry);
+    request_user_streams_reconnect(&registry).await;
     recv_order_events_until(&mut rx, |event| matches!(event, OrderEventAny::Accepted(accepted) if accepted.client_order_id == cid_sl)).await;
 
     let tp_cloid = Cloid::from_client_order_id(cid_tp).to_hex();
@@ -5008,7 +5558,7 @@ async fn test_reconnect_applies_stop_loss_cancel_after_failed_resize() {
     pause_next_exchange.store(true, Ordering::Relaxed);
     inner_order_error_next.store(true, Ordering::Relaxed);
 
-    request_user_streams_reconnect(&registry);
+    request_user_streams_reconnect(&registry).await;
     let recovered_events = recv_order_report(&mut rx, "999").await;
     wait_until_async(
         || {
@@ -5172,25 +5722,45 @@ async fn submit_resting_limit_order(
     order
 }
 
-// Waits out a reconnect still finishing, so back-to-back requests each force their own cycle
-fn request_user_streams_reconnect(registry: &SocketReconnectRegistry) {
+async fn request_user_streams_reconnect(registry: &SocketReconnectRegistry) {
     let handle = registry
         .handle(
             *HYPERLIQUID_CLIENT_ID,
             Ustr::from("hyperliquid-user-streams"),
         )
         .unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    let mut outcome = handle.request_reconnect();
+    // A request made while the previous reconnect is finishing does not start a new cycle.
+    wait_until_async(
+        || async {
+            match handle.request_reconnect() {
+                SocketReconnectRequestOutcome::Accepted => true,
+                SocketReconnectRequestOutcome::AlreadyReconnecting => false,
+                outcome => panic!("reconnect request failed: {outcome:?}"),
+            }
+        },
+        Duration::from_secs(5),
+    )
+    .await;
+}
 
-    while outcome == SocketReconnectRequestOutcome::AlreadyReconnecting
-        && std::time::Instant::now() < deadline
-    {
-        std::thread::sleep(Duration::from_millis(20));
-        outcome = handle.request_reconnect();
-    }
+async fn assert_partial_cancel_stays_parked(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+) {
+    // Pending cancels expire after five seconds on the live runtime.
+    let update = tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            let event = rx.recv().await.expect("execution event sender closed");
+            if !matches!(event, ExecutionEvent::Account(_)) {
+                break event;
+            }
+        }
+    })
+    .await;
 
-    assert_eq!(outcome, SocketReconnectRequestOutcome::Accepted);
+    assert!(
+        update.is_err(),
+        "execution update escaped recovery: {update:?}"
+    );
 }
 
 async fn recv_order_events_until(
@@ -5245,6 +5815,7 @@ async fn test_query_account_does_not_block_within_runtime() {
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
 
     let result = client.query_account(cmd);
@@ -5285,6 +5856,7 @@ async fn test_query_account_emits_spot_balances() {
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
     client.query_account(cmd).unwrap();
 
@@ -5347,17 +5919,17 @@ async fn test_query_account_propagates_spot_endpoint_failure() {
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
     client.query_account(cmd).unwrap();
 
     // With the spot payload malformed, the spawned task should log and
-    // bail out before emitting an AccountState. Allow a short window for
-    // any stray event to arrive; none should.
-    let event = tokio::time::timeout(Duration::from_millis(500), rx.recv()).await;
+    // bail out before emitting an AccountState.
+    let events = drain_settled_events(&client, &mut rx).await;
 
     assert!(
-        event.is_err(),
-        "no AccountState must be emitted when spot state fails to parse; got {event:?}",
+        events.is_empty(),
+        "no AccountState must be emitted when spot state fails to parse, was {events:?}"
     );
 }
 
@@ -5422,6 +5994,7 @@ async fn test_query_account_unified_account_uses_spot_usdc() {
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
     client.query_account(cmd).unwrap();
 
@@ -5457,14 +6030,15 @@ async fn test_query_account_propagates_user_abstraction_failure(#[case] response
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
     client.query_account(cmd).unwrap();
 
-    let event = tokio::time::timeout(Duration::from_millis(500), rx.recv()).await;
+    let events = drain_settled_events(&client, &mut rx).await;
 
     assert!(
-        event.is_err(),
-        "no AccountState must be emitted when the account mode cannot be read; got {event:?}",
+        events.is_empty(),
+        "no AccountState must be emitted when the account mode cannot be read, was {events:?}"
     );
     // The silence must come from the unreadable mode, not from the task never reaching it
     let requested_abstraction = state
@@ -5534,7 +6108,7 @@ async fn test_account_state_stream_updates_without_query(
     .await;
 
     if reconnect {
-        request_user_streams_reconnect(&registry);
+        request_user_streams_reconnect(&registry).await;
         wait_until_async(
             || async { state.ws_subscriptions.lock().await.len() == 8 },
             Duration::from_secs(5),
@@ -5573,7 +6147,7 @@ async fn test_account_state_stream_updates_without_query(
     let frames = load_json("ws_account_states.json");
     for (channel, has_spot) in [("perp", false), ("spot", true), ("perp", true)] {
         state.stream_frames.send(frames[channel].clone()).unwrap();
-        let event = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        let event = tokio::time::timeout(Duration::from_secs(15), rx.recv())
             .await
             .expect("account stream must emit without QueryAccount")
             .unwrap();
@@ -5665,7 +6239,7 @@ async fn test_account_state_stream_clears_zero_spot_balances(
         .stream_frames
         .send(frames["spot_zero"].clone())
         .unwrap();
-    let event = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+    let event = tokio::time::timeout(Duration::from_secs(15), rx.recv())
         .await
         .expect("zero spot balances must emit an account update")
         .unwrap();
@@ -5729,7 +6303,7 @@ async fn test_account_state_stream_accepts_empty_spot_balances() {
         .unwrap()
         .clear();
     state.stream_frames.send(frame).unwrap();
-    let event = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+    let event = tokio::time::timeout(Duration::from_secs(15), rx.recv())
         .await
         .expect("an explicitly empty balance list must emit an account update")
         .unwrap();
@@ -5824,7 +6398,7 @@ async fn test_account_state_stream_retains_valid_snapshots(
         .stream_frames
         .send(frames[next_channel].clone())
         .unwrap();
-    let event = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+    let event = tokio::time::timeout(Duration::from_secs(15), rx.recv())
         .await
         .expect("stream must continue after an invalid snapshot")
         .unwrap();
@@ -6147,6 +6721,7 @@ async fn test_modify_order_marks_pending_modify_before_post_completes() {
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
 
     client.modify_order(cmd).unwrap();
@@ -6221,6 +6796,7 @@ async fn test_modify_order_success_marks_pending_modify() {
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
 
     client.modify_order(cmd).unwrap();
@@ -6306,7 +6882,7 @@ async fn test_stop_replacement_zero_trigger(#[case] replay: bool) {
         replacement["status"] = json!("canceled");
         replacement["order"]["orderType"] = json!("Stop Limit");
         *state.historical_orders_response.lock().await = Some(json!([replacement]));
-        request_user_streams_reconnect(&registry);
+        request_user_streams_reconnect(&registry).await;
         let events =
             recv_order_events_until(&mut rx, |event| matches!(event, OrderEventAny::Canceled(_)))
                 .await;
@@ -6395,6 +6971,21 @@ async fn test_stop_replacement_trigger(
         .ws_dispatch_state()
         .record_venue_order_id(client_order_id, old_oid);
 
+    // Both amendments produce the same limit but distinct normalized triggers.
+    let triggers = [Some("1557.543"), overlapping.then_some("1557.551")];
+
+    let modifies: Vec<ModifyOrder> = triggers
+        .into_iter()
+        .flatten()
+        .map(|trigger| {
+            let mut modify = make_modify_cmd(&order, Some(old_oid));
+            modify.quantity = None;
+            modify.price = None;
+            modify.trigger_price = Some(Price::from(trigger));
+            modify
+        })
+        .collect();
+
     let pending = OrderPendingUpdate::new(
         order.trader_id(),
         order.strategy_id(),
@@ -6406,6 +6997,8 @@ async fn test_stop_replacement_trigger(
         UnixNanos::default(),
         false,
         Some(old_oid),
+        None,
+        Some(modifies[0].command_id),
     );
 
     let pending_order = cache
@@ -6414,13 +7007,7 @@ async fn test_stop_replacement_trigger(
         .unwrap();
     assert_eq!(pending_order.status(), OrderStatus::PendingUpdate);
 
-    // Both amendments produce the same limit but distinct normalized triggers.
-    let triggers = [Some("1557.543"), overlapping.then_some("1557.551")];
-    for trigger in triggers.into_iter().flatten() {
-        let mut modify = make_modify_cmd(&order, Some(old_oid));
-        modify.quantity = None;
-        modify.price = None;
-        modify.trigger_price = Some(Price::from(trigger));
+    for modify in modifies {
         *state.command_response_override.lock().await = Some(json!({
             "status": "ok", "response": {"type": "modify", "data": {"statuses": ["success"]}}
         }));
@@ -6657,19 +7244,14 @@ async fn test_modify_order_denies_cloid_target_before_venue_order_id_known() {
     client.submit_order(make_submit_cmd(&order)).unwrap();
     wait_until_async(
         || async { client.pending_tasks_all_finished() },
-        Duration::from_secs(5),
+        Duration::from_secs(15),
     )
     .await;
     let count_after_submit = *exchange_count.lock().await;
 
     client.modify_order(make_modify_cmd(&order, None)).unwrap();
 
-    let events = drain_command_refusals(
-        &mut rx,
-        OrderEventType::ModifyDenied,
-        Duration::from_millis(250),
-    )
-    .await;
+    let events = drain_command_refusals(&client, &mut rx, OrderEventType::ModifyDenied).await;
     assert_eq!(events.len(), 1, "expected one OrderModifyDenied");
     assert_eq!(events[0].0, order.client_order_id());
     assert!(
@@ -6733,12 +7315,7 @@ async fn test_modify_order_denies_without_venue_id_or_cached_cloid() {
 
     client.modify_order(make_modify_cmd(&order, None)).unwrap();
 
-    let events = drain_command_refusals(
-        &mut rx,
-        OrderEventType::ModifyDenied,
-        Duration::from_millis(250),
-    )
-    .await;
+    let events = drain_command_refusals(&client, &mut rx, OrderEventType::ModifyDenied).await;
     assert_eq!(events.len(), 1, "expected one OrderModifyDenied");
     assert_eq!(events[0].0, order.client_order_id());
     assert!(
@@ -6787,6 +7364,7 @@ async fn test_modify_order_rejection_does_not_mark_pending_modify() {
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
 
     client.modify_order(cmd).unwrap();
@@ -6798,7 +7376,7 @@ async fn test_modify_order_rejection_does_not_mark_pending_modify() {
     // bug that erroneously set the marker on failure.
     wait_until_async(
         || async { client.pending_tasks_all_finished() },
-        Duration::from_secs(5),
+        Duration::from_secs(15),
     )
     .await;
 
@@ -6810,12 +7388,7 @@ async fn test_modify_order_rejection_does_not_mark_pending_modify() {
         "failed modify must not leave a pending-modify marker",
     );
 
-    let events = drain_command_refusals(
-        &mut rx,
-        OrderEventType::ModifyRejected,
-        Duration::from_millis(250),
-    )
-    .await;
+    let events = drain_command_refusals(&client, &mut rx, OrderEventType::ModifyRejected).await;
     assert_eq!(
         events,
         vec![(
@@ -6864,13 +7437,14 @@ async fn test_modify_order_inner_error_clears_pending_modify() {
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
 
     client.modify_order(cmd).unwrap();
 
     wait_until_async(
         || async { client.pending_tasks_all_finished() },
-        Duration::from_secs(5),
+        Duration::from_secs(15),
     )
     .await;
 
@@ -6882,12 +7456,7 @@ async fn test_modify_order_inner_error_clears_pending_modify() {
         "inner-error modify must not leave a pending-modify marker",
     );
 
-    let events = drain_command_refusals(
-        &mut rx,
-        OrderEventType::ModifyRejected,
-        Duration::from_millis(250),
-    )
-    .await;
+    let events = drain_command_refusals(&client, &mut rx, OrderEventType::ModifyRejected).await;
     assert_eq!(
         events,
         vec![(
@@ -6932,22 +7501,12 @@ async fn test_modify_order_post_error_preserves_pending_modify() {
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
 
     client.modify_order(cmd).unwrap();
 
-    wait_until_async(
-        || async { client.pending_tasks_all_finished() },
-        Duration::from_secs(5),
-    )
-    .await;
-
-    let events = drain_command_refusals(
-        &mut rx,
-        OrderEventType::ModifyRejected,
-        Duration::from_millis(250),
-    )
-    .await;
+    let events = drain_command_refusals(&client, &mut rx, OrderEventType::ModifyRejected).await;
     assert_eq!(
         client
             .ws_dispatch_state()
@@ -7427,6 +7986,7 @@ async fn test_generate_order_status_report_suppresses_old_leg_cancel_during_modi
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
     client.modify_order(modify).unwrap();
 
@@ -7506,6 +8066,7 @@ async fn test_generate_order_status_report_forwards_old_leg_fill_during_modify(
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
     client.modify_order(modify).unwrap();
 
@@ -7542,28 +8103,38 @@ fn make_cancel_entry(coid: ClientOrderId, voi: VenueOrderId) -> CancelOrder {
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     )
 }
 
+async fn drain_settled_events(
+    client: &HyperliquidExecutionClient,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+) -> Vec<ExecutionEvent> {
+    wait_until_async(
+        || async { client.pending_tasks_all_finished() },
+        Duration::from_secs(15),
+    )
+    .await;
+
+    std::iter::from_fn(|| rx.try_recv().ok()).collect()
+}
+
 async fn drain_command_refusals(
+    client: &HyperliquidExecutionClient,
     rx: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
     event_type: OrderEventType,
-    timeout: Duration,
 ) -> Vec<(ClientOrderId, String)> {
-    let mut out = Vec::new();
-    let deadline = tokio::time::Instant::now() + timeout;
-    loop {
-        match tokio::time::timeout_at(deadline, rx.recv()).await {
-            Ok(Some(ExecutionEvent::Order(event))) if event.event_type() == event_type => {
-                if let Some(reason) = event.message() {
-                    out.push((event.client_order_id(), reason.to_string()));
-                }
-            }
-            Ok(Some(_)) => {}
-            Ok(None) | Err(_) => break,
-        }
-    }
-    out
+    drain_settled_events(client, rx)
+        .await
+        .into_iter()
+        .filter_map(|event| match event {
+            ExecutionEvent::Order(event) if event.event_type() == event_type => event
+                .message()
+                .map(|reason| (event.client_order_id(), reason.to_string())),
+            _ => None,
+        })
+        .collect()
 }
 
 #[rstest]
@@ -7607,22 +8178,12 @@ async fn test_batch_cancel_orders_per_item_error_emits_cancel_rejected() {
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
 
     client.batch_cancel_orders(batch).unwrap();
 
-    wait_until_async(
-        || async { client.pending_tasks_all_finished() },
-        Duration::from_secs(5),
-    )
-    .await;
-
-    let events = drain_command_refusals(
-        &mut rx,
-        OrderEventType::CancelRejected,
-        Duration::from_millis(250),
-    )
-    .await;
+    let events = drain_command_refusals(&client, &mut rx, OrderEventType::CancelRejected).await;
     assert_eq!(
         events.len(),
         1,
@@ -7669,22 +8230,12 @@ async fn test_batch_cancel_orders_short_statuses_emit_no_cancel_rejected() {
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
 
     client.batch_cancel_orders(batch).unwrap();
 
-    wait_until_async(
-        || async { client.pending_tasks_all_finished() },
-        Duration::from_secs(5),
-    )
-    .await;
-
-    let events = drain_command_refusals(
-        &mut rx,
-        OrderEventType::CancelRejected,
-        Duration::from_millis(250),
-    )
-    .await;
+    let events = drain_command_refusals(&client, &mut rx, OrderEventType::CancelRejected).await;
     assert!(
         events.is_empty(),
         "short status arrays are ambiguous and should not reject individual cancels: {events:?}",
@@ -7721,22 +8272,12 @@ async fn test_batch_cancel_orders_post_error_emits_no_cancel_rejected() {
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
 
     client.batch_cancel_orders(batch).unwrap();
 
-    wait_until_async(
-        || async { client.pending_tasks_all_finished() },
-        Duration::from_secs(5),
-    )
-    .await;
-
-    let events = drain_command_refusals(
-        &mut rx,
-        OrderEventType::CancelRejected,
-        Duration::from_millis(250),
-    )
-    .await;
+    let events = drain_command_refusals(&client, &mut rx, OrderEventType::CancelRejected).await;
     assert!(
         events.is_empty(),
         "whole-request cancel failure should remain unresolved: {events:?}",
@@ -7770,6 +8311,7 @@ async fn test_batch_cancel_orders_missing_asset_index_denies_only_invalid_entry(
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
 
     let batch = BatchCancelOrders::new(
@@ -7785,22 +8327,12 @@ async fn test_batch_cancel_orders_missing_asset_index_denies_only_invalid_entry(
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
 
     client.batch_cancel_orders(batch).unwrap();
 
-    wait_until_async(
-        || async { client.pending_tasks_all_finished() },
-        Duration::from_secs(5),
-    )
-    .await;
-
-    let events = drain_command_refusals(
-        &mut rx,
-        OrderEventType::CancelDenied,
-        Duration::from_millis(250),
-    )
-    .await;
+    let events = drain_command_refusals(&client, &mut rx, OrderEventType::CancelDenied).await;
     assert_eq!(
         events,
         vec![(
@@ -7836,6 +8368,7 @@ async fn test_batch_cancel_orders_invalid_venue_id_denies_only_invalid_entry() {
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
 
     let batch = BatchCancelOrders::new(
@@ -7851,22 +8384,12 @@ async fn test_batch_cancel_orders_invalid_venue_id_denies_only_invalid_entry() {
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
 
     client.batch_cancel_orders(batch).unwrap();
 
-    wait_until_async(
-        || async { client.pending_tasks_all_finished() },
-        Duration::from_secs(5),
-    )
-    .await;
-
-    let events = drain_command_refusals(
-        &mut rx,
-        OrderEventType::CancelDenied,
-        Duration::from_millis(250),
-    )
-    .await;
+    let events = drain_command_refusals(&client, &mut rx, OrderEventType::CancelDenied).await;
     assert_eq!(
         events,
         vec![(invalid_coid, "Invalid venue order ID format".to_string())]
@@ -7921,6 +8444,7 @@ fn accept_order_in_cache(
         UUID4::new(),
         UnixNanos::default(),
         UnixNanos::default(),
+        None,
     );
     order = cache
         .borrow_mut()
@@ -7938,6 +8462,7 @@ fn accept_order_in_cache(
         UnixNanos::default(),
         UnixNanos::default(),
         false,
+        None,
     );
     order = cache
         .borrow_mut()
@@ -7958,6 +8483,7 @@ fn make_cancel_all_cmd(instrument_id: &str, side: OrderSide) -> CancelAllOrders 
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     )
 }
 
@@ -7997,18 +8523,7 @@ async fn test_cancel_all_orders_per_item_error_emits_cancel_rejected() {
         ))
         .unwrap();
 
-    wait_until_async(
-        || async { client.pending_tasks_all_finished() },
-        Duration::from_secs(5),
-    )
-    .await;
-
-    let events = drain_command_refusals(
-        &mut rx,
-        OrderEventType::CancelRejected,
-        Duration::from_millis(250),
-    )
-    .await;
+    let events = drain_command_refusals(&client, &mut rx, OrderEventType::CancelRejected).await;
     assert_eq!(
         events.len(),
         1,
@@ -8055,18 +8570,7 @@ async fn test_cancel_all_orders_short_statuses_emit_no_cancel_rejected() {
         ))
         .unwrap();
 
-    wait_until_async(
-        || async { client.pending_tasks_all_finished() },
-        Duration::from_secs(5),
-    )
-    .await;
-
-    let events = drain_command_refusals(
-        &mut rx,
-        OrderEventType::CancelRejected,
-        Duration::from_millis(250),
-    )
-    .await;
+    let events = drain_command_refusals(&client, &mut rx, OrderEventType::CancelRejected).await;
     assert!(
         events.is_empty(),
         "short status arrays are ambiguous and should not reject open orders: {events:?}",
@@ -8098,18 +8602,7 @@ async fn test_cancel_all_orders_post_error_emits_no_cancel_rejected() {
         ))
         .unwrap();
 
-    wait_until_async(
-        || async { client.pending_tasks_all_finished() },
-        Duration::from_secs(5),
-    )
-    .await;
-
-    let events = drain_command_refusals(
-        &mut rx,
-        OrderEventType::CancelRejected,
-        Duration::from_millis(250),
-    )
-    .await;
+    let events = drain_command_refusals(&client, &mut rx, OrderEventType::CancelRejected).await;
     assert!(
         events.is_empty(),
         "whole-request cancel-all failure should remain unresolved: {events:?}",
@@ -8175,6 +8668,7 @@ async fn test_cancel_all_orders_missing_asset_index_denies_each_order() {
             UUID4::new(),
             UnixNanos::default(),
             UnixNanos::default(),
+            None,
         );
         cache
             .borrow_mut()
@@ -8196,6 +8690,7 @@ async fn test_cancel_all_orders_missing_asset_index_denies_each_order() {
             UnixNanos::default(),
             UnixNanos::default(),
             false,
+            None,
         );
         let _order = cache
             .borrow_mut()
@@ -8207,18 +8702,7 @@ async fn test_cancel_all_orders_missing_asset_index_denies_each_order() {
         .cancel_all_orders(make_cancel_all_cmd(UNKNOWN_INSTRUMENT, OrderSide::Buy))
         .unwrap();
 
-    wait_until_async(
-        || async { client.pending_tasks_all_finished() },
-        Duration::from_secs(5),
-    )
-    .await;
-
-    let events = drain_command_refusals(
-        &mut rx,
-        OrderEventType::CancelDenied,
-        Duration::from_millis(250),
-    )
-    .await;
+    let events = drain_command_refusals(&client, &mut rx, OrderEventType::CancelDenied).await;
     assert_eq!(
         events,
         vec![
@@ -8262,22 +8746,12 @@ async fn test_cancel_order_post_error_emits_no_cancel_rejected() {
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
 
     client.cancel_order(cmd).unwrap();
 
-    wait_until_async(
-        || async { client.pending_tasks_all_finished() },
-        Duration::from_secs(5),
-    )
-    .await;
-
-    let events = drain_command_refusals(
-        &mut rx,
-        OrderEventType::CancelRejected,
-        Duration::from_millis(250),
-    )
-    .await;
+    let events = drain_command_refusals(&client, &mut rx, OrderEventType::CancelRejected).await;
     assert!(
         events.is_empty(),
         "ambiguous single cancel failure should remain unresolved: {events:?}",
@@ -8308,22 +8782,12 @@ async fn test_cancel_order_missing_asset_index_emits_cancel_denied() {
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
 
     client.cancel_order(cmd).unwrap();
 
-    wait_until_async(
-        || async { client.pending_tasks_all_finished() },
-        Duration::from_secs(5),
-    )
-    .await;
-
-    let events = drain_command_refusals(
-        &mut rx,
-        OrderEventType::CancelDenied,
-        Duration::from_millis(250),
-    )
-    .await;
+    let events = drain_command_refusals(&client, &mut rx, OrderEventType::CancelDenied).await;
     assert_eq!(
         events,
         vec![(
@@ -8357,22 +8821,12 @@ async fn test_cancel_order_invalid_venue_id_emits_cancel_denied() {
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
 
     client.cancel_order(cmd).unwrap();
 
-    wait_until_async(
-        || async { client.pending_tasks_all_finished() },
-        Duration::from_secs(5),
-    )
-    .await;
-
-    let events = drain_command_refusals(
-        &mut rx,
-        OrderEventType::CancelDenied,
-        Duration::from_millis(250),
-    )
-    .await;
+    let events = drain_command_refusals(&client, &mut rx, OrderEventType::CancelDenied).await;
     assert_eq!(
         events,
         vec![(
@@ -8422,22 +8876,12 @@ async fn test_cancel_order_missing_emits_cancel_rejected() {
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
 
     client.cancel_order(cmd).unwrap();
 
-    wait_until_async(
-        || async { client.pending_tasks_all_finished() },
-        Duration::from_secs(5),
-    )
-    .await;
-
-    let events = drain_command_refusals(
-        &mut rx,
-        OrderEventType::CancelRejected,
-        Duration::from_millis(250),
-    )
-    .await;
+    let events = drain_command_refusals(&client, &mut rx, OrderEventType::CancelRejected).await;
     assert_eq!(
         events.len(),
         1,
@@ -8455,19 +8899,17 @@ async fn test_cancel_order_missing_emits_cancel_rejected() {
 }
 
 async fn drain_order_status_reports(
+    client: &HyperliquidExecutionClient,
     rx: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
-    timeout: Duration,
 ) -> Vec<OrderStatusReport> {
-    let mut out = Vec::new();
-    let deadline = tokio::time::Instant::now() + timeout;
-    loop {
-        match tokio::time::timeout_at(deadline, rx.recv()).await {
-            Ok(Some(ExecutionEvent::Report(ExecutionReport::Order(report)))) => out.push(*report),
-            Ok(Some(_)) => {}
-            Ok(None) | Err(_) => break,
-        }
-    }
-    out
+    drain_settled_events(client, rx)
+        .await
+        .into_iter()
+        .filter_map(|event| match event {
+            ExecutionEvent::Report(ExecutionReport::Order(report)) => Some(*report),
+            _ => None,
+        })
+        .collect()
 }
 
 fn make_query_order_cmd(
@@ -8485,6 +8927,7 @@ fn make_query_order_cmd(
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     )
 }
 
@@ -8503,6 +8946,7 @@ fn query_recovery_order() -> OrderAny {
             UnixNanos::default(),
             UnixNanos::default(),
             false,
+            None,
         )))
         .unwrap();
     order
@@ -8523,6 +8967,7 @@ fn query_pending_cancel_order() -> OrderAny {
             ts,
             false,
             order.venue_order_id(),
+            None,
         )))
         .unwrap();
     order
@@ -8565,6 +9010,7 @@ fn query_recovery_submitted_order() -> OrderAny {
             UUID4::new(),
             UnixNanos::default(),
             UnixNanos::default(),
+            None,
         )))
         .unwrap();
     order
@@ -9039,9 +9485,9 @@ async fn queue_query_recovery_acceptance(
     accepted
 }
 
-struct QueryOrderWarnings(Mutex<Vec<String>>);
+struct ExecutionWarnings(Mutex<Vec<String>>);
 
-impl log::Log for QueryOrderWarnings {
+impl log::Log for ExecutionWarnings {
     fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
         metadata.level() == log::Level::Warn
             && metadata.target() == "nautilus_hyperliquid::execution"
@@ -9056,6 +9502,22 @@ impl log::Log for QueryOrderWarnings {
     fn flush(&self) {}
 }
 
+static EXECUTION_WARNINGS: ExecutionWarnings = ExecutionWarnings(Mutex::new(Vec::new()));
+
+async fn capture_execution_warnings() -> tokio::sync::MutexGuard<'static, ()> {
+    static INSTALL: Once = Once::new();
+    static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    let guard = LOCK.lock().await;
+    INSTALL.call_once(|| {
+        log::set_logger(&EXECUTION_WARNINGS).unwrap();
+        log::set_max_level(log::LevelFilter::Warn);
+    });
+
+    EXECUTION_WARNINGS.0.lock().clear();
+    guard
+}
+
 #[rstest]
 #[case::complete_history(None, false)]
 #[case::invalid_unrelated_timestamp(Some("time"), false)]
@@ -9068,17 +9530,7 @@ async fn test_query_order_defers_unrepresentable_commission(
     #[case] invalid_field: Option<&str>,
     #[case] invalid_matching_row: bool,
 ) {
-    static WARNINGS: QueryOrderWarnings = QueryOrderWarnings(Mutex::new(Vec::new()));
-    static INSTALL: Once = Once::new();
-    static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-    let _capture_guard = LOCK.lock().await;
-    INSTALL.call_once(|| {
-        log::set_logger(&WARNINGS).unwrap();
-        log::set_max_level(log::LevelFilter::Warn);
-    });
-
-    WARNINGS.0.lock().clear();
+    let _capture_guard = capture_execution_warnings().await;
     let state = query_recovery_state().await;
     let mut fills = query_recovery_fills();
     fills[1]["fee"] = json!("100000000000000");
@@ -9116,7 +9568,7 @@ async fn test_query_order_defers_unrepresentable_commission(
     .await;
 
     assert!(apply_query_events(&mut engine, &mut rx).is_empty());
-    assert!(WARNINGS.0.lock().iter().any(|message| {
+    assert!(EXECUTION_WARNINGS.0.lock().iter().any(|message| {
         message.starts_with("query_order failed: failed to recover fills for O-QUERY-RECOVER")
             && message.contains("venue order 900029")
             && message.contains("Failed to create commission from fee")
@@ -9380,6 +9832,7 @@ async fn test_query_order_recovery_discards_changed_binding(#[case] transition: 
             coid,
             VenueOrderId::from("900029"),
             Quantity::from("0.00200"),
+            None,
         );
     }
 
@@ -9404,6 +9857,7 @@ async fn test_query_order_recovery_discards_changed_binding(#[case] transition: 
             None,
             None,
             false,
+            None,
         );
         engine.process(&OrderEventAny::Updated(update));
         let current = cache.borrow().order(&coid).unwrap().clone();
@@ -9822,6 +10276,7 @@ async fn test_generated_filled_report_checks_overlapping_fill(
             None,
             None,
             None,
+            None,
         ))
         .await
         .unwrap();
@@ -9976,6 +10431,7 @@ async fn test_periodic_order_reconciliation_handles_deferred_fill_evidence(
                 first.ts_init,
                 false,
                 Some(first.venue_order_id),
+                None,
             )));
             assert_eq!(
                 cache.borrow().order(&coid).unwrap().status(),
@@ -10156,6 +10612,7 @@ async fn test_query_order_excluded_orders_keep_existing_path(#[case] exclusion: 
                 coid,
                 VenueOrderId::from("900029"),
                 Quantity::from("0.00200"),
+                None,
             );
         }
         "untracked" => dispatch.cleanup_terminal(&coid),
@@ -10236,6 +10693,7 @@ fn query_recovery_update(order: &OrderAny, oid: &str) -> OrderUpdated {
         None,
         None,
         false,
+        None,
     )
 }
 
@@ -10395,13 +10853,7 @@ async fn test_query_order_emits_report_from_cloid_open_match() {
         ))
         .unwrap();
 
-    wait_until_async(
-        || async { client.pending_tasks_all_finished() },
-        Duration::from_secs(5),
-    )
-    .await;
-
-    let reports = drain_order_status_reports(&mut rx, Duration::from_millis(250)).await;
+    let reports = drain_order_status_reports(&client, &mut rx).await;
     assert_eq!(
         reports.len(),
         1,
@@ -10779,6 +11231,7 @@ async fn test_query_order_suppresses_old_leg_cancel_during_modify() {
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
     client.modify_order(modify).unwrap();
 
@@ -10796,13 +11249,7 @@ async fn test_query_order_suppresses_old_leg_cancel_during_modify() {
         .query_order(make_query_order_cmd(coid, Some(old_voi)))
         .unwrap();
 
-    wait_until_async(
-        || async { client.pending_tasks_all_finished() },
-        Duration::from_secs(5),
-    )
-    .await;
-
-    let reports = drain_order_status_reports(&mut rx, Duration::from_millis(250)).await;
+    let reports = drain_order_status_reports(&client, &mut rx).await;
     assert!(
         !reports.iter().any(|report| report.venue_order_id == old_voi
             && report.order_status == OrderStatus::Canceled),
@@ -10871,6 +11318,7 @@ async fn test_query_order_forwards_old_leg_fill_during_modify() {
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
     client.modify_order(modify).unwrap();
 
@@ -10888,13 +11336,7 @@ async fn test_query_order_forwards_old_leg_fill_during_modify() {
         .query_order(make_query_order_cmd(coid, Some(old_voi)))
         .unwrap();
 
-    wait_until_async(
-        || async { client.pending_tasks_all_finished() },
-        Duration::from_secs(5),
-    )
-    .await;
-
-    let reports = drain_order_status_reports(&mut rx, Duration::from_millis(250)).await;
+    let reports = drain_order_status_reports(&client, &mut rx).await;
     assert_eq!(
         reports.len(),
         1,
@@ -10951,13 +11393,7 @@ async fn test_query_order_oid_fallback_runs_when_cloid_request_errors() {
         ))
         .unwrap();
 
-    wait_until_async(
-        || async { client.pending_tasks_all_finished() },
-        Duration::from_secs(5),
-    )
-    .await;
-
-    let reports = drain_order_status_reports(&mut rx, Duration::from_millis(250)).await;
+    let reports = drain_order_status_reports(&client, &mut rx).await;
     assert_eq!(
         reports.len(),
         1,
@@ -10998,13 +11434,7 @@ async fn test_query_order_cloid_only_without_cached_voi() {
         .query_order(make_query_order_cmd(coid, None))
         .unwrap();
 
-    wait_until_async(
-        || async { client.pending_tasks_all_finished() },
-        Duration::from_secs(5),
-    )
-    .await;
-
-    let reports = drain_order_status_reports(&mut rx, Duration::from_millis(250)).await;
+    let reports = drain_order_status_reports(&client, &mut rx).await;
     assert_eq!(
         reports.len(),
         1,
@@ -11039,13 +11469,7 @@ async fn test_query_order_unknown_returns_silently() {
         ))
         .unwrap();
 
-    wait_until_async(
-        || async { client.pending_tasks_all_finished() },
-        Duration::from_secs(5),
-    )
-    .await;
-
-    let reports = drain_order_status_reports(&mut rx, Duration::from_millis(250)).await;
+    let reports = drain_order_status_reports(&client, &mut rx).await;
     assert!(
         reports.is_empty(),
         "unknownOid must not emit an order status report",
@@ -11055,39 +11479,35 @@ async fn test_query_order_unknown_returns_silently() {
 }
 
 async fn drain_denied_events(
+    client: &HyperliquidExecutionClient,
     rx: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
-    timeout: Duration,
 ) -> Vec<(ClientOrderId, String)> {
-    let mut out = Vec::new();
-    let deadline = tokio::time::Instant::now() + timeout;
-    loop {
-        match tokio::time::timeout_at(deadline, rx.recv()).await {
-            Ok(Some(ExecutionEvent::Order(OrderEventAny::Denied(denied)))) => {
-                out.push((denied.client_order_id, denied.reason.to_string()));
+    drain_settled_events(client, rx)
+        .await
+        .into_iter()
+        .filter_map(|event| match event {
+            ExecutionEvent::Order(OrderEventAny::Denied(denied)) => {
+                Some((denied.client_order_id, denied.reason.to_string()))
             }
-            Ok(Some(_)) => {}
-            Ok(None) | Err(_) => break,
-        }
-    }
-    out
+            _ => None,
+        })
+        .collect()
 }
 
 async fn drain_rejected_events(
+    client: &HyperliquidExecutionClient,
     rx: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
-    timeout: Duration,
 ) -> Vec<(ClientOrderId, String)> {
-    let mut out = Vec::new();
-    let deadline = tokio::time::Instant::now() + timeout;
-    loop {
-        match tokio::time::timeout_at(deadline, rx.recv()).await {
-            Ok(Some(ExecutionEvent::Order(OrderEventAny::Rejected(rejected)))) => {
-                out.push((rejected.client_order_id, rejected.reason.to_string()));
+    drain_settled_events(client, rx)
+        .await
+        .into_iter()
+        .filter_map(|event| match event {
+            ExecutionEvent::Order(OrderEventAny::Rejected(rejected)) => {
+                Some((rejected.client_order_id, rejected.reason.to_string()))
             }
-            Ok(Some(_)) => {}
-            Ok(None) | Err(_) => break,
-        }
-    }
-    out
+            _ => None,
+        })
+        .collect()
 }
 
 fn make_limit_order_on_instrument(id: &str, instrument_id: InstrumentId) -> OrderAny {
@@ -11144,16 +11564,245 @@ fn make_market_order(id: &str) -> OrderAny {
     ))
 }
 
-fn make_fok_market_order(order_type: OrderType) -> OrderAny {
-    OrderTestBuilder::new(order_type)
+fn make_order_with_time_in_force(
+    order_type: OrderType,
+    side: OrderSide,
+    time_in_force: TimeInForce,
+    post_only: bool,
+) -> OrderAny {
+    let price = match order_type {
+        OrderType::LimitIfTouched => "57500.0", // A buy needs its trigger at or below its price
+        _ => "56730.0",
+    };
+
+    let mut builder = OrderTestBuilder::new(order_type);
+    builder
         .instrument_id(InstrumentId::from(HYPERLIQUID_TEST_INSTRUMENT))
-        .client_order_id(ClientOrderId::from("O-FOK-MARKET"))
-        .side(OrderSide::Buy)
+        .client_order_id(ClientOrderId::from(format!(
+            "O-{order_type}-{time_in_force}-{post_only}"
+        )))
+        .side(side)
         .quantity(Quantity::from("0.0001"))
-        .time_in_force(TimeInForce::Fok)
+        .price(Price::from(price))
         .trigger_price(Price::from("57000.0"))
         .trigger_type(TriggerType::LastPrice)
-        .build()
+        .time_in_force(time_in_force)
+        .post_only(post_only);
+
+    if time_in_force == TimeInForce::Gtd {
+        builder.expire_time(UnixNanos::from(4_102_444_800_000_000_000));
+    }
+
+    builder.build()
+}
+
+fn make_orders_with_unsupported_time_in_force() -> Vec<OrderAny> {
+    use TimeInForce::{AtTheClose, AtTheOpen, Day, Fok, Gtd, Ioc};
+
+    let cases: [(OrderType, bool, &[TimeInForce]); 7] = [
+        // The model rejects a GTD market order
+        (OrderType::Market, false, &[Fok, Day, AtTheOpen, AtTheClose]),
+        (
+            OrderType::Limit,
+            false,
+            &[Fok, Gtd, Day, AtTheOpen, AtTheClose],
+        ),
+        (
+            OrderType::Limit,
+            true,
+            &[Ioc, Fok, Gtd, Day, AtTheOpen, AtTheClose],
+        ),
+        (
+            OrderType::StopMarket,
+            false,
+            &[Fok, Gtd, Day, AtTheOpen, AtTheClose],
+        ),
+        (
+            OrderType::MarketIfTouched,
+            false,
+            &[Fok, Gtd, Day, AtTheOpen, AtTheClose],
+        ),
+        (
+            OrderType::StopLimit,
+            false,
+            &[Ioc, Fok, Gtd, Day, AtTheOpen, AtTheClose],
+        ),
+        (
+            OrderType::LimitIfTouched,
+            false,
+            &[Ioc, Fok, Gtd, Day, AtTheOpen, AtTheClose],
+        ),
+    ];
+
+    cases
+        .iter()
+        .flat_map(|(order_type, post_only, values)| {
+            values.iter().map(|time_in_force| {
+                make_order_with_time_in_force(
+                    *order_type,
+                    OrderSide::Buy,
+                    *time_in_force,
+                    *post_only,
+                )
+            })
+        })
+        .collect()
+}
+
+fn unsupported_time_in_force_reason(order: &OrderAny) -> String {
+    format!("UNSUPPORTED_TIME_IN_FORCE: {}", order.time_in_force())
+}
+
+const UNSUPPORTED_DISPLAY_QTY_REASON: &str =
+    "VALIDATION_FAILED: Hyperliquid does not support display_qty iceberg instructions";
+
+fn orders_with_unsupported_instructions(
+    linked_order_id: Option<ClientOrderId>,
+) -> Vec<(OrderAny, &'static str)> {
+    [
+        (
+            OrderType::Limit,
+            "O-DISPLAY-QTY",
+            Some("0.0001"),
+            UNSUPPORTED_DISPLAY_QTY_REASON,
+        ),
+        (
+            OrderType::Limit,
+            "O-ZERO-DISPLAY-QTY",
+            Some("0.0000"),
+            UNSUPPORTED_DISPLAY_QTY_REASON,
+        ),
+        (
+            OrderType::Limit,
+            "O-FULL-DISPLAY-QTY",
+            Some("0.0002"),
+            UNSUPPORTED_DISPLAY_QTY_REASON,
+        ),
+        (
+            OrderType::StopMarket,
+            "O-STOP-DISPLAY-QTY",
+            Some("0.0001"),
+            UNSUPPORTED_DISPLAY_QTY_REASON,
+        ),
+        (
+            OrderType::StopLimit,
+            "O-POST-SL",
+            None,
+            "UNSUPPORTED_POST_ONLY",
+        ),
+        (
+            OrderType::LimitIfTouched,
+            "O-POST-TP",
+            None,
+            "UNSUPPORTED_POST_ONLY",
+        ),
+    ]
+    .into_iter()
+    .map(|(order_type, id, display_qty, reason)| {
+        let mut builder = OrderTestBuilder::new(order_type);
+        builder
+            .instrument_id(InstrumentId::from(HYPERLIQUID_TEST_INSTRUMENT))
+            .client_order_id(ClientOrderId::from(id))
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("0.0002"))
+            .price(Price::from("57500.0"))
+            .trigger_price(Price::from("57000.0"))
+            .trigger_type(TriggerType::LastPrice)
+            .time_in_force(TimeInForce::Gtc)
+            .post_only(display_qty.is_none());
+
+        if let Some(qty) = display_qty {
+            builder.display_qty(Quantity::from(qty));
+        }
+
+        if let Some(linked_id) = linked_order_id {
+            builder.linked_order_ids(vec![linked_id]);
+        }
+
+        (builder.build(), reason)
+    })
+    .collect()
+}
+
+fn add_test_quote_to_cache(cache: &Rc<RefCell<Cache>>, bid: &str, ask: &str) {
+    let quote = QuoteTick::new(
+        InstrumentId::from(HYPERLIQUID_TEST_INSTRUMENT),
+        Price::from(bid),
+        Price::from(ask),
+        Quantity::from("1.0"),
+        Quantity::from("1.0"),
+        UnixNanos::default(),
+        UnixNanos::default(),
+    );
+
+    cache.borrow_mut().add_quote(quote).unwrap();
+}
+
+fn add_orders_to_cache(cache: &Rc<RefCell<Cache>>, orders: &[OrderAny]) {
+    for order in orders {
+        cache
+            .borrow_mut()
+            .add_order(order.clone(), None, None, false)
+            .unwrap();
+    }
+}
+
+fn make_submit_list_cmd(id: &str, orders: &[OrderAny], params: Option<Params>) -> SubmitOrderList {
+    let order_list = OrderList::new(
+        OrderListId::from(id),
+        orders[0].instrument_id(),
+        orders[0].strategy_id(),
+        orders.iter().map(Order::client_order_id).collect(),
+        UnixNanos::default(),
+    );
+
+    SubmitOrderList::new(
+        orders[0].trader_id(),
+        Some(*HYPERLIQUID_CLIENT_ID),
+        orders[0].strategy_id(),
+        order_list,
+        orders
+            .iter()
+            .map(|order| order.init_event().clone())
+            .collect(),
+        None,
+        None,
+        params,
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+    )
+}
+
+fn make_slippage_params(value: Value) -> Params {
+    Params::new([("market_order_slippage_bps".to_string(), value)].into())
+}
+
+async fn collect_order_events_after_tasks(
+    client: &HyperliquidExecutionClient,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+) -> Vec<OrderEventAny> {
+    wait_until_async(
+        || async { client.pending_tasks_all_finished() },
+        Duration::from_secs(5),
+    )
+    .await;
+
+    drain_order_events(rx)
+}
+
+fn denied_reasons(events: &[OrderEventAny]) -> Vec<(String, String)> {
+    events
+        .iter()
+        .map(|event| match event {
+            OrderEventAny::Denied(denied) => (
+                denied.client_order_id.to_string(),
+                denied.reason.to_string(),
+            ),
+            _ => panic!("Expected OrderDenied, was {event:?}"),
+        })
+        .collect()
 }
 
 fn make_quote_quantity_limit_order(id: &str, order_side: OrderSide, quantity: &str) -> OrderAny {
@@ -11233,6 +11882,7 @@ fn make_submit_cmd_with_params(order: &OrderAny, params: Params) -> SubmitOrder 
         UUID4::new(),
         UnixNanos::default(),
         None, // correlation_id
+        None, // causation_id
     )
 }
 
@@ -11251,6 +11901,7 @@ fn make_modify_cmd(order: &OrderAny, venue_order_id: Option<VenueOrderId>) -> Mo
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     )
 }
 
@@ -11282,7 +11933,7 @@ async fn test_submit_order_unsupported_symbol_emits_denied(
     let result = client.submit_order(make_submit_cmd(&order));
     result.unwrap();
 
-    let events = drain_denied_events(&mut rx, Duration::from_millis(250)).await;
+    let events = drain_denied_events(&client, &mut rx).await;
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].0, order.client_order_id());
     assert!(
@@ -11349,7 +12000,7 @@ async fn test_submit_order_raw_price_excess_decimals_emits_denied() {
 
     client.submit_order(make_submit_cmd(&order)).unwrap();
 
-    let denied = drain_denied_events(&mut rx, Duration::from_millis(250)).await;
+    let denied = drain_denied_events(&client, &mut rx).await;
     assert_eq!(denied.len(), 1);
     assert_eq!(denied[0].0, order.client_order_id());
     assert!(denied[0].1.contains("56730.55"), "reason: {}", denied[0].1);
@@ -11414,12 +12065,7 @@ async fn test_submit_order_raw_price_at_decimal_cap_dispatches() {
 
     client.submit_order(make_submit_cmd(&order)).unwrap();
 
-    wait_until_async(
-        || async { client.pending_tasks_all_finished() },
-        Duration::from_secs(5),
-    )
-    .await;
-    let denied = drain_denied_events(&mut rx, Duration::from_millis(250)).await;
+    let denied = drain_denied_events(&client, &mut rx).await;
     assert!(denied.is_empty(), "unexpected denial: {denied:?}");
     assert_eq!(*exchange_count.lock().await, 1);
 
@@ -11449,17 +12095,7 @@ async fn test_modify_order_raw_price_excess_decimals_emits_modify_denied() {
     cmd.price = Some(Price::from("56730.55"));
     client.modify_order(cmd).unwrap();
 
-    wait_until_async(
-        || async { client.pending_tasks_all_finished() },
-        Duration::from_secs(5),
-    )
-    .await;
-    let rejected = drain_command_refusals(
-        &mut rx,
-        OrderEventType::ModifyDenied,
-        Duration::from_millis(250),
-    )
-    .await;
+    let rejected = drain_command_refusals(&client, &mut rx, OrderEventType::ModifyDenied).await;
     assert_eq!(rejected.len(), 1);
     assert_eq!(rejected[0].0, order.client_order_id());
     assert!(
@@ -11499,17 +12135,7 @@ async fn test_modify_order_raw_price_at_decimal_cap_dispatches() {
     cmd.price = Some(Price::from("56730.5"));
     client.modify_order(cmd).unwrap();
 
-    wait_until_async(
-        || async { client.pending_tasks_all_finished() },
-        Duration::from_secs(5),
-    )
-    .await;
-    let rejected = drain_command_refusals(
-        &mut rx,
-        OrderEventType::ModifyRejected,
-        Duration::from_millis(250),
-    )
-    .await;
+    let rejected = drain_command_refusals(&client, &mut rx, OrderEventType::ModifyRejected).await;
     assert!(rejected.is_empty(), "unexpected rejection: {rejected:?}");
     assert_eq!(*exchange_count.lock().await, 1);
 
@@ -11537,7 +12163,7 @@ async fn test_submit_order_after_stop_emits_denied() {
         .unwrap();
     client.submit_order(make_submit_cmd(&order)).unwrap();
 
-    let denied = drain_denied_events(&mut rx, Duration::from_millis(250)).await;
+    let denied = drain_denied_events(&client, &mut rx).await;
     assert_eq!(
         denied,
         vec![(
@@ -11593,11 +12219,12 @@ async fn test_submit_order_list_after_stop_emits_denied() {
         UUID4::new(),
         UnixNanos::default(),
         None,
+        None,
     );
 
     client.submit_order_list(cmd).unwrap();
 
-    let denied = drain_denied_events(&mut rx, Duration::from_millis(250)).await;
+    let denied = drain_denied_events(&client, &mut rx).await;
     assert_eq!(
         denied,
         vec![(
@@ -11689,6 +12316,7 @@ async fn test_submit_denies_unsupported_outcome_order_type(#[case] batch: bool) 
                 UUID4::new(),
                 UnixNanos::default(),
                 None,
+                None,
             ))
             .unwrap();
     } else {
@@ -11767,17 +12395,12 @@ async fn test_submit_order_list_denies_outcome_reduce_only() {
         UUID4::new(),
         UnixNanos::default(),
         None, // correlation_id
+        None, // causation_id
     );
 
     client.submit_order_list(cmd).unwrap();
 
-    wait_until_async(
-        || async { client.pending_tasks_all_finished() },
-        Duration::from_secs(2),
-    )
-    .await;
-
-    let denied = drain_denied_events(&mut rx, Duration::from_millis(250)).await;
+    let denied = drain_denied_events(&client, &mut rx).await;
     assert_eq!(denied.len(), 1, "outcome reduce_only must be denied");
     assert_eq!(denied[0].0, cid);
     assert!(
@@ -11821,6 +12444,7 @@ async fn test_submit_order_closed_order_returns_silently() {
         UUID4::new(),
         UnixNanos::default(),
         UnixNanos::default(),
+        None,
     );
     order.apply(OrderEventAny::Submitted(submitted)).unwrap();
     let accepted = OrderAccepted::new(
@@ -11834,6 +12458,7 @@ async fn test_submit_order_closed_order_returns_silently() {
         UnixNanos::default(),
         UnixNanos::default(),
         false,
+        None,
     );
     order.apply(OrderEventAny::Accepted(accepted)).unwrap();
     let filled = OrderFilled::new(
@@ -11857,6 +12482,7 @@ async fn test_submit_order_closed_order_returns_silently() {
         None,
         Some(Money::new(0.0, Currency::USD())),
         None,
+        None,
     );
     order.apply(OrderEventAny::Filled(filled)).unwrap();
     assert!(order.is_closed(), "order should be terminal before submit");
@@ -11868,7 +12494,7 @@ async fn test_submit_order_closed_order_returns_silently() {
 
     client.submit_order(make_submit_cmd(&order)).unwrap();
 
-    let events = drain_denied_events(&mut rx, Duration::from_millis(250)).await;
+    let events = drain_denied_events(&client, &mut rx).await;
     assert!(events.is_empty(), "closed order must not emit any denial");
     assert_eq!(*exchange_count.lock().await, 0);
 
@@ -11900,7 +12526,7 @@ async fn test_submit_order_asset_index_missing_emits_denied() {
 
     client.submit_order(make_submit_cmd(&order)).unwrap();
 
-    let events = drain_denied_events(&mut rx, Duration::from_millis(250)).await;
+    let events = drain_denied_events(&client, &mut rx).await;
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].0, order.client_order_id());
     assert_eq!(
@@ -11934,7 +12560,7 @@ async fn test_submit_order_market_no_quote_emits_denied() {
 
     client.submit_order(make_submit_cmd(&order)).unwrap();
 
-    let events = drain_denied_events(&mut rx, Duration::from_millis(250)).await;
+    let events = drain_denied_events(&client, &mut rx).await;
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].0, order.client_order_id());
     assert_eq!(
@@ -11947,12 +12573,522 @@ async fn test_submit_order_market_no_quote_emits_denied() {
 }
 
 #[rstest]
-#[case::market(OrderType::Market)]
-#[case::stop_market(OrderType::StopMarket)]
-#[case::market_if_touched(OrderType::MarketIfTouched)]
 #[tokio::test]
-async fn test_submit_fok_market_order_emits_denied(
+async fn test_submit_unsupported_time_in_force_emits_denied(#[values(false, true)] batch: bool) {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let (mut client, mut rx, cache) = create_test_execution_client(addr);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    client.start().unwrap();
+    client.connect().await.unwrap();
+    add_test_quote_to_cache(&cache, "56800.0", "56801.0");
+    let orders = make_orders_with_unsupported_time_in_force();
+    add_orders_to_cache(&cache, &orders);
+
+    if batch {
+        client
+            .submit_order_list(make_submit_list_cmd("OL-TIF", &orders, None))
+            .unwrap();
+    } else {
+        for order in &orders {
+            client.submit_order(make_submit_cmd(order)).unwrap();
+        }
+    }
+
+    let events = collect_order_events_after_tasks(&client, &mut rx).await;
+    let request_count = *state.exchange_request_count.lock().await;
+    client.disconnect().await.unwrap();
+
+    let expected = orders
+        .iter()
+        .map(|order| {
+            (
+                order.client_order_id().to_string(),
+                unsupported_time_in_force_reason(order),
+            )
+        })
+        .collect::<Vec<_>>();
+
+    assert_eq!(denied_reasons(&events), expected);
+    assert_eq!(request_count, 0);
+}
+
+#[rstest]
+#[case::single(None, false)]
+#[case::linked(Some("OL-INSTRUCTIONS-LINKED"), true)]
+#[case::unlinked(Some("OL-INSTRUCTIONS-UNLINKED"), false)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_submit_unsupported_instructions_emits_denied(
+    #[case] list_id: Option<&str>,
+    #[case] linked: bool,
+) {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+
+    let config = HyperliquidExecutionClientConfig {
+        include_builder_attribution: false,
+        ..create_test_exec_config(addr)
+    };
+
+    let (mut client, mut rx, cache) = create_test_execution_client_from_config(config);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    client.start().unwrap();
+    client.connect().await.unwrap();
+    let supported =
+        make_order_with_time_in_force(OrderType::Limit, OrderSide::Buy, TimeInForce::Gtc, true);
+    let supported_id = supported.client_order_id();
+    let instructions = orders_with_unsupported_instructions(linked.then_some(supported_id));
+    let mut orders = Vec::new();
+    orders.extend(list_id.map(|_| supported));
+    orders.extend(instructions.iter().map(|(order, _)| order.clone()));
+    add_orders_to_cache(&cache, &orders);
+
+    if let Some(list_id) = list_id {
+        client
+            .submit_order_list(make_submit_list_cmd(list_id, &orders, None))
+            .unwrap();
+    } else {
+        for order in &orders {
+            client.submit_order(make_submit_cmd(order)).unwrap();
+        }
+    }
+
+    let events = collect_order_events_after_tasks(&client, &mut rx).await;
+    client.disconnect().await.unwrap();
+    let request_count = *state.exchange_request_count.lock().await;
+    let action = state.last_exchange_action.lock().await.clone();
+    let mut expected = instructions
+        .iter()
+        .map(|(order, reason)| (order.client_order_id().to_string(), (*reason).to_string()))
+        .collect::<Vec<_>>();
+
+    if let Some(list_id) = list_id
+        && linked
+    {
+        expected.push((
+            supported_id.to_string(),
+            format!("ORDER_LIST_DENIED: {list_id}"),
+        ));
+    }
+
+    if list_id.is_some() && !linked {
+        assert_eq!(request_count, 1);
+        assert_eq!(
+            action,
+            Some(json!({
+                "type": "order",
+                "orders": [{
+                    "a": 0,
+                    "b": true,
+                    "p": "56730",
+                    "s": "0.0001",
+                    "r": false,
+                    "t": {"limit": {"tif": "Alo"}},
+                    "c": Cloid::from_client_order_id(supported_id).to_hex(),
+                }],
+                "grouping": "na",
+            }))
+        );
+        let (denied, supported_events) = events.split_at(expected.len());
+        assert_eq!(denied_reasons(denied), expected);
+        assert!(
+            matches!(
+                supported_events,
+                [OrderEventAny::Submitted(submitted)]
+                    if submitted.client_order_id == supported_id
+            ),
+            "{supported_events:?}"
+        );
+    } else {
+        assert_eq!(request_count, 0);
+        assert_eq!(action, None);
+        assert_eq!(denied_reasons(&events), expected);
+    }
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_raw_order_any_unsupported_instructions_sends_no_request() {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let signer = create_test_trade_signer(addr).await;
+    let mut ws = connect_direct_submit_ws(addr, true).await.unwrap();
+    let supported =
+        make_order_with_time_in_force(OrderType::Limit, OrderSide::Buy, TimeInForce::Gtc, true);
+
+    for (order, reason) in orders_with_unsupported_instructions(None) {
+        let id = order.client_order_id();
+        let orders = [&supported, &order];
+        let http_single = signer.submit_order_from_order_any(&order).await;
+        let http_list = signer.submit_orders(&orders).await;
+        let ws_list = ws.submit_orders(&signer, &orders).await;
+        let converted = order_to_hyperliquid_request_with_asset(&order, 0, 1, true, 50);
+        let client_reason = format!("bad request: {reason}");
+
+        assert_eq!(http_single.unwrap_err().to_string(), client_reason, "{id}");
+        assert_eq!(http_list.unwrap_err().to_string(), client_reason, "{id}");
+        assert_eq!(ws_list.unwrap_err().to_string(), client_reason, "{id}");
+        assert_eq!(
+            converted
+                .unwrap_err()
+                .downcast::<OrderDeniedReason>()
+                .unwrap()
+                .to_string(),
+            reason,
+            "{id}"
+        );
+        assert_eq!(signer.cached_client_order_id_cloid(&id), None);
+    }
+
+    ws.disconnect().await.unwrap();
+
+    assert_eq!(*state.exchange_request_count.lock().await, 0);
+    assert_eq!(
+        signer.cached_client_order_id_cloid(&supported.client_order_id()),
+        None
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_raw_submit_unsupported_time_in_force_sends_no_request() {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let signer = create_test_trade_signer(addr).await;
+
+    let mut ws_client = HyperliquidWebSocketClient::new(
+        Some(format!("ws://{addr}/ws")),
+        HyperliquidEnvironment::Mainnet,
+        None,
+        TransportBackend::default(),
+        None,
+    );
+
+    ws_client.connect().await.unwrap();
+
+    for order in make_orders_with_unsupported_time_in_force() {
+        let http_single = signer.submit_order_from_order_any(&order).await;
+        let http_list = signer.submit_orders(&[&order]).await;
+        let ws_single = ws_client
+            .submit_order(
+                &signer,
+                order.instrument_id(),
+                order.client_order_id(),
+                order.order_side(),
+                order.order_type(),
+                order.quantity(),
+                order.time_in_force(),
+                order.price(),
+                order.trigger_price(),
+                order.is_post_only(),
+                order.is_reduce_only(),
+            )
+            .await;
+        let ws_list = ws_client.submit_orders(&signer, &[&order]).await;
+        let converted = order_to_hyperliquid_request_with_asset(&order, 0, 1, true, 50);
+
+        let reason = unsupported_time_in_force_reason(&order);
+        let client_reason = format!("bad request: {reason}");
+        let id = order.client_order_id();
+        assert_eq!(http_single.unwrap_err().to_string(), client_reason, "{id}");
+        assert_eq!(http_list.unwrap_err().to_string(), client_reason, "{id}");
+        assert_eq!(ws_single.unwrap_err().to_string(), client_reason, "{id}");
+        assert_eq!(ws_list.unwrap_err().to_string(), client_reason, "{id}");
+        assert_eq!(converted.unwrap_err().to_string(), reason, "{id}");
+    }
+
+    let request_count = *state.exchange_request_count.lock().await;
+    ws_client.disconnect().await.unwrap();
+    assert_eq!(request_count, 0);
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_raw_replace_unsupported_time_in_force_sends_no_request() {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let signer = create_test_trade_signer(addr).await;
+
+    let mut ws_client = HyperliquidWebSocketClient::new(
+        Some(format!("ws://{addr}/ws")),
+        HyperliquidEnvironment::Mainnet,
+        None,
+        TransportBackend::default(),
+        None,
+    );
+
+    ws_client.connect().await.unwrap();
+
+    let price = Price::from("57001.0");
+    let venue_order_id = Some(VenueOrderId::from("12345"));
+
+    for order in make_orders_with_unsupported_time_in_force() {
+        let http_result = signer
+            .modify_order(
+                order.instrument_id(),
+                venue_order_id,
+                order.order_side(),
+                order.order_type(),
+                price,
+                order.quantity(),
+                order.trigger_price(),
+                order.is_reduce_only(),
+                order.is_post_only(),
+                order.time_in_force(),
+                None,
+            )
+            .await;
+        let ws_result = ws_client
+            .modify_order(
+                &signer,
+                order.instrument_id(),
+                venue_order_id,
+                order.order_side(),
+                order.order_type(),
+                price,
+                order.quantity(),
+                order.trigger_price(),
+                order.is_reduce_only(),
+                order.is_post_only(),
+                order.time_in_force(),
+                None,
+            )
+            .await;
+
+        let reason = format!("bad request: {}", unsupported_time_in_force_reason(&order));
+        let id = order.client_order_id();
+        assert_eq!(http_result.unwrap_err().to_string(), reason, "{id}");
+        assert_eq!(ws_result.unwrap_err().to_string(), reason, "{id}");
+    }
+
+    let request_count = *state.exchange_request_count.lock().await;
+    ws_client.disconnect().await.unwrap();
+    assert_eq!(request_count, 0);
+}
+
+#[rstest]
+#[case::market(OrderType::Market, None, json!({"limit": {"tif": "Ioc"}}))]
+#[case::stop_market(OrderType::StopMarket, Some("57000"), trigger_kind(true, "sl"))]
+#[case::market_if_touched(OrderType::MarketIfTouched, Some("57000"), trigger_kind(true, "tp"))]
+#[case::alo_limit(OrderType::Limit, None, json!({"limit": {"tif": "Alo"}}))]
+#[case::stop_limit(OrderType::StopLimit, Some("57000"), trigger_kind(false, "sl"))]
+#[case::limit_if_touched(OrderType::LimitIfTouched, Some("57000"), trigger_kind(false, "tp"))]
+#[tokio::test]
+async fn test_raw_order_post_only(
     #[case] order_type: OrderType,
+    #[case] trigger_price: Option<&str>,
+    #[case] kind: Value,
+    #[values(false, true)] websocket: bool,
+    #[values(false, true)] modify: bool,
+) {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let mut signer = create_test_trade_signer(addr).await;
+    signer.set_include_builder_attribution(false);
+    let ws = connect_direct_submit_ws(addr, websocket).await;
+
+    let instrument_id = InstrumentId::from(HYPERLIQUID_TEST_INSTRUMENT);
+    let client_order_id = ClientOrderId::new("O-RAW-POST-ONLY");
+    let venue_order_id = modify.then(|| VenueOrderId::from("12345"));
+    let price = Price::from("56780.0");
+    let trigger_price = trigger_price.map(Price::from);
+    let quantity = Quantity::from("0.00023");
+    let is_limit = order_type == OrderType::Limit;
+    let unsupported_post_only = Some("bad request: UNSUPPORTED_POST_ONLY");
+
+    let cases = [
+        (
+            TimeInForce::Fok,
+            true,
+            Some("bad request: UNSUPPORTED_TIME_IN_FORCE: FOK"),
+        ),
+        (
+            TimeInForce::Ioc,
+            true,
+            if matches!(
+                order_type,
+                OrderType::Limit | OrderType::StopLimit | OrderType::LimitIfTouched
+            ) {
+                Some("bad request: UNSUPPORTED_TIME_IN_FORCE: IOC")
+            } else {
+                unsupported_post_only
+            },
+        ),
+        (
+            TimeInForce::Gtc,
+            true,
+            if is_limit {
+                None
+            } else {
+                unsupported_post_only
+            },
+        ),
+    ]
+    .into_iter()
+    .chain((!is_limit).then_some((TimeInForce::Gtc, false, None)));
+
+    for (time_in_force, post_only, expected_error) in cases {
+        let result = match (&ws, venue_order_id) {
+            (Some(ws), Some(oid)) => {
+                ws.modify_order(
+                    &signer,
+                    instrument_id,
+                    Some(oid),
+                    OrderSide::Sell,
+                    order_type,
+                    price,
+                    quantity,
+                    trigger_price,
+                    true,
+                    post_only,
+                    time_in_force,
+                    Some(client_order_id),
+                )
+                .await
+            }
+            (None, Some(oid)) => {
+                signer
+                    .modify_order(
+                        instrument_id,
+                        Some(oid),
+                        OrderSide::Sell,
+                        order_type,
+                        price,
+                        quantity,
+                        trigger_price,
+                        true,
+                        post_only,
+                        time_in_force,
+                        Some(client_order_id),
+                    )
+                    .await
+            }
+            (Some(ws), None) => ws
+                .submit_order(
+                    &signer,
+                    instrument_id,
+                    client_order_id,
+                    OrderSide::Sell,
+                    order_type,
+                    quantity,
+                    time_in_force,
+                    Some(price),
+                    trigger_price,
+                    post_only,
+                    true,
+                )
+                .await
+                .map(|_| ()),
+            (None, None) => signer
+                .submit_order(
+                    instrument_id,
+                    client_order_id,
+                    OrderSide::Sell,
+                    order_type,
+                    quantity,
+                    time_in_force,
+                    Some(price),
+                    trigger_price,
+                    post_only,
+                    true,
+                )
+                .await
+                .map(|_| ()),
+        };
+
+        let action = state.last_exchange_action.lock().await.take();
+        let error = result.err().map(|e| e.to_string());
+        assert_eq!(
+            error.as_deref(),
+            expected_error,
+            "{order_type} {time_in_force}"
+        );
+
+        if expected_error.is_some() {
+            assert_eq!(action, None);
+            assert_eq!(signer.cached_client_order_id_cloid(&client_order_id), None);
+        } else {
+            let order = json!({
+                "a": 0, "b": false, "p": "56780", "s": "0.00023", "r": true,
+                "t": kind,
+                "c": Cloid::from_client_order_id(client_order_id).to_hex(),
+            });
+
+            let expected_action = if modify {
+                json!({"type": "modify", "oid": 12345, "order": order})
+            } else {
+                json!({"type": "order", "grouping": "na", "orders": [order]})
+            };
+
+            assert_eq!(action, Some(expected_action));
+        }
+
+        assert_eq!(
+            *state.exchange_request_count.lock().await,
+            usize::from(expected_error.is_none())
+        );
+    }
+
+    if let Some(mut ws) = ws {
+        ws.disconnect().await.unwrap();
+    }
+}
+
+#[rstest]
+#[case::limit_gtc(OrderType::Limit, TimeInForce::Gtc, false, "56730", json!({"limit": {"tif": "Gtc"}}))]
+#[case::limit_ioc(OrderType::Limit, TimeInForce::Ioc, false, "56730", json!({"limit": {"tif": "Ioc"}}))]
+#[case::limit_post_only(OrderType::Limit, TimeInForce::Gtc, true, "56730", json!({"limit": {"tif": "Alo"}}))]
+#[case::market_gtc(OrderType::Market, TimeInForce::Gtc, false, "57085", json!({"limit": {"tif": "Ioc"}}))]
+#[case::market_ioc(OrderType::Market, TimeInForce::Ioc, false, "57085", json!({"limit": {"tif": "Ioc"}}))]
+#[case::stop_market_gtc(
+    OrderType::StopMarket,
+    TimeInForce::Gtc,
+    false,
+    "57285",
+    trigger_kind(true, "sl")
+)]
+#[case::stop_market_ioc(
+    OrderType::StopMarket,
+    TimeInForce::Ioc,
+    false,
+    "57285",
+    trigger_kind(true, "sl")
+)]
+#[case::touched_market_gtc(
+    OrderType::MarketIfTouched,
+    TimeInForce::Gtc,
+    false,
+    "57285",
+    trigger_kind(true, "tp")
+)]
+#[case::touched_market_ioc(
+    OrderType::MarketIfTouched,
+    TimeInForce::Ioc,
+    false,
+    "57285",
+    trigger_kind(true, "tp")
+)]
+#[case::stop_limit_gtc(
+    OrderType::StopLimit,
+    TimeInForce::Gtc,
+    false,
+    "56730",
+    trigger_kind(false, "sl")
+)]
+#[case::touched_limit_gtc(
+    OrderType::LimitIfTouched,
+    TimeInForce::Gtc,
+    false,
+    "57500",
+    trigger_kind(false, "tp")
+)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_submit_supported_time_in_force_payload(
+    #[case] order_type: OrderType,
+    #[case] time_in_force: TimeInForce,
+    #[case] post_only: bool,
+    #[case] price: &str,
+    #[case] kind: Value,
     #[values(false, true)] batch: bool,
 ) {
     let state = TestServerState::default();
@@ -11961,48 +13097,15 @@ async fn test_submit_fok_market_order_emits_denied(
     add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
     client.start().unwrap();
     client.connect().await.unwrap();
-
-    let order = make_fok_market_order(order_type);
-    let instrument_id = order.instrument_id();
-    let client_order_id = order.client_order_id();
-
-    let quote = QuoteTick::new(
-        instrument_id,
-        Price::from("56800.0"),
-        Price::from("56801.0"),
-        Quantity::from("1.0"),
-        Quantity::from("1.0"),
-        UnixNanos::default(),
-        UnixNanos::default(),
-    );
-
-    cache.borrow_mut().add_quote(quote).unwrap();
-    cache
-        .borrow_mut()
-        .add_order(order.clone(), None, None, false)
-        .unwrap();
+    add_test_quote_to_cache(&cache, "56800.0", "56801.0");
+    let order = make_order_with_time_in_force(order_type, OrderSide::Buy, time_in_force, post_only);
+    add_orders_to_cache(&cache, std::slice::from_ref(&order));
 
     if batch {
-        let list = OrderList::new(
-            OrderListId::from("OL-FOK-MARKET"),
-            instrument_id,
-            order.strategy_id(),
-            vec![client_order_id],
-            UnixNanos::default(),
-        );
-
         client
-            .submit_order_list(SubmitOrderList::new(
-                order.trader_id(),
-                Some(*HYPERLIQUID_CLIENT_ID),
-                order.strategy_id(),
-                list,
-                vec![order.init_event().clone()],
-                None,
-                None,
-                None,
-                UUID4::new(),
-                UnixNanos::default(),
+            .submit_order_list(make_submit_list_cmd(
+                "OL-TIF",
+                std::slice::from_ref(&order),
                 None,
             ))
             .unwrap();
@@ -12010,150 +13113,660 @@ async fn test_submit_fok_market_order_emits_denied(
         client.submit_order(make_submit_cmd(&order)).unwrap();
     }
 
+    let events = collect_order_events_after_tasks(&client, &mut rx).await;
+    let request_count = *state.exchange_request_count.lock().await;
+    let action = state.last_exchange_action.lock().await.clone().unwrap();
+    client.disconnect().await.unwrap();
+
+    assert_eq!(request_count, 1);
+    assert_eq!(
+        action["orders"],
+        json!([{
+            "a": 0,
+            "b": true,
+            "p": price,
+            "s": "0.0001",
+            "r": false,
+            "t": kind,
+            "c": Cloid::from_client_order_id(order.client_order_id()).to_hex(),
+        }])
+    );
+    assert!(
+        matches!(
+            events.first(),
+            Some(OrderEventAny::Submitted(event)) if event.client_order_id == order.client_order_id()
+        ),
+        "{events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, OrderEventAny::Denied(_) | OrderEventAny::Rejected(_))),
+        "{events:?}"
+    );
+}
+
+fn trigger_kind(is_market: bool, tpsl: &str) -> Value {
+    json!({"trigger": {"isMarket": is_market, "triggerPx": "57000", "tpsl": tpsl}})
+}
+
+const SLIPPAGE_PRICE_REASON: &str =
+    "VALIDATION_FAILED: derived limit price must be positive after slippage and rounding, was 0";
+
+#[rstest]
+#[case::exceeds_u32(json!(4_294_967_346_u64), "market_order_slippage_bps exceeds u32 range")]
+#[case::above_u32_max(json!(4_294_967_296_u64), "market_order_slippage_bps exceeds u32 range")]
+#[case::negative(json!(-5), "market_order_slippage_bps must be an unsigned integer")]
+#[case::string(json!("50"), "market_order_slippage_bps must be an unsigned integer")]
+#[case::fraction(json!(50.5), "market_order_slippage_bps must be an unsigned integer")]
+#[tokio::test]
+async fn test_submit_invalid_slippage_override_emits_denied(
+    #[case] value: Value,
+    #[case] detail: &str,
+    #[values(OrderType::Market, OrderType::StopMarket, OrderType::Limit)] order_type: OrderType,
+    #[values(false, true)] batch: bool,
+) {
+    let order = make_order_with_time_in_force(order_type, OrderSide::Buy, TimeInForce::Gtc, false);
+    let (events, action) = submit_with_slippage(&order, Some(value), 50, "56800.0", batch).await;
+
+    assert_eq!(
+        denied_reasons(&events),
+        [(
+            order.client_order_id().to_string(),
+            format!("VALIDATION_FAILED: {detail}")
+        )]
+    );
+    assert_eq!(action, None);
+}
+
+#[rstest]
+#[case::market_buy_ordinary(OrderType::Market, OrderSide::Buy, 300, Some("58505"))]
+#[case::market_sell_limit(OrderType::Market, OrderSide::Sell, 9_999, Some("5.6"))]
+#[case::market_sell_over(OrderType::Market, OrderSide::Sell, 10_000, None)]
+#[case::market_buy_over(OrderType::Market, OrderSide::Buy, 10_000, Some("113600"))]
+#[case::market_buy_limit(OrderType::Market, OrderSide::Buy, u32::MAX, Some("24396000000"))]
+#[case::stop_sell_ordinary(OrderType::StopMarket, OrderSide::Sell, 300, Some("55290"))]
+#[case::stop_sell_limit(OrderType::StopMarket, OrderSide::Sell, 9_999, Some("5.7"))]
+#[case::stop_sell_over(OrderType::StopMarket, OrderSide::Sell, 10_000, None)]
+#[case::stop_buy_over(OrderType::StopMarket, OrderSide::Buy, 10_000, Some("114000"))]
+#[case::stop_buy_limit(OrderType::StopMarket, OrderSide::Buy, u32::MAX, Some("24481370582"))]
+#[case::touched_sell_over(OrderType::MarketIfTouched, OrderSide::Sell, 10_000, None)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_submit_slippage_requires_positive_price(
+    #[case] order_type: OrderType,
+    #[case] side: OrderSide,
+    #[case] slippage_bps: u32,
+    #[case] expected_price: Option<&str>,
+    #[values(false, true)] configured: bool,
+    #[values(false, true)] batch: bool,
+) {
+    let order = make_order_with_time_in_force(order_type, side, TimeInForce::Gtc, false);
+
+    let (value, config_bps) = if configured {
+        (None, slippage_bps)
+    } else {
+        (Some(json!(slippage_bps)), 50)
+    };
+
+    let (events, action) = submit_with_slippage(&order, value, config_bps, "56800.0", batch).await;
+
+    if let Some(price) = expected_price {
+        let kind = if order_type == OrderType::Market {
+            json!({"limit": {"tif": "Ioc"}})
+        } else {
+            trigger_kind(true, "sl")
+        };
+
+        assert_eq!(
+            action.unwrap()["orders"],
+            json!([{
+                "a": 0,
+                "b": side == OrderSide::Buy,
+                "p": price,
+                "s": "0.0001",
+                "r": false,
+                "t": kind,
+                "c": Cloid::from_client_order_id(order.client_order_id()).to_hex(),
+            }])
+        );
+        assert!(matches!(events.first(), Some(OrderEventAny::Submitted(_))));
+    } else {
+        assert_eq!(
+            denied_reasons(&events),
+            [(
+                order.client_order_id().to_string(),
+                SLIPPAGE_PRICE_REASON.to_string()
+            )]
+        );
+        assert_eq!(action, None);
+    }
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_submit_slippage_price_rounded_to_zero_emits_denied(
+    #[values(false, true)] batch: bool,
+) {
+    let order =
+        make_order_with_time_in_force(OrderType::Market, OrderSide::Sell, TimeInForce::Gtc, false);
+    let (events, action) = submit_with_slippage(&order, None, 50, "0.1", batch).await;
+
+    assert_eq!(
+        denied_reasons(&events),
+        [(
+            order.client_order_id().to_string(),
+            SLIPPAGE_PRICE_REASON.to_string()
+        )]
+    );
+    assert_eq!(action, None);
+}
+
+async fn submit_with_slippage(
+    order: &OrderAny,
+    override_value: Option<Value>,
+    config_bps: u32,
+    bid: &str,
+    batch: bool,
+) -> (Vec<OrderEventAny>, Option<Value>) {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+
+    let config = HyperliquidExecutionClientConfig {
+        market_order_slippage_bps: config_bps,
+        ..create_test_exec_config(addr)
+    };
+
+    let (mut client, mut rx, cache) = create_test_execution_client_from_config(config);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    client.start().unwrap();
+    client.connect().await.unwrap();
+    add_test_quote_to_cache(&cache, bid, "56801.0");
+    add_orders_to_cache(&cache, std::slice::from_ref(order));
+    let params = override_value.map(make_slippage_params);
+
+    if batch {
+        client
+            .submit_order_list(make_submit_list_cmd(
+                "OL-SLIPPAGE",
+                std::slice::from_ref(order),
+                params,
+            ))
+            .unwrap();
+    } else {
+        let cmd = params.map_or_else(
+            || make_submit_cmd(order),
+            |params| make_submit_cmd_with_params(order, params),
+        );
+        client.submit_order(cmd).unwrap();
+    }
+
+    let events = collect_order_events_after_tasks(&client, &mut rx).await;
+    let action = state.last_exchange_action.lock().await.clone();
+    let request_count = *state.exchange_request_count.lock().await;
+    client.disconnect().await.unwrap();
+    assert_eq!(request_count, usize::from(action.is_some()));
+
+    (events, action)
+}
+
+#[rstest]
+#[case::sell_over(OrderSide::Sell, 10_000, false)]
+#[case::buy_limit(OrderSide::Buy, u32::MAX, true)]
+#[tokio::test]
+async fn test_raw_submit_slippage_requires_positive_price(
+    #[case] side: OrderSide,
+    #[case] slippage_bps: u32,
+    #[case] is_sent: bool,
+    #[values(OrderType::StopMarket, OrderType::MarketIfTouched)] order_type: OrderType,
+) {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let mut signer = create_test_trade_signer(addr).await;
+    signer.set_market_order_slippage_bps(slippage_bps);
+
+    let mut ws_client = HyperliquidWebSocketClient::new(
+        Some(format!("ws://{addr}/ws")),
+        HyperliquidEnvironment::Mainnet,
+        None,
+        TransportBackend::default(),
+        None,
+    );
+
+    ws_client.connect().await.unwrap();
+    let order = make_order_with_time_in_force(order_type, side, TimeInForce::Gtc, false);
+    let mut errors = Vec::new();
+    let mut prices = Vec::new();
+
+    for path in 0..4 {
+        *state.last_exchange_action.lock().await = None;
+
+        let error = match path {
+            0 => signer.submit_order_from_order_any(&order).await.err(),
+            1 => signer.submit_orders(&[&order]).await.err(),
+            2 => ws_client
+                .submit_order(
+                    &signer,
+                    order.instrument_id(),
+                    order.client_order_id(),
+                    order.order_side(),
+                    order.order_type(),
+                    order.quantity(),
+                    order.time_in_force(),
+                    order.price(),
+                    order.trigger_price(),
+                    order.is_post_only(),
+                    order.is_reduce_only(),
+                )
+                .await
+                .err(),
+            _ => ws_client.submit_orders(&signer, &[&order]).await.err(),
+        };
+
+        errors.extend(error.map(|e| e.to_string()));
+        let action = state.last_exchange_action.lock().await.clone();
+        prices.extend(action.map(|action| action["orders"][0]["p"].clone()));
+    }
+
+    let converted = order_to_hyperliquid_request_with_asset(&order, 0, 1, true, slippage_bps);
+    ws_client.disconnect().await.unwrap();
+
+    if is_sent {
+        assert_eq!(prices, vec![json!("24481370582"); 4]);
+        assert_eq!(converted.unwrap().price.to_string(), "24481370582");
+    } else {
+        let reason = SLIPPAGE_PRICE_REASON;
+        assert_eq!(errors, vec![format!("bad request: {reason}"); 4]);
+        assert!(prices.is_empty(), "{prices:?}");
+        assert_eq!(converted.unwrap_err().to_string(), reason);
+    }
+}
+
+fn make_linked_exit(
+    order_type: OrderType,
+    id: &str,
+    linked_id: &str,
+    parent_id: Option<&str>,
+    time_in_force: TimeInForce,
+    reduce_only: bool,
+) -> OrderAny {
+    let mut builder = OrderTestBuilder::new(order_type);
+    builder
+        .instrument_id(InstrumentId::from(HYPERLIQUID_TEST_INSTRUMENT))
+        .client_order_id(ClientOrderId::from(id))
+        .side(OrderSide::Sell)
+        .quantity(Quantity::from("0.0001"))
+        .price(Price::from("50000.0"))
+        .trigger_price(Price::from("51000.0"))
+        .trigger_type(TriggerType::LastPrice)
+        .time_in_force(time_in_force)
+        .reduce_only(reduce_only)
+        .contingency_type(ContingencyType::Ouo)
+        .linked_order_ids(vec![ClientOrderId::from(linked_id)]);
+
+    if let Some(parent_id) = parent_id {
+        builder.parent_order_id(ClientOrderId::from(parent_id));
+    }
+
+    if time_in_force == TimeInForce::Gtd {
+        builder.expire_time(UnixNanos::from(4_102_444_800_000_000_000));
+    }
+
+    builder.build()
+}
+
+#[rstest]
+#[case::bracket_limit_stop(true, OrderType::StopLimit, TimeInForce::Gtd, true, None)]
+#[case::bracket_market_stop(true, OrderType::StopMarket, TimeInForce::Fok, true, None)]
+#[case::bracket_ungrouped_children(true, OrderType::StopLimit, TimeInForce::Ioc, false, None)]
+#[case::bracket_unpriced_stop(true, OrderType::StopMarket, TimeInForce::Gtc, true, Some(10_000))]
+#[case::exit_pair(false, OrderType::StopLimit, TimeInForce::Gtd, true, None)]
+#[tokio::test]
+async fn test_submit_linked_order_list_with_unsupported_stop_denies_all(
+    #[case] has_entry: bool,
+    #[case] stop_type: OrderType,
+    #[case] stop_time_in_force: TimeInForce,
+    #[case] reduce_only: bool,
+    #[case] slippage_bps: Option<u32>,
+) {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let (mut client, mut rx, cache) = create_test_execution_client(addr);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    client.start().unwrap();
+    client.connect().await.unwrap();
+
+    let parent_id = has_entry.then_some("O-ENTRY");
+    let mut orders = vec![
+        make_linked_exit(
+            OrderType::Limit,
+            "O-TP",
+            "O-SL",
+            parent_id,
+            TimeInForce::Gtc,
+            reduce_only,
+        ),
+        make_linked_exit(
+            stop_type,
+            "O-SL",
+            "O-TP",
+            parent_id,
+            stop_time_in_force,
+            reduce_only,
+        ),
+    ];
+
+    if has_entry {
+        let entry = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(InstrumentId::from(HYPERLIQUID_TEST_INSTRUMENT))
+            .client_order_id(ClientOrderId::from("O-ENTRY"))
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("0.0001"))
+            .price(Price::from("56730.0"))
+            .contingency_type(ContingencyType::Oto)
+            .linked_order_ids(vec![
+                ClientOrderId::from("O-TP"),
+                ClientOrderId::from("O-SL"),
+            ])
+            .build();
+        orders.insert(0, entry);
+    }
+
+    add_orders_to_cache(&cache, &orders);
+    client
+        .submit_order_list(make_submit_list_cmd(
+            "OL-LINKED",
+            &orders,
+            slippage_bps.map(|value| make_slippage_params(json!(value))),
+        ))
+        .unwrap();
+
+    let events = collect_order_events_after_tasks(&client, &mut rx).await;
+    let request_count = *state.exchange_request_count.lock().await;
+    client.disconnect().await.unwrap();
+
+    let list_reason = "ORDER_LIST_DENIED: OL-LINKED".to_string();
+
+    let stop_reason = if slippage_bps.is_some() {
+        SLIPPAGE_PRICE_REASON.to_string()
+    } else {
+        format!("UNSUPPORTED_TIME_IN_FORCE: {stop_time_in_force}")
+    };
+
+    let mut expected = vec![("O-SL".to_string(), stop_reason)];
+    expected.extend(parent_id.map(|id| (id.to_string(), list_reason.clone())));
+    expected.push(("O-TP".to_string(), list_reason));
+    assert_eq!(denied_reasons(&events), expected);
+    assert_eq!(request_count, 0);
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_submit_order_list_linked_by_ids_only_denies_all() {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let (mut client, mut rx, cache) = create_test_execution_client(addr);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    client.start().unwrap();
+    client.connect().await.unwrap();
+
+    let orders = [
+        ("O-FIRST", "O-SECOND", TimeInForce::Fok),
+        ("O-SECOND", "O-FIRST", TimeInForce::Gtc),
+    ]
+    .map(|(order_id, linked_id, time_in_force)| {
+        OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(InstrumentId::from(HYPERLIQUID_TEST_INSTRUMENT))
+            .client_order_id(ClientOrderId::from(order_id))
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("0.0001"))
+            .price(Price::from("56730.0"))
+            .time_in_force(time_in_force)
+            .linked_order_ids(vec![ClientOrderId::from(linked_id)])
+            .build()
+    });
+
+    add_orders_to_cache(&cache, &orders);
+    client
+        .submit_order_list(make_submit_list_cmd("OL-IDS", &orders, None))
+        .unwrap();
+
+    let events = collect_order_events_after_tasks(&client, &mut rx).await;
+    let request_count = *state.exchange_request_count.lock().await;
+    client.disconnect().await.unwrap();
+
+    assert_eq!(
+        denied_reasons(&events),
+        [
+            (
+                "O-FIRST".to_string(),
+                "UNSUPPORTED_TIME_IN_FORCE: FOK".to_string()
+            ),
+            (
+                "O-SECOND".to_string(),
+                "ORDER_LIST_DENIED: OL-IDS".to_string()
+            ),
+        ]
+    );
+    assert_eq!(request_count, 0);
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_submit_unlinked_order_list_denies_only_failing_member() {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let (mut client, mut rx, cache) = create_test_execution_client(addr);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    client.start().unwrap();
+    client.connect().await.unwrap();
+
+    let orders = [
+        make_order_with_time_in_force(OrderType::Limit, OrderSide::Buy, TimeInForce::Gtd, true),
+        make_order_with_time_in_force(OrderType::Limit, OrderSide::Buy, TimeInForce::Gtc, false),
+    ];
+
+    add_orders_to_cache(&cache, &orders);
+    client
+        .submit_order_list(make_submit_list_cmd("OL-UNLINKED", &orders, None))
+        .unwrap();
+
+    let events = collect_order_events_after_tasks(&client, &mut rx).await;
+    let sent = sent_order_cloids(&state).await;
+    client.disconnect().await.unwrap();
+
+    assert_eq!(
+        denied_reasons(&events[..1]),
+        [(
+            orders[0].client_order_id().to_string(),
+            "UNSUPPORTED_TIME_IN_FORCE: GTD".to_string()
+        )]
+    );
+    assert!(matches!(
+        &events[1],
+        OrderEventAny::Submitted(event) if event.client_order_id == orders[1].client_order_id()
+    ));
+    assert_eq!(
+        sent,
+        [Cloid::from_client_order_id(orders[1].client_order_id()).to_hex()]
+    );
+}
+
+#[rstest]
+#[case::exceeds_u32(
+    json!(4_294_967_346_u64),
+    "Order conversion failed for modify: VALIDATION_FAILED: market_order_slippage_bps exceeds \
+     u32 range"
+)]
+#[case::non_positive(
+    json!(10_000),
+    "Order conversion failed for modify: VALIDATION_FAILED: derived limit price must be positive \
+     after slippage and rounding, was 0"
+)]
+#[tokio::test]
+async fn test_modify_invalid_slippage_override_emits_modify_denied(
+    #[case] value: Value,
+    #[case] reason: &str,
+) {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let (mut client, mut rx, cache) = create_test_execution_client(addr);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    client.start().unwrap();
+    client.connect().await.unwrap();
+
+    let order = make_order_with_time_in_force(
+        OrderType::StopMarket,
+        OrderSide::Sell,
+        TimeInForce::Gtc,
+        false,
+    );
+    add_orders_to_cache(&cache, std::slice::from_ref(&order));
+    let mut cmd = make_modify_cmd(&order, Some(VenueOrderId::from("700")));
+    cmd.price = None;
+    cmd.trigger_price = Some(Price::from("56900.0"));
+    cmd.params = Some(make_slippage_params(value));
+    client.modify_order(cmd).unwrap();
+
+    let events = collect_order_events_after_tasks(&client, &mut rx).await;
+    let request_count = *state.exchange_request_count.lock().await;
+    client.disconnect().await.unwrap();
+
+    let [OrderEventAny::ModifyDenied(denied)] = events.as_slice() else {
+        panic!("Expected one OrderModifyDenied, was {events:?}");
+    };
+
+    assert_eq!(denied.client_order_id, order.client_order_id());
+    assert_eq!(denied.reason, reason);
+    assert_eq!(request_count, 0);
+}
+
+#[rstest]
+#[case::default_slippage(None, "56516")]
+#[case::valid_override(Some(json!(300)), "55096")]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_modify_stop_market_slippage_payload(
+    #[case] value: Option<Value>,
+    #[case] expected_price: &str,
+) {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let (mut client, _rx, cache) = create_test_execution_client(addr);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    client.start().unwrap();
+    client.connect().await.unwrap();
+
+    let order = make_order_with_time_in_force(
+        OrderType::StopMarket,
+        OrderSide::Sell,
+        TimeInForce::Gtc,
+        false,
+    );
+    add_orders_to_cache(&cache, std::slice::from_ref(&order));
+    let mut cmd = make_modify_cmd(&order, Some(VenueOrderId::from("700")));
+    cmd.price = None;
+    cmd.trigger_price = Some(Price::from("56800.0"));
+    cmd.params = value.map(make_slippage_params);
+    client.modify_order(cmd).unwrap();
+
     wait_until_async(
         || async { client.pending_tasks_all_finished() },
         Duration::from_secs(5),
     )
     .await;
-
-    let events = std::iter::from_fn(|| rx.try_recv().ok())
-        .filter(|event| {
-            matches!(
-                event,
-                ExecutionEvent::Order(_) | ExecutionEvent::OrderSubmittedBatch(_)
-            )
-        })
-        .collect::<Vec<_>>();
-
+    let action = state.last_exchange_action.lock().await.clone().unwrap();
     let request_count = *state.exchange_request_count.lock().await;
     client.disconnect().await.unwrap();
 
-    assert_eq!(request_count, 0);
-
-    let [ExecutionEvent::Order(OrderEventAny::Denied(denied))] = events.as_slice() else {
-        panic!("Expected one OrderDenied, was {events:?}");
-    };
-
-    assert_eq!(denied.client_order_id, client_order_id);
-    assert_eq!(denied.reason, "UNSUPPORTED_TIME_IN_FORCE: FOK");
-}
-
-#[rstest]
-#[case::market(OrderType::Market)]
-#[case::stop_market(OrderType::StopMarket)]
-#[case::market_if_touched(OrderType::MarketIfTouched)]
-#[tokio::test]
-async fn test_raw_submit_fok_market_order_sends_no_request(#[case] order_type: OrderType) {
-    let state = TestServerState::default();
-    let addr = start_mock_server(state.clone()).await;
-    let signer = create_test_trade_signer(addr).await;
-
-    let mut ws_client = HyperliquidWebSocketClient::new(
-        Some(format!("ws://{addr}/ws")),
-        HyperliquidEnvironment::Mainnet,
-        None,
-        TransportBackend::default(),
-        None,
-    );
-
-    ws_client.connect().await.unwrap();
-    let order = make_fok_market_order(order_type);
-
-    let http_single = signer.submit_order_from_order_any(&order).await;
-    let http_list = signer.submit_orders(&[&order]).await;
-    let ws_single = ws_client
-        .submit_order(
-            &signer,
-            order.instrument_id(),
-            order.client_order_id(),
-            order.order_side(),
-            order.order_type(),
-            order.quantity(),
-            order.time_in_force(),
-            order.price(),
-            order.trigger_price(),
-            order.is_post_only(),
-            order.is_reduce_only(),
-        )
-        .await;
-    let ws_list = ws_client.submit_orders(&signer, &[&order]).await;
-    let converted = order_to_hyperliquid_request_with_asset(&order, 0, 1, true, 50);
-    let request_count = *state.exchange_request_count.lock().await;
-    ws_client.disconnect().await.unwrap();
-
-    assert_eq!(request_count, 0);
-    let reason = "bad request: UNSUPPORTED_TIME_IN_FORCE: FOK";
-    assert_eq!(http_single.unwrap_err().to_string(), reason);
-    assert_eq!(http_list.unwrap_err().to_string(), reason);
-    assert_eq!(ws_single.unwrap_err().to_string(), reason);
-    assert_eq!(ws_list.unwrap_err().to_string(), reason);
+    assert_eq!(request_count, 1);
+    assert_eq!(action["type"], "modify");
+    assert_eq!(action["oid"], 700);
     assert_eq!(
-        converted.unwrap_err().to_string(),
-        "UNSUPPORTED_TIME_IN_FORCE: FOK"
+        action["order"],
+        json!({
+            "a": 0,
+            "b": false,
+            "p": expected_price,
+            "s": "0.0002",
+            "r": false,
+            "t": {"trigger": {"isMarket": true, "triggerPx": "56800", "tpsl": "sl"}},
+            "c": Cloid::from_client_order_id(order.client_order_id()).to_hex(),
+        })
     );
 }
 
 #[rstest]
-#[case::market(OrderType::Market)]
-#[case::stop_market(OrderType::StopMarket)]
-#[case::market_if_touched(OrderType::MarketIfTouched)]
-#[tokio::test]
-async fn test_raw_replace_fok_market_order_sends_no_request(#[case] order_type: OrderType) {
+#[case::post_only_gtd(OrderType::Limit, TimeInForce::Gtd, true, None, json!({"limit": {"tif": "Alo"}}))]
+#[case::stop_limit_gtd(
+    OrderType::StopLimit,
+    TimeInForce::Gtd,
+    false,
+    None,
+    trigger_kind(false, "sl")
+)]
+#[case::post_only_stop_limit(
+    OrderType::StopLimit,
+    TimeInForce::Gtc,
+    true,
+    None,
+    trigger_kind(false, "sl")
+)]
+#[case::display_qty_limit(
+    OrderType::Limit,
+    TimeInForce::Gtc,
+    false,
+    Some("0.00005"),
+    json!({"limit": {"tif": "Gtc"}})
+)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_modify_working_order_with_unsupported_instructions_dispatches(
+    #[case] order_type: OrderType,
+    #[case] time_in_force: TimeInForce,
+    #[case] post_only: bool,
+    #[case] display_qty: Option<&str>,
+    #[case] kind: Value,
+) {
     let state = TestServerState::default();
     let addr = start_mock_server(state.clone()).await;
-    let signer = create_test_trade_signer(addr).await;
+    let (mut client, _rx, cache) = create_test_execution_client(addr);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    client.start().unwrap();
+    client.connect().await.unwrap();
 
-    let mut ws_client = HyperliquidWebSocketClient::new(
-        Some(format!("ws://{addr}/ws")),
-        HyperliquidEnvironment::Mainnet,
-        None,
-        TransportBackend::default(),
-        None,
-    );
+    let order = make_order_with_time_in_force(order_type, OrderSide::Buy, time_in_force, post_only);
+    let mut init = OrderInitialized::from(&order);
+    init.display_qty = display_qty.map(Quantity::from);
+    let order = OrderAny::try_from(init).unwrap();
+    add_orders_to_cache(&cache, std::slice::from_ref(&order));
+    client
+        .modify_order(make_modify_cmd(&order, Some(VenueOrderId::from("700"))))
+        .unwrap();
 
-    ws_client.connect().await.unwrap();
-
-    let order = make_fok_market_order(order_type);
-    let price = Price::from("57001.0");
-    let venue_order_id = Some(VenueOrderId::from("12345"));
-    let http_result = signer
-        .modify_order(
-            order.instrument_id(),
-            venue_order_id,
-            order.order_side(),
-            order.order_type(),
-            price,
-            order.quantity(),
-            order.trigger_price(),
-            order.is_reduce_only(),
-            order.is_post_only(),
-            order.time_in_force(),
-            None,
-        )
-        .await;
-    let ws_result = ws_client
-        .modify_order(
-            &signer,
-            order.instrument_id(),
-            venue_order_id,
-            order.order_side(),
-            order.order_type(),
-            price,
-            order.quantity(),
-            order.trigger_price(),
-            order.is_reduce_only(),
-            order.is_post_only(),
-            order.time_in_force(),
-            None,
-        )
-        .await;
+    wait_until_async(
+        || async { client.pending_tasks_all_finished() },
+        Duration::from_secs(5),
+    )
+    .await;
+    let action = state.last_exchange_action.lock().await.clone();
     let request_count = *state.exchange_request_count.lock().await;
-    ws_client.disconnect().await.unwrap();
+    client.disconnect().await.unwrap();
 
-    assert_eq!(request_count, 0);
-    let reason = "bad request: UNSUPPORTED_TIME_IN_FORCE: FOK";
-    assert_eq!(http_result.unwrap_err().to_string(), reason);
-    assert_eq!(ws_result.unwrap_err().to_string(), reason);
+    assert_eq!(request_count, 1);
+    assert_eq!(
+        action,
+        Some(json!({
+            "type": "modify",
+            "oid": 700,
+            "order": {
+                "a": 0,
+                "b": true,
+                "p": "56800",
+                "s": "0.0002",
+                "r": false,
+                "t": kind,
+                "c": Cloid::from_client_order_id(order.client_order_id()).to_hex(),
+            }
+        }))
+    );
 }
 
 #[rstest]
@@ -12200,7 +13813,7 @@ async fn test_submit_order_quote_quantity_converts_size_from_cached_quote(
 
     wait_until_async(
         || async { client.pending_tasks_all_finished() },
-        Duration::from_secs(5),
+        Duration::from_secs(15),
     )
     .await;
 
@@ -12216,7 +13829,7 @@ async fn test_submit_order_quote_quantity_converts_size_from_cached_quote(
 
     // Quote-quantity orders keep flowing through the untracked dispatch path:
     // venue fills arrive in base units, so no context may be registered.
-    let denied = drain_denied_events(&mut rx, Duration::from_millis(250)).await;
+    let denied = drain_denied_events(&client, &mut rx).await;
     assert!(denied.is_empty(), "unexpected denial: {denied:?}");
     assert!(
         client
@@ -12251,7 +13864,7 @@ async fn test_submit_order_quote_quantity_no_quote_emits_denied() {
 
     client.submit_order(make_submit_cmd(&order)).unwrap();
 
-    let events = drain_denied_events(&mut rx, Duration::from_millis(250)).await;
+    let events = drain_denied_events(&client, &mut rx).await;
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].0, order.client_order_id());
     assert_eq!(
@@ -12297,7 +13910,7 @@ async fn test_submit_order_quote_quantity_no_instrument_emits_denied() {
 
     client.submit_order(make_submit_cmd(&order)).unwrap();
 
-    let events = drain_denied_events(&mut rx, Duration::from_millis(250)).await;
+    let events = drain_denied_events(&client, &mut rx).await;
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].0, order.client_order_id());
     assert_eq!(
@@ -12367,13 +13980,14 @@ async fn test_submit_order_list_quote_quantity_converts_size_from_cached_quote()
         UUID4::new(),
         UnixNanos::default(),
         None, // correlation_id
+        None, // causation_id
     );
 
     client.submit_order_list(cmd).unwrap();
 
     wait_until_async(
         || async { client.pending_tasks_all_finished() },
-        Duration::from_secs(5),
+        Duration::from_secs(15),
     )
     .await;
 
@@ -12387,7 +14001,7 @@ async fn test_submit_order_list_quote_quantity_converts_size_from_cached_quote()
         .expect("size field on order action");
     assert_eq!(size, "0.00398");
 
-    let denied = drain_denied_events(&mut rx, Duration::from_millis(250)).await;
+    let denied = drain_denied_events(&client, &mut rx).await;
     assert!(denied.is_empty(), "unexpected denial: {denied:?}");
 
     client.disconnect().await.unwrap();
@@ -12429,7 +14043,7 @@ async fn test_submit_order_quote_quantity_zero_converted_size_emits_denied() {
 
     client.submit_order(make_submit_cmd(&order)).unwrap();
 
-    let events = drain_denied_events(&mut rx, Duration::from_millis(250)).await;
+    let events = drain_denied_events(&client, &mut rx).await;
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].0, order.client_order_id());
     assert_eq!(
@@ -12476,7 +14090,7 @@ async fn test_submit_order_quote_quantity_zero_price_quote_emits_denied() {
 
     client.submit_order(make_submit_cmd(&order)).unwrap();
 
-    let events = drain_denied_events(&mut rx, Duration::from_millis(250)).await;
+    let events = drain_denied_events(&client, &mut rx).await;
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].0, order.client_order_id());
     assert_eq!(
@@ -12511,12 +14125,7 @@ async fn test_modify_order_quote_quantity_emits_denied() {
         .modify_order(make_modify_cmd(&order, Some(VenueOrderId::from("12345"))))
         .unwrap();
 
-    let events = drain_command_refusals(
-        &mut rx,
-        OrderEventType::ModifyDenied,
-        Duration::from_millis(250),
-    )
-    .await;
+    let events = drain_command_refusals(&client, &mut rx, OrderEventType::ModifyDenied).await;
     assert_eq!(events.len(), 1, "expected one OrderModifyDenied");
     assert_eq!(events[0].0, order.client_order_id());
     assert_eq!(
@@ -12629,6 +14238,7 @@ fn open_limit_order_with_filled_qty(
         UUID4::new(),
         UnixNanos::default(),
         UnixNanos::default(),
+        None,
     );
     order = cache
         .borrow_mut()
@@ -12646,6 +14256,7 @@ fn open_limit_order_with_filled_qty(
         UnixNanos::default(),
         UnixNanos::default(),
         false,
+        None,
     );
     order = cache
         .borrow_mut()
@@ -12673,6 +14284,7 @@ fn open_limit_order_with_filled_qty(
             false,
             None,
             Some(Money::new(0.0, Currency::USD())),
+            None,
             None,
         );
         order = cache
@@ -12720,16 +14332,12 @@ async fn test_modify_order_qty_at_filled_emits_modify_denied() {
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
 
     client.modify_order(cmd).unwrap();
 
-    let events = drain_command_refusals(
-        &mut rx,
-        OrderEventType::ModifyDenied,
-        Duration::from_millis(250),
-    )
-    .await;
+    let events = drain_command_refusals(&client, &mut rx, OrderEventType::ModifyDenied).await;
     assert_eq!(events.len(), 1, "expected one OrderModifyDenied");
     assert_eq!(events[0].0, order.client_order_id());
     assert!(
@@ -12786,6 +14394,7 @@ async fn test_modify_order_subtracts_filled_from_target_total() {
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
     client.modify_order(cmd).unwrap();
 
@@ -12879,17 +14488,12 @@ async fn test_submit_order_list_per_order_inner_error_rejects_only_failing() {
         UUID4::new(),
         UnixNanos::default(),
         None, // correlation_id
+        None, // causation_id
     );
 
     client.submit_order_list(cmd).unwrap();
 
-    wait_until_async(
-        || async { client.pending_tasks_all_finished() },
-        Duration::from_secs(5),
-    )
-    .await;
-
-    let rejected = drain_rejected_events(&mut rx, Duration::from_millis(250)).await;
+    let rejected = drain_rejected_events(&client, &mut rx).await;
     assert_eq!(
         rejected.len(),
         1,
@@ -12960,16 +14564,12 @@ async fn test_submit_order_list_single_inner_error_rejects_entire_batch() {
         UUID4::new(),
         UnixNanos::default(),
         None,
+        None,
     );
 
     client.submit_order_list(cmd).unwrap();
-    wait_until_async(
-        || async { client.pending_tasks_all_finished() },
-        Duration::from_secs(5),
-    )
-    .await;
 
-    let rejected = drain_rejected_events(&mut rx, Duration::from_millis(250)).await;
+    let rejected = drain_rejected_events(&client, &mut rx).await;
     let rejected_ids = rejected
         .iter()
         .map(|(cid, _)| *cid)
@@ -13161,6 +14761,7 @@ fn add_normal_tpsl_bracket(
         UUID4::new(),
         UnixNanos::default(),
         None, // correlation_id
+        None, // causation_id
     );
 
     (cmd, cid_p, cid_tp, cid_sl)
@@ -13311,6 +14912,7 @@ async fn test_submit_order_list_market_parent_derives_price_from_quote() {
         UUID4::new(),
         UnixNanos::default(),
         None, // correlation_id
+        None, // causation_id
     );
 
     client.submit_order_list(cmd).unwrap();
@@ -13384,11 +14986,12 @@ async fn test_submit_order_list_market_no_quote_emits_denied() {
         UUID4::new(),
         UnixNanos::default(),
         None, // correlation_id
+        None, // causation_id
     );
 
     client.submit_order_list(cmd).unwrap();
 
-    let denied = drain_denied_events(&mut rx, Duration::from_millis(250)).await;
+    let denied = drain_denied_events(&client, &mut rx).await;
     assert_eq!(denied.len(), 1);
     assert_eq!(denied[0].0, cid);
     assert_eq!(
@@ -13538,11 +15141,12 @@ async fn test_submit_order_list_market_bracket_no_quote_denies_children() {
         UUID4::new(),
         UnixNanos::default(),
         None, // correlation_id
+        None, // causation_id
     );
 
     client.submit_order_list(cmd).unwrap();
 
-    let denied = drain_denied_events(&mut rx, Duration::from_millis(250)).await;
+    let denied = drain_denied_events(&client, &mut rx).await;
     assert_eq!(denied.len(), 3);
     assert_eq!(denied[0].0, cid_p);
     assert_eq!(
@@ -13563,6 +15167,1941 @@ async fn test_submit_order_list_market_bracket_no_quote_denies_children() {
     assert!(client.ws_dispatch_state().lookup_context(&cid_sl).is_none());
 
     client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::quote_size(false, 25, None, Some("108900"), "891.6", true)]
+#[case::same_client(false, 25, None, Some("108900"), "891.6", false)]
+#[case::take_profit_at_venue(false, 10_000, None, None, "891.6", false)]
+#[case::protected_stop(true, 25, Some("888.8"), Some("109725"), "888.8", false)]
+#[case::cached_orders(true, 25, None, Some("109725"), "898.4", false)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_connect_restores_held_trigger_market_prices(
+    #[case] restart: bool,
+    #[case] market_order_slippage_bps: u32,
+    #[case] protection_price: Option<&str>,
+    #[case] take_profit_price: Option<&str>,
+    #[case] stop_loss_price: &str,
+    #[case] quote_size: bool,
+) {
+    let _capture_guard = capture_execution_warnings().await;
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+
+    let config = HyperliquidExecutionClientConfig {
+        market_order_slippage_bps,
+        ..create_test_exec_config(addr)
+    };
+
+    let (mut client, mut rx, cache) = create_test_execution_client_from_config(config);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    add_test_perp_instrument_to_cache(&cache);
+    client.start().unwrap();
+
+    if !restart {
+        client.connect().await.unwrap();
+    }
+
+    let mut factory = OrderFactory::new(
+        TraderId::from("TESTER-001"),
+        StrategyId::from("S-001"),
+        None,
+        None,
+        Rc::new(RefCell::new(VirtualClock::new())),
+        false,
+        true,
+    );
+
+    let mut orders = factory
+        .bracket()
+        .instrument_id(InstrumentId::from(HYPERLIQUID_TEST_INSTRUMENT))
+        .order_side(OrderSide::Buy)
+        .quantity(Quantity::from("0.0001"))
+        .entry_client_order_id(ClientOrderId::from("O-HELD-P"))
+        .entry_order_type(OrderType::Limit)
+        .entry_price(Price::from("100000.0"))
+        .tp_client_order_id(ClientOrderId::from("O-HELD-PRICE-TP"))
+        .tp_order_type(OrderType::MarketIfTouched)
+        .tp_trigger_price(Price::from("110000.0"))
+        .tp_post_only(false)
+        .sl_client_order_id(ClientOrderId::from("O-HELD-PRICE-SL"))
+        .sl_trigger_price(Price::from("900.7"))
+        .call();
+
+    if let Some(price) = protection_price {
+        let OrderAny::StopMarket(stop) = &mut orders[1] else {
+            panic!("Expected a stop-market exit");
+        };
+
+        stop.protection_price = Some(Price::from(price));
+    }
+
+    if quote_size {
+        add_test_quote_to_cache(&cache, "100000.0", "100001.0");
+        let mut stop = orders[1].init_event().clone();
+        stop.quantity = Quantity::from("10");
+        stop.quote_quantity = true;
+        orders[1] = OrderAny::from_events(vec![OrderEventAny::Initialized(stop)]).unwrap();
+    }
+
+    let list_id = orders[0].order_list_id().unwrap();
+    let params = make_slippage_params(json!(100));
+    let cmd = make_submit_list_cmd(list_id.as_str(), &orders, Some(params));
+    add_orders_to_cache(&cache, &orders);
+    cache
+        .borrow_mut()
+        .add_order_list(cmd.order_list.clone())
+        .unwrap();
+
+    if !restart {
+        client.submit_order_list(cmd).unwrap();
+        let events = collect_order_events_after_tasks(&client, &mut rx).await;
+        assert_eq!(
+            sent_order_cloids(&state).await,
+            [held_bracket_cloid("P")],
+            "{events:?}"
+        );
+        client.disconnect().await.unwrap();
+    }
+
+    accept_order_in_cache(&cache, orders[0].clone(), VenueOrderId::from("12345"));
+
+    if take_profit_price.is_none() {
+        add_held_child_status(&state, "PRICE-TP", "open").await;
+    } else if !restart {
+        client.connect().await.unwrap();
+        client.disconnect().await.unwrap();
+    }
+
+    if quote_size {
+        state.pause_next_order_status.store(true, Ordering::Release);
+
+        let change_quote = async {
+            tokio::time::timeout(Duration::from_secs(5), state.info_started.notified())
+                .await
+                .unwrap();
+            add_test_quote_to_cache(&cache, "0.0", "100001.0");
+            state.info_release.notify_one();
+        };
+
+        let (connected, ()) = tokio::join!(client.connect(), change_quote);
+        connected.unwrap();
+    } else {
+        client.connect().await.unwrap();
+    }
+
+    let before_fill = *state.exchange_request_count.lock().await;
+    let submitted = drain_submitted_ids(&mut rx);
+    let warnings = EXECUTION_WARNINGS.0.lock().clone();
+    *state.last_exchange_action.lock().await = None;
+
+    send_held_order_fill(&state, "P", 12345, "0.0001");
+    wait_until_async(
+        || async { state.last_exchange_action.lock().await.is_some() },
+        Duration::from_secs(5),
+    )
+    .await;
+    client.disconnect().await.unwrap();
+
+    let action = state.last_exchange_action.lock().await.clone().unwrap();
+    let exits = action["orders"].as_array().unwrap();
+    let stop = exits.last().unwrap();
+    assert_eq!(before_fill, usize::from(!restart));
+    assert_eq!(*state.exchange_request_count.lock().await, before_fill + 1);
+    assert_eq!(stop["c"], held_bracket_cloid("PRICE-SL"));
+    assert_eq!(stop["p"], stop_loss_price);
+    assert_eq!(stop["s"], "0.0001");
+
+    if let Some(price) = take_profit_price {
+        assert!(submitted.is_empty());
+        assert_eq!(exits.len(), 2);
+        assert_eq!(exits[0]["c"], held_bracket_cloid("PRICE-TP"));
+        assert_eq!(exits[0]["p"], price);
+    } else {
+        assert_eq!(submitted, [ClientOrderId::from("O-HELD-PRICE-TP")]);
+        assert_eq!(exits.len(), 1);
+    }
+
+    for child in ["TP", "SL"] {
+        let message = format!(
+            "Restoring bracket child O-HELD-PRICE-{child} with configured slippage of \
+             {market_order_slippage_bps} bps, no matching staged price"
+        );
+        let expect_fallback = restart && (child == "TP" || protection_price.is_none());
+        assert_eq!(warnings.contains(&message), expect_fallback, "{warnings:?}");
+    }
+}
+
+#[rstest]
+#[case::filled_entry_none_at_venue(true, &[], &["TP", "SL"])]
+#[case::filled_entry_stop_at_venue(true, &["SL"], &["TP"])]
+#[case::filled_entry_both_at_venue(true, &["TP", "SL"], &[])]
+#[case::open_entry_both_at_venue(false, &["TP", "SL"], &[])]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_connect_sends_only_held_children_unknown_to_venue(
+    #[case] parent_filled: bool,
+    #[case] at_venue: &[&str],
+    #[case] expected_sent: &[&str],
+) {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let (mut client, mut rx, cache) = create_test_execution_client(addr);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    add_test_perp_instrument_to_cache(&cache);
+
+    let parent_status = if parent_filled {
+        OrderStatus::Filled
+    } else {
+        OrderStatus::Accepted
+    };
+
+    add_held_bracket_to_cache(&cache, "HYPERLIQUID-001", parent_status);
+    client.start().unwrap();
+
+    for child in at_venue {
+        add_held_child_status(&state, child, "open").await;
+    }
+
+    client.connect().await.unwrap();
+
+    if !parent_filled {
+        send_held_order_fill(&state, "P", 900, "0.0001");
+    }
+
+    let mut submitted = AHashSet::new();
+    let mut parent_fill_seen = parent_filled;
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while submitted.len() < 2 || !parent_fill_seen {
+            match rx.recv().await.unwrap() {
+                ExecutionEvent::Order(OrderEventAny::Submitted(event)) => {
+                    assert!(submitted.insert(event.client_order_id));
+                }
+                ExecutionEvent::Order(OrderEventAny::Filled(_)) => parent_fill_seen = true,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    if !expected_sent.is_empty() {
+        wait_until_async(
+            || async { state.last_exchange_action.lock().await.is_some() },
+            Duration::from_secs(5),
+        )
+        .await;
+    }
+
+    let sent = sent_order_cloids(&state).await;
+
+    let marker = make_limit_order("O-HELD-MARKER");
+    let marker_cloid = held_bracket_cloid("MARKER");
+    cache
+        .borrow_mut()
+        .add_order(marker.clone(), None, None, false)
+        .unwrap();
+    client.submit_order(make_submit_cmd(&marker)).unwrap();
+    wait_until_async(
+        || async { sent_order_cloids(&state).await == [marker_cloid.as_str()] },
+        Duration::from_secs(5),
+    )
+    .await;
+    let request_count = *state.exchange_request_count.lock().await;
+
+    // Disconnect drains the session tasks, so an unexpected child batch emits its events by now
+    client.disconnect().await.unwrap();
+    let late_submitted_ids = drain_submitted_ids(&mut rx);
+
+    let expected = expected_sent
+        .iter()
+        .map(|child| held_bracket_cloid(child))
+        .collect::<Vec<_>>();
+    assert_eq!(sent, expected);
+    assert_eq!(request_count, usize::from(!expected.is_empty()) + 1);
+    assert_eq!(late_submitted_ids, [ClientOrderId::from("O-HELD-MARKER")]);
+    assert_eq!(
+        submitted,
+        AHashSet::from([
+            ClientOrderId::from("O-HELD-TP"),
+            ClientOrderId::from("O-HELD-SL"),
+        ])
+    );
+}
+
+#[rstest]
+#[case::expiring_stop(TimeInForce::Gtd, false, None, 50, "UNSUPPORTED_TIME_IN_FORCE: GTD")]
+#[case::unpriced_stop(TimeInForce::Gtc, false, None, 10_000, SLIPPAGE_PRICE_REASON)]
+#[case::post_only_stop_limit(TimeInForce::Gtc, true, None, 50, "UNSUPPORTED_POST_ONLY")]
+#[case::display_qty_stop_limit(
+    TimeInForce::Gtc,
+    false,
+    Some(Quantity::from("0.00005")),
+    50,
+    UNSUPPORTED_DISPLAY_QTY_REASON
+)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_connect_restores_bracket_with_unsupported_stop(
+    #[case] stop_loss_time_in_force: TimeInForce,
+    #[case] stop_loss_post_only: bool,
+    #[case] stop_loss_display_qty: Option<Quantity>,
+    #[case] market_order_slippage_bps: u32,
+    #[case] stop_reason: &str,
+    #[values(false, true)] at_venue: bool,
+) {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+
+    let config = HyperliquidExecutionClientConfig {
+        market_order_slippage_bps,
+        ..create_test_exec_config(addr)
+    };
+
+    let (mut client, mut rx, cache) = create_test_execution_client_from_config(config);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    add_test_perp_instrument_to_cache(&cache);
+
+    let bracket = HeldBracket {
+        stop_loss_time_in_force,
+        stop_loss_post_only,
+        stop_loss_display_qty,
+        ..Default::default()
+    };
+
+    add_bracket_to_cache(&cache, &bracket);
+
+    if at_venue {
+        add_held_child_status(&state, "SL", "open").await;
+    }
+
+    client.start().unwrap();
+    client.connect().await.unwrap();
+
+    wait_until_async(
+        || async { state.last_exchange_action.lock().await.is_some() },
+        Duration::from_secs(5),
+    )
+    .await;
+    let sent = sent_order_cloids(&state).await;
+    let stop_loss_id = ClientOrderId::from("O-HELD-SL");
+    let is_stop_tracked = client
+        .ws_dispatch_state()
+        .lookup_context(&stop_loss_id)
+        .is_some();
+
+    client.disconnect().await.unwrap();
+    let request_count = *state.exchange_request_count.lock().await;
+    let events = drain_order_events(&mut rx);
+    for event in &events {
+        cache.borrow_mut().update_order(event).unwrap();
+    }
+
+    let take_profit_id = ClientOrderId::from("O-HELD-TP");
+    let statuses =
+        [take_profit_id, stop_loss_id].map(|id| cache.borrow().order(&id).unwrap().status());
+
+    let (expected_reasons, expected_stop_status) = if at_venue {
+        (Vec::new(), OrderStatus::Submitted)
+    } else {
+        (
+            vec![(stop_loss_id.to_string(), stop_reason.to_string())],
+            OrderStatus::Denied,
+        )
+    };
+
+    let denied = events
+        .iter()
+        .filter(|event| matches!(event, OrderEventAny::Denied(_)))
+        .cloned()
+        .collect::<Vec<_>>();
+
+    assert_eq!(sent, [held_bracket_cloid("TP")]);
+    assert_eq!(request_count, 1);
+    assert_eq!(denied_reasons(&denied), expected_reasons);
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert_eq!(statuses, [OrderStatus::Submitted, expected_stop_status]);
+    assert_eq!(is_stop_tracked, at_venue);
+}
+
+#[rstest]
+#[case::entry_fills(true)]
+#[case::stop_canceled(false)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_restored_unsupported_stop_with_resting_entry(#[case] entry_fills: bool) {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let (mut client, mut rx, cache) = create_test_execution_client(addr);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    add_test_perp_instrument_to_cache(&cache);
+
+    let bracket = HeldBracket {
+        parent_status: OrderStatus::Accepted,
+        stop_loss_time_in_force: TimeInForce::Gtd,
+        ..Default::default()
+    };
+
+    add_bracket_to_cache(&cache, &bracket);
+    client.start().unwrap();
+    client.connect().await.unwrap();
+    let events_on_connect = drain_order_events(&mut rx);
+    let stop_loss_id = ClientOrderId::from("O-HELD-SL");
+
+    if entry_fills {
+        send_held_order_fill(&state, "P", 777, "0.0001");
+        wait_until_async(
+            || async { state.last_exchange_action.lock().await.is_some() },
+            Duration::from_secs(5),
+        )
+        .await;
+    } else {
+        client
+            .cancel_order(CancelOrder::new(
+                TraderId::from("TESTER-001"),
+                Some(*HYPERLIQUID_CLIENT_ID),
+                StrategyId::from("S-001"),
+                InstrumentId::from(HYPERLIQUID_TEST_INSTRUMENT),
+                stop_loss_id,
+                None,
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+                None, // correlation_id
+                None, // causation_id
+            ))
+            .unwrap();
+    }
+
+    client.disconnect().await.unwrap();
+    let request_count = *state.exchange_request_count.lock().await;
+    let events = drain_order_events(&mut rx)
+        .into_iter()
+        .filter(|event| event.client_order_id() != ClientOrderId::from("O-HELD-P"))
+        .collect::<Vec<_>>();
+
+    assert!(events_on_connect.is_empty(), "{events_on_connect:?}");
+    assert_eq!(request_count, usize::from(entry_fills));
+
+    if entry_fills {
+        assert_eq!(sent_order_cloids(&state).await, [held_bracket_cloid("TP")]);
+        assert_eq!(
+            denied_reasons(&events[..1]),
+            [(
+                stop_loss_id.to_string(),
+                "UNSUPPORTED_TIME_IN_FORCE: GTD".to_string()
+            )]
+        );
+        assert!(
+            matches!(
+                &events[1..],
+                [OrderEventAny::Submitted(submitted)]
+                    if submitted.client_order_id == ClientOrderId::from("O-HELD-TP")
+            ),
+            "{events:?}"
+        );
+    } else {
+        assert!(
+            matches!(
+                events.as_slice(),
+                [OrderEventAny::Canceled(canceled)] if canceled.client_order_id == stop_loss_id
+            ),
+            "{events:?}"
+        );
+    }
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_connect_cancels_unsupported_stop_when_sibling_closed_at_venue() {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let (mut client, mut rx, cache) = create_test_execution_client(addr);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    add_test_perp_instrument_to_cache(&cache);
+
+    let bracket = HeldBracket {
+        stop_loss_time_in_force: TimeInForce::Gtd,
+        ..Default::default()
+    };
+
+    add_bracket_to_cache(&cache, &bracket);
+    add_held_child_status(&state, "TP", "filled").await;
+    client.start().unwrap();
+
+    client.connect().await.unwrap();
+    client.disconnect().await.unwrap();
+
+    let events = drain_order_events(&mut rx);
+    assert!(
+        matches!(
+            events.as_slice(),
+            [
+                OrderEventAny::Submitted(submitted),
+                OrderEventAny::Canceled(canceled),
+            ] if submitted.client_order_id == ClientOrderId::from("O-HELD-TP")
+                && canceled.client_order_id == ClientOrderId::from("O-HELD-SL")
+        ),
+        "{events:?}"
+    );
+    assert_eq!(*state.exchange_request_count.lock().await, 0);
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_connect_retries_held_children_after_failed_venue_lookup() {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let (mut client, mut rx, cache) = create_test_execution_client(addr);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    add_test_perp_instrument_to_cache(&cache);
+    add_held_bracket_to_cache(&cache, "HYPERLIQUID-001", OrderStatus::Filled);
+    client.start().unwrap();
+
+    // The adapter looks up the take-profit first, so the failure follows a known child
+    add_held_child_status(&state, "TP", "open").await;
+    let stop_loss_cloid = held_bracket_cloid("SL");
+    state
+        .order_status_cloid_responses
+        .lock()
+        .await
+        .insert(stop_loss_cloid.clone(), json!({"status": "invalid"}));
+
+    let error = client.connect().await.unwrap_err();
+    let sent_after_failure = *state.exchange_request_count.lock().await;
+    let events_after_failure = drain_order_events(&mut rx);
+    state
+        .order_status_cloid_responses
+        .lock()
+        .await
+        .remove(&stop_loss_cloid);
+    client.connect().await.unwrap();
+    wait_until_async(
+        || async { state.last_exchange_action.lock().await.is_some() },
+        Duration::from_secs(5),
+    )
+    .await;
+    client.disconnect().await.unwrap();
+
+    let submitted_ids = drain_order_events(&mut rx)
+        .iter()
+        .map(|event| match event {
+            OrderEventAny::Submitted(event) => event.client_order_id,
+            event => panic!("Expected only submitted events, found {event:?}"),
+        })
+        .collect::<Vec<_>>();
+
+    assert_eq!(
+        error.to_string(),
+        "failed to check bracket order O-HELD-SL at the venue"
+    );
+    assert_eq!(sent_after_failure, 0);
+    assert!(events_after_failure.is_empty());
+    assert_eq!(
+        submitted_ids,
+        [
+            ClientOrderId::from("O-HELD-TP"),
+            ClientOrderId::from("O-HELD-SL"),
+        ]
+    );
+    assert_eq!(sent_order_cloids(&state).await, [stop_loss_cloid]);
+    assert_eq!(*state.exchange_request_count.lock().await, 1);
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_connect_sends_held_children_after_failed_stream_setup() {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let (mut client, _rx, cache) = create_test_execution_client(addr);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    add_test_perp_instrument_to_cache(&cache);
+    add_held_bracket_to_cache(&cache, "HYPERLIQUID-001", OrderStatus::Filled);
+    client.start().unwrap();
+
+    state.reject_ws_connections.store(true, Ordering::Relaxed);
+    client.connect().await.unwrap_err();
+    let sent_after_failure = *state.exchange_request_count.lock().await;
+    state.reject_ws_connections.store(false, Ordering::Relaxed);
+    client.connect().await.unwrap();
+    wait_until_async(
+        || async { state.last_exchange_action.lock().await.is_some() },
+        Duration::from_secs(5),
+    )
+    .await;
+    client.disconnect().await.unwrap();
+
+    assert_eq!(sent_after_failure, 0);
+    assert_eq!(
+        sent_order_cloids(&state).await,
+        [held_bracket_cloid("TP"), held_bracket_cloid("SL")]
+    );
+    assert_eq!(*state.exchange_request_count.lock().await, 1);
+}
+
+#[rstest]
+#[case::accepted_then_filled(OrderStatus::Accepted, "0", &["TP", "SL"])]
+#[case::submitted_then_filled(OrderStatus::Submitted, "0", &["TP", "SL"])]
+#[case::accepted_resting(OrderStatus::Accepted, "0.0001", &[])]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_connect_sends_held_children_when_entry_filled_offline(
+    #[case] cached_status: OrderStatus,
+    #[case] remaining_size: &str,
+    #[case] expected_sent: &[&str],
+) {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let (mut client, mut rx, cache) = create_test_execution_client(addr);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    add_test_perp_instrument_to_cache(&cache);
+    add_held_bracket_to_cache(&cache, "HYPERLIQUID-001", cached_status);
+    let filled = remaining_size == "0";
+    let cloid = held_bracket_cloid("P");
+    let mut entry = historical_order("BTC", 900);
+    entry["order"]["cloid"] = json!(cloid);
+    entry["order"]["origSz"] = json!("0.0001");
+    entry["order"]["sz"] = json!(remaining_size);
+    entry["status"] = json!(if filled { "filled" } else { "open" });
+    state
+        .order_status_cloid_responses
+        .lock()
+        .await
+        .insert(cloid, json!({"status": "order", "order": entry}));
+    client.start().unwrap();
+
+    client.connect().await.unwrap();
+
+    if filled {
+        wait_until_async(
+            || async { state.last_exchange_action.lock().await.is_some() },
+            Duration::from_secs(5),
+        )
+        .await;
+    }
+
+    let sent = sent_order_cloids(&state).await;
+
+    let marker = make_limit_order("O-HELD-MARKER");
+    cache
+        .borrow_mut()
+        .add_order(marker.clone(), None, None, false)
+        .unwrap();
+    client.submit_order(make_submit_cmd(&marker)).unwrap();
+    wait_until_async(
+        || async { sent_order_cloids(&state).await == [held_bracket_cloid("MARKER")] },
+        Duration::from_secs(5),
+    )
+    .await;
+    let request_count = *state.exchange_request_count.lock().await;
+
+    // Disconnect drains the session tasks, so an unexpected child batch emits its events by now
+    client.disconnect().await.unwrap();
+    let submitted_ids = drain_submitted_ids(&mut rx);
+
+    let expected = expected_sent
+        .iter()
+        .map(|child| held_bracket_cloid(child))
+        .collect::<Vec<_>>();
+    assert_eq!(sent, expected);
+    assert_eq!(request_count, usize::from(filled) + 1);
+    let expected_submitted = expected_sent
+        .iter()
+        .chain(&["MARKER"])
+        .map(|child| ClientOrderId::from(format!("O-HELD-{child}")))
+        .collect::<Vec<_>>();
+    assert_eq!(submitted_ids, expected_submitted);
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_restored_venue_child_resizes_when_sent_sibling_partially_fills() {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let (mut client, _rx, cache) = create_test_execution_client(addr);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    add_test_perp_instrument_to_cache(&cache);
+    add_held_bracket_to_cache(&cache, "HYPERLIQUID-001", OrderStatus::Filled);
+    add_held_child_status(&state, "SL", "open").await;
+    client.start().unwrap();
+    client.connect().await.unwrap();
+    wait_until_async(
+        || async { state.last_exchange_action.lock().await.is_some() },
+        Duration::from_secs(5),
+    )
+    .await;
+
+    send_held_order_fill(&state, "TP", 777, "0.00005");
+    wait_until_async(
+        || async { *state.exchange_request_count.lock().await == 2 },
+        Duration::from_secs(5),
+    )
+    .await;
+    client.disconnect().await.unwrap();
+
+    let action = state.last_exchange_action.lock().await.clone().unwrap();
+    assert_eq!(action["type"], "modify");
+    assert_eq!(action["oid"], held_bracket_cloid("SL"));
+    assert_eq!(action["order"]["s"], "0.00005");
+}
+
+#[rstest]
+#[case::already_at_venue(true)]
+#[case::sent_on_connect(false)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_startup_mass_status_matches_restored_children(#[case] already_at_venue: bool) {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let (mut client, mut rx, cache) = create_test_execution_client(addr);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    add_test_perp_instrument_to_cache(&cache);
+    add_held_bracket_to_cache(&cache, "HYPERLIQUID-001", OrderStatus::Filled);
+
+    if already_at_venue {
+        add_held_child_status(&state, "TP", "open").await;
+    }
+
+    client.start().unwrap();
+    client.connect().await.unwrap();
+    wait_until_async(
+        || async { state.last_exchange_action.lock().await.is_some() },
+        Duration::from_secs(5),
+    )
+    .await;
+
+    *state.frontend_open_orders_response.lock().await =
+        Some(json!([held_take_profit_open_order(901)]));
+    let mass = client.generate_mass_status(None).await.unwrap().unwrap();
+    client.disconnect().await.unwrap();
+
+    for event in drain_order_events(&mut rx) {
+        cache.borrow_mut().update_order(&event).unwrap();
+    }
+
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
+    let mut engine = ExecutionEngine::new(clock.clone(), cache.clone(), None);
+    engine.register_client(Box::new(client)).unwrap();
+    let engine = RefCell::new(engine);
+    let mut manager =
+        ExecutionManager::new(clock, cache.clone(), ExecutionManagerConfig::default()).unwrap();
+    let result = manager.reconcile_execution_mass_status(&mass, &engine);
+
+    let take_profit_id = ClientOrderId::from("O-HELD-TP");
+    let venue_order_id = VenueOrderId::from("901");
+    assert_eq!(
+        mass.order_reports()[&venue_order_id].client_order_id,
+        Some(take_profit_id)
+    );
+    assert!(result.external_orders.is_empty());
+    let cache = cache.borrow();
+    let take_profit = cache.order(&take_profit_id).unwrap();
+    assert_eq!(take_profit.status(), OrderStatus::Accepted);
+    assert_eq!(take_profit.venue_order_id(), Some(venue_order_id));
+    assert_eq!(cache.orders_total_count(None, None, None, None, None), 3);
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_startup_mass_status_matches_child_closed_during_collection() {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let (mut client, mut rx, cache) = create_test_execution_client(addr);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    add_test_perp_instrument_to_cache(&cache);
+    add_held_bracket_to_cache(&cache, "HYPERLIQUID-001", OrderStatus::Filled);
+    add_held_child_status(&state, "TP", "open").await;
+    client.start().unwrap();
+    client.connect().await.unwrap();
+
+    // The stream closes the child mid-collection, while the venue snapshot still reports it as open
+    let open_order = held_take_profit_open_order(901);
+    let update = json!({
+        "order": open_order,
+        "status": "canceled",
+        "statusTimestamp": 1_700_000_000_002_u64,
+    });
+    *state.frontend_open_orders_response.lock().await =
+        Some(json!([open_order, held_take_profit_open_order(902)]));
+    let take_profit_id = ClientOrderId::from("O-HELD-TP");
+    state.pause_next_info.store(true, Ordering::Release);
+
+    let close_child = async {
+        state.info_started.notified().await;
+        state
+            .stream_frames
+            .send(order_updates_frame(&[update]))
+            .unwrap();
+        recv_order_events_until(
+            &mut rx,
+            |event| matches!(event, OrderEventAny::Canceled(event) if event.client_order_id == take_profit_id),
+        )
+        .await;
+        state.info_release.notify_one();
+    };
+
+    let (mass, ()) = tokio::join!(client.generate_mass_status(None), close_child);
+    let mass = mass.unwrap().unwrap();
+    client.disconnect().await.unwrap();
+
+    let reports = mass.order_reports();
+    assert_eq!(
+        reports[&VenueOrderId::from("901")].client_order_id,
+        Some(take_profit_id)
+    );
+    assert_eq!(
+        reports[&VenueOrderId::from("902")].client_order_id,
+        Some(ClientOrderId::from(held_bracket_cloid("TP")))
+    );
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_startup_mass_status_matches_child_sent_during_collection() {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let (mut client, _rx, cache) = create_test_execution_client(addr);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    add_test_perp_instrument_to_cache(&cache);
+    add_held_bracket_to_cache(&cache, "HYPERLIQUID-001", OrderStatus::Accepted);
+    client.start().unwrap();
+    client.connect().await.unwrap();
+
+    *state.frontend_open_orders_response.lock().await =
+        Some(json!([held_take_profit_open_order(901)]));
+    state.pause_next_info.store(true, Ordering::Release);
+
+    let fill_entry = async {
+        state.info_started.notified().await;
+        send_held_order_fill(&state, "P", 900, "0.0001");
+        wait_until_async(
+            || async { state.last_exchange_action.lock().await.is_some() },
+            Duration::from_secs(5),
+        )
+        .await;
+        state.info_release.notify_one();
+    };
+
+    let (mass, ()) = tokio::join!(client.generate_mass_status(None), fill_entry);
+    let mass = mass.unwrap().unwrap();
+    client.disconnect().await.unwrap();
+
+    assert_eq!(
+        mass.order_reports()[&VenueOrderId::from("901")].client_order_id,
+        Some(ClientOrderId::from("O-HELD-TP"))
+    );
+}
+
+#[rstest]
+#[case::canceled_after_connect(OrderStatus::Filled, false)]
+#[case::filled_after_entry_fill(OrderStatus::Accepted, true)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_startup_mass_status_matches_child_sent_and_closed_during_collection(
+    #[case] entry_status: OrderStatus,
+    #[case] child_filled: bool,
+) {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let (mut client, mut rx, cache) = create_test_execution_client(addr);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    add_test_perp_instrument_to_cache(&cache);
+    add_held_bracket_to_cache(&cache, "HYPERLIQUID-001", entry_status);
+    client.start().unwrap();
+    client.connect().await.unwrap();
+
+    let open_order = held_take_profit_open_order(901);
+    let canceled = json!({
+        "order": open_order,
+        "status": "canceled",
+        "statusTimestamp": 1_700_000_000_002_u64,
+    });
+    *state.frontend_open_orders_response.lock().await = Some(json!([open_order]));
+    let take_profit_id = ClientOrderId::from("O-HELD-TP");
+    state.pause_next_info.store(true, Ordering::Release);
+
+    let close_child = async {
+        state.info_started.notified().await;
+
+        if entry_status == OrderStatus::Accepted {
+            send_held_order_fill(&state, "P", 900, "0.0001");
+        }
+
+        wait_until_async(
+            || async { state.last_exchange_action.lock().await.is_some() },
+            Duration::from_secs(5),
+        )
+        .await;
+
+        if child_filled {
+            send_held_order_fill(&state, "TP", 901, "0.0001");
+        } else {
+            state
+                .stream_frames
+                .send(order_updates_frame(&[canceled]))
+                .unwrap();
+        }
+
+        recv_order_events_until(&mut rx, |event| {
+            event.client_order_id() == take_profit_id
+                && matches!(event, OrderEventAny::Filled(_) | OrderEventAny::Canceled(_))
+        })
+        .await;
+
+        state.info_release.notify_one();
+    };
+
+    let (mass, ()) = tokio::join!(client.generate_mass_status(None), close_child);
+    let mass = mass.unwrap().unwrap();
+    client.disconnect().await.unwrap();
+
+    assert_eq!(
+        mass.order_reports()[&VenueOrderId::from("901")].client_order_id,
+        Some(take_profit_id)
+    );
+}
+
+#[rstest]
+#[case::own_client(Some("HYPERLIQUID"), "HYPERLIQUID-001", "O-HELD-P")]
+#[case::own_account_without_client(None, "HYPERLIQUID-001", "O-HELD-P")]
+#[case::another_client(Some("HYPERLIQUID-B"), "HYPERLIQUID-001", &held_bracket_cloid("P"))]
+#[case::another_account_without_client(None, "HYPERLIQUID-002", &held_bracket_cloid("P"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_startup_mass_status_matches_only_orders_of_own_client(
+    #[case] client_id: Option<&str>,
+    #[case] account_id: &str,
+    #[case] expected: &str,
+) {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let (mut client, _rx, cache) = create_test_execution_client(addr);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    add_test_perp_instrument_to_cache(&cache);
+
+    let bracket = HeldBracket {
+        account_id,
+        client_id,
+        parent_status: OrderStatus::Submitted,
+        ..Default::default()
+    };
+
+    add_bracket_to_cache(&cache, &bracket);
+    client.start().unwrap();
+    client.connect().await.unwrap();
+
+    let mut open_order = historical_order("BTC", 900)["order"].take();
+    open_order["cloid"] = json!(held_bracket_cloid("P"));
+    *state.frontend_open_orders_response.lock().await = Some(json!([open_order]));
+    let mass = client.generate_mass_status(None).await.unwrap().unwrap();
+    client.disconnect().await.unwrap();
+
+    assert_eq!(
+        mass.order_reports()[&VenueOrderId::from("900")].client_order_id,
+        Some(ClientOrderId::from(expected))
+    );
+}
+
+#[rstest]
+#[case::known_first([901, 902])]
+#[case::known_last([902, 901])]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_startup_mass_status_matches_only_known_order_for_repeated_cloid(
+    #[case] open_oids: [u64; 2],
+) {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let (mut client, _rx, cache) = create_test_execution_client(addr);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    add_test_perp_instrument_to_cache(&cache);
+    add_held_bracket_to_cache(&cache, "HYPERLIQUID-001", OrderStatus::Filled);
+    add_held_child_status(&state, "TP", "open").await;
+    client.start().unwrap();
+    client.connect().await.unwrap();
+    *state.frontend_open_orders_response.lock().await =
+        Some(json!(open_oids.map(held_take_profit_open_order)));
+    *state.user_fills_response.lock().await = Some(json!(open_oids.map(|oid| {
+        let mut fill = user_fill("BTC", oid);
+        fill["side"] = json!("A");
+        fill["sz"] = json!("0.00001");
+        fill["cloid"] = json!(held_bracket_cloid("TP"));
+        fill
+    })));
+
+    let mass = client.generate_mass_status(None).await.unwrap().unwrap();
+    client.disconnect().await.unwrap();
+
+    let order_reports = mass.order_reports();
+    let fill_reports = mass.fill_reports();
+
+    for (oid, expected) in [
+        ("901", ClientOrderId::from("O-HELD-TP")),
+        ("902", ClientOrderId::from(held_bracket_cloid("TP"))),
+    ] {
+        let venue_order_id = VenueOrderId::from(oid);
+        let fill_ids: Vec<_> = fill_reports[&venue_order_id]
+            .iter()
+            .map(|report| report.client_order_id)
+            .collect();
+        assert_eq!(
+            order_reports[&venue_order_id].client_order_id,
+            Some(expected)
+        );
+        assert_eq!(fill_ids, [Some(expected)]);
+    }
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_restored_venue_child_fill_cancels_staged_sibling() {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let (mut client, mut rx, cache) = create_test_execution_client(addr);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    add_test_perp_instrument_to_cache(&cache);
+    add_held_bracket_to_cache(&cache, "HYPERLIQUID-001", OrderStatus::Accepted);
+    add_held_child_status(&state, "SL", "open").await;
+    client.start().unwrap();
+    client.connect().await.unwrap();
+
+    send_held_order_fill(&state, "SL", 901, "0.0001");
+    send_held_order_fill(&state, "P", 900, "0.0001");
+    let mut canceled_ids = Vec::new();
+    let mut canceled_causations = Vec::new();
+    let mut sl_fill_event_id = None;
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            match rx.recv().await.unwrap() {
+                ExecutionEvent::Order(OrderEventAny::Canceled(event)) => {
+                    canceled_ids.push(event.client_order_id);
+                    canceled_causations.push(event.causation_id);
+                }
+                ExecutionEvent::Order(OrderEventAny::Filled(event))
+                    if event.client_order_id == ClientOrderId::from("O-HELD-SL") =>
+                {
+                    sl_fill_event_id = Some(event.event_id);
+                }
+                ExecutionEvent::Order(OrderEventAny::Filled(event))
+                    if event.client_order_id == ClientOrderId::from("O-HELD-P") =>
+                {
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    let marker = make_limit_order("O-HELD-MARKER");
+    cache
+        .borrow_mut()
+        .add_order(marker.clone(), None, None, false)
+        .unwrap();
+    client.submit_order(make_submit_cmd(&marker)).unwrap();
+    wait_until_async(
+        || async { sent_order_cloids(&state).await == [held_bracket_cloid("MARKER")] },
+        Duration::from_secs(5),
+    )
+    .await;
+    let request_count = *state.exchange_request_count.lock().await;
+
+    // Disconnect drains the session tasks, so an unexpected child batch emits its events by now
+    client.disconnect().await.unwrap();
+    let late_submitted_ids = drain_submitted_ids(&mut rx);
+
+    assert_eq!(canceled_ids, [ClientOrderId::from("O-HELD-TP")]);
+    assert!(sl_fill_event_id.is_some());
+    assert_eq!(
+        canceled_causations,
+        [sl_fill_event_id],
+        "Restored child fill canceling staged sibling must propagate the parent fill event ID",
+    );
+    assert_eq!(request_count, 1);
+    assert_eq!(late_submitted_ids, [ClientOrderId::from("O-HELD-MARKER")]);
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_restored_venue_child_filled_marker_cancels_staged_sibling_with_none_causation() {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let (mut client, mut rx, cache) = create_test_execution_client(addr);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    add_test_perp_instrument_to_cache(&cache);
+    add_held_bracket_to_cache(&cache, "HYPERLIQUID-001", OrderStatus::Accepted);
+    add_held_child_status(&state, "SL", "open").await;
+    client.start().unwrap();
+    client.connect().await.unwrap();
+
+    let mut sl_marker = historical_order("BTC", 901);
+    sl_marker["order"]["side"] = json!("A");
+    sl_marker["order"]["origSz"] = json!("0.0001");
+    sl_marker["order"]["sz"] = json!("0.0");
+    sl_marker["order"]["cloid"] = json!(held_bracket_cloid("SL"));
+    sl_marker["status"] = json!("filled");
+    sl_marker["statusTimestamp"] = json!(get_atomic_clock_realtime().get_time_ns().as_millis());
+    state
+        .stream_frames
+        .send(json!({"channel": "orderUpdates", "data": [sl_marker]}))
+        .unwrap();
+
+    let canceled = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if let ExecutionEvent::Order(OrderEventAny::Canceled(event)) = rx.recv().await.unwrap()
+            {
+                break event;
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    client.disconnect().await.unwrap();
+
+    assert_eq!(canceled.client_order_id, ClientOrderId::from("O-HELD-TP"));
+    assert_eq!(
+        canceled.causation_id, None,
+        "Status-only Filled marker emits no OrderFilled so staged sibling cancel must leave causation None",
+    );
+}
+
+#[rstest]
+#[case::filled(true)]
+#[case::canceled_at_venue(false)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_connect_cancels_held_child_when_cached_sibling_closed(#[case] sibling_filled: bool) {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let (mut client, mut rx, cache) = create_test_execution_client(addr);
+    let account_id = AccountId::from("HYPERLIQUID-001");
+    add_test_account_to_cache(&cache, account_id);
+    add_test_perp_instrument_to_cache(&cache);
+    add_held_bracket_to_cache(&cache, "HYPERLIQUID-001", OrderStatus::Filled);
+    let stop_loss_id = ClientOrderId::from("O-HELD-SL");
+    let stop_loss = cache.borrow().order(&stop_loss_id).unwrap().clone();
+
+    let submitted = OrderSubmitted::new(
+        stop_loss.trader_id(),
+        stop_loss.strategy_id(),
+        stop_loss.instrument_id(),
+        stop_loss_id,
+        account_id,
+        UUID4::new(),
+        UnixNanos::default(),
+        UnixNanos::default(),
+        None,
+    );
+
+    let accepted = OrderAccepted::new(
+        stop_loss.trader_id(),
+        stop_loss.strategy_id(),
+        stop_loss.instrument_id(),
+        stop_loss_id,
+        VenueOrderId::from("901"),
+        account_id,
+        UUID4::new(),
+        UnixNanos::default(),
+        UnixNanos::default(),
+        false,
+        None,
+    );
+
+    let closed = if sibling_filled {
+        OrderEventAny::Filled(
+            OrderFilledSpec::builder()
+                .trader_id(stop_loss.trader_id())
+                .strategy_id(stop_loss.strategy_id())
+                .instrument_id(stop_loss.instrument_id())
+                .client_order_id(stop_loss_id)
+                .venue_order_id(VenueOrderId::from("901"))
+                .account_id(account_id)
+                .order_side(OrderSide::Sell)
+                .last_qty(stop_loss.quantity())
+                .last_px(Price::from("90000.0"))
+                .build(),
+        )
+    } else {
+        OrderEventAny::Canceled(
+            OrderCanceledSpec::builder()
+                .trader_id(stop_loss.trader_id())
+                .strategy_id(stop_loss.strategy_id())
+                .instrument_id(stop_loss.instrument_id())
+                .client_order_id(stop_loss_id)
+                .venue_order_id(VenueOrderId::from("901"))
+                .account_id(account_id)
+                .build(),
+        )
+    };
+
+    for event in [
+        OrderEventAny::Submitted(submitted),
+        OrderEventAny::Accepted(accepted),
+        closed,
+    ] {
+        cache.borrow_mut().update_order(&event).unwrap();
+    }
+
+    client.start().unwrap();
+
+    client.connect().await.unwrap();
+    client.disconnect().await.unwrap();
+
+    let events = drain_order_events(&mut rx);
+    assert!(
+        matches!(
+            events.as_slice(),
+            [OrderEventAny::Canceled(canceled)]
+                if canceled.client_order_id == ClientOrderId::from("O-HELD-TP")
+        ),
+        "{events:?}"
+    );
+    assert_eq!(*state.exchange_request_count.lock().await, 0);
+}
+
+#[rstest]
+#[case::filled_entry(OrderStatus::Filled)]
+#[case::unfilled_entry_lookup_fails(OrderStatus::Accepted)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_connect_cancels_held_child_when_sibling_closed_at_venue(
+    #[case] cached_status: OrderStatus,
+) {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let (mut client, mut rx, cache) = create_test_execution_client(addr);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    add_test_perp_instrument_to_cache(&cache);
+    add_held_bracket_to_cache(&cache, "HYPERLIQUID-001", cached_status);
+    add_held_child_status(&state, "SL", "filled").await;
+    state
+        .order_status_cloid_responses
+        .lock()
+        .await
+        .insert(held_bracket_cloid("P"), json!({"status": "invalid"}));
+    client.start().unwrap();
+
+    client.connect().await.unwrap();
+    client.disconnect().await.unwrap();
+
+    let events = drain_order_events(&mut rx);
+    assert!(
+        matches!(
+            events.as_slice(),
+            [
+                OrderEventAny::Submitted(submitted),
+                OrderEventAny::Canceled(canceled),
+            ] if submitted.client_order_id == ClientOrderId::from("O-HELD-SL")
+                && canceled.client_order_id == ClientOrderId::from("O-HELD-TP")
+        ),
+        "{events:?}"
+    );
+    assert_eq!(*state.exchange_request_count.lock().await, 0);
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_connect_cancels_held_child_when_submitted_sibling_closed_at_venue() {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let (mut client, mut rx, cache) = create_test_execution_client(addr);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    add_test_perp_instrument_to_cache(&cache);
+    add_held_bracket_to_cache(&cache, "HYPERLIQUID-001", OrderStatus::Filled);
+    let stop_loss_id = ClientOrderId::from("O-HELD-SL");
+    let stop_loss = cache.borrow().order(&stop_loss_id).unwrap().clone();
+
+    let submitted = OrderSubmitted::new(
+        stop_loss.trader_id(),
+        stop_loss.strategy_id(),
+        stop_loss.instrument_id(),
+        stop_loss_id,
+        AccountId::from("HYPERLIQUID-001"),
+        UUID4::new(),
+        UnixNanos::default(),
+        UnixNanos::default(),
+        None,
+    );
+
+    cache
+        .borrow_mut()
+        .update_order(&OrderEventAny::Submitted(submitted))
+        .unwrap();
+    add_held_child_status(&state, "SL", "filled").await;
+    client.start().unwrap();
+
+    client.connect().await.unwrap();
+    client.disconnect().await.unwrap();
+
+    let events = drain_order_events(&mut rx);
+    assert!(
+        matches!(
+            events.as_slice(),
+            [OrderEventAny::Canceled(canceled)]
+                if canceled.client_order_id == ClientOrderId::from("O-HELD-TP")
+        ),
+        "{events:?}"
+    );
+    assert_eq!(*state.exchange_request_count.lock().await, 0);
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_connect_keeps_staged_brackets_when_later_venue_lookup_fails() {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let (mut client, mut rx, cache) = create_test_execution_client(addr);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    add_test_perp_instrument_to_cache(&cache);
+
+    for name in ["A", "B"] {
+        let bracket = HeldBracket {
+            name,
+            parent_status: OrderStatus::Submitted,
+            ..Default::default()
+        };
+
+        add_bracket_to_cache(&cache, &bracket);
+    }
+
+    // The adapter looks up the brackets in the order the cache lists them
+    let parent_ids: Vec<_> = cache
+        .borrow()
+        .order_lists(None, None, None, None)
+        .iter()
+        .map(|order_list| order_list.client_order_ids[0])
+        .collect();
+    let cloids: Vec<_> = parent_ids
+        .iter()
+        .map(|parent_id| Cloid::from_client_order_id(*parent_id).to_hex())
+        .collect();
+    client.start().unwrap();
+    state.reject_ws_connections.store(true, Ordering::Relaxed);
+    client.connect().await.unwrap_err();
+    state.reject_ws_connections.store(false, Ordering::Relaxed);
+
+    let mut entry = historical_order("BTC", 900);
+    entry["order"]["cloid"] = json!(cloids[0]);
+    entry["order"]["origSz"] = json!("0.0001");
+    entry["order"]["sz"] = json!("0.0001");
+    entry["status"] = json!("canceled");
+    state.order_status_cloid_responses.lock().await.extend([
+        (
+            cloids[0].clone(),
+            json!({"status": "order", "order": entry}),
+        ),
+        (cloids[1].clone(), json!({"status": "invalid"})),
+    ]);
+
+    let error = client.connect().await.unwrap_err();
+    let events_after_failure = drain_order_events(&mut rx);
+    state
+        .order_status_cloid_responses
+        .lock()
+        .await
+        .remove(&cloids[1]);
+    client.connect().await.unwrap();
+    client.disconnect().await.unwrap();
+
+    let canceled_parent_ids: Vec<_> = drain_order_events(&mut rx)
+        .iter()
+        .map(|event| match event {
+            OrderEventAny::Canceled(event) => {
+                let cache = cache.borrow();
+                let order = cache.order(&event.client_order_id).unwrap();
+                order.parent_order_id().unwrap()
+            }
+            event => panic!("Expected only canceled events, found {event:?}"),
+        })
+        .collect();
+
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "failed to check bracket order {} at the venue",
+            parent_ids[1]
+        )
+    );
+    assert!(events_after_failure.is_empty(), "{events_after_failure:?}");
+    assert_eq!(canceled_parent_ids, [parent_ids[0], parent_ids[0]]);
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_connect_sends_held_children_when_entry_open_after_position_closed() {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let (mut client, _rx, cache) = create_test_execution_client(addr);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    add_test_perp_instrument_to_cache(&cache);
+    add_held_bracket_to_cache(&cache, "HYPERLIQUID-001", OrderStatus::PartiallyFilled);
+    add_held_bracket_position_to_cache(&cache, &[("O-EXIT", OrderSide::Sell)]);
+    client.start().unwrap();
+
+    client.connect().await.unwrap();
+    wait_until_async(
+        || async { state.last_exchange_action.lock().await.is_some() },
+        Duration::from_secs(5),
+    )
+    .await;
+    client.disconnect().await.unwrap();
+
+    assert_eq!(
+        sent_order_cloids(&state).await,
+        [held_bracket_cloid("TP"), held_bracket_cloid("SL")]
+    );
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_connect_checks_held_children_again_after_failed_stream_setup() {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let (mut client, mut rx, cache) = create_test_execution_client(addr);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    add_test_perp_instrument_to_cache(&cache);
+    add_held_bracket_to_cache(&cache, "HYPERLIQUID-001", OrderStatus::Accepted);
+    client.start().unwrap();
+    state.reject_ws_connections.store(true, Ordering::Relaxed);
+    client.connect().await.unwrap_err();
+    state.reject_ws_connections.store(false, Ordering::Relaxed);
+    add_held_child_status(&state, "SL", "filled").await;
+
+    client.connect().await.unwrap();
+
+    // A child left staged by the first connect would be canceled again with the entry
+    let mut entry = historical_order("BTC", 900);
+    entry["order"]["cloid"] = json!(held_bracket_cloid("P"));
+    entry["order"]["origSz"] = json!("0.0001");
+    entry["order"]["sz"] = json!("0.0001");
+    entry["status"] = json!("canceled");
+    state
+        .stream_frames
+        .send(order_updates_frame(&[entry]))
+        .unwrap();
+    let entry_id = ClientOrderId::from("O-HELD-P");
+
+    let mut events = recv_order_events_until(&mut rx, |event| {
+        matches!(event, OrderEventAny::Canceled(event) if event.client_order_id == entry_id)
+    })
+    .await;
+
+    client.disconnect().await.unwrap();
+    events.extend(drain_order_events(&mut rx));
+
+    assert!(
+        matches!(
+            events.as_slice(),
+            [
+                OrderEventAny::Submitted(submitted),
+                OrderEventAny::Canceled(take_profit),
+                OrderEventAny::Canceled(entry),
+            ] if submitted.client_order_id == ClientOrderId::from("O-HELD-SL")
+                && take_profit.client_order_id == ClientOrderId::from("O-HELD-TP")
+                && entry.client_order_id == entry_id
+        ),
+        "{events:?}"
+    );
+    assert_eq!(*state.exchange_request_count.lock().await, 0);
+}
+
+#[rstest]
+#[case::closed(&[("O-EXIT", OrderSide::Sell)], false)]
+#[case::closed_already_staged(&[("O-EXIT", OrderSide::Sell)], true)]
+#[case::later_cycle(&[("O-EXIT", OrderSide::Sell), ("O-NEXT", OrderSide::Buy)], false)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_connect_cancels_held_children_when_entry_position_closed(
+    #[case] later_fills: &[(&str, OrderSide)],
+    #[case] already_staged: bool,
+) {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let (mut client, mut rx, cache) = create_test_execution_client(addr);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    add_test_perp_instrument_to_cache(&cache);
+
+    let parent_status = if already_staged {
+        OrderStatus::Accepted
+    } else {
+        OrderStatus::Filled
+    };
+
+    add_held_bracket_to_cache(&cache, "HYPERLIQUID-001", parent_status);
+    client.start().unwrap();
+
+    if already_staged {
+        state.reject_ws_connections.store(true, Ordering::Relaxed);
+        client.connect().await.unwrap_err();
+        state.reject_ws_connections.store(false, Ordering::Relaxed);
+        fill_held_bracket_entry(&cache);
+    }
+
+    add_held_bracket_position_to_cache(&cache, later_fills);
+
+    client.connect().await.unwrap();
+    client.disconnect().await.unwrap();
+
+    let canceled: Vec<_> = drain_order_events(&mut rx)
+        .into_iter()
+        .filter_map(|event| match event {
+            OrderEventAny::Canceled(event) => Some(event.client_order_id),
+            _ => None,
+        })
+        .collect();
+
+    assert_eq!(
+        canceled,
+        [
+            ClientOrderId::from("O-HELD-TP"),
+            ClientOrderId::from("O-HELD-SL"),
+        ]
+    );
+    assert_eq!(*state.exchange_request_count.lock().await, 0);
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_connect_sends_held_children_when_entry_position_open() {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let (mut client, _rx, cache) = create_test_execution_client(addr);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    add_test_perp_instrument_to_cache(&cache);
+    add_held_bracket_to_cache(&cache, "HYPERLIQUID-001", OrderStatus::Filled);
+    add_held_bracket_position_to_cache(&cache, &[]);
+    client.start().unwrap();
+    client.connect().await.unwrap();
+
+    wait_until_async(
+        || async { *state.exchange_request_count.lock().await == 1 },
+        Duration::from_secs(5),
+    )
+    .await;
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::cold_restart(OrderStatus::Accepted, false, true)]
+#[case::already_staged(OrderStatus::Accepted, true, true)]
+#[case::cached_canceled(OrderStatus::Canceled, false, true)]
+#[case::cached_canceled_unknown_to_venue(OrderStatus::Canceled, false, false)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_connect_cancels_held_children_when_entry_closed_unfilled(
+    #[case] cached_status: OrderStatus,
+    #[case] already_staged: bool,
+    #[case] known_to_venue: bool,
+) {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let (mut client, mut rx, cache) = create_test_execution_client(addr);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    add_test_perp_instrument_to_cache(&cache);
+    add_held_bracket_to_cache(&cache, "HYPERLIQUID-001", cached_status);
+    client.start().unwrap();
+
+    if already_staged {
+        state.reject_ws_connections.store(true, Ordering::Relaxed);
+        client.connect().await.unwrap_err();
+        state.reject_ws_connections.store(false, Ordering::Relaxed);
+    }
+
+    if known_to_venue {
+        let cloid = held_bracket_cloid("P");
+        let mut entry = historical_order("BTC", 900);
+        entry["order"]["cloid"] = json!(cloid);
+        entry["order"]["origSz"] = json!("0.0001");
+        entry["order"]["sz"] = json!("0.0001");
+        entry["status"] = json!("canceled");
+        state
+            .order_status_cloid_responses
+            .lock()
+            .await
+            .insert(cloid, json!({"status": "order", "order": entry}));
+    }
+
+    client.connect().await.unwrap();
+    client.disconnect().await.unwrap();
+
+    let events = drain_order_events(&mut rx);
+    assert!(
+        matches!(
+            events.as_slice(),
+            [
+                OrderEventAny::Canceled(first),
+                OrderEventAny::Canceled(second),
+            ] if first.client_order_id == ClientOrderId::from("O-HELD-TP")
+                && second.client_order_id == ClientOrderId::from("O-HELD-SL")
+        ),
+        "{events:?}"
+    );
+    assert_eq!(*state.exchange_request_count.lock().await, 0);
+}
+
+#[rstest]
+#[case::another_account(HeldBracket { account_id: "HYPERLIQUID-002", ..Default::default() })]
+#[case::another_client(HeldBracket { client_id: Some("HYPERLIQUID-B"), ..Default::default() })]
+#[case::execution_algorithm(HeldBracket { exec_algorithm_id: Some("TWAP"), ..Default::default() })]
+#[case::emulated_stop_loss(HeldBracket {
+    stop_loss_emulation_trigger: Some(TriggerType::LastPrice),
+    ..Default::default()
+})]
+#[case::purged_take_profit(HeldBracket { is_take_profit_purged: true, ..Default::default() })]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_connect_ignores_bracket_not_held_by_client(#[case] bracket: HeldBracket<'_>) {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let (mut client, mut rx, cache) = create_test_execution_client(addr);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    add_test_perp_instrument_to_cache(&cache);
+    add_bracket_to_cache(&cache, &bracket);
+    client.start().unwrap();
+
+    client.connect().await.unwrap();
+    client.disconnect().await.unwrap();
+
+    let lookup_count = state
+        .info_requests
+        .lock()
+        .await
+        .iter()
+        .filter(|request| request["type"] == "orderStatus")
+        .count();
+    let events = drain_order_events(&mut rx);
+    assert_eq!(lookup_count, 0);
+    assert!(events.is_empty(), "{events:?}");
+    assert_eq!(*state.exchange_request_count.lock().await, 0);
+}
+
+fn send_held_order_fill(state: &TestServerState, order: &str, oid: u64, size: &str) {
+    let mut fill = user_fill("BTC", oid);
+    fill["side"] = json!(if order == "P" { "B" } else { "A" });
+    fill["sz"] = json!(size);
+    fill["time"] = json!(get_atomic_clock_realtime().get_time_ns().as_millis());
+    fill["cloid"] = json!(held_bracket_cloid(order));
+    state
+        .stream_frames
+        .send(json!({"channel": "user", "data": {"fills": [fill]}}))
+        .unwrap();
+}
+
+fn held_take_profit_open_order(oid: u64) -> Value {
+    let mut order = historical_order("BTC", oid)["order"].take();
+    order["side"] = json!("A");
+    order["limitPx"] = json!("110000.0");
+    order["origSz"] = json!("0.0001");
+    order["sz"] = json!("0.0001");
+    order["reduceOnly"] = json!(true);
+    order["cloid"] = json!(held_bracket_cloid("TP"));
+    order
+}
+
+async fn add_held_child_status(state: &TestServerState, child: &str, status: &str) {
+    let cloid = held_bracket_cloid(child);
+    let mut order = historical_order("BTC", 901);
+    order["order"]["cloid"] = json!(cloid);
+    order["status"] = json!(status);
+    let response = json!({"status": "order", "order": order});
+    let mut responses = state.order_status_cloid_responses.lock().await;
+    responses.insert(cloid, response);
+}
+
+fn drain_order_events(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+) -> Vec<OrderEventAny> {
+    std::iter::from_fn(|| rx.try_recv().ok())
+        .filter_map(|event| match event {
+            ExecutionEvent::Order(event) => Some(event),
+            _ => None,
+        })
+        .collect()
+}
+
+fn drain_submitted_ids(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+) -> Vec<ClientOrderId> {
+    drain_order_events(rx)
+        .into_iter()
+        .filter_map(|event| match event {
+            OrderEventAny::Submitted(event) => Some(event.client_order_id),
+            _ => None,
+        })
+        .collect()
+}
+
+fn held_bracket_cloid(name: &str) -> String {
+    Cloid::from_client_order_id(ClientOrderId::from(format!("O-HELD-{name}"))).to_hex()
+}
+
+async fn sent_order_cloids(state: &TestServerState) -> Vec<String> {
+    let action = state.last_exchange_action.lock().await;
+    action.as_ref().map_or_else(Vec::new, |action| {
+        action["orders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|order| order["c"].as_str().unwrap().to_string())
+            .collect()
+    })
+}
+
+fn held_bracket_fill(client_order_id: &str, side: OrderSide) -> OrderFilled {
+    OrderFilledSpec::builder()
+        .instrument_id(InstrumentId::from(HYPERLIQUID_TEST_INSTRUMENT))
+        .client_order_id(ClientOrderId::from(client_order_id))
+        .venue_order_id(VenueOrderId::from("900"))
+        .account_id(AccountId::from("HYPERLIQUID-001"))
+        .trade_id(TradeId::new(format!("T-{client_order_id}")))
+        .position_id(PositionId::from("P-HELD"))
+        .order_side(side)
+        .last_qty(Quantity::from("0.0001"))
+        .last_px(Price::from("100000.0"))
+        .build()
+}
+
+fn fill_held_bracket_entry(cache: &Rc<RefCell<Cache>>) {
+    let fill = held_bracket_fill("O-HELD-P", OrderSide::Buy);
+    cache
+        .borrow_mut()
+        .update_order(&OrderEventAny::Filled(fill))
+        .unwrap();
+}
+
+fn add_held_bracket_position_to_cache(
+    cache: &Rc<RefCell<Cache>>,
+    later_fills: &[(&str, OrderSide)],
+) {
+    let mut cache = cache.borrow_mut();
+    let instrument = cache
+        .instrument(&InstrumentId::from(HYPERLIQUID_TEST_INSTRUMENT))
+        .unwrap()
+        .clone();
+    let entry_fill = held_bracket_fill("O-HELD-P", OrderSide::Buy);
+    let mut position = Position::new(&instrument, entry_fill);
+    cache.add_position(&position, OmsType::Netting).unwrap();
+
+    for (client_order_id, side) in later_fills {
+        let fill = held_bracket_fill(client_order_id, *side);
+        position.apply(&fill);
+        cache.update_position(&position).unwrap();
+    }
+}
+
+fn add_held_bracket_to_cache(
+    cache: &Rc<RefCell<Cache>>,
+    account_id: &str,
+    parent_status: OrderStatus,
+) {
+    let bracket = HeldBracket {
+        account_id,
+        parent_status,
+        ..Default::default()
+    };
+
+    add_bracket_to_cache(cache, &bracket);
+}
+
+struct HeldBracket<'a> {
+    name: &'a str,
+    account_id: &'a str,
+    client_id: Option<&'a str>,
+    parent_status: OrderStatus,
+    exec_algorithm_id: Option<&'a str>,
+    stop_loss_emulation_trigger: Option<TriggerType>,
+    stop_loss_time_in_force: TimeInForce,
+    stop_loss_post_only: bool,
+    stop_loss_display_qty: Option<Quantity>,
+    is_take_profit_purged: bool,
+}
+
+impl Default for HeldBracket<'_> {
+    fn default() -> Self {
+        Self {
+            name: "HELD",
+            account_id: "HYPERLIQUID-001",
+            client_id: None,
+            parent_status: OrderStatus::Filled,
+            exec_algorithm_id: None,
+            stop_loss_emulation_trigger: None,
+            stop_loss_time_in_force: TimeInForce::Gtc,
+            stop_loss_post_only: false,
+            stop_loss_display_qty: None,
+            is_take_profit_purged: false,
+        }
+    }
+}
+
+fn add_bracket_to_cache(cache: &Rc<RefCell<Cache>>, bracket: &HeldBracket) {
+    let HeldBracket {
+        name,
+        account_id,
+        client_id,
+        parent_status,
+        exec_algorithm_id,
+        stop_loss_emulation_trigger,
+        stop_loss_time_in_force,
+        stop_loss_post_only,
+        stop_loss_display_qty,
+        is_take_profit_purged,
+    } = *bracket;
+    let instrument_id = InstrumentId::from(HYPERLIQUID_TEST_INSTRUMENT);
+    let account_id = AccountId::from(account_id);
+    let venue_order_id = VenueOrderId::from("900");
+    let parent_id = ClientOrderId::from(format!("O-{name}-P"));
+    let take_profit_id = ClientOrderId::from(format!("O-{name}-TP"));
+    let stop_loss_id = ClientOrderId::from(format!("O-{name}-SL"));
+    let quantity = Quantity::from("0.0001");
+
+    let mut parent_builder = OrderTestBuilder::new(OrderType::Limit);
+    parent_builder
+        .instrument_id(instrument_id)
+        .client_order_id(parent_id)
+        .side(OrderSide::Buy)
+        .quantity(quantity)
+        .price(Price::from("100000.0"))
+        .contingency_type(ContingencyType::Oto)
+        .linked_order_ids(vec![take_profit_id, stop_loss_id]);
+
+    if let Some(exec_algorithm_id) = exec_algorithm_id {
+        parent_builder
+            .exec_algorithm_id(ExecAlgorithmId::from(exec_algorithm_id))
+            .exec_spawn_id(parent_id);
+    }
+
+    let mut parent = parent_builder.build();
+    let (trader_id, strategy_id) = (parent.trader_id(), parent.strategy_id());
+
+    let submitted = OrderSubmitted::new(
+        trader_id,
+        strategy_id,
+        instrument_id,
+        parent_id,
+        account_id,
+        UUID4::new(),
+        UnixNanos::default(),
+        UnixNanos::default(),
+        None,
+    );
+
+    parent.apply(OrderEventAny::Submitted(submitted)).unwrap();
+
+    let accepted = OrderAccepted::new(
+        trader_id,
+        strategy_id,
+        instrument_id,
+        parent_id,
+        venue_order_id,
+        account_id,
+        UUID4::new(),
+        UnixNanos::default(),
+        UnixNanos::default(),
+        false,
+        None,
+    );
+
+    if parent_status != OrderStatus::Submitted {
+        parent.apply(OrderEventAny::Accepted(accepted)).unwrap();
+    }
+
+    if matches!(
+        parent_status,
+        OrderStatus::PartiallyFilled | OrderStatus::Filled
+    ) {
+        let last_qty = if parent_status == OrderStatus::Filled {
+            quantity
+        } else {
+            Quantity::from("0.00005")
+        };
+
+        let fill = OrderFilledSpec::builder()
+            .trader_id(trader_id)
+            .strategy_id(strategy_id)
+            .instrument_id(instrument_id)
+            .client_order_id(parent_id)
+            .venue_order_id(venue_order_id)
+            .account_id(account_id)
+            .last_qty(last_qty)
+            .last_px(Price::from("100000.0"))
+            .build();
+        parent.apply(OrderEventAny::Filled(fill)).unwrap();
+    }
+
+    if parent_status == OrderStatus::Canceled {
+        let canceled = OrderCanceledSpec::builder()
+            .trader_id(trader_id)
+            .strategy_id(strategy_id)
+            .instrument_id(instrument_id)
+            .client_order_id(parent_id)
+            .venue_order_id(venue_order_id)
+            .account_id(account_id)
+            .build();
+        parent.apply(OrderEventAny::Canceled(canceled)).unwrap();
+    }
+
+    let take_profit = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(instrument_id)
+        .client_order_id(take_profit_id)
+        .side(OrderSide::Sell)
+        .quantity(quantity)
+        .price(Price::from("110000.0"))
+        .reduce_only(true)
+        .contingency_type(ContingencyType::Ouo)
+        .linked_order_ids(vec![stop_loss_id])
+        .parent_order_id(parent_id)
+        .build();
+
+    let order_type = match (stop_loss_post_only, stop_loss_display_qty) {
+        (false, None) => OrderType::StopMarket,
+        _ => OrderType::StopLimit,
+    };
+
+    let mut stop_loss_builder = OrderTestBuilder::new(order_type);
+    stop_loss_builder
+        .instrument_id(instrument_id)
+        .client_order_id(stop_loss_id)
+        .side(OrderSide::Sell)
+        .quantity(quantity)
+        .price(Price::from("89900.0"))
+        .trigger_price(Price::from("90000.0"))
+        .trigger_type(TriggerType::LastPrice)
+        .post_only(stop_loss_post_only)
+        .reduce_only(true)
+        .contingency_type(ContingencyType::Ouo)
+        .linked_order_ids(vec![take_profit_id])
+        .parent_order_id(parent_id);
+
+    if stop_loss_time_in_force == TimeInForce::Gtd {
+        stop_loss_builder
+            .time_in_force(stop_loss_time_in_force)
+            .expire_time(UnixNanos::from(4_102_444_800_000_000_000));
+    }
+
+    if let Some(emulation_trigger) = stop_loss_emulation_trigger {
+        stop_loss_builder.emulation_trigger(emulation_trigger);
+    }
+
+    if let Some(qty) = stop_loss_display_qty {
+        stop_loss_builder.display_qty(qty);
+    }
+
+    let stop_loss = stop_loss_builder.build();
+
+    let (orders, order_ids) = if is_take_profit_purged {
+        (vec![parent, stop_loss], vec![parent_id, stop_loss_id])
+    } else {
+        (
+            vec![parent, take_profit, stop_loss],
+            vec![parent_id, stop_loss_id, take_profit_id],
+        )
+    };
+
+    let order_list = OrderList::new(
+        OrderListId::from(format!("OL-{name}").as_str()),
+        instrument_id,
+        strategy_id,
+        order_ids,
+        UnixNanos::default(),
+    );
+
+    let mut cache = cache.borrow_mut();
+    for order in orders {
+        cache
+            .add_order(order, None, client_id.map(ClientId::from), false)
+            .unwrap();
+    }
+
+    cache.add_order_list(order_list).unwrap();
 }
 
 #[rstest]
@@ -13637,6 +17176,7 @@ async fn test_connect_restores_market_parent_bracket(
         UUID4::new(),
         UnixNanos::default(),
         UnixNanos::default(),
+        None,
     );
     parent.apply(OrderEventAny::Submitted(submitted)).unwrap();
     let accepted = OrderAccepted::new(
@@ -13650,6 +17190,7 @@ async fn test_connect_restores_market_parent_bracket(
         UnixNanos::default(),
         UnixNanos::default(),
         false,
+        None,
     );
     parent.apply(OrderEventAny::Accepted(accepted)).unwrap();
     let parent = OrderAny::Market(parent);
@@ -13909,13 +17450,14 @@ async fn test_query_account_perp_endpoint_failure_emits_no_state() {
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
     client.query_account(cmd).unwrap();
 
-    let event = tokio::time::timeout(Duration::from_millis(500), rx.recv()).await;
+    let events = drain_settled_events(&client, &mut rx).await;
     assert!(
-        event.is_err(),
-        "no AccountState should be emitted on perp parse failure; got {event:?}",
+        events.is_empty(),
+        "no AccountState should be emitted on perp parse failure, was {events:?}"
     );
 }
 
@@ -13956,6 +17498,7 @@ async fn test_generate_order_status_reports_retains_open_reports_outside_time_ra
         None,
         None,
         None,
+        None,
     );
     let reports = generate_order_reports(&client, &cmd_all, worker)
         .await
@@ -13971,6 +17514,7 @@ async fn test_generate_order_status_reports_retains_open_reports_outside_time_ra
         true,
         Some(InstrumentId::from(HYPERLIQUID_TEST_INSTRUMENT)),
         Some(cutoff),
+        None,
         None,
         None,
         None,
@@ -13992,6 +17536,7 @@ async fn test_generate_order_status_reports_retains_open_reports_outside_time_ra
         Some(end),
         None,
         None,
+        None,
     );
     let reports = generate_order_reports(&client, &cmd_end, worker)
         .await
@@ -14006,6 +17551,7 @@ async fn test_generate_order_status_reports_retains_open_reports_outside_time_ra
         Some(InstrumentId::from(HYPERLIQUID_TEST_INSTRUMENT)),
         Some(cutoff),
         Some(end),
+        None,
         None,
         None,
     );
@@ -14073,6 +17619,7 @@ async fn test_generate_fill_reports_filters_time_range(#[values(false, true)] wo
         None,
         None,
         None,
+        None,
     );
     let reports = generate_fills(&client, cmd_none, worker).await.unwrap();
     assert_eq!(reports.len(), 3, "no filter must return every fill");
@@ -14083,6 +17630,7 @@ async fn test_generate_fill_reports_filters_time_range(#[values(false, true)] wo
         None,
         None,
         Some(cutoff),
+        None,
         None,
         None,
         None,
@@ -14099,6 +17647,7 @@ async fn test_generate_fill_reports_filters_time_range(#[values(false, true)] wo
         Some(end),
         None,
         None,
+        None,
     );
     let reports = generate_fills(&client, cmd_end, worker).await.unwrap();
     assert_eq!(reports.len(), 2);
@@ -14110,6 +17659,7 @@ async fn test_generate_fill_reports_filters_time_range(#[values(false, true)] wo
         None,
         Some(cutoff),
         Some(end),
+        None,
         None,
         None,
     );
@@ -14147,6 +17697,7 @@ async fn test_generate_fill_reports_resolves_cached_client_order_id(
     let cmd = GenerateFillReports::new(
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
         None,
@@ -14236,6 +17787,7 @@ async fn test_generate_fill_reports_recognizes_position_fills_after_order_purge(
         None,
         None,
         None,
+        None,
     );
 
     let reports = generate_fills(&client, cmd, worker).await.unwrap();
@@ -14284,7 +17836,9 @@ async fn test_generate_mass_status_reconciles_fill_cloid(
         fill["cloid"] = json!(cloid);
     }
 
-    *state.user_fills_response.lock().await = Some(fills);
+    let mut invalid = fills.clone();
+    invalid[1]["fee"] = json!("100000000000000");
+    *state.user_fills_response.lock().await = Some(invalid);
     let mut historical = historical_order("BTC", 900_029);
     historical["order"]["cloid"] = json!(cloid);
     historical["order"]["limitPx"] = json!("92000");
@@ -14300,7 +17854,7 @@ async fn test_generate_mass_status_reconciles_fill_cloid(
         json!([])
     });
 
-    let addr = start_mock_server(state).await;
+    let addr = start_mock_server(state.clone()).await;
     let (mut client, _rx, cache) = create_test_execution_client(addr);
     add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
     add_test_perp_instrument_to_cache(&cache);
@@ -14317,6 +17871,32 @@ async fn test_generate_mass_status_reconciles_fill_cloid(
 
     client.connect().await.unwrap();
 
+    let reconciles = cached || with_order_report;
+    let failed = client.generate_mass_status(None).await;
+
+    if reconciles {
+        let error = format!("{:#}", failed.unwrap_err());
+        assert!(error.contains("venue order 900029"));
+        assert!(error.contains("Failed to create commission from fee"));
+    } else {
+        let incomplete = failed.unwrap().unwrap();
+        assert!(!incomplete.reports_complete());
+        assert_eq!(
+            incomplete.fill_reports()[&VenueOrderId::from("900029")].len(),
+            1
+        );
+    }
+
+    if cached {
+        let cache = cache.borrow();
+        let order = cache.order_ref(&native_id).unwrap();
+        assert_eq!(order.status(), OrderStatus::Accepted);
+        assert_eq!(order.filled_qty(), Quantity::from("0.00000"));
+        assert!(order.trade_ids().is_empty());
+        assert!(order.commissions().is_empty());
+    }
+
+    *state.user_fills_response.lock().await = Some(fills);
     let mass = client.generate_mass_status(None).await.unwrap().unwrap();
     client.disconnect().await.unwrap();
     let clock = Rc::new(RefCell::new(VirtualClock::new()));
@@ -14327,8 +17907,15 @@ async fn test_generate_mass_status_reconciles_fill_cloid(
         ExecutionManager::new(clock, cache.clone(), ExecutionManagerConfig::default()).unwrap();
     let result = manager.reconcile_execution_mass_status(&mass, &engine);
 
+    let replay = manager.reconcile_execution_mass_status(&mass, &engine);
+    assert!(
+        replay
+            .events
+            .iter()
+            .all(|event| !matches!(event, OrderEventAny::Filled(_)))
+    );
+
     let expected_id = if cached { native_id } else { raw_id };
-    let reconciles = cached || with_order_report;
     let fill_reports = mass.fill_reports();
     let reports = fill_reports.get(&VenueOrderId::from("900029")).unwrap();
     let order_reports = mass.order_reports();
@@ -14351,13 +17938,8 @@ async fn test_generate_mass_status_reconciles_fill_cloid(
     let fill_ids: Vec<_> = result
         .events
         .iter()
-        .filter_map(|event| {
-            if let OrderEventAny::Filled(fill) = event {
-                Some(fill.client_order_id)
-            } else {
-                None
-            }
-        })
+        .filter(|event| matches!(event, OrderEventAny::Filled(_)))
+        .map(OrderEventAny::client_order_id)
         .collect();
 
     assert_eq!(
@@ -14559,16 +18141,27 @@ async fn test_generate_mass_status_queries_each_active_builder_dex_once(
 }
 
 #[rstest]
-#[case::historical_orders(true)]
-#[case::user_fills(false)]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_generate_mass_status_falls_back_for_saturated_history(
+#[case::historical_orders(true, 64, false)]
+#[case::user_fills(false, 2, false)]
+#[case::unmapped_spot_balance(true, 2, true)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_generate_mass_status_uses_snapshots_for_saturated_history(
     #[case] saturate_historical_orders: bool,
+    #[case] builders: usize,
+    #[case] unmapped_spot_balance: bool,
 ) {
     let state = TestServerState::default();
     *state.all_perp_metas_response.lock().await =
         Some(perp_metas([builder_perp_meta("old", &["LIVE"])]));
-    *state.perp_dexs_response.lock().await = Some(json!([null, {"name": "old"}]));
+    let builder_dexes: AHashSet<_> = std::iter::once("old".to_string())
+        .chain((1..builders).map(|index| format!("inactive{index}")))
+        .collect();
+    *state.perp_dexs_response.lock().await = Some(Value::Array(
+        std::iter::once(Value::Null)
+            .chain(builder_dexes.iter().map(|dex| json!({"name": dex})))
+            .collect(),
+    ));
+
     if saturate_historical_orders {
         *state.historical_orders_response.lock().await = Some(Value::Array(
             (0..2_000).map(|oid| historical_order("BTC", oid)).collect(),
@@ -14578,25 +18171,42 @@ async fn test_generate_mass_status_falls_back_for_saturated_history(
             (0..2_000).map(|oid| user_fill("BTC", oid)).collect(),
         ));
     }
+
+    let mut builder_order = frontend_order("old:LIVE", 9_999);
+    builder_order["side"] = json!("A");
+    builder_order["limitPx"] = json!("123.4");
+    builder_order["orderType"] = json!("Stop Limit");
+    builder_order["triggerPx"] = json!("125.0");
+    builder_order["sz"] = json!("0.075");
+    builder_order["origSz"] = json!("0.2");
+    builder_order["reduceOnly"] = json!(true);
     state
         .frontend_open_orders_dex_responses
         .lock()
         .await
-        .insert(
-            "old".to_string(),
-            json!([frontend_order("old:LIVE", 9_999)]),
-        );
+        .insert("old".to_string(), json!([builder_order]));
     state
         .perp_clearinghouse_dex_responses
         .lock()
         .await
         .insert("old".to_string(), clearinghouse_position("old:LIVE"));
+    *state.frontend_open_orders_response.lock().await = Some(json!([frontend_order("BTC", 8_001)]));
+    *state.perp_clearinghouse_response.lock().await = Some(clearinghouse_position("BTC"));
+    if unmapped_spot_balance {
+        *state.spot_clearinghouse_response.lock().await = Some(json!({
+            "balances": [
+                { "coin": "NOCOIN", "token": 999, "total": "10", "hold": "0", "entryNtl": "0" },
+            ],
+        }));
+    }
 
     let addr = start_mock_server(state.clone()).await;
     let (mut client, _rx, cache) = create_test_execution_client(addr);
-    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    let account = AccountId::from("HYPERLIQUID-001");
+    add_test_account_to_cache(&cache, account);
     client.connect().await.unwrap();
     state.info_requests.lock().await.clear();
+    state.ws_subscriptions.lock().await.clear();
 
     let mass = client
         .generate_mass_status(None)
@@ -14604,6 +18214,20 @@ async fn test_generate_mass_status_falls_back_for_saturated_history(
         .unwrap()
         .expect("mass status payload");
     let requests = state.info_requests.lock().await.clone();
+    let subscriptions = state.ws_subscriptions.lock().await.clone();
+    tokio::time::timeout(Duration::from_secs(15), state.ws_snapshot_closed.notified())
+        .await
+        .expect("reconciliation connection should close");
+
+    let dex_subscriptions: Vec<_> = subscriptions
+        .iter()
+        .filter(|subscription| subscription["type"] == "openOrders")
+        .map(|subscription| subscription["dex"].as_str().unwrap().to_string())
+        .collect();
+    let subscribed_dexes: AHashSet<_> = dex_subscriptions.iter().cloned().collect();
+    let order = &mass.order_reports()[&VenueOrderId::from("9999")];
+    let builder_instrument = InstrumentId::from("old:LIVE-USD-PERP.HYPERLIQUID");
+    let position = &mass.position_reports()[&builder_instrument][0];
 
     assert!(
         !mass.reports_complete(),
@@ -14613,9 +18237,30 @@ async fn test_generate_mass_status_falls_back_for_saturated_history(
         mass.lookback_start(),
         (!saturate_historical_orders).then_some(UnixNanos::from(1_700_000_000_000_000_000)),
     );
+    assert_eq!(order.account_id, account);
+    assert_eq!(order.instrument_id, builder_instrument);
+    assert_eq!(order.order_status, OrderStatus::Accepted);
+    assert_eq!(order.order_side, Some(OrderSide::Sell));
+    assert_eq!(order.order_type, OrderType::StopLimit);
+    assert_eq!(order.price.unwrap().as_decimal(), dec!(123.4));
+    assert_eq!(order.trigger_price.unwrap().as_decimal(), dec!(125));
+    assert_eq!(order.quantity.as_decimal(), dec!(0.2));
+    assert_eq!(order.filled_qty.as_decimal(), dec!(0));
+    assert!(order.reduce_only);
+    assert_eq!(position.account_id, account);
+    assert_eq!(position.instrument_id, builder_instrument);
+    assert_eq!(position.position_side, PositionSide::Long);
+    assert_eq!(position.quantity.as_decimal(), dec!(0.1));
+    assert_eq!(position.avg_px_open, Some(dec!(100)));
     assert!(
         mass.order_reports()
-            .contains_key(&VenueOrderId::from("9999"))
+            .contains_key(&VenueOrderId::from("8001"))
+    );
+    assert_eq!(
+        mass.position_reports()[&InstrumentId::from("BTC-USD-PERP.HYPERLIQUID")][0]
+            .quantity
+            .as_decimal(),
+        dec!(0.1)
     );
 
     if !saturate_historical_orders {
@@ -14626,26 +18271,187 @@ async fn test_generate_mass_status_falls_back_for_saturated_history(
         );
     }
 
-    assert!(
-        mass.position_reports()
-            .contains_key(&InstrumentId::from("old:LIVE-USD-PERP.HYPERLIQUID"))
-    );
     assert_eq!(
         requests
             .iter()
-            .filter(|request| request.get("type") == Some(&json!("perpDexs")))
-            .count(),
-        1
+            .map(|request| request["type"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            "historicalOrders",
+            "userFills",
+            "perpDexs",
+            "frontendOpenOrders",
+            "spotClearinghouseState"
+        ]
     );
+    assert_eq!(requests[3].get("dex"), None);
+    assert_eq!(dex_subscriptions.len(), builders);
+    assert_eq!(subscribed_dexes, builder_dexes);
     assert_eq!(
-        requests
+        subscriptions
             .iter()
-            .filter(|request| request.get("dex") == Some(&json!("old")))
+            .filter(|subscription| subscription["type"] == "allDexsClearinghouseState")
             .count(),
-        2
+        1,
+    );
+    assert_eq!(state.ws_connections.load(Ordering::Relaxed), 2);
+
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_cancel_mass_status_closes_snapshot_connection() {
+    let state = capped_builder_snapshot_state().await;
+    state
+        .ws_omit_open_orders_snapshot
+        .store(true, Ordering::Relaxed);
+
+    let addr = start_mock_server(state.clone()).await;
+    let (mut client, _rx, cache) = create_test_execution_client(addr);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    client.connect().await.unwrap();
+    state.ws_subscriptions.lock().await.clear();
+
+    tokio::select! {
+        result = client.generate_mass_status(None) => panic!("mass status ended before cancellation: {result:?}"),
+        () = wait_for_reconciliation_subscription(&state) => {}
+    }
+    tokio::time::timeout(Duration::from_secs(15), state.ws_snapshot_closed.notified())
+        .await
+        .expect("cancelling mass status must close its WebSocket");
+    state
+        .ws_omit_open_orders_snapshot
+        .store(false, Ordering::Relaxed);
+
+    let mass = client.generate_mass_status(None).await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(15), state.ws_snapshot_closed.notified())
+        .await
+        .expect("reconciliation connection should close");
+
+    assert!(!mass.reports_complete());
+    assert_eq!(state.ws_connections.load(Ordering::Relaxed), 3);
+
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_mass_status_snapshot_timeout_closes_connection() {
+    let state = capped_builder_snapshot_state().await;
+    state
+        .ws_omit_open_orders_snapshot
+        .store(true, Ordering::Relaxed);
+
+    let addr = start_mock_server(state.clone()).await;
+    let (mut client, _rx, cache) = create_test_execution_client(addr);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    client.connect().await.unwrap();
+
+    let error = {
+        let reporting = client.generate_mass_status(None);
+        tokio::pin!(reporting);
+        tokio::select! {
+            result = &mut reporting => panic!("mass status ended before time advanced: {result:?}"),
+            () = wait_for_reconciliation_subscription(&state) => {}
+        }
+
+        tokio::time::pause();
+        with_clock_hold("expired snapshot must close its WebSocket", async {
+            tokio::time::advance(Duration::from_secs(21)).await;
+
+            // The close waits on short timers, so step the held clock through them
+            for _ in 0..100 {
+                tokio::time::advance(Duration::from_millis(10)).await;
+            }
+
+            state.ws_snapshot_closed.notified().await;
+        })
+        .await;
+
+        tokio::time::resume();
+
+        tokio::time::timeout(Duration::from_secs(15), reporting)
+            .await
+            .expect("mass status must report an expired snapshot")
+            .unwrap_err()
+    };
+
+    assert_eq!(
+        error.chain().nth(1).unwrap().to_string(),
+        "timed out collecting Hyperliquid reconciliation snapshots"
     );
 
     client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::order(false, "failed to generate snapshot order status reports")]
+#[case::position(true, "failed to generate position status reports")]
+#[tokio::test]
+async fn test_mass_status_rejects_unusable_snapshot_rows(
+    #[case] position: bool,
+    #[case] expected_error: &str,
+) {
+    let state = capped_builder_snapshot_state().await;
+    *state.all_perp_metas_response.lock().await =
+        Some(perp_metas([builder_perp_meta("old", &["LIVE"])]));
+
+    if position {
+        let mut snapshot = clearinghouse_position("old:LIVE");
+        snapshot["assetPositions"][0]["position"]["szi"] = json!("unusable");
+        state
+            .perp_clearinghouse_dex_responses
+            .lock()
+            .await
+            .insert("old".into(), snapshot);
+    } else {
+        let mut order = frontend_order("old:LIVE", 9_999);
+        order["sz"] = json!("unusable");
+        state
+            .frontend_open_orders_dex_responses
+            .lock()
+            .await
+            .insert("old".into(), json!([order]));
+    }
+
+    let addr = start_mock_server(state.clone()).await;
+    let (mut client, _rx, cache) = create_test_execution_client(addr);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    client.connect().await.unwrap();
+
+    let error = client.generate_mass_status(None).await.unwrap_err();
+
+    tokio::time::timeout(Duration::from_secs(15), state.ws_snapshot_closed.notified())
+        .await
+        .expect("snapshot WebSocket should close despite unusable rows");
+    assert_eq!(error.to_string(), expected_error);
+
+    client.disconnect().await.unwrap();
+}
+
+async fn capped_builder_snapshot_state() -> TestServerState {
+    let state = TestServerState::default();
+    *state.historical_orders_response.lock().await = Some(Value::Array(
+        (0..2_000).map(|oid| historical_order("BTC", oid)).collect(),
+    ));
+    *state.perp_dexs_response.lock().await = Some(json!([null, {"name": "old"}]));
+    state
+}
+
+async fn wait_for_reconciliation_subscription(state: &TestServerState) {
+    wait_until_async(
+        || async {
+            state
+                .ws_subscriptions
+                .lock()
+                .await
+                .iter()
+                .any(|subscription| subscription["type"] == "allDexsClearinghouseState")
+        },
+        Duration::from_secs(15),
+    )
+    .await;
 }
 
 #[rstest]
@@ -14654,6 +18460,7 @@ async fn test_generate_mass_status_falls_back_for_saturated_history(
 #[tokio::test(flavor = "multi_thread")]
 async fn test_generate_mass_status_saturated_history_uses_configured_perp_dexes(
     #[case] saturate_historical_orders: bool,
+    #[values(false, true)] default_only: bool,
 ) {
     let state = TestServerState::default();
     *state.all_perp_metas_response.lock().await = Some(perp_metas([
@@ -14700,7 +18507,12 @@ async fn test_generate_mass_status_saturated_history_uses_configured_perp_dexes(
 
     let addr = start_mock_server(state.clone()).await;
     let mut config = create_test_exec_config(addr);
-    config.perp_dexes = Some(vec!["xyz".to_string()]);
+    config.perp_dexes = Some(if default_only {
+        Vec::new()
+    } else {
+        vec!["xyz".to_string()]
+    });
+
     let (mut client, _rx, cache) = create_test_execution_client_from_config(config);
     add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
     client.connect().await.unwrap();
@@ -14730,11 +18542,12 @@ async fn test_generate_mass_status_saturated_history_uses_configured_perp_dexes(
             .iter()
             .filter(|request| request.get("dex") == Some(&json!("xyz")))
             .count(),
-        2
+        if default_only { 0 } else { 2 }
     );
-    assert!(
+    assert_eq!(
         mass.order_reports()
-            .contains_key(&VenueOrderId::from("8888"))
+            .contains_key(&VenueOrderId::from("8888")),
+        !default_only
     );
     assert!(
         !mass
@@ -14755,15 +18568,18 @@ async fn test_generate_mass_status_saturated_history_uses_configured_perp_dexes(
         mass.fill_reports().len(),
         if saturate_historical_orders { 0 } else { 1_999 }
     );
-    assert!(
+    assert_eq!(
         mass.position_reports()
-            .contains_key(&InstrumentId::from("xyz:ONE-USD-PERP.HYPERLIQUID"))
+            .contains_key(&InstrumentId::from("xyz:ONE-USD-PERP.HYPERLIQUID")),
+        !default_only
     );
     assert!(
         !mass
             .position_reports()
             .contains_key(&InstrumentId::from("old:LIVE-USD-PERP.HYPERLIQUID"))
     );
+    assert!(!mass.reports_complete());
+    assert_eq!(state.ws_connections.load(Ordering::Relaxed), 1);
 
     client.disconnect().await.unwrap();
 }
@@ -15168,6 +18984,394 @@ async fn test_generate_mass_status_reconstructs_filled_order_for_retained_fill()
     client.disconnect().await.unwrap();
 }
 
+fn filled_limit_fixture() -> (Value, Value) {
+    let mut fixture: Value =
+        serde_json::from_str(include_str!("../../test_data/http_filled_limit.json")).unwrap();
+    (fixture["history"].take(), fixture["fills"].take())
+}
+
+async fn filled_limit_mass_status(
+    history: Value,
+    fills: Value,
+    lookback_mins: Option<u64>,
+) -> (
+    HyperliquidExecutionClient,
+    Rc<RefCell<Cache>>,
+    ExecutionMassStatus,
+) {
+    let state = TestServerState::default();
+    *state.frontend_open_orders_response.lock().await = Some(json!([]));
+    *state.historical_orders_response.lock().await = Some(history);
+    *state.user_fills_response.lock().await = Some(fills);
+    let addr = start_mock_server(state).await;
+    let mut config = create_test_exec_config(addr);
+    config.perp_dexes = Some(Vec::new());
+    let (mut client, _rx, cache) = create_test_execution_client_from_config(config);
+    add_test_perp_instrument_to_cache(&cache);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    client.connect().await.unwrap();
+
+    let mass = client
+        .generate_mass_status(lookback_mins)
+        .await
+        .unwrap()
+        .unwrap();
+    client.disconnect().await.unwrap();
+    (client, cache, mass)
+}
+
+#[rstest]
+#[case::terminal("terminal")]
+#[case::working("working")]
+#[case::repeated_trade("duplicate")]
+#[case::mixed_case_cloid("mixed_case")]
+#[case::repeated_trade_clamp("duplicate_clamp")]
+#[case::repeated_trade_mixed_case("duplicate_mixed")]
+#[case::repeated_trade_without_cloid("duplicate_omitted")]
+#[case::canceled_remainder("remainder")]
+#[case::reduce_only_remainder("reduce_only_remainder")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_generate_mass_status_replays_filled_limit_once(
+    #[case] scenario: &str,
+    #[values(false, true)] capped: bool,
+) {
+    let (mut history, mut fills) = filled_limit_fixture();
+
+    match scenario {
+        "terminal" => {}
+        "working" => {
+            let mut working = history[0].clone();
+            history[0]["order"]["limitPx"] = json!("49999.0");
+            working["status"] = json!("open");
+            working["order"]["sz"] = working["order"]["origSz"].clone();
+            history.as_array_mut().unwrap().push(working);
+        }
+        "duplicate" => fills = json!([fills[0], fills[0]]),
+        "duplicate_omitted" => {
+            fills = json!([fills[0], fills[0]]);
+            fills[0]["cloid"] = Value::Null;
+        }
+        "duplicate_clamp" => {
+            history[0]["order"]["origSz"] = json!("0.00056");
+            fills = json!([fills[0], fills[0]]);
+        }
+        "mixed_case" | "duplicate_mixed" => {
+            history[0]["order"]["cloid"] = json!("0x000000000000000000000000000000ab");
+            fills[0]["cloid"] = json!("0x000000000000000000000000000000AB");
+
+            if scenario == "duplicate_mixed" {
+                fills = json!([fills[0], fills[0]]);
+                fills[1]["cloid"] = history[0]["order"]["cloid"].clone();
+            }
+        }
+        "remainder" | "reduce_only_remainder" => {
+            history[0]["order"]["origSz"] = json!("0.00056");
+            history[0]["order"]["sz"] = json!("0.00028");
+            history[0]["order"]["reduceOnly"] = json!(scenario == "reduce_only_remainder");
+        }
+        _ => unreachable!(),
+    }
+
+    if capped {
+        let retained = history.as_array().unwrap().len();
+        let template = historical_order("BTC", 0);
+        pad_to_venue_cap(&mut history, &template, &["order", "oid"]);
+        history.as_array_mut().unwrap().rotate_left(retained);
+    }
+
+    let (client, cache, mass) = filled_limit_mass_status(history, fills, None).await;
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
+    let mut engine = ExecutionEngine::new(clock.clone(), cache.clone(), None);
+    engine.register_client(Box::new(client)).unwrap();
+    let engine = RefCell::new(engine);
+    let mut manager =
+        ExecutionManager::new(clock, cache.clone(), ExecutionManagerConfig::default()).unwrap();
+
+    let venue_order_id = VenueOrderId::from("200004");
+    let report = &mass.order_reports()[&venue_order_id];
+
+    let positions = || {
+        cache
+            .borrow()
+            .positions(None, None, None, None, None)
+            .iter()
+            .map(|p| {
+                (
+                    p.id,
+                    p.quantity,
+                    p.avg_px_open,
+                    p.events.len(),
+                    p.commissions(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let first = manager
+        .try_reconcile_execution_mass_status(&mass, &engine)
+        .unwrap();
+    let initial_positions = positions();
+    let replay = manager
+        .try_reconcile_execution_mass_status(&mass, &engine)
+        .unwrap();
+    let mut engine = engine.into_inner();
+    let fresh = engine
+        .generate_mass_status(&mass.client_id, None)
+        .await
+        .unwrap()
+        .unwrap();
+    let refreshed = manager
+        .try_reconcile_execution_mass_status(&fresh, &RefCell::new(engine))
+        .unwrap();
+
+    assert_eq!(mass.reports_complete(), !capped);
+    assert_eq!(first.external_orders.len(), 1);
+    assert!(replay.external_orders.is_empty());
+    assert!(replay.events.is_empty());
+    assert!(refreshed.external_orders.is_empty());
+    assert!(refreshed.events.is_empty());
+    assert!(refreshed.unresolved_positions.is_empty());
+    assert_eq!(
+        initial_positions.len(),
+        usize::from(!capped && scenario == "remainder")
+    );
+    assert_eq!(positions(), initial_positions);
+    assert_eq!(report.price, Some(Price::from("50000.0")));
+    assert_eq!(report.avg_px, None);
+    assert_eq!(mass.fill_reports()[&venue_order_id].len(), 1);
+    let cache = cache.borrow();
+    assert_eq!(cache.orders_total_count(None, None, None, None, None), 1);
+    let order = cache
+        .order(cache.client_order_id(&venue_order_id).unwrap())
+        .unwrap();
+    assert_eq!(order.order_type(), OrderType::Limit);
+    let remainder = matches!(scenario, "remainder" | "reduce_only_remainder");
+    let status = if remainder {
+        OrderStatus::Canceled
+    } else {
+        OrderStatus::Filled
+    };
+
+    assert_eq!(report.order_status, status);
+    assert_eq!(order.status(), status);
+    assert_eq!(
+        order.quantity(),
+        Quantity::from(if remainder { "0.00056" } else { "0.00028" })
+    );
+    assert_eq!(order.price(), Some(Price::from("50000.0")));
+    assert_eq!(order.filled_qty(), Quantity::from("0.00028"));
+    assert_eq!(order.avg_px(), Some(dec!(50001)));
+
+    let [
+        OrderEventAny::Initialized(init),
+        OrderEventAny::Accepted(_),
+        OrderEventAny::Filled(fill),
+        rest @ ..,
+    ] = order.events_ref()
+    else {
+        panic!("Expected a single limit order and fill");
+    };
+
+    assert_eq!(init.price, Some(Price::from("50000.0")));
+    assert_eq!(init.time_in_force, TimeInForce::Ioc);
+    assert_eq!(init.reduce_only, scenario != "remainder");
+
+    if remainder {
+        assert!(matches!(rest, [OrderEventAny::Canceled(_)]));
+    } else {
+        assert!(rest.is_empty());
+    }
+
+    assert_eq!(fill.venue_order_id, venue_order_id);
+    assert_eq!(
+        fill.trade_id,
+        TradeId::from("54e5b6bbee83a181-0000000000030d44")
+    );
+    assert_eq!(fill.last_qty, Quantity::from("0.00028"));
+    assert_eq!(fill.last_px, Price::from("50001.0"));
+    assert_eq!(fill.commission, Some(Money::from("0.0063 USDC")));
+}
+
+#[rstest]
+#[case::shortfall("shortfall")]
+#[case::overfill("overfill")]
+#[case::repeated_trade("duplicate")]
+#[case::conflicting_fee("fee")]
+#[case::zero_execution_price("execution_price")]
+#[case::wrong_side("side")]
+#[case::wrong_id("cloid")]
+#[case::conflicting_ids("conflict")]
+#[case::zero("zero")]
+#[case::unrepresentable("overflow")]
+#[case::rounded("rounded")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_generate_mass_status_does_not_infer_trades_from_limit(#[case] mutation: &str) {
+    let (mut history, mut fills) = filled_limit_fixture();
+    let order = &mut history[0]["order"];
+    order["reduceOnly"] = json!(false);
+
+    match mutation {
+        "shortfall" | "duplicate" => order["origSz"] = json!("0.00056"),
+        "overfill" => {
+            order["reduceOnly"] = json!(true);
+            order["origSz"] = json!("0.00024");
+            order["sz"] = json!("0.00012");
+        }
+        "fee" => {}
+        "execution_price" => fills[0]["px"] = json!("0"),
+        "side" => order["side"] = json!("B"),
+        "conflict" => {
+            order["cloid"] = Value::Null;
+            order["origSz"] = json!("0.00056");
+        }
+        "cloid" => order["cloid"] = json!("0x00000000000000000000000000000005"),
+        "zero" => order["limitPx"] = json!("0"),
+        "overflow" => order["limitPx"] = json!("7000000000000000000000000"),
+        "rounded" => order["limitPx"] = json!("50000.00000001"),
+        _ => unreachable!(),
+    }
+
+    let two_fills = matches!(mutation, "duplicate" | "conflict" | "fee");
+    if two_fills {
+        let mut fill = fills[0].clone();
+        if mutation == "conflict" {
+            fill["cloid"] = json!("0x00000000000000000000000000000005");
+            fill["startPosition"] = json!("0.00056");
+            fill["tid"] = json!(5);
+        } else if mutation == "fee" {
+            fill["fee"] = json!("0.003");
+        }
+
+        fills.as_array_mut().unwrap().push(fill);
+    }
+
+    let (_client, cache, mass) = filled_limit_mass_status(history, fills, None).await;
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
+    let mut engine = ExecutionEngine::new(clock, cache.clone(), None);
+    engine.reconcile_execution_mass_status(&mass);
+
+    let venue_order_id = VenueOrderId::from("200004");
+    assert_eq!(mass.order_reports()[&venue_order_id].price, None);
+    assert_eq!(
+        mass.fill_reports()[&venue_order_id].len(),
+        1 + usize::from(two_fills)
+    );
+    assert_eq!(
+        cache
+            .borrow()
+            .orders_total_count(None, None, None, None, None),
+        0
+    );
+    assert_eq!(
+        mass.reports_complete(),
+        !matches!(mutation, "zero" | "overflow" | "rounded")
+    );
+}
+
+#[rstest]
+#[case::full("Limit", None, OrderType::Limit, Some("50000.0"))]
+#[case::partial("Limit", Some(60), OrderType::Limit, None)]
+#[case::remainder("remainder", None, OrderType::Limit, Some("50000.0"))]
+#[case::partial_remainder("remainder", Some(60), OrderType::Limit, None)]
+#[case::inconsistent_remainder("inconsistent", Some(60), OrderType::Limit, None)]
+#[case::market("Market", None, OrderType::Market, None)]
+#[case::triggered("Stop Limit", None, OrderType::Market, None)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_generate_mass_status_prices_only_fully_covered_limits(
+    #[case] label: &str,
+    #[case] lookback_mins: Option<u64>,
+    #[case] expected_type: OrderType,
+    #[case] expected_price: Option<&str>,
+) {
+    let (mut history, mut fills) = filled_limit_fixture();
+    match label {
+        "remainder" => history[0]["order"]["sz"] = json!("0.00072"),
+        "inconsistent" => history[0]["order"]["sz"] = json!("0.00088"),
+        _ => history[0]["order"]["orderType"] = json!(label),
+    }
+
+    history[0]["order"]["origSz"] = json!("0.001");
+    let mut latest = fills[0].clone();
+    latest["time"] = json!(get_atomic_clock_realtime().get_time_ms());
+    latest["startPosition"] = json!("0.00012");
+    latest["sz"] = json!("0.00012");
+    latest["tid"] = json!(5);
+    fills[0]["sz"] = json!("0.00016");
+    fills.as_array_mut().unwrap().push(latest);
+
+    let (_, _, mass) = filled_limit_mass_status(history, fills, lookback_mins).await;
+    let oid = VenueOrderId::from("200004");
+    let report = &mass.order_reports()[&oid];
+
+    assert_eq!(
+        mass.fill_reports()[&oid].len(),
+        if lookback_mins.is_some() { 1 } else { 2 }
+    );
+
+    let expected_qty = if matches!(label, "remainder" | "inconsistent") && lookback_mins.is_some() {
+        "0.00012"
+    } else {
+        "0.00028"
+    };
+
+    assert_eq!(report.filled_qty, Quantity::from(expected_qty));
+    assert_eq!(report.order_type, expected_type);
+    assert_eq!(report.price, expected_price.map(Price::from));
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_generate_mass_status_leaves_cached_filled_limit_unpriced(
+    #[values(false, true)] indexed: bool,
+) {
+    let state = query_recovery_state().await;
+
+    let order = if indexed {
+        query_recovery_order()
+    } else {
+        query_recovery_submitted_order()
+    };
+
+    let id = order.client_order_id();
+    let cloid = Cloid::from_client_order_id(id).to_hex();
+    let mut history = historical_order("BTC", 900_029);
+    history["order"]["origSz"] = json!("0.001");
+    history["order"]["limitPx"] = json!("93000");
+    history["order"]["cloid"] = json!(cloid);
+    *state.historical_orders_response.lock().await = Some(json!([history]));
+    let (mut client, _rx, cache) = create_test_execution_client(start_mock_server(state).await);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    add_test_perp_instrument_to_cache(&cache);
+    cache
+        .borrow_mut()
+        .add_order(order, None, None, false)
+        .unwrap();
+    let oid = VenueOrderId::from("900029");
+
+    if indexed {
+        cache
+            .borrow_mut()
+            .add_venue_order_id(&id, &oid, false)
+            .unwrap();
+    }
+
+    client.connect().await.unwrap();
+    let mass = client.generate_mass_status(None).await.unwrap().unwrap();
+    client.disconnect().await.unwrap();
+    let report = &mass.order_reports()[&oid];
+
+    assert_eq!(
+        report.client_order_id,
+        Some(if indexed {
+            ClientOrderId::from(cloid)
+        } else {
+            id
+        })
+    );
+    assert_eq!(report.price, None);
+    assert_eq!(mass.fill_reports()[&oid].len(), 2);
+}
+
 // A reduce-only stop sized 0.002 that closed a 0.0015 position: the venue reports it `filled`
 // with nothing remaining, while its two fills total only 0.0015
 fn capped_stop_fill(sz: &str, time_ms: u64, tid: u64) -> Value {
@@ -15338,6 +19542,110 @@ async fn test_generate_mass_status_filled_qty_by_status(
 }
 
 #[rstest]
+#[case::active(user_fill("BTC", 200_004))]
+#[case::settlement(settlement_fill("#200", 200_005, "7", "1"))]
+#[tokio::test]
+async fn test_generate_mass_status_requires_retained_commission(#[case] mut fill: Value) {
+    let state = TestServerState::default();
+    let mut active = frontend_order("BTC", 200_004);
+    active["origSz"] = json!("0.2");
+    *state.frontend_open_orders_response.lock().await = Some(json!([active]));
+    fill["feeToken"] = json!("UNKNOWN_FEE_TOKEN");
+    let oid = fill["oid"].as_u64().unwrap();
+    *state.user_fills_response.lock().await = Some(json!([fill]));
+    let addr = start_mock_server(state).await;
+    let (mut client, _rx, cache) = create_test_execution_client(addr);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    client.connect().await.unwrap();
+
+    let excluded = client.generate_mass_status(Some(1)).await.unwrap().unwrap();
+    let retained = client.generate_mass_status(None).await;
+    client.disconnect().await.unwrap();
+
+    assert!(!excluded.reports_complete());
+    assert!(excluded.lookback_start().is_some());
+    assert!(excluded.fill_reports().is_empty());
+    assert!(excluded.position_settlements().is_empty());
+    assert_eq!(excluded.order_reports().len(), 1);
+    let report = &excluded.order_reports()[&VenueOrderId::from("200004")];
+    assert_eq!(report.quantity, Quantity::from("0.20000"));
+    assert_eq!(report.filled_qty, Quantity::from("0.10000"));
+    let error = format!("{:#}", retained.unwrap_err());
+    assert!(error.contains(&format!("venue order {oid}")));
+    assert!(error.contains("Unknown fee token"));
+}
+
+#[rstest]
+#[case::direct(1, false)]
+#[case::sibling(0, false)]
+#[case::malformed_before_sibling(0, true)]
+#[tokio::test]
+async fn test_generate_mass_status_requires_submitted_order_commission(
+    #[case] cloid_index: usize,
+    #[case] malformed_first: bool,
+) {
+    let state = query_recovery_state().await;
+    let order = query_recovery_submitted_order();
+    let cloid = Cloid::from_client_order_id(order.client_order_id()).to_hex();
+    let mut fills = query_recovery_fills();
+    fills[cloid_index]["cloid"] = json!(cloid);
+    let mut invalid = fills.clone();
+    invalid[1]["fee"] = json!("100000000000000");
+
+    if malformed_first {
+        let mut malformed = user_fill("BTC", 900_029);
+        malformed["cloid"] = json!("");
+        invalid.as_array_mut().unwrap().insert(0, malformed);
+    }
+
+    *state.user_fills_response.lock().await = Some(invalid);
+    let (mut client, _rx, _cache, _engine) = query_recovery_client(state.clone(), order).await;
+    let cmd = GenerateFillReportsBuilder::default()
+        .ts_init(UnixNanos::default())
+        .build()
+        .unwrap();
+
+    let result = client.generate_mass_status(None).await;
+    let direct = client.generate_fill_reports(cmd.clone()).await;
+    *state.user_fills_response.lock().await = Some(fills);
+    let recovered = client.generate_fill_reports(cmd).await.unwrap();
+    client.disconnect().await.unwrap();
+
+    let error = format!("{:#}", result.unwrap_err());
+    assert!(error.contains("venue order 900029"));
+    assert!(error.contains("Failed to create commission from fee"));
+    assert!(format!("{:#}", direct.unwrap_err()).contains("Fill snapshot incomplete"));
+    assert_eq!(recovered.len(), 2);
+    assert_eq!(recovered[0].commission, Money::from("0.010 USDC"));
+    assert_eq!(recovered[1].commission, Money::from("-0.002 USDC"));
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_generate_mass_status_requires_commission_at_history_cap(
+    #[values(false, true)] conflicting_cloid: bool,
+) {
+    let mut history = json!([historical_order("BTC", 900_029)]);
+    pad_to_venue_cap(&mut history, &historical_order("BTC", 0), &["order", "oid"]);
+    let mut fills = query_recovery_fills();
+
+    if conflicting_cloid {
+        history[0]["order"]["cloid"] = json!("0x00000000000000000000000000000004");
+        fills[1]["cloid"] = json!("0x00000000000000000000000000000005");
+    }
+
+    fills[1]["fee"] = json!("100000000000000");
+
+    let error = capped_stop_mass_status(history, fills, None)
+        .await
+        .unwrap_err();
+
+    let error = format!("{error:#}");
+    assert!(error.contains("venue order 900029"));
+    assert!(error.contains("Failed to create commission from fee"));
+}
+
+#[rstest]
 #[case::required(
     200_004,
     "100000000000000",
@@ -15502,8 +19810,7 @@ async fn test_generate_mass_status_marks_unusable_fill_row_incomplete() {
 #[rstest]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_generate_mass_status_ignores_historical_rows_without_retained_fills() {
-    // Historical rows feed the snapshot only through retained fills; with none,
-    // an unusable historical row is not snapshot coverage and must not flag it
+    // Terminal history contributes order reports only for retained fills
     let state = TestServerState::default();
     *state.historical_orders_response.lock().await =
         Some(json!([historical_order("NOCOIN", 230_002),]));
@@ -15530,47 +19837,184 @@ async fn test_generate_mass_status_ignores_historical_rows_without_retained_fill
 }
 
 #[rstest]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_generate_mass_status_preserves_valid_rows_when_rows_unusable() {
-    let state = TestServerState::default();
-    *state.frontend_open_orders_response.lock().await = Some(json!([
-        frontend_order("BTC", 200_001),
-        frontend_order("NOCOIN", 200_002),
-    ]));
+#[case::unresolved(frontend_order("NOCOIN", 200_002))]
+#[case::undecodable(json!({"coin": "BTC", "oid": 200_002}))]
+#[case::unidentified(json!({"oid": 200_002}))]
+#[case::unmappable({
+    let mut order = frontend_order("BTC", 200_002);
+    order["sz"] = json!("0.2");
+    order
+})]
+#[tokio::test]
+async fn test_generate_mass_status_rejects_unusable_rest_order(
+    #[case] invalid: Value,
+    #[values(false, true)] capped: bool,
+) {
+    let state = if capped {
+        capped_builder_snapshot_state().await
+    } else {
+        TestServerState::default()
+    };
+
+    *state.frontend_open_orders_response.lock().await =
+        Some(json!([frontend_order("BTC", 200_001), invalid]));
     let addr = start_mock_server(state).await;
-    let (mut client, _rx, cache) = create_test_execution_client(addr);
+    let mut config = create_test_exec_config(addr);
+    config.perp_dexes = Some(Vec::new());
+    let (mut client, _rx, cache) = create_test_execution_client_from_config(config);
     add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
     client.connect().await.unwrap();
 
-    let mass = client
-        .generate_mass_status(None)
-        .await
-        .unwrap()
-        .expect("mass status payload");
-
-    assert!(
-        mass.order_reports()
-            .contains_key(&VenueOrderId::from("200001")),
-        "the decodable row is preserved",
-    );
-    assert!(
-        !mass.reports_complete(),
-        "an unresolvable row must mark the snapshot incomplete",
-    );
-    assert_eq!(mass.lookback_start(), None);
-
+    let result = client.generate_mass_status(Some(1)).await;
     client.disconnect().await.unwrap();
+
+    let error = result.unwrap_err();
+    assert_eq!(error.to_string(), "failed to generate order status reports");
+    assert!(format!("{error:#}").contains("Open-order snapshot incomplete"));
 }
 
 #[rstest]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_generate_mass_status_marks_unusable_historical_row_incomplete() {
+#[tokio::test]
+async fn test_generate_mass_status_skips_excluded_open_order_before_decoding() {
     let state = TestServerState::default();
+    let mut excluded = frontend_order("#200", 200_002);
+    excluded["sz"] = json!("not-a-decimal");
+    *state.frontend_open_orders_response.lock().await =
+        Some(json!([frontend_order("BTC", 200_001), excluded]));
+    let mut history = historical_order("#200", 200_002);
+    history["status"] = json!("open");
+    history["order"]["sz"] = json!("0.2");
+    *state.historical_orders_response.lock().await =
+        Some(json!([history, historical_order("", 200_003)]));
+    let addr = start_mock_server(state).await;
+    let mut config = create_test_exec_config(addr);
+    config.product_types = vec![HyperliquidProductType::Perp];
+    let (mut client, _rx, cache) = create_test_execution_client_from_config(config);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    client.connect().await.unwrap();
+
+    let cmd = GenerateOrderStatusReports::new(
+        UUID4::new(),
+        UnixNanos::default(),
+        true,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+
+    let periodic = client.generate_order_status_reports(&cmd).await;
+    let startup = client.generate_mass_status(None).await;
+    client.disconnect().await.unwrap();
+
+    assert!(format!("{:#}", periodic.unwrap_err()).contains("Open-order snapshot incomplete"));
+    let mass = startup.unwrap().unwrap();
+    assert!(mass.reports_complete());
+    assert_eq!(mass.order_reports().len(), 1);
+    let report = &mass.order_reports()[&VenueOrderId::from("200001")];
+    assert_eq!(report.order_status, OrderStatus::Accepted);
+    assert_eq!(report.quantity, Quantity::from("0.10000"));
+}
+
+#[rstest]
+#[case::snapshot(false, "Open-order snapshot incomplete: unidentified coin")]
+#[case::history(true, "unusable active order 200002: unidentified coin")]
+#[tokio::test]
+async fn test_generate_mass_status_rejects_unidentified_product(
+    #[case] history: bool,
+    #[case] message: &str,
+) {
+    let state = TestServerState::default();
+
+    if history {
+        let mut row = historical_order("", 200_002);
+        row["status"] = json!("open");
+        row["order"]["sz"] = json!("0.1");
+        *state.historical_orders_response.lock().await = Some(json!([row]));
+    } else {
+        *state.frontend_open_orders_response.lock().await =
+            Some(json!([frontend_order("", 200_002)]));
+    }
+
+    let addr = start_mock_server(state).await;
+    let mut config = create_test_exec_config(addr);
+    config.product_types = vec![HyperliquidProductType::Outcome];
+    let (mut client, _rx, cache) = create_test_execution_client_from_config(config);
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    client.connect().await.unwrap();
+
+    let result = client.generate_mass_status(None).await;
+    client.disconnect().await.unwrap();
+
+    assert!(format!("{:#}", result.unwrap_err()).contains(message));
+}
+
+#[rstest]
+#[case::active_only(historical_order("NOCOIN", 230_002), "open", false)]
+#[case::with_retained_fill(historical_order("NOCOIN", 230_002), "triggered", true)]
+#[case::invalid_size({
+    let mut row = historical_order("BTC", 230_002);
+    row["order"]["origSz"] = json!("0.05");
+    row
+}, "open", false)]
+#[case::invalid_time({
+    let mut row = historical_order("BTC", 230_002);
+    row["statusTimestamp"] = json!(u64::MAX);
+    row
+}, "open", false)]
+#[tokio::test]
+async fn test_generate_mass_status_rejects_unusable_active_history(
+    #[case] mut active: Value,
+    #[case] status: &str,
+    #[case] retained: bool,
+) {
+    active["status"] = json!(status);
+    active["order"]["sz"] = json!("0.1");
+    let history = json!([active, historical_order("BTC", 230_001)]);
+
+    let fills = if retained {
+        json!([user_fill("BTC", 230_001)])
+    } else {
+        json!([])
+    };
+
+    let error = capped_stop_mass_status(history, fills, None)
+        .await
+        .unwrap_err();
+
+    assert!(format!("{error:#}").contains("unusable active order 230002"));
+}
+
+#[rstest]
+#[case::terminal({
+    let mut earlier = historical_order("NOCOIN", 210_002);
+    earlier["status"] = json!("open");
+    json!([historical_order("NOCOIN", 210_002), earlier])
+})]
+#[case::triggered({
+    let mut history = capped_stop_history("triggered", "0.002", true);
+    history[1]["order"]["origSz"] = json!("0.001");
+    history
+})]
+#[case::triggered_at_open({
+    let mut history = capped_stop_history("triggered", "0.002", true);
+    history[1]["order"]["origSz"] = json!("0.001");
+    history[1]["statusTimestamp"] = history[0]["statusTimestamp"].clone();
+    history
+})]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_generate_mass_status_marks_unusable_historical_row_incomplete(
+    #[case] mut history: Value,
+) {
+    let state = TestServerState::default();
+    history
+        .as_array_mut()
+        .unwrap()
+        .push(historical_order("BTC", 210_001));
     *state.user_fills_response.lock().await = Some(json!([user_fill("BTC", 210_001)]));
-    *state.historical_orders_response.lock().await = Some(json!([
-        historical_order("BTC", 210_001),
-        historical_order("NOCOIN", 210_002),
-    ]));
+    *state.historical_orders_response.lock().await = Some(history);
     let addr = start_mock_server(state).await;
     let (mut client, _rx, cache) = create_test_execution_client(addr);
     add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
@@ -15582,14 +20026,19 @@ async fn test_generate_mass_status_marks_unusable_historical_row_incomplete() {
         .unwrap()
         .expect("mass status payload");
 
-    assert!(
-        mass.fill_reports()
-            .contains_key(&VenueOrderId::from("210001")),
-        "the decodable fill and its historical order are preserved",
-    );
+    let oid = VenueOrderId::from("210001");
+    let orders = mass.order_reports();
+    let fills = mass.fill_reports();
+    assert_eq!(orders.len(), 1);
+    assert_eq!(orders[&oid].order_status, OrderStatus::Filled);
+    assert_eq!(orders[&oid].filled_qty, Quantity::from("0.10000"));
+    assert_eq!(fills.len(), 1);
+    assert_eq!(fills[&oid].len(), 1);
+    assert_eq!(fills[&oid][0].last_qty, Quantity::from("0.10000"));
+    assert_eq!(fills[&oid][0].commission, Money::from("0.01 USDC"));
     assert!(
         !mass.reports_complete(),
-        "an unresolvable historical row must mark the snapshot incomplete",
+        "an unusable historical row must mark the snapshot incomplete",
     );
     assert_eq!(mass.lookback_start(), None);
 
@@ -16168,8 +20617,7 @@ async fn test_stop_aborts_ws_stream_and_pending_tasks() {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_stop_aborts_outcome_settlement_poll() {
     let state = TestServerState::default();
-    let info_requests = state.info_requests.clone();
-    let addr = start_mock_server(state).await;
+    let addr = start_mock_server(state.clone()).await;
     let mut config = create_test_exec_config(addr);
     config.outcome_settlement_poll_secs = 1;
     let (mut client, _rx, cache) = create_test_execution_client_from_config(config);
@@ -16177,63 +20625,109 @@ async fn test_stop_aborts_outcome_settlement_poll() {
 
     client.start().unwrap();
     client.connect().await.unwrap();
-    wait_until_async(
-        || {
-            let info_requests = info_requests.clone();
-            async move {
-                info_requests
-                    .lock()
-                    .await
-                    .iter()
-                    .any(|request| request.get("type") == Some(&json!("outcomeMeta")))
-            }
-        },
-        Duration::from_secs(2),
-    )
-    .await;
+    state.pause_next_info.store(true, Ordering::Release);
+    tokio::time::timeout(Duration::from_secs(5), state.info_started.notified())
+        .await
+        .expect("the settlement poll did not request outcome metadata");
+    let requests_at_stop = state.info_requests.lock().await.clone();
+    assert_eq!(requests_at_stop.last().unwrap()["type"], "outcomeMeta");
 
     client.stop().unwrap();
-    let count_at_stop = info_requests
-        .lock()
-        .await
-        .iter()
-        .filter(|request| request.get("type") == Some(&json!("outcomeMeta")))
-        .count();
-    tokio::time::sleep(Duration::from_millis(1_100)).await;
-    let count_after_stop = info_requests
-        .lock()
-        .await
-        .iter()
-        .filter(|request| request.get("type") == Some(&json!("outcomeMeta")))
-        .count();
-
-    assert_eq!(count_after_stop, count_at_stop);
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        state.paused_info_finished.cancelled(),
+    )
+    .await
+    .expect("stop did not abort the settlement poll's in-flight request");
+    assert_eq!(*state.info_requests.lock().await, requests_at_stop);
+    assert!(!client.is_connected());
+    client.disconnect().await.unwrap();
 }
 
-// `await_account_registered` hard-codes a 30s timeout inside `connect()`,
-// so exercising the timeout path costs ~30s per test run. The cheap,
-// deterministic version requires plumbing an injectable timeout through
-// `HyperliquidExecutionClientConfig` or `connect()` -- a public-API change
-// that does not belong inside a test-only patch. The test stays here as
-// documentation of the production gap and runs only when invoked by name
-// (`cargo test ... -- --ignored`).
-#[ignore = "blocks ~30s on hard-coded await_account_registered timeout; revisit once timeout is injectable"]
 #[rstest]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(start_paused = true)]
 async fn test_connect_times_out_when_account_never_registers() {
+    let _capture_guard = capture_execution_warnings().await;
     let state = TestServerState::default();
-    let addr = start_mock_server(state).await;
-    let (mut client, _rx, _cache) = create_test_execution_client(addr);
+    let addr = with_clock_hold(
+        "Hyperliquid execution mock startup",
+        start_mock_server(state),
+    )
+    .await;
+    let registry = SocketReconnectRegistry::default();
+    let (mut client, mut rx, cache) = registry.scope(|| create_test_execution_client(addr));
+    let endpoint = Ustr::from("hyperliquid-user-streams");
+    client.start().unwrap();
 
-    let result = tokio::time::timeout(Duration::from_secs(40), client.connect()).await;
-    let inner = result.expect("connect should not exceed harness timeout");
-    assert!(
-        inner.is_err(),
-        "connect must fail when account never registers"
-    );
+    // The socket stays registered until the live stream task joins, so observe the timeout warning
+    // before resuming real time for teardown.
+    let timeout_error = "Timeout waiting for account HYPERLIQUID-001 to be registered after 30s";
+    let teardown_warning =
+        format!("Connect failed after WS started, tearing down: {timeout_error}");
+    let teardown_started = || EXECUTION_WARNINGS.0.lock().contains(&teardown_warning);
 
+    let error = {
+        let mut connect = std::pin::pin!(client.connect());
+
+        let started = with_clock_hold("Hyperliquid execution account bootstrap", async {
+            let event = tokio::select! {
+                biased;
+                result = &mut connect => panic!("connect finished before account registration: {result:?}"),
+                event = rx.recv() => event.expect("account state sender closed"),
+            };
+
+            let ExecutionEvent::Account(account) = event else {
+                panic!("expected initial account state, received {event:?}");
+            };
+
+            assert_eq!(account.account_id, AccountId::from("HYPERLIQUID-001"));
+            assert!(cache.borrow().account(&account.account_id).is_none());
+            assert!(poll!(&mut connect).is_pending());
+            tokio::time::Instant::now()
+        })
+        .await;
+
+        let teardown = poll_fn(|cx| {
+            let result = connect.as_mut().poll(cx);
+            if teardown_started() {
+                Poll::Ready(result)
+            } else {
+                assert!(
+                    result.is_pending(),
+                    "connect returned without timing out: {result:?}"
+                );
+                Poll::Pending
+            }
+        });
+
+        let deadline = Duration::from_secs(30);
+        // Allow the polling interval and timer granularity after the deadline
+        let bound = deadline + Duration::from_millis(20);
+        let result = tokio::time::timeout_at(started + bound, teardown)
+            .await
+            .expect("account registration did not start teardown at the deadline");
+        let elapsed = started.elapsed();
+        assert!(
+            (deadline..=bound).contains(&elapsed),
+            "account registration started teardown outside the deadline window: {elapsed:?}"
+        );
+
+        // Teardown joins live runtime tasks, which keep real time
+        tokio::time::resume();
+
+        match result {
+            Poll::Ready(result) => result.unwrap_err(),
+            Poll::Pending => tokio::time::timeout(Duration::from_secs(15), connect)
+                .await
+                .expect("account registration timeout did not finish socket teardown")
+                .unwrap_err(),
+        }
+    };
+
+    assert_eq!(error.to_string(), timeout_error);
     assert!(!client.is_connected());
     assert!(client.pending_tasks_all_finished());
+    assert!(registry.handle(*HYPERLIQUID_CLIENT_ID, endpoint).is_none());
 }
 
 #[rstest]
@@ -16305,7 +20799,11 @@ async fn test_command_venue_rejection_preserves_reason_once(
         let mut expected_causes = Vec::new();
 
         match command {
-            "submit" => client.submit_order(make_submit_cmd(&orders[0])).unwrap(),
+            "submit" => {
+                let command = make_submit_cmd(&orders[0]);
+                expected_causes.push(command.command_id);
+                client.submit_order(command).unwrap();
+            }
             "modify" => {
                 let command = make_modify_cmd(&orders[0], Some(VenueOrderId::from("81234")));
                 expected_causes.push(command.command_id);
@@ -16328,6 +20826,9 @@ async fn test_command_venue_rejection_preserves_reason_once(
                     orders.iter().map(Order::client_order_id).collect(),
                     UnixNanos::default(),
                 );
+
+                let command_id = UUID4::new();
+                expected_causes.extend(orders.iter().map(|_| command_id));
                 client
                     .submit_order_list(SubmitOrderList::new(
                         order.trader_id(),
@@ -16338,8 +20839,9 @@ async fn test_command_venue_rejection_preserves_reason_once(
                         None,
                         None,
                         None,
-                        UUID4::new(),
+                        command_id,
                         UnixNanos::default(),
+                        None,
                         None,
                     ))
                     .unwrap();
@@ -16366,6 +20868,7 @@ async fn test_command_venue_rejection_preserves_reason_once(
                         UnixNanos::default(),
                         None,
                         None,
+                        None,
                     ))
                     .unwrap();
             }
@@ -16390,7 +20893,10 @@ async fn test_command_venue_rejection_preserves_reason_once(
                     OrderEventAny::Rejected(rejected) if matches!(command, "submit" | "list") => {
                         assert_eq!(rejected.reason.as_str(), reason);
                         assert!(!rejected.reconciliation);
-                        assert_eq!(rejected.causation_id, None);
+                        assert_eq!(
+                            rejected.causation_id,
+                            expected_causes.get(outcomes.len()).copied()
+                        );
                         outcomes.push(OrderEventAny::Rejected(rejected));
                     }
                     OrderEventAny::ModifyRejected(rejected) if command == "modify" => {
@@ -16474,6 +20980,7 @@ async fn test_command_after_stop_emits_denial(#[case] command: &str) {
                 UnixNanos::default(),
                 None,
                 None,
+                None,
             ))
             .unwrap(),
         "cancel_all" => client
@@ -16486,19 +20993,9 @@ async fn test_command_after_stop_emits_denial(#[case] command: &str) {
     }
 
     let events = if command == "modify" {
-        drain_command_refusals(
-            &mut rx,
-            OrderEventType::ModifyDenied,
-            Duration::from_millis(250),
-        )
-        .await
+        drain_command_refusals(&client, &mut rx, OrderEventType::ModifyDenied).await
     } else {
-        drain_command_refusals(
-            &mut rx,
-            OrderEventType::CancelDenied,
-            Duration::from_millis(250),
-        )
-        .await
+        drain_command_refusals(&client, &mut rx, OrderEventType::CancelDenied).await
     };
     assert_eq!(
         events,
@@ -16536,12 +21033,7 @@ async fn test_modify_order_missing_asset_emits_denial() {
     client
         .modify_order(make_modify_cmd(&order, Some(VenueOrderId::from("92345"))))
         .unwrap();
-    let events = drain_command_refusals(
-        &mut rx,
-        OrderEventType::ModifyDenied,
-        Duration::from_millis(250),
-    )
-    .await;
+    let events = drain_command_refusals(&client, &mut rx, OrderEventType::ModifyDenied).await;
     assert_eq!(
         events,
         vec![(
@@ -16722,6 +21214,7 @@ async fn test_companion_fills_keep_known_reduce_only_cloid(
             UUID4::new(),
             ts_init,
             ts_init,
+            None,
         )))
         .unwrap();
 
@@ -16738,6 +21231,7 @@ async fn test_companion_fills_keep_known_reduce_only_cloid(
                 ts_init,
                 ts_init,
                 false,
+                None,
             )))
             .unwrap();
     }
@@ -16779,6 +21273,7 @@ async fn test_companion_fills_keep_known_reduce_only_cloid(
         None,
         None,
         Some(probe.command_id),
+        None,
     );
 
     let fills = if worker {
@@ -17047,6 +21542,7 @@ async fn test_report_tasks_match_inline_fields() {
         None,
         None,
         None,
+        None,
     );
 
     let fills = GenerateFillReports::new(
@@ -17058,12 +21554,14 @@ async fn test_report_tasks_match_inline_fields() {
         Some(UnixNanos::from(1_700_000_000_000_000_000_u64)),
         None,
         None,
+        None,
     );
 
     let positions = GeneratePositionStatusReports::new(
         UUID4::new(),
         UnixNanos::default(),
         instrument,
+        None,
         None,
         None,
         None,
@@ -17183,7 +21681,7 @@ async fn test_order_report_task_finishes_with_current_modify_state(
     let task = client.generate_order_status_report_task(&command).unwrap();
     tokio::spawn(task.collection).await.unwrap();
 
-    dispatch.mark_pending_modify(coid, old_oid, Quantity::from("0.2"));
+    dispatch.mark_pending_modify(coid, old_oid, Quantity::from("0.2"), None);
 
     if transition != "pending" && transition != "newer" {
         dispatch.clear_pending_modify(&coid);
@@ -17264,7 +21762,7 @@ async fn test_order_report_task_finishes_accepted_with_current_binding(
     assert!(rx.try_recv().is_err());
     let current_oid = VenueOrderId::from(if superseded { "103" } else { "101" });
     dispatch.record_venue_order_id(coid, current_oid);
-    dispatch.mark_pending_modify(coid, current_oid, Quantity::from("0.2"));
+    dispatch.mark_pending_modify(coid, current_oid, Quantity::from("0.2"), None);
     let result = (task.finish)();
 
     if superseded {
@@ -17385,6 +21883,7 @@ async fn test_report_task_uses_instruments_before_connect(#[values(false, true)]
         None,
         None,
         None,
+        None,
     );
 
     let reports = generate_fills(&client, command, worker).await.unwrap();
@@ -17487,6 +21986,7 @@ async fn test_live_execution_report_tasks(#[case] environment: HyperliquidEnviro
         None,
         None,
         None,
+        None,
     );
 
     let fills = GenerateFillReports::new(
@@ -17498,12 +21998,14 @@ async fn test_live_execution_report_tasks(#[case] environment: HyperliquidEnviro
         None,
         None,
         None,
+        None,
     );
 
     let positions = GeneratePositionStatusReports::new(
         UUID4::new(),
         UnixNanos::default(),
         instrument,
+        None,
         None,
         None,
         None,
@@ -17592,6 +22094,7 @@ async fn test_report_tasks_preserve_collection_errors(#[case] kind: &str, #[case
                 None,
                 None,
                 None,
+                None,
             );
             (
                 client
@@ -17613,6 +22116,7 @@ async fn test_report_tasks_preserve_collection_errors(#[case] kind: &str, #[case
                 None,
                 None,
                 None,
+                None,
             );
             (
                 client.generate_fill_reports(cmd.clone()).await.unwrap_err(),
@@ -17625,6 +22129,7 @@ async fn test_report_tasks_preserve_collection_errors(#[case] kind: &str, #[case
             let cmd = GeneratePositionStatusReports::new(
                 UUID4::new(),
                 UnixNanos::default(),
+                None,
                 None,
                 None,
                 None,
@@ -17668,7 +22173,7 @@ async fn test_canceled_report_task_never_promotes_replacement() {
     let dispatch = client.ws_dispatch_state();
     dispatch.register_context(OrderContext::from(&order));
     dispatch.record_venue_order_id(coid, VenueOrderId::from("101"));
-    dispatch.mark_pending_modify(coid, VenueOrderId::from("101"), Quantity::from("0.2"));
+    dispatch.mark_pending_modify(coid, VenueOrderId::from("101"), Quantity::from("0.2"), None);
     let cmd = make_status_report_cmd(Some(coid), None);
     let task = client.generate_order_status_report_task(&cmd).unwrap();
     state.pause_next_info.store(true, Ordering::Release);
@@ -18132,6 +22637,7 @@ async fn test_execution_product_scope_denies_order_commands(
                 UUID4::new(),
                 UnixNanos::default(),
                 None,
+                None,
             );
             client.submit_order_list(cmd).unwrap();
         }
@@ -18154,6 +22660,7 @@ async fn test_execution_product_scope_denies_order_commands(
                 vec![cancel],
                 UUID4::new(),
                 UnixNanos::default(),
+                None,
                 None,
                 None,
             );
@@ -18232,6 +22739,7 @@ async fn test_execution_product_scope_batch_cancel_keeps_allowed_entries() {
         UnixNanos::default(),
         None,
         None,
+        None,
     );
 
     client.batch_cancel_orders(cmd).unwrap();
@@ -18265,7 +22773,7 @@ async fn test_execution_product_scope_does_not_resolve_perp_as_spot() {
     *state.perp_clearinghouse_response.lock().await = Some(clearinghouse_position("BTC"));
     *state.frontend_open_orders_response.lock().await = Some(json!([frontend_order("BTC", 101)]));
     *state.user_fills_response.lock().await = Some(json!([user_fill("BTC", 101)]));
-    let addr = start_mock_server(state).await;
+    let addr = start_mock_server(state.clone()).await;
     let mut config = create_test_exec_config(addr);
     config.product_types = vec![HyperliquidProductType::Perp];
     let (mut client, _rx, cache) = create_test_execution_client_from_config(config);
@@ -18286,6 +22794,10 @@ async fn test_execution_product_scope_does_not_resolve_perp_as_spot() {
     );
     client.on_instrument(spot);
 
+    let error = client.generate_mass_status(None).await.unwrap_err();
+    assert!(format!("{error:#}").contains("unresolved instrument BTC for order 101"));
+
+    *state.frontend_open_orders_response.lock().await = Some(json!([]));
     let mass = client.generate_mass_status(None).await.unwrap().unwrap();
 
     assert!(
@@ -18307,6 +22819,7 @@ async fn test_execution_product_scope_does_not_resolve_perp_as_spot() {
     add_test_perp_instrument_to_cache(&cache);
     let perp_id = InstrumentId::from(HYPERLIQUID_TEST_INSTRUMENT);
     client.on_instrument(cache.borrow().instrument(&perp_id).unwrap().clone());
+    *state.frontend_open_orders_response.lock().await = Some(json!([frontend_order("BTC", 101)]));
     let restored = client.generate_mass_status(None).await.unwrap().unwrap();
     let oid = VenueOrderId::from("101");
 
@@ -18353,7 +22866,7 @@ async fn test_execution_product_scope_filters_live_and_reconnected_fills(
 
     for cycle in 0..2 {
         if cycle == 1 {
-            request_user_streams_reconnect(&registry);
+            request_user_streams_reconnect(&registry).await;
         }
         wait_until_async(
             || async { state.ws_subscriptions.lock().await.len() == (cycle + 1) * 4 },
@@ -18874,6 +23387,7 @@ async fn test_perp_dexes_scope_treats_excluded_dex_as_outside_report_coverage() 
             UnixNanos::default(),
             UnixNanos::default(),
             false,
+            None,
         )))
         .unwrap();
 

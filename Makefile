@@ -209,7 +209,7 @@ CORE_SELECTED_FEATURES := $(subst $(space),$(comma),$(strip $(CORE_SELECTED_FEAT
 STANDARD_PRECISION_ARGS := --workspace --exclude nautilus-blockchain --no-default-features --lib --tests --features "ffi,python"
 SIM_PACKAGES := -p nautilus-common -p nautilus-core -p nautilus-event-store \
 	-p nautilus-network -p nautilus-execution -p nautilus-live -p nautilus-aperiodic -p nautilus-gridnews
-SIM_ADAPTER_PACKAGES := -p nautilus-okx -p nautilus-coinapi -p nautilus-derive -p nautilus-finfeed -p nautilus-kalshi
+SIM_ADAPTER_PACKAGES := -p nautilus-okx -p nautilus-coinapi -p nautilus-derive -p nautilus-finfeed -p nautilus-kalshi -p nautilus-lighter
 SIM_MODULE_FILTER := test(dst::)
 SIM_ADAPTER_FILTERSET := $(SIM_MODULE_FILTER) + package(nautilus-finfeed) + package(nautilus-kalshi)
 SIM_FILTERSET := package(nautilus-common) + package(nautilus-event-store) + \
@@ -649,7 +649,6 @@ loc: check-tokei-installed  #-- Count Rust and Python lines of code, excluding t
 		--exclude test_data \
 		--exclude 'patches/**' \
 		--exclude crates/adapters/binance/src/spot/sbe/generated \
-		--exclude crates/serialization/generated \
 		--exclude '*.pyi'
 
 #== Dependencies
@@ -663,7 +662,11 @@ outdated: check-edit-installed  #-- Check for outdated dependencies
 		name=$${tool%%:*}; current=$${tool##*:}; \
 		latest=$$(cargo search $$name --limit 1 2>/dev/null | head -1 | awk -F\" '{print $$2}'); \
 		if [ "$$current" != "$$latest" ]; then \
-			printf "$(YELLOW)  $$name: $$current → $$latest$(RESET)\n"; \
+			owner=""; \
+			if grep -Fqx "[$$name]" "$${NAUTILUS_ENGINEERING_TOOLS_FILE:-.nautilus-engineering/tools.toml}"; then \
+				owner=" [nautilus_engineering]"; \
+			fi; \
+			printf "$(YELLOW)  $$name: $$current -> $$latest$$owner$(RESET)\n"; \
 			outdated_count=$$((outdated_count + 1)); \
 		fi; \
 	done; \
@@ -764,7 +767,7 @@ check-docsrs: check-cargo-cooldown check-hack-installed #-- Check documentation 
 	$(Q)bash scripts/ci/check-nightly-toolchain.bash docsrs "$(DOCSRS_TOOLCHAIN)"
 	cargo +$(DOCSRS_TOOLCHAIN) hack --workspace --ignore-private --ignore-unknown-features \
 		--features arrow,arrow-display,cloud,defi \
-		--features example-databento,examples,ffi,high-precision,host \
+		--features example-databento,examples,ffi,high-precision \
 		--features hypersync,indicators,live,node,persistence,plugin \
 		--features postgres,redis,replay,sbe,simulation,streaming,test-support \
 		--features tracing-bridge,transport-sockudo,turmoil \
@@ -992,6 +995,7 @@ test-scripts:  #-- Run repository script tests
 	$(call run_script_test,bash .pre-commit-hooks/test_check_logging_conventions.sh)
 	$(call run_script_test,bash .pre-commit-hooks/test_check_nautilus_conventions.bash)
 	$(call run_script_test,bash .pre-commit-hooks/test_check_pyo3_conventions.sh)
+	$(call run_script_test,bash .pre-commit-hooks/test_check_tokio_usage.bash)
 	$(call run_script_test,bash .pre-commit-hooks/test_check_typos.sh)
 	$(call run_script_test,bash .pre-commit-hooks/test_check_unicode_typography.sh)
 	$(call run_script_test,bash .pre-commit-hooks/test_check_ustr_conventions.sh)
@@ -1022,6 +1026,7 @@ test-scripts:  #-- Run repository script tests
 	$(call run_script_test,bash scripts/ci/test-validate-wheel-upload.bash)
 	$(call run_script_test,bash scripts/ci/test-verify-published-registries-crates.bash)
 	$(call run_script_test,bash scripts/test-check-cargo-cooldown.bash)
+	$(call run_script_test,bash scripts/test-check-outdated.bash)
 	$(call run_script_test,bash scripts/test-cargo-ci-benches.bash)
 	$(call run_script_test,bash scripts/test-clippy-strict-audit.bash)
 	$(call run_script_test,python3 -B scripts/test-security-audit.py)

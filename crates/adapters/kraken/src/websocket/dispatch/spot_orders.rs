@@ -71,6 +71,8 @@ pub enum PendingOperation {
 pub struct PendingRequest {
     /// The pending operation type.
     pub operation: PendingOperation,
+    /// Originating command ID for event causation correlation.
+    pub command_id: Option<UUID4>,
     /// Client order IDs associated with this request.
     pub client_order_ids: Vec<ClientOrderId>,
     /// Venue order IDs associated with this request, if known.
@@ -626,9 +628,20 @@ impl OrderRequestState {
                 .as_ref()
                 .and_then(KrakenWsOrderResponseResult::order)
                 .and_then(|r| r.order_id.as_deref());
-            self.emit_order_accepted(client_order_id, order_id, ts_event_ns, link_order);
+            self.emit_order_accepted(
+                client_order_id,
+                order_id,
+                ts_event_ns,
+                pending.command_id,
+                link_order,
+            );
         } else {
-            self.emit_order_rejected(client_order_id, response.error.as_deref(), ts_event_ns);
+            self.emit_order_rejected(
+                client_order_id,
+                response.error.as_deref(),
+                ts_event_ns,
+                pending.command_id,
+            );
         }
     }
 
@@ -637,6 +650,7 @@ impl OrderRequestState {
         client_order_id: ClientOrderId,
         order_id: Option<&str>,
         ts_event_ns: u64,
+        causation_id: Option<UUID4>,
         link_order: &impl Fn(VenueOrderId, ClientOrderId),
     ) {
         if self
@@ -685,6 +699,7 @@ impl OrderRequestState {
                     ts_event_ns.into(),
                     ts_event_ns.into(),
                     false,
+                    causation_id,
                 );
 
                 self.emitter
@@ -702,6 +717,7 @@ impl OrderRequestState {
         client_order_id: ClientOrderId,
         reason: Option<&str>,
         ts_event_ns: u64,
+        causation_id: Option<UUID4>,
     ) {
         self.dispatch_state
             .reject_pending_submission(&client_order_id, |identity| {
@@ -726,6 +742,7 @@ impl OrderRequestState {
                     ts_event_ns.into(),
                     false,
                     false,
+                    causation_id,
                 );
 
                 self.emitter
@@ -802,6 +819,7 @@ impl OrderRequestState {
             pending.new_trigger_price,
             None,
             false,
+            pending.command_id,
         );
 
         self.emitter.send_order_event(OrderEventAny::Updated(event));
@@ -844,6 +862,7 @@ impl OrderRequestState {
             false,
             venue_order_id,
             Some(self.account_id),
+            pending.command_id,
         );
 
         self.emitter
@@ -887,6 +906,7 @@ impl OrderRequestState {
             false,
             venue_order_id,
             Some(self.account_id),
+            pending.command_id,
         );
 
         self.emitter
@@ -951,17 +971,29 @@ impl OrderRequestState {
                             .map(VenueOrderId::as_str)
                     });
 
-                    self.emit_order_accepted(client_order_id, order_id, ts_event_ns, link_order);
+                    self.emit_order_accepted(
+                        client_order_id,
+                        order_id,
+                        ts_event_ns,
+                        pending.command_id,
+                        link_order,
+                    );
                 }
                 Some(leg) => {
                     let reason = leg.error.as_deref().or(response.error.as_deref());
-                    self.emit_order_rejected(client_order_id, reason, ts_event_ns);
+                    self.emit_order_rejected(
+                        client_order_id,
+                        reason,
+                        ts_event_ns,
+                        pending.command_id,
+                    );
                 }
                 None if !response.success && per_order.is_empty() => {
                     self.emit_order_rejected(
                         client_order_id,
                         response.error.as_deref(),
                         ts_event_ns,
+                        pending.command_id,
                     );
                 }
                 None => {
@@ -1028,7 +1060,13 @@ impl OrderRequestState {
                 continue;
             };
 
-            self.emit_order_accepted(client_order_id, Some(order_id), ts_event_ns, link_order);
+            self.emit_order_accepted(
+                client_order_id,
+                Some(order_id),
+                ts_event_ns,
+                pending.command_id,
+                link_order,
+            );
         }
     }
 }
@@ -1226,6 +1264,7 @@ mod tests {
             operation: op,
             client_order_ids: vec![ClientOrderId::from(CLIENT_ORDER_ID)],
             venue_order_ids: vec![None],
+            command_id: None,
             ts_sent_ns: 0,
             new_quantity: None,
             new_price: None,
@@ -1506,6 +1545,7 @@ mod tests {
             operation: PendingOperation::Amend,
             client_order_ids: vec![ClientOrderId::from("O-1")],
             venue_order_ids: vec![Some(VenueOrderId::from("O-VENUE"))],
+            command_id: None,
             ts_sent_ns: 0,
             new_quantity: None,
             new_price: None,
@@ -1535,6 +1575,7 @@ mod tests {
             operation: PendingOperation::Cancel,
             client_order_ids: vec![ClientOrderId::from("O-1")],
             venue_order_ids: vec![Some(VenueOrderId::from("O-VENUE"))],
+            command_id: None,
             ts_sent_ns: 0,
             new_quantity: None,
             new_price: None,
@@ -1583,6 +1624,7 @@ mod tests {
             operation: PendingOperation::BatchAdd,
             client_order_ids: vec![ClientOrderId::from("O-A"), ClientOrderId::from("O-B")],
             venue_order_ids: vec![None, None],
+            command_id: None,
             ts_sent_ns: 0,
             new_quantity: None,
             new_price: None,
@@ -1615,6 +1657,7 @@ mod tests {
             operation: PendingOperation::BatchAdd,
             client_order_ids: vec![ClientOrderId::from("O-A"), ClientOrderId::from("O-B")],
             venue_order_ids: vec![None, None],
+            command_id: None,
             ts_sent_ns: 0,
             new_quantity: None,
             new_price: None,
@@ -1850,6 +1893,7 @@ mod tests {
                 operation: PendingOperation::Amend,
                 client_order_ids: vec![cl_ord_id],
                 venue_order_ids: vec![Some(VenueOrderId::from(VENUE_ORDER_ID))],
+                command_id: None,
                 ts_sent_ns: 0,
                 new_quantity: Some(Quantity::from("0.005")),
                 new_price: None,
@@ -1885,6 +1929,7 @@ mod tests {
                 operation: PendingOperation::Amend,
                 client_order_ids: vec![cl_ord_id],
                 venue_order_ids: vec![Some(VenueOrderId::from(VENUE_ORDER_ID))],
+                command_id: None,
                 ts_sent_ns: 0,
                 new_quantity: None,
                 new_price: None,
@@ -1925,6 +1970,7 @@ mod tests {
                 operation: PendingOperation::BatchAdd,
                 client_order_ids: vec![cl_a, cl_b, cl_c],
                 venue_order_ids: vec![None, None, None],
+                command_id: None,
                 ts_sent_ns: 0,
                 new_quantity: None,
                 new_price: None,
@@ -2068,6 +2114,7 @@ mod tests {
             operation: PendingOperation::Amend,
             client_order_ids: vec![cl_ord_id],
             venue_order_ids: vec![Some(VenueOrderId::from(VENUE_ORDER_ID))],
+            command_id: None,
             ts_sent_ns: 0,
             new_quantity: None,
             new_price: None,
@@ -2112,6 +2159,7 @@ mod tests {
             operation: PendingOperation::Amend,
             client_order_ids: vec![cl_ord_id],
             venue_order_ids: vec![Some(VenueOrderId::from(VENUE_ORDER_ID))],
+            command_id: None,
             ts_sent_ns: 0,
             new_quantity: Some(new_qty),
             new_price: None,
@@ -2161,6 +2209,7 @@ mod tests {
             operation: PendingOperation::Amend,
             client_order_ids: vec![cl_ord_id],
             venue_order_ids: vec![Some(VenueOrderId::from(VENUE_ORDER_ID))],
+            command_id: None,
             ts_sent_ns: 0,
             new_quantity: None,
             new_price: Some(new_price),
@@ -2208,6 +2257,7 @@ mod tests {
             operation: PendingOperation::Amend,
             client_order_ids: vec![cl_ord_id],
             venue_order_ids: vec![Some(VenueOrderId::from(VENUE_ORDER_ID))],
+            command_id: None,
             ts_sent_ns: 0,
             new_quantity: None,
             new_price: None,
@@ -2247,6 +2297,7 @@ mod tests {
             operation: PendingOperation::Cancel,
             client_order_ids: vec![cl_ord_id],
             venue_order_ids: vec![Some(VenueOrderId::from(VENUE_ORDER_ID))],
+            command_id: None,
             ts_sent_ns: 0,
             new_quantity: None,
             new_price: None,
@@ -2286,6 +2337,7 @@ mod tests {
             operation: PendingOperation::Cancel,
             client_order_ids: vec![cl_ord_id],
             venue_order_ids: vec![Some(VenueOrderId::from(VENUE_ORDER_ID))],
+            command_id: None,
             ts_sent_ns: 0,
             new_quantity: None,
             new_price: None,
@@ -2315,6 +2367,7 @@ mod tests {
             operation,
             client_order_ids: vec![cl_ord_id],
             venue_order_ids: vec![Some(VenueOrderId::from(VENUE_ORDER_ID))],
+            command_id: None,
             ts_sent_ns: 0,
             new_quantity: None,
             new_price: None,
@@ -2458,6 +2511,7 @@ mod tests {
                 operation: PendingOperation::BatchAdd,
                 client_order_ids: vec![cl_a, cl_b],
                 venue_order_ids: vec![None, None],
+                command_id: None,
                 ts_sent_ns: 0,
                 new_quantity: None,
                 new_price: None,
@@ -2761,6 +2815,7 @@ mod tests {
             operation: PendingOperation::BatchAdd,
             client_order_ids: vec![cl_a, cl_b],
             venue_order_ids: vec![None, None],
+            command_id: None,
             ts_sent_ns: 0,
             new_quantity: None,
             new_price: None,
@@ -2834,6 +2889,7 @@ mod tests {
             operation: PendingOperation::BatchAdd,
             client_order_ids: vec![cl_a, cl_b],
             venue_order_ids: vec![None, None],
+            command_id: None,
             ts_sent_ns: 0,
             new_quantity: None,
             new_price: None,
@@ -2930,6 +2986,7 @@ mod tests {
             operation: PendingOperation::BatchAdd,
             client_order_ids: vec![cl_b, cl_a, cl_c],
             venue_order_ids: vec![None, None, None],
+            command_id: None,
             ts_sent_ns: 0,
             new_quantity: None,
             new_price: None,
@@ -3026,6 +3083,7 @@ mod tests {
                 operation: PendingOperation::BatchAdd,
                 client_order_ids: ids.to_vec(),
                 venue_order_ids: vec![None, None],
+                command_id: None,
                 ts_sent_ns: 0,
                 new_quantity: None,
                 new_price: None,
@@ -3097,6 +3155,7 @@ mod tests {
                 operation: PendingOperation::BatchAdd,
                 client_order_ids: ids.to_vec(),
                 venue_order_ids: vec![None, None],
+                command_id: None,
                 ts_sent_ns: 0,
                 new_quantity: None,
                 new_price: None,
@@ -3164,6 +3223,7 @@ mod tests {
                 operation: PendingOperation::BatchAdd,
                 client_order_ids: ids.to_vec(),
                 venue_order_ids: vec![None, None],
+                command_id: None,
                 ts_sent_ns: 0,
                 new_quantity: None,
                 new_price: None,
@@ -3395,6 +3455,7 @@ mod tests {
             operation: PendingOperation::BatchAdd,
             client_order_ids: vec![cl_a, cl_b],
             venue_order_ids: vec![None, None],
+            command_id: None,
             ts_sent_ns: 0,
             new_quantity: None,
             new_price: None,
@@ -3630,6 +3691,7 @@ mod property_tests {
                     operation: *op,
                     client_order_ids: client_order_ids.clone(),
                     venue_order_ids,
+                    command_id: None,
                     ts_sent_ns: 0,
                     new_quantity: None,
                     new_price: None,

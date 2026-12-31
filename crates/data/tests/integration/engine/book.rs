@@ -15,7 +15,16 @@
 
 use ahash::AHashSet;
 use indexmap::IndexMap;
-use nautilus_model::enums::OrderSide;
+use nautilus_common::msgbus::Handler;
+use nautilus_data::{
+    aggregation::{BarAggregator, TickBarAggregator},
+    engine::book::BookUpdater,
+};
+use nautilus_model::{
+    enums::{BookAction, OrderSide},
+    instruments::stubs::equity_aapl,
+    types::fixed::check_fixed_precision,
+};
 
 use super::*;
 
@@ -1704,61 +1713,271 @@ fn test_process_book_depth(
 }
 
 #[rstest]
-fn test_process_book_snapshot_publish(
+#[case("100.00", "101.0", "100.00", "101.00")]
+#[case("100", "101.25", "100.00", "101.25")]
+#[cfg_attr(
+    feature = "defi",
+    case(
+        "100.00000000000000001",
+        "101.000000000000000002",
+        "100.000000000000000010",
+        "101.000000000000000002"
+    )
+)]
+fn test_book_updater_aligns_l1_depth_prices(
+    #[case] bid: &str,
+    #[case] ask: &str,
+    #[case] expected_bid: &str,
+    #[case] expected_ask: &str,
+) {
+    let id = InstrumentId::from("AAPL.XNAS");
+    let mut cache = Cache::default();
+    cache
+        .add_order_book(OrderBook::new(id, BookType::L1_MBP))
+        .unwrap();
+    let cache = Rc::new(RefCell::new(cache));
+    let updater = BookUpdater::new(&id, Rc::clone(&cache), true);
+
+    let depth = OrderBookDepth::new(
+        id,
+        [BookOrder::new(
+            OrderSide::Buy,
+            Price::from(bid),
+            Quantity::from(2),
+            1,
+        )],
+        [
+            BookOrder::new(OrderSide::Sell, Price::from(ask), Quantity::from(3), 2),
+            BookOrder::new(OrderSide::Sell, Price::from("102.00"), Quantity::from(4), 3),
+        ],
+        [1],
+        [1, 1],
+        0,
+        5,
+        6.into(),
+        7.into(),
+    );
+
+    updater.handle(&depth);
+    let quote = *cache.borrow().quote(&id).unwrap();
+    assert_eq!(quote.bid_price.to_string(), expected_bid);
+    assert_eq!(quote.ask_price.to_string(), expected_ask);
+    assert_eq!(
+        (quote.bid_size, quote.ask_size),
+        (Quantity::from(2), Quantity::from(3))
+    );
+    assert_eq!(quote.instrument_id, id);
+    assert_eq!((quote.ts_event, quote.ts_init), (6.into(), 7.into()));
+}
+
+#[rstest]
+#[case(None, "3.5", "7.25", "5.50", "7.25")]
+#[cfg_attr(
+    feature = "defi",
+    case(
+        Some(0),
+        "3.000000000000000001",
+        "7",
+        "5.000000000000000001",
+        "7.000000000000000000"
+    )
+)]
+#[cfg_attr(
+    feature = "defi",
+    case(
+        None,
+        "3.000000000000000000",
+        "400000000000",
+        "5.00000000000000000",
+        "400000000000.00000000000000000"
+    )
+)]
+fn test_book_updater_aligns_l3_sizes(
+    #[case] size_precision: Option<u8>,
+    #[case] second_bid: &str,
+    #[case] ask: &str,
+    #[case] expected_bid: &str,
+    #[case] expected_ask: &str,
+) {
+    let mut cache = Cache::default();
+
+    let instrument_id = if let Some(size_precision) = size_precision {
+        let equity = equity_aapl();
+        assert_eq!(equity.size_precision(), size_precision);
+        let id = equity.id();
+        cache.add_instrument(InstrumentAny::Equity(equity)).unwrap();
+        id
+    } else {
+        InstrumentId::from("AUD/USD.SIM")
+    };
+
+    cache
+        .add_order_book(OrderBook::new(instrument_id, BookType::L3_MBO))
+        .unwrap();
+    let cache = Rc::new(RefCell::new(cache));
+    let updater = BookUpdater::new(&instrument_id, Rc::clone(&cache), true);
+
+    let deltas = [
+        (1, OrderSide::Buy, "100", "2"),
+        (2, OrderSide::Buy, "100", second_bid),
+        (3, OrderSide::Sell, "101", ask),
+    ]
+    .into_iter()
+    .map(|(id, side, price, size)| {
+        OrderBookDelta::new(
+            instrument_id,
+            BookAction::Add,
+            BookOrder::new(side, Price::from(price), Quantity::from(size), id),
+            0,
+            id,
+            id.into(),
+            4.into(),
+        )
+    })
+    .collect();
+
+    updater.handle(&OrderBookDeltas::new(instrument_id, deltas));
+
+    let quote = *cache.borrow().quote(&instrument_id).unwrap();
+    assert_eq!(quote.instrument_id, instrument_id);
+    assert_eq!(quote.bid_price, Price::from("100"));
+    assert_eq!(quote.ask_price, Price::from("101"));
+    assert_eq!((quote.ts_event, quote.ts_init), (3.into(), 4.into()));
+    assert_eq!(quote.bid_size.to_string(), expected_bid);
+    assert_eq!(quote.ask_size.to_string(), expected_ask);
+}
+
+#[rstest]
+#[case("BID", "100.00", "3")]
+#[case("ASK", "102.00", "7")]
+#[case("MID", "101.000", "5.0")]
+fn test_book_updater_preserves_bar_size_precision(
+    #[case] price_type: &str,
+    #[case] price: &str,
+    #[case] volume: &str,
+    #[values(true, false)] split_bid: bool,
+) {
+    let instrument = equity_aapl();
+    let id = instrument.id();
+    let bar_type = BarType::from(format!("{id}-2-TICK-{price_type}-INTERNAL").as_str());
+
+    let mut aggregator = TickBarAggregator::new(
+        bar_type,
+        instrument.price_precision(),
+        instrument.size_precision(),
+        |_| {},
+    );
+
+    let mut cache = Cache::default();
+    cache
+        .add_instrument(InstrumentAny::Equity(instrument))
+        .unwrap();
+    cache
+        .add_order_book(OrderBook::new(id, BookType::L3_MBO))
+        .unwrap();
+    let cache = Rc::new(RefCell::new(cache));
+    let updater = BookUpdater::new(&id, Rc::clone(&cache), true);
+
+    let precision = if check_fixed_precision(18).is_ok() {
+        18
+    } else {
+        0
+    };
+
+    let size = |value: i32| Quantity::from_decimal_dp(value.into(), precision).unwrap();
+
+    let orders = if split_bid {
+        vec![
+            (1, OrderSide::Buy, "100.00", Quantity::from(2)),
+            (2, OrderSide::Sell, "102.00", Quantity::from(7)),
+            (3, OrderSide::Buy, "100.00", size(1)),
+        ]
+    } else {
+        vec![
+            (1, OrderSide::Buy, "100.00", size(3)),
+            (2, OrderSide::Sell, "102.00", size(7)),
+        ]
+    };
+
+    let deltas = orders
+        .into_iter()
+        .map(|(seq, side, price, size)| {
+            OrderBookDelta::new(
+                id,
+                BookAction::Add,
+                BookOrder::new(side, Price::from(price), size, seq),
+                0,
+                seq,
+                seq.into(),
+                seq.into(),
+            )
+        })
+        .collect();
+
+    updater.handle(&OrderBookDeltas::new(id, deltas));
+    let quote = *cache.borrow().quote(&id).unwrap();
+    aggregator.handle_quote(quote);
+
+    let bar = aggregator.bar_forming().unwrap();
+    assert_eq!(quote.bid_size.precision, 0);
+    assert_eq!(quote.ask_size.precision, 0);
+    assert_eq!(bar.close.to_string(), price);
+    assert_eq!(bar.volume.to_string(), volume);
+}
+
+#[rstest]
+#[case::missing(true, false)]
+#[case::empty(false, false)]
+#[case::updated(false, true)]
+fn test_book_snapshot_publishes_only_updated_books(
     audusd_sim: CurrencyPair,
+    #[from(stub_msgbus)] _stub_msgbus: Rc<RefCell<MessageBus>>,
     clock: Rc<RefCell<VirtualClock>>,
     cache: Rc<RefCell<Cache>>,
-    client_id: ClientId,
-    venue: Venue,
+    #[case] remove_book: bool,
+    #[case] update_book: bool,
 ) {
-    // Ensure message bus is initialized
-    let _ = msgbus::get_message_bus();
-
-    // Create data engine
-    let data_engine = Rc::new(RefCell::new(DataEngine::new(
+    let mut data_engine = DataEngine::new(
         Rc::clone(&clock) as Rc<RefCell<dyn Clock>>,
         Rc::clone(&cache),
         None,
-    )));
-
-    let data_engine_clone = Rc::clone(&data_engine);
-
-    let handler = TypedIntoHandler::from(move |cmd: DataCommand| {
-        data_engine_clone.borrow_mut().execute(cmd);
-    });
-
-    let endpoint = MessagingSwitchboard::data_engine_execute();
-    msgbus::register_data_command_endpoint(endpoint, handler);
-
-    // Register mock client
-    let recorder: Rc<RefCell<Vec<DataCommand>>> = Rc::new(RefCell::new(Vec::new()));
-    register_mock_client(
-        Rc::clone(&clock),
-        Rc::clone(&cache),
-        client_id,
-        venue,
-        None,
-        &recorder,
-        &mut data_engine.borrow_mut(),
     );
 
-    // Add instrument to cache
-    let _ = cache
+    let instrument_id = audusd_sim.id;
+    cache
         .borrow_mut()
-        .add_instrument(InstrumentAny::CurrencyPair(audusd_sim.clone()));
+        .add_instrument(InstrumentAny::CurrencyPair(audusd_sim))
+        .unwrap();
 
-    // Set up book snapshot handler to capture published snapshots
     let interval_ms = NonZeroUsize::new(100).unwrap();
-    let topic = switchboard::get_book_snapshots_topic(audusd_sim.id, interval_ms);
-    let (handler, saver) = get_typed_message_saving_handler::<OrderBook>(None);
+    let topic = switchboard::get_book_snapshots_topic(instrument_id, interval_ms);
+    let snapshots = Rc::new(RefCell::new(Vec::new()));
+
+    let handler = {
+        let cache = Rc::clone(&cache);
+        let snapshots = Rc::clone(&snapshots);
+        TypedHandler::from(move |book: &OrderBook| {
+            assert!(
+                cache
+                    .borrow_mut()
+                    .order_book_mut(&book.instrument_id)
+                    .is_some()
+            );
+            snapshots.borrow_mut().push((
+                book.instrument_id,
+                book.best_bid_price(),
+                book.best_bid_size(),
+            ));
+        })
+    };
+
     msgbus::subscribe_book_snapshots(topic.into(), handler, None);
 
-    // Subscribe to book snapshots (sets up timer and book updater)
     let sub = SubscribeBookSnapshots::new(
-        audusd_sim.id,
+        instrument_id,
         BookType::L2_MBP,
-        Some(client_id),
-        Some(venue),
+        None,
+        Some(instrument_id.venue),
         UUID4::new(),
         UnixNanos::default(),
         None,
@@ -1766,35 +1985,58 @@ fn test_process_book_snapshot_publish(
         None,
         None,
     );
-    let cmd = DataCommand::Subscribe(SubscribeCommand::BookSnapshots(sub));
-    data_engine.borrow_mut().execute(cmd);
 
-    // Process deltas to populate the order book
-    let delta = OrderBookDeltaTestBuilder::new(audusd_sim.id).build();
-    let deltas = Box::new(OrderBookDeltas::new(audusd_sim.id, vec![delta]));
     data_engine
-        .borrow_mut()
-        .process_data(Data::BookDeltas(deltas));
+        .execute_subscribe(SubscribeCommand::BookSnapshots(sub))
+        .unwrap();
+    assert_eq!(
+        cache
+            .borrow()
+            .order_book(&instrument_id)
+            .unwrap()
+            .update_count,
+        0
+    );
 
-    // Advance clock past the interval to trigger snapshot timer
-    let advance_ns = 200_000_000_u64; // 200ms in nanoseconds
-    let events = clock.borrow_mut().advance_time(advance_ns.into(), true);
+    let bid = Price::from("0.65000");
+    let size = Quantity::from(10);
 
-    // Process timer events (fire callbacks)
+    if remove_book {
+        cache.borrow_mut().reset();
+        assert!(cache.borrow().order_book(&instrument_id).is_none());
+    } else if update_book {
+        let order = BookOrder::new(OrderSide::Buy, bid, size, 1);
+
+        let delta = OrderBookDelta::new(
+            instrument_id,
+            BookAction::Add,
+            order,
+            RecordFlag::F_LAST as u8,
+            1,
+            1.into(),
+            2.into(),
+        );
+
+        let deltas = Box::new(OrderBookDeltas::new(instrument_id, vec![delta]));
+        data_engine.process_data(Data::BookDeltas(deltas));
+    }
+
+    let events = clock.borrow_mut().advance_time(200_000_000.into(), true);
+    assert_eq!(events.len(), 1);
     let handlers = clock.borrow().match_handlers(events);
+    assert_eq!(handlers.len(), 1);
+
     for handler in handlers {
         handler.callback.call(handler.event);
     }
 
-    // Verify snapshot was published and received
-    wait_until(
-        || !saver.get_messages().is_empty(),
-        Duration::from_millis(100),
-    );
+    let expected = if update_book {
+        vec![(instrument_id, Some(bid), Some(size))]
+    } else {
+        Vec::new()
+    };
 
-    let messages = saver.get_messages();
-    assert!(!messages.is_empty(), "Expected at least one book snapshot");
-    assert_eq!(messages[0].instrument_id, audusd_sim.id);
+    assert_eq!(*snapshots.borrow(), expected);
 }
 
 #[rstest]

@@ -28,6 +28,8 @@ use crate::{
     signing::HyperliquidEip712Signer,
 };
 
+pub(crate) const ACCOUNT_ADDRESS_ENV_VAR: &str = "HYPERLIQUID_ACCOUNT_ADDRESS";
+
 /// Resolves the execution account address used for REST queries and WebSocket subscriptions.
 ///
 /// Precedence is explicit account address, explicit vault address, environment account address,
@@ -48,7 +50,7 @@ pub fn resolve_execution_account_address(
     let (pk_env_var, vault_env_var) = credential_env_vars(environment);
     let env_private_key = env::var(pk_env_var).ok();
     let env_vault_address = env::var(vault_env_var).ok();
-    let env_account_address = env::var("HYPERLIQUID_ACCOUNT_ADDRESS").ok();
+    let env_account_address = env::var(ACCOUNT_ADDRESS_ENV_VAR).ok();
 
     resolve_execution_account_address_from_values(
         private_key,
@@ -60,7 +62,7 @@ pub fn resolve_execution_account_address(
     )
 }
 
-fn resolve_execution_account_address_from_values(
+pub(crate) fn resolve_execution_account_address_from_values(
     private_key: Option<&str>,
     vault_address: Option<&str>,
     account_address: Option<&str>,

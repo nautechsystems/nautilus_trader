@@ -21,7 +21,9 @@
 use std::str::FromStr;
 
 use anyhow::Context;
-use nautilus_core::{Params, nanos::UnixNanos};
+use nautilus_core::{
+    Params, correctness::check_valid_string_utf8, nanos::UnixNanos, serialization::decimal,
+};
 use nautilus_model::{
     data::{
         Bar, BarSpecification, BarType, BookOrder, OrderBookDelta, OrderBookDeltas, QuoteTick,
@@ -43,7 +45,7 @@ use nautilus_model::{
 use rust_decimal::Decimal;
 use serde_json::Value;
 
-use super::instruments::CONTRACT_TYPE_INFO_KEY;
+use super::{bar::BinanceBar, instruments::CONTRACT_TYPE_INFO_KEY};
 use crate::{
     common::{
         consts::BINANCE,
@@ -142,6 +144,11 @@ pub fn get_currency(code: &str) -> Currency {
     Currency::get_or_create_crypto(code)
 }
 
+fn parse_instrument_currency(code: &str) -> anyhow::Result<Currency> {
+    check_valid_string_utf8(code, "asset code")?;
+    Ok(get_currency(code))
+}
+
 /// Extracts filter values from Binance symbol filters array.
 fn get_filter<'a>(filters: &'a [Value], filter_type: &str) -> Option<&'a Value> {
     filters.iter().find(|f| {
@@ -175,16 +182,27 @@ fn parse_filter_quantity(filter: &Value, field: &str) -> anyhow::Result<Quantity
 
 /// Parses the futures `MIN_NOTIONAL` filter into a `Money` value in `currency`.
 ///
-/// Returns `None` when the filter is absent, the `notional` field cannot be
-/// parsed, or the value is non-positive.
-fn parse_futures_min_notional(filters: &[Value], currency: Currency) -> Option<Money> {
-    let filter = get_filter(filters, "MIN_NOTIONAL")?;
-    let raw = filter.get("notional").and_then(|v| v.as_str())?;
-    let amount = f64::from_str(raw).ok()?;
-    if amount <= 0.0 {
-        return None;
+/// Leaves absent, empty, and non-positive values unset.
+fn parse_futures_min_notional(
+    filters: &[Value],
+    currency: Currency,
+) -> anyhow::Result<Option<Money>> {
+    let Some(raw) = get_filter(filters, "MIN_NOTIONAL")
+        .and_then(|filter| filter.get("notional"))
+        .and_then(Value::as_str)
+        .filter(|raw| !raw.trim().is_empty())
+    else {
+        return Ok(None);
+    };
+
+    let amount = decimal::parse(raw).context("Invalid Futures MIN_NOTIONAL")?;
+    if amount <= Decimal::ZERO {
+        return Ok(None);
     }
-    Some(Money::new(amount, currency))
+
+    Money::from_decimal(amount, currency)
+        .map(Some)
+        .context("Invalid Futures MIN_NOTIONAL")
 }
 
 /// Parses a venue quantity string into a `Quantity` at the given precision.
@@ -334,8 +352,8 @@ pub(crate) fn parse_usdm_instrument_with_fees(
         ),
     };
 
-    let quote_currency = get_currency(symbol.quote_asset.as_str());
-    let settlement_currency = get_currency(symbol.margin_asset.as_str());
+    let quote_currency = parse_instrument_currency(symbol.quote_asset.as_str())?;
+    let settlement_currency = parse_instrument_currency(symbol.margin_asset.as_str())?;
 
     let instrument_id = format_instrument_id(&symbol.symbol, BinanceProductType::UsdM);
     let raw_symbol = Symbol::new(symbol.symbol.as_str());
@@ -360,7 +378,7 @@ pub(crate) fn parse_usdm_instrument_with_fees(
     let max_quantity = parse_filter_quantity(lot_filter, "maxQty").ok();
     let min_quantity = parse_filter_quantity(lot_filter, "minQty").ok();
 
-    let min_notional = parse_futures_min_notional(&symbol.filters, quote_currency);
+    let min_notional = parse_futures_min_notional(&symbol.filters, quote_currency)?;
 
     let contract_info = Params::new(
         [(
@@ -405,7 +423,7 @@ pub(crate) fn parse_usdm_instrument_with_fees(
             let instrument = CryptoPerpetual::builder()
                 .instrument_id(instrument_id)
                 .raw_symbol(raw_symbol)
-                .base_currency(get_currency(symbol.base_asset.as_str()))
+                .base_currency(parse_instrument_currency(symbol.base_asset.as_str())?)
                 .quote_currency(quote_currency)
                 .settlement_currency(settlement_currency)
                 .is_inverse(false)
@@ -424,8 +442,7 @@ pub(crate) fn parse_usdm_instrument_with_fees(
                 .info(contract_info)
                 .ts_event(ts_event)
                 .ts_init(ts_init)
-                .build()
-                .unwrap();
+                .build()?;
             Ok(InstrumentAny::CryptoPerpetual(instrument))
         }
         ContractKind::Delivery => {
@@ -434,7 +451,7 @@ pub(crate) fn parse_usdm_instrument_with_fees(
             let instrument = CryptoFuture::builder()
                 .instrument_id(instrument_id)
                 .raw_symbol(raw_symbol)
-                .underlying(get_currency(symbol.base_asset.as_str()))
+                .underlying(parse_instrument_currency(symbol.base_asset.as_str())?)
                 .quote_currency(quote_currency)
                 .settlement_currency(settlement_currency)
                 .is_inverse(false)
@@ -455,8 +472,7 @@ pub(crate) fn parse_usdm_instrument_with_fees(
                 .info(contract_info)
                 .ts_event(ts_event)
                 .ts_init(ts_init)
-                .build()
-                .unwrap();
+                .build()?;
             Ok(InstrumentAny::CryptoFuture(instrument))
         }
     }
@@ -508,11 +524,11 @@ pub(crate) fn parse_coinm_instrument_with_fees(
         );
     }
 
-    let base_currency = get_currency(symbol.base_asset.as_str());
-    let quote_currency = get_currency(symbol.quote_asset.as_str());
+    let base_currency = parse_instrument_currency(symbol.base_asset.as_str())?;
+    let quote_currency = parse_instrument_currency(symbol.quote_asset.as_str())?;
 
     // COIN-M contracts are settled in the base currency (inverse)
-    let settlement_currency = get_currency(symbol.margin_asset.as_str());
+    let settlement_currency = parse_instrument_currency(symbol.margin_asset.as_str())?;
 
     let instrument_id = format_instrument_id(&symbol.symbol, BinanceProductType::CoinM);
     let raw_symbol = Symbol::new(symbol.symbol.as_str());
@@ -538,9 +554,10 @@ pub(crate) fn parse_coinm_instrument_with_fees(
     let min_quantity = parse_filter_quantity(lot_filter, "minQty").ok();
 
     // COIN-M has contract_size as the multiplier
-    let multiplier = Quantity::from(symbol.contract_size);
+    let multiplier = Quantity::from_decimal(Decimal::from(symbol.contract_size))
+        .context("Invalid COIN-M contractSize")?;
 
-    let min_notional = parse_futures_min_notional(&symbol.filters, quote_currency);
+    let min_notional = parse_futures_min_notional(&symbol.filters, quote_currency)?;
 
     let contract_info = Params::new(
         [(
@@ -577,8 +594,7 @@ pub(crate) fn parse_coinm_instrument_with_fees(
             .info(contract_info)
             .ts_event(ts_event)
             .ts_init(ts_init)
-            .build()
-            .unwrap();
+            .build()?;
         Ok(InstrumentAny::CryptoPerpetual(instrument))
     } else {
         let activation_ns = parse_millis(symbol.onboard_date, "Futures onboardDate")?;
@@ -608,8 +624,7 @@ pub(crate) fn parse_coinm_instrument_with_fees(
             .info(contract_info)
             .ts_event(ts_event)
             .ts_init(ts_init)
-            .build()
-            .unwrap();
+            .build()?;
         Ok(InstrumentAny::CryptoFuture(instrument))
     }
 }
@@ -723,17 +738,15 @@ fn parse_sbe_price_filter(
 fn parse_sbe_lot_size_filter(
     filter: &BinanceLotSizeFilterSbe,
 ) -> anyhow::Result<(Quantity, Option<Quantity>, Option<Quantity>)> {
+    let step_mantissa = u64::try_from(filter.step_size).context("Invalid SBE LOT_SIZE stepSize")?;
     let precision = sbe_mantissa_precision(filter.step_size, filter.qty_exponent);
 
-    let step_size = Quantity::from_mantissa_exponent_checked(
-        filter.step_size as u64,
-        filter.qty_exponent,
-        precision,
-    )?;
+    let step_size =
+        Quantity::from_mantissa_exponent_checked(step_mantissa, filter.qty_exponent, precision)?;
 
     let max_qty = if filter.max_qty != 0 {
         Some(Quantity::from_mantissa_exponent_checked(
-            filter.max_qty as u64,
+            u64::try_from(filter.max_qty).context("Invalid SBE LOT_SIZE maxQty")?,
             filter.qty_exponent,
             precision,
         )?)
@@ -743,7 +756,7 @@ fn parse_sbe_lot_size_filter(
 
     let min_qty = if filter.min_qty != 0 {
         Some(Quantity::from_mantissa_exponent_checked(
-            filter.min_qty as u64,
+            u64::try_from(filter.min_qty).context("Invalid SBE LOT_SIZE minQty")?,
             filter.qty_exponent,
             precision,
         )?)
@@ -783,8 +796,8 @@ pub(crate) fn parse_spot_instrument_sbe_with_fees(
         );
     }
 
-    let base_currency = get_currency(&symbol.base_asset);
-    let quote_currency = get_currency(&symbol.quote_asset);
+    let base_currency = parse_instrument_currency(&symbol.base_asset)?;
+    let quote_currency = parse_instrument_currency(&symbol.quote_asset)?;
 
     let instrument_id = InstrumentId::new(
         Symbol::from_str_unchecked(&symbol.symbol),
@@ -834,8 +847,7 @@ pub(crate) fn parse_spot_instrument_sbe_with_fees(
         .margin_maint(default_margin)
         .ts_event(ts_event)
         .ts_init(ts_init)
-        .build()
-        .unwrap();
+        .build()?;
 
     Ok(InstrumentAny::CurrencyPair(instrument))
 }
@@ -878,7 +890,7 @@ pub(crate) fn parse_spot_instrument_json_with_fees(
     )?;
     anyhow::ensure!(!step_size.is_zero(), "Invalid stepSize of 0");
 
-    let quote_currency = get_currency(&symbol.quote_asset);
+    let quote_currency = parse_instrument_currency(&symbol.quote_asset)?;
     let mut rules = Vec::new();
 
     for filter in &symbol.filters {
@@ -914,13 +926,10 @@ pub(crate) fn parse_spot_instrument_json_with_fees(
             }
             .context("missing minimum notional market flag")?,
 
-            apply_max_to_market: if range {
-                filter
+            apply_max_to_market: range
+                && filter
                     .apply_max_to_market
-                    .context("missing applyMaxToMarket")?
-            } else {
-                false
-            },
+                    .context("missing applyMaxToMarket")?,
 
             avg_price_mins: filter.avg_price_mins.context("missing avgPriceMins")?,
         });
@@ -934,7 +943,7 @@ pub(crate) fn parse_spot_instrument_json_with_fees(
             Venue::new(BINANCE),
         ))
         .raw_symbol(Symbol::new(&symbol.symbol))
-        .base_currency(get_currency(&symbol.base_asset))
+        .base_currency(parse_instrument_currency(&symbol.base_asset)?)
         .quote_currency(quote_currency)
         .maybe_min_notional(min_notional)
         .maybe_max_notional(max_notional)
@@ -963,8 +972,7 @@ pub(crate) fn parse_spot_instrument_json_with_fees(
         .margin_maint(Decimal::ONE)
         .ts_event(ts_event)
         .ts_init(ts_init)
-        .build()
-        .unwrap();
+        .build()?;
 
     Ok(InstrumentAny::CurrencyPair(instrument))
 }
@@ -1047,6 +1055,14 @@ pub fn parse_spot_trades_sbe(
     instrument: &InstrumentAny,
     ts_init: UnixNanos,
 ) -> anyhow::Result<Vec<TradeTick>> {
+    parse_spot_trades_sbe_with_ts_init(trades, instrument, Some(ts_init))
+}
+
+pub(crate) fn parse_spot_trades_sbe_with_ts_init(
+    trades: &BinanceTrades,
+    instrument: &InstrumentAny,
+    ts_init: Option<UnixNanos>,
+) -> anyhow::Result<Vec<TradeTick>> {
     let instrument_id = instrument.id();
     let price_precision = instrument.price_precision();
     let size_precision = instrument.size_precision();
@@ -1054,16 +1070,18 @@ pub fn parse_spot_trades_sbe(
     let mut result = Vec::with_capacity(trades.trades.len());
 
     for trade in &trades.trades {
-        let price = Price::from_mantissa_exponent(
+        let price = Price::from_mantissa_exponent_checked(
             trade.price_mantissa,
             trades.price_exponent,
             price_precision,
-        );
-        let size = Quantity::from_mantissa_exponent(
-            trade.qty_mantissa as u64,
+        )?;
+        let qty_mantissa = u64::try_from(trade.qty_mantissa)
+            .with_context(|| format!("invalid Spot trade quantity for trade {}", trade.id))?;
+        let size = Quantity::from_mantissa_exponent_checked(
+            qty_mantissa,
             trades.qty_exponent,
             size_precision,
-        );
+        )?;
 
         // is_buyer_maker means the buyer was the maker, so the aggressor was selling
         let aggressor_side = if trade.is_buyer_maker {
@@ -1075,15 +1093,16 @@ pub fn parse_spot_trades_sbe(
         // SBE trade timestamps are in microseconds
         let ts_event = parse_micros(trade.time, "Spot SBE trade time")?;
 
-        let tick = TradeTick::new(
+        let tick = TradeTick::new_checked(
             instrument_id,
             price,
             size,
             aggressor_side,
             TradeId::new(trade.id.to_string()),
             ts_event,
-            ts_init,
-        );
+            ts_init.unwrap_or(ts_event),
+        )
+        .with_context(|| format!("invalid Spot trade id {}", trade.id))?;
 
         result.push(tick);
     }
@@ -1515,48 +1534,89 @@ pub fn parse_klines_to_binance_bars(
     bar_type: BarType,
     instrument: &InstrumentAny,
     ts_init: UnixNanos,
-) -> anyhow::Result<Vec<crate::common::bar::BinanceBar>> {
+) -> anyhow::Result<Vec<BinanceBar>> {
+    let mut bars = Vec::with_capacity(klines.klines.len());
+    parse_klines_into_binance_bars(klines, bar_type, instrument, ts_init, &mut bars)?;
+    Ok(bars)
+}
+
+pub(crate) fn parse_klines_into_binance_bars(
+    klines: &BinanceKlines,
+    bar_type: BarType,
+    instrument: &InstrumentAny,
+    ts_init: UnixNanos,
+    bars: &mut Vec<BinanceBar>,
+) -> anyhow::Result<()> {
+    if klines.klines.is_empty() {
+        return Ok(());
+    }
+
     let price_precision = instrument.price_precision();
     let size_precision = instrument.size_precision();
-
-    let mut bars = Vec::with_capacity(klines.klines.len());
+    let price_scale = u32::try_from(-i32::from(klines.price_exponent))
+        .context("invalid Spot kline price exponent")?;
+    let qty_scale = u32::try_from(-i32::from(klines.qty_exponent))
+        .context("invalid Spot kline quantity exponent")?;
 
     for kline in &klines.klines {
-        let open =
-            Price::from_mantissa_exponent(kline.open_price, klines.price_exponent, price_precision);
-        let high =
-            Price::from_mantissa_exponent(kline.high_price, klines.price_exponent, price_precision);
-        let low =
-            Price::from_mantissa_exponent(kline.low_price, klines.price_exponent, price_precision);
-        let close = Price::from_mantissa_exponent(
+        anyhow::ensure!(
+            ![
+                kline.open_price,
+                kline.high_price,
+                kline.low_price,
+                kline.close_price
+            ]
+            .contains(&i64::MIN),
+            "null price in Spot kline {}",
+            kline.open_time,
+        );
+
+        let open = Price::from_mantissa_exponent_checked(
+            kline.open_price,
+            klines.price_exponent,
+            price_precision,
+        )?;
+        let high = Price::from_mantissa_exponent_checked(
+            kline.high_price,
+            klines.price_exponent,
+            price_precision,
+        )?;
+        let low = Price::from_mantissa_exponent_checked(
+            kline.low_price,
+            klines.price_exponent,
+            price_precision,
+        )?;
+        let close = Price::from_mantissa_exponent_checked(
             kline.close_price,
             klines.price_exponent,
             price_precision,
-        );
+        )?;
 
         let volume_mantissa = i128::from_le_bytes(kline.volume);
-        let volume_dec =
-            Decimal::from_i128_with_scale(volume_mantissa, (-klines.qty_exponent as i32) as u32);
+        let volume_dec = Decimal::try_from_i128_with_scale(volume_mantissa, qty_scale)
+            .context("invalid Spot kline volume")?;
         let volume = Quantity::from_decimal_dp(volume_dec, size_precision)?;
 
-        let quote_volume = Decimal::from_i128_with_scale(
-            i128::from_le_bytes(kline.quote_volume),
-            (-klines.price_exponent as i32) as u32,
-        );
-        let taker_buy_base_volume = Decimal::from_i128_with_scale(
+        let quote_volume =
+            Decimal::try_from_i128_with_scale(i128::from_le_bytes(kline.quote_volume), price_scale)
+                .context("invalid Spot kline quote volume")?;
+        let taker_buy_base_volume = Decimal::try_from_i128_with_scale(
             i128::from_le_bytes(kline.taker_buy_base_volume),
-            (-klines.qty_exponent as i32) as u32,
-        );
-        let taker_buy_quote_volume = Decimal::from_i128_with_scale(
+            qty_scale,
+        )
+        .context("invalid Spot kline taker buy base volume")?;
+        let taker_buy_quote_volume = Decimal::try_from_i128_with_scale(
             i128::from_le_bytes(kline.taker_buy_quote_volume),
-            (-klines.price_exponent as i32) as u32,
-        );
+            price_scale,
+        )
+        .context("invalid Spot kline taker buy quote volume")?;
+
         let count = u64::try_from(kline.num_trades).map_err(|_| {
             anyhow::anyhow!("invalid negative kline trade count {}", kline.num_trades)
         })?;
         let ts_event = parse_micros(kline.close_time, "Spot SBE kline close time")?;
 
-        let bar = crate::common::bar::BinanceBar::new(
+        let bar = BinanceBar::new(
             bar_type,
             open,
             high,
@@ -1573,7 +1633,7 @@ pub fn parse_klines_to_binance_bars(
         bars.push(bar);
     }
 
-    Ok(bars)
+    Ok(())
 }
 
 /// Parses Binance SBE klines into core bars.
@@ -2026,6 +2086,26 @@ mod tests {
             },
             permissions: vec![vec!["SPOT".to_string()]],
         }
+    }
+
+    #[rstest]
+    #[case::absent(None, None)]
+    #[case::blank(Some(" "), None)]
+    #[case::zero(Some("0"), None)]
+    #[case::negative(Some("-1.25"), None)]
+    #[case::positive(Some("12.5e-1"), Some(dec!(1.25)))]
+    fn test_parse_futures_min_notional(#[case] raw: Option<&str>, #[case] amount: Option<Decimal>) {
+        let filters = raw.map_or_else(Vec::new, |value| {
+            vec![json!({"filterType": "MIN_NOTIONAL", "notional": value})]
+        });
+
+        let currency = Currency::USD();
+        let parsed = parse_futures_min_notional(&filters, currency).unwrap();
+
+        assert_eq!(
+            parsed.map(|notional| (notional.as_decimal(), notional.currency)),
+            amount.map(|amount| (amount, currency))
+        );
     }
 
     #[rstest]

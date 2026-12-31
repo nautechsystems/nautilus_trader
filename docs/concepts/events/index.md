@@ -241,7 +241,7 @@ class.
 | `avg_px_close`     | -      | ✓       | ✓      | Average exit price, if available.            |
 | `realized_return`  | -      | ✓       | ✓      | Realized return as a ratio.                  |
 | `realized_pnl`     | ✓      | ✓       | ✓      | Current-cycle realized PnL in cost currency. |
-| `unrealized_pnl`   | -      | ✓       | ✓      | Set to zero by the engine.                   |
+| `unrealized_pnl`   | -      | ✓       | ✓      | Unrealized PnL at `last_px`; zero on close.  |
 | `duration`         | -      | -       | ✓      | Time held in nanoseconds.                    |
 | `ts_opened`        | -      | ✓       | ✓      | Timestamp when position opened.              |
 | `ts_closed`        | -      | -       | ✓      | Timestamp when position closed.              |

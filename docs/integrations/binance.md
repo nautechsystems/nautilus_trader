@@ -63,9 +63,8 @@ config = BinanceDataClientConfig(
 instruments = asyncio.run(load_binance_instruments(config))
 ```
 
-This function supports Spot, USD-M, and COIN-M. It uses the configured environment, URLs, proxy,
-receive window, Binance US mode, filters, warning policy, and commission policy. Margin is not a
-supported Binance product and is rejected.
+The loader uses public REST for Spot, USD-M, and COIN-M. It honors the configured environment,
+Binance US routing, HTTP endpoint, proxy, and [instrument provider settings](#instrument-loading).
 
 For Binance depth CSV data, call the stateless loader directly:
 
@@ -112,6 +111,9 @@ The integration includes several custom data types:
 - `BinanceFuturesLiquidation`: Futures liquidation events from the `forceOrder` stream.
 - `BinanceFuturesOpenInterest`: Current Futures open interest snapshot (request only).
 - `BinanceFuturesOpenInterestHist`: Futures open interest history for a period (request only).
+
+Spot accepts `BinanceBar` custom data requests. Futures also accepts both
+[open interest types](#futures-open-interest). Both clients refuse requests for other custom data types.
 
 See the Binance [API Reference](/docs/python-api-latest/adapters/binance.html) for full definitions.
 
@@ -276,11 +278,15 @@ then warns and sends `GTC`, while Nautilus cancels the order at its local expiry
 | Order Modification | ✓    | ✓            | ✓            | Price and quantity for `LIMIT` orders only. |
 | OCO Orders         | ✓    | -            | -            | Spot OCO submitted via `orderList/oco`.     |
 | Bracket Orders     | -    | -            | -            | *Planned*. Currently denied at submission.  |
-| Iceberg Orders     | ✓    | -            | -            | Spot `icebergQty` from `display_qty`.       |
+| Iceberg Orders     | ✓    | -            | -            | Spot `icebergQty`, if `display_qty` < size. |
 
 The adapter denies in-place trigger price changes locally and emits `OrderModifyDenied`.
 To change the trigger price, cancel the conditional order and wait for confirmation
 before submitting its replacement.
+
+For Futures `LIMIT` amendments on the private WebSocket stream, the adapter sets `OrderUpdated.ts_event`
+to the transaction time in the message's top-level `T` field. This lets reconciliation compare an amendment
+with a REST snapshot even when Binance publishes the WebSocket update later.
 
 Spot price and quantity changes cancel the active venue order before submitting a replacement.
 The replacement quantity is the requested total minus confirmed fills across all venue orders
@@ -298,6 +304,12 @@ quantity for the selected leg as a standalone order.
 | Batch Submit | ✓    | ✓            | ✓            | Spot OCO or Futures `batchOrders`.      |
 | Batch Modify | -    | -            | -            | Not implemented.                        |
 | Batch Cancel | -*   | ✓            | ✓            | *Spot falls back to individual cancels. |
+
+For individual and batch Futures cancels, the adapter checks the target venue order ID against the cache.
+If an individual cancel targets a triggered conditional order's child, the adapter checks both the
+supplied ID and the child order ID.
+If another order owns either ID, the adapter emits `OrderCancelDenied` without sending the cancel to Binance.
+It still sends the other valid cancels in the batch.
 
 #### Cancel all orders behavior
 
@@ -415,12 +427,9 @@ Binance Futures can trigger exchange-generated orders in response to risk events
 - **Insurance fund**: Takeover by the insurance fund uses status `NEW_INSURANCE` (deprecated on the
   public changelog but still observed on the wire).
 
-The adapter detects these special order types via their client ID patterns
-(checked before the execution type), then:
-
-1. Logs a warning with order details for monitoring.
-2. Generates a `FillReport` with correct fill details and TAKER liquidity side.
-3. Generates an `OrderStatusReport` for reconciliation.
+The adapter checks the four client order ID prefixes above before checking the execution type.
+`NEW_INSURANCE` alone does not identify an exchange-generated order. For a matching fill, the adapter
+logs a warning with the order details and uses the venue's maker flag to determine the fill's liquidity side.
 
 Upstream references:
 
@@ -435,22 +444,23 @@ configured initially with `external_order_instrument_ids`, or to the `EXTERNAL`
 strategy by default.
 
 :::note
-The status report and fill report are emitted bundled as a single
-`OrderWithFills` execution report. The engine creates the external order
-from the status report and then applies the real fill, preserving the
-venue's `trade_id` and `commission`. Any residual quantity not covered by
-the bundled fills is closed with an inferred fill from the status report's
-`avg_px`.
+The adapter skips duplicate trade IDs for the same symbol. It sends no report if the last fill quantity
+is zero or cannot be parsed as a decimal. Otherwise, it sends the `OrderStatusReport` and `FillReport` together in
+an `OrderWithFills` report when both parse.
+If only one report parses, the adapter sends it alone.
+The engine applies each fill with its `trade_id` and `commission`. If the reported filled
+quantity still exceeds the local total, the engine waits for the remaining trades
+instead of inferring a fill from `avg_px`.
 :::
 
 #### Commission estimation
 
-When Binance omits the commission fields (`N`/`n`) from the fill event, the
-adapter estimates commission as `default_taker_fee * qty * price` using
-the quote currency. This applies to USD-M linear contracts only. COIN-M
-inverse contracts use zero commission as a fallback because the linear
-formula does not account for contract size. Configure `default_taker_fee` on
-`BinanceExecutionClientConfig` to match your fee tier (default: 0.0004 / 0.04%).
+When both the commission asset (`N`) and amount (`n`) are absent from an exchange-generated fill,
+the fallback depends on the contract.
+
+- **USD-M.** The adapter estimates the fee in the quote currency as `default_taker_fee * qty * price`.
+  Set `default_taker_fee` on `BinanceExecutionClientConfig` to match your fee tier. It defaults to 0.0004 (0.04%).
+- **COIN-M.** The adapter reports zero USDT because the linear formula does not account for contract size.
 
 ### Order querying
 
@@ -461,9 +471,75 @@ formula does not account for contract size. Configure `default_taker_fee` on
 | Order status updates | ✓    | ✓            | ✓            | Real-time order state changes. |
 | Trade history        | ✓    | ✓            | ✓            | Execution and fill reports.    |
 
-When a Spot order query reports more filled quantity than the local order has recorded, the
-adapter fetches the venue trades. The trade records supply the trade IDs and commissions used for
-order and position accounting. Reconciliation waits for trade records before booking missing fills.
+#### Missed fills on order queries
+
+On Spot, USD-M, and COIN-M, `QueryOrder` checks for missing trades when Binance reports a larger filled
+quantity than the local order records. Reconciliation waits for venue trades to book missing fills with
+their trade IDs and commissions.
+
+- **Spot** retries the trade lookup as needed to account for the reported filled quantity. If the order
+  is missing from the cache, the adapter can count fills it already tracks for a replacement order.
+- **Futures** adds the quantities of trades whose IDs are missing from the cache to the cached filled
+  quantity. The total must match the reported filled quantity. Only open orders of types other than
+  `LIMIT` allow a higher total, up to the reported order quantity. If the total falls outside these limits,
+  `QueryOrder` emits neither status nor fills.
+
+For a Futures `LIMIT` order with a pending cancel and no pending amendment, `QueryOrder` defers recovery
+if Binance reports a larger open order and the filled quantity reaches or exceeds the cached order
+quantity. A later query can recover the trades once the cancel resolves or Binance reports a terminal status.
+
+#### Futures order status reports
+
+When a conditional order reports fills, the adapter requires a distinct matching-engine child order ID.
+For those fills, it also requires the child's quantity if the order is reduce-only, closes a hedge-mode
+position, or lacks a position side.
+
+- **Single-order status** returns only an order report. When the Algo Service supplies a child ID,
+  `generate_order_status_report` looks up the child. The request fails if required details are missing
+  or the filled quantity exceeds the order quantity.
+- **Open orders** come from the regular and conditional open-order lists. With `open_only` enabled,
+  `generate_order_status_reports` matches the lists by symbol and child ID. It combines the parent's
+  client order ID with the child's status and quantity without a separate child-order request.
+
+If a matching child fails validation or an active order lacks required child details, the open-order check
+or startup mass status request fails. With `open_only` enabled, the adapter skips closed conditional orders
+that lack required child details.
+
+#### Futures position checks
+
+Set `LiveExecutionEngineConfig.position_check_interval_secs` to a positive value to enable periodic
+[position checks](../concepts/execution/reconciliation_runtime.md#position-checks). They are off by default.
+When the live node detects a position discrepancy, it can request trades before the private stream
+acknowledges an order.
+
+The adapter looks up missing venue order IDs by client order ID. For triggered conditional orders,
+it requires the matching engine's child order ID. For reduce-only orders, it also checks the quantity
+because Binance can reduce the size before execution.
+
+- **Order update required.** Before deferring fills, the adapter can acknowledge a `SUBMITTED` order
+  or update the venue order ID or quantity.
+- **Trade attribution unresolved.** If a trade could belong to an unresolved order, the adapter sends
+  no order updates.
+
+In both cases, the fill request returns an error. The live node discards the batch for that instrument
+and account. A later check can retry if the discrepancy persists.
+
+#### Futures recovery with Rust report tasks
+
+The live node links fill requests to position checks automatically. Rust callers can request recovery directly.
+
+1. Create a `generate_position_status_reports_task` without instrument or time filters. Use a fresh command ID
+   for each check. Await `collection`, then call `finish` on the core thread. The last successful `finish`
+   of an unfiltered position task on that client sets the current ID. It remains current until another
+   check replaces it or the session ends.
+1. On the same client, create a `generate_fill_reports_task` with an `instrument_id`, a `correlation_id`
+   matching the current ID, and no `venue_order_id`. Several instruments can share the ID. If the ID
+   is already stale at task creation, the task reads history only.
+1. Await `collection`, then call `finish` on the core thread. If the ID became stale after task creation,
+   `finish` returns an error without emitting order updates or returning fills.
+
+Other fill tasks read history only. Direct calls to `generate_position_status_reports`
+leave the recorded ID unchanged, and `generate_fill_reports` reads history even with a matching ID.
 
 #### Startup recovery
 
@@ -481,28 +557,45 @@ can exceed the node's default 30-second `timeout_reconciliation`. Use a bounded 
 and increase that timeout when needed. With no lookback, Spot scans all available order history; Futures
 applies the 88-day window described below.
 
-An order-history failure drops that instrument's historical orders and marks the snapshot incomplete.
-Open orders, positions, fills, and other instruments' historical orders remain available. A failed
-fill-history request fails mass status.
+On Spot, an order-history failure drops that instrument's historical orders and marks the snapshot
+incomplete. Open orders, fills, and other instruments' historical orders remain available.
+A failed fill-history request fails mass status.
 
 Spot startup history updates order facts only, including when `reconciliation_lookback_mins` is unset.
 Position recovery requires saved owned orders and positions in the configured cache backing store.
 Wallet balances do not establish ownership of individual positions. Startup history does not create missing
 Spot positions or advance stale saved positions.
 
+On USD-M and COIN-M Futures, the adapter can link a closed conditional order from the open-order list
+to a child in the instrument's order history even if the parent predates the lookback window.
+
+The start of Futures mass-status collection sets the upper bound for historical order updates and fill times.
+
+- **Incomplete snapshot.** After successful active-order and position reads, the adapter keeps open orders,
+  positions, and recovered history. It sets `reports_complete` to `false` if a required history read fails,
+  a historical record cannot be parsed or resolved, or historical links are missing or conflicting.
+  Each historical fill needs a matching order report or linked cached order. The adapter omits orders
+  and fills with conflicting links.
+- **Failed request.** Mass status fails if the adapter finds conflicting links for an active order or
+  cannot parse or construct the commission for a required fill.
+
 #### Futures history retention
 
 Binance omits canceled or expired Futures orders with no fills once their creation time is more than three
-days old. It also omits orders created more than 90 days ago. Recovery depends on the history Binance retains;
-`reports_complete` does not detect orders removed by these venue limits.
+days old. It also omits orders created more than 90 days ago. Binance can omit these orders without an
+error, so `reports_complete` can be `true` when they are missing.
 
 Binance retains USD-M and COIN-M account trades for the past three months. Binance does not define whether
 this means calendar months or a fixed duration. Thus, the adapter uses the most recent 88 days as its complete
 Futures fill-history window.
 
-`generate_fill_reports` rejects an explicit start before that window. The boundary uses the
-command's `ts_init`, capped so it can trail the current client time by no more than 12 hours. An end
-time also requires a start time.
+For a loaded instrument, `generate_fill_reports` rejects an explicit start before that window. The
+boundary uses the command's `ts_init`, capped so it can trail the current client time by no more than
+12 hours. An end time also requires a start time.
+
+`generate_fill_reports` returns no fills when the request omits `instrument_id` or names an instrument
+outside the client's venue, product, or configured instrument selection. It fails for an in-scope
+instrument without a loaded definition.
 
 For mass status, an unset `reconciliation_lookback_mins` or a value longer than the complete window applies
 that window. The returned `ExecutionMassStatus` sets `lookback_start` to the applied boundary and
@@ -528,8 +621,8 @@ cancellations, expirations, and other terminal states.
 ### Order parameters
 
 Customize individual orders by supplying a `params` dictionary when calling
-`Strategy.submit_order` (Python) or setting `Params` on a `SubmitOrder`
-command (Rust). The Binance execution clients recognize:
+`Strategy.submit_order` (Python) or passing `Params` via `submit_order_with` (Rust). The Binance
+execution clients recognize:
 
 | Parameter        | Type   | Products          | Purpose                                          | Restrictions                                                                              |
 | ---------------- | ------ | ----------------- | ------------------------------------------------ | ----------------------------------------------------------------------------------------- |
@@ -624,7 +717,7 @@ that meet its trading rules.
 use nautilus_core::params::Params;
 
 let params = Params::new([("rpi".to_string(), true.into())].into());
-self.submit_order(order, None, None, Some(params))?;
+self.submit_order_with(order).params(params).call()?;
 ```
 
 ```python tab="Python"
@@ -671,8 +764,11 @@ minimum quantity, maximum quantity, and notional checks as an ordinary order. Pa
 position ID when submitting the order so the risk engine can verify that the exit reduces it.
 
 ```rust tab="Rust"
-let params = Params::from([("close_position", true.into())]);
-self.submit_order(order, Some(position.id), None, Some(params))?;
+let params = Params::new([("close_position".to_string(), true.into())].into());
+self.submit_order_with(order)
+    .position_id(position.id)
+    .params(params)
+    .call()?;
 ```
 
 ```python tab="Python"
@@ -784,7 +880,7 @@ rate differ by product and Spot transport:
 
 | Product / transport | Diff-depth stream                          | Update rate               |
 | ------------------- | ------------------------------------------ | ------------------------- |
-| Spot SBE            | `<symbol>@depth`                           | 20ms                      |
+| Spot SBE            | `<symbol>@depth`                           | 10ms                      |
 | Spot JSON           | `<symbol>@depth` or `<symbol>@depth@100ms` | 100ms (default) or 1000ms |
 | Futures             | `<symbol>@depth@0ms`                       | 0ms (default)             |
 
@@ -855,10 +951,18 @@ rejects concurrent L1 and L2 subscriptions for the same instrument.
 
 ### Snapshot requests
 
-Explicit order-book snapshot requests are supported separately from subscription synchronization:
+An explicit order-book snapshot request fetches a single book over REST. The adapter rejects
+explicit depths outside the following limits.
 
-- **Spot**: Depths in [1, 5000].
-- **Futures**: Depths 5, 10, 20, 50, 100, 500, or 1000.
+- Global Spot accepts depths in [1, 7500] per side on Live, Testnet, and Demo.
+- Binance US Spot accepts depths in [1, 5000] per side.
+- Futures accepts depths 5, 10, 20, 50, 100, 500, or 1000.
+
+Binance uses a limit of 100 levels per side if you omit the Spot depth.
+Binance returns fewer levels when the book has fewer prices.
+
+See the venue's [Global Spot depth limits and weights](https://developers.binance.com/en/docs/catalog/core-trading-spot-trading/api/rest-api/market#order-book)
+and [Binance US depth limits and weights](https://docs.binance.us/#get-order-book-depth).
 
 ### Snapshot synchronization and recovery
 
@@ -910,14 +1014,17 @@ the next diff.
 Snapshot requests draw on a per-client share of the venue request-weight budget, so a burst of
 resyncs, such as after a reconnect, waits for budget instead of exceeding it:
 
-| Product | Snapshot budget  | Burst (half the budget) | Full snapshot cost |
-| ------- | ---------------- | ----------------------- | ------------------ |
-| Spot    | 1,200 per minute | 600                     | 250 (5000 levels)  |
-| Futures | 1,200 per minute | 600                     | 20 (1000 levels)   |
+| Product | Snapshot budget  | Burst (half the budget) | Default recovery snapshot cost |
+| ------- | ---------------- | ----------------------- | ------------------------------ |
+| Spot    | 1,200 per minute | 600                     | 250 (5000 levels)              |
+| Futures | 1,200 per minute | 600                     | 20 (1000 levels)               |
+
+Futures recovery cost scales with the configured diff-depth subscription depth.
 
 - Waiting for the first snapshot-pacer reservation does not consume recovery attempts or the 180-second budget.
   After that reservation, REST quota and cooldown waits count against the snapshot timeout.
-- Explicit snapshot requests draw on the same budget.
+- Explicit snapshot requests draw on the same budget. A Global Spot request for [5001, 7500] levels
+  costs 500 per attempt.
 - Each HTTP attempt, including retries, spends snapshot weight immediately before transmission.
   Queued reservations do not accumulate send credit during a cooldown. An unsent attempt releases its
   reservation on cancellation, timeout, or failure.
@@ -1004,14 +1111,37 @@ tick counts and trade IDs differ between the two settings. The adapter skips ins
 and zero-quantity `NA` messages, which the aggregate stream does not include. Spot and COIN-M
 clients reject the option.
 
-Historical trade requests without bounds use the recent-trades endpoint. A request with time bounds uses
-aggregate trades and accepts at most 1000 records, so the source follows the request rather than a config
-option. Spot passes the supplied bounds to `/api/v3/aggTrades`. Futures requires each supplied bound to be
-within the last 48 hours. When both are supplied, the range must be shorter than one hour.
+Historical trade requests accept a limit of up to 1000 records. Requests without time bounds use the
+recent-trades endpoint. Supplying either bound selects aggregate trades. The `use_usdm_raw_trades`
+option applies only to subscriptions.
 
-Historical core bar requests accept externally aggregated time bars and use the corresponding venue kline
-endpoint. Internally aggregated bars are built by the `DataEngine` from raw trade, quote, or source-bar
-responses through the `bar_types` request parameter. The Binance data client does not aggregate them.
+Spot passes the supplied bounds to `/api/v3/aggTrades`. On Futures, each supplied bound can be at most
+48 hours old. When both Futures bounds are supplied, the range must be shorter than one hour.
+
+Historical trades use the venue event time for both `ts_event` and `ts_init`. The response has its own
+`ts_init` from the adapter clock.
+
+Each accepted request completes once with its original request ID. Success returns a trade batch, which
+is empty if no trades match. An error or cancellation completes the request with a failure.
+
+Historical core `Bar` and custom `BinanceBar` requests require externally aggregated `LAST` time bars
+and use the corresponding venue kline endpoint. Internally aggregated bars are built by the `DataEngine`
+from raw trade, quote, or source-bar responses through the `bar_types` request parameter. The Binance
+data client does not aggregate them.
+
+Historical `Bar` and `BinanceBar` rows keep the venue's inclusive kline close time as `ts_event`.
+The row's `ts_init` marks the exact close boundary, one microsecond after `ts_event` for SBE REST
+and one millisecond after `ts_event` for JSON REST. The Global Spot data client uses SBE for historical
+klines in either WebSocket mode. Binance US Spot and Binance Futures use JSON.
+
+A row is eligible when its `ts_init` is at or before the adapter clock and within any supplied inclusive
+request bounds. The response has its own `ts_init` from the adapter clock.
+
+The maximum request `limit` is 1000 on Spot and 1500 on USD-M and COIN-M Futures. The client refuses
+requests that exceed the limit or arrive during shutdown. Each accepted request completes once with its
+original request ID. A successful response contains only closed klines and is empty if none match.
+Fetch errors, decode errors, and cancellation complete the request with a failure. If row conversion
+fails partway through a batch, the failure includes the usable closed klines converted before the error.
 
 ## Binance specific data
 
@@ -1148,7 +1278,7 @@ restores active per-symbol streams after all-market is unsubscribed.
 
 ### Futures open interest
 
-Open interest is request-only. The Futures data client has no open interest subscription. Both types require
+Open interest is request-only. Both types require
 `instrument_id` metadata, and `BinanceFuturesOpenInterestHist` also requires a Binance `period` string such as
 `"5m"`:
 
@@ -1184,6 +1314,13 @@ and its notional value for one bucket. COIN-M history is keyed by pair and contr
 the adapter derives from the symbol for perpetuals and from the cached instrument definition for
 delivery contracts.
 
+Historical requests accept an optional `limit` of up to 500 rows. The client refuses larger limits.
+
+Each accepted open interest request completes once with its original request ID. A historical request
+succeeds with an empty batch if no rows match. Fetch errors, conversion errors, and shutdown
+cancellation complete the request with a failure. If any historical points convert successfully,
+a conversion failure includes them in a partial batch.
+
 ## Funding rates
 
 The adapter emits `FundingRateUpdate` as a first-class data type through
@@ -1194,16 +1331,25 @@ time alongside mark and index prices. All three subscriptions
 (`subscribe_mark_prices`, `subscribe_index_prices`, `subscribe_funding_rates`)
 share a single `@markPrice@1s` stream with ref-counted subscription management.
 
-Historical funding rates are available through `request_funding_rates`, which
-queries the
-[Get Funding Rate History](https://developers.binance.com/docs/derivatives/usds-margined-futures/market-data/rest-api/Get-Funding-Rate-History)
-REST endpoint (`GET /fapi/v1/fundingRate` for USD-M, `GET /dapi/v1/fundingRate`
-for COIN-M). Each history row maps to a `FundingRateUpdate` with `ts_event` set
-to the funding time. The `next_funding_ns` field is `None` for historical rows
+The adapter also exposes the Mark Price Stream payload through
+[`BinanceFuturesMarkPriceUpdate`](#binancefuturesmarkpriceupdate) custom data subscriptions.
+
+Use `request_funding_rates` for historical funding rates. The endpoint is `GET /fapi/v1/fundingRate`
+for USD-M and `GET /dapi/v1/fundingRate` for COIN-M. Both accept inclusive millisecond bounds.
+See [USD-M funding rate history](https://developers.binance.com/docs/derivatives/usds-margined-futures/market-data/rest-api/Get-Funding-Rate-History)
+and [COIN-M funding rate history](https://developers.binance.com/docs/derivatives/coin-margined-futures/market-data/rest-api/Get-Funding-Rate-History-of-Perpetual-Futures).
+
+Each history row maps to a `FundingRateUpdate` with `ts_event` and `ts_init` set to the funding time.
+The response uses the adapter clock for its own `ts_init`. The row's `next_funding_ns` is `None`
 because the endpoint does not provide it.
 
-The adapter also exposes the venue payload through `BinanceFuturesMarkPriceUpdate` custom data
-subscriptions (see [Binance specific data](#binance-specific-data)).
+The adapter rejects a `limit` above 1,000 before sending the request. Each accepted request
+completes once with its original request ID.
+
+- A successful query returns matching rows or an empty collection.
+- A fetch error or shutdown cancellation completes the request as failed.
+- If a row fails to decode or convert, the request fails and includes any successfully converted rows
+  as a partial response.
 
 For Binance, `FundingRateUpdate.interval` is `None`. The Mark Price Stream and funding rate history endpoint
 do not include a funding interval field. Binance exposes `fundingIntervalHours` through the
@@ -1336,18 +1482,18 @@ USD-M and COIN-M share the Futures weight and order budgets.
 
 Binance charges these weights per request:
 
-| Endpoint                  | Weight         | Notes                                 |
-| ------------------------- | -------------- | ------------------------------------- |
-| `/api/v3/order`           | 1              | Spot order placement.                 |
-| `/api/v3/allOrders`       | 20             | Spot historical orders (expensive).   |
-| `/api/v3/klines`          | 2              | Fixed cost for supported limits.      |
-| `/api/v3/depth`           | 5, 25, 50, 250 | Scales with `limit`; 250 at 5000.     |
-| `/fapi/v1/order`          | 0              | Futures order placement.              |
-| `/fapi/v1/algoOrder`      | 0              | Uses order-count limits.              |
-| `/fapi/v1/allOrders`      | 5              | Futures historical orders.            |
-| `/fapi/v1/commissionRate` | 20             | Futures commission rate query.        |
-| `/fapi/v1/klines`         | 1, 2, 5, 10    | Scales with `limit`; default costs 5. |
-| `/fapi/v1/depth`          | 2, 5, 10, 20   | Scales with `limit`; 20 at 1000.      |
+| Endpoint                  | Weight              | Notes                                                      |
+| ------------------------- | ------------------- | ---------------------------------------------------------- |
+| `/api/v3/order`           | 1                   | Spot order placement.                                      |
+| `/api/v3/allOrders`       | 20                  | Spot historical orders (expensive).                        |
+| `/api/v3/klines`          | 2                   | Fixed cost for supported limits.                           |
+| `/api/v3/depth`           | 5, 25, 50, 250, 500 | Scales with `limit`. Binance US uses the first four tiers. |
+| `/fapi/v1/order`          | 0                   | Futures order placement.                                   |
+| `/fapi/v1/algoOrder`      | 0                   | Uses order-count limits.                                   |
+| `/fapi/v1/allOrders`      | 5                   | Futures historical orders.                                 |
+| `/fapi/v1/commissionRate` | 20                  | Futures commission rate query.                             |
+| `/fapi/v1/klines`         | 1, 2, 5, 10         | Scales with `limit`; default costs 5.                      |
+| `/fapi/v1/depth`          | 2, 5, 10, 20        | Scales with `limit`; 20 at 1000.                           |
 
 USD-M Futures `POST /fapi/v1/order`, `POST /fapi/v1/algoOrder`, and `PUT /fapi/v1/order`
 consume 1 from both `X-MBX-ORDER-COUNT-10S` and `X-MBX-ORDER-COUNT-1M`, without IP request weight.
@@ -1357,14 +1503,29 @@ quota and shared REST cooldowns.
 
 ### WebSocket API limits
 
-The WebSocket API (used for order entry and user data streams) shares the same weight quota as the
-REST API:
+Binance charges connection weight to the per-IP `REQUEST_WEIGHT` budget for its request/response
+WebSocket APIs, which handle order entry and user data operations. Market data streams have separate
+limits.
 
-| Limit Type       | Value  | Notes                                 |
-| ---------------- | ------ | ------------------------------------- |
-| Request weight   | Shared | Counts against REST API weight quota. |
-| Handshake        | 5      | Weight cost per connection attempt.   |
-| Ping/pong frames | 5/sec  | Maximum ping/pong rate.               |
+| Product          | Connection weight       | IP request-weight budget                                  |
+| ---------------- | ----------------------- | --------------------------------------------------------- |
+| [Global Spot]    | 2 per connection        | Shared across WebSocket API connections from the same IP. |
+| [USD-M Futures]  | 5 per handshake attempt | Shared across `ws-fapi` and `ws-fapi-mm`.                 |
+| [COIN-M Futures] | 5 per handshake attempt | Shared with the REST API.                                 |
+
+USD-M Futures has a separate REST request-weight budget. Binance also counts single and batch
+order placement, modification, and cancellation over REST against the WebSocket API weight
+budget, including requests with zero REST weight. REST and the WebSocket API share the per-UID
+`ORDERS` limit.
+
+Binance limits ping and pong frames to five per second on the USD-M and COIN-M Futures WebSocket
+APIs. The [Spot WebSocket API keepalive rules] require a pong with the server ping's payload within
+one minute.
+
+[Global Spot]: https://developers.binance.com/en/docs/products/spot/web-socket-api#ip-limits
+[Spot WebSocket API keepalive rules]: https://developers.binance.com/en/docs/products/spot/web-socket-api#general-api-information
+[USD-M Futures]: https://developers.binance.com/en/docs/products/derivatives-trading-usds-futures/websocket-api-general-info#websocket-api-rate-limits
+[COIN-M Futures]: https://developers.binance.com/en/docs/products/derivatives-trading-coin-futures/websocket-api-general-info#websocket-api-rate-limits
 
 ### Adapter pacing
 
@@ -1395,15 +1556,38 @@ also use the request bucket alone. Portfolio Margin raw REST callers select whet
 quota. An OCO placement uses two units when order counting applies.
 Futures data and execution clients share the request bucket for matching configurations.
 
-The `/fapi/v1/fundingRate` and `/fapi/v1/fundingInfo` endpoints share a USD-M bucket of 500 requests
-per 5 minutes. `/futures/data/openInterestHist` has its own USD-M bucket of 1,000 requests per 5 minutes.
-These endpoints consume no global IP request weight.
-
-The local counters use the host clock to identify the UTC minute. Keep the host clock synchronized
+The minute quotas use the host clock to identify the UTC minute. Keep the host clock synchronized
 and monitor the venue's `X-MBX-USED-WEIGHT-*` and `X-MBX-ORDER-COUNT-*` headers.
 
 Large history requests may still need manual pacing. Order book snapshot requests also wait on a
 separate weight-aware budget. See [Snapshot pacing](#snapshot-pacing).
+
+### USD-M funding and open-interest quotas
+
+Binance sets two quotas per IP for
+[funding history](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/rest-api/market-data#get-funding-rate-history)
+(`/fapi/v1/fundingRate`).
+
+- **500 requests per 5 minutes** shared with `/fapi/v1/fundingInfo` when you omit `limit`
+  (default 100) or set it to at most 200.
+- **100 requests per 5 minutes** in a separate quota when you set `limit` above 200 (maximum 1,000).
+
+The adapter counts each attempt it admits for a USD-M funding endpoint, including retries,
+toward the applicable quota in a rolling 5-minute window. Replacing all matching clients in the
+same process does not reset the window. A request can time out while waiting for capacity.
+
+Binance limits USD-M
+[open-interest history](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/rest-api/market-data#open-interest-statistics)
+(`/futures/data/openInterestHist`) to 1,000 requests per 5 minutes per IP. The adapter's separate
+pacing bucket allows a burst of 1,000 requests and refills one request every 300 ms.
+
+Standard USD-M GETs to these three endpoints cost **zero local IP request weight**. For raw
+USD-M GETs, use the paths as shown and pass query parameters separately.
+
+- An inline query or a dot segment, as in `/fapi/v1/fundingRate?limit=201` or `/fapi/v1/./fundingInfo`,
+  costs one unit of local IP request weight. The funding quota still applies.
+- An inline query or a dot segment on `/futures/data/openInterestHist` costs one unit and bypasses
+  the separate open-interest pacing bucket.
 
 ### Shared REST backoff
 
@@ -1412,9 +1596,12 @@ failed quota. Reads, including book recovery snapshots, wait before signing and 
 fail locally as `RateLimitBlocked` before transmission when an applicable cooldown or local quota blocks them.
 Later responses cannot shorten the cooldown. Requests already in flight can still complete.
 
-- IP cooldowns and minute weight counts apply across clients in the same process with the same
-  environment, endpoint scope, and configured proxy. Spot, Futures, and Portfolio Margin have
-  separate scopes. USD-M and COIN-M share one Futures scope.
+- IP cooldowns, minute weight counts, and USD-M funding quotas apply across clients in the same
+  process with the same environment, endpoint scope, and configured proxy. Spot, Futures, and
+  Portfolio Margin have separate scopes. USD-M and COIN-M share one Futures scope.
+- Both products use the same Testnet host. A GET to an explicit USD-M funding path (`/fapi/v1/`)
+  through a raw COIN-M client counts toward the USD-M funding quota and costs one unit of shared
+  Futures IP request weight. COIN-M funding paths (`/dapi/v1/`) use neither USD-M funding quota.
 - Order-count cooldowns and minute order counts apply to placements and modifications that use
   order quota with the same API key, product family, environment, and endpoint scope, including
   through different proxies. A 429 with error `-1015` and a usable `Retry-After` header triggers an
@@ -1468,10 +1655,10 @@ Query `/api/v3/exchangeInfo` (Spot), `/fapi/v1/exchangeInfo` (USD-M), or `/dapi/
 | `environment`                      | `Live`    | One of `Live`, `Testnet`, or `Demo`.                                           |
 | `base_url_http`                    | `None`    | Optional HTTP endpoint override.                                               |
 | `base_url_ws`                      | `None`    | Optional market WebSocket endpoint override.                                   |
-| `api_key` / `api_secret`           | `None`    | Required for Spot SBE; optional for public JSON and Futures data.              |
+| `api_key` / `api_secret`           | `None`    | Spot SBE requires a pair. See [API credentials](#api-credentials).             |
 | `spot_market_data_mode`            | `Sbe`     | `Json` keeps the credential-free Global Spot path. Binance US requires `Json`. |
 | `use_usdm_raw_trades`              | `False`   | Subscribe USD-M trades to raw `<symbol>@trade` instead of `<symbol>@aggTrade`. |
-| `instrument_provider`              | default   | Loading, filters, parser-warning, and commission policy.                       |
+| `instrument_provider`              | default   | Instrument selection, filters, and logging settings.                           |
 | `update_instruments_interval_mins` | `60`      | Interval (minutes) between full instrument refreshes. `0` disables it.         |
 | `instrument_status_poll_secs`      | `3,600`   | Interval (seconds) between status-only exchange-info polls. `0` disables it.   |
 | `book_snapshot_timeout_secs`       | `10`      | Deadline for each diff-depth REST snapshot request; `0` disables it.           |
@@ -1485,17 +1672,19 @@ Query `/api/v3/exchangeInfo` (Spot), `/fapi/v1/exchangeInfo` (USD-M), or `/dapi/
 
 ### Execution client
 
+Python requires `account_id`. Rust defaults to `BINANCE-001`.
+
 | Option                             | Default   | Description                                                             |
 | ---------------------------------- | --------- | ----------------------------------------------------------------------- |
 | `account_id`                       | Required  | Nautilus account identity.                                              |
 | `product_type`                     | `Spot`    | One of `Spot`, `UsdM`, or `CoinM`.                                      |
 | `environment`                      | `Live`    | One of `Live`, `Testnet`, or `Demo`.                                    |
 | `base_url_http`                    | `None`    | Optional HTTP endpoint override.                                        |
-| `base_url_ws`                      | `None`    | Optional private stream override.                                       |
-| `base_url_ws_trading`              | `None`    | Optional Global Spot or USD-M WebSocket trading override.               |
-| `use_ws_trading`                   | `True`    | Use Global WebSocket order entry where supported; Binance US uses HTTP. |
-| `ws_trading_setup_timeout_ms`      | `10,000`  | WebSocket trading authentication and setup timeout.                     |
-| `instrument_provider`              | default   | Loading, filters, parser-warning, and commission policy.                |
+| `base_url_ws`                      | `None`    | Private stream override for Binance US and Futures.                     |
+| `base_url_ws_trading`              | `None`    | Global Spot private events and orders, or regular USD-M Futures orders. |
+| `use_ws_trading`                   | `True`    | Enable WebSocket order entry for Global Spot and regular USD-M orders.  |
+| `ws_trading_setup_timeout_ms`      | `10,000`  | Timeout for each Global Spot WebSocket API setup response.              |
+| `instrument_provider`              | default   | Instrument selection, filters, and logging settings.                    |
 | `update_instruments_interval_mins` | `60`      | Interval (minutes) between precision-cache refreshes. `0` disables it.  |
 | `proxy_url`                        | `None`    | Proxy applied to HTTP, private streams, and WebSocket trading.          |
 | `recv_window_ms`                   | `5,000`   | Signed HTTP and WebSocket receive window, inclusive range `1..=60000`.  |
@@ -1503,23 +1692,89 @@ Query `/api/v3/exchangeInfo` (Spot), `/fapi/v1/exchangeInfo` (USD-M), or `/dapi/
 | `retry_delay_initial_ms`           | `1,000`   | Initial HTTP read retry delay in milliseconds.                          |
 | `retry_delay_max_ms`               | `10,000`  | Maximum exponential delay; a venue minimum can exceed it.               |
 | `us`                               | `False`   | Route a live Spot execution client to Binance US.                       |
-| `api_key` / `api_secret`           | `None`    | Global uses Ed25519 WebSocket auth; Binance US uses HMAC HTTP signing.  |
+| `api_key` / `api_secret`           | `None`    | Required at client creation. See [API credentials](#api-credentials).   |
 | `use_gtd`                          | `True`    | Use native USD-M GTD; see [GTD policy](#gtd-policy).                    |
 | `use_position_ids`                 | `True`    | Expose Futures IDs on order, fill, and hedge REST reports.              |
 | `oms_type`                         | `None`    | `None` selects Futures netting; use `Hedging` for dual-side mode.       |
-| `default_taker_fee`                | `0.0004`  | Fallback for exchange-generated Futures fills.                          |
+| `default_taker_fee`                | `0.0004`  | Fallback rate for exchange-generated USD-M fills.                       |
 | `futures_leverages`                | `None`    | Initial leverage by Futures symbol.                                     |
 | `futures_margin_types`             | `None`    | Initial margin type by Futures symbol.                                  |
 | `treat_expired_as_canceled`        | `False`   | Map `EXPIRED` execution events to canceled events.                      |
-| `use_trade_lite`                   | `False`   | Use the lower-latency USD-M trade-lite fill stream.                     |
+| `use_trade_lite`                   | `False`   | Use lower-latency `TRADE_LITE` fills for tracked USD-M orders.          |
 | `bnfcr_currency`                   | `USDT`    | Currency used to resolve `BNFCR` balances and fees.                     |
 | `transport_backend`                | `Sockudo` | WebSocket transport backend.                                            |
 
+**COIN-M Futures** requires `use_trade_lite=False` (the default) and uses `ORDER_TRADE_UPDATE` for fills.
+The adapter rejects `True` before credential lookup or connection.
+
+- **Python** raises `ValueError` when you construct `BinanceExecutionClientConfig`.
+- **Rust** returns an error when you call `validate()` or create the execution client.
+
+#### Futures leverage and margin types
+
+For USD-M and COIN-M Futures, use Binance symbols such as `BTCUSDT` or `BTCUSD_PERP` as keys.
+Both settings reject empty and whitespace-only keys.
+
+- `futures_leverages` takes positive integers. Binance sets the leverage limit for each symbol.
+- `futures_margin_types` accepts cross or isolated margin. Use `BinanceMarginType.CROSS` or
+  `BinanceMarginType.ISOLATED` in Python and `BinanceMarginType::Cross` or `BinanceMarginType::Isolated`
+  in Rust. TOML accepts `CROSSED` and `ISOLATED`, or `cross` and `isolated`.
+
+Python checks both settings when you construct `BinanceExecutionClientConfig`. Rust checks them when you
+call `validate()` or create the execution client. Invalid entries stop startup before any account changes.
+
+If Binance returns an API error for a leverage request, the client logs a warning and continues startup.
+Transport errors and unexpected HTTP responses stop startup.
+
 ### Live node configuration
 
-Use `BinanceDataClientConfig` with `BinanceDataClientFactory` and `BinanceExecutionClientConfig` with
-`BinanceExecutionClientFactory`. The current Python examples show the complete
-`LiveNode.builder(...)` configuration for data and execution clients.
+:::warning[Check both Binance clients before starting the node]
+**Client environments.** `BinanceDataClientConfig` and `BinanceExecutionClientConfig` each default
+to `Live`. Setting `LiveNode` to `Environment.SANDBOX` does not change either default or simulate Binance
+execution locally. If you select Demo only for data, the execution client can still place real orders
+with live credentials.
+
+**Simulated trading.** Select the same [environment](#environments) on both clients. Leave
+[URL overrides](#base-url-overrides) unset or verify that each points to the selected environment.
+:::
+
+This example builds a Global Spot node for Binance Demo without starting it.
+
+- Set `BINANCE_DEMO_API_KEY` and `BINANCE_DEMO_API_SECRET` for an [Ed25519 key](#key-types) before calling `build()`.
+- Run the example in a process without another `LiveNode`.
+
+```python
+from nautilus_trader.adapters.binance import BinanceDataClientConfig
+from nautilus_trader.adapters.binance import BinanceDataClientFactory
+from nautilus_trader.adapters.binance import BinanceEnvironment
+from nautilus_trader.adapters.binance import BinanceExecutionClientConfig
+from nautilus_trader.adapters.binance import BinanceExecutionClientFactory
+from nautilus_trader.adapters.binance import BinanceProductType
+from nautilus_trader.common import Environment
+from nautilus_trader.live import LiveNode
+from nautilus_trader.model import AccountId
+from nautilus_trader.model import TraderId
+
+environment = BinanceEnvironment.DEMO
+node = (
+    LiveNode.builder("BINANCE-DEMO", TraderId.from_str("TRADER-001"), Environment.SANDBOX)
+    .add_data_client(
+        None,
+        BinanceDataClientFactory(),
+        BinanceDataClientConfig(product_type=BinanceProductType.SPOT, environment=environment),
+    )
+    .add_exec_client(
+        None,
+        BinanceExecutionClientFactory(),
+        BinanceExecutionClientConfig(
+            account_id=AccountId.from_str("BINANCE-001"),
+            product_type=BinanceProductType.SPOT,
+            environment=environment,
+        ),
+    )
+    .build()
+)
+```
 
 ### Futures Credits Trading Mode (BNFCR)
 
@@ -1544,7 +1799,7 @@ Futures is unchanged.
 
 `Sbe` (default) uses Binance Simple Binary Encoding streams and requires Ed25519 keys (see
 [Key types](#key-types)). The client refuses to connect without them. `Json` uses public streams with no
-credentials.
+credentials. Global Spot still uses SBE responses for public REST market data in either mode.
 
 Full Spot `BookDeltas` subscriptions use the `<symbol>@depth` diff-depth stream on the selected
 transport, with REST snapshot synchronization. Explicit depth subscriptions use partial-book snapshots
@@ -1576,28 +1831,28 @@ Exposed to Python as `BinanceSpotMarketDataMode` on
 
 ### Key types
 
-The adapter signs with **Ed25519** or **HMAC-SHA256**, auto-detecting the key type from your API secret
-format, so no configuration is needed. A secret that parses as a PKCS#8 Ed25519 private key signs with
-Ed25519. Anything else is treated as an HMAC secret.
+The table shows the key types the adapter supports. Check that the venue accepts your key for the
+selected endpoint. The adapter does not support RSA.
 
-**Ed25519 is strongly recommended.** Binance recommends Ed25519 for its
-superior performance and security. A future version of NautilusTrader will
-require Ed25519 exclusively.
+| Client or transport               | Key requirement        | Authentication                                                               |
+| --------------------------------- | ---------------------- | ---------------------------------------------------------------------------- |
+| Spot JSON and Futures public data | None                   | Public market data.                                                          |
+| Global Spot SBE streams           | Ed25519                | The client validates the private key and sends the API key in the handshake. |
+| Global Spot execution             | Ed25519                | Private events require `session.logon` even with HTTP order entry.           |
+| Signed Spot and Futures REST      | Ed25519 or HMAC-SHA256 | The adapter signs each request.                                              |
+| USD-M WebSocket order entry       | Ed25519 or HMAC-SHA256 | The adapter signs each order request.                                        |
 
-| Key Type | Data Clients | Execution Clients | Status                                           |
-| -------- | ------------ | ----------------- | ------------------------------------------------ |
-| Ed25519  | ✓            | ✓                 | **Recommended**                                  |
-| HMAC     | ✓            | ✓                 | Deprecated, will be removed in a future version. |
-| RSA      | -            | -                 | Not supported; register an Ed25519 key instead.  |
+The REST and WebSocket API signers detect the key type from `api_secret`. They use Ed25519 for a valid
+Ed25519 PKCS#8 private key and HMAC-SHA256 otherwise. This fallback cannot authenticate a Global Spot
+[`session.logon`](https://github.com/binance/binance-spot-api-docs/blob/master/web-socket-api.md#log-in-with-api-key-user_data).
 
 :::tip
-Switch to Ed25519 keys now. Generate an Ed25519 keypair and register it with
-Binance. See [Generating Ed25519 keys](#generating-ed25519-keys) below.
+Binance recommends Ed25519 for performance and security. See [Generating Ed25519 keys](#generating-ed25519-keys).
 :::
 
 :::note
-Ed25519 keys must be provided in unencrypted PEM format (base64-encoded ASN.1/DER).
-The implementation automatically extracts the 32-byte seed from the DER structure.
+Supply an unencrypted Ed25519 PKCS#8 private key as PEM or base64-encoded DER.
+Spot SBE streams reject raw 32-byte seeds. The REST and WebSocket API signers treat them as HMAC secrets.
 Encrypted (password-protected) PEM keys are not supported. If your key is encrypted,
 decrypt it first: `openssl pkey -in encrypted.pem -out decrypted.pem`
 :::
@@ -1645,23 +1900,30 @@ Keep your private key secure. Never share it or commit it to version control.
 
 ### API credentials
 
-Pass credentials directly to the configuration objects, or set the appropriate
-environment variables (see [Environments](#environments) for per-environment
-variables).
+Use a matching key and secret for the selected [environment and product](#environments).
+Binance US uses the same variable names as Global Live.
 
-:::tip
-Use Ed25519 keys for all clients. HMAC keys still work for both data and
-execution clients, but Ed25519 offers better performance and will become the
-only supported key type in a future version. See [Key types](#key-types).
-:::
+- **Execution.** Each explicit `api_key` or `api_secret` takes precedence. The client reads each omitted
+  field from its environment variable. Missing execution credentials stop the node build.
+  Futures execution checks again before each new session and rejects missing or blank credentials.
+- **Data.** Set both fields in the config or omit both. Providing just one stops the build, even if the
+  other is available in the environment. Public JSON and Futures data need neither field.
+- **Spot SBE streams.** If you omit both fields, the client looks up the pair in the environment.
+  A missing pair prevents connection. A pair with an invalid Ed25519 private key stops the build.
+- **Instrument loading.** The standalone `load_binance_instruments` function rejects blank credentials
+  in the config before sending a request.
+
+The build rejects empty or whitespace-only credentials from the config or from environment variables
+used for fallback. An explicit blank value prevents fallback. When Spot SBE reads the environment, it
+rejects a blank value even if the other variable is unset. The error names the blank field without
+showing its value. Validation preserves non-blank values, including line breaks in PEM keys.
+
+A successful build does not confirm venue permissions.
 
 :::warning
 If you use `BINANCE_ED25519_*` or `BINANCE_*_ED25519_*`, rename them to the variables listed for your
 environment. Binance clients detect Ed25519 keys from the secret value.
 :::
-
-When the trading node starts, you receive confirmation of whether your
-credentials are valid and have trading permissions.
 
 ### Product type
 
@@ -1672,6 +1934,16 @@ Configs select one supported product with the `product_type` field and
 - `USD_M` (USDT, USDC, or BNFCR collateral)
 - `COIN_M` (cryptocurrency collateral)
 
+Rust client constructors validate the configuration, then check the product before resolving
+credentials or setting up transport.
+
+- For Spot data and execution, set `config.product_type` to `BinanceProductType::Spot`.
+- For Futures data and execution, set `config.product_type` to `BinanceProductType::UsdM` or
+  `BinanceProductType::CoinM`. Only USD-M supports [`use_usdm_raw_trades`](#bars-and-historical-market-data).
+
+When calling `BinanceFuturesDataClient::new` directly, pass `config.product_type` as the
+`product_type` argument. The data client factory does this automatically.
+
 :::note
 Margin trading is not implemented. Other enum variants are rejected by the live clients and the
 standalone instrument loader. See [Product support](#product-support).
@@ -1679,9 +1951,29 @@ standalone instrument loader. See [Product support](#product-support).
 
 ### Base URL overrides
 
-Override the default base URLs for both HTTP REST and WebSocket APIs. This is
-useful for configuring API clusters or when Binance has provided specialized
-endpoints.
+Each client selects its own endpoints from `environment`, `product_type`, and `us`. An explicit URL
+overrides the corresponding default for that client only. It does not change credential lookup or
+redirect other transports. An override can point to production even when you select Demo or Testnet.
+
+- **REST.** Set `base_url_http` on either client.
+- **Market streams.** Set `base_url_ws` on the data client. Spot JSON ignores overrides whose host
+  starts with `stream-sbe` or `demo-stream-sbe` and uses the default JSON endpoint.
+- **Live USD-M.** The data client's `base_url_ws` applies to both market and public streams.
+  The adapter normalizes Binance `fstream` overrides to `/market/ws` and `/public/ws` for data
+  and `/private/ws` for the execution client's private stream.
+
+On the execution client, `use_ws_trading=False` selects HTTP for orders. Private events still use a WebSocket.
+
+| Execution client | Private events                                         | WebSocket order entry                    |
+| ---------------- | ------------------------------------------------------ | ---------------------------------------- |
+| Global Spot      | `base_url_ws_trading` even with `use_ws_trading=False` | `base_url_ws_trading`                    |
+| Binance US Spot  | `base_url_ws` with a listen key                        | HTTP only                                |
+| USD-M Futures    | `base_url_ws` with a listen key                        | `base_url_ws_trading` for regular orders |
+| COIN-M Futures   | `base_url_ws` with a listen key                        | HTTP only                                |
+
+Global Spot ignores the execution client's `base_url_ws`. It uses `session.logon` and
+`userDataStream.subscribe` on the WebSocket API. USD-M always uses HTTP for
+[independent batches and conditional algo orders](#gtd-policy).
 
 ### Binance US
 
@@ -1690,7 +1982,7 @@ switch selects these endpoints and transports:
 
 - `api.binance.us`.
 - The public JSON stream.
-- HMAC-signed HTTP execution.
+- HTTP order entry using a [signing key](#key-types) accepted by Binance US.
 - The port 443 listen-key private stream with periodic keepalive.
 
 See the official Binance US [REST API](https://github.com/binance-us/binance-us-api-docs/blob/master/rest-api.md),
@@ -1706,15 +1998,14 @@ The supported combinations are deliberate:
 - Futures, Testnet, Demo, and Spot SBE configurations with `us=True` fail validation.
 
 Binance US public JSON covers live market data, depth snapshots, recent and aggregate trade
-history, and kline history. It uses account-wide maker and taker rates. Global Binance keeps its
+history, and kline history. Global Binance keeps its
 existing credential-free Spot JSON behavior with `us=False` and
 `spot_market_data_mode=Json`.
 
 ### Environments
 
-Binance provides three trading environments, each with separate API
-credentials and endpoints. The `environment` config option selects which to
-use.
+Select the Binance environment on each client at [registration](#live-node-configuration).
+The adapter uses different credential variables for Demo and Testnet.
 
 | Environment | Config value                 | Description                                         |
 | ----------- | ---------------------------- | --------------------------------------------------- |
@@ -1724,8 +2015,8 @@ use.
 
 #### Live (production)
 
-The default environment for live trading with real funds. Uses your main Binance
-account credentials.
+The default environment uses real funds. Global Spot, Binance US, and Futures use the same variable
+names for live credentials.
 
 ```python
 config = BinanceExecutionClientConfig(
@@ -1754,15 +2045,17 @@ virtual balances.
 2. Go to **API Management** and create a demo API key.
 3. Demo keys work for Spot and Futures demo endpoints.
 
-| Endpoint    | URL                           |
-| ----------- | ----------------------------- |
-| Spot HTTP   | `demo-api.binance.com`        |
-| Spot SBE WS | `demo-stream-sbe.binance.com` |
-| Spot WS     | `demo-stream.binance.com`     |
-| USD-M HTTP  | `demo-fapi.binance.com`       |
-| USD-M WS    | `demo-fstream.binance.com`    |
-| COIN-M HTTP | `demo-dapi.binance.com`       |
-| COIN-M WS   | `demo-dstream.binance.com`    |
+| Endpoint     | Host                          |
+| ------------ | ----------------------------- |
+| Spot HTTP    | `demo-api.binance.com`        |
+| Spot SBE WS  | `demo-stream-sbe.binance.com` |
+| Spot WS      | `demo-stream.binance.com`     |
+| Spot WS API  | `demo-ws-api.binance.com`     |
+| USD-M HTTP   | `demo-fapi.binance.com`       |
+| USD-M WS     | `demo-fstream.binance.com`    |
+| USD-M WS API | `testnet.binancefuture.com`   |
+| COIN-M HTTP  | `demo-dapi.binance.com`       |
+| COIN-M WS    | `demo-dstream.binance.com`    |
 
 ```python
 config = BinanceExecutionClientConfig(
@@ -1790,7 +2083,7 @@ endpoints may route through the Demo Trading infrastructure.
 
 1. Go to [testnet.binance.vision](https://testnet.binance.vision/).
 2. Log in with GitHub.
-3. Generate an Ed25519 or HMAC API key (the adapter does not support RSA keys).
+3. Use an Ed25519 key for Global Spot execution or SBE data. See [Key types](#key-types).
 
 **Futures testnet**: Existing configs with `BinanceEnvironment.TESTNET`
 continue to work, but new Futures testing should use `BinanceEnvironment.DEMO`.
@@ -1829,17 +2122,25 @@ instrument_provider = BinanceInstrumentProviderConfig(
     load_ids=["BTCUSDT.BINANCE", "ETHUSDT.BINANCE"],
     filters={"quotes": ["USDT"], "bases": ["BTC", "ETH"]},
     log_warnings=True,
-    query_commission_rates=True,
 )
 ```
 
-`load_all=False` selects only `load_ids`. Venue filters then apply as an intersection. Supported filters are
-`symbols`, `bases`, and `quotes`, plus `contract_types` for Futures. Values are a string or non-empty list of
-strings, and matching is case-insensitive. The adapter rejects `filter_callable`. Use the supported
-declarative filters.
-
-Parsed instruments do not carry maker or taker fee rates.
-`query_commission_rates` does not copy account commission onto instruments.
+- **Selection.** At startup, on periodic refresh, and for bulk requests, `load_all=False` limits
+  new definitions to `load_ids`. A single-instrument request fetches its exact ID independently
+  of both settings.
+- **Venue filters.** Instruments must match every configured filter. A single-instrument request
+  fails if a filter excludes the ID. Supported filters are `symbols`, `bases`, and `quotes`, plus
+  `contract_types` for Futures. `symbols` takes Binance symbols such as `BTCUSDT` for a USD-M
+  perpetual, whose Nautilus ID is `BTCUSDT-PERP.BINANCE`. Each filter takes a non-blank string or a
+  non-empty list of non-blank strings. Matching is case-insensitive, and list entries must be
+  unique after trimming and case normalization. The adapter rejects `filter_callable`.
+- **Request bounds.** Instrument requests fetch current definitions from Binance. Without `start`
+  or `end`, a successful request updates the live cache and publishes new or changed definitions.
+  With either bound, the definitions appear only in the response. A single-instrument request
+  rejects bounds outside the supported Unix nanosecond range.
+- **Commission rates.** Instrument loading never queries account rates or sets maker or taker rates on
+  instruments. Enabling `query_commission_rates` (default `False`) only logs a notice during Binance US
+  bulk loads. The notice uses warning level when `log_warnings=True` and debug level otherwise.
 
 ### Parser warnings
 

@@ -21,7 +21,7 @@ path = "lib.rs"
 [dependencies]
 anyhow = { workspace = true }
 indexmap = { workspace = true }
-inventory = "0.3.25"
+inventory = "0.3.29"
 num-complex = "0.4.6"
 pyo3 = { workspace = true }
 pyo3-stub-gen-derive = { path = "../derive", version = "=0.23.3" }

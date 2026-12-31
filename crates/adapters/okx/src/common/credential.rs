@@ -66,6 +66,27 @@ impl Credential {
         }
     }
 
+    pub(crate) fn try_new(
+        api_key: String,
+        api_secret: String,
+        api_passphrase: String,
+    ) -> anyhow::Result<Self> {
+        let fields = [
+            ("api_key", api_key.trim().is_empty()),
+            ("api_secret", api_secret.trim().is_empty()),
+            ("api_passphrase", api_passphrase.trim().is_empty()),
+        ];
+
+        // Store the values before returning an error so rejected credentials are zeroized on drop
+        let credential = Self::new(api_key, api_secret, api_passphrase);
+
+        for (field, is_blank) in fields {
+            anyhow::ensure!(!is_blank, "`{field}` must not be blank");
+        }
+
+        Ok(credential)
+    }
+
     /// Resolves credentials from provided values or environment variables.
     #[must_use]
     pub fn resolve(
@@ -77,7 +98,6 @@ impl Credential {
         let key = get_or_env_var_opt(api_key, key_var);
         let secret = get_or_env_var_opt(api_secret, secret_var);
         let passphrase = get_or_env_var_opt(api_passphrase, passphrase_var);
-
         match (key, secret, passphrase) {
             (Some(k), Some(s), Some(p)) => Some(Self::new(k, s, p)),
             _ => None,
@@ -120,7 +140,6 @@ impl Credential {
         message.extend_from_slice(timestamp.as_bytes());
         message.extend_from_slice(method.as_bytes());
         message.extend_from_slice(endpoint.as_bytes());
-
         if let Some(b) = body {
             message.extend_from_slice(b);
         }
@@ -234,6 +253,7 @@ mod tests {
             API_SECRET.to_string(),
             API_PASSPHRASE.to_string(),
         );
+
         let dbg_out = format!("{credential:?}");
         assert_eq!(dbg_out.matches(REDACTED).count(), 3);
         assert!(!dbg_out.contains(API_KEY));
@@ -253,6 +273,7 @@ mod tests {
             "secret".to_string(),
             "pass".to_string(),
         );
+
         assert_eq!(credential.api_key_masked(), "*****");
     }
 
@@ -263,6 +284,7 @@ mod tests {
             API_SECRET.to_string(),
             API_PASSPHRASE.to_string(),
         );
+
         assert_eq!(credential.api_key_masked(), "985d...7083");
     }
 
@@ -276,6 +298,23 @@ mod tests {
 
         assert!(result.is_some());
         assert_eq!(result.unwrap().api_key(), "my_key");
+    }
+
+    #[rstest]
+    fn test_try_new_preserves_non_blank_credential_bytes() {
+        let api_key = " fixture-key ";
+        let api_secret = "\tfixture-secret ";
+        let api_passphrase = " fixture-passphrase\t";
+        let credential = Credential::try_new(
+            api_key.to_string(),
+            api_secret.to_string(),
+            api_passphrase.to_string(),
+        )
+        .unwrap();
+
+        assert_eq!(credential.api_key(), api_key);
+        assert_eq!(credential.api_secret.as_ref(), api_secret.as_bytes());
+        assert_eq!(credential.api_passphrase(), api_passphrase);
     }
 
     #[rstest]

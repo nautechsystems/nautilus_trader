@@ -23,8 +23,32 @@ Direct client access is available for lower-level API calls.
 
 ## Examples
 
-- [Python examples](https://github.com/nautechsystems/nautilus_trader/tree/develop/examples/live/hyperliquid/)
-- [Rust examples](https://github.com/nautechsystems/nautilus_trader/tree/develop/crates/adapters/hyperliquid/examples/)
+:::warning[Execution testers can trade real funds]
+Three testers select **mainnet** with `DRY_RUN` disabled.
+
+- Rust `node_exec_tester.rs` and Python `exec_tester.py` can open an ETH perpetual position and
+  place post-only orders. On shutdown, they try to close their positions, including any existing
+  positions assigned to them during reconciliation. The Python example bypasses pre-trade risk checks.
+- Rust `node_outcome_exec_tester.rs` places post-only buys and **keeps any tokens it bought** on shutdown.
+
+All three try to cancel cached open orders for the instrument on shutdown. This can cancel
+orders from other strategies.
+
+:::
+
+Check the settings in the [Python examples](https://github.com/nautechsystems/nautilus_trader/tree/develop/examples/live/hyperliquid/)
+or [Rust examples](https://github.com/nautechsystems/nautilus_trader/tree/develop/crates/adapters/hyperliquid/examples/) before running them.
+
+- **Data only.** Use Rust `node_data_tester.rs` or Python `data_tester.py`. Neither adds an execution client.
+- **Testnet execution.** Select [testnet](#testnet-setup) on both clients. Check the instrument,
+  quantity, [credentials](#api-credentials), and [URLs](#configuration) before submitting orders.
+- **Dry run.** Enable `DRY_RUN` to skip the tester's order submissions, cancellations, and position closes.
+  The execution client still connects and can [submit recovered bracket exits](#bracket-recovery-when-the-execution-client-connects)
+  from the cache. If you configure [scheduled cancellation](#scheduled-cancellation), it also arms the deadline.
+
+`DRY_RUN` applies only to `ExecTester`. The separate Rust examples `chained_modify_smoke.rs`
+and `scheduled_cancel.rs` send orders or change the account's cancel deadline. Direct
+[HTTP inventory operations](#advanced-workflows) also bypass the tester.
 
 ## Builder code attribution
 
@@ -173,15 +197,12 @@ Leave both account and vault address overrides unset to use the address derived 
 
 ## Product support
 
-Hyperliquid offers linear perpetual futures, HIP-3 builder-deployed perpetuals, native
-spot markets, and HIP-4 binary outcome markets.
-
-| Product Type      | Data Feed | Trading | Readiness    | Notes                                            |
-| ----------------- | --------- | ------- | ------------ | ------------------------------------------------ |
-| Spot              | ✓         | ✓       | Stable       | Native spot markets.                             |
-| Perpetual Futures | ✓         | ✓       | Stable       | USDC-settled linear perps (validator-operated).  |
-| HIP-3 Perpetuals  | ✓         | ✓       | Stable       | Builder-deployed perps with per-dex collateral.  |
-| HIP-4 Outcomes    | ✓         | ✓       | Experimental | Fully-collateralized binary outcome side tokens. |
+| Product Type      | Data Feed | Trading | Readiness    | Notes                                           |
+| ----------------- | --------- | ------- | ------------ | ----------------------------------------------- |
+| Spot              | ✓         | ✓       | Stable       | Native spot markets.                            |
+| Perpetual Futures | ✓         | ✓       | Stable       | USDC-settled linear perps (validator-operated). |
+| HIP-3 Perpetuals  | ✓         | ✓       | Stable       | Builder-deployed perps with per-dex collateral. |
+| HIP-4 Outcomes    | ✓         | ✓       | Experimental | Fully collateralized outcome side tokens.       |
 
 Checkmarks identify implemented data and execution paths with automated test coverage.
 Production readiness requires validation of the order types and account configuration your strategy uses.
@@ -246,8 +267,8 @@ ownership; the manager can conservatively skip position reconciliation when thei
 reconciliation sweeps to the default perp dex plus the listed HIP-3 builder dexes:
 
 - `None` (default): keeps all builder dexes in scope. Periodic checks query the builder dexes of
-  cached instruments, and startup reconciliation falls back to querying every listed builder dex
-  (`perpDexs`) once `historicalOrders` or `userFills` reaches the 2,000-record venue cap.
+  cached instruments. [Startup reconciliation](#startup-mass-status) selects dexes from recent
+  account activity and the venue's dex list.
 - `[]`: restricts perp coverage and unfiltered reconciliation sweeps to the default dex only.
 - `["xyz", ...]`: covers the default dex plus the named builder dexes. Match the case of the
   names in `perpDexs`. The client trims surrounding whitespace from configured names.
@@ -266,11 +287,13 @@ the venue while the client rejects their order commands and ignores their execut
 including during startup and reconnect recovery.
 
 :::note
-Perpetuals are quoted and settled in their dex's collateral token: USDC for standard
-perps, and for HIP-3 dexes possibly another token such as USDH, USDE, or USDT0.
-Perp symbols keep the `USD` suffix. Spot markets are standard currency pairs. See
-[HIP-3 builder-deployed perpetuals](#hip-3-builder-deployed-perpetuals) and
-[HIP-4 outcome markets](#hip-4-outcome-markets) for the details of each.
+Nautilus uses each dex's collateral token as the perp quote and settlement currency. Standard
+perps settle in USDC. Hyperliquid's [contract specifications](https://hyperliquid.gitbook.io/hyperliquid-docs/trading/contract-specifications)
+describe USDT oracle prices for most standard perps and USDC prices for markets such as HYPE and PURR.
+Hyperliquid applies no USDT/USDC conversion to PnL.
+
+Perp symbols keep the `USD` suffix regardless of the collateral or oracle currency.
+See [HIP-3 builder-deployed perpetuals](#hip-3-builder-deployed-perpetuals) for per-dex collateral.
 :::
 
 ## Symbology
@@ -356,8 +379,8 @@ is the `outcome` field from `outcomeMeta` and `YES|NO` identifies the side.
 The product suffix follows the same pattern as `-PERP` and `-SPOT`.
 
 [HIP-4](https://hyperliquid.gitbook.io/hyperliquid-docs/hyperliquid-improvement-proposals-hips/hip-4-outcome-markets)
-side tokens are binary contracts that settle in the market's quote token at `0` (loser) or `1` (winner). The
-Nautilus symbol uses the human-readable form above. The wire `raw_symbol` uses the venue coin form
+side tokens settle in the market's quote token. The Nautilus symbol uses the human-readable form above.
+The wire `raw_symbol` uses the venue coin form
 `#{encoding}` (where `encoding = 10 * outcome_index + side`, `side` is `0` for Yes / `1` for No), which is
 what `l2Book` and `allMids` accept.
 
@@ -422,31 +445,50 @@ instruments = await client.load_instrument_definitions(
 
 #### Startup mass status
 
-At `LiveNode` startup, unfiltered open-order and position reconciliation queries the default perp dex
-and each unique HIP-3 dex named by the wallet's recent historical orders or fills:
+When `PERP` is enabled, [`perp_dexes`](#builder-dex-scope-perp_dexes) selects which dexes
+`LiveNode` reconciles at startup.
 
-- Cached dexes without wallet activity do not generate startup requests.
-- If either history response reaches its 2,000-record limit, reconciliation instead queries every
-  dex returned by the venue's current perp dex list so bounded history cannot hide older open
-  orders or positions.
-- With [`perp_dexes`](#builder-dex-scope-perp_dexes) set, reconciliation queries the default dex and
-  the listed builder dexes instead, including when history reaches the limit.
-- Position reconciliation also includes spot holdings.
+- When unset, startup covers the default perp dex and the builder dexes named by the wallet's
+  recent orders or fills. If `historicalOrders` or `userFills` reaches 2,000 records, startup covers
+  every dex in `perpDexs` to recover open orders and positions absent from that history.
+- When set, startup reads the default perp dex and any named builder dexes through REST, including
+  at the history cap. An empty list covers the default perp dex only.
+
+When a capped perp sweep covers builder dexes with `perp_dexes` unset, a temporary WebSocket
+reads each builder dex's open orders and one clearinghouse snapshot for all perp positions.
+The client requests closure before returning the mass status and keeps the shared
+[WebSocket reservations](#websocket-limits) through transport teardown. REST supplies default-dex
+open orders and, for products in scope, spot and outcome orders and holdings. This sweep fails if
+the WebSocket snapshots lack complete coverage or the client cannot report a perp position.
+
+**Startup fails** if the client cannot decode an in-scope history row or meet both requirements below.
+
+- The client must resolve the instrument and build a report for each **active order** in scope,
+  regardless of lookback or history limits. This applies to REST and WebSocket snapshots and to
+  active orders in `historicalOrders`. Only the latest working status for each order counts as
+  active. A terminal status at the same time or later supersedes it.
+- **Fill commissions** must be valid for trades that match active, historical, or cached orders,
+  including canceled reduce-only orders. Venue settlement fills require valid commissions even
+  without a matching order. If you set a lookback, this requirement applies only within that window.
+
+The lookback limits fills. Active orders and positions remain in scope. The client adds a historical
+order report only for a retained trade and only if the open-order snapshot omits that order.
 
 The returned mass status records its coverage under the
-[mass-status history contract](../concepts/execution/reconciliation.md#mass-status-history-contract). With a
-configured lookback, `lookback_start` carries its lower bound. Complete snapshots without one remain unbounded.
-If either history response reaches its record limit, an unbounded request instead declares the oldest
-raw fill timestamp as its lower bound when raw fills are available. This declaration preserves all valid
-fills and does not claim complete coverage. Without raw fills, no lower bound is declared.
-Unusable rows without a capped response do not add a time bound.
-`reports_complete` is `false` for either of these conditions:
+[mass-status history contract](../concepts/execution/reconciliation.md#mass-status-history-contract).
+With a configured lookback, `lookback_start` carries its lower bound. Without one, if either history
+response reaches its record limit, the client uses the oldest raw fill timestamp or leaves the
+window unbounded if no raw fills exist. Unusable rows alone do not add a time bound.
+
+**Incomplete mass status** retains valid reports and sets `reports_complete` to `false` if either
+condition applies.
 
 - A history response reached its record limit and may be truncated.
-- A required venue row could not be decoded, resolved to an instrument, or converted into a report.
+- The client could not resolve or convert a decoded historical row or position. This includes
+  commission errors on fills before the lookback.
 
-Valid rows remain in the report set. Responses that decode cleanly within the record limits form an
-authoritative snapshot, including when empty.
+Complete snapshots are authoritative within their declared window, even when empty. Without a
+configured lookback, complete snapshots remain unbounded.
 
 For a declared window, fills without an explicit position report update orders only. This prevents
 truncated history from creating positions, but can leave a cached position open after an offline close
@@ -499,8 +541,7 @@ Otherwise the adapter keeps the venue's quantity, and the order remains unresolv
   The commands also read fill history for [eligible ordinary filled orders](#order-fill-recovery).
 - **Startup reconciliation.** Historical cancellations appear in mass status only when the retained
   window contains a trade for that order. For reported working and canceled reduce-only orders,
-  reconciliation preserves cached fills when the history omits them. A trade in the retained window
-  with an invalid commission blocks startup reconciliation for its matching reduce-only cancellation.
+  reconciliation preserves cached fills when the history omits them.
 
 #### Command and direct requests
 
@@ -542,7 +583,8 @@ The key differences are:
 - **Higher fees**: each dex sets its own deployer fee scale, which multiplies the base perp fee
   by `scale + 1` below `1` and by `scale * 2` at or above it, with the deployer taking up to half.
   Check a dex's live rate rather than assuming the standard perp schedule.
-- **Isolated margin**: HIP-3 markets default to isolated-only margin.
+- **Margin modes** vary by market. A deployer can enable cross margin for eligible assets.
+  Check the [margin settings](#perpetual-margin-controls) before trading.
 - **Per-dex collateral**: Each HIP-3 dex declares its settlement token through
   its `collateralToken` entry in `allPerpMetas`. Nautilus resolves that token
   through `spotMeta` as the quote and settlement currency, while the symbol
@@ -581,10 +623,14 @@ the first-write-wins behavior described in [Instrument loading](#instrument-load
 
 ## HIP-4 outcome markets
 
-[HIP-4](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/asset-ids#outcomes) markets are
-fully-collateralized binary contracts. Each market's Yes and No tokens settle to `1` (winner) or `0` (loser)
-quote tokens on the resolution date. If `outcomeMeta` is unavailable, including when the endpoint is missing
-or renamed, the adapter skips HIP-4 instruments without failing perp or spot loading.
+[HIP-4](https://hyperliquid.gitbook.io/hyperliquid-docs/hyperliquid-improvement-proposals-hips/hip-4-outcome-markets)
+markets are fully collateralized. Each Yes token pays `settleFraction` quote tokens at resolution,
+and each No token pays `1 - settleFraction`. The fraction can be anywhere in `[0, 1]`.
+[Binary outcomes](https://hyperliquid.gitbook.io/hyperliquid-docs/trading/contract-specifications#recurring-outcomes)
+pay `1` for the winning side and `0` for the losing side.
+
+If `outcomeMeta` is unavailable, including when the endpoint is missing or renamed, the adapter
+skips HIP-4 instruments without failing perp or spot loading.
 
 HIP-4 support is experimental. See [Product support](#product-support) for validation limits
 before running the examples below.
@@ -670,7 +716,14 @@ Settlement is venue-driven. See [Settlement dispatch](#settlement-dispatch).
 
 #### Advanced workflows
 
-Use the `userOutcome` actions on `HyperliquidHttpClient` (Rust and Python) to manage side-token inventory off-book:
+Use the `userOutcome` actions on `HyperliquidHttpClient` (Rust and Python) to manage side-token inventory off-book.
+
+:::warning[These calls change mainnet balances]
+The example passes `None` to [`mergeOutcome`](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/exchange-endpoint#merge-outcome)
+and [`mergeQuestion`](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/exchange-endpoint#merge-question).
+Both merge the maximum available amount and can consume tokens you already held.
+Check the market IDs and balances before each call. A later failure does not undo earlier actions.
+:::
 
 ```python
 from decimal import Decimal
@@ -694,7 +747,7 @@ await client.submit_negate_outcome(9, 52, Decimal("1.0"))
 | ----------------------- | ------------------------------------------------------------------------------------ |
 | `submit_split_outcome`  | Mint paired Yes + No tokens from quote (initial market making, dual-side hedges)     |
 | `submit_merge_outcome`  | Burn a matched Yes + No pair back to quote without crossing the spread               |
-| `submit_merge_question` | Close a full multi-outcome basket back to quote atomically                           |
+| `submit_merge_question` | Redeem equal amounts of Yes tokens from all outcomes of a question for quote         |
 | `submit_negate_outcome` | Convert No shares of one outcome into Yes shares of every other in the same question |
 
 Use ordinary `SubmitOrder` commands for directional trades; these actions create or destroy inventory off-book.
@@ -708,8 +761,10 @@ rejects features that do not apply:
 - Trigger order types (`StopMarket`, `StopLimit`, `MarketIfTouched`,
   `LimitIfTouched`, trailing stops).
 
-`Limit` and `Market` orders with `GTC`, `IOC`, or `ALO` time-in-force are supported. The venue minimum is 10
-quote tokens of notional. Size `order_qty` in whole tokens so that `order_qty * limit_price >= 10`.
+`Limit` and `Market` orders support the same [time in force](#time-in-force) values as other products,
+including post-only `Limit` orders. The adapter sets no minimum notional on `BinaryOption`.
+Confirm the venue minimum for the outcome you trade. For example, if the minimum is 10 quote
+tokens, choose a whole-token quantity such that `order_qty * limit_price >= 10`.
 
 ### Settlement dispatch
 
@@ -717,8 +772,9 @@ At expiry, Hyperliquid closes each side-token balance and emits one `Settlement`
 This applies to both standalone `priceBinary` outcomes and multi-outcome `priceBucket` questions.
 
 The adapter receives fills through HTTP user-fills polling and WebSocket updates. It preserves the
-venue commission and reports each settlement as a `SELL` `FillReport` at `1` quote token for a winner
-or `0` for a loser.
+venue price and commission. A settlement must cover the full position in whole tokens at a price
+representable with five decimal places. The engine accepts a `SELL` settlement `FillReport` with a
+price in `[0, 1]`. Fractional settlement remains unverified on the live venue.
 
 - In **Rust**, `FillReport.is_settlement` is `true`. `ExecutionMassStatus.position_settlements()`
   lists these reports separately from order fills.
@@ -839,9 +895,9 @@ Bootstrap, periodic refresh, and instrument requests apply the filters after fet
 Requests with both `start` and `end` unset also publish new or changed matching definitions. A request
 for an excluded instrument returns a failed completion.
 
-When refreshed metadata stops matching, the client omits the instrument from subscription replay
-and removes it from the all-dex context feed. Existing subscriptions retain their parsing context.
-A filter exclusion does not signal a venue removal.
+When refreshed metadata stops matching, the client stops publishing the instrument's definition and status
+and removes it from the all-dex context feed. Existing WebSocket subscriptions retain their parsing context
+and replay when the socket reconnects. A filter exclusion does not signal a venue removal.
 
 Include instruments with open orders or positions covered by startup reconciliation. An unresolved
 report can prevent startup. See [instrument availability](../concepts/execution/reconciliation.md#instrument-availability).
@@ -904,42 +960,121 @@ refresh, which polls at the interval set by `update_instruments_interval_mins`.
 
 ## Data subscriptions
 
-Mark prices, index prices, and funding rates apply to both standard and HIP-3 perpetuals.
+The **Snapshot** column covers one-time requests to the data client.
 
 | Data type         | Sub. | Snapshot | Hist. | Nautilus type                 | Notes                                            |
 | ----------------- | ---- | -------- | ----- | ----------------------------- | ------------------------------------------------ |
-| Trade ticks       | ✓    | -        | ✓     | `TradeTick`                   | WebSocket trades; `recentTrades`.                |
+| Order book deltas | ✓    | -        | -     | `OrderBookDeltas`             | L2 MBP updates from the configured feed.         |
+| Order book depth  | ✓    | -        | -     | `OrderBookDepth`              | Up to 10 price levels per side.                  |
+| Order book (REST) | -    | ✓        | -     | `OrderBook`                   | `l2Book`. Periodic snapshots use the cache.      |
+| Quote ticks       | ✓    | -        | -     | `QuoteTick`                   | Two-sided `bbo` updates on blocks with a change. |
+| Trade ticks       | ✓    | -        | ✓     | `TradeTick`                   | WebSocket `trades` and REST `recentTrades`.      |
 | Public trades     | ✓    | -        | ✓     | `HyperliquidPublicTrade`      | Opt-in custom data with counterparties and hash. |
-| Quote ticks       | ✓    | -        | -     | `QuoteTick`                   | Best bid/offer.                                  |
-| Order book deltas | ✓    | ✓        | -     | `OrderBookDelta`              | L2 snapshots.                                    |
-| Order book depth  | ✓    | -        | -     | `OrderBookDepth`              | Top-10 L2 snapshots.                             |
 | Bars              | ✓    | -        | ✓     | `Bar`                         | Supported intervals below.                       |
-| Mark prices       | ✓    | -        | -     | `MarkPriceUpdate`             | Perpetual mark price ticks.                      |
-| Index prices      | ✓    | -        | -     | `IndexPriceUpdate`            | Underlying reference prices.                     |
-| Funding rates     | ✓    | -        | ✓     | `FundingRateUpdate`           | `fundingHistory` endpoint.                       |
-| Instrument status | ✓    | ✓        | -     | `InstrumentStatus`            | Polled with the instrument refresh.              |
-| Open interest     | ✓    | -        | -     | `HyperliquidOpenInterest`     | Custom data from `activeAssetCtx`.               |
+| Mark prices       | ✓    | -        | -     | `MarkPriceUpdate`             | Spot and perpetuals.                             |
+| Index prices      | ✓    | -        | -     | `IndexPriceUpdate`            | Perpetual oracle prices.                         |
+| Funding rates     | ✓    | -        | ✓     | `FundingRateUpdate`           | Perpetuals only.                                 |
+| Open interest     | ✓    | -        | -     | `HyperliquidOpenInterest`     | Custom data for perpetuals.                      |
+| Instrument status | ✓    | -        | -     | `InstrumentStatus`            | Cached status, then changes on refresh.          |
 | All mids          | ✓    | -        | -     | `HyperliquidAllMids`          | Custom data from `allMids`.                      |
 | All dex contexts  | ✓    | -        | -     | `HyperliquidAllDexsAssetCtxs` | Custom data from `allDexsAssetCtxs`.             |
 | TWAP history      | ✓    | -        | -     | `HyperliquidTwapHistory`      | Opt-in custom data from `userTwapHistory`.       |
 | TWAP slice fills  | ✓    | -        | -     | `HyperliquidTwapSliceFill`    | Opt-in custom data from `userTwapSliceFills`.    |
 
-:::note
-Historical quotes are unsupported. `request_trades` uses `recentTrades`, a newest-first snapshot with no
-time-range query. It filters to `[start, end]` and keeps the most recent `limit` trades. Requests older than
-the snapshot log a warning and return the available subset, possibly empty. Self-hosted `/info` nodes lack
-the required indexer and return HTTP 422, which the adapter treats as no coverage and answers with an empty
-response. Live trades remain available through WebSocket `trades`.
-:::
+The [WebSocket `activeAssetCtx` subscription][hyperliquid-websocket-subscriptions] supplies `markPx` for spot,
+standard perpetuals, and HIP-3 perpetuals. Only perpetual contexts supply `oraclePx`, `funding`, and
+`openInterest`. The adapter publishes the first value for each subscribed field and subsequent changes.
+These messages carry no venue timestamp, so the adapter sets both `ts_event` and `ts_init` to its local processing time.
+
+Live quotes, trades, and default `l2Book` updates use venue time for `ts_event` and local processing time
+for `ts_init`. Live external bars use the candle open for `ts_event` and local publication time for `ts_init`.
+
+### Order book snapshots
+
+For a **one-time snapshot**, `request_book_snapshot` returns a request ID. On success, your strategy receives
+an L2 market-by-price (`L2_MBP`) `OrderBook` in `on_book`. The adapter fetches up to 20 levels per side from
+[REST `l2Book`](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint#l2-book-snapshot).
+It applies `depth` locally, so `depth=5` keeps up to five bids and five asks. Each applied level uses venue time.
+The response uses the adapter clock for `ts_init`.
+
+For **periodic snapshots**, `subscribe_book_at_interval` delivers the data engine's cached `OrderBook` to
+`on_book`. Live deltas update the cache. Before the first delta arrives, you can receive a book from an
+earlier REST request. The configured [book feed](#order-books) and [precision controls](#order-book-precision-controls)
+apply only to live subscriptions.
+
+### Historical requests
+
+The adapter does not support historical quotes or order books. Trade, bar, and funding rate requests
+apply inclusive time bounds before the row limit.
+The adapter rejects a supplied bound outside the range of unsigned 64-bit UNIX nanoseconds before
+querying Hyperliquid. When a funding rate request supplies both bounds, `start` must precede `end`.
+
+With a positive `limit`, the client selects up to that many matching rows. It returns trades and funding
+rates in ascending time order and preserves the venue's response order for bars.
+
+| Request       | With `start`      | Without `start` | Time used for bounds |
+| ------------- | ----------------- | --------------- | -------------------- |
+| Trades        | Newest matches.   | Newest matches. | Trade time.          |
+| Bars          | First matches.    | First matches.  | Exact close.         |
+| Funding rates | Earliest matches. | Newest matches. | Funding time.        |
+
+For historical trades and funding rates, `ts_event` and `ts_init` both use the venue time.
+For completed historical bars, `ts_event` labels the open and `ts_init` is the exact close, one millisecond
+after Hyperliquid's inclusive candle end. The response itself uses the adapter clock for `ts_init`.
+
+### Historical bar requests
+
+The client makes one [`candleSnapshot`](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint#candle-snapshot)
+request and excludes unfinished bars. Hyperliquid retains the latest 5,000 candles per interval.
+Without `start`, the client looks back 1,000 intervals from `end` or the current time, regardless of `limit`.
+It counts each month as 30 days for this calculation and stops at the UNIX epoch.
+
+### Historical funding rate requests
+
+For [`fundingHistory`](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-endpoint/perpetuals#retrieve-historical-funding-rates),
+the data client pages forward in batches of up to 500 rows. It uses the current time if `end` is absent
+or in the future. The strategy method `request_funding_rates` rejects a future `start` or `end` before
+the request reaches the data client. In Python, `limit=0` has the same effect as omitting `limit`.
+
+- **With `start`**, the client requests the full range unless it reaches `limit` first.
+- **Without `start`**, it looks back `limit + 1` hours from the effective end time and keeps the newest
+  `limit` rows. If you omit `limit` too, it looks back 169 hours and keeps up to 168 rows.
+
+### Historical trade requests
+
+The data client fetches one bounded, newest-first `recentTrades` snapshot for `RequestTrades` and for
+`RequestCustomData` with `HyperliquidPublicTrade`. Neither request can page back to older trades.
+
+- Both requests require the exact instrument ID in the data client's loaded instrument set.
+- If a request bound precedes the oldest trade in a nonempty snapshot, the client logs a warning
+  and returns the available subset, which can be empty.
+- **HTTP 200 with `[]`** completes either request successfully with an empty batch.
+- **HTTP 422** completes either accepted request with `DataEvent::RequestFailed`.
+
+Live trades remain available through WebSocket `trades`.
+
+### Direct HTTP history
+
+For `HyperliquidHttpClient.request_bars` and `request_public_trades`, cache the exact instrument with
+`cache_instrument`. For spot markets, use the complete pair ID, such as `HYPE-USDC-SPOT.HYPERLIQUID`.
+An unresolved ID fails before the history request. On a cache miss for an exact
+[HIP-4 outcome side-token ID](#hip-4-outcome-side-tokens), the client reconstructs the instrument
+with USDC as the quote currency.
+
+The standalone `HyperliquidHttpClient` returns an empty collection from `request_public_trades` on
+HTTP 422 in Rust and Python. Awaiting `HyperliquidHttpClient.request_trades` in Python raises `ValueError`
+because that method does not support historical market trades.
+
+The Rust method `HyperliquidHttpClient::request_funding_rates` returns an error if any page fails.
 
 ### Order book precision controls
 
-To thin venue-side `l2Book` aggregation, pass `n_sig_figs` and `mantissa` in `params` on
-`subscribe_book_deltas` or `subscribe_book_depth`. The adapter forwards them as `nSigFigs` and `mantissa`.
+To aggregate price levels on the venue, pass `n_sig_figs` and `mantissa` in `params` on
+`subscribe_book_deltas` or `subscribe_book_depth`. The adapter sends them as `nSigFigs` and
+`mantissa` for `l2Book`, or as `s` and `m` for [compact `l2`](#compact-web-book-feed).
 
-Hyperliquid accepts `nSigFigs` values `2`, `3`, `4`, `5`, or omitted for full
-precision. `mantissa` is only valid when `nSigFigs=5` and accepts `1`, `2`, or
-`5`.
+Set `n_sig_figs` to `2`, `3`, `4`, or `5`. `mantissa` accepts `1`, `2`, or `5` and requires
+`n_sig_figs=5`. Omit both parameters for full price precision.
 
 ```python
 from nautilus_trader.model import BookType
@@ -951,22 +1086,19 @@ self.subscribe_book_deltas(
 )
 ```
 
-Omitting both params subscribes at full price precision.
-
-Book deltas and depth snapshots for the same instrument share one venue
-`l2Book` stream:
+With either feed, book deltas and depth snapshots for the same instrument share one venue stream.
 
 - The first subscription opens the stream and sets its precision options.
 - Requesting different options while the stream is active logs a warning and keeps the active options.
 - The stream closes when the last of the two uses unsubscribes.
-- Reconnects restore the stream with its original precision options.
+- Per-book recovery, targeted resubscriptions, and reconnects use the stream's original precision options.
 
 ### Hyperliquid specific data
 
 The adapter exposes these custom data types:
 
 - `HyperliquidAllMids` from the WebSocket `allMids` feed. Each update carries
-  all currently reported mid prices in one payload.
+  the mid prices for loaded instruments on the selected feed.
 - `HyperliquidAllDexsAssetCtxs` from the WebSocket `allDexsAssetCtxs` feed.
   Each update carries normalized per-instrument asset-context entries across
   the default perp dex and HIP-3 builder dexes.
@@ -979,6 +1111,12 @@ The adapter exposes these custom data types:
 - `HyperliquidTwapSliceFill` from the WebSocket `userTwapSliceFills` feed.
   Each event is one TWAP child-slice fill.
 
+Hyperliquid deprecates `allMids` in favor of `fastAssetCtxs` and `allDexsAssetCtxs` in favor of `pac`.
+`HyperliquidAllMids` and `HyperliquidAllDexsAssetCtxs` use the deprecated feeds. The replacements are
+unavailable through the adapter. See the [Hyperliquid WebSocket subscriptions][hyperliquid-websocket-subscriptions].
+
+[hyperliquid-websocket-subscriptions]: https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/websocket/subscriptions#subscription-messages
+
 #### All mids
 
 | Field      | Type                        | Description                                                                |
@@ -987,9 +1125,11 @@ The adapter exposes these custom data types:
 | `ts_event` | `int`                       | UNIX timestamp in nanoseconds when the update occurred. Mirrors `ts_init`. |
 | `ts_init`  | `int`                       | UNIX timestamp in nanoseconds when the object was built.                   |
 
-Subscribe from an actor or strategy with `DataType(HyperliquidAllMids.__name__)`, which covers
-the default perp dex. To follow a HIP-3 builder dex instead, pass its venue identifier in
-`metadata["dex"]`:
+- **Default feed** uses a `DataType` with no or empty metadata and covers the default perp dex, spot, and outcomes.
+- **Builder feed** uses `metadata["dex"]`, as the only metadata key, with a HIP-3 builder dex identifier from `perpDexs`.
+
+You can subscribe to the default feed and multiple builder feeds on the same client.
+Each update goes to the `DataType` for its feed.
 
 ```python
 from nautilus_trader.adapters.hyperliquid import HYPERLIQUID_CLIENT_ID
@@ -997,13 +1137,29 @@ from nautilus_trader.adapters.hyperliquid import HyperliquidAllMids
 from nautilus_trader.model import DataType
 
 self.subscribe_data(
+    data_type=DataType(HyperliquidAllMids.__name__),
+    client_id=HYPERLIQUID_CLIENT_ID,
+)
+self.subscribe_data(
     data_type=DataType(HyperliquidAllMids.__name__, metadata={"dex": "xyz"}),
     client_id=HYPERLIQUID_CLIENT_ID,
 )
 ```
 
-The `dex` value is a venue-defined builder dex identifier from `perpDexs`, such as `xyz`, `flx`,
-or `vntl`. Omit the key (or pass an empty string) for the default perp dex.
+Pass the same `DataType` to `unsubscribe_data`.
+
+The data client refuses a `HyperliquidAllMids` data type that fits neither the default feed nor a builder feed:
+
+- `metadata["dex"]` is empty, has surrounding whitespace, or is not a string.
+- The metadata has any other key, or the data type has an `identifier`.
+
+A refused subscription logs an error. Subscribing to or unsubscribing from a refused data type sends
+nothing to the venue and leaves active feeds unchanged.
+
+When using the standalone Rust WebSocket client, load the relevant instruments with
+`cache_instruments`. For the default feed, use `subscribe_all_mids()` and `unsubscribe_all_mids()`.
+For a builder dex, use `subscribe_all_mids_with_dex(Some("xyz"))` and
+`unsubscribe_all_mids_with_dex(Some("xyz"))`.
 
 #### Open interest
 
@@ -1056,9 +1212,16 @@ self.subscribe_data(
 ```
 
 Public trades share one venue `trades` subscription with `TradeTick` when both are requested.
-Each event includes its counterparty data and is independently Arrow-serializable, so catalog recording
-and queries need no join with a separate `users` event. `RequestCustomData` uses the same recent-only
-`recentTrades` snapshot as historical trade requests.
+Both use the venue's `tid` as `trade_id`, which can recur across blocks. To identify a trade, use
+`(ts_event, instrument_id, trade_id)`.
+
+The WebSocket client suppresses replays of `HyperliquidPublicTrade` while the venue key
+`(time, coin, tid)` remains in its 10,000-entry cache. `TradeTick` bypasses this cache, so a replay
+can produce another tick.
+
+Each `HyperliquidPublicTrade` serializes independently to Arrow, so catalog recording and queries need
+no join to recover the buyer and seller. See [historical trade requests](#historical-trade-requests)
+for snapshot coverage and completion behavior.
 
 #### TWAP history and fills
 
@@ -1132,8 +1295,9 @@ self.subscribe_data(
 )
 ```
 
-Venue snapshot batches set `is_snapshot=True` on every row/fill from that
-batch so consumers can clear and rebuild local TWAP state.
+The adapter emits each history row or slice fill separately. Every row in a snapshot has
+`is_snapshot=True`. The adapter sends no batch boundary and emits nothing for an empty snapshot.
+Do not clear local state on each flagged row. That would discard earlier rows in the same snapshot.
 
 #### Custom data callbacks
 
@@ -1221,6 +1385,10 @@ def on_data(self, data: CustomData) -> None:
 
 ### Supported bar intervals
 
+Hyperliquid builds venue candles from trades. Live subscriptions and historical requests for
+`EXTERNAL` bars require `LAST`. The adapter rejects other price types before sending a candle
+subscription or history request. For live bars built from quotes, use `INTERNAL` aggregation.
+
 | Resolution | Hyperliquid candle |
 | ---------- | ------------------ |
 | 1-MINUTE   | `1m`               |
@@ -1248,24 +1416,37 @@ a venue candle produce no bar.
 
 ## Orders capability
 
-In these tables, "Perpetuals" includes standard validator-operated and HIP-3 builder-deployed perps.
-Both support the same order types, time-in-force options, and execution instructions.
+The execution client uses the same order mappings for standard and HIP-3 perpetuals.
+For HIP-4, see [outcome order constraints](#order-constraints).
 
 ### Order types
+
+The spot column excludes triggers. Testnet rejected reduce-only bracket exits on spot.
+Standalone spot triggers on testnet and all spot triggers on mainnet remain unverified.
 
 | Order Type          | Perpetuals | Spot | Notes                                               |
 | ------------------- | ---------- | ---- | --------------------------------------------------- |
 | `MARKET`            | ✓          | ✓    | IOC limit with configurable slippage from best BBO. |
 | `LIMIT`             | ✓          | ✓    |                                                     |
-| `STOP_MARKET`       | ✓          | ✓    | Stop loss orders.                                   |
-| `STOP_LIMIT`        | ✓          | ✓    | Stop loss with limit execution.                     |
-| `MARKET_IF_TOUCHED` | ✓          | ✓    | Take profit at market.                              |
-| `LIMIT_IF_TOUCHED`  | ✓          | ✓    | Take profit with limit execution.                   |
+| `STOP_MARKET`       | ✓          | -    | Stop loss orders.                                   |
+| `STOP_LIMIT`        | ✓          | -    | Stop loss with limit execution.                     |
+| `MARKET_IF_TOUCHED` | ✓          | -    | Take profit at market.                              |
+| `LIMIT_IF_TOUCHED`  | ✓          | -    | Take profit with limit execution.                   |
 
-Stop and if-touched orders use native triggers with automatic TP/SL mode detection.
-All triggers evaluate the [mark price](https://hyperliquid.gitbook.io/hyperliquid-docs/trading/robust-price-indices).
-Standalone triggers rest at the venue until triggered, regardless of `reduce_only`.
-The adapter always submits grouped (bracket) TP/SL children as reduce-only.
+The [exchange request](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/exchange-endpoint#place-an-order)
+carries `triggerPx`, `isMarket`, and `tpsl`. The adapter sets `tpsl` to `sl` for stops and `tp`
+for if-touched orders. It does not submit [trailing stops](https://hyperliquid.gitbook.io/hyperliquid-docs/trading/order-types).
+
+Perpetual triggers use the [mark price](https://hyperliquid.gitbook.io/hyperliquid-docs/trading/robust-price-indices).
+The request carries no trigger price source, so setting `trigger_type` cannot select a different
+venue price feed. Standalone triggers keep their `reduce_only` flag. Once accepted, standalone
+perpetual triggers wait at the venue for the trigger condition, with or without that flag.
+Bracket exits require `reduce_only`.
+
+:::warning[Spot trigger orders]
+Do not rely on a spot bracket to protect a fill. The adapter can send the requests, and the
+entry can fill before the venue rejects the exits.
+:::
 
 ### Bracket orders
 
@@ -1281,23 +1462,94 @@ the entry alone and holds the TP/SL children locally until the entry's first fil
 - **Entry closed without a fill**: A canceled, rejected, or expired entry emits `OrderCanceled`
   for each held child.
 - **Cancel of a held child**: The adapter emits `OrderCanceled` without a venue request.
-- **Restart**: When the cache contains the order list, the adapter restores held children and
-  submits those whose entry already has a fill. It skips resubmission of held `FOK` market and
-  trigger-market children. A skipped child that already reached the venue can appear as an
-  external order under its CLOID.
 - **In-flight checks**: A live node tracks each held child as an unacknowledged submission. When
   its retries run out, it logs a `Submission recovery exhausted` warning and leaves the child unchanged.
+
+#### Bracket recovery when the execution client connects
+
+When the cache contains an order list and all its orders, the adapter restores the held children on
+connect. It looks up each held child by CLOID. If unsent children remain and the cache holds no fill
+for the entry, it looks up the entry too. If a lookup fails, the connection fails.
+
+- **Child unknown to the venue**: The adapter submits eligible children once the entry has a fill,
+  including a fill that happened while the adapter was disconnected. If a child has another
+  [unsupported time in force](#time-in-force), an unsupported
+  [execution instruction](#execution-instructions), or no positive
+  [derived limit price](#market-order-pricing), the adapter emits `OrderDenied` without sending it.
+  If you cancel the child first, or the bracket no longer needs it, the adapter emits `OrderCanceled`
+  instead.
+
+  If the entry filled before the node started, the node processes the denial before the strategy runs.
+  Check cached exit statuses for `DENIED` in `on_start`, since the strategy won't receive
+  `on_order_denied` for these orders. A denied stop loss leaves the position without that protection.
+- **Child already at the venue**: The child becomes `SUBMITTED` and is not sent again.
+  [Startup reconciliation](#startup-mass-status) resolves it if it is open or has a fill. A child
+  that closed without a fill can stay `SUBMITTED`.
+- **Child no longer needed**: The adapter emits `OrderCanceled` for each unsent child when:
+  - a sibling closed at the venue, with or without a fill;
+  - the entry closed without a fill; or
+  - the entry closed and the cache shows that its position has since closed. The cache can miss a
+    close made outside the strategy, such as a manual close at the venue.
+- **Entry still open after its position closed**: The adapter submits the children at once. The venue
+  can reject or cancel them while there is no position, which leaves later entry fills without exits.
+- **Child quantity**: The adapter submits a child for its full quantity, even when a sibling at the
+  venue partially filled while the adapter was disconnected. The child is reduce-only, but it can
+  close part of a position that other orders opened in the same instrument.
+- The **child price** for an unsent `STOP_MARKET` or `MARKET_IF_TOUCHED` order the bracket still needs
+  follows these rules.
+  - An explicit **`protection_price`** on a `STOP_MARKET` order takes precedence. The client skips
+    slippage pricing and logs no slippage warning.
+  - On **reconnect**, the same execution client matches the held child by parent ID, child ID, and
+    initialization ID. It reuses the child's slippage, including any `market_order_slippage_bps`
+    override from `SubmitOrderList`. The derived limit price stays the same if the trigger price and
+    price precision are unchanged.
+  - With **no matching held order**, as after a process restart with only cached orders, the client
+    uses configured slippage and logs a warning with the child ID and slippage in basis points.
+
+The adapter does not restore:
+
+- **Emulated or algorithm-routed lists**: A list where any order has an emulation trigger, or whose
+  entry uses an execution algorithm.
+- **Quote-denominated lists without a cached quote**: A list with a
+  [quote-denominated](#quote-denominated-quantities) order needs a cached quote, which is usually
+  absent after a process restart. The adapter logs a `Cannot restore staged bracket` warning and
+  neither sends nor cancels the held children.
+- **Held `FOK` market and trigger-market children**: A child that already reached the venue can
+  appear as an external order under its CLOID.
+- **Lists with a `LIMIT` order that the adapter cannot convert**: For example, a `LIMIT` take profit
+  without `post_only` that has `GTD`. The adapter logs the same `Cannot restore staged bracket` warning
+  and neither sends nor cancels the held children.
+
+### Denied order lists
+
+If a member of an order list fails the adapter's checks, the other members' outcome depends on whether
+the list contains linked orders:
+
+- **Linked orders**: If any member has a contingency type, a parent order, or linked order IDs, as in a
+  bracket or an exit pair, the adapter denies the whole list and sends nothing. Members that fail keep
+  their own denial reason, and the others receive `ORDER_LIST_DENIED`.
+- **Independent orders**: The adapter denies only the members that fail and sends the others.
 
 ### Market-order pricing
 
 Market orders use IOC limits priced from the best ask for buys or best bid for sells, plus a slippage buffer.
-Set `market_order_slippage_bps` on `HyperliquidExecutionClientConfig` (default 50 bps), or override it per order
-in `SubmitOrder.params`. Prices are rounded to venue constraints before submission.
+Set `market_order_slippage_bps` on `HyperliquidExecutionClientConfig` (default 50 bps), or override it in the
+`params` of `SubmitOrder`, `SubmitOrderList`, or `ModifyOrder`. Prices are rounded to venue constraints before
+submission.
 
-For `STOP_MARKET` and `MARKET_IF_TOUCHED`, which have no limit price, the adapter derives one from the trigger
-price with the same buffer. It applies the [significant-figure rule](#price-normalization), then
-rounds up to the decimal limit for buys and down for sells. This guarantees `limit_px >= trigger_px` for buys and
-`limit_px <= trigger_px` for sells.
+The execution client emits `OrderDenied` with `VALIDATION_FAILED`, or `OrderModifyDenied` for a modification,
+and does not send the order when:
+
+- **The override is invalid**: It must be an integer in `[0, 4294967295]`, whatever the order type.
+- **The derived limit price is not positive**: Sells priced from slippage need a buffer below
+  10,000 bps, from the override or the configuration. A smaller buffer also fails if a low price
+  rounds down to zero. The adapter sets no lower maximum for buys.
+
+For `MARKET_IF_TOUCHED` orders and `STOP_MARKET` orders without a `protection_price`, the adapter derives
+the limit price from the trigger price with the same buffer. It applies the
+[significant-figure rule](#price-normalization), then rounds up to the decimal limit for buys and down for
+sells. With price normalization enabled, the prices sent to the venue satisfy `limit_px >= trigger_px`
+for buys and `limit_px <= trigger_px` for sells.
 
 :::info
 **Market orders require cached quote data.** Without a cached quote the adapter emits
@@ -1339,8 +1591,9 @@ the `SIGNIFICANT_FIGURES_5` tick scheme. See Hyperliquid's
 [tick and lot size rules](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/tick-and-lot-size).
 
 The adapter rounds explicit limit and trigger prices to the significant-figure limit and then
-applies the instrument's decimal cap. It preserves integer prices such as $123,456. Submitted
-fractional prices may shift slightly.
+applies the instrument's decimal cap. It preserves integer prices such as $123,456. Direct HTTP
+and WebSocket submit reports use the explicit limit and trigger prices sent to Hyperliquid.
+
 Set `normalize_prices=False` in `HyperliquidExecutionClientConfig` to control formatting yourself.
 
 If you disable normalization, you can apply the same rounding in your strategy:
@@ -1372,10 +1625,26 @@ so excess precision produces a misleading "user or API wallet does not exist" er
 | `FOK`         | -          | -    | *Not supported*.     |
 | `GTD`         | -          | -    | *Not supported*.     |
 
-The execution client emits `OrderDenied` before submission for `MARKET`, `STOP_MARKET`, and
-`MARKET_IF_TOUCHED` orders with `FOK`. Direct HTTP and WebSocket submissions and replacements return
-an error before posting these orders. The adapter submits `MARKET` orders with `GTC` or `IOC` as
-IOC limit orders.
+The client accepts the following combinations for each [supported order type](#order-types).
+
+| Order type                         | `GTC` | `IOC` | Venue request                                 |
+| ---------------------------------- | ----- | ----- | --------------------------------------------- |
+| `MARKET`                           | ✓     | ✓     | IOC limit.                                    |
+| `LIMIT`                            | ✓     | ✓     | Limit with the same time in force.            |
+| `LIMIT` with `post_only`           | ✓     | -     | ALO limit.                                    |
+| `STOP_MARKET`, `MARKET_IF_TOUCHED` | ✓     | ✓     | Market trigger without a time-in-force field. |
+| `STOP_LIMIT`, `LIMIT_IF_TOUCHED`   | ✓     | -     | Limit trigger without a time-in-force field.  |
+
+After a limit trigger fires, the unfilled quantity can rest on the book.
+
+All other combinations, including any order with `FOK`, `GTD`, `DAY`, `AT_THE_OPEN`, or `AT_THE_CLOSE`,
+are unsupported because the venue request cannot carry them:
+
+- **Execution client submission**: Emits `OrderDenied` with `UNSUPPORTED_TIME_IN_FORCE` and does not send
+  the order. For order lists, see [Denied order lists](#denied-order-lists).
+- **Execution client modification**: Does not check the time in force, so an order that is already working
+  with such a value can still be modified. The replacement does not carry that value either.
+- **Direct HTTP and WebSocket submission or replacement**: Returns an error before posting.
 
 Venue `orderStatus` and `historicalOrders` payloads can report `FrontendMarket`
 or `LiquidationMarket` instead of `IOC`. The adapter maps both to `IOC` and does
@@ -1400,27 +1669,46 @@ Unique fills received after closure still reconcile with their venue quantities 
 
 ### Execution instructions
 
-| Instruction      | Perpetuals | Spot | Notes                                                        |
-| ---------------- | ---------- | ---- | ------------------------------------------------------------ |
-| `post_only`      | ✓          | ✓    | Equivalent to ALO time in force.                             |
-| `reduce_only`    | ✓          | ✓    | [Close-only orders](#reduce-only-fill-quantity).             |
-| `quote_quantity` | ✓          | ✓    | Quote amount converted to a base size from the cached quote. |
+| Instruction      | Perpetuals | Spot | Notes                                                                                  |
+| ---------------- | ---------- | ---- | -------------------------------------------------------------------------------------- |
+| `post_only`      | ✓          | ✓    | `LIMIT` with `GTC` only.                                                               |
+| `reduce_only`    | ✓          | -    | [Close-only orders](#reduce-only-fill-quantity) on perps. Spot enforcement unverified. |
+| `quote_quantity` | ✓          | ✓    | Quote amount converted to a base size from the cached quote.                           |
+| `display_qty`    | -          | -    | *No display quantity field*.                                                           |
+
+The adapter forwards `reduce_only` on spot orders. Do not rely on it to prevent a new position.
+
+An order with `display_qty` fails instruction validation with `VALIDATION_FAILED` on any product.
+Post-only `STOP_LIMIT` and `LIMIT_IF_TOUCHED` orders with `GTC` fail with `UNSUPPORTED_POST_ONLY`
+because trigger requests have no post-only instruction. An unsupported [time in force](#time-in-force)
+takes precedence over the post-only error.
+
+- **Execution client submission** emits `OrderDenied` for either instruction without sending
+  the order. [Denied order list rules](#denied-order-lists) apply.
+- **Execution client modification** can still modify a working order with either instruction.
+  The replacement request omits the display quantity or trigger post-only instruction.
+- **Direct HTTP `submit_order_from_order_any`** returns a bad-request error for either instruction
+  before sending. **Direct HTTP and WebSocket `submit_orders`** reject the whole batch when any
+  member fails instruction validation, including in a batch of independent orders.
+- **Direct HTTP and WebSocket `submit_order` and `modify_order`** reject post-only trigger limits.
+  They also return `UNSUPPORTED_POST_ONLY` for post-only `MARKET`, `STOP_MARKET`, and
+  `MARKET_IF_TOUCHED` with `GTC` or `IOC`. Both checks run before sending.
 
 :::info
-Post-only orders use Hyperliquid's ALO (Add-Liquidity-Only) lane. Orders that would match immediately
+Post-only `LIMIT` orders use Hyperliquid's ALO (Add-Liquidity-Only) lane. Orders that would match immediately
 are rejected and emit `OrderRejected`.
 :::
 
 ### Order operations
 
-| Operation         | Perpetuals | Spot | Notes                                          |
-| ----------------- | ---------- | ---- | ---------------------------------------------- |
-| Submit order      | ✓          | ✓    | Single order submission.                       |
-| Submit order list | ✓          | ✓    | Batch order submission (single API call).      |
-| Modify order      | ✓          | ✓    | Requires venue order ID.                       |
-| Cancel order      | ✓          | ✓    | Cancel by client order ID.                     |
-| Cancel all orders | ✓          | ✓    | Batched `cancelByCloid` for open orders.       |
-| Batch cancel      | ✓          | ✓    | Batched `cancelByCloid` for the provided list. |
+| Operation         | Perpetuals | Spot | Notes                                                  |
+| ----------------- | ---------- | ---- | ------------------------------------------------------ |
+| Submit order      | ✓          | ✓    | Single order submission.                               |
+| Submit order list | ✓          | ✓    | One request for eligible orders. Brackets defer exits. |
+| Modify order      | ✓          | ✓    | Requires venue order ID.                               |
+| Cancel order      | ✓          | ✓    | Cancel by CLOID or numeric venue order ID.             |
+| Cancel all orders | ✓          | ✓    | Cancel open orders in batches.                         |
+| Batch cancel      | ✓          | ✓    | Cancel the provided orders in batches.                 |
 
 :::info
 Cancels use `cancelByCloid`, falling back to numeric-OID `cancel` when no CLOID is cached. Fast and standard
@@ -1438,7 +1726,9 @@ position reconciliation.
 :::
 
 Bulk `HyperliquidHttpClient` order and fill reports retain the venue CLOID as `client_order_id` when present.
-Startup mass status passes them unchanged; reconciliation matches by venue order ID to preserve cached client order IDs.
+Startup mass status replaces the CLOID with the cached client order ID for an order that was sent or found at the
+venue but has no cached venue order ID yet. It passes other CLOIDs unchanged, and reconciliation matches those reports
+by venue order ID to preserve cached client order IDs.
 
 `GenerateFillReports` replaces the raw CLOID with the cached client order ID for the venue order ID.
 If no cached order maps that venue order ID, `GenerateFillReports` leaves `client_order_id` unset.
@@ -1484,15 +1774,21 @@ exec_config = HyperliquidExecutionClientConfig(
 Pass this config to `LiveNode.builder().add_exec_client` with `HyperliquidExecutionClientFactory`.
 Rust uses the same field on `HyperliquidExecutionClientConfig`.
 
-- **Startup**: `None` (default) leaves the venue schedule unchanged. A value of at least 15 seconds arms
-  it before the execution WebSocket connects; arming failure fails startup.
+- **Startup**: `None` (default) leaves the venue schedule unchanged. With a timeout of at least 15 seconds,
+  the client sends the arm request before opening the execution WebSocket. An arming error stops startup.
+  A timeout can leave the request's outcome unknown.
 - **Refresh**: Every third of the timeout, using the execution client's signer and shared nonce counter.
   Each request has a timeout equal to that interval. Refresh pauses while the execution WebSocket is
   disconnected and resumes on reconnect.
 - **Shutdown**: Stops and disconnects leave the last deadline armed, so remaining orders can still cancel.
   A later node connection replaces the deadline when enabled.
 
-:::warning[Refresh failures]
+:::warning[Startup and refresh failures]
+If WebSocket or account setup fails after arming, startup teardown stops the refresh task but leaves
+the venue deadline armed. The deadline can cancel orders even if the strategy never starts.
+To disarm it, [clear the schedule](#manual-control) on the original network and exchange
+endpoint. Use a signer authorized for the same account or vault.
+
 Refresh failures are logged and retried at the next interval. They do not stop order submission,
 so the last accepted deadline can expire during an outage.
 :::
@@ -1506,7 +1802,13 @@ Do not mix manual schedule calls with automatic refresh for the same target.
 **milliseconds**, at least five seconds ahead, allowing extra time for rate limiting, latency, and clock skew.
 Convert Nautilus nanoseconds to milliseconds first. Omit `time` or pass `None` to clear the schedule.
 
-Outside a running node, call it from an async task with [API credentials](#api-credentials) configured:
+The Python example uses the default testnet exchange endpoint. It does not inherit the node's
+`base_url_exchange` override. To match a custom endpoint in Rust, call
+`HyperliquidHttpClient::set_base_exchange_url` before you clone or share the client.
+The signing key and vault select the target of the action. Setting `account_address` only
+changes which account the HTTP client queries.
+
+Outside a running node, call `schedule_cancel` from an async task with [API credentials](#api-credentials) configured:
 
 ```python
 import time
@@ -1701,7 +2003,8 @@ Direct recovery would require tracking retired venue order IDs or draining fills
 
 ## Order books
 
-The default `book_feed="l2Book"` receives snapshots of up to 20 price levels per side.
+With the default `book_feed="l2Book"`, each book message contains a standalone snapshot with up to
+20 price levels per side.
 The adapter publishes each complete book as one event group: `Clear` then `Add` deltas, all flagged
 `F_SNAPSHOT`, with `F_LAST` on the final delta.
 
@@ -1712,7 +2015,7 @@ share the same book and the same venue-side precision options.
 
 ### Compact web book feed
 
-Set `book_feed="l2"` in `HyperliquidDataClientConfig` to use the web application's compact book feed,
+Set `book_feed="l2"` in `HyperliquidDataClientConfig` to use Hyperliquid's compact book feed,
 with up to 20 levels per side. Sparse books contain fewer levels.
 The source is fixed for the client lifetime; strategy subscriptions do not select or switch it.
 
@@ -1720,14 +2023,18 @@ The source is fixed for the client lifetime; strategy subscriptions do not selec
 config = HyperliquidDataClientConfig(book_feed="l2")
 ```
 
-The compact feed sends an initial snapshot followed by compressed updates. The adapter replaces its
-local baseline on a snapshot, removes the previous side's indexed levels before applying price
-upserts, and publishes the reconstructed full book through the same snapshot-style deltas interface.
-Updates are applied in arrival order, including equal timestamps, matching the web reducer.
+The [Hyperliquid WebSocket subscription documentation][hyperliquid-websocket-subscriptions]
+describes both book feeds. On `l2`, `data.s` contains the initial `WsBook` snapshot. Later messages
+carry a `WsL2Diff` as an uncompressed JSON object in `data.u` or as a base64-encoded raw DEFLATE
+payload in `data.c`.
 
-Once synchronized, each snapshot or update produces a complete event group, including repeated
-timestamps or unchanged levels. Recording subscribers can retain this full stream while strategies
-sample managed books at their chosen cadence.
+The adapter replaces its local baseline on a snapshot. For each update, it removes levels by index
+from each side of the previous book, then adds or replaces levels by price. It applies updates in
+arrival order, including updates with equal timestamps.
+
+For delta subscribers, each accepted snapshot or update produces a snapshot-style `OrderBookDeltas`
+group containing the entire reconstructed book, even when the levels do not change. Recording
+subscribers can retain every group while strategies sample managed books at their chosen cadence.
 
 Strategies continue to call `subscribe_book_deltas` with `BookType.L2_MBP`. Set `managed=True` to read
 the maintained book through `cache.order_book` in `on_book_deltas`; do not apply the deltas a second
@@ -1735,36 +2042,49 @@ time. These snapshot records describe complete books, not individual exchange or
 
 Compact updates omit per-level order counts. Native depth snapshots retain their 10-level limit
 and report counts as `0` (unavailable) in this mode. Use book deltas to receive up to 20 levels.
-The compact protocol is not listed in the public subscription documentation; its wire behavior
-follows the web application.
 
-Reconnect and targeted resubscribe discard the compact baseline and wait for a new snapshot.
-An update cannot finish snapshot recovery. Invalid indices stop that book's output and trigger
-recovery; malformed compact messages with no identifiable coin reconnect the data socket.
-Deltas and depth share this recovery. If one subscription ends during recovery, the remaining
-subscription resumes after the replacement snapshot. The last unsubscribe cancels recovery.
+After a targeted resubscribe or a reconnect, the client discards the affected compact baselines.
+It waits for the new subscribe acknowledgement and a fresh snapshot before applying updates.
+
+- **Per-book recovery.** An invalid removal index or a conversion error in a decoded book stops
+  output for that instrument. The client unsubscribes and resubscribes the book on the same socket.
+  Deltas and depth share this recovery. If one subscription ends during recovery, the remaining
+  subscription resumes after the replacement snapshot. The last unsubscribe cancels recovery.
+- **Socket-wide recovery.** On the current, active socket, the client discards all compact book
+  baselines and requests a reconnect in these cases.
+
+  - The client reads a JSON `channel` of `l2` from a text frame but cannot decode the full message.
+  - The venue reports an error for a pending compact subscription operation, or gives an error with
+    no identifiable subscription while any compact operation is pending. The client treats an
+    `Already unsubscribed` reply for a compact subscription as an unsubscribe acknowledgement.
+  - A subscribe acknowledgement arrives when the next pending operation for that book is an
+    unsubscribe, or vice versa.
+
+  See [Connection management](#connection-management) for subscription replay.
 
 ### Order book recovery
 
-The data client tracks each order book delta subscription with the
-[shared book recovery machinery](../developer_guide/adapters.md#order-book-recovery-ownership).
-`l2Book` messages carry no sequence numbers, so the client accepts every message as a snapshot. It
-suppresses book output while a subscription write is in flight and resumes on the next snapshot.
+The data client uses the [shared book recovery machinery](../developer_guide/adapters.md#order-book-recovery-ownership)
+for `l2Book` delta subscriptions and for compact `l2` books, including depth-only subscriptions.
+`l2Book` messages carry no sequence numbers, so the client treats each decoded book as a snapshot.
+`l2Book` delta output pauses while a subscription write is in flight and resumes on the next valid snapshot.
 
-Recovery replaces the `l2Book` subscription with an unsubscribe and a subscribe on the same
-connection, echoing the stream's precision options. It starts when:
+Per-book recovery replaces the subscription with an unsubscribe and a subscribe on the same
+connection, using the stream's original precision options. Recovery starts in these cases.
 
 - An initial subscription write fails.
 - No snapshot arrives within `book_snapshot_timeout_secs` (default 10 seconds) after the initial
   subscription write completes or the connection reconnects.
-- A decoded `l2Book` frame is invalid because its prices, sizes, or timestamp cannot be converted.
+- A decoded book frame is invalid. For example, the client cannot convert its prices, sizes, or timestamp.
   The book stops emitting until a replacement snapshot arrives, and a running recovery's current
-  attempt fails without waiting for its snapshot deadline. A message that fails JSON decoding names
-  no book, so the client logs and drops it.
+  attempt fails without waiting for its snapshot deadline.
 - The stream health monitor reports the book stale while `stale_stream_recovery_enabled` is set.
   See [Stream health and recovery](#stream-health-and-recovery).
 
-A rejected subscription delivers no snapshot, so its snapshot deadline starts recovery. A
+The client logs and drops `l2Book` messages that fail decoding. For compact messages that fail
+decoding, see [Compact web book feed](#compact-web-book-feed).
+
+If the venue rejects a `l2Book` delta subscription, its snapshot deadline starts recovery. A
 subscription the client rejects before sending, such as one beyond the 1,000-subscription limit,
 starts no recovery, and its book emits nothing.
 
@@ -1777,9 +2097,11 @@ Recovery keeps trying until it accepts a snapshot:
 
 Unsubscribe or shutdown cancels recovery. It never ends in a failed state.
 
-Deltas and depth for an instrument share one `l2Book` stream, so recovering the delta book also
-refreshes depth snapshots. Subscribing to deltas while depth already holds the stream replaces the
-stream, so the book starts from a fresh snapshot. A depth-only stream emits no deltas.
+Deltas and depth for an instrument share one stream, so a replacement snapshot refreshes both.
+Subscribing to deltas while depth already holds the stream requests a fresh snapshot by replacing
+the subscription. For compact `l2`, this replacement happens if depth is already synchronized.
+If compact depth is waiting for a snapshot or recovering, the delta subscription shares that wait.
+A depth-only stream emits no deltas.
 
 For `l2Book`, the client does not correlate subscription acknowledgements with recovery attempts.
 A snapshot queued before a replacement can complete recovery once the replacement write finishes.
@@ -1850,9 +2172,9 @@ without it, previous balances remain.
 
 Failure to fetch or read the account mode fails both the account-state request and connect.
 
-Standard perps default to cross margin. HIP-3 perps default to isolated. On connect, the execution client
-reconciles orders, fills, and positions against Hyperliquid's clearinghouse state. Spot positions are
-reconstructed from held balances (long-only). HIP-4 side tokens reconcile against their matching
+At startup, the live node [reconciles](../concepts/execution/reconciliation_startup.md) orders,
+fills, and positions from the execution client's venue reports when reconciliation is enabled.
+The adapter reconstructs long-only spot positions from balances. HIP-4 side tokens reconcile against their matching
 `BinaryOption` instruments. See [HIP-3 reconciliation](#open-order-and-position-reconciliation) for per-dex
 open-order and position fan-out.
 
@@ -1863,30 +2185,40 @@ at that precision in addition to the default 0.01% relative tolerance. This acco
 averages. When the cached average matches within this allowance, same-side quantity adjustments use it
 as the reconciliation fill price. With matching quantities, larger price differences fail startup.
 
-:::note
-Leverage is managed directly through the Hyperliquid web UI or API, not through the adapter.
-Set your desired leverage per instrument on Hyperliquid before trading.
-:::
+### Perpetual margin controls
+
+Hyperliquid defaults to cross margin where available. Check the [margin mode](https://hyperliquid.gitbook.io/hyperliquid-docs/trading/margining)
+for each asset. Some markets allow only isolated margin. Strict isolated mode also prevents
+manual margin removal. For HIP-3, the account mode determines whether cross positions on
+different dexes with the same collateral share margin.
+
+The live execution config has no leverage or margin-mode setting. Set leverage and margin mode
+per asset in the Hyperliquid web UI or API before trading. The [exchange API](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/exchange-endpoint#update-leverage)
+uses `updateLeverage` with `isCross` to select the mode and `updateIsolatedMargin` to adjust isolated
+collateral. Rust exposes both actions through `HyperliquidHttpClient::post_action_exec`.
 
 ## Liquidation and ADL handling
 
-The `userEvents` subscription identifies venue-initiated closures in three ways:
+Hyperliquid uses mark prices to check maintenance margin. It can liquidate positions through the
+order book or transfer them to a backstop liquidator. [Auto-deleveraging (ADL)](https://hyperliquid.gitbook.io/hyperliquid-docs/trading/auto-deleveraging)
+can reduce positions on the opposite side when account or isolated position value goes negative.
+
+The adapter logs warnings for three kinds of `userEvents` data.
 
 - **`liquidation` event**: Reports the liquidation ID, liquidator address, liquidated user,
-  notional position, and account value when an account is liquidated. The adapter logs it as a warning.
+  notional position, and account value when an account is liquidated.
 - **Fill-level `liquidation` metadata**: each entry in the `fills` array can
   carry an optional `liquidation` object with `method`, `markPx`, and
   `liquidatedUser`. The `method` value is either `market` (liquidated into
-  the book) or `backstop` (closed against the backstop vault, the equivalent
-  of an ADL close when the insurance mechanism steps in).
+  the book) or `backstop` (taken over by a backstop liquidator).
 - **`Auto-Deleveraging` fill direction**: a fill whose `dir` is
   `Auto-Deleveraging` is an ADL closure taken against a counterparty position.
-  It carries no `liquidation` object, so the adapter recognizes it from the
-  direction alone and logs it at warning level with the instrument, order ID,
-  price, and size.
+  When the fill lacks `liquidation` metadata, the adapter recognizes the direction
+  and logs the instrument, order ID, price, and size.
 
-Each fill emits a standard `FillReport`, with liquidation or deleveraging details logged for correlation
-with venue events. Risk and reconciliation handle it like any other TAKER fill; no strategy changes are needed.
+The adapter parses these fills into standard `FillReport` objects. The venue's `crossed` flag determines
+the liquidity side (`TAKER` when true, `MAKER` otherwise). A liquidation warning alone does not
+confirm that a position has closed.
 
 Upstream references:
 
@@ -1960,8 +2292,14 @@ The client forwards `Reconnected` before replaying active subscriptions. Order b
 snapshots. Each waits up to `book_snapshot_timeout_secs` before [recovery](#order-book-recovery) starts.
 No manual intervention is required.
 
-An unsubscribe still queued at reconnect can run after replay. If replay includes an expired
-outcome, the venue can close the replacement socket before the unsubscribe takes effect.
+Hyperliquid closes a socket that subscribes to a delisted HIP-4 outcome. Replay therefore skips an outcome
+once its known expiry has passed, even if a strategy still holds the subscription. The client logs a warning
+for each skipped topic and stops book recovery and stream health checks for it. To request the data again,
+unsubscribe and then subscribe.
+
+Replay includes outcomes without a known expiry. An unsubscribe still queued at reconnect can run after
+replay. If replay includes a delisted outcome, the venue can close the replacement socket before the
+unsubscribe takes effect.
 
 A heartbeat ping is sent every 30 seconds to keep the connection alive (Hyperliquid closes
 idle connections after 60 seconds). The shared transport treats 90 seconds without any inbound
@@ -2026,16 +2364,25 @@ Recovery is off by default. When `stale_stream_recovery_enabled` is set:
 
 - The first stale check always warns.
 - A still-stale stream is acted on once per `stale_stream_recovery_cooldown_secs`.
-- A stale order book delta stream, or a depth stream that shares one, starts
-  [order book recovery](#order-book-recovery), which resubscribes until a fresh snapshot arrives
-  and never requests a reconnect.
-- A stale depth-only or BBO stream receives a targeted resubscribe. `l2Book` resubscribes preserve
-  the original precision options.
-- After `stale_stream_max_targeted_resubscribes` targeted resubscribes of a depth-only or BBO
-  stream, the client requests a full WebSocket reconnect.
+- A stale compact `l2` book, including depth-only, or a stale `l2Book` stream with a delta subscription
+  starts [per-book recovery](#order-book-recovery). The client resubscribes until a fresh snapshot
+  arrives. The stale monitor limits this recovery to the affected book.
+- A stale `l2Book` depth-only stream or BBO stream receives a targeted resubscribe. `l2Book`
+  resubscribes preserve the original precision options.
+- After `stale_stream_max_targeted_resubscribes` targeted resubscribes of a `l2Book` depth-only
+  stream or BBO stream, the client requests a full WebSocket reconnect.
 - Fresh data resets the stream's recovery ladder.
 
 ## API credentials
+
+For both live clients, an omitted or blank `private_key` falls back to the key variable for the
+selected network. If that variable is set but blank, the fallback fails validation.
+
+- **Execution client.** Supply a signing key.
+- **Data client.** For public data, omit the key and unset its variable. If the client finds
+  a key, it also loads the network's optional vault address. An invalid key or vault can
+  prevent even a data-only node from starting.
+- **Rust node examples.** Check `.env` files for credentials. The examples load them on startup.
 
 Pass credentials in client configuration or use these environment variables:
 
@@ -2099,7 +2446,8 @@ Signing uses the configured private key; vault trading includes `vaultAddress` i
 Surrounding whitespace is trimmed and accepted addresses normalize to lowercase. Invalid addresses,
 including an explicit blank `account_address`, fail before network I/O; a blank environment variable is ignored.
 
-Environment variables fill only omitted config values; explicit values take precedence.
+The execution client treats a blank `vault_address` as omitted. Clear the network's vault variable
+as well to disable vault trading.
 
 Resolution order for the execution account address used by info queries and
 WebSocket subscriptions:
@@ -2147,6 +2495,20 @@ overrides any vault address for queries and subscriptions. `HYPERLIQUID_ACCOUNT_
 a vault address set through an environment variable. Signed exchange payloads still use the
 configured vault address.
 :::
+
+### Direct HTTP client
+
+- Rust `HyperliquidHttpClient::new` creates a public client without reading credentials.
+- `from_env` requires the network's key. It resolves the account to the vault or signer address
+  and ignores `HYPERLIQUID_ACCOUNT_ADDRESS`. For an API wallet on a master account, use the
+  constructor below with the master address.
+- Rust `HyperliquidHttpClient::with_credentials` and Python `HyperliquidHttpClient(...)`
+  resolve credentials as follows.
+  - An omitted key falls back to the network's key variable. If both are absent, the client
+    can make public requests. A blank key from either source fails validation.
+  - The first nonblank value from `vault_address` or the network's vault variable selects the vault.
+  - Account queries follow the [execution account precedence](#agent-wallets) when they use
+    the client's resolved account.
 
 ## Funding rates
 
@@ -2232,7 +2594,7 @@ origin, and proxy route match.
 
 | Limit             | Maximum      | Applies to                                                       |
 | ----------------- | -----------: | ---------------------------------------------------------------- |
-| Outbound messages | 2,000/minute | Subscriptions, unsubscriptions, posts, heartbeats, and pongs.    |
+| Outbound messages | 2,000/minute | Subscriptions, unsubscriptions, posts, and heartbeats.           |
 | In-flight posts   |          100 | Simultaneous post requests.                                      |
 | Connections       |           10 | Simultaneous connections.                                        |
 | New connections   |    30/minute | Initial connections and reconnect attempts.                      |
@@ -2243,7 +2605,8 @@ origin, and proxy route match.
 
 Automatic reconnects retain the logical connection slot and active subscription reservations.
 They still consume the new-connection rate. A confirmed unsubscribe, explicit client disconnect,
-or terminal handler exit releases the corresponding subscription reservations.
+or terminal handler exit releases the corresponding subscription reservations. A reconnect also
+releases the reservations of topics that replay skips: unconfirmed unsubscribes and expired outcomes.
 
 #### Post deadlines and retries
 
@@ -2288,28 +2651,44 @@ separate weights and request limits therefore remain outside this adapter's limi
 
 ## Configuration
 
+:::warning[Check each endpoint before connecting]
+Both live clients default to mainnet. **Changing only `base_url_http` can still send orders to mainnet.**
+Set `environment` on each client to select the network and its credential variables.
+Each override takes a complete URL and changes only its own endpoint.
+
+- `base_url_http` routes `/info` queries.
+- `base_url_ws` routes `/ws` traffic, including execution order posts.
+- `base_url_exchange` routes HTTP actions at `/exchange`, including scheduled cancellation.
+
+:::
+
 ### Data client configuration options
 
 | Option                                   | Default   | Description                                                                                          |
 | ---------------------------------------- | --------- | ---------------------------------------------------------------------------------------------------- |
-| `private_key`                            | `None`    | Optional EVM signing key for authenticated endpoints.                                                |
+| `private_key`                            | `None`    | Optional EVM signing key. Omitted or blank values use the [environment](#api-credentials).           |
 | `base_url_ws`                            | `None`    | WebSocket URL override.                                                                              |
 | `base_url_http`                          | `None`    | HTTP info URL override.                                                                              |
 | `proxy_url`                              | `None`    | Optional HTTP and WebSocket proxy.                                                                   |
 | `environment`                            | `None`    | `MAINNET` or `TESTNET`; `None` resolves to `MAINNET`.                                                |
 | `http_timeout_secs`                      | `60`      | REST timeout in seconds.                                                                             |
-| `ws_timeout_secs`                        | `30`      | WebSocket connection timeout in seconds.                                                             |
+| `ws_timeout_secs`                        | `30`      | Data WebSocket connection timeout in seconds. Must be positive.                                      |
 | `stale_stream_receive_timeout_secs`      | `120`     | Stale receive threshold in seconds; `0` disables stream health monitoring.                           |
 | `stream_health_check_interval_secs`      | `15`      | Interval (seconds) between stream health checks. `0` disables monitoring.                            |
 | `stale_stream_warning_cooldown_secs`     | `60`      | Interval (seconds) between stale warnings for the same stream.                                       |
-| `stale_stream_recovery_enabled`          | `False`   | Stale-stream recovery: book recovery for deltas; resubscribe, then reconnect for depth-only and BBO. |
+| `stale_stream_recovery_enabled`          | `False`   | Per-book recovery for `l2` and delta streams. `l2Book` depth-only and BBO can escalate to reconnect. |
 | `stale_stream_recovery_cooldown_secs`    | `120`     | Interval (seconds) between recovery actions per stream. Must be positive for recovery to run.        |
-| `stale_stream_max_targeted_resubscribes` | `3`       | Depth-only or BBO resubscribe attempts before a full WebSocket reconnect.                            |
+| `stale_stream_max_targeted_resubscribes` | `3`       | `l2Book` depth-only or BBO resubscribe attempts before a full WebSocket reconnect.                   |
 | `book_snapshot_timeout_secs`             | `10`      | Initial, reconnect, and recovery snapshot wait in seconds; `0` disables deadlines.                   |
-| `book_feed`                              | `l2Book`  | Fixed book source: documented `l2Book` snapshots or the web application's compact `l2` feed.         |
+| `book_feed`                              | `l2Book`  | Fixed book source. `l2Book` sends snapshots. `l2` sends a snapshot and incremental updates.          |
 | `update_instruments_interval_mins`       | `60`      | Interval (minutes) between instrument refreshes. `0` disables periodic refresh.                      |
 | `transport_backend`                      | `Sockudo` | WebSocket transport backend.                                                                         |
 | `instrument_provider`                    | `None`    | Filters for the [instrument universe](#instrument-loading). `None` applies no filters.               |
+
+`ws_timeout_secs` covers transport setup through the WebSocket upgrade on each connection or reconnect
+attempt. At startup, the data client then allows up to 10 seconds for handler initialization.
+A `LiveNode` sets a separate [connection deadline](../how_to/configure_live_trading.md#core-configuration-parameters)
+before connecting its clients. That deadline defaults to 60 seconds and can end either startup wait early.
 
 For `request_instrument` and `request_instruments`, `http_timeout_secs` also bounds the entire
 request, including time waiting for another instrument refresh. Failed refreshes, missing requested
@@ -2318,6 +2697,8 @@ Partial metadata loads retain their existing best-effort behavior.
 
 Bar, trade, public trade, funding rate, and book snapshot requests also produce a failed completion
 with the original request ID when their HTTP request fails or the client shuts down.
+For funding rate requests, `DataEvent::RequestFailed` includes any matching rows from completed
+pages within the request's time bounds and row limit.
 
 ### Execution client configuration options
 
@@ -2326,8 +2707,8 @@ with the original request ID when their HTTP request fails or the client shuts d
 | `product_types`                 | All               | Execution products: `PERP`, `SPOT`, `OUTCOME`; Python accepts `None` for all. See [Execution product scope](#execution-product-scope).     |
 | `perp_dexes`                    | `None`            | Builder dexes in perp execution scope; `[]` keeps only the default dex. See [Builder dex scope](#builder-dex-scope-perp_dexes).            |
 | `account_id`                    | `HYPERLIQUID-001` | Nautilus account ID.                                                                                                                       |
-| `private_key`                   | `None`            | EVM key; reads `HYPERLIQUID_PK` or `HYPERLIQUID_TESTNET_PK` when omitted.                                                                  |
-| `vault_address`                 | `None`            | Vault address; reads `HYPERLIQUID_VAULT` or `HYPERLIQUID_TESTNET_VAULT` when omitted.                                                      |
+| `private_key`                   | `None`            | EVM key. Omitted or blank values use `HYPERLIQUID_PK` or `HYPERLIQUID_TESTNET_PK`.                                                         |
+| `vault_address`                 | `None`            | Omitted or blank values use `HYPERLIQUID_VAULT` or `HYPERLIQUID_TESTNET_VAULT`.                                                            |
 | `account_address`               | `None`            | Master address for agent wallets; reads `HYPERLIQUID_ACCOUNT_ADDRESS` when omitted.                                                        |
 | `environment`                   | `None`            | `MAINNET` or `TESTNET`; `None` resolves to `MAINNET`.                                                                                      |
 | `base_url_ws`                   | `None`            | WebSocket URL override.                                                                                                                    |
@@ -2340,7 +2721,7 @@ with the original request ID when their HTTP request fails or the client shuts d
 | `ws_post_timeout_secs`          | `10`              | WebSocket trading request timeout in seconds.                                                                                              |
 | `normalize_prices`              | `True`            | Normalize prices to the venue's decimal and significant-figure limits before submission.                                                   |
 | `include_builder_attribution`   | `True`            | Zero-fee Nautilus builder attribution on eligible mainnet orders.                                                                          |
-| `market_order_slippage_bps`     | `50`              | MARKET and stop-trigger slippage in bps; overridable in `SubmitOrder.params`.                                                              |
+| `market_order_slippage_bps`     | `50`              | MARKET and stop-trigger slippage in bps. See [Market-order pricing](#market-order-pricing).                                                |
 | `outcome_settlement_poll_secs`  | `0`               | Interval (seconds) between HIP-4 `outcomeMeta` polls (Rust only). Disabled because venue fills cover settlement.                           |
 | `scheduled_cancel_timeout_secs` | `None`            | Account-wide timeout in seconds, at least 15; refreshes every third of the timeout. See [Scheduled cancellation](#scheduled-cancellation). |
 | `proxy_url`                     | `None`            | Optional HTTP and WebSocket proxy.                                                                                                         |

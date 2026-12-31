@@ -20,6 +20,7 @@ from decimal import Decimal
 
 import pytest
 
+from nautilus_trader.model import TradingState
 from nautilus_trader.model import Venue
 from nautilus_trader.risk import RiskEngineConfig
 
@@ -36,6 +37,7 @@ def test_risk_engine_config_defaults() -> None:
     assert config.max_order_modify_rate == "100/00:00:01"
     assert config.max_notional_per_order == {}
     assert config.full_position_exit_venues == []
+    assert config.initial_trading_state == TradingState.ACTIVE
 
 
 def test_risk_engine_config_explicit() -> None:
@@ -171,3 +173,24 @@ def test_risk_engine_config_repr() -> None:
     assert "RiskEngineConfig" in repr_str
     assert "bypass: true" in repr_str
     assert "debug: true" in repr_str
+
+
+@pytest.mark.parametrize("state", [TradingState.ACTIVE, TradingState.REDUCING, TradingState.HALTED])
+def test_risk_engine_config_initial_trading_state(state: TradingState) -> None:
+    """
+    Test risk engine config accepts explicit initial trading states.
+    """
+    config = RiskEngineConfig(initial_trading_state=state)
+
+    assert config.initial_trading_state == state
+
+
+@pytest.mark.parametrize("state", [TradingState.REDUCING, TradingState.HALTED])
+def test_risk_engine_config_rejects_bypass_with_non_active_initial_trading_state(
+    state: TradingState,
+) -> None:
+    """
+    Test risk engine config rejects bypass paired with a non-ACTIVE initial state.
+    """
+    with pytest.raises(ValueError, match="initial_trading_state"):
+        RiskEngineConfig(bypass=True, initial_trading_state=state)

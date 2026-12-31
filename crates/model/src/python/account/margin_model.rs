@@ -488,4 +488,62 @@ model = CustomMargin()
 
         assert_eq!(result, Money::from("45.67 USD"));
     }
+
+    #[rstest]
+    fn test_python_margin_methods_pass_concrete_instrument_to_model() {
+        struct CurrencyPairMargin;
+
+        impl MarginModel for CurrencyPairMargin {
+            fn name(&self) -> &'static str {
+                "currency_pair"
+            }
+
+            fn calculate_initial_margin(
+                &self,
+                instrument: &dyn Instrument,
+                _quantity: Quantity,
+                _price: Price,
+                _leverage: Decimal,
+                _use_quote_for_inverse: Option<bool>,
+            ) -> anyhow::Result<Money> {
+                (instrument as &dyn Any)
+                    .downcast_ref::<CurrencyPair>()
+                    .map(|_| Money::from("1.25 USD"))
+                    .ok_or_else(|| anyhow::anyhow!("not a currency pair"))
+            }
+
+            fn calculate_maintenance_margin(
+                &self,
+                instrument: &dyn Instrument,
+                _quantity: Quantity,
+                _price: Price,
+                _leverage: Decimal,
+                _use_quote_for_inverse: Option<bool>,
+            ) -> anyhow::Result<Money> {
+                (instrument as &dyn Any)
+                    .downcast_ref::<CurrencyPair>()
+                    .map(|_| Money::from("0.75 USD"))
+                    .ok_or_else(|| anyhow::anyhow!("not a currency pair"))
+            }
+        }
+
+        Python::initialize();
+        Python::attach(|py| {
+            let mut account = MarginAccount::new(margin_account_state(), true);
+            account.set_margin_model(MarginModelHandle::new(CurrencyPairMargin));
+            let instrument = instrument_to_pyobject(py, &audusd_sim()).unwrap();
+            let quantity = Quantity::from(100_000);
+            let price = Price::from("0.80000");
+
+            let initial = account
+                .py_calculate_initial_margin(instrument.clone_ref(py), quantity, price, None, py)
+                .unwrap();
+            let maintenance = account
+                .py_calculate_maintenance_margin(instrument, quantity, price, None, py)
+                .unwrap();
+
+            assert_eq!(initial, Money::from("1.25 USD"));
+            assert_eq!(maintenance, Money::from("0.75 USD"));
+        });
+    }
 }

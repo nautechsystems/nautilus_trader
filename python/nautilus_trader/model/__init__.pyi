@@ -4276,6 +4276,7 @@ class OrderAccepted:
         ts_event: int,
         ts_init: int,
         reconciliation: bool,
+        causation_id: core.UUID4 | None = None,
     ) -> OrderAccepted: ...
     @staticmethod
     def from_dict(values: dict) -> OrderAccepted: ...
@@ -4608,6 +4609,7 @@ class OrderCancelRejected:
         reconciliation: bool,
         venue_order_id: VenueOrderId | None = None,
         account_id: AccountId | None = None,
+        causation_id: core.UUID4 | None = None,
     ) -> OrderCancelRejected: ...
     @staticmethod
     def from_dict(values: dict) -> OrderCancelRejected: ...
@@ -4652,6 +4654,7 @@ class OrderCanceled:
         venue_order_id: VenueOrderId | None = None,
         account_id: AccountId | None = None,
         reason: str | None = None,
+        causation_id: core.UUID4 | None = None,
     ) -> OrderCanceled: ...
     @staticmethod
     def from_dict(values: dict) -> OrderCanceled: ...
@@ -4687,6 +4690,7 @@ class OrderDenied:
         event_id: core.UUID4,
         ts_event: int,
         ts_init: int,
+        causation_id: core.UUID4 | None = None,
     ) -> OrderDenied: ...
     @staticmethod
     def from_dict(values: dict) -> OrderDenied: ...
@@ -4719,6 +4723,7 @@ class OrderEmulated:
         event_id: core.UUID4,
         ts_event: int,
         ts_init: int,
+        causation_id: core.UUID4 | None = None,
     ) -> OrderEmulated: ...
     @staticmethod
     def from_dict(values: dict) -> OrderEmulated: ...
@@ -4760,6 +4765,7 @@ class OrderExpired:
         reconciliation: bool,
         venue_order_id: VenueOrderId | None = None,
         account_id: AccountId | None = None,
+        causation_id: core.UUID4 | None = None,
     ) -> OrderExpired: ...
     @staticmethod
     def from_dict(values: dict) -> OrderExpired: ...
@@ -4840,6 +4846,7 @@ class OrderFillVoided:
         position_id: PositionId | None = None,
         reason: str | None = None,
         info: typing.Mapping[str, str] | None = None,
+        causation_id: core.UUID4 | None = None,
     ) -> OrderFillVoided: ...
     @staticmethod
     def from_dict(values: dict) -> OrderFillVoided: ...
@@ -4915,6 +4922,7 @@ class OrderFilled:
         position_id: PositionId | None = None,
         commission: Money | None = None,
         info: typing.Mapping[str, str] | None = None,
+        causation_id: core.UUID4 | None = None,
     ) -> OrderFilled: ...
     @staticmethod
     def from_dict(values: dict) -> OrderFilled: ...
@@ -5028,6 +5036,7 @@ class OrderInitialized:
         exec_algorithm_params: typing.Mapping[str, str] | None = None,
         exec_spawn_id: ClientOrderId | None = None,
         tags: typing.Sequence[str] | None = None,
+        causation_id: core.UUID4 | None = None,
     ) -> OrderInitialized: ...
     @staticmethod
     def from_dict(values: dict) -> OrderInitialized: ...
@@ -5142,6 +5151,7 @@ class OrderModifyRejected:
         reconciliation: bool,
         venue_order_id: VenueOrderId | None = None,
         account_id: AccountId | None = None,
+        causation_id: core.UUID4 | None = None,
     ) -> OrderModifyRejected: ...
     @staticmethod
     def from_dict(values: dict) -> OrderModifyRejected: ...
@@ -5183,6 +5193,7 @@ class OrderPendingCancel:
         ts_init: int,
         reconciliation: bool,
         venue_order_id: VenueOrderId | None = None,
+        causation_id: core.UUID4 | None = None,
     ) -> OrderPendingCancel: ...
     @staticmethod
     def from_dict(values: dict) -> OrderPendingCancel: ...
@@ -5192,6 +5203,8 @@ class OrderPendingCancel:
 class OrderPendingUpdate:
     @property
     def causation_id(self) -> core.UUID4 | None: ...
+    @property
+    def quantity(self) -> Quantity | None: ...
     @property
     def trader_id(self) -> TraderId: ...
     @property
@@ -5224,6 +5237,8 @@ class OrderPendingUpdate:
         ts_init: int,
         reconciliation: bool,
         venue_order_id: VenueOrderId | None = None,
+        quantity: Quantity | None = None,
+        causation_id: core.UUID4 | None = None,
     ) -> OrderPendingUpdate: ...
     @staticmethod
     def from_dict(values: dict) -> OrderPendingUpdate: ...
@@ -5268,6 +5283,7 @@ class OrderRejected:
         ts_init: int,
         reconciliation: bool,
         due_post_only: bool = False,
+        causation_id: core.UUID4 | None = None,
     ) -> OrderRejected: ...
     @staticmethod
     def from_dict(values: dict) -> OrderRejected: ...
@@ -5303,6 +5319,7 @@ class OrderReleased:
         event_id: core.UUID4,
         ts_event: int,
         ts_init: int,
+        causation_id: core.UUID4 | None = None,
     ) -> OrderReleased: ...
     @staticmethod
     def from_dict(values: dict) -> OrderReleased: ...
@@ -5454,6 +5471,7 @@ class OrderSubmitted:
         event_id: core.UUID4,
         ts_event: int,
         ts_init: int,
+        causation_id: core.UUID4 | None = None,
     ) -> OrderSubmitted: ...
     @staticmethod
     def from_dict(values: dict) -> OrderSubmitted: ...
@@ -5495,6 +5513,7 @@ class OrderTriggered:
         reconciliation: bool,
         venue_order_id: VenueOrderId | None = None,
         account_id: AccountId | None = None,
+        causation_id: core.UUID4 | None = None,
     ) -> OrderTriggered: ...
     @staticmethod
     def from_dict(values: dict) -> OrderTriggered: ...
@@ -5551,6 +5570,7 @@ class OrderUpdated:
         trigger_price: Price | None = None,
         protection_price: Price | None = None,
         is_quote_quantity: bool = False,
+        causation_id: core.UUID4 | None = None,
     ) -> OrderUpdated: ...
     @staticmethod
     def from_dict(values: dict) -> OrderUpdated: ...

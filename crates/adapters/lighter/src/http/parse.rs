@@ -443,46 +443,30 @@ pub fn parse_order_book_snapshot(
 
     let mut processed = 0_usize;
 
-    for bid in &snapshot.bids {
-        let price = price_from_decimal(bid.price, price_precision)?;
-        let size = quantity_from_decimal(bid.remaining_base_amount, size_precision)?;
-        let order_id =
-            u64::try_from(bid.order_index).context("negative Lighter bid order index")?;
-        let order = BookOrder::new(OrderSide::Buy, price, size, order_id);
-        processed += 1;
-        let sequence = processed as u64;
-        let delta = OrderBookDelta::new_checked(
-            instrument_id,
-            BookAction::Add,
-            order,
-            snapshot_flags(processed, total_levels),
-            sequence,
-            ts_event,
-            ts_init,
-        )
-        .context("failed to construct Lighter bid snapshot delta")?;
-        deltas.push(delta);
-    }
-
-    for ask in &snapshot.asks {
-        let price = price_from_decimal(ask.price, price_precision)?;
-        let size = quantity_from_decimal(ask.remaining_base_amount, size_precision)?;
-        let order_id =
-            u64::try_from(ask.order_index).context("negative Lighter ask order index")?;
-        let order = BookOrder::new(OrderSide::Sell, price, size, order_id);
-        processed += 1;
-        let sequence = processed as u64;
-        let delta = OrderBookDelta::new_checked(
-            instrument_id,
-            BookAction::Add,
-            order,
-            snapshot_flags(processed, total_levels),
-            sequence,
-            ts_event,
-            ts_init,
-        )
-        .context("failed to construct Lighter ask snapshot delta")?;
-        deltas.push(delta);
+    for (side, side_label, orders) in [
+        (OrderSide::Buy, "bid", &snapshot.bids),
+        (OrderSide::Sell, "ask", &snapshot.asks),
+    ] {
+        for level in orders {
+            let price = price_from_decimal(level.price, price_precision)?;
+            let size = quantity_from_decimal(level.remaining_base_amount, size_precision)?;
+            let order_id = u64::try_from(level.order_index)
+                .with_context(|| format!("negative Lighter {side_label} order index"))?;
+            let order = BookOrder::new(side, price, size, order_id);
+            processed += 1;
+            let sequence = processed as u64;
+            let delta = OrderBookDelta::new_checked(
+                instrument_id,
+                BookAction::Add,
+                order,
+                snapshot_flags(processed, total_levels),
+                sequence,
+                ts_event,
+                ts_init,
+            )
+            .with_context(|| format!("failed to construct Lighter {side_label} snapshot delta"))?;
+            deltas.push(delta);
+        }
     }
 
     OrderBookDeltas::new_checked(instrument_id, deltas)
@@ -517,6 +501,7 @@ pub fn parse_l2_order_book_snapshot(
 
     sequence += 1;
     book.clear(sequence, ts_event);
+
     for (price, size) in bid_levels {
         sequence += 1;
         let order = BookOrder::new(OrderSide::Buy, price, size, 0);
@@ -677,6 +662,9 @@ fn parse_perp_instrument(
 
     let price_increment = price_increment(detail.price_decimals)?;
     let size_increment = quantity_increment(detail.size_decimals)?;
+    let min_qty = min_quantity(order_book, detail.size_decimals)?;
+    let max_notional_value = max_notional(order_book, quote_currency)?;
+    let min_notional_value = min_notional(order_book, quote_currency)?;
 
     let instrument = CryptoPerpetual::builder()
         .instrument_id(instrument_id)
@@ -689,9 +677,9 @@ fn parse_perp_instrument(
         .size_precision(detail.size_decimals)
         .price_increment(price_increment)
         .size_increment(size_increment)
-        .maybe_min_quantity(min_quantity(order_book, detail.size_decimals)?)
-        .maybe_max_notional(max_notional(order_book, quote_currency)?)
-        .maybe_min_notional(min_notional(order_book, quote_currency)?)
+        .min_quantity(min_qty)
+        .max_notional(max_notional_value)
+        .min_notional(min_notional_value)
         .margin_init(margin_fraction(detail.default_initial_margin_fraction))
         .margin_maint(margin_fraction(detail.maintenance_margin_fraction))
         .info(Params::new(
@@ -733,6 +721,9 @@ fn parse_spot_instrument(
     let (base_currency, quote_currency) = spot_symbol_currencies(order_book.symbol.as_str())?;
     let price_increment = price_increment(detail.price_decimals)?;
     let size_increment = quantity_increment(detail.size_decimals)?;
+    let min_qty = min_quantity(order_book, detail.size_decimals)?;
+    let max_notional_value = max_notional(order_book, quote_currency)?;
+    let min_notional_value = min_notional(order_book, quote_currency)?;
 
     let instrument = CurrencyPair::builder()
         .instrument_id(instrument_id)
@@ -743,9 +734,9 @@ fn parse_spot_instrument(
         .size_precision(detail.size_decimals)
         .price_increment(price_increment)
         .size_increment(size_increment)
-        .maybe_min_quantity(min_quantity(order_book, detail.size_decimals)?)
-        .maybe_max_notional(max_notional(order_book, quote_currency)?)
-        .maybe_min_notional(min_notional(order_book, quote_currency)?)
+        .min_quantity(min_qty)
+        .max_notional(max_notional_value)
+        .min_notional(min_notional_value)
         .info(Params::new(
             [(
                 MARKET_ID_INFO_KEY.to_owned(),
@@ -1031,6 +1022,24 @@ fn validate_binary_option_book(
     let activation_ns = parse_millis_to_nanos(start_ms as u64)?;
     let expiration_ns = parse_millis_to_nanos(end_ms as u64)?;
 
+    anyhow::ensure!(
+        order_book.min_quote_amount >= Decimal::ZERO,
+        "min_quote_amount must be non-negative, was {}",
+        order_book.min_quote_amount,
+    );
+    anyhow::ensure!(
+        order_book.order_quote_limit >= Decimal::ZERO,
+        "order_quote_limit must be non-negative, was {}",
+        order_book.order_quote_limit,
+    );
+    anyhow::ensure!(
+        order_book.order_quote_limit.is_zero()
+            || order_book.min_quote_amount <= order_book.order_quote_limit,
+        "min_quote_amount {} exceeds order_quote_limit {}",
+        order_book.min_quote_amount,
+        order_book.order_quote_limit,
+    );
+
     Ok(ValidatedBinaryOptionBook {
         settlement_type,
         settlement_cap,
@@ -1078,32 +1087,7 @@ fn parse_binary_option_instrument(
     let description = build_binary_option_description(event_ctx.event, outcome_meta.label);
     let outcome = Ustr::from("YES");
     let taker_delay_ms = event_ctx.event.active_taker_delay_ms();
-    let info = build_binary_option_info(
-        event_ctx,
-        order_book,
-        price_decimals,
-        &validated,
-        &outcome_meta,
-        taker_delay_ms,
-    );
-
-    anyhow::ensure!(
-        order_book.min_quote_amount >= Decimal::ZERO,
-        "min_quote_amount must be non-negative, was {}",
-        order_book.min_quote_amount,
-    );
-    anyhow::ensure!(
-        order_book.order_quote_limit >= Decimal::ZERO,
-        "order_quote_limit must be non-negative, was {}",
-        order_book.order_quote_limit,
-    );
-    anyhow::ensure!(
-        order_book.order_quote_limit.is_zero()
-            || order_book.min_quote_amount <= order_book.order_quote_limit,
-        "min_quote_amount {} exceeds order_quote_limit {}",
-        order_book.min_quote_amount,
-        order_book.order_quote_limit,
-    );
+    let info = build_binary_option_info(event_ctx, book, &validated, &outcome_meta, taker_delay_ms);
 
     let min_qty = min_quantity(order_book, size_decimals)?;
     let max_notional_value = max_notional(order_book, currency)?;
@@ -1123,9 +1107,9 @@ fn parse_binary_option_instrument(
         .event_id(event_ctx.event_id)
         .outcome(outcome)
         .maybe_description(description)
-        .maybe_min_quantity(min_qty)
-        .maybe_max_notional(max_notional_value)
-        .maybe_min_notional(min_notional_value)
+        .min_quantity(min_qty)
+        .max_notional(max_notional_value)
+        .min_notional(min_notional_value)
         .max_price(max_price)
         .min_price(min_price)
         .info(info)
@@ -1173,165 +1157,137 @@ fn build_binary_option_description(
 
 fn build_binary_option_info(
     event_ctx: &BinaryOptionEventContext<'_>,
-    order_book: &LighterOrderBook,
-    price_decimals: u8,
+    book: &LighterBinaryOptionBook,
     validated: &ValidatedBinaryOptionBook,
     outcome: &BinaryOptionOutcomeMetadata<'_>,
     taker_delay_ms: Option<u64>,
 ) -> Params {
-    let event = event_ctx.event;
-    let mut entries = Vec::with_capacity(32);
-    entries.push((
-        MARKET_ID_INFO_KEY.to_owned(),
-        serde_json::Value::from(order_book.market_id),
-    ));
-    entries.push((
-        "event_id".to_owned(),
-        serde_json::Value::from(event.event_id),
-    ));
-    entries.push((
-        "event_title".to_owned(),
-        serde_json::Value::from(event.title.clone()),
-    ));
-    entries.push((
-        "event_description".to_owned(),
-        serde_json::Value::from(event.description.clone()),
-    ));
-    entries.push(("tag".to_owned(), serde_json::Value::from(event.tag.clone())));
-    entries.push((
-        "event_kind".to_owned(),
-        serde_json::Value::from(event_ctx.event_kind),
-    ));
-    entries.push((
-        "recurrence_period_seconds".to_owned(),
-        serde_json::Value::from(event.recurrence_period_seconds),
-    ));
-    entries.push((
-        "creator_account_index".to_owned(),
-        serde_json::Value::from(event.creator_account_index),
-    ));
-    entries.push((
-        "event_start_at".to_owned(),
-        serde_json::Value::from(event.start_at),
-    ));
-    entries.push((
-        "event_end_at".to_owned(),
-        serde_json::Value::from(event.end_at),
-    ));
-    entries.push((
-        "start_timestamp".to_owned(),
-        serde_json::Value::from(validated.start_ms),
-    ));
-    entries.push((
-        "end_timestamp".to_owned(),
-        serde_json::Value::from(validated.end_ms),
-    ));
-    entries.push((
-        "settlement_type".to_owned(),
-        serde_json::Value::from(validated.settlement_type),
-    ));
-    entries.push((
-        "settlement_cap".to_owned(),
-        serde_json::Value::from(validated.settlement_cap),
-    ));
-    entries.push((
-        "full_payout".to_owned(),
-        serde_json::Value::from(validated.full_payout.to_string()),
-    ));
-    entries.push((
-        "default_price_ticks".to_owned(),
-        serde_json::Value::from(validated.default_price_ticks),
-    ));
-    entries.push((
-        "default_price".to_owned(),
-        serde_json::Value::from(validated.default_price.to_string()),
-    ));
-    entries.push((
-        "status".to_owned(),
-        serde_json::Value::from(order_book.status.as_ref()),
-    ));
-    entries.push((
-        "taker_fee".to_owned(),
-        serde_json::Value::from(order_book.taker_fee.to_string()),
-    ));
-    entries.push((
-        "maker_fee".to_owned(),
-        serde_json::Value::from(order_book.maker_fee.to_string()),
-    ));
+    fn push(
+        entries: &mut Vec<(String, serde_json::Value)>,
+        key: &str,
+        value: impl Into<serde_json::Value>,
+    ) {
+        entries.push((key.to_owned(), value.into()));
+    }
 
-    let mut push_opt = |key: &str, value: Option<serde_json::Value>| {
+    fn push_opt<T: Into<serde_json::Value>>(
+        entries: &mut Vec<(String, serde_json::Value)>,
+        key: &str,
+        value: Option<T>,
+    ) {
         if let Some(value) = value {
-            entries.push((key.to_owned(), value));
+            entries.push((key.to_owned(), value.into()));
         }
-    };
+    }
+
+    let event = event_ctx.event;
+    let order_book = &book.order_book;
+    let mut entries = Vec::with_capacity(32);
+
+    push(&mut entries, MARKET_ID_INFO_KEY, order_book.market_id);
+    push(&mut entries, "event_id", event.event_id);
+    push(&mut entries, "event_title", event.title.clone());
+    push(&mut entries, "event_description", event.description.clone());
+    push(&mut entries, "tag", event.tag.clone());
+    push(&mut entries, "event_kind", event_ctx.event_kind);
+    push(
+        &mut entries,
+        "recurrence_period_seconds",
+        event.recurrence_period_seconds,
+    );
+    push(
+        &mut entries,
+        "creator_account_index",
+        event.creator_account_index,
+    );
+    push(&mut entries, "event_start_at", event.start_at);
+    push(&mut entries, "event_end_at", event.end_at);
+    push(&mut entries, "start_timestamp", validated.start_ms);
+    push(&mut entries, "end_timestamp", validated.end_ms);
+    push(&mut entries, "settlement_type", validated.settlement_type);
+    push(&mut entries, "settlement_cap", validated.settlement_cap);
+    push(
+        &mut entries,
+        "full_payout",
+        validated.full_payout.to_string(),
+    );
+    push(
+        &mut entries,
+        "default_price_ticks",
+        validated.default_price_ticks,
+    );
+    push(
+        &mut entries,
+        "default_price",
+        validated.default_price.to_string(),
+    );
+    push(&mut entries, "status", order_book.status.as_ref());
+    push(&mut entries, "taker_fee", order_book.taker_fee.to_string());
+    push(&mut entries, "maker_fee", order_book.maker_fee.to_string());
 
     push_opt(
+        &mut entries,
         "operator_account_index",
-        order_book
-            .operator_account_index
-            .map(serde_json::Value::from),
+        order_book.operator_account_index,
     );
     push_opt(
+        &mut entries,
         "fee_collector_account_index",
-        order_book
-            .fee_collector_account_index
-            .map(serde_json::Value::from),
+        order_book.fee_collector_account_index,
     );
     push_opt(
+        &mut entries,
         "market_deployer",
-        order_book
-            .market_deployer
-            .as_deref()
-            .map(serde_json::Value::from),
+        order_book.market_deployer.as_deref(),
     );
-    push_opt(
-        "is_frozen",
-        order_book.is_frozen.map(serde_json::Value::from),
-    );
+    push_opt(&mut entries, "is_frozen", order_book.is_frozen);
 
     if order_book.status == LighterMarketStatus::Settled {
-        push_opt("outcome", order_book.outcome.map(serde_json::Value::from));
+        push_opt(&mut entries, "outcome", order_book.outcome);
 
         if let Some(ticks) = order_book
             .settlement_price
             .filter(|ticks| (0..=validated.settlement_cap).contains(ticks))
         {
-            let settlement_price = Decimal::new(i64::from(ticks), u32::from(price_decimals));
-            push_opt(
-                "settlement_price_ticks",
-                Some(serde_json::Value::from(ticks)),
-            );
-            push_opt(
+            let settlement_price = Decimal::new(i64::from(ticks), u32::from(book.price_decimals));
+            push(&mut entries, "settlement_price_ticks", ticks);
+            push(
+                &mut entries,
                 "settlement_price",
-                Some(serde_json::Value::from(settlement_price.to_string())),
+                settlement_price.to_string(),
             );
         }
     }
 
     push_opt(
+        &mut entries,
         "is_taker_fee_enabled",
-        order_book.is_taker_fee_enabled.map(serde_json::Value::from),
+        order_book.is_taker_fee_enabled,
     );
     push_opt(
+        &mut entries,
         "is_maker_fee_enabled",
-        order_book.is_maker_fee_enabled.map(serde_json::Value::from),
+        order_book.is_maker_fee_enabled,
     );
     push_opt(
+        &mut entries,
         "open_interest_limit",
         order_book
             .open_interest_limit
-            .map(|limit| serde_json::Value::from(limit.to_string())),
+            .map(|limit| limit.to_string()),
     );
-    push_opt("outcome_label", outcome.label.map(serde_json::Value::from));
-    push_opt("outcome_metadata", outcome.entry.cloned());
-    push_opt("rules", outcome.rules.or(event_ctx.event_rules).cloned());
-    push_opt("event_rules", event_ctx.event_rules.cloned());
-    push_opt("resolution", event_ctx.resolution.cloned());
+    push_opt(&mut entries, "outcome_label", outcome.label);
+    push_opt(&mut entries, "outcome_metadata", outcome.entry.cloned());
     push_opt(
-        "taker_delay_ms",
-        taker_delay_ms.map(serde_json::Value::from),
+        &mut entries,
+        "rules",
+        outcome.rules.or(event_ctx.event_rules).cloned(),
     );
+    push_opt(&mut entries, "event_rules", event_ctx.event_rules.cloned());
+    push_opt(&mut entries, "resolution", event_ctx.resolution.cloned());
+    push_opt(&mut entries, "taker_delay_ms", taker_delay_ms);
     push_opt(
+        &mut entries,
         "event_metadata",
         (!event.metadata.is_null()).then(|| event.metadata.clone()),
     );
@@ -1380,25 +1336,16 @@ fn decimal_increment(decimals: u8) -> Decimal {
     Decimal::new(1, u32::from(decimals))
 }
 
-fn min_quantity(
-    order_book: &LighterOrderBook,
-    size_decimals: u8,
-) -> anyhow::Result<Option<Quantity>> {
-    quantity_from_decimal(order_book.min_base_amount, size_decimals).map(Some)
+fn min_quantity(order_book: &LighterOrderBook, size_decimals: u8) -> anyhow::Result<Quantity> {
+    quantity_from_decimal(order_book.min_base_amount, size_decimals)
 }
 
-fn min_notional(
-    order_book: &LighterOrderBook,
-    currency: Currency,
-) -> anyhow::Result<Option<Money>> {
-    money_from_decimal(order_book.min_quote_amount, currency).map(Some)
+fn min_notional(order_book: &LighterOrderBook, currency: Currency) -> anyhow::Result<Money> {
+    money_from_decimal(order_book.min_quote_amount, currency)
 }
 
-fn max_notional(
-    order_book: &LighterOrderBook,
-    currency: Currency,
-) -> anyhow::Result<Option<Money>> {
-    money_from_decimal(order_book.order_quote_limit, currency).map(Some)
+fn max_notional(order_book: &LighterOrderBook, currency: Currency) -> anyhow::Result<Money> {
+    money_from_decimal(order_book.order_quote_limit, currency)
 }
 
 fn money_from_decimal(value: Decimal, currency: Currency) -> anyhow::Result<Money> {
@@ -2862,6 +2809,30 @@ mod tests {
         );
         assert_eq!(registry.instrument_id(4331), None);
         assert_eq!(registry.instrument_id(4332), Some(instruments[0].id()));
+    }
+
+    #[rstest]
+    fn test_parse_binary_option_events_accepts_uncapped_order_quote_limit() {
+        let registry = MarketRegistry::new();
+        let mut events = parse_fixture_events();
+        let book = &mut events[0].order_books[0].order_book;
+        book.min_quote_amount = Decimal::ONE;
+        book.order_quote_limit = Decimal::ZERO;
+
+        let instruments = parse_binary_option_events_instruments(
+            &registry,
+            &events[..1],
+            None,
+            UnixNanos::from(1),
+        )
+        .unwrap();
+
+        let InstrumentAny::BinaryOption(option) = &instruments[0] else {
+            panic!("expected BinaryOption instrument");
+        };
+
+        assert_eq!(option.min_notional, Some(Money::from("1 USDC")));
+        assert_eq!(option.max_notional, Some(Money::from("0 USDC")));
     }
 
     #[rstest]

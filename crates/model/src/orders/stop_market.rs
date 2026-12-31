@@ -140,6 +140,7 @@ impl StopMarketOrder {
             exec_algorithm_params,
             exec_spawn_id,
             tags,
+            None,
         )?;
 
         Ok(Self {
@@ -480,30 +481,14 @@ impl Order for StopMarketOrder {
     }
 
     fn apply(&mut self, event: OrderEventAny) -> Result<(), OrderError> {
-        let updates_slippage = matches!(
-            event,
-            OrderEventAny::Filled(_) | OrderEventAny::FillVoided(_),
-        );
-        let is_order_triggered = matches!(event, OrderEventAny::Triggered(_));
-        let ts_event = if is_order_triggered {
-            Some(event.ts_event())
-        } else {
-            None
-        };
-
         self.core.apply(event.clone())?;
 
-        if let OrderEventAny::Updated(ref event) = event {
-            self.update(event);
-        }
-
-        if is_order_triggered {
-            self.is_triggered = true;
-            self.ts_triggered = ts_event;
-        }
-
-        if updates_slippage {
-            self.core.set_slippage(self.trigger_price);
+        match &event {
+            OrderEventAny::Updated(event) => self.update(event),
+            OrderEventAny::Filled(_) | OrderEventAny::FillVoided(_) => {
+                self.core.set_slippage(self.trigger_price);
+            }
+            _ => {}
         }
 
         Ok(())

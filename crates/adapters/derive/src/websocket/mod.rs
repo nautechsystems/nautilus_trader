@@ -20,8 +20,10 @@
 //! - [`error`]: [`DeriveWsError`] taxonomy.
 //! - [`messages`]: wire payloads and a discriminated inbound frame.
 //! - [`parse`]: typed public market data payload parsers.
+//! - [`dispatch`]: tracked execution dispatch state and deduplication.
+//! - [`context`]: shared data-client stream dispatch context.
 //! - [`handler`]: inner I/O loop owning the `WebSocketClient`.
-//! - [`client`]: outer client orchestrating connect / login / subscribe.
+//! - [`client`]: outer client orchestrating connect, login, subscribe, and trading RPCs.
 
 pub mod client;
 pub mod context;

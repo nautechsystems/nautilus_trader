@@ -14,7 +14,7 @@
 // -------------------------------------------------------------------------------------------------
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, hash_map::Entry},
     sync::{Arc, atomic::Ordering},
     time::Duration,
 };
@@ -22,9 +22,12 @@ use std::{
 use ahash::{AHashMap, AHashSet};
 use anyhow::Context;
 use futures_util::{StreamExt, stream};
-use nautilus_common::messages::{
-    ExecutionReport,
-    execution::{GenerateFillReports, GenerateOrderStatusReport},
+use nautilus_common::{
+    live::dst::time,
+    messages::{
+        ExecutionReport,
+        execution::{GenerateFillReports, GenerateOrderStatusReport},
+    },
 };
 use nautilus_core::{UUID4, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_execution::reconciliation::{
@@ -263,6 +266,7 @@ async fn run_child_recovery(cloid: ClientOrderId, epoch: u64, context: AckedOrde
         }
 
         let result = tokio::select! {
+            biased;
             () = context.cancellation_token.cancelled() => break,
             result = recover_child_order(cloid, epoch, &context) => result,
         };
@@ -278,8 +282,9 @@ async fn run_child_recovery(cloid: ClientOrderId, epoch: u64, context: AckedOrde
 
         if attempt + 1 < ACKED_ORDER_PROBE_ATTEMPTS {
             tokio::select! {
+                biased;
                 () = context.cancellation_token.cancelled() => break,
-                () = tokio::time::sleep(ACKED_ORDER_LOOKUP_DELAY) => {},
+                () = time::sleep(ACKED_ORDER_LOOKUP_DELAY) => {},
             }
         }
     }
@@ -391,7 +396,7 @@ pub(super) async fn recover_child_order(
     };
 
     let instrument_id = instrument.id();
-    let instruments = AHashMap::from([(instrument_id, instrument)]);
+    let mut instruments = AHashMap::from([(instrument_id, instrument)]);
 
     let command = GenerateFillReports::new(
         UUID4::new(),
@@ -402,9 +407,9 @@ pub(super) async fn recover_child_order(
         None,
         None,
         None,
+        None,
     );
 
-    let mut instruments = instruments;
     let sweep = collect_fill_reports(
         &context.http_client,
         None,
@@ -520,6 +525,7 @@ pub(super) fn child_fill_from_report(
         None,
         Some(report.commission),
         None,
+        None,
     ))
 }
 
@@ -612,8 +618,10 @@ fn collect_child_recoveries(
 ) -> Option<(Vec<ClientOrderId>, Vec<ChildRecovery>)> {
     let mut children = Vec::new();
     let mut ids = Vec::new();
+    let mut pending: Vec<_> = events.iter().collect();
+    pending.sort_unstable_by_key(|(id, _)| **id);
 
-    for (id, deferred) in events {
+    for (id, deferred) in pending {
         let Some(other) = dispatch.order_identity(id) else {
             if seeded_child_blocks_position(dispatch, id, deferred, identity) {
                 return None;
@@ -692,6 +700,7 @@ fn publish_child_updates(
             emitter.account_id(),
             emitter.trader_id(),
             child.report.ts_init,
+            None,
         ) {
             emitter.send_order_event(OrderEventAny::Updated(updated));
         }
@@ -794,6 +803,7 @@ fn child_recovery_report(
     }
 
     let mut total = baseline.quantity.as_decimal();
+
     for fill in &deferred.fills {
         if baseline.trade_ids.contains(&fill.trade_id) {
             continue;
@@ -861,6 +871,7 @@ pub(super) fn on_applied_fill(
     identity.publication_pending(Some(&order));
     dispatch.mark_trade_reconciled(fill.trade_id);
     release_terminal(fill.client_order_id, false, dispatch, emitter, &events);
+
     if events.contains_key(&fill.client_order_id) && identity.child_fill_baseline().is_some() {
         publish_child_recovery(fill.client_order_id, &mut events, dispatch, emitter);
     }
@@ -897,17 +908,17 @@ fn apply_unowned_fill_evidence(
 
     let state = orders.get_mut(&key).expect("unowned order state exists");
     state.booked_qty = order.filled_qty().as_decimal();
+
     if new_native {
         state.native_qty += fill.last_qty.as_decimal();
     }
 
-    if state.pending_status.as_ref().is_some_and(|status| {
-        status.filled_qty.as_decimal() <= state.native_qty.max(state.booked_qty)
-    }) {
-        let mut status = state
-            .pending_status
-            .take()
-            .expect("covered order status exists");
+    let covered_qty = state.native_qty.max(state.booked_qty);
+
+    if let Some(mut status) = state
+        .pending_status
+        .take_if(|status| status.filled_qty.as_decimal() <= covered_qty)
+    {
         revalidate_unowned_report_cloid(&mut status, dispatch);
         emitter.send_order_status_report(Arc::unwrap_or_clone(status));
     }
@@ -936,6 +947,7 @@ pub(super) fn dispatch_lighter_fill(
         }
         terminal => {
             emitter.send_order_event(OrderEventAny::Filled(filled));
+
             if let Some((identity, terminal)) = terminal {
                 publish_terminal(cloid, terminal, &identity, dispatch, emitter);
             }
@@ -971,7 +983,7 @@ pub(super) fn defer_terminal(
         PendingTerminal {
             order: order.clone(),
             event: Some(event),
-            retry_at: tokio::time::Instant::now() + TERMINAL_FILL_DELAY,
+            retry_at: time::Instant::now() + TERMINAL_FILL_DELAY,
             attempts: 0,
         },
     );
@@ -999,7 +1011,12 @@ fn take_covered_terminal(
 ) -> Option<(OrderIdentity, PendingTerminal)> {
     let identity = dispatch.order_identity(&cloid)?;
     let mut pending = dispatch.terminals_pending.lock();
-    let terminal = pending.get(&cloid)?;
+
+    let Entry::Occupied(entry) = pending.entry(cloid) else {
+        return None;
+    };
+
+    let terminal = entry.get();
 
     if (identity.child_fill_baseline().is_some() && !identity.has_inferred_fills())
         || dispatch.has_pending_modify(&cloid)
@@ -1014,12 +1031,7 @@ fn take_covered_terminal(
         force || identity.filled_qty() >= terminal.order.filled_base_amount
     };
 
-    covered.then(|| {
-        (
-            identity,
-            pending.remove(&cloid).expect("pending terminal exists"),
-        )
-    })
+    covered.then(|| (identity, entry.remove()))
 }
 
 fn publish_terminal(
@@ -1059,8 +1071,8 @@ pub(super) async fn run_terminal_recovery(
     context: AckedOrderProbeContext,
     producers_stopped: CancellationToken,
 ) {
-    let mut interval = tokio::time::interval(Duration::from_millis(100));
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut interval = time::interval(Duration::from_millis(100));
+    interval.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     let mut immediate = false;
 
     loop {
@@ -1095,15 +1107,17 @@ pub(super) async fn run_terminal_recovery(
         }
     };
 
-    let _ = tokio::time::timeout(TERMINAL_SHUTDOWN_TIMEOUT, drain).await;
+    let _ = time::timeout(TERMINAL_SHUTDOWN_TIMEOUT, drain).await;
     let events = context.dispatch.order_events.lock();
-    let remaining = context
+    let mut remaining = context
         .dispatch
         .terminals_pending
         .lock()
         .keys()
         .copied()
         .collect::<Vec<_>>();
+
+    remaining.sort_unstable();
 
     for cloid in remaining {
         release_terminal(cloid, true, &context.dispatch, &context.emitter, &events);
@@ -1117,13 +1131,8 @@ enum TerminalRecovery {
 }
 
 async fn recover_terminals(context: &AckedOrderProbeContext, immediate: bool) {
-    let now = tokio::time::Instant::now();
-
-    #[expect(
-        clippy::needless_collect,
-        reason = "recovery must release the pending-terminals lock before processing the snapshot"
-    )]
-    let candidates = context
+    let now = time::Instant::now();
+    let mut candidates = context
         .dispatch
         .terminals_pending
         .lock()
@@ -1139,6 +1148,8 @@ async fn recover_terminals(context: &AckedOrderProbeContext, immediate: bool) {
             )
         })
         .collect::<Vec<_>>();
+
+    candidates.sort_unstable_by_key(|(cloid, _, _)| *cloid);
 
     let modifies = context
         .dispatch
@@ -1212,7 +1223,7 @@ async fn recover_terminals(context: &AckedOrderProbeContext, immediate: bool) {
                     return;
                 };
 
-                terminal.retry_at = tokio::time::Instant::now() + TERMINAL_FILL_DELAY;
+                terminal.retry_at = time::Instant::now() + TERMINAL_FILL_DELAY;
                 terminal.attempts >= ACKED_ORDER_PROBE_ATTEMPTS
             };
 
@@ -1340,39 +1351,80 @@ pub(super) async fn recover_report_fills(
         return Ok(());
     }
 
-    let venue = VenueOrderId::new(&order.order_id);
+    let is_filled = order.status == LighterOrderStatus::Filled;
+    let recover_unheld = is_filled || dispatch_unheld_terminal;
 
-    let Some(instrument_id) = context.registry.instrument_id(order.market_index) else {
+    let Some((venue, cloid, identity)) =
+        resolve_report_fill_identity(order, context, recover_unheld)
+    else {
         return Ok(());
     };
 
-    let recover_unheld = order.status == LighterOrderStatus::Filled || dispatch_unheld_terminal;
+    if refresh_held_terminal_and_check_due(order, cloid, venue, &identity, context) {
+        return recover_terminal_trades(order.market_index, order.order_index, cloid, context)
+            .await;
+    }
+
+    if !recover_unheld || order.filled_base_amount <= identity.filled_qty() {
+        return Ok(());
+    }
+
+    if is_filled && !identity.has_inferred_fills() {
+        recover_terminal_trades(order.market_index, order.order_index, cloid, context).await?;
+    } else if !is_filled && context.dispatch.order_identities.contains_key(&cloid) {
+        dispatch_lighter_order(
+            order,
+            &context.dispatch,
+            &context.emitter,
+            &context.registry,
+            context.account_id,
+            Some(context.credential.account_index()),
+            context.clock.get_time_ns(),
+        );
+    }
+
+    Ok(())
+}
+
+fn resolve_report_fill_identity(
+    order: &LighterOrder,
+    context: &AckedOrderProbeContext,
+    recover_unheld: bool,
+) -> Option<(VenueOrderId, ClientOrderId, OrderIdentity)> {
+    let venue = VenueOrderId::new(&order.order_id);
+    let instrument_id = context.registry.instrument_id(order.market_index)?;
+
     if recover_unheld
         && !context
             .dispatch
             .restore_cached_order(venue, order.client_order_index, instrument_id)
     {
-        return Ok(());
+        return None;
     }
 
-    let Some(cloid) = context
+    let cloid = context
         .dispatch
-        .resolve_client_order_index_for_venue(order.client_order_index, venue)
-    else {
-        return Ok(());
-    };
+        .resolve_client_order_index_for_venue(order.client_order_index, venue)?;
+    let identity = context.dispatch.order_identity(&cloid)?;
+    Some((venue, cloid, identity))
+}
 
-    let Some(identity) = context.dispatch.order_identity(&cloid) else {
-        return Ok(());
-    };
+fn refresh_held_terminal_and_check_due(
+    order: &LighterOrder,
+    cloid: ClientOrderId,
+    venue: VenueOrderId,
+    identity: &OrderIdentity,
+    context: &AckedOrderProbeContext,
+) -> bool {
+    if !terminal_matches_bound_order(order, identity, Some(venue), context) {
+        return false;
+    }
 
-    let bound = terminal_matches_bound_order(order, &identity, Some(venue), context);
-    if bound
-        && context
-            .dispatch
-            .terminals_pending
-            .lock()
-            .contains_key(&cloid)
+    if context
+        .dispatch
+        .terminals_pending
+        .lock()
+        .contains_key(&cloid)
     {
         let events = context.dispatch.order_events.lock();
         let refreshed = context
@@ -1387,37 +1439,7 @@ pub(super) async fn recover_report_fills(
         }
     }
 
-    if bound
-        && terminal_report_recovery_due(&context.dispatch, &cloid, venue, identity.filled_qty())
-    {
-        return recover_terminal_trades(order.market_index, order.order_index, cloid, context)
-            .await;
-    }
-
-    let missing = (order.status == LighterOrderStatus::Filled
-        || context.dispatch.order_identities.contains_key(&cloid))
-        && order.filled_base_amount > identity.filled_qty()
-        && (order.status != LighterOrderStatus::Filled || !identity.has_inferred_fills());
-
-    if !recover_unheld || !missing {
-        return Ok(());
-    }
-
-    if order.status == LighterOrderStatus::Filled {
-        recover_terminal_trades(order.market_index, order.order_index, cloid, context).await?;
-    } else {
-        dispatch_lighter_order(
-            order,
-            &context.dispatch,
-            &context.emitter,
-            &context.registry,
-            context.account_id,
-            Some(context.credential.account_index()),
-            context.clock.get_time_ns(),
-        );
-    }
-
-    Ok(())
+    terminal_report_recovery_due(&context.dispatch, &cloid, venue, identity.filled_qty())
 }
 
 fn terminal_report_recovery_due(
@@ -1515,7 +1537,7 @@ pub(super) async fn recover_terminal_trades(
     cloid: ClientOrderId,
     context: &AckedOrderProbeContext,
 ) -> anyhow::Result<()> {
-    let trades = tokio::time::timeout(
+    let trades = time::timeout(
         TERMINAL_RECOVERY_TIMEOUT,
         collect_order_trades(market_index, order_index, context),
     )
@@ -1587,6 +1609,7 @@ pub(super) fn dispatch_terminal_trades(
     context: &AckedOrderProbeContext,
 ) {
     let account_index = context.credential.account_index();
+
     for trade in trades {
         let mut events = context.dispatch.order_events.lock();
 
@@ -1686,6 +1709,7 @@ mod tests {
         cache::Cache,
         clients::ExecutionClient,
         clock::{Clock, VirtualClock},
+        live::dst::time,
         messages::{
             ExecutionEvent, ExecutionReport, ExecutionReport as EngineExecutionReport,
             execution::{
@@ -1805,6 +1829,7 @@ mod tests {
         let mut trade = dispatcher_test_trade(&rig, true);
         trade.bid_id = frame.order_index;
         trade.bid_id_str = Some(frame.order_id.clone());
+
         trade.size = if status == LighterOrderStatus::Filled {
             frame.initial_base_amount
         } else {
@@ -2042,6 +2067,7 @@ mod tests {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+
         let server = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
@@ -2064,6 +2090,7 @@ mod tests {
         let command = GeneratePositionStatusReports::new(
             UUID4::new(),
             UnixNanos::from(5),
+            None,
             None,
             None,
             None,
@@ -2155,6 +2182,7 @@ mod tests {
         let command = GeneratePositionStatusReports::new(
             UUID4::new(),
             UnixNanos::from(7),
+            None,
             None,
             None,
             None,
@@ -2521,6 +2549,7 @@ mod tests {
         };
 
         trade.usd_amount = trade.size * trade.price;
+
         if matches!(trade_source, "buffered" | "query") {
             dispatch_terminal_modify_test_trade(&rig, &trade, UnixNanos::from(3));
         }
@@ -2534,6 +2563,7 @@ mod tests {
         order.filled_base_amount = prior.size + trade.size;
         order.filled_quote_amount = prior.usd_amount + trade.usd_amount;
         order.remaining_base_amount = Decimal::ZERO;
+
         match mutation {
             Some("price") => order.price += Decimal::ONE,
             Some("account") => order.owner_account_index += 1,
@@ -2565,6 +2595,7 @@ mod tests {
                     Some(venue),
                     UUID4::new(),
                     UnixNanos::from(4),
+                    None,
                     None,
                     None,
                 ))
@@ -2829,11 +2860,13 @@ mod tests {
 
         order.status = LighterOrderStatus::Canceled;
         order.remaining_base_amount = Decimal::ZERO;
+
         if newer_stream_cancel {
             order.updated_at = order.updated_at / 1_000 + 2;
         }
 
         let reduced = execution_known && confirmed == Some(LighterOrderStatus::Canceled);
+
         if execution_known {
             amend_terminal_test_order(&mut order, confirmed.unwrap());
         }
@@ -2848,6 +2881,7 @@ mod tests {
         let (http, hits, server) = terminal_trades_server(&order, Vec::new()).await;
         client.http_client = http;
         let pending = enqueue_amend_test_order(&mut client, &rig, venue);
+
         if newer_stream_cancel {
             dispatch_reduce_frame(&rig, &order, false);
         }
@@ -2890,6 +2924,7 @@ mod tests {
                 UnixNanos::from(2),
                 None,
                 None,
+                None,
             ))
             .unwrap();
 
@@ -2929,6 +2964,7 @@ mod tests {
 
         if let Some(status) = confirmed {
             amend_terminal_test_order(&mut order, status);
+
             if partial_cancel && status == LighterOrderStatus::Open {
                 order.updated_at = if newer_stream_cancel {
                     (order.updated_at - 1) * 1_000
@@ -3001,6 +3037,7 @@ mod tests {
         order.status = status;
         order.price = Decimal::new(236_200, 2);
         order.initial_base_amount = Decimal::new(2000, 4);
+
         if status == LighterOrderStatus::Filled {
             order.filled_base_amount = order.initial_base_amount;
             order.filled_quote_amount = order.filled_base_amount * order.price;
@@ -3088,6 +3125,7 @@ mod tests {
         let mut trade = dispatcher_test_trade(&rig, true);
         trade.bid_id = order.order_index;
         trade.bid_id_str = Some(order.order_id.clone());
+
         trade.size = if executed {
             order.status = LighterOrderStatus::Filled;
             order.initial_base_amount = Decimal::new(2000, 4);
@@ -3265,6 +3303,7 @@ mod tests {
                             UnixNanos::from(4),
                             None,
                             None,
+                            None,
                         ))
                         .unwrap();
                     client.pending_tasks.begin_shutdown();
@@ -3281,6 +3320,7 @@ mod tests {
                         Some(rig.instrument_id),
                         Some(rig.cloid),
                         Some(venue),
+                        None,
                         None,
                         None,
                     );
@@ -3301,6 +3341,7 @@ mod tests {
                         UnixNanos::from(4),
                         false,
                         Some(rig.instrument_id),
+                        None,
                         None,
                         None,
                         None,
@@ -3420,6 +3461,7 @@ mod tests {
             Some(venue),
             None,
             None,
+            None,
         );
 
         if let Some(worker) = report_task {
@@ -3461,7 +3503,7 @@ mod tests {
                 let mut terminals = rig.dispatch.terminals_pending.lock();
                 let held = terminals.get_mut(&rig.cloid).unwrap();
                 held.attempts = ACKED_ORDER_PROBE_ATTEMPTS;
-                held.retry_at = tokio::time::Instant::now() + TERMINAL_FILL_DELAY;
+                held.retry_at = time::Instant::now() + TERMINAL_FILL_DELAY;
             }
 
             dispatch_reduce_frame(&rig, &order, false);
@@ -3751,6 +3793,7 @@ mod tests {
         trade.bid_id_str = Some(order.order_id.clone());
         trade.size = Decimal::new(25, 4);
         trade.usd_amount = trade.size * trade.price;
+
         if already_applied {
             dispatch_terminal_modify_test_trade(&rig, &trade, UnixNanos::from(1));
             let events = drain_events(&mut rig.rx);
@@ -3844,6 +3887,7 @@ mod tests {
                 Some(venue),
                 new_cancel_id,
                 UnixNanos::from(3),
+                None,
                 None,
                 None,
             ))
@@ -3969,6 +4013,7 @@ mod tests {
             UnixNanos::from(2),
             None,
             None,
+            None,
         );
 
         let (mut client, _, _) = create_execution_client();
@@ -4013,6 +4058,7 @@ mod tests {
         context.dispatch = rig.dispatch.clone();
         context.registry = rig.registry.clone();
         context.emitter = rig.emitter.clone();
+
         for _ in 0..=ACKED_ORDER_PROBE_ATTEMPTS {
             recover_terminals(&context, true).await;
         }
@@ -4160,6 +4206,7 @@ mod tests {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+
         let server = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
@@ -4289,6 +4336,7 @@ mod tests {
         accept_amend_test_order(&mut rig, &order, OrderType::Limit);
         let venue = VenueOrderId::new(&order.order_id);
         let pending = enqueue_amend_test_order(&mut client, &rig, venue);
+
         if pending_modify && !stop {
             rig.dispatch
                 .mark_modify_probe_exhausted(&rig.cloid, &pending);
@@ -4334,7 +4382,7 @@ mod tests {
                 .lock()
                 .get_mut(&rig.cloid)
                 .unwrap()
-                .retry_at = tokio::time::Instant::now() + Duration::from_secs(3600);
+                .retry_at = time::Instant::now() + Duration::from_secs(3600);
         }
 
         client
@@ -4706,6 +4754,7 @@ mod tests {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+
         let server = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
@@ -4805,6 +4854,7 @@ mod tests {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+
         let server = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
@@ -4902,6 +4952,7 @@ mod tests {
         client.dispatch.mark_accepted_emitted(id);
         let mut order = reconciliation_raw_order(index, venue, LighterOrderStatus::Canceled);
         order.filled_base_amount = Decimal::from_str("0.0025").unwrap();
+
         if phase >= 2 {
             order.status = LighterOrderStatus::Open;
             order.remaining_base_amount = order.initial_base_amount - order.filled_base_amount;
@@ -4977,6 +5028,7 @@ mod tests {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+
         let server = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
@@ -5002,6 +5054,7 @@ mod tests {
             let cached = cache.borrow().order(&id).unwrap().clone();
 
             let probe = AckedOrderProbe {
+                command_id: None,
                 order: Box::new(cached),
                 client_order_index: index,
                 connection_epoch: Some(0),
@@ -5024,6 +5077,7 @@ mod tests {
                     Some(venue),
                     UUID4::new(),
                     UnixNanos::from(2),
+                    None,
                     None,
                     None,
                 ))
@@ -5209,6 +5263,7 @@ mod tests {
         second.size = Decimal::from_str("0.0010").unwrap();
         second.usd_amount = second.size * second.price;
         let second_id = parse_lighter_trade_id(&second).unwrap();
+
         frame.updated_at = if early_timestamp {
             second.timestamp - 2
         } else {
@@ -5552,6 +5607,7 @@ mod tests {
         client.dispatch = rig.dispatch.clone();
         client.emitter = rig.emitter.clone();
         client.registry = rig.registry.clone();
+
         if mode == 0 {
             client.subscribe_applied_fills();
         }
@@ -5598,6 +5654,7 @@ mod tests {
             rig.dispatch = WsDispatchState::new();
             rig.dispatch.seed_order_restorations(vec![cached]);
             client.dispatch = rig.dispatch.clone();
+
             if mode == 3 {
                 record_child_order_fills(&rig.dispatch, &rig.registry, &test_credential(), &frame);
                 assert!(rig.dispatch.order_identity(&rig.cloid).is_none());
@@ -5684,6 +5741,7 @@ mod tests {
                 Some(rig.instrument_id),
                 Some(rig.cloid),
                 Some(VenueOrderId::new(&frame.order_id)),
+                None,
                 None,
                 None,
             );
@@ -5774,6 +5832,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
 
         assert!(
@@ -5845,6 +5904,7 @@ mod tests {
         trade.bid_id = frame.order_index;
         trade.bid_id_str = Some(frame.order_id.clone());
         trade.size = Decimal::from_str("0.0010").unwrap();
+
         if venue_uuid {
             trade.trade_id_str = Some("4b1da1f0-0d43-5a14-99b0-7245e76569af".to_string());
         }
@@ -6056,6 +6116,7 @@ mod tests {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+
         let server = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
@@ -6076,6 +6137,7 @@ mod tests {
             Some(venue),
             None,
             None,
+            None,
         );
 
         if filled && route == 2 {
@@ -6084,6 +6146,7 @@ mod tests {
         }
 
         let context = acked_probe_context(&client);
+
         let report = match route {
             0 => client.generate_order_status_report(&command).await.unwrap(),
             1 => {
@@ -6102,6 +6165,7 @@ mod tests {
                         Some(venue),
                         UUID4::new(),
                         UnixNanos::from(4),
+                        None,
                         None,
                         None,
                     ))
@@ -6145,6 +6209,7 @@ mod tests {
                 UnixNanos::from(5),
                 Some(rig.instrument_id),
                 Some(venue),
+                None,
                 None,
                 None,
                 None,
@@ -6234,6 +6299,7 @@ mod tests {
             UUID4::new(),
             UnixNanos::from(1),
             UnixNanos::from(1),
+            None,
         )));
         let mut sell = buy.clone();
         sell.order_index += 1;
@@ -6338,6 +6404,7 @@ mod tests {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+
         let server = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
@@ -6527,6 +6594,7 @@ mod tests {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+
         let server = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
@@ -6568,6 +6636,7 @@ mod tests {
             Some(rig.instrument_id),
             Some(rig.cloid),
             Some(VenueOrderId::new(&frame.order_id)),
+            None,
             None,
             None,
         );
@@ -6814,6 +6883,7 @@ mod tests {
             UnixNanos::from(4),
             None,
             None,
+            None,
         );
 
         client.query_order(cmd).unwrap();
@@ -6863,6 +6933,7 @@ mod tests {
         let index = client.dispatch.register_create_identity(&order).unwrap();
         frame.client_order_index = index;
         frame.client_order_id = index.to_string();
+
         if !owned {
             frame.order_index += 1;
             frame.order_id = frame.order_index.to_string();
@@ -6902,6 +6973,7 @@ mod tests {
                 Some(requested),
                 UUID4::new(),
                 UnixNanos::from(4),
+                None,
                 None,
                 None,
             ))
@@ -7285,6 +7357,7 @@ mod tests {
             UnixNanos::from(4),
             None,
             None,
+            None,
         );
 
         assert!(client.dispatch.set_pending_modify_action(&command));
@@ -7352,6 +7425,7 @@ mod tests {
                         Some(venue),
                         UUID4::new(),
                         UnixNanos::from(4),
+                        None,
                         None,
                         None,
                     ))
@@ -7503,6 +7577,7 @@ mod tests {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+
         let server = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });

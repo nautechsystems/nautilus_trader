@@ -64,6 +64,7 @@ async fn test_register_external_order_claims_is_visible_to_manager_and_engine(
         .unwrap();
 
     assert_external_order_claim(&node, instrument_id, Some(strategy_id));
+
     if running {
         node.stop().await.unwrap();
     }
@@ -94,6 +95,7 @@ fn test_register_external_order_claims_conflicting_batch_leaves_new_claims_absen
         "External order claim for AUDUSD.SIM already exists for CLAIMS-001"
     );
     assert_external_order_claim(&node, existing_instrument, Some(existing_strategy_id));
+
     for instrument_id in new_instruments {
         assert_external_order_claim(&node, instrument_id, None);
     }
@@ -289,6 +291,7 @@ fn test_add_strategy_registers_configured_hedging_oms_type() {
         None,
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
     );
 

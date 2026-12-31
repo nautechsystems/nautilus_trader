@@ -249,6 +249,7 @@ mod tests {
     #[rstest]
     fn test_retry_after_is_exposed_only_by_retryable_response_errors() {
         let delay = Duration::from_secs(5);
+
         let rate_limit = OKXHttpError::RetryableOkxError {
             error_code: "50011".to_string(),
             message: "Request too frequent".to_string(),

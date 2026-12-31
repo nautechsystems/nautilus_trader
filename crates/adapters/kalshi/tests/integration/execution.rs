@@ -555,6 +555,7 @@ async fn targeted_report_direct_get(#[case] mode: &str, #[case] error: &str) {
             (!matches!(mode, "cached_client_only" | "cached_order_venue_id")).then_some(order_a),
             None,
             None,
+            None,
         );
 
         let result = client.generate_order_status_report(&command).await;
@@ -669,6 +670,7 @@ async fn targeted_report_bounded_fallback(#[case] mode: &str, #[case] error: &st
             direct.then(|| "order-a".into()),
             Some(Params::new([("max_pages".into(), 1.into())].into())),
             None,
+            None,
         );
 
         let result = client.generate_order_status_report(&command).await;
@@ -716,6 +718,7 @@ async fn targeted_report_rejects_conflicting_cache_before_http(
         Some(instrument.id),
         Some(client_order_id),
         Some(venue_id.into()),
+        None,
         None,
         None,
     );
@@ -767,6 +770,7 @@ async fn targeted_report_rejects_conflicting_cache_scope_before_http(
         venue_order_id,
         None,
         None,
+        None,
     );
     http::assert_no_connection(&listener, address, async {
         let e = client
@@ -801,6 +805,7 @@ async fn targeted_report_propagates_transport_failure() {
             Some(instrument.id),
             None,
             Some("order-a".into()),
+            None,
             None,
             None,
         );
@@ -844,6 +849,7 @@ fn set_cached_report_venue(
         UnixNanos::from(2),
         UnixNanos::from(3),
         false,
+        None,
     );
     order.apply(OrderEventAny::Accepted(accepted)).unwrap();
 }
@@ -1060,6 +1066,7 @@ async fn aggregate_reports_omit_unfilled_external_orders(
                     None,
                     None,
                     None,
+                    None,
                 ))
                 .await
                 .unwrap()
@@ -1183,6 +1190,7 @@ async fn aggregate_reports_reject_unproven_external_omissions(
                 None,
                 None,
                 None,
+                None,
             ))
             .await
             .unwrap_err();
@@ -1252,6 +1260,7 @@ async fn aggregate_reports_keep_authority_without_cache_bindings(
                     UnixNanos::from(2),
                     UnixNanos::from(3),
                     false,
+                    None,
                 )))
                 .unwrap();
             order
@@ -1266,6 +1275,7 @@ async fn aggregate_reports_keep_authority_without_cache_bindings(
                     false,
                     Some(venue_order_id),
                     Some(client.account_id()),
+                    None,
                     None,
                 )))
                 .unwrap();
@@ -1293,6 +1303,7 @@ async fn aggregate_reports_keep_authority_without_cache_bindings(
                 UnixNanos::from(6),
                 None,
                 None,
+                None,
             );
 
             let error = client.query_order(query).unwrap_err();
@@ -1314,6 +1325,7 @@ async fn aggregate_reports_keep_authority_without_cache_bindings(
             UUID4::new(),
             UnixNanos::from(7),
             false,
+            None,
             None,
             None,
             None,
@@ -1383,6 +1395,7 @@ async fn external_omissions_check_archived_fills_outside_report_window(#[case] m
                     None,
                     None,
                     None,
+                    None,
                 ))
                 .await
                 .unwrap_err()
@@ -1441,6 +1454,7 @@ async fn external_omissions_require_complete_fill_evidence(
                     UUID4::new(),
                     UnixNanos::from(1),
                     true,
+                    None,
                     None,
                     None,
                     None,
@@ -1515,7 +1529,8 @@ async fn mass_report_rejects_changes_after_its_fixed_fill_window(#[case] kind: &
 #[tokio::test]
 async fn bulk_order_filters_keep_open_orders_without_history_bounds() {
     tokio::time::timeout(Duration::from_secs(5), async {
-        let f = report_fixtures();
+        let mut f = report_fixtures();
+        f["orders"]["orders"][0]["subaccount_number"] = 7.into();
         let canceled_at = jiff::Timestamp::now();
         let start = nautilus_core::datetime::try_datetime_to_unix_nanos(canceled_at).unwrap();
         let mut open_orders = f["orders"].clone();
@@ -1528,7 +1543,7 @@ async fn bulk_order_filters_keep_open_orders_without_history_bounds() {
         open_orders["orders"].as_array_mut().unwrap().push(canceled);
 
         let (listener, address) = http::bind_peer(0).await;
-        let (client, instrument, _) = report_client(address, true, true);
+        let (client, instrument, _) = report_client_with_subaccount(address, true, true, 7);
         let ticker = format!("ticker={}", instrument.id.symbol);
 
         let peer = tokio::spawn(async move {
@@ -1540,7 +1555,7 @@ async fn bulk_order_filters_keep_open_orders_without_history_bounds() {
             let query: Vec<_> = query.split('&').collect();
             assert!(query.contains(&"status=resting"), "{target}");
             assert!(query.contains(&"exchange_index=3"), "{target}");
-            assert!(query.contains(&"subaccount=0"), "{target}");
+            assert!(query.contains(&"subaccount=7"), "{target}");
             assert!(query.contains(&ticker.as_str()), "{target}");
             assert!(!target.contains("min_ts="), "{target}");
 
@@ -1563,6 +1578,7 @@ async fn bulk_order_filters_keep_open_orders_without_history_bounds() {
                 None,
                 None,
                 None,
+                None,
             ))
             .await
             .unwrap();
@@ -1581,6 +1597,7 @@ async fn bulk_order_filters_keep_open_orders_without_history_bounds() {
                 None,
                 None,
                 None,
+                None,
             ))
             .await
             .unwrap();
@@ -1593,6 +1610,7 @@ async fn bulk_order_filters_keep_open_orders_without_history_bounds() {
                 None,
                 None,
                 Some(UnixNanos::from(2)),
+                None,
                 None,
                 None,
             ))
@@ -1628,6 +1646,7 @@ async fn fill_command_filters_and_exact_fee_survive_http_boundary() {
             UnixNanos::from(1),
             Some(instrument.id),
             Some(VenueOrderId::from("order-a")),
+            None,
             None,
             None,
             None,
@@ -1676,6 +1695,7 @@ async fn position_filters_do_not_claim_omissions_are_flat() {
             UUID4::new(),
             UnixNanos::from(1),
             Some(instrument.id),
+            None,
             None,
             None,
             None,
@@ -1782,6 +1802,7 @@ async fn unloaded_report_definitions_resolve_or_fail_closed(#[case] mode: &'stat
             None,
             None,
             None,
+            None,
         );
 
         let result = client.generate_fill_reports(command).await;
@@ -1838,6 +1859,7 @@ async fn malformed_report_economics_fail_the_request(#[case] kind: &str) {
                 None,
                 None,
                 None,
+                None,
             );
 
             assert!(client.generate_fill_reports(command).await.is_err());
@@ -1846,6 +1868,7 @@ async fn malformed_report_economics_fail_the_request(#[case] kind: &str) {
                 UUID4::new(),
                 UnixNanos::from(1),
                 Some(instrument.id),
+                None,
                 None,
                 None,
                 None,
@@ -2055,6 +2078,7 @@ async fn current_positions_accept_event_only_pages_without_reading_history() {
             None,
             None,
             None,
+            None,
         );
 
         let reports = client
@@ -2135,6 +2159,7 @@ async fn fill_filters_precede_definition_loading_and_cached_identity_is_retained
             end,
             None,
             None,
+            None,
         );
 
         let reports = client.generate_fill_reports(command).await.unwrap();
@@ -2192,6 +2217,7 @@ async fn closed_order_reports_apply_both_time_bounds() {
                 Some(instrument.id),
                 start,
                 end,
+                None,
                 None,
                 None,
             );
@@ -2283,6 +2309,7 @@ async fn supplied_fill_client_identity_must_agree_with_retained_evidence(#[case]
                 UnixNanos::from(2),
                 UnixNanos::from(3),
                 false,
+                None,
             )))
             .unwrap();
         cache
@@ -2298,6 +2325,7 @@ async fn supplied_fill_client_identity_must_agree_with_retained_evidence(#[case]
             UUID4::new(),
             UnixNanos::from(1),
             Some(instrument.id),
+            None,
             None,
             None,
             None,
@@ -2384,6 +2412,7 @@ async fn standalone_fills_enforce_coverage_only_for_the_requested_window(#[case]
             None,
             None,
             end,
+            None,
             None,
             None,
         );
@@ -2474,6 +2503,15 @@ fn report_client(
     known: bool,
     cached_definition: bool,
 ) -> (KalshiExecutionClient, BinaryOption, Rc<RefCell<Cache>>) {
+    report_client_with_subaccount(address, known, cached_definition, 0)
+}
+
+fn report_client_with_subaccount(
+    address: std::net::SocketAddr,
+    known: bool,
+    cached_definition: bool,
+    subaccount: u32,
+) -> (KalshiExecutionClient, BinaryOption, Rc<RefCell<Cache>>) {
     let instrument = report_instrument();
     let cache = Rc::new(RefCell::new(Cache::default()));
     if cached_definition {
@@ -2502,6 +2540,7 @@ fn report_client(
         private_key: Some(keys::ed25519_pkcs8().into()),
         base_url_http: Some(format!("http://{address}/custom/v3").into()),
         http_timeout_secs: 1,
+        subaccount,
         exchange_index: 3,
         ..Default::default()
     };

@@ -24,7 +24,6 @@ use std::{
 
 use ahash::{AHashMap, AHashSet};
 use anyhow::Context;
-use jiff::Timestamp;
 use nautilus_common::{
     cache::InstrumentLookupError,
     clients::{DataClient, execute_bar_subscriptions, execute_instrument_subscriptions},
@@ -60,7 +59,7 @@ use nautilus_live::{
 };
 use nautilus_model::{
     data::{Bar, BarType, BookOrder, CustomData, Data, DataType, FundingRateUpdate, TradeTick},
-    enums::{BarAggregation, BookType, OrderSide},
+    enums::{BookType, OrderSide},
     identifiers::{ClientId, InstrumentId, Venue},
     instruments::{Instrument, InstrumentAny},
     orderbook::OrderBook,
@@ -76,13 +75,13 @@ use crate::{
     common::{
         consts::HYPERLIQUID_VENUE,
         credential::{Secrets, credential_env_vars},
-        parse::{bar_type_to_interval, millis_to_nanos},
+        parse::{bar_type_to_interval, history_bounds_to_nanos, millis_to_nanos},
         status::InstrumentStatusState,
     },
     config::{HyperliquidBookFeed, HyperliquidDataClientConfig},
     data_types::register_hyperliquid_custom_data,
     http::{
-        client::{HyperliquidHttpClient, InstrumentFilters},
+        client::{HyperliquidHttpClient, InstrumentFilters, retain_latest_funding_rates},
         models::{HyperliquidCandle, HyperliquidFundingHistoryEntry, HyperliquidL2Book},
         parse::parse_recent_trade,
     },
@@ -90,6 +89,7 @@ use crate::{
         DATA_STREAMS_ENDPOINT,
         book::{BookStreamOptions, BookStreamUse},
         client::HyperliquidWebSocketClient,
+        handler::all_mids_data_type,
         messages::NautilusWsMessage,
     },
 };
@@ -175,8 +175,9 @@ impl HyperliquidDataClient {
             config.transport_backend,
             proxy_url,
             config.book_feed,
-        );
-        let ws_client = ws_client.with_socket_control(SocketControl::new(
+        )
+        .with_connect_timeout(config.ws_timeout_secs)
+        .with_socket_control(SocketControl::new(
             client_id,
             Some(*HYPERLIQUID_VENUE),
             DATA_STREAMS_ENDPOINT,
@@ -267,24 +268,43 @@ impl HyperliquidDataClient {
         request_id: UUID4,
         request: impl std::future::Future<Output = anyhow::Result<DataResponse>> + Send + 'static,
     ) -> anyhow::Result<()> {
-        let tasks = self.pending_tasks.spawner()?;
-        let cancelled = tasks.cancellation_token();
-        let sender = self.data_sender.clone();
-
-        tasks.spawn(async move {
-            let result = tokio::select! {
+        self.spawn_request_task(description, request_id, move |cancelled| async move {
+            tokio::select! {
                 biased;
                 () = cancelled.cancelled() => Err(anyhow::anyhow!("Hyperliquid {description} cancelled")),
                 result = request => result,
-            };
+            }
+        })
+    }
 
-            let event = match result {
+    fn spawn_request_task<F>(
+        &self,
+        description: &'static str,
+        request_id: UUID4,
+        request: impl FnOnce(CancellationToken) -> F,
+    ) -> anyhow::Result<()>
+    where
+        F: std::future::Future<Output = anyhow::Result<DataResponse>> + Send + 'static,
+    {
+        let tasks = self.pending_tasks.spawner()?;
+        let request = request(tasks.cancellation_token());
+        let sender = self.data_sender.clone();
+
+        tasks.spawn(async move {
+            let event = match request.await {
                 Ok(response) => DataEvent::Response(response),
-                Err(e) => DataEvent::RequestFailed(DataRequestFailed {
-                    request_id,
-                    reason: format!("{e:#}"),
-                    response: None,
-                }),
+                Err(e) => {
+                    let (reason, response) = match e.downcast::<PartialResponse>() {
+                        Ok(partial) => (partial.reason, Some(partial.response)),
+                        Err(e) => (format!("{e:#}"), None),
+                    };
+
+                    DataEvent::RequestFailed(DataRequestFailed {
+                        request_id,
+                        reason,
+                        response,
+                    })
+                }
             };
 
             if let Err(e) = sender.send(event) {
@@ -557,6 +577,33 @@ impl HyperliquidDataClient {
         );
 
         Ok(Some(user.to_string()))
+    }
+
+    fn custom_dex(data_type: &DataType) -> anyhow::Result<Option<String>> {
+        let dex = data_type
+            .metadata()
+            .and_then(|m| m.get("dex"))
+            .map(|v| v.as_str().context("metadata['dex'] must be a string"))
+            .transpose()?;
+
+        if let Some(dex) = dex {
+            anyhow::ensure!(
+                !dex.is_empty(),
+                "metadata['dex'] must not be empty, omit it for the default feed",
+            );
+            anyhow::ensure!(
+                dex == dex.trim(),
+                "metadata['dex'] must not contain surrounding whitespace",
+            );
+        }
+
+        // Updates reach only an equal data type, so any other key or an identifier gets none
+        anyhow::ensure!(
+            *data_type == all_mids_data_type(dex),
+            "HyperliquidAllMids supports only metadata['dex'] and no identifier",
+        );
+
+        Ok(dex.map(ToString::to_string))
     }
 
     async fn bootstrap_instruments(&self) -> anyhow::Result<Vec<InstrumentAny>> {
@@ -838,6 +885,20 @@ impl HyperliquidDataClient {
                                 }
                                 NautilusWsMessage::Reconnected => {
                                     log::info!("WebSocket reconnected");
+                                    book_sync.retain(|instrument_id| {
+                                        !ws_client.is_skipped_expired_book(instrument_id)
+                                    });
+                                    stream_health.lock().retain(|channel, instrument_id| {
+                                        match channel {
+                                            MarketDataChannel::Deltas
+                                            | MarketDataChannel::Depth => {
+                                                !ws_client.is_skipped_expired_book(&instrument_id)
+                                            }
+                                            MarketDataChannel::Quote => {
+                                                !ws_client.is_skipped_expired_quote(&instrument_id)
+                                            }
+                                        }
+                                    });
                                     book::recovery::reset_on_reconnect(
                                         &book_sync,
                                         &ws_client,
@@ -1027,15 +1088,7 @@ impl DataClient for HyperliquidDataClient {
 
         if data_type == "HyperliquidAllMids" {
             let ws = self.ws_client.clone();
-            let dex = cmd
-                .data_type
-                .metadata()
-                .as_ref()
-                .and_then(|m| m.get("dex"))
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(ToString::to_string);
+            let dex = Self::custom_dex(&cmd.data_type)?;
 
             log::debug!("Subscribing to all mids (dex: {:?})", dex.as_deref());
 
@@ -1115,15 +1168,7 @@ impl DataClient for HyperliquidDataClient {
 
         if data_type == "HyperliquidAllMids" {
             let ws = self.ws_client.clone();
-            let dex = cmd
-                .data_type
-                .metadata()
-                .as_ref()
-                .and_then(|m| m.get("dex"))
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(ToString::to_string);
+            let dex = Self::custom_dex(&cmd.data_type)?;
 
             log::debug!("Unsubscribing from all mids (dex: {:?})", dex.as_deref());
 
@@ -1516,6 +1561,8 @@ impl DataClient for HyperliquidDataClient {
 
     fn unsubscribe_bars(&mut self, unsubscription: &UnsubscribeBars) -> anyhow::Result<()> {
         execute_bar_subscriptions(&unsubscription.bar_types, |bar_type| {
+            bar_type_to_interval(&bar_type)?;
+
             let ws = self.ws_client.clone();
             self.spawn_task("unsubscribe_bars", async move {
                 ws.unsubscribe_bars(bar_type).await
@@ -1638,17 +1685,28 @@ impl DataClient for HyperliquidDataClient {
         let http = self.http_client.clone();
         let start = request.start;
         let end = request.end;
-        let limit = request.limit.map(|n| n.get() as u32);
+        let limit = request.limit.map(|n| n.get());
         let request_id = request.request_id;
         let client_id = request.client_id.unwrap_or(self.client_id);
         let params = request.params;
         let clock = self.clock;
-        let start_nanos = datetime_to_unix_nanos(start);
-        let end_nanos = datetime_to_unix_nanos(end);
         let instruments = Arc::clone(&self.instruments);
-
         self.spawn_request("bar request", request_id, async move {
-            let bars = request_bars_from_http(http, bar_type, start, end, limit, instruments)
+            let instrument = instruments
+                .get_cloned(&bar_type.instrument_id())
+                .context("instrument not found in cache")
+                .context("bar request failed")?;
+            let interval = bar_type_to_interval(&bar_type).context("bar request failed")?;
+            let (start_nanos, end_nanos) = history_bounds_to_nanos(start, end)?;
+            let bars = http
+                .collect_bars(
+                    &instrument,
+                    bar_type,
+                    interval,
+                    start_nanos,
+                    end_nanos,
+                    limit,
+                )
                 .await
                 .context("bar request failed")?;
 
@@ -1683,27 +1741,13 @@ impl DataClient for HyperliquidDataClient {
         let params = request.params;
         let clock = self.clock;
         let limit = request.limit.map(|n| n.get());
-        let start_nanos = datetime_to_unix_nanos(request.start);
-        let end_nanos = datetime_to_unix_nanos(request.end);
 
         self.spawn_request("trade request", request_id, async move {
-            // `recentTrades` depends on the Hyperliquid indexer; nodes without it
-            // return HTTP 422. Treat that as "no coverage" and serve an empty
-            // response so the awaiting caller still completes.
-            let raw_trades = match http.info_recent_trades(&coin).await {
-                Ok(trades) => trades,
-                Err(e) if e.is_unprocessable_entity() => {
-                    log::warn!(
-                        "Recent trades endpoint unavailable for {instrument_id} \
-                         (requires the Hyperliquid indexer); sending empty response"
-                    );
-                    Vec::new()
-                }
-                Err(e) => {
-                    return Err(anyhow::Error::new(e))
-                        .with_context(|| format!("trades request failed for {instrument_id}"));
-                }
-            };
+            let (start_nanos, end_nanos) = history_bounds_to_nanos(request.start, request.end)?;
+            let raw_trades = http
+                .info_recent_trades(&coin)
+                .await
+                .with_context(|| format!("trades request failed for {instrument_id}"))?;
 
             let mut trades: Vec<TradeTick> = Vec::with_capacity(raw_trades.len());
             for raw in &raw_trades {
@@ -1733,15 +1777,16 @@ impl DataClient for HyperliquidDataClient {
 
     fn request_data(&self, request: RequestCustomData) -> anyhow::Result<()> {
         if request.data_type.type_name() != "HyperliquidPublicTrade" {
-            log::warn!(
-                "Unsupported custom data request: {}",
+            anyhow::bail!(
+                "Unsupported Hyperliquid custom data request: {}",
                 request.data_type.type_name()
             );
-            return Ok(());
         }
 
         let instrument_id = Self::custom_instrument_id(&request.data_type)?
             .context("HyperliquidPublicTrade requests require metadata['instrument_id']")?;
+        let instruments = Arc::clone(&self.instruments);
+
         let data_type = DataType::new(
             request.data_type.type_name(),
             request.data_type.metadata().cloned(),
@@ -1755,15 +1800,16 @@ impl DataClient for HyperliquidDataClient {
         let limit = request.limit.map(|limit| limit.get());
         let start = request.start;
         let end = request.end;
-        let start_nanos = datetime_to_unix_nanos(start);
-        let end_nanos = datetime_to_unix_nanos(end);
         let venue = self.venue();
 
         self.spawn_request("public trade request", request_id, async move {
+            let instrument = instruments
+                .get_cloned(&instrument_id)
+                .ok_or_else(|| InstrumentLookupError::not_found(instrument_id))?;
+            let (start_nanos, end_nanos) = history_bounds_to_nanos(start, end)?;
             let trades = http
-                .request_public_trades(instrument_id, start, end, limit)
+                .collect_public_trades(&instrument, start_nanos, end_nanos, limit)
                 .await
-                .map_err(anyhow::Error::new)
                 .with_context(|| format!("public trades request failed for {instrument_id}"))?;
             let data: Vec<CustomData> = trades
                 .into_iter()
@@ -1804,33 +1850,55 @@ impl DataClient for HyperliquidDataClient {
         let request_id = request.request_id;
         let params = request.params;
         let clock = self.clock;
-        let limit = request.limit.map(|n| n.get());
-        let start_dt = request.start;
-        let end_dt = request.end;
-        let start_nanos = datetime_to_unix_nanos(start_dt);
-        let end_nanos = datetime_to_unix_nanos(end_dt);
 
-        self.spawn_request("funding rate request", request_id, async move {
-            let funding_rates = http
-                .request_funding_rates(&instrument, start_dt, end_dt, limit)
-                .await
-                .with_context(|| format!("funding rates request failed for {instrument_id}"))?;
+        let description = "funding rate request";
+        self.spawn_request_task(description, request_id, move |cancelled| async move {
+            let mut bounds = (None, None);
+            let mut funding_rates = Vec::new();
+            let result = tokio::select! {
+                biased;
+                () = cancelled.cancelled() => Err(anyhow::anyhow!("Hyperliquid {description} cancelled")),
+                result = async {
+                    bounds = history_bounds_to_nanos(request.start, request.end)?;
+                    let (start_nanos, end_nanos) = bounds;
+                    http.collect_funding_rates(
+                        &instrument, start_nanos, end_nanos, request.limit, &mut funding_rates,
+                    )
+                    .await
+                    .with_context(|| format!("funding rates request failed for {instrument_id}"))
+                } => result,
+            };
+            let (start_nanos, end_nanos) = bounds;
+            retain_latest_funding_rates(&mut funding_rates, start_nanos, request.limit);
 
-            log::debug!(
-                "Fetched {} funding rates for {instrument_id}",
-                funding_rates.len(),
-            );
+            let response = |funding_rates| {
+                DataResponse::FundingRates(FundingRatesResponse::new(
+                    request_id,
+                    client_id,
+                    instrument_id,
+                    funding_rates,
+                    start_nanos,
+                    end_nanos,
+                    clock.get_time_ns(),
+                    params,
+                ))
+            };
 
-            Ok(DataResponse::FundingRates(FundingRatesResponse::new(
-                request_id,
-                client_id,
-                instrument_id,
-                funding_rates,
-                start_nanos,
-                end_nanos,
-                clock.get_time_ns(),
-                params,
-            )))
+            match result {
+                Ok(()) => {
+                    log::debug!(
+                        "Fetched {} funding rates for {instrument_id}",
+                        funding_rates.len(),
+                    );
+                    Ok(response(funding_rates))
+                }
+                Err(e) if !funding_rates.is_empty() => Err(PartialResponse {
+                    reason: format!("{e:#}"),
+                    response: response(funding_rates),
+                }
+                .into()),
+                Err(e) => Err(e),
+            }
         })
     }
 
@@ -1879,6 +1947,13 @@ impl DataClient for HyperliquidDataClient {
             )))
         })
     }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{reason}")]
+struct PartialResponse {
+    reason: String,
+    response: DataResponse,
 }
 
 /// Applies fetched instruments to the client caches and both transports.
@@ -2273,6 +2348,11 @@ impl MarketDataStreamHealthMonitor {
         self.streams.clear();
     }
 
+    fn retain(&mut self, mut keep: impl FnMut(MarketDataChannel, InstrumentId) -> bool) {
+        self.streams
+            .retain(|(channel, instrument_id), _| keep(*channel, *instrument_id));
+    }
+
     fn record_receive(
         &mut self,
         channel: MarketDataChannel,
@@ -2553,8 +2633,8 @@ fn filter_recent_trades(
         && end < floor
     {
         log::warn!(
-            "Recent trades for {instrument_id} are entirely older than the requested window; \
-             snapshot only covers back to {}",
+            "Requested window for {instrument_id} ends before the recent trades snapshot, \
+             which starts at {}",
             unix_nanos_to_iso8601(floor),
         );
         return Vec::new();
@@ -2719,76 +2799,6 @@ pub(crate) fn candle_to_bar(
     Ok(Bar::new(
         bar_type, open, high, low, close, volume, ts_event, ts_init,
     ))
-}
-
-/// Request bars from HTTP API.
-async fn request_bars_from_http(
-    http_client: HyperliquidHttpClient,
-    bar_type: BarType,
-    start: Option<Timestamp>,
-    end: Option<Timestamp>,
-    limit: Option<u32>,
-    instruments: Arc<AtomicMap<InstrumentId, InstrumentAny>>,
-) -> anyhow::Result<Vec<Bar>> {
-    // Get instrument details for precision
-    let instrument_id = bar_type.instrument_id();
-    let instrument = instruments
-        .load()
-        .get(&instrument_id)
-        .cloned()
-        .context("instrument not found in cache")?;
-
-    let price_precision = instrument.price_precision();
-    let size_precision = instrument.size_precision();
-    let raw_symbol = instrument.raw_symbol();
-    let coin = raw_symbol.as_str();
-
-    let interval = bar_type_to_interval(&bar_type)?;
-
-    // Hyperliquid uses millisecond timestamps
-    let now = Timestamp::now();
-    let end_time = end.unwrap_or(now).as_millisecond() as u64;
-    let start_time = if let Some(start) = start {
-        start.as_millisecond() as u64
-    } else {
-        // Default to 1000 bars before end_time
-        let spec = bar_type.spec();
-        let step_ms = match spec.aggregation {
-            BarAggregation::Minute => spec.step.get() as u64 * 60_000,
-            BarAggregation::Hour => spec.step.get() as u64 * 3_600_000,
-            BarAggregation::Day => spec.step.get() as u64 * 86_400_000,
-            _ => 60_000,
-        };
-        end_time.saturating_sub(1000 * step_ms)
-    };
-
-    let candles = http_client
-        .info_candle_snapshot(coin, interval, start_time, end_time)
-        .await
-        .context("failed to fetch candle snapshot from Hyperliquid")?;
-
-    let now_ms = now.as_millisecond() as u64;
-    let mut bars: Vec<Bar> = candles
-        .iter()
-        .filter(|candle| candle.end_timestamp < now_ms)
-        .filter_map(|candle| {
-            candle_to_bar(candle, bar_type, price_precision, size_precision)
-                .map_err(|e| {
-                    log::warn!("Failed to convert candle to bar: {e}");
-                    e
-                })
-                .ok()
-        })
-        .collect();
-
-    if let Some(limit) = limit
-        && bars.len() > limit as usize
-    {
-        bars = bars.into_iter().take(limit as usize).collect();
-    }
-
-    log::debug!("Fetched {} bars for {}", bars.len(), bar_type);
-    Ok(bars)
 }
 
 #[cfg(test)]
@@ -3207,6 +3217,52 @@ mod tests {
                 ("deltas", shared, StaleStreamAction::Recover),
                 ("depth", shared, StaleStreamAction::Recover),
                 ("depth", depth_only, StaleStreamAction::Reconnect),
+            ],
+        );
+    }
+
+    #[rstest]
+    fn test_stream_health_recovery_hands_compact_depth_only_to_book_recovery() {
+        let warning_cooldown = Duration::from_secs(60);
+        let recovery_cooldown = Duration::from_secs(30);
+        let mut monitor =
+            MarketDataStreamHealthMonitor::new(Duration::from_secs(5), warning_cooldown)
+                .with_recovery(recovery_cooldown, 1);
+        monitor.compact_books = true;
+        let instrument_id = btc_perp_id();
+        let start = Instant::now();
+
+        monitor.subscribe(MarketDataChannel::Depth, instrument_id, start);
+
+        let events = [
+            check_at(&mut monitor, start, 35),
+            check_at(&mut monitor, start, 36),
+            check_at(&mut monitor, start, 65),
+            check_at(&mut monitor, start, 66),
+            check_at(&mut monitor, start, 96),
+        ];
+
+        let expected = |secs, stale_count, action, cooldown| {
+            vec![MarketDataStaleEvent {
+                channel: MarketDataChannel::Depth,
+                instrument_id,
+                receive_age: Duration::from_secs(secs),
+                venue_age: None,
+                stale_count,
+                action,
+                cooldown,
+                quote_is_fresh: false,
+            }]
+        };
+
+        assert_eq!(
+            events,
+            [
+                expected(35, 1, StaleStreamAction::Warn, warning_cooldown),
+                expected(36, 2, StaleStreamAction::Recover, recovery_cooldown),
+                Vec::new(),
+                expected(66, 4, StaleStreamAction::Recover, recovery_cooldown),
+                expected(96, 5, StaleStreamAction::Recover, recovery_cooldown),
             ],
         );
     }

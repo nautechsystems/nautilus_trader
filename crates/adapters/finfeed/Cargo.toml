@@ -52,7 +52,7 @@ nautilus-common = { workspace = true, features = ["live"] }
 nautilus-core = { workspace = true }
 nautilus-live = { workspace = true }
 nautilus-model = { workspace = true }
-nautilus-network = { workspace = true }
+nautilus-network = { workspace = true, features = ["transport-sockudo"] }
 nautilus-system = { workspace = true, optional = true }
 
 anyhow = { workspace = true }
@@ -72,12 +72,11 @@ tokio-util = { workspace = true }
 url = { workspace = true }
 ustr = { workspace = true }
 
-
 pyo3 = { workspace = true, optional = true }
 pyo3-async-runtimes = { workspace = true, optional = true }
 pyo3-stub-gen = { workspace = true, optional = true }
 
-[target.'cfg(madsim)'.dependencies]
+[target."cfg(madsim)".dependencies]
 madsim = { workspace = true, optional = true }
 
 [dev-dependencies]
@@ -85,8 +84,10 @@ nautilus-live = { workspace = true, features = ["node", "test-support"] }
 nautilus-testkit = { workspace = true, features = ["testers"] }
 
 criterion = { workspace = true }
+futures-util = { workspace = true }
 rstest = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
+tokio-tungstenite = { workspace = true }
 
 [[bench]]
 name = "data"

@@ -13,7 +13,10 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
+use std::{ops::Range, sync::Arc};
+
 use nautilus_common::msgbus::ShareableMessageHandler;
+use nautilus_model::data::BatchView;
 
 use super::*;
 
@@ -792,6 +795,50 @@ fn test_time_range_pipeline_issues_one_child_at_a_time(
         recorded[1].end.map(|dt| dt.as_nanosecond()),
         Some(5_000_000_000)
     );
+}
+
+#[rstest]
+#[case::not_an_array(json!("invalid"), "`durations_seconds` request parameter must be an array")]
+#[case::not_a_number(json!(["invalid"]), "`durations_seconds` request parameter must contain numbers or null")]
+#[case::negative(json!([-1]), "`durations_seconds` request parameter must contain non-negative finite values")]
+#[case::zero(json!([0]), "`durations_seconds` request parameter must contain values of at least one nanosecond")]
+#[case::sub_nanosecond(json!([0.0000000001]), "`durations_seconds` request parameter must contain values of at least one nanosecond")]
+#[case::overflow(json!([1.0e20]), "`durations_seconds` value is too large")]
+fn test_time_range_request_rejects_invalid_durations(
+    #[from(stub_msgbus)] _stub_msgbus: Rc<RefCell<MessageBus>>,
+    data_engine: Rc<RefCell<DataEngine>>,
+    #[case] durations: Value,
+    #[case] expected: &str,
+) {
+    let expected = if let Some(row) = durations.get(0) {
+        format!("{expected}, was {row}")
+    } else {
+        expected.to_owned()
+    };
+
+    let params = params_from_json(json!({
+        "time_range_generator": "",
+        "durations_seconds": durations,
+    }));
+
+    let request = RequestQuotes::new(
+        InstrumentId::from("AUD/USD.SIM"),
+        None,
+        None,
+        None,
+        None,
+        UUID4::new(),
+        UnixNanos::default(),
+        Some(params),
+    );
+
+    let mut engine = data_engine.borrow_mut();
+    let error = engine
+        .execute_request(RequestCommand::Quotes(request))
+        .unwrap_err();
+
+    assert_eq!(error.to_string(), expected);
+    assert_eq!(engine.time_range_pipeline_count(), 0);
 }
 
 #[rstest]
@@ -3208,10 +3255,13 @@ fn test_request_join_mixed_instrument_book_deltas_cleans_up_join_staging(
 }
 
 #[rstest]
+#[case::direct(false)]
+#[case::after_empty_leg(true)]
 fn test_request_join_mixed_variants_cleans_up_join_staging(
     audusd_sim: CurrencyPair,
     stub_msgbus: Rc<RefCell<MessageBus>>,
     client_id: ClientId,
+    #[case] include_empty_leg: bool,
 ) {
     let _ = stub_msgbus;
     let instrument_id = audusd_sim.id;
@@ -3223,15 +3273,13 @@ fn test_request_join_mixed_variants_cleans_up_join_staging(
     let leg_b = UUID4::new();
     let join_id = UUID4::new();
 
-    let join = RequestJoin::new(
-        vec![leg_a, leg_b],
-        None,
-        None,
-        join_id,
-        UnixNanos::default(),
-        None,
-        None,
-    );
+    let empty_leg = UUID4::new();
+    let mut legs = vec![leg_a, leg_b];
+    if include_empty_leg {
+        legs.insert(1, empty_leg);
+    }
+
+    let join = RequestJoin::new(legs, None, None, join_id, UnixNanos::default(), None, None);
     data_engine
         .execute_request(RequestCommand::Join(join))
         .unwrap();
@@ -3249,6 +3297,17 @@ fn test_request_join_mixed_variants_cleans_up_join_staging(
         None,
         None,
     ));
+
+    if include_empty_leg {
+        data_engine.response(leg_quotes_response(
+            empty_leg,
+            instrument_id,
+            client_id,
+            Vec::new(),
+            None,
+            None,
+        ));
+    }
 
     let make_trade = |ts: u64| {
         TradeTick::new(
@@ -3295,22 +3354,24 @@ fn test_request_join_mixed_variants_cleans_up_join_staging(
 }
 
 #[rstest]
-fn test_pipeline_one_empty_leg_still_emits_parent(
+#[case::sorted([1_000, 2_000], false, 1..3)]
+#[case::unsorted([2_000, 1_000], false, 0..2)]
+#[case::two_nonempty_legs([2_000, 1_000], true, 0..4)]
+fn test_quote_pipeline_merges_visible_rows_in_stable_leg_order(
     audusd_sim: CurrencyPair,
-    stub_msgbus: Rc<RefCell<MessageBus>>,
+    #[from(stub_msgbus)] _stub_msgbus: Rc<RefCell<MessageBus>>,
+    data_engine: Rc<RefCell<DataEngine>>,
     client_id: ClientId,
+    #[case] timestamps: [u64; 2],
+    #[case] two_nonempty_legs: bool,
+    #[case] expected_range: Range<usize>,
 ) {
-    let _ = stub_msgbus;
     let instrument_id = audusd_sim.id;
-    let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
-    let cache: Rc<RefCell<Cache>> = Rc::new(RefCell::new(Cache::default()));
-    let mut data_engine = DataEngine::new(clock, cache, None);
-
+    let mut engine = data_engine.borrow_mut();
     let parent_id = UUID4::new();
-    let leg_a = UUID4::new();
-    let leg_b = UUID4::new();
+    let legs = [UUID4::new(), UUID4::new(), UUID4::new()];
 
-    let parent_request = RequestCommand::Quotes(RequestQuotes::new(
+    let request = RequestQuotes::new(
         instrument_id,
         None,
         None,
@@ -3319,43 +3380,104 @@ fn test_pipeline_one_empty_leg_still_emits_parent(
         parent_id,
         UnixNanos::default(),
         None,
-    ));
-    data_engine.new_request_pipeline(parent_request, 2);
-    data_engine.register_request_pipeline_leg(leg_a, parent_id);
-    data_engine.register_request_pipeline_leg(leg_b, parent_id);
+    );
 
-    let (parent_handler, parent_saver) =
-        get_response_saving_handler::<QuotesResponse>(Some(Ustr::from("empty-leg-parent")));
-    msgbus::register_response_handler(&parent_id, parent_handler);
+    engine.new_request_pipeline(RequestCommand::Quotes(request), legs.len());
 
-    data_engine.response(leg_quotes_response(
-        leg_a,
-        instrument_id,
-        client_id,
+    for leg in legs {
+        engine.register_request_pipeline_leg(leg, parent_id);
+    }
+
+    let (handler, saver) = get_response_saving_handler::<QuotesResponse>(None);
+    msgbus::register_response_handler(&parent_id, handler);
+
+    let primary = |ts| pipeline_quote(instrument_id, ts);
+
+    let secondary = |ts| QuoteTick {
+        bid_price: Price::from("0.99990"),
+        ..pipeline_quote(instrument_id, ts)
+    };
+
+    let first = Arc::new(vec![
+        primary(2_750),
+        primary(timestamps[0]),
+        primary(timestamps[1]),
+        primary(2_500),
+    ]);
+
+    let second = Arc::new(vec![
+        secondary(500),
+        secondary(1_000),
+        secondary(2_000),
+        secondary(2_500),
+    ]);
+
+    let first_view = BatchView::new(Arc::clone(&first), 1..3);
+
+    let batches = if two_nonempty_legs {
+        [
+            first_view,
+            BatchView::new(Arc::clone(&second), 1..3),
+            Vec::new().into(),
+        ]
+    } else {
+        [
+            Vec::new().into(),
+            first_view,
+            BatchView::new(Arc::clone(&second), 1..1),
+        ]
+    };
+
+    for (id, data) in legs.into_iter().zip(batches) {
+        engine.response(DataResponse::Quotes(QuotesResponse::new(
+            id,
+            client_id,
+            instrument_id,
+            data,
+            None,
+            None,
+            UnixNanos::default(),
+            None,
+        )));
+    }
+
+    let expected = if two_nonempty_legs {
         vec![
-            pipeline_quote(instrument_id, 1_000),
-            pipeline_quote(instrument_id, 2_000),
-        ],
-        None,
-        None,
-    ));
-    data_engine.response(leg_quotes_response(
-        leg_b,
-        instrument_id,
-        client_id,
-        Vec::new(),
-        None,
-        None,
-    ));
+            primary(1_000),
+            secondary(1_000),
+            primary(2_000),
+            secondary(2_000),
+        ]
+    } else {
+        vec![primary(1_000), primary(2_000)]
+    };
 
-    let received = parent_saver.get_messages();
+    let received = saver.get_messages();
     assert_eq!(received.len(), 1);
-    let ts_inits: Vec<u64> = received[0]
-        .data
-        .iter()
-        .map(|q| q.ts_init.as_u64())
-        .collect();
-    assert_eq!(ts_inits, vec![1_000, 2_000]);
+    let response = &received[0];
+    assert_eq!(response.correlation_id, parent_id);
+    assert_eq!(response.data.as_ref(), expected.as_slice());
+    let shared = expected_range.start == 1;
+    assert_eq!(response.data.range(), expected_range);
+    assert_eq!(Arc::ptr_eq(response.data.arc(), &first), shared);
+    assert_eq!(
+        first.as_slice(),
+        &[
+            primary(2_750),
+            primary(timestamps[0]),
+            primary(timestamps[1]),
+            primary(2_500)
+        ]
+    );
+    assert_eq!(
+        second.as_slice(),
+        &[
+            secondary(500),
+            secondary(1_000),
+            secondary(2_000),
+            secondary(2_500)
+        ]
+    );
 }
 
 #[rstest]

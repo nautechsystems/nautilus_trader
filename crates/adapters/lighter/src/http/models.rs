@@ -43,14 +43,14 @@ pub struct LighterResultCode {
 }
 
 #[derive(Debug, Deserialize)]
-pub(crate) struct LighterApiKeys {
+pub(super) struct LighterApiKeys {
     pub code: i32,
     pub message: Option<String>,
     pub api_keys: Vec<LighterApiKey>,
 }
 
 #[derive(Debug, Deserialize)]
-pub(crate) struct LighterApiKey {
+pub(super) struct LighterApiKey {
     pub account_index: i64,
     pub api_key_index: u8,
     pub key_type: Option<u8>,
@@ -276,7 +276,7 @@ impl LighterSendTxRequest {
         self
     }
 
-    pub(crate) fn form_fields(&self) -> Vec<(&'static str, String)> {
+    pub(super) fn form_fields(&self) -> Vec<(&'static str, String)> {
         let mut fields = vec![
             ("tx_type", self.tx_type.to_string()),
             ("tx_info", self.tx_info.clone()),
@@ -305,7 +305,7 @@ impl LighterSendTxBatchRequest {
         }
     }
 
-    pub(crate) fn form_fields(&self) -> Vec<(&'static str, String)> {
+    pub(super) fn form_fields(&self) -> Vec<(&'static str, String)> {
         vec![
             ("tx_types", self.tx_types.clone()),
             ("tx_infos", self.tx_infos.clone()),
@@ -459,7 +459,7 @@ pub struct LighterEvent {
 }
 
 impl LighterEvent {
-    pub(crate) fn active_taker_delay_ms(&self) -> Option<u64> {
+    pub(super) fn active_taker_delay_ms(&self) -> Option<u64> {
         parse_taker_delay_ms(&self.metadata)
     }
 }
@@ -1850,6 +1850,7 @@ mod tests {
         let mut payload: serde_json::Value = serde_json::from_str(HTTP_ORDER_BOOK_DETAILS).unwrap();
         let config = &mut payload["order_book_details"][0]["market_config"];
         config["rfq_enabled"] = serde_json::json!(rfq_enabled);
+
         match funding_fee_discounts_enabled {
             Some(enabled) => config["funding_fee_discounts_enabled"] = serde_json::json!(enabled),
             None => {

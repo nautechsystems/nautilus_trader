@@ -19,7 +19,7 @@ use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use nautilus_analysis::{Returns, analyzer::Statistic, statistic::PortfolioStatistic};
 use nautilus_common::{
-    cache::Cache,
+    cache::{Cache, CacheSnapshotRef},
     clock::{Clock, VirtualClock},
     msgbus::{self, MessageBus, MessagingSwitchboard, TypedHandler, switchboard},
     timer::TimeEventCallback,
@@ -6705,8 +6705,17 @@ fn test_closed_position_records_retained_commission_without_fills(
         next.ts_event = UnixNanos::from(8);
         next.commission = None;
         let reopened = Position::new(&instrument_audusd, next);
+        // The cache archives a cycle once, but an existing archive can hold it twice
+        let repeated = Cache::default()
+            .snapshot_position_encoded(&position)
+            .unwrap();
         let mut cache = portfolio.cache().borrow_mut();
-        cache.snapshot_position(&position).unwrap();
+        cache
+            .restore_snapshot_blob(
+                &format!("{}{position_id}/2", CacheSnapshotRef::POSITION_PREFIX),
+                repeated.blob,
+            )
+            .unwrap();
         cache
             .replace_position(&reopened, OmsType::Netting, false, true)
             .unwrap();
@@ -8942,21 +8951,33 @@ fn test_snapshot_retains_realized_pnl_after_instrument_purge(
 }
 
 #[rstest]
-fn test_realized_pnl_for_closed_cached_netting_position_counts_final_cycle_once(
+fn test_realized_pnl_for_closed_cached_position_counts_final_cycle_once(
     mut portfolio: Portfolio,
     instrument_audusd: InstrumentAny,
+    #[values(OmsType::Netting, OmsType::Hedging)] oms_type: OmsType,
 ) {
     let account_state = get_margin_account(None);
     portfolio.update_account(&account_state);
 
+    let position_id = PositionId::new("P-CLOSED-CACHED");
     add_closed_netting_position_with_snapshots(
         &portfolio,
         &instrument_audusd,
         AccountId::new("SIM-001"),
-        PositionId::new("P-CLOSED-CACHED-NETTING"),
+        position_id,
         &[Money::from("16.00 USD"), Money::from("6.00 USD")],
         Money::from("6.00 USD"),
     );
+    let position = portfolio
+        .cache()
+        .borrow()
+        .position_owned(&position_id)
+        .unwrap();
+    portfolio
+        .cache()
+        .borrow_mut()
+        .add_position(&position, oms_type)
+        .unwrap();
 
     let pnl = portfolio
         .realized_pnl(&instrument_audusd.id())
@@ -9303,19 +9324,30 @@ fn test_snapshotted_netting_cycle_voiding_all_fills_counts_retained_fees_once(
     portfolio.update_position(&PositionEvent::PositionClosed(get_closed_position(
         &position,
     )));
-    portfolio
+    let archived = portfolio
         .cache()
         .borrow_mut()
-        .snapshot_position(&position)
+        .snapshot_position_encoded(&position)
         .unwrap();
     assert_eq!(
         portfolio.realized_pnl(&instrument_audusd.id()),
         Some(Money::from("-4.00 USD"))
     );
 
-    for index in void_indices {
-        void_position_fill(&mut portfolio, &mut position, &fills[index]);
-    }
+    void_position_fill(&mut portfolio, &mut position, &fills[void_indices[0]]);
+    assert!(position.is_open());
+    assert_eq!(
+        portfolio.realized_pnl(&instrument_audusd.id()),
+        position.realized_pnl
+    );
+    void_position_fill(&mut portfolio, &mut position, &fills[void_indices[1]]);
+
+    // A restart restores the persisted frame that the first void superseded
+    portfolio
+        .cache()
+        .borrow_mut()
+        .restore_snapshot_blob(&archived.blob_ref, archived.blob)
+        .unwrap();
 
     assert!(position.is_closed());
     assert!(position.events.is_empty());

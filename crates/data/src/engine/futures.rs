@@ -13,18 +13,25 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
+use nautilus_common::{
+    clock::VirtualClock, messages::data::ensure_valid_quote_bar_params, timer::TimeEventHandler,
+};
+
 use super::{
     BAR_AGGREGATOR_PRIORITY, BarAggregatorSubscription, BarBarHandler, BarQuoteHandler,
     BarTradeHandler, BarType, BarsResponse, ClientId, Context, ContinuousFutureRequest,
     ContinuousFutureRequestState, ContinuousFutureSegment, ContinuousFutureSource, DataCommand,
-    DataEngine, DataResponse, DataResponseEnvelope, Debug, FromStr, InstrumentAny, InstrumentId,
-    Params, Rc, RefCell, RequestBars, RequestCommand, RequestQuotes, RequestTrades, SubscribeBars,
+    DataEngine, DataResponse, DataResponseEnvelope, Debug, InstrumentAny, InstrumentId, Params, Rc,
+    RefCell, RequestBars, RequestCommand, RequestQuotes, RequestTrades, SubscribeBars,
     SubscribeCommand, SubscribeQuotes, SubscribeTrades, TimeBarAggregator, TimeEvent,
     TimeEventCallback, TypedHandler, UUID4, UnixNanos, UnsubscribeBars, Venue, WeakCell,
     bar_aggregator_key, continuous_future_request_from_bars,
-    continuous_future_subscription_from_bars, log_error_on_cache_insert, msgbus, response_params,
+    continuous_future_subscription_from_bars, log_error_on_cache_insert, msgbus,
+    responses::{parent_response_params, response_data_count},
     switchboard,
 };
+
+const INITIAL_ROLL_TIMER_PREFIX: &str = "continuous-future-start:";
 
 impl DataEngine {
     pub(super) fn execute_continuous_future_request(
@@ -159,7 +166,7 @@ impl DataEngine {
     }
 
     fn dispatch_next_continuous_future_segment(&mut self, request_id: UUID4) -> anyhow::Result<()> {
-        let Some(state) = self.continuous_future_requests.get(&request_id).cloned() else {
+        let Some(state) = self.continuous_future_requests.get(&request_id) else {
             anyhow::bail!("No active continuous future request for {request_id}");
         };
 
@@ -173,7 +180,8 @@ impl DataEngine {
 
         self.apply_continuous_future_adjustment(request_id, &state.request, segment.index)?;
         let source = state.request.source_for_segment(segment.instrument_id);
-        let child = self.build_continuous_future_child_request(request_id, &state, segment, source);
+        let child = self.build_continuous_future_child_request(request_id, state, segment, source);
+
         if let Some(active) = self.continuous_future_requests.get_mut(&request_id) {
             active.cursor_ns = UnixNanos::from(segment.end_ns.saturating_add(1));
         }
@@ -266,14 +274,7 @@ impl DataEngine {
             return;
         };
 
-        let mut params = state.parent.params.as_deref().cloned().unwrap_or_default();
-        if state.data_count != 0 {
-            params.insert(
-                "data_count".to_string(),
-                serde_json::json!(state.data_count),
-            );
-        }
-
+        let params = parent_response_params(state.parent.params.as_ref(), state.data_count);
         let response = DataResponse::Bars(BarsResponse::new(
             request_id,
             state.response_client_id,
@@ -285,7 +286,7 @@ impl DataEngine {
             Some(state.start_ns),
             Some(state.end_ns),
             self.clock.borrow().timestamp_ns(),
-            Some(Params::new(params)),
+            Some(params),
         ));
         self.response(response);
     }
@@ -346,12 +347,7 @@ impl DataEngine {
     }
 
     fn process_continuous_future_payload(&mut self, parent_id: UUID4, resp: &DataResponse) {
-        let data_count = response_params(resp)
-            .and_then(|params| params.get("data_count"))
-            .and_then(serde_json::Value::as_u64)
-            .or_else(|| resp.record_count().map(|count| count as u64))
-            .unwrap_or(0);
-
+        let data_count = response_data_count(resp);
         if let Some(state) = self.continuous_future_requests.get_mut(&parent_id) {
             state.data_count += data_count;
         }
@@ -435,6 +431,14 @@ impl DataEngine {
             )
         })?;
 
+        // The child quote subscription only logs a failure, so check before creating state
+        ensure_valid_quote_bar_params(
+            target_bar_type,
+            None,
+            cmd.params.as_ref(),
+            &self.cache.borrow(),
+        )?;
+
         self.ensure_continuous_future_target_instrument(&request);
 
         self.create_bar_aggregator_for_key(
@@ -442,6 +446,7 @@ impl DataEngine {
             None,
             None,
             request.request_bar_aggregation.time_zone.clone(),
+            request.request_bar_aggregation.time_bars_origin_offset,
         )?;
 
         if self
@@ -552,16 +557,13 @@ impl DataEngine {
         }
     }
 
-    fn handle_continuous_future_subscription_transition(&mut self, event: &TimeEvent) {
+    fn handle_continuous_future_subscription_transition(
+        &mut self,
+        target_key: BarType,
+        transition_index: usize,
+        event: &TimeEvent,
+    ) {
         let event_name = event.name.as_str();
-
-        let Some((target_key, transition_index)) = parse_transition_timer_name(event_name) else {
-            log::warn!(
-                "Ignoring continuous future transition event with unparsable name {event_name}"
-            );
-            return;
-        };
-
         let Some(state) = self.continuous_future_subscriptions.get_mut(&target_key) else {
             log::warn!(
                 "Ignoring continuous future transition event {event_name}: no subscription state for {target_key}"
@@ -760,6 +762,41 @@ impl DataEngine {
         subscription.unsubscribe();
     }
 
+    /// Schedules rolls at the transition time for backtests that run timers after all
+    /// replay rows at the same timestamp. Call before the first subscription.
+    #[doc(hidden)]
+    pub fn enable_backtest_continuous_future_rolls(&mut self) {
+        self.backtest_continuous_future_rolls = true;
+    }
+
+    /// Identifies a subscription opened at the transition itself. Its source switch completes
+    /// the subscription without creating a settlement point for unrelated orders.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn is_initial_continuous_future_roll(&self, handler: &TimeEventHandler) -> bool {
+        let name = handler.event.name.as_str();
+        if !name.starts_with(INITIAL_ROLL_TIMER_PREFIX)
+            || !self
+                .continuous_future_subscriptions
+                .values()
+                .any(|state| state.timer_name.as_deref() == Some(name))
+        {
+            return false;
+        }
+
+        let TimeEventCallback::RustLocal(callback) = &handler.callback else {
+            return false;
+        };
+
+        let clock = self.clock.borrow();
+        let Some(clock) = clock.as_any().downcast_ref::<VirtualClock>() else {
+            return false;
+        };
+
+        matches!(clock.timer_callback(name), Some(TimeEventCallback::RustLocal(registered))
+            if Rc::ptr_eq(&registered, callback))
+    }
+
     fn schedule_continuous_future_transition(&mut self, target_key: BarType) {
         let Some(state) = self.continuous_future_subscriptions.get_mut(&target_key) else {
             return;
@@ -777,8 +814,26 @@ impl DataEngine {
             return;
         };
 
-        let transition_ns = row.transition_time_ns;
-        let timer_name = format!("continuous-future-roll:{target_key}:{transition_index}");
+        let Some(post_start_ns) = row.transition_time_ns.checked_add(1) else {
+            return;
+        };
+
+        let transition_ns = if self.backtest_continuous_future_rolls {
+            row.transition_time_ns
+        } else {
+            post_start_ns
+        };
+        let timer_name = if self.backtest_continuous_future_rolls
+            && self.clock.borrow().timestamp_ns().as_u64() == transition_ns
+        {
+            // The shared clock retains named callbacks even after their alerts expire.
+            format!(
+                "{INITIAL_ROLL_TIMER_PREFIX}{target_key}:{}",
+                state.command_id
+            )
+        } else {
+            format!("continuous-future-roll:{target_key}:{transition_index}")
+        };
 
         let Some(roller) = self.continuous_future_roller.clone() else {
             log::error!(
@@ -788,7 +843,7 @@ impl DataEngine {
         };
 
         let callback_fn: Rc<dyn Fn(TimeEvent)> =
-            Rc::new(move |event| roller.handle_transition(&event));
+            Rc::new(move |event| roller.handle_transition(target_key, transition_index, &event));
         let callback = TimeEventCallback::from(callback_fn);
 
         if let Err(e) = self.clock.borrow_mut().set_time_alert_ns(
@@ -824,11 +879,15 @@ impl ContinuousFutureRoller {
         }
     }
 
-    fn handle_transition(&self, event: &TimeEvent) {
+    fn handle_transition(&self, target_key: BarType, transition_index: usize, event: &TimeEvent) {
         if let Some(engine) = self.engine.upgrade() {
             engine
                 .borrow_mut()
-                .handle_continuous_future_subscription_transition(event);
+                .handle_continuous_future_subscription_transition(
+                    target_key,
+                    transition_index,
+                    event,
+                );
         }
     }
 }
@@ -887,14 +946,6 @@ fn same_subscription(a: &BarAggregatorSubscription, b: &BarAggregatorSubscriptio
         ) => h1.id() == h2.id(),
         _ => false,
     }
-}
-
-fn parse_transition_timer_name(name: &str) -> Option<(BarType, usize)> {
-    let rest = name.strip_prefix("continuous-future-roll:")?;
-    let (target, index) = rest.rsplit_once(':')?;
-    let bar_type = BarType::from_str(target).ok()?;
-    let index = index.parse::<usize>().ok()?;
-    Some((bar_type, index))
 }
 
 fn continuous_future_source_command(

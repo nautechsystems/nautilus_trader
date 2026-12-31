@@ -15,13 +15,7 @@
 
 //! Live execution client implementation for the Hyperliquid adapter.
 
-use std::{
-    cell::RefCell,
-    future::Future,
-    rc::Rc,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{cell::RefCell, future::Future, rc::Rc, sync::Arc, time::Duration};
 
 use ahash::{AHashMap, AHashSet};
 use anyhow::Context;
@@ -56,12 +50,13 @@ use nautilus_model::{
     enums::{AccountType, OmsType, OrderSide, OrderStatus, OrderType},
     events::{OrderDeniedReason, OrderEventAny},
     identifiers::{
-        AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, Venue, VenueOrderId,
+        AccountId, ClientId, ClientOrderId, InstrumentId, OrderListId, StrategyId, Venue,
+        VenueOrderId,
     },
     instruments::{Instrument, InstrumentAny},
-    orders::{Order, any::OrderAny},
+    orders::{Order, OrderList, any::OrderAny},
     reports::{ExecutionMassStatus, FillReport, OrderStatusReport, PositionStatusReport},
-    types::{AccountBalance, MarginBalance, Quantity},
+    types::{AccountBalance, MarginBalance, Price, Quantity},
 };
 use parking_lot::Mutex;
 use rust_decimal::Decimal;
@@ -82,7 +77,8 @@ use crate::{
             derive_market_order_price, derive_trigger_limit_price, extract_error_message,
             extract_inner_error, extract_inner_errors, normalize_or_validate_wire_price,
             order_to_hyperliquid_request_with_optional_decimals,
-            parse_combined_account_balances_and_margins, validate_market_order_time_in_force,
+            parse_combined_account_balances_and_margins, validate_derived_price,
+            validate_market_order_time_in_force, validate_order_instructions,
         },
     },
     config::HyperliquidExecutionClientConfig,
@@ -93,8 +89,8 @@ use crate::{
             HyperliquidExchangeCancelByCloidRequest, HyperliquidExchangeCancelOrderRequest,
             HyperliquidExchangeGrouping, HyperliquidExchangeModifyOrderRequest,
             HyperliquidExchangeModifyTarget, HyperliquidExchangeOrderKind,
-            HyperliquidExchangePlaceOrderRequest, HyperliquidExchangeTpSl, HyperliquidFills,
-            HyperliquidOrderStatusEntry, SpotClearinghouseState,
+            HyperliquidExchangePlaceOrderRequest, HyperliquidExchangeTpSl, HyperliquidFill,
+            HyperliquidFills, HyperliquidOrderStatusEntry, SpotClearinghouseState,
         },
         parse::{FillCommissionError, derive_outcome_settlements},
     },
@@ -181,10 +177,20 @@ impl HyperliquidExecutionClient {
         self.pending_tasks.all_finished()
     }
 
-    fn resolve_slippage_bps(&self, params: Option<&Params>) -> u32 {
-        params
-            .and_then(|p| p.get_u64("market_order_slippage_bps"))
-            .map_or(self.config.market_order_slippage_bps, |v| v as u32)
+    fn resolve_slippage_bps(&self, params: Option<&Params>) -> Result<u32, OrderDeniedReason> {
+        let Some(value) = params.and_then(|p| p.get("market_order_slippage_bps")) else {
+            return Ok(self.config.market_order_slippage_bps);
+        };
+
+        let value = value
+            .as_u64()
+            .ok_or_else(|| OrderDeniedReason::ValidationFailed {
+                detail: "market_order_slippage_bps must be an unsigned integer".to_string(),
+            })?;
+
+        u32::try_from(value).map_err(|_| OrderDeniedReason::ValidationFailed {
+            detail: "market_order_slippage_bps exceeds u32 range".to_string(),
+        })
     }
 
     fn validate_order(&self, order: &OrderAny) -> anyhow::Result<()> {
@@ -198,15 +204,46 @@ impl HyperliquidExecutionClient {
 
     fn validate_order_submission(&self, order: &OrderAny) -> anyhow::Result<()> {
         self.validate_order(order)?;
-        validate_market_order_time_in_force(order.order_type(), order.time_in_force())?;
+        validate_order_instructions(order)?;
         Ok(())
+    }
+
+    fn resolve_limit_price(
+        &self,
+        order: &OrderAny,
+        converted_price: Decimal,
+        price_decimals: Option<u8>,
+        slippage_bps: u32,
+    ) -> Result<Decimal, OrderDeniedReason> {
+        let order_type = order.order_type();
+        let mut price = converted_price;
+
+        if order_type == OrderType::Market {
+            let instrument_id = order.instrument_id();
+            let cache = self.core.cache();
+
+            let quote =
+                cache
+                    .quote(&instrument_id)
+                    .ok_or(OrderDeniedReason::MarketPriceUnavailable {
+                        order_type,
+                        instrument_id,
+                    })?;
+
+            let is_buy = order.order_side() == OrderSide::Buy;
+            price =
+                derive_market_order_price(quote, is_buy, price_decimals.unwrap_or(2), slippage_bps);
+        }
+
+        validate_derived_price(order_type, price)?;
+        Ok(price)
     }
 
     fn order_request(
         &self,
         order: &OrderAny,
         slippage_bps: u32,
-    ) -> anyhow::Result<HyperliquidExchangePlaceOrderRequest> {
+    ) -> anyhow::Result<(HyperliquidExchangePlaceOrderRequest, Option<u8>)> {
         let symbol = order.instrument_id().symbol.inner();
         let asset = self
             .http_client
@@ -251,6 +288,29 @@ impl HyperliquidExecutionClient {
             }
         }
 
+        Ok((request, price_decimals))
+    }
+
+    fn list_order_request(
+        &self,
+        order: &OrderAny,
+        slippage_bps: Result<u32, OrderDeniedReason>,
+    ) -> anyhow::Result<HyperliquidExchangePlaceOrderRequest> {
+        self.validate_order_submission(order)?;
+        let (request, _) = self.order_request(order, slippage_bps?)?;
+        let order_type = order.order_type();
+        let instrument_id = order.instrument_id();
+
+        // The request keeps a zero price for a MARKET order without a cached quote
+        if order_type == OrderType::Market && self.core.cache().quote(&instrument_id).is_none() {
+            return Err(OrderDeniedReason::MarketPriceUnavailable {
+                order_type,
+                instrument_id,
+            }
+            .into());
+        }
+
+        validate_derived_price(order_type, request.price)?;
         Ok(request)
     }
 
@@ -299,7 +359,7 @@ impl HyperliquidExecutionClient {
         Ok(Some(base_size.as_decimal().normalize()))
     }
 
-    fn restore_staged_brackets(&self) -> Vec<ClientOrderId> {
+    async fn restore_staged_brackets(&self) -> anyhow::Result<Vec<ClientOrderId>> {
         let order_lists = self
             .core
             .cache()
@@ -307,84 +367,20 @@ impl HyperliquidExecutionClient {
             .into_iter()
             .cloned()
             .collect::<Vec<_>>();
+        let mut brackets = Vec::new();
         let mut ready_parent_ids = Vec::new();
 
         for order_list in order_lists {
-            let mut orders = {
-                let cache = self.core.cache();
-                order_list
-                    .client_order_ids
-                    .iter()
-                    .filter_map(|client_order_id| {
-                        cache.order(client_order_id).map(|order| order.clone())
-                    })
-                    .collect::<Vec<_>>()
+            let Some(orders) = self.cached_bracket_orders(&order_list) else {
+                continue;
             };
 
-            if orders.len() != order_list.client_order_ids.len()
-                || determine_order_list_grouping(&orders) != HyperliquidExchangeGrouping::NormalTpsl
-            {
-                continue;
-            }
+            brackets.extend(self.request_restored_bracket(order_list.id, orders).await?);
+        }
 
-            let parent_id = orders[0].client_order_id();
-            let order_count = orders.len();
-            orders.retain(|order| Self::can_restore_bracket_order(order, parent_id));
-            let skipped_children = orders.len() < order_count;
-
-            let (mut orders, mut requests) = match orders
-                .iter()
-                .map(|order| {
-                    self.validate_order(order).and_then(|()| {
-                        self.order_request(order, self.config.market_order_slippage_bps)
-                    })
-                })
-                .collect::<anyhow::Result<Vec<_>>>()
-            {
-                Ok(requests) => order_normal_tpsl_submission(
-                    orders,
-                    requests,
-                    HyperliquidExchangeGrouping::NormalTpsl,
-                ),
-                Err(e) => {
-                    log::warn!("Cannot restore staged bracket {}: {e}", order_list.id,);
-                    continue;
-                }
-            };
-            let parent = orders.remove(0);
-            let parent_request = requests.remove(0);
-            let (staged_children, active_children): (Vec<_>, Vec<_>) = orders
-                .drain(..)
-                .zip(requests.drain(..))
-                .filter(|(order, _)| order.is_active_local())
-                .map(|(order, request)| StagedBracketChild { order, request })
-                .partition(|child| child.order.status() == OrderStatus::Initialized);
-
-            if !self.can_restore_bracket_parent(
-                &parent,
-                &staged_children,
-                &active_children,
-                skipped_children,
-            ) {
-                continue;
-            }
-
-            self.restore_order_context(&parent, &parent_request);
-            for child in &active_children {
-                self.restore_order_context(&child.order, &child.request);
-            }
-
-            let has_staged_children = !staged_children.is_empty();
-            let mut state = self.staged_brackets.lock();
-            if has_staged_children {
-                state.stage(parent_id, staged_children);
-            }
-            state.restore_active(&active_children);
-            drop(state);
-
-            if has_staged_children && parent.filled_qty().non_zero() {
-                ready_parent_ids.push(parent_id);
-            }
+        // A failed venue lookup returns above, so a later connect restores every bracket again
+        for bracket in brackets {
+            ready_parent_ids.extend(self.apply_restored_bracket(bracket));
         }
 
         if !ready_parent_ids.is_empty() {
@@ -394,7 +390,316 @@ impl HyperliquidExecutionClient {
             );
         }
 
-        ready_parent_ids
+        Ok(ready_parent_ids)
+    }
+
+    fn cached_bracket_orders(&self, order_list: &OrderList) -> Option<Vec<OrderAny>> {
+        let cache = self.core.cache();
+        let orders = order_list
+            .client_order_ids
+            .iter()
+            .map(|client_order_id| cache.order(client_order_id).map(|order| order.clone()))
+            .collect::<Option<Vec<_>>>()?;
+
+        // A list rebuilt after a purge can lack a closed member that its orders still link to
+        let is_complete = orders
+            .iter()
+            .filter_map(|order| order.linked_order_ids())
+            .flatten()
+            .all(|linked_id| order_list.client_order_ids.contains(linked_id));
+
+        (is_complete
+            && determine_order_list_grouping(&orders) == HyperliquidExchangeGrouping::NormalTpsl)
+            .then_some(orders)
+    }
+
+    async fn request_restored_bracket(
+        &self,
+        order_list_id: OrderListId,
+        mut orders: Vec<OrderAny>,
+    ) -> anyhow::Result<Option<RestoredBracket>> {
+        let parent_id = orders[0].client_order_id();
+
+        // The emulator or the execution algorithm submits the children of a list routed to it
+        if orders[0].exec_algorithm_id().is_some()
+            || orders
+                .iter()
+                .any(|order| order.init_event().emulation_trigger.is_some())
+        {
+            return Ok(None);
+        }
+
+        let children = orders[1..].to_vec();
+        let order_count = orders.len();
+        orders.retain(|order| Self::can_restore_bracket_order(order, parent_id));
+        let skipped_children = orders.len() < order_count;
+
+        let mut price_decimals = AHashMap::new();
+
+        let (mut orders, mut requests) = match orders
+            .iter()
+            .map(|order| {
+                self.validate_order(order)?;
+                let (request, decimals) =
+                    self.order_request(order, self.config.market_order_slippage_bps)?;
+                price_decimals.insert(order.client_order_id(), decimals);
+                Ok(request)
+            })
+            .collect::<anyhow::Result<Vec<_>>>()
+        {
+            Ok(requests) => order_normal_tpsl_submission(
+                orders,
+                requests,
+                HyperliquidExchangeGrouping::NormalTpsl,
+            ),
+            Err(e) => {
+                log::warn!("Cannot restore staged bracket {order_list_id}: {e}");
+                return Ok(None);
+            }
+        };
+
+        let parent = orders.remove(0);
+        let parent_request = requests.remove(0);
+        let (held_children, mut active_children): (Vec<_>, Vec<_>) = orders
+            .drain(..)
+            .zip(requests.drain(..))
+            .filter(|(order, _)| order.is_active_local())
+            .map(|(order, request)| StagedBracketChild {
+                order,
+                request,
+                slippage_bps: self.config.market_order_slippage_bps,
+            })
+            .partition(|child| child.order.status() == OrderStatus::Initialized);
+
+        if !self.can_restore_bracket_parent(
+            &parent,
+            &held_children,
+            &active_children,
+            skipped_children,
+        ) {
+            return Ok(None);
+        }
+
+        let mut exit_closed = self.request_exit_closed(&children).await?;
+        let mut staged_children = Vec::new();
+        let mut venue_order_ids = Vec::new();
+
+        for child in held_children {
+            match self.request_bracket_order_report(&child.order).await? {
+                Some(report) => {
+                    log::warn!(
+                        "Skipping submission of bracket child {}: already at the venue with \
+                         oid {} and status {}",
+                        child.order.client_order_id(),
+                        report.venue_order_id,
+                        report.order_status
+                    );
+
+                    exit_closed |= report.order_status.is_closed();
+                    venue_order_ids.push((child.order.client_order_id(), report.venue_order_id));
+                    active_children.push(child);
+                }
+                None => staged_children.push(child),
+            }
+        }
+
+        let action = if exit_closed {
+            HeldChildrenAction::Cancel
+        } else if staged_children.is_empty() {
+            HeldChildrenAction::Hold
+        } else {
+            self.request_held_children_action(&parent).await?
+        };
+
+        if action != HeldChildrenAction::Cancel {
+            for child in &mut staged_children {
+                let decimals = price_decimals[&child.order.client_order_id()];
+                self.restore_held_price(&parent_id, child, decimals);
+            }
+        }
+
+        Ok(Some(RestoredBracket {
+            parent,
+            parent_request,
+            action,
+            staged_children,
+            active_children,
+            venue_order_ids,
+        }))
+    }
+
+    fn restore_held_price(
+        &self,
+        parent_id: &ClientOrderId,
+        child: &mut StagedBracketChild,
+        price_decimals: Option<u8>,
+    ) {
+        let order = &child.order;
+        if order.price().is_some()
+            || !matches!(
+                order.order_type(),
+                OrderType::StopMarket | OrderType::MarketIfTouched
+            )
+        {
+            return;
+        }
+
+        let slippage_bps = self
+            .staged_brackets
+            .lock()
+            .held_slippage_bps(parent_id, order);
+
+        let Some(slippage_bps) = slippage_bps else {
+            log::warn!(
+                "Restoring bracket child {} with configured slippage of {} bps, \
+                 no matching staged price",
+                order.client_order_id(),
+                child.slippage_bps,
+            );
+            return;
+        };
+
+        if slippage_bps != child.slippage_bps {
+            let trigger = order.trigger_price().expect("validated trigger order");
+            child.request.price = derive_trigger_limit_price(
+                trigger.as_decimal(),
+                child.request.is_buy,
+                price_decimals.unwrap_or(2),
+                slippage_bps,
+            );
+            child.slippage_bps = slippage_bps;
+        }
+    }
+
+    fn apply_restored_bracket(&self, bracket: RestoredBracket) -> Option<ClientOrderId> {
+        let RestoredBracket {
+            parent,
+            parent_request,
+            action,
+            mut staged_children,
+            active_children,
+            venue_order_ids,
+        } = bracket;
+        let parent_id = parent.client_order_id();
+        self.restore_order_context(&parent, &parent_request);
+
+        for child in &active_children {
+            self.restore_order_context(&child.order, &child.request);
+
+            if child.order.status() == OrderStatus::Initialized {
+                self.emitter.emit_order_submitted(&child.order, None);
+            }
+        }
+
+        for (client_order_id, venue_order_id) in venue_order_ids {
+            self.ws_dispatch_state
+                .record_venue_order_id(client_order_id, venue_order_id);
+        }
+
+        if action == HeldChildrenAction::Cancel {
+            for child in staged_children.drain(..) {
+                self.emitter.emit_order_canceled(
+                    &child.order,
+                    None,
+                    self.clock.get_time_ns(),
+                    None,
+                );
+            }
+        }
+
+        let has_staged_children = !staged_children.is_empty();
+        let mut state = self.staged_brackets.lock();
+        // An earlier connect can stage a bracket and then fail before sending its children
+        state.cancel_for_parent(&parent_id);
+
+        if has_staged_children {
+            state.stage(parent_id, staged_children);
+        }
+
+        state.restore_active(&active_children);
+        drop(state);
+
+        (has_staged_children && action == HeldChildrenAction::Submit).then_some(parent_id)
+    }
+
+    // Startup reconciliation applies an offline fill to the cache without releasing held children
+    async fn request_held_children_action(
+        &self,
+        parent: &OrderAny,
+    ) -> anyhow::Result<HeldChildrenAction> {
+        if parent.is_closed() && self.is_bracket_position_closed(&parent.client_order_id()) {
+            return Ok(HeldChildrenAction::Cancel);
+        }
+
+        if parent.filled_qty().non_zero() {
+            return Ok(HeldChildrenAction::Submit);
+        }
+
+        let action = match self.request_bracket_order_report(parent).await? {
+            Some(report) if report.filled_qty.non_zero() => HeldChildrenAction::Submit,
+            Some(report) if report.order_status.is_closed() => HeldChildrenAction::Cancel,
+            None if parent.is_closed() => HeldChildrenAction::Cancel,
+            _ => HeldChildrenAction::Hold,
+        };
+
+        Ok(action)
+    }
+
+    async fn request_exit_closed(&self, children: &[OrderAny]) -> anyhow::Result<bool> {
+        // A held child canceled locally has no venue order ID and leaves its sibling in place
+        if children
+            .iter()
+            .any(|child| child.is_closed() && child.venue_order_id().is_some())
+        {
+            return Ok(true);
+        }
+
+        let is_held = |child: &&OrderAny| child.status() == OrderStatus::Initialized;
+
+        if !children.iter().any(|child| is_held(&child)) {
+            return Ok(false);
+        }
+
+        for child in children
+            .iter()
+            .filter(|child| !child.is_closed() && !is_held(child))
+        {
+            let report = self.request_bracket_order_report(child).await?;
+            if report.is_some_and(|report| report.order_status.is_closed()) {
+                return Ok(true);
+            }
+        }
+
+        Ok(false)
+    }
+
+    // A netting position reuses its ID, so a later cycle does not hold the entry's fills
+    fn is_bracket_position_closed(&self, parent_id: &ClientOrderId) -> bool {
+        self.core
+            .cache()
+            .position_for_order(parent_id)
+            .is_some_and(|position| {
+                position.is_closed() || !position.client_order_ids().contains(parent_id)
+            })
+    }
+
+    // The cache can lag the venue when the process stops before it persists an update
+    async fn request_bracket_order_report(
+        &self,
+        order: &OrderAny,
+    ) -> anyhow::Result<Option<OrderStatusReport>> {
+        let account_address = self.get_account_address()?;
+        let client_order_id = order.client_order_id();
+
+        let lookup = self
+            .http_client
+            .request_order_status_report_by_cloid(&account_address, &client_order_id)
+            .await
+            .with_context(|| {
+                format!("failed to check bracket order {client_order_id} at the venue")
+            })?;
+
+        Ok(lookup.map(|lookup| lookup.report))
     }
 
     fn can_restore_bracket_parent(
@@ -404,6 +709,11 @@ impl HyperliquidExecutionClient {
         active_children: &[StagedBracketChild],
         skipped_children: bool,
     ) -> bool {
+        // Another client can own a bracket in the shared cache
+        if parent.account_id() != Some(self.core.account_id) || !self.is_own_order(parent) {
+            return false;
+        }
+
         let parent_id = parent.client_order_id();
 
         if staged_children.is_empty()
@@ -416,8 +726,10 @@ impl HyperliquidExecutionClient {
             return false;
         }
 
-        (parent.is_open() || parent.filled_qty().non_zero())
-            && !self.staged_brackets.lock().contains_parent(&parent_id)
+        parent.is_open()
+            || parent.is_inflight()
+            || parent.filled_qty().non_zero()
+            || (parent.is_closed() && !staged_children.is_empty())
     }
 
     fn can_restore_bracket_order(order: &OrderAny, parent_id: ClientOrderId) -> bool {
@@ -451,7 +763,17 @@ impl HyperliquidExecutionClient {
             client_order_id,
             Some(request.reduce_only),
         );
-        self.ws_dispatch_state.restore_order(order);
+
+        // Venue fills are in base units, so a quote-denominated order stays untracked, and a tracked
+        // order can be ahead of the cache
+        let is_tracked = self
+            .ws_dispatch_state
+            .lookup_context(&client_order_id)
+            .is_some();
+
+        if !order.is_quote_quantity() && !is_tracked {
+            self.ws_dispatch_state.restore_order(order);
+        }
     }
 
     /// Creates a new [`HyperliquidExecutionClient`].
@@ -707,7 +1029,7 @@ impl HyperliquidExecutionClient {
             return Ok(());
         }
 
-        let start = Instant::now();
+        let start = tokio::time::Instant::now();
         let timeout = Duration::from_secs_f64(timeout_secs);
         let interval = Duration::from_millis(10);
 
@@ -734,6 +1056,136 @@ impl HyperliquidExecutionClient {
             http_client: self.http_client.clone(),
             account_address: self.get_account_address()?,
         })
+    }
+
+    async fn request_mass_status_orders(
+        &self,
+        account_address: &str,
+        dexes: &[Option<Ustr>],
+        history_capped: bool,
+    ) -> anyhow::Result<(Vec<OrderStatusReport>, Option<Vec<serde_json::Value>>)> {
+        let snapshot = if history_capped && self.config.perp_dexes.is_none() && dexes.len() > 1 {
+            Some(
+                self.ws_client
+                    .request_reconciliation_snapshot(account_address, dexes)
+                    .await
+                    .context("failed to collect capped-history active snapshots")?,
+            )
+        } else {
+            None
+        };
+
+        let order_dexes = if snapshot.is_some() {
+            &[None][..]
+        } else {
+            dexes
+        };
+
+        let mut order_reports = self
+            .http_client
+            .request_order_status_reports_for_dexes(account_address, None, order_dexes, true)
+            .await
+            .context("failed to generate order status reports")?;
+
+        let snapshot_positions = if let Some(snapshot) = snapshot {
+            self.http_client
+                .add_snapshot_open_order_status_reports(snapshot.orders, &mut order_reports)
+                .context("failed to generate snapshot order status reports")?;
+            Some(snapshot.positions)
+        } else {
+            None
+        };
+
+        Ok((order_reports, snapshot_positions))
+    }
+
+    // Reports carry the CLOID, and an order sent or restored during connect may have no venue order ID
+    // in the cache to match on. An unsent order stays unmatched, so its venue order becomes external.
+    fn collect_unindexed_orders(&self, orders: &mut UnindexedOrders) {
+        let cache = self.core.cache();
+        for order in cache.orders_refs(Some(&self.core.venue), None, None, None, None) {
+            let client_order_id = order.client_order_id();
+
+            if !self.is_own_order(&order)
+                || order.is_closed()
+                || cache.venue_order_id(&client_order_id).is_some()
+            {
+                continue;
+            }
+
+            let cloid = self
+                .http_client
+                .cached_client_order_id_cloid(&client_order_id)
+                .or_else(|| {
+                    // A child can be sent and filled before its events reach the cache
+                    let is_sent = order.status() != OrderStatus::Initialized
+                        || self
+                            .ws_dispatch_state
+                            .filled_orders
+                            .contains(&client_order_id);
+                    is_sent.then(|| Cloid::from_client_order_id(client_order_id))
+                });
+
+            let Some(cloid) = cloid else {
+                continue;
+            };
+
+            let known = self
+                .ws_dispatch_state
+                .cached_venue_order_id(&client_order_id);
+            let (_, venue_order_id) = orders
+                .entry(ClientOrderId::from(cloid.to_hex()))
+                .or_insert((client_order_id, None));
+            *venue_order_id = venue_order_id.or(known);
+        }
+    }
+
+    fn has_active_or_cached_order(
+        &self,
+        fill: &HyperliquidFill,
+        instrument_id: InstrumentId,
+        active: &[OrderStatusReport],
+        unindexed: &UnindexedOrders,
+    ) -> bool {
+        let venue_order_id = VenueOrderId::new(fill.oid.to_string());
+
+        if active.iter().any(|report| {
+            report.venue_order_id == venue_order_id && report.instrument_id == instrument_id
+        }) {
+            return true;
+        }
+
+        let cache = self.core.cache();
+
+        let client_order_id = cache.client_order_id(&venue_order_id).copied().or_else(|| {
+            let cloid = ClientOrderId::new_checked(fill.cloid.as_deref()?).ok()?;
+            resolve_report_cloid(unindexed, Some(cloid), venue_order_id).filter(|id| {
+                cache
+                    .venue_order_id(id)
+                    .is_none_or(|known| *known == venue_order_id)
+            })
+        });
+
+        client_order_id
+            .and_then(|id| cache.order_ref(&id))
+            .is_some_and(|order| {
+                order.instrument_id() == instrument_id && self.is_own_order(&order)
+            })
+    }
+
+    // An order saved without its client is matched on the account
+    fn is_own_order(&self, order: &OrderAny) -> bool {
+        self.core
+            .cache()
+            .client_id(&order.client_order_id())
+            .map_or_else(
+                || {
+                    order
+                        .account_id()
+                        .is_none_or(|account_id| account_id == self.core.account_id)
+                },
+                |client_id| *client_id == self.core.client_id,
+            )
     }
 
     fn merge_pending_instruments_for_reports(&self) {
@@ -1137,9 +1589,9 @@ impl ExecutionClient for HyperliquidExecutionClient {
 
         log::info!("Stopping Hyperliquid execution client");
 
+        self.ws_client.begin_shutdown();
         self.session_tasks.abort();
         self.abort_pending_tasks();
-        self.ws_client.begin_shutdown();
 
         self.core.set_stopped();
         self.core.clear_session_established();
@@ -1159,7 +1611,8 @@ impl ExecutionClient for HyperliquidExecutionClient {
         if let Err(e) = self.validate_order_submission(&order) {
             let reason = submission_validation_reason(&e, ToString::to_string);
 
-            self.emitter.emit_order_denied(&order, &reason);
+            self.emitter
+                .emit_order_denied(&order, &reason, Some(cmd.command_id));
             return Ok(());
         }
 
@@ -1176,30 +1629,36 @@ impl ExecutionClient for HyperliquidExecutionClient {
                         instrument_id: order.instrument_id(),
                     }
                     .to_string(),
+                    Some(cmd.command_id),
                 );
                 return Ok(());
             }
         };
 
         let price_decimals = http_client.get_price_precision_for_symbol(symbol);
-        let slippage_bps = self.resolve_slippage_bps(cmd.params.as_ref());
-        let mut hyperliquid_order = match order_to_hyperliquid_request_with_optional_decimals(
-            &order,
-            asset,
-            price_decimals,
-            self.config.normalize_prices,
-            slippage_bps,
-            None,
-        ) {
-            Ok(req) => req,
-            Err(e) => {
-                self.emitter.emit_order_denied(
+
+        let conversion = self
+            .resolve_slippage_bps(cmd.params.as_ref())
+            .map_err(anyhow::Error::from)
+            .and_then(|slippage_bps| {
+                let request = order_to_hyperliquid_request_with_optional_decimals(
                     &order,
-                    &OrderDeniedReason::ValidationFailed {
-                        detail: format!("Order conversion failed: {e}"),
-                    }
-                    .to_string(),
-                );
+                    asset,
+                    price_decimals,
+                    self.config.normalize_prices,
+                    slippage_bps,
+                    None,
+                )?;
+                Ok((slippage_bps, request))
+            });
+
+        let (slippage_bps, mut hyperliquid_order) = match conversion {
+            Ok(converted) => converted,
+            Err(e) => {
+                let reason =
+                    submission_validation_reason(&e, |e| format!("Order conversion failed: {e}"));
+                self.emitter
+                    .emit_order_denied(&order, &reason, Some(cmd.command_id));
                 return Ok(());
             }
         };
@@ -1213,6 +1672,7 @@ impl ExecutionClient for HyperliquidExecutionClient {
                         detail: TASK_SHUTDOWN_DENIAL_REASON.to_string(),
                     }
                     .to_string(),
+                    Some(cmd.command_id),
                 );
                 return Ok(());
             }
@@ -1226,35 +1686,23 @@ impl ExecutionClient for HyperliquidExecutionClient {
             Ok(Some(base_size)) => hyperliquid_order.size = base_size,
             Ok(None) => {}
             Err(reason) => {
-                self.emitter.emit_order_denied(&order, &reason.to_string());
+                self.emitter
+                    .emit_order_denied(&order, &reason.to_string(), Some(cmd.command_id));
                 return Ok(());
             }
         }
 
-        if order.order_type() == OrderType::Market {
-            let instrument_id = order.instrument_id();
-            let cache = self.core.cache();
-            match cache.quote(&instrument_id) {
-                Some(quote) => {
-                    let is_buy = order.order_side() == OrderSide::Buy;
-                    hyperliquid_order.price = derive_market_order_price(
-                        quote,
-                        is_buy,
-                        price_decimals.unwrap_or(2),
-                        slippage_bps,
-                    );
-                }
-                None => {
-                    self.emitter.emit_order_denied(
-                        &order,
-                        &OrderDeniedReason::MarketPriceUnavailable {
-                            order_type: order.order_type(),
-                            instrument_id,
-                        }
-                        .to_string(),
-                    );
-                    return Ok(());
-                }
+        match self.resolve_limit_price(
+            &order,
+            hyperliquid_order.price,
+            price_decimals,
+            slippage_bps,
+        ) {
+            Ok(price) => hyperliquid_order.price = price,
+            Err(reason) => {
+                self.emitter
+                    .emit_order_denied(&order, &reason.to_string(), Some(cmd.command_id));
+                return Ok(());
             }
         }
 
@@ -1268,6 +1716,7 @@ impl ExecutionClient for HyperliquidExecutionClient {
             hyperliquid_order.kind,
         );
 
+        let command_id = cmd.command_id;
         let emitter = self.emitter.clone();
         let clock = self.clock;
         let ws_client = self.ws_client.clone();
@@ -1285,7 +1734,7 @@ impl ExecutionClient for HyperliquidExecutionClient {
                 Some(hyperliquid_order.reduce_only),
             );
             register_order_context_into(&dispatch_state, &order);
-            emitter.emit_order_submitted(&order);
+            emitter.emit_order_submitted(&order, Some(command_id));
 
             let action = HyperliquidExchangeAction::Order {
                 orders: vec![hyperliquid_order],
@@ -1298,6 +1747,7 @@ impl ExecutionClient for HyperliquidExecutionClient {
                 &http_client,
                 dispatch_state.clone(),
                 nested_spawner,
+                Some(command_id),
             );
 
             match ws_client
@@ -1329,6 +1779,7 @@ impl ExecutionClient for HyperliquidExecutionClient {
                     detail: TASK_SHUTDOWN_DENIAL_REASON.to_string(),
                 }
                 .to_string(),
+                Some(command_id),
             );
         }
 
@@ -1348,30 +1799,11 @@ impl ExecutionClient for HyperliquidExecutionClient {
 
         let mut valid_orders = Vec::new();
         let mut hyperliquid_orders = Vec::new();
+        let mut denials = Vec::new();
 
         for order in &orders {
-            match self
-                .validate_order_submission(order)
-                .and_then(|()| self.order_request(order, slippage_bps))
-            {
+            match self.list_order_request(order, slippage_bps.clone()) {
                 Ok(request) => {
-                    // Deny MARKET orders without a cached quote, matching
-                    // the single-order path.
-                    if order.order_type() == OrderType::Market {
-                        let instrument_id = order.instrument_id();
-                        if self.core.cache().quote(&instrument_id).is_none() {
-                            self.emitter.emit_order_denied(
-                                order,
-                                &OrderDeniedReason::MarketPriceUnavailable {
-                                    order_type: order.order_type(),
-                                    instrument_id,
-                                }
-                                .to_string(),
-                            );
-                            continue;
-                        }
-                    }
-
                     hyperliquid_orders.push(request);
                     valid_orders.push(order.clone());
                 }
@@ -1380,28 +1812,25 @@ impl ExecutionClient for HyperliquidExecutionClient {
                         format!("Order conversion failed: {e}")
                     });
 
-                    self.emitter.emit_order_denied(order, &reason);
+                    denials.push((order.clone(), reason));
                 }
             }
         }
 
-        // A bracket whose entry failed conversion must not submit its
-        // children: they would rest at the venue as orphan exits.
-        if determine_order_list_grouping(&orders) == HyperliquidExchangeGrouping::NormalTpsl
-            && valid_orders
-                .first()
-                .is_none_or(|o| o.client_order_id() != orders[0].client_order_id())
-        {
-            for order in &valid_orders {
-                self.emitter.emit_order_denied(
-                    order,
-                    &OrderDeniedReason::OrderListDenied {
-                        order_list_id: cmd.order_list.id,
-                    }
-                    .to_string(),
-                );
+        // Linked orders submit together or not at all: a denied entry would leave
+        // orphan exits, and a denied exit would leave the others unprotected.
+        if !denials.is_empty() && has_linked_orders(&orders) {
+            let reason = OrderDeniedReason::OrderListDenied {
+                order_list_id: cmd.order_list.id,
             }
-            return Ok(());
+            .to_string();
+
+            denials.extend(valid_orders.drain(..).map(|order| (order, reason.clone())));
+        }
+
+        for (order, reason) in &denials {
+            self.emitter
+                .emit_order_denied(order, reason, Some(cmd.command_id));
         }
 
         if valid_orders.is_empty() {
@@ -1421,6 +1850,7 @@ impl ExecutionClient for HyperliquidExecutionClient {
                             detail: TASK_SHUTDOWN_DENIAL_REASON.to_string(),
                         }
                         .to_string(),
+                        Some(cmd.command_id),
                     );
                 }
                 return Ok(());
@@ -1433,23 +1863,32 @@ impl ExecutionClient for HyperliquidExecutionClient {
         let (mut valid_orders, mut hyperliquid_orders) =
             order_normal_tpsl_submission(valid_orders, hyperliquid_orders, grouping);
 
-        let (submission_grouping, staged_children) =
-            if grouping == HyperliquidExchangeGrouping::NormalTpsl {
-                let parent = valid_orders.remove(0);
-                let parent_request = hyperliquid_orders.remove(0);
-                let children = valid_orders
-                    .drain(..)
-                    .zip(hyperliquid_orders.drain(..))
-                    .map(|(order, request)| StagedBracketChild { order, request })
-                    .collect();
-                let staged_children = Some((parent.client_order_id(), children));
-                valid_orders.push(parent);
-                hyperliquid_orders.push(parent_request);
-                (HyperliquidExchangeGrouping::Na, staged_children)
-            } else {
-                (grouping, None)
-            };
+        let (submission_grouping, staged_children) = if grouping
+            == HyperliquidExchangeGrouping::NormalTpsl
+        {
+            let slippage_bps = slippage_bps.expect("validated order list has resolved slippage");
+            let parent = valid_orders.remove(0);
+            let parent_request = hyperliquid_orders.remove(0);
 
+            let children = valid_orders
+                .drain(..)
+                .zip(hyperliquid_orders.drain(..))
+                .map(|(order, request)| StagedBracketChild {
+                    order,
+                    request,
+                    slippage_bps,
+                })
+                .collect();
+
+            let staged_children = Some((parent.client_order_id(), children));
+            valid_orders.push(parent);
+            hyperliquid_orders.push(parent_request);
+            (HyperliquidExchangeGrouping::Na, staged_children)
+        } else {
+            (grouping, None)
+        };
+
+        let command_id = cmd.command_id;
         let emitter = self.emitter.clone();
         let clock = self.clock;
         let ws_client = self.ws_client.clone();
@@ -1472,7 +1911,7 @@ impl ExecutionClient for HyperliquidExecutionClient {
                     Some(request.reduce_only),
                 );
                 register_order_context_into(&dispatch_state, order);
-                emitter.emit_order_submitted(order);
+                emitter.emit_order_submitted(order, Some(command_id));
             }
 
             post_order_batch(
@@ -1488,6 +1927,7 @@ impl ExecutionClient for HyperliquidExecutionClient {
                 staged_brackets,
                 clock,
                 nested_spawner,
+                Some(command_id),
             )
             .await;
         }) {
@@ -1500,6 +1940,7 @@ impl ExecutionClient for HyperliquidExecutionClient {
                         detail: TASK_SHUTDOWN_DENIAL_REASON.to_string(),
                     }
                     .to_string(),
+                    Some(command_id),
                 );
             }
         }
@@ -1549,7 +1990,6 @@ impl ExecutionClient for HyperliquidExecutionClient {
         let http_client = self.http_client.clone();
         let symbol = cmd.instrument_id.symbol.inner();
         let should_normalize = self.config.normalize_prices;
-        let slippage_bps = self.resolve_slippage_bps(cmd.params.as_ref());
 
         // A modify replaces a base-denominated size, and a quote target cannot
         // be reconciled against the venue's base-denominated fill reports.
@@ -1665,15 +2105,23 @@ impl ExecutionClient for HyperliquidExecutionClient {
 
         // Build base request from cached order (derives slippage-adjusted
         // limit for trigger-market types like StopMarket/MarketIfTouched)
-        let mut hyperliquid_order = match order_to_hyperliquid_request_with_optional_decimals(
-            &order,
-            asset,
-            price_decimals,
-            should_normalize,
-            slippage_bps,
-            None,
-        ) {
-            Ok(mut req) => {
+        let conversion = self
+            .resolve_slippage_bps(cmd.params.as_ref())
+            .map_err(anyhow::Error::from)
+            .and_then(|slippage_bps| {
+                let request = order_to_hyperliquid_request_with_optional_decimals(
+                    &order,
+                    asset,
+                    price_decimals,
+                    should_normalize,
+                    slippage_bps,
+                    None,
+                )?;
+                Ok((slippage_bps, request))
+            });
+
+        let mut hyperliquid_order = match conversion {
+            Ok((slippage_bps, mut req)) => {
                 let applied = (|| -> anyhow::Result<()> {
                     if let Some(p) = cmd.price.or(order.price()) {
                         req.price = normalize_or_validate_wire_price(
@@ -1693,6 +2141,8 @@ impl ExecutionClient for HyperliquidExecutionClient {
                             slippage_bps,
                         );
                     }
+
+                    validate_derived_price(order.order_type(), req.price)?;
                     req.size = quantity.as_decimal().normalize();
 
                     if let (Some(tp), HyperliquidExchangeOrderKind::Trigger { trigger }) =
@@ -1761,6 +2211,7 @@ impl ExecutionClient for HyperliquidExecutionClient {
                 client_order_id,
                 old_venue_order_id,
                 target_total_qty,
+                Some(cmd.command_id),
             );
             // The promotion uses this request to reduce a replacement after an in-flight fill
             dispatch_state.stash_modify_request(client_order_id, hyperliquid_order.clone());
@@ -1869,8 +2320,12 @@ impl ExecutionClient for HyperliquidExecutionClient {
             .lock()
             .cancel_child(&cmd.client_order_id)
         {
-            self.emitter
-                .emit_order_canceled(&order, None, self.clock.get_time_ns());
+            self.emitter.emit_order_canceled(
+                &order,
+                None,
+                self.clock.get_time_ns(),
+                Some(cmd.command_id),
+            );
             return Ok(());
         }
 
@@ -1966,13 +2421,14 @@ impl ExecutionClient for HyperliquidExecutionClient {
             return Ok(());
         }
 
+        let cancel_all_id = cmd.causation_id.unwrap_or(cmd.command_id);
         let symbol = cmd.instrument_id.symbol.inner();
         let instrument_id = cmd.instrument_id;
         let strategy_id = cmd.strategy_id;
         let entries: Vec<CancelEntry> = open_orders
             .iter()
             .map(|o| CancelEntry {
-                command_id: cmd.command_id,
+                command_id: cancel_all_id,
                 strategy_id,
                 instrument_id,
                 client_order_id: o.client_order_id(),
@@ -2383,6 +2839,8 @@ impl ExecutionClient for HyperliquidExecutionClient {
             self.session_tasks.start_generation().map_err(|e| {
                 anyhow::anyhow!("Failed to start Hyperliquid execution session generation: {e}")
             })?;
+
+            self.ws_client.clear_shutdown_signal();
         }
         let ws_client = self.ws_client.clone();
         let setup_guard =
@@ -2391,7 +2849,7 @@ impl ExecutionClient for HyperliquidExecutionClient {
             });
 
         self.ensure_instruments_initialized_async().await?;
-        let ready_bracket_parents = self.restore_staged_brackets();
+        let ready_bracket_parents = self.restore_staged_brackets().await?;
 
         let setup = async {
             self.start_scheduled_cancel().await?;
@@ -2426,7 +2884,9 @@ impl ExecutionClient for HyperliquidExecutionClient {
             .map_err(|e| anyhow::anyhow!("Hyperliquid session task admission is closed: {e}"))?;
 
         for parent_id in ready_bracket_parents {
-            if let Some(children) = self.staged_brackets.lock().activate(&parent_id) {
+            if let Some(children) =
+                release_staged_children(&parent_id, &self.staged_brackets, &self.emitter, None)
+            {
                 spawn_staged_children(
                     children,
                     &self.emitter,
@@ -2437,6 +2897,7 @@ impl ExecutionClient for HyperliquidExecutionClient {
                     self.http_client.builder_attribution(),
                     self.clock,
                     &session_spawner,
+                    None,
                 );
             }
         }
@@ -2661,6 +3122,11 @@ impl ExecutionClient for HyperliquidExecutionClient {
 
         self.merge_pending_instruments_for_reports();
 
+        // A terminal stream update removes an order's IDs while the reports are collected, and a
+        // held child can be sent, so collect the orders again before matching
+        let mut unindexed_orders = UnindexedOrders::new();
+        self.collect_unindexed_orders(&mut unindexed_orders);
+
         let lookback_start = lookback_mins
             .map(DurationNanos::try_from_mins)
             .transpose()?
@@ -2687,8 +3153,11 @@ impl ExecutionClient for HyperliquidExecutionClient {
         // The venue bounds both history endpoints to their most recent entries;
         // a saturated response may be truncated, so coverage is not provable
         let history_capped = historical_orders.is_capped() || fills_capped;
-
         let history_start = if history_capped {
+            log::warn!(
+                "Mass-status history response at venue cap ({HYPERLIQUID_RECENT_HISTORY_LIMIT}): \
+                 marking reports incomplete"
+            );
             fills_response
                 .oldest_time_ms
                 .and_then(|ms| ms.checked_mul(1_000_000))
@@ -2697,44 +3166,49 @@ impl ExecutionClient for HyperliquidExecutionClient {
             None
         };
 
-        if history_capped {
-            log::warn!(
-                "Mass-status history response at venue cap ({HYPERLIQUID_RECENT_HISTORY_LIMIT}): \
-                 marking reports incomplete"
-            );
-        }
+        let (mut order_reports, snapshot_positions) = self
+            .request_mass_status_orders(&account_address, &dexes, history_capped)
+            .await?;
 
-        let order_sweep = self
-            .http_client
-            .request_order_status_reports_for_dexes(&account_address, None, &dexes)
-            .await
-            .context("failed to generate order status reports")?;
+        let position_sweep = match snapshot_positions {
+            Some(positions) => {
+                self.http_client
+                    .request_snapshot_position_status_reports(&account_address, positions)
+                    .await
+            }
+            None => {
+                self.http_client
+                    .request_position_status_reports_for_dexes(&account_address, None, &dexes)
+                    .await
+            }
+        }
+        .context("failed to generate position status reports")?;
+
+        self.collect_unindexed_orders(&mut unindexed_orders);
+
         let fill_sweep = self
             .http_client
             .mass_status_fill_reports_from_response(
-                fills_response.rows,
+                &fills_response.rows,
                 &historical_orders.rows,
                 lookback_start,
+                |fill, id| {
+                    self.has_active_or_cached_order(fill, id, &order_reports, &unindexed_orders)
+                },
             )
             .context("failed to generate fill reports")?;
-        let position_sweep = self
-            .http_client
-            .request_position_status_reports_for_dexes(&account_address, None, &dexes)
-            .await
-            .context("failed to generate position status reports")?;
 
         // Per-order fill totals from the whole fill history, before any lookback trim, and only
         // when that history is complete
-        let fill_totals = (fill_sweep.complete && !fills_capped)
+        let mut fill_totals = (fill_sweep.complete && !fills_capped)
             .then(|| fill_totals_by_order(&fill_sweep.reports));
 
-        let mut order_reports = order_sweep.reports;
         let mut fill_reports = fill_sweep.reports;
         let position_reports = position_sweep.reports;
-        let mut reports_complete = order_sweep.complete
-            && fill_sweep.complete
-            && position_sweep.complete
-            && !history_capped;
+        let mut reports_complete =
+            fill_sweep.complete && position_sweep.complete && !history_capped;
+        let filled_limits = (!fill_reports.is_empty())
+            .then(|| filled_limit_prices(&historical_orders.rows, &fill_reports, lookback_start));
 
         // Apply lookback filter to fills only (positions are current state,
         // and open orders must always be included for correct reconciliation)
@@ -2742,7 +3216,16 @@ impl ExecutionClient for HyperliquidExecutionClient {
             fill_reports.retain(|r| r.ts_event >= start);
         }
 
-        if !fill_reports.is_empty() {
+        let has_fills = !fill_reports.is_empty();
+        let historical_sweep = self
+            .http_client
+            .mass_status_order_reports_from_response(historical_orders.rows, has_fills)
+            .context("failed to generate historical order status reports")?;
+        reports_complete &= historical_sweep.complete;
+
+        let open_count = order_reports.len();
+
+        if has_fills {
             let filled_order_ids: ahash::AHashSet<_> = fill_reports
                 .iter()
                 .filter(|report| !report.is_settlement)
@@ -2752,24 +3235,48 @@ impl ExecutionClient for HyperliquidExecutionClient {
                 .iter()
                 .map(|report| report.venue_order_id)
                 .collect();
-            let historical_sweep = self
-                .http_client
-                .historical_order_status_reports_from_response(historical_orders.rows, None)
-                .context("failed to generate historical order status reports")?;
-            reports_complete &= historical_sweep.complete;
             let mut historical_reports = historical_sweep.reports;
             historical_reports.retain(|report| {
                 filled_order_ids.contains(&report.venue_order_id)
                     && !open_order_ids.contains(&report.venue_order_id)
             });
 
-            if let Some(fill_totals) = &fill_totals {
-                clamp_filled_reports_to_fills(&mut historical_reports, fill_totals);
-            }
             order_reports.extend(historical_reports);
         }
 
         set_reduce_only_snapshot_filled_qty(&self.core.cache(), &mut order_reports, &fill_reports);
+
+        for report in &mut order_reports {
+            report.client_order_id = resolve_report_cloid(
+                &unindexed_orders,
+                report.client_order_id,
+                report.venue_order_id,
+            );
+        }
+
+        for report in &mut fill_reports {
+            report.client_order_id = resolve_report_cloid(
+                &unindexed_orders,
+                report.client_order_id,
+                report.venue_order_id,
+            );
+        }
+
+        let history = &mut order_reports[open_count..];
+
+        if let Some(prices) = filled_limits {
+            reports_complete &= restore_filled_limit_prices(
+                &self.core.cache(),
+                history,
+                &mut fill_reports,
+                &prices,
+                fill_totals.as_mut(),
+            );
+        }
+
+        if let Some(fill_totals) = &fill_totals {
+            clamp_filled_reports_to_fills(history, fill_totals);
+        }
 
         let mut mass_status = ExecutionMassStatus::new(
             self.core.client_id,
@@ -3213,6 +3720,192 @@ async fn collect_reduce_only_cancel_fills(
     }
 }
 
+fn filled_limit_prices(
+    history: &[HyperliquidOrderStatusEntry],
+    fills: &[FillReport],
+    start: Option<UnixNanos>,
+) -> AHashMap<u64, Option<(Decimal, Decimal)>> {
+    let mut prices = AHashMap::new();
+
+    for entry in history {
+        if OrderStatus::from(entry.status) != OrderStatus::Filled {
+            continue;
+        }
+
+        let order = &entry.order;
+        let price = (order.order_type.as_deref() == Some("Limit"))
+            .then(|| (order.limit_px, order.orig_sz.abs() - order.sz.abs()));
+        prices
+            .entry(order.oid)
+            .and_modify(|px| *px = None)
+            .or_insert(price);
+    }
+
+    if let Some(start) = start {
+        for fill in fills
+            .iter()
+            .filter(|fill| !fill.is_settlement && fill.ts_event < start)
+        {
+            prices.remove(&venue_oid(fill.venue_order_id));
+        }
+    }
+
+    prices
+}
+
+fn restore_filled_limit_prices(
+    cache: &Cache,
+    reports: &mut [OrderStatusReport],
+    fills: &mut Vec<FillReport>,
+    prices: &AHashMap<u64, Option<(Decimal, Decimal)>>,
+    mut fill_totals: Option<&mut AHashMap<(InstrumentId, VenueOrderId), Decimal>>,
+) -> bool {
+    let mut missing = AHashMap::new();
+
+    for report in reports {
+        if !matches!(
+            report.order_status,
+            OrderStatus::Filled | OrderStatus::Canceled
+        ) || report.order_type != OrderType::Limit
+            || report.price.is_some()
+            || cache.client_order_id(&report.venue_order_id).is_some()
+        {
+            continue;
+        }
+
+        let Some(&Some(price)) = prices.get(&venue_oid(report.venue_order_id)) else {
+            continue;
+        };
+
+        missing.insert(report.venue_order_id, (report, price, Vec::new()));
+    }
+
+    if missing.is_empty() {
+        return true;
+    }
+
+    for fill in fills.iter().filter(|fill| !fill.is_settlement) {
+        if let Some((_, _, group)) = missing.get_mut(&fill.venue_order_id) {
+            group.push(fill);
+        }
+    }
+
+    let mut complete = true;
+    let mut duplicates = AHashSet::new();
+
+    for (oid, (report, (limit_px, size_delta), fills)) in missing {
+        let full_qty = fill_totals
+            .as_mut()
+            .and_then(|totals| totals.get_mut(&(report.instrument_id, oid)));
+
+        match filled_limit_price(cache, report, &fills, limit_px, size_delta, full_qty) {
+            Ok(Some((price, repeated))) => {
+                report.price = Some(price);
+                duplicates.extend(repeated);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                log::warn!("Invalid limit price for order {oid}: {e}");
+                complete = false;
+            }
+        }
+    }
+
+    if !duplicates.is_empty() {
+        fills.retain(|fill| !duplicates.contains(&fill.report_id));
+    }
+
+    complete
+}
+
+fn filled_limit_price(
+    cache: &Cache,
+    report: &OrderStatusReport,
+    fills: &[&FillReport],
+    limit_px: Decimal,
+    size_delta: Decimal,
+    full_qty: Option<&mut Decimal>,
+) -> anyhow::Result<Option<(Price, Vec<UUID4>)>> {
+    // A standalone snapshot without its execution client can infer a missing trade at the limit
+    let mut seen: AHashMap<_, &FillReport> = AHashMap::new();
+    let mut total = Decimal::ZERO;
+    let mut retained = Decimal::ZERO;
+    let mut duplicates = Vec::new();
+    let mut client_order_id = report.client_order_id;
+
+    for fill in fills {
+        if fill.instrument_id != report.instrument_id
+            || Some(fill.order_side) != report.order_side
+            || fill.last_qty.is_zero()
+            || !fill.last_px.is_positive()
+            || fill
+                .client_order_id
+                .zip(client_order_id)
+                .is_some_and(|(id, known)| !same_cloid(id, known))
+        {
+            return Ok(None);
+        }
+
+        client_order_id = client_order_id.or(fill.client_order_id);
+        retained += fill.last_qty.as_decimal();
+
+        if let Some(previous) = seen.get(&fill.trade_id) {
+            if !same_fill_report(previous, fill) {
+                return Ok(None);
+            }
+
+            duplicates.push(fill.report_id);
+            continue;
+        }
+
+        seen.insert(fill.trade_id, *fill);
+        total += fill.last_qty.as_decimal();
+    }
+
+    let can_clamp = report.reduce_only
+        && report.order_status == OrderStatus::Filled
+        && full_qty.as_deref() == Some(&retained);
+
+    if fills.is_empty()
+        || total > size_delta
+        || (total < size_delta && !can_clamp)
+        || client_order_id.is_some_and(|id| cache.order_exists(&id))
+    {
+        return Ok(None);
+    }
+
+    let price = Price::from_decimal_dp(limit_px, fills[0].last_px.precision)?;
+    anyhow::ensure!(
+        price.is_positive() && price.as_decimal() == limit_px,
+        "invalid limitPx {limit_px}"
+    );
+
+    // The reduce-only clamp must count the same trades as position reconciliation
+    if let Some(qty) = full_qty {
+        *qty -= retained - total;
+    }
+
+    Ok(Some((price, duplicates)))
+}
+
+fn same_cloid(id: ClientOrderId, known: ClientOrderId) -> bool {
+    id == known
+        || Cloid::from_hex(id.as_str())
+            .is_ok_and(|value| Cloid::from_hex(known.as_str()) == Ok(value))
+}
+
+fn same_fill_report(previous: &FillReport, fill: &FillReport) -> bool {
+    // Both callers validate any supplied client order ID before comparing repeated trades
+    let comparable = FillReport {
+        client_order_id: previous.client_order_id,
+        report_id: previous.report_id,
+        ts_init: previous.ts_init,
+        ..fill.clone()
+    };
+
+    comparable == *previous
+}
+
 fn set_reduce_only_snapshot_filled_qty(
     cache: &Cache,
     reports: &mut [OrderStatusReport],
@@ -3566,6 +4259,12 @@ fn process_stream_execution_report(
 
     *ts_last_report = (*ts_last_report).max(ts_venue(&report));
 
+    let trigger_causation_id = match &report {
+        ExecutionReport::Order(report) if report.order_status == OrderStatus::Filled => None,
+        ExecutionReport::Order(report) => Some(report.report_id),
+        ExecutionReport::Fill(report) => Some(report.report_id),
+    };
+
     let staged_parent_fill = resolve_fill_client_order_id(&mut report, dispatch_state);
     let staged_parent_terminal = staged_parent_terminal(&report, dispatch_state);
     let active_child_terminal = active_child_terminal(&report, dispatch_state);
@@ -3595,6 +4294,7 @@ fn process_stream_execution_report(
     handle_staged_parent_report(
         staged_parent_fill,
         staged_parent_terminal.filter(|_| !terminal_skipped),
+        trigger_causation_id,
         emitter,
         ws_client,
         http_client,
@@ -3609,6 +4309,7 @@ fn process_stream_execution_report(
         active_child_fill,
         active_child_terminal,
         terminal_skipped,
+        trigger_causation_id,
         emitter,
         ws_client,
         http_client,
@@ -3689,6 +4390,7 @@ fn active_child_fill(
 fn handle_staged_parent_report(
     staged_parent_fill: Option<ClientOrderId>,
     staged_parent_terminal: Option<(ClientOrderId, UnixNanos, bool)>,
+    causation_id: Option<UUID4>,
     emitter: &ExecutionEventEmitter,
     ws_client: &HyperliquidWebSocketClient,
     http_client: &HyperliquidHttpClient,
@@ -3703,7 +4405,8 @@ fn handle_staged_parent_report(
             .and_then(|(parent_id, _, has_fill)| has_fill.then_some(parent_id)));
 
     if let Some(parent_id) = staged_parent_fill
-        && let Some(children) = staged_brackets.lock().activate(&parent_id)
+        && let Some(children) =
+            release_staged_children(&parent_id, staged_brackets, emitter, causation_id)
     {
         spawn_staged_children(
             children,
@@ -3715,13 +4418,14 @@ fn handle_staged_parent_report(
             builder.clone(),
             clock,
             session_spawner,
+            causation_id,
         );
     }
 
     if let Some((parent_id, ts_event, false)) = staged_parent_terminal {
         let children = staged_brackets.lock().cancel_for_parent(&parent_id);
         for child in children {
-            emitter.emit_order_canceled(&child, None, ts_event);
+            emitter.emit_order_canceled(&child, None, ts_event, causation_id);
         }
     }
 }
@@ -3731,6 +4435,7 @@ fn handle_active_child_report(
     active_child_fill: Option<(ClientOrderId, Quantity, Quantity)>,
     active_child_terminal: Option<ClientOrderId>,
     terminal_skipped: bool,
+    causation_id: Option<UUID4>,
     emitter: &ExecutionEventEmitter,
     ws_client: &HyperliquidWebSocketClient,
     http_client: &HyperliquidHttpClient,
@@ -3758,7 +4463,20 @@ fn handle_active_child_report(
     }
 
     if let Some(client_order_id) = active_child_terminal.filter(|_| !terminal_skipped) {
-        let sibling = staged_brackets.lock().take_active_sibling(&client_order_id);
+        let (staged_sibling, sibling) = {
+            let mut state = staged_brackets.lock();
+
+            (
+                state.take_staged_sibling(&client_order_id),
+                state.take_active_sibling(&client_order_id),
+            )
+        };
+
+        if let Some(order) = staged_sibling {
+            let ts_event = get_atomic_clock_realtime().get_time_ns();
+            emitter.emit_order_canceled(&order, None, ts_event, causation_id);
+        }
+
         if let Some(sibling) = sibling {
             spawn_active_sibling_cancel(
                 sibling,
@@ -4158,6 +4876,23 @@ fn reconnect_reports_from_history(
     Ok(reports)
 }
 
+// Maps a CLOID to the client order ID it derives from and the venue order ID, when known
+type UnindexedOrders = AHashMap<ClientOrderId, (ClientOrderId, Option<VenueOrderId>)>;
+
+fn resolve_report_cloid(
+    unindexed_orders: &UnindexedOrders,
+    cloid: Option<ClientOrderId>,
+    venue_order_id: VenueOrderId,
+) -> Option<ClientOrderId> {
+    match unindexed_orders.get(&cloid?) {
+        // The venue accepts a repeated CLOID, so a known venue order ID must match
+        Some((client_order_id, known)) if known.is_none_or(|known| known == venue_order_id) => {
+            Some(*client_order_id)
+        }
+        _ => cloid,
+    }
+}
+
 // History holds only the latest status of each venue order, so the legs of a modify read as already
 // closed and a replacement the client never saw accepted shows no opening. Replays each tracked
 // order's chain as the live stream would: every leg newer than the bound one opens in creation
@@ -4272,6 +5007,30 @@ fn staged_parent_terminal(
 struct StagedBracketChild {
     order: OrderAny,
     request: HyperliquidExchangePlaceOrderRequest,
+    slippage_bps: u32,
+}
+
+impl StagedBracketChild {
+    fn validate_submission(&self) -> Result<(), OrderDeniedReason> {
+        validate_order_instructions(&self.order)?;
+        validate_derived_price(self.order.order_type(), self.request.price)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HeldChildrenAction {
+    Hold,
+    Submit,
+    Cancel,
+}
+
+struct RestoredBracket {
+    parent: OrderAny,
+    parent_request: HyperliquidExchangePlaceOrderRequest,
+    action: HeldChildrenAction,
+    staged_children: Vec<StagedBracketChild>,
+    active_children: Vec<StagedBracketChild>,
+    venue_order_ids: Vec<(ClientOrderId, VenueOrderId)>,
 }
 
 #[derive(Debug, Default)]
@@ -4286,6 +5045,17 @@ impl StagedBracketState {
         self.children_by_parent.insert(parent_id, children);
     }
 
+    fn held_slippage_bps(&self, parent_id: &ClientOrderId, order: &OrderAny) -> Option<u32> {
+        self.children_by_parent
+            .get(parent_id)?
+            .iter()
+            .find(|child| {
+                child.order.client_order_id() == order.client_order_id()
+                    && child.order.init_id() == order.init_id()
+            })
+            .map(|child| child.slippage_bps)
+    }
+
     fn activate(&mut self, parent_id: &ClientOrderId) -> Option<Vec<StagedBracketChild>> {
         let children = self.children_by_parent.remove(parent_id)?;
         self.track_active(&children);
@@ -4293,31 +5063,52 @@ impl StagedBracketState {
         Some(children)
     }
 
+    fn take_unsupported(
+        &mut self,
+        parent_id: &ClientOrderId,
+    ) -> Vec<(OrderAny, OrderDeniedReason)> {
+        let Some(children) = self.children_by_parent.get_mut(parent_id) else {
+            return Vec::new();
+        };
+
+        let mut unsupported = Vec::new();
+        children.retain(|child| match child.validate_submission() {
+            Ok(()) => true,
+            Err(reason) => {
+                unsupported.push((child.order.clone(), reason));
+                false
+            }
+        });
+
+        if children.is_empty() {
+            self.children_by_parent.remove(parent_id);
+        }
+
+        unsupported
+    }
+
     fn restore_active(&mut self, children: &[StagedBracketChild]) {
         self.track_active(children);
     }
 
     fn track_active(&mut self, children: &[StagedBracketChild]) {
-        let child_ids = children
-            .iter()
-            .map(|child| child.order.client_order_id())
-            .collect::<Vec<_>>();
+        for child in children {
+            self.active_children
+                .insert(child.order.client_order_id(), child.clone());
+        }
 
+        // A restored sibling can already be active, so link both directions
         for child in children {
             let child_id = child.order.client_order_id();
             if let Some(sibling_id) = child
                 .order
                 .linked_order_ids()
-                .and_then(|ids| ids.iter().find(|id| child_ids.contains(id)))
+                .and_then(|ids| ids.iter().find(|id| self.active_children.contains_key(*id)))
             {
                 self.active_siblings.insert(child_id, *sibling_id);
+                self.active_siblings.insert(*sibling_id, child_id);
             }
-            self.active_children.insert(child_id, child.clone());
         }
-    }
-
-    fn contains_parent(&self, parent_id: &ClientOrderId) -> bool {
-        self.children_by_parent.contains_key(parent_id)
     }
 
     fn cancel_child(&mut self, child_id: &ClientOrderId) -> Option<OrderAny> {
@@ -4347,6 +5138,12 @@ impl StagedBracketState {
         self.children_by_parent
             .remove(parent_id)
             .map_or_default(|children| children.into_iter().map(|child| child.order).collect())
+    }
+
+    fn take_staged_sibling(&mut self, client_order_id: &ClientOrderId) -> Option<OrderAny> {
+        let child = self.active_children.get(client_order_id)?;
+        let sibling_ids = child.order.linked_order_ids()?.to_vec();
+        sibling_ids.iter().find_map(|id| self.cancel_child(id))
     }
 
     fn take_active_sibling(
@@ -4641,9 +5438,7 @@ fn validate_query_order_fills(
 
         fill.client_order_id = Some(client_order_id);
         if let Some(previous) = unique.get(&fill.trade_id) {
-            fill.report_id = previous.report_id;
-            fill.ts_init = previous.ts_init;
-            if fill != *previous {
+            if !same_fill_report(previous, &fill) {
                 anyhow::bail!(
                     "conflicting duplicate trade {} for venue order {venue_order_id}",
                     fill.trade_id
@@ -5120,6 +5915,14 @@ fn order_normal_tpsl_submission(
     pairs.into_iter().unzip()
 }
 
+fn has_linked_orders(orders: &[OrderAny]) -> bool {
+    orders.iter().any(|order| {
+        order.contingency_type().is_some()
+            || order.parent_order_id().is_some()
+            || order.linked_order_ids().is_some_and(|ids| !ids.is_empty())
+    })
+}
+
 fn submission_validation_reason(
     error: &anyhow::Error,
     detail: impl FnOnce(&anyhow::Error) -> String,
@@ -5231,6 +6034,7 @@ async fn post_order_batch(
     staged_brackets: Arc<Mutex<StagedBracketState>>,
     clock: &'static AtomicTime,
     task_spawner: TaskSpawner,
+    causation_id: Option<UUID4>,
 ) {
     let cloid_hexes: Vec<Ustr> = requests
         .iter()
@@ -5255,6 +6059,7 @@ async fn post_order_batch(
         dispatch_state,
         staged_brackets,
         task_spawner,
+        causation_id,
     );
 
     match ws_client
@@ -5319,6 +6124,25 @@ async fn post_order_batch(
     }
 }
 
+// Restore can hold a child from an earlier version that submission would now deny
+fn release_staged_children(
+    parent_id: &ClientOrderId,
+    staged_brackets: &Mutex<StagedBracketState>,
+    emitter: &ExecutionEventEmitter,
+    causation_id: Option<UUID4>,
+) -> Option<Vec<StagedBracketChild>> {
+    let (unsupported, children) = {
+        let mut state = staged_brackets.lock();
+        (state.take_unsupported(parent_id), state.activate(parent_id))
+    };
+
+    for (order, reason) in &unsupported {
+        emitter.emit_order_denied(order, &reason.to_string(), causation_id);
+    }
+
+    children
+}
+
 #[expect(clippy::too_many_arguments)]
 fn spawn_staged_children(
     children: Vec<StagedBracketChild>,
@@ -5330,6 +6154,7 @@ fn spawn_staged_children(
     builder: Option<crate::http::models::HyperliquidExchangeBuilderFee>,
     clock: &'static AtomicTime,
     task_spawner: &TaskSpawner,
+    causation_id: Option<UUID4>,
 ) {
     let (orders, requests): (Vec<_>, Vec<_>) = children
         .into_iter()
@@ -5342,17 +6167,22 @@ fn spawn_staged_children(
     let http_client = http_client.clone();
     let child_spawner = task_spawner.clone();
 
+    // Startup mass status can begin before the task runs, and matches reports by CLOID
+    for (order, request) in orders.iter().zip(requests.iter()) {
+        let cloid = request.cloid.expect("order conversion must set a CLOID");
+        http_client.cache_client_order_id_cloid(order.client_order_id(), cloid);
+    }
+
     if let Err(e) = task_spawner.spawn(async move {
         for (order, request) in orders.iter().zip(requests.iter()) {
             let cloid = request.cloid.expect("order conversion must set a CLOID");
-            http_client.cache_client_order_id_cloid(order.client_order_id(), cloid);
             ws_client.cache_order_cloid_mapping(
                 Ustr::from(&cloid.to_hex()),
                 order.client_order_id(),
                 Some(request.reduce_only),
             );
             register_order_context_into(&dispatch_state, order);
-            task_emitter.emit_order_submitted(order);
+            task_emitter.emit_order_submitted(order, causation_id);
         }
 
         post_order_batch(
@@ -5368,6 +6198,7 @@ fn spawn_staged_children(
             staged_brackets,
             clock,
             child_spawner,
+            causation_id,
         )
         .await;
     }) {
@@ -5380,6 +6211,7 @@ fn spawn_staged_children(
                     detail: TASK_SHUTDOWN_DENIAL_REASON.to_string(),
                 }
                 .to_string(),
+                causation_id,
             );
         }
     }
@@ -5478,8 +6310,12 @@ fn spawn_active_sibling_resize(
         return;
     };
 
-    let generation =
-        dispatch_state.mark_pending_modify(client_order_id, old_venue_order_id, target_total_qty);
+    let generation = dispatch_state.mark_pending_modify(
+        client_order_id,
+        old_venue_order_id,
+        target_total_qty,
+        None,
+    );
     dispatch_state.stash_modify_request(client_order_id, order.clone());
     let action = HyperliquidExchangeAction::Modify {
         modify: HyperliquidExchangeModifyOrderRequest {
@@ -5541,6 +6377,7 @@ struct PostRejectionRoute {
     dispatch_state: Arc<WsDispatchState>,
     staged_brackets: Arc<Mutex<StagedBracketState>>,
     task_spawner: TaskSpawner,
+    causation_id: Option<UUID4>,
 }
 
 impl PostRejectionRoute {
@@ -5550,6 +6387,7 @@ impl PostRejectionRoute {
         http_client: &HyperliquidHttpClient,
         dispatch_state: Arc<WsDispatchState>,
         task_spawner: TaskSpawner,
+        causation_id: Option<UUID4>,
     ) -> Self {
         Self {
             emitter: emitter.clone(),
@@ -5558,6 +6396,7 @@ impl PostRejectionRoute {
             dispatch_state,
             staged_brackets: Arc::new(Mutex::new(StagedBracketState::default())),
             task_spawner,
+            causation_id,
         }
     }
 
@@ -5568,6 +6407,7 @@ impl PostRejectionRoute {
         dispatch_state: Arc<WsDispatchState>,
         staged_brackets: Arc<Mutex<StagedBracketState>>,
         task_spawner: TaskSpawner,
+        causation_id: Option<UUID4>,
     ) -> Self {
         Self {
             emitter: emitter.clone(),
@@ -5576,6 +6416,7 @@ impl PostRejectionRoute {
             dispatch_state,
             staged_brackets,
             task_spawner,
+            causation_id,
         }
     }
 
@@ -5618,6 +6459,7 @@ impl PostRejectionRoute {
                 order,
                 self.dispatch_state.cached_venue_order_id(&client_order_id),
                 ts_event,
+                None,
             );
         } else {
             if reason.contains(HYPERLIQUID_BUILDER_FEE_NOT_APPROVED) {
@@ -5632,15 +6474,21 @@ impl PostRejectionRoute {
                 && (normalized_reason.contains(&HYPERLIQUID_POST_ONLY_WOULD_MATCH.to_lowercase())
                     || normalized_reason
                         .contains("post-only order would have immediately matched"));
-            self.emitter
-                .emit_order_rejected(order, reason, ts_event, due_post_only);
+            self.emitter.emit_order_rejected(
+                order,
+                reason,
+                ts_event,
+                due_post_only,
+                self.causation_id,
+            );
             let staged_children = self
                 .staged_brackets
                 .lock()
                 .cancel_for_parent(&client_order_id);
 
             for child in staged_children {
-                self.emitter.emit_order_canceled(&child, None, ts_event);
+                self.emitter
+                    .emit_order_canceled(&child, None, ts_event, self.causation_id);
             }
         }
 
@@ -5973,7 +6821,7 @@ mod tests {
         },
         events::{
             AccountState, OrderEventAny, OrderPendingCancel, OrderPendingUpdate,
-            order::spec::OrderFillVoidedSpec,
+            order::spec::{OrderAcceptedSpec, OrderFillVoidedSpec, OrderSubmittedSpec},
         },
         identifiers::{
             AccountId, ClientOrderId, InstrumentId, PositionId, StrategyId, TradeId, TraderId,
@@ -6017,6 +6865,10 @@ mod tests {
                 HyperliquidExchangeTif, HyperliquidFill, HyperliquidOrderStatusEntry, PerpMeta,
             },
             parse::{create_instrument_from_def, parse_perp_instruments},
+        },
+        websocket::{
+            client::tests::end_transport,
+            handler::tests::{capture_logs, captured_logs},
         },
     };
 
@@ -6063,7 +6915,12 @@ mod tests {
         );
 
         client.ws_client.connect().await.unwrap();
-        assert_eq!(handshakes.recv().await, Some(()));
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), handshakes.recv())
+                .await
+                .unwrap(),
+            Some(())
+        );
         assert!(client.ws_client.request_reconnect());
         tokio::time::timeout(Duration::from_secs(5), handshakes.recv())
             .await
@@ -6093,8 +6950,9 @@ mod tests {
         });
 
         let drive = async {
-            tokio::time::sleep(interval + Duration::from_millis(1)).await;
-            assert!(observed.try_recv().is_err());
+            let outage =
+                tokio::time::timeout(interval + Duration::from_millis(1), observed.recv()).await;
+            assert!(outage.is_err(), "refresh ran during the outage: {outage:?}");
 
             tokio::time::resume();
             upgrades.add_permits(1);
@@ -6113,12 +6971,15 @@ mod tests {
             }
 
             tokio::time::pause();
-            tokio::time::sleep(interval).await;
-            assert!(observed.try_recv().is_err());
+            let after_stop = tokio::time::timeout(interval, observed.recv()).await;
+            assert!(
+                after_stop.is_err(),
+                "refresh ran after shutdown: {after_stop:?}"
+            );
             tokio::time::resume();
         };
 
-        tokio::time::timeout(interval * 5, async { tokio::join!(refresh, drive) })
+        tokio::time::timeout(interval * 5, async { tokio::join!(biased; refresh, drive) })
             .await
             .unwrap();
         server.abort();
@@ -6996,7 +7857,46 @@ mod tests {
                 },
                 cloid: Some(Cloid::from_client_order_id(ClientOrderId::from(id))),
             },
+            slippage_bps: 50,
         }
+    }
+
+    #[rstest]
+    fn test_held_slippage_requires_matching_order_initialization() {
+        let parent_id = ClientOrderId::from("O-PARENT");
+        let mut held = staged_child("O-CHILD-1", "O-CHILD-2");
+        held.slippage_bps = 37;
+        let original = held.order.clone();
+        let reused = staged_child("O-CHILD-1", "O-CHILD-2").order;
+        let mut state = StagedBracketState::default();
+        state.stage(parent_id, vec![held]);
+
+        assert_eq!(state.held_slippage_bps(&parent_id, &original), Some(37));
+        assert_eq!(state.held_slippage_bps(&parent_id, &reused), None);
+    }
+
+    #[rstest]
+    fn test_staged_child_activation_links_restored_active_sibling() {
+        let parent_id = ClientOrderId::from("O-BRACKET-P");
+        let take_profit_id = ClientOrderId::from("O-BRACKET-TP");
+        let stop_loss_id = ClientOrderId::from("O-BRACKET-SL");
+        let mut state = StagedBracketState::default();
+        state.stage(
+            parent_id,
+            vec![staged_child("O-BRACKET-TP", "O-BRACKET-SL")],
+        );
+        state.restore_active(&[staged_child("O-BRACKET-SL", "O-BRACKET-TP")]);
+
+        state.activate(&parent_id).unwrap();
+
+        let sibling_id = |id| {
+            state
+                .active_sibling(id)
+                .map(|sibling| sibling.order.client_order_id())
+        };
+
+        assert_eq!(sibling_id(&take_profit_id), Some(stop_loss_id));
+        assert_eq!(sibling_id(&stop_loss_id), Some(take_profit_id));
     }
 
     #[rstest]
@@ -7042,6 +7942,72 @@ mod tests {
         assert!(state.activate(&parent_id).is_none());
         assert_eq!(sibling.order.client_order_id(), second_id);
         assert!(state.take_active_sibling(&second_id).is_none());
+    }
+
+    #[rstest]
+    #[case::base(false)]
+    #[case::quote(true)]
+    fn test_restore_order_context_tracks_only_base_quantity(#[case] quote_quantity: bool) {
+        let client = make_execution_client();
+        let order = limit_order_with_flags("O-RESTORED-QTY", quote_quantity, false);
+        let request = staged_child("O-RESTORED-QTY", "O-SIBLING").request;
+
+        client.restore_order_context(&order, &request);
+
+        let client_order_id = order.client_order_id();
+        assert_eq!(
+            client
+                .ws_dispatch_state
+                .lookup_context(&client_order_id)
+                .is_none(),
+            quote_quantity,
+        );
+        assert_eq!(
+            client
+                .http_client
+                .cached_client_order_id_cloid(&client_order_id),
+            request.cloid,
+        );
+    }
+
+    #[rstest]
+    fn test_restore_order_context_keeps_tracked_venue_order_id() {
+        let client = make_execution_client();
+        let mut order = limit_order_with_flags("O-RESTORED", false, false);
+        let request = staged_child("O-RESTORED", "O-SIBLING").request;
+        let client_order_id = order.client_order_id();
+        let account_id = client.core.account_id;
+        let submitted = OrderSubmittedSpec::builder()
+            .client_order_id(client_order_id)
+            .account_id(account_id)
+            .build();
+        let accepted = OrderAcceptedSpec::builder()
+            .client_order_id(client_order_id)
+            .venue_order_id(VenueOrderId::from("901"))
+            .account_id(account_id)
+            .build();
+        order.apply(OrderEventAny::Submitted(submitted)).unwrap();
+        order.apply(OrderEventAny::Accepted(accepted)).unwrap();
+
+        client.restore_order_context(&order, &request);
+        let restored = client
+            .ws_dispatch_state
+            .cached_venue_order_id(&client_order_id);
+
+        // A modify gives the order a new venue order ID before the cache applies the event
+        let modified = VenueOrderId::from("902");
+        client
+            .ws_dispatch_state
+            .record_venue_order_id(client_order_id, modified);
+        client.restore_order_context(&order, &request);
+
+        assert_eq!(restored, Some(VenueOrderId::from("901")));
+        assert_eq!(
+            client
+                .ws_dispatch_state
+                .cached_venue_order_id(&client_order_id),
+            Some(modified)
+        );
     }
 
     #[rstest]
@@ -7456,6 +8422,8 @@ mod tests {
                     UnixNanos::default(),
                     false,
                     Some(original),
+                    None,
+                    None,
                 )))
             }
             Some(OrderStatus::PendingCancel) => {
@@ -7470,6 +8438,7 @@ mod tests {
                     UnixNanos::default(),
                     false,
                     Some(original),
+                    None,
                 )))
             }
             None => None,
@@ -7482,8 +8451,9 @@ mod tests {
 
         let targets = [Quantity::from("0.0002"), Quantity::from("0.0003")];
         let target = targets[modifies - 1];
+
         for quantity in targets.into_iter().take(modifies) {
-            state.mark_pending_modify(cid, original, quantity);
+            state.mark_pending_modify(cid, original, quantity, None);
             let mut request = staged_child(cid.as_str(), "O-SIBLING").request;
             request.size = quantity.as_decimal();
             state.stash_modify_request(cid, request);
@@ -7643,7 +8613,7 @@ mod tests {
             UnixNanos::default(),
         );
         let target = Quantity::from("0.0002");
-        state.mark_pending_modify(cid, VenueOrderId::new("100"), target);
+        state.mark_pending_modify(cid, VenueOrderId::new("100"), target, None);
         let mut request = staged_child(cid.as_str(), "O-SIBLING").request;
         request.size = target.as_decimal();
         state.stash_modify_request(cid, request);
@@ -7987,6 +8957,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         );
 
         let open = client
@@ -8002,6 +8973,7 @@ mod tests {
             Some(instrument.id()),
             None,
             Some(VenueOrderId::new("301")),
+            None,
             None,
             None,
         );
@@ -8044,6 +9016,7 @@ mod tests {
                     None,
                     None,
                     Some(probe.command_id),
+                    None,
                 ))
                 .await
                 .unwrap();
@@ -8109,7 +9082,7 @@ mod tests {
         );
         super::dispatch_order_fill(&old_fill, &state, &emitter, UnixNanos::default());
         let target = Quantity::from("0.0002");
-        state.mark_pending_modify(cid, VenueOrderId::new("100"), target);
+        state.mark_pending_modify(cid, VenueOrderId::new("100"), target, None);
 
         for oid in ["100", "101"] {
             let (_, corrective) = handle_execution_report(
@@ -8216,12 +9189,15 @@ mod tests {
                     UnixNanos::default(),
                     false,
                     Some(VenueOrderId::new("100")),
+                    None,
+                    None,
                 )))
                 .unwrap();
         }
 
         let target = Quantity::from("0.8");
-        state.mark_pending_modify(cid, VenueOrderId::new("100"), target);
+        state.mark_pending_modify(cid, VenueOrderId::new("100"), target, None);
+
         let mut reports: Vec<_> = ["100", "101"]
             .into_iter()
             .map(|oid| {
@@ -8284,7 +9260,12 @@ mod tests {
         state.register_context(test_context(cid));
         state.insert_accepted(cid);
         state.record_venue_order_id(cid, VenueOrderId::new("100"));
-        state.mark_pending_modify(cid, VenueOrderId::new("100"), Quantity::from("0.0001"));
+        state.mark_pending_modify(
+            cid,
+            VenueOrderId::new("100"),
+            Quantity::from("0.0001"),
+            None,
+        );
 
         let mut canceled = make_status_report(Some(cid.as_str()), "101", OrderStatus::Canceled);
         canceled.price = Some(Price::from("56740.0"));
@@ -8492,6 +9473,7 @@ mod tests {
                 &http_client,
                 state.clone(),
                 tasks.spawner().unwrap(),
+                None,
             );
 
             if rejected {
@@ -9038,6 +10020,7 @@ mod tests {
             state.clone(),
             brackets.clone(),
             tasks.spawner().unwrap(),
+            None,
         );
         let fill = make_fill_report_with_qty(
             Some(cid.as_str()),
@@ -9191,6 +10174,7 @@ mod tests {
             &http_client,
             state.clone(),
             tasks.spawner().unwrap(),
+            None,
         );
         let emitted = rejection_route.emit_once(
             &order,
@@ -9233,6 +10217,7 @@ mod tests {
             &http_client,
             state.clone(),
             tasks.spawner().unwrap(),
+            None,
         );
         let emitted = rejection_route.emit_once(
             &order,
@@ -9419,6 +10404,7 @@ mod tests {
             cid,
             VenueOrderId::new("old-voi"),
             test_context(cid).quantity,
+            None,
         );
 
         ws_client.cache_cloid_mapping(cloid_for("O-HER-BUF"), cid);
@@ -9490,7 +10476,7 @@ mod tests {
         state.register_context(context);
         state.insert_accepted(cid);
         state.record_venue_order_id(cid, VenueOrderId::new("old-voi"));
-        state.mark_pending_modify(cid, VenueOrderId::new("old-voi"), target_total);
+        state.mark_pending_modify(cid, VenueOrderId::new("old-voi"), target_total, None);
 
         ws_client.cache_cloid_mapping(cloid_for("O-HER-CR-QTY"), cid);
 
@@ -9617,7 +10603,7 @@ mod tests {
         state.insert_accepted(cid);
         state.record_venue_order_id(cid, VenueOrderId::new(old_voi));
 
-        state.mark_pending_modify(cid, VenueOrderId::new(old_voi), target_total);
+        state.mark_pending_modify(cid, VenueOrderId::new(old_voi), target_total, None);
         state.stash_modify_request(cid, limit_request(Decimal::from(1)));
 
         state.record_filled_qty(cid, Quantity::from("0.165"));
@@ -9683,7 +10669,7 @@ mod tests {
         state.register_context(context);
         state.insert_accepted(cid);
         state.record_venue_order_id(cid, VenueOrderId::new(old_voi));
-        state.mark_pending_modify(cid, VenueOrderId::new(old_voi), target_total);
+        state.mark_pending_modify(cid, VenueOrderId::new(old_voi), target_total, None);
         state.stash_modify_request(cid, limit_request(Decimal::from(1)));
         state.record_filled_qty(cid, Quantity::from("0.165"));
 
@@ -9739,7 +10725,7 @@ mod tests {
         state.register_context(context);
         state.insert_accepted(cid);
         state.record_venue_order_id(cid, VenueOrderId::new("445117664938"));
-        state.mark_pending_modify(cid, VenueOrderId::new("445117664938"), target_total);
+        state.mark_pending_modify(cid, VenueOrderId::new("445117664938"), target_total, None);
         state.stash_modify_request(cid, limit_request(Decimal::from(1)));
 
         let accepted = make_status_report_with_quantity(
@@ -9784,7 +10770,7 @@ mod tests {
         state.register_context(context);
         state.insert_accepted(cid);
         state.record_venue_order_id(cid, VenueOrderId::new("445117664938"));
-        state.mark_pending_modify(cid, VenueOrderId::new("445117664938"), target_total);
+        state.mark_pending_modify(cid, VenueOrderId::new("445117664938"), target_total, None);
         state.stash_modify_request(cid, limit_request(Decimal::from(1)));
 
         let buffered = make_fill_report_with_qty(
@@ -9835,7 +10821,7 @@ mod tests {
         state.register_context(context);
         state.insert_accepted(cid);
         state.record_venue_order_id(cid, VenueOrderId::new("445117664938"));
-        state.mark_pending_modify(cid, VenueOrderId::new("445117664938"), target_total);
+        state.mark_pending_modify(cid, VenueOrderId::new("445117664938"), target_total, None);
         state.stash_modify_request(cid, limit_request(Decimal::from(1)));
         state.record_filled_qty(cid, target_total);
 
@@ -9880,7 +10866,7 @@ mod tests {
         state.register_context(context);
         state.insert_accepted(cid);
         state.record_venue_order_id(cid, VenueOrderId::new("445117686214"));
-        state.mark_pending_modify(cid, VenueOrderId::new("445117686214"), target_total);
+        state.mark_pending_modify(cid, VenueOrderId::new("445117686214"), target_total, None);
         state.stash_modify_request(cid, limit_request("0.835".parse::<Decimal>().unwrap()));
         state.record_filled_qty(cid, Quantity::from("0.465"));
 
@@ -10281,6 +11267,100 @@ mod tests {
     }
 
     #[rstest]
+    #[case::unexpected_stream_end(true)]
+    #[case::requested_shutdown(false)]
+    #[tokio::test]
+    async fn test_execution_stream_end_after_restart(#[case] unexpected: bool) {
+        let _capture = capture_logs().await;
+        let clock: &'static AtomicTime =
+            Box::leak(Box::new(AtomicTime::new(false, UnixNanos::default())));
+        let app = Router::new()
+            .route("/info", post(bootstrap_info))
+            .route("/ws", get(|upgrade| bootstrap_ws(upgrade, false)))
+            .with_state(clock);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let timeout = Duration::from_secs(5);
+
+        let cache = Rc::new(RefCell::new(Cache::default()));
+
+        let core = ExecutionClientCore::new(
+            TraderId::from("TESTER-001"),
+            *HYPERLIQUID_CLIENT_ID,
+            *HYPERLIQUID_VENUE,
+            OmsType::Netting,
+            AccountId::from("HYPERLIQUID-001"),
+            AccountType::Margin,
+            None,
+            cache.clone(),
+        );
+
+        let wallet = PrivateKeySigner::random();
+        let key = Zeroizing::new(format!("{:#x}", wallet.to_bytes()));
+
+        let config = HyperliquidExecutionClientConfig {
+            private_key: Some(SecretString::from(key.to_string())),
+            vault_address: Some(wallet.address().to_string()),
+            environment: HyperliquidEnvironment::Testnet,
+            base_url_http: Some(format!("http://{addr}/info")),
+            base_url_ws: Some(format!("ws://{addr}/ws")),
+            max_retries: 0,
+            ..Default::default()
+        };
+
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        replace_exec_event_sender(sender);
+        let mut client = HyperliquidExecutionClient::new(core, config).unwrap();
+        client.instruments_pending.take();
+        client.start().unwrap();
+
+        let register_account = async {
+            let ExecutionEvent::Account(state) = events.recv().await.unwrap() else {
+                panic!("expected initial account state");
+            };
+
+            let account = AccountAny::Margin(MarginAccount::new(state, true));
+            cache.borrow_mut().add_account(account).unwrap();
+        };
+
+        let (connected, ()) = tokio::time::timeout(timeout, async {
+            tokio::join!(client.connect(), register_account)
+        })
+        .await
+        .unwrap();
+
+        connected.unwrap();
+        wait_until_async(
+            || async { client.ws_client.subscription_count() == 4 },
+            timeout,
+        )
+        .await;
+        client.disconnect().await.unwrap();
+        assert!(!client.is_connected());
+
+        client.connect().await.unwrap();
+        assert!(client.is_connected());
+        assert!(client.ws_client.is_active());
+
+        if unexpected {
+            end_transport(&client.ws_client, timeout).await;
+        }
+
+        client.disconnect().await.unwrap();
+        server.abort();
+
+        assert!(!client.is_connected());
+        assert_eq!(
+            captured_logs()
+                .iter()
+                .filter(|message| *message == "WebSocket stream ended unexpectedly")
+                .count(),
+            usize::from(unexpected),
+        );
+    }
+
+    #[rstest]
     #[tokio::test]
     async fn test_reconnect_recovers_fills_during_account_bootstrap() {
         let frames: Value = load_test_data("ws_account_states.json");
@@ -10291,7 +11371,7 @@ mod tests {
         let clock: &'static AtomicTime = Box::leak(Box::new(AtomicTime::new(false, ts_start)));
         let app = Router::new()
             .route("/info", post(bootstrap_info))
-            .route("/ws", get(bootstrap_ws))
+            .route("/ws", get(|upgrade| bootstrap_ws(upgrade, true)))
             .with_state(clock);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -10383,10 +11463,11 @@ mod tests {
         Json(response)
     }
 
-    async fn bootstrap_ws(upgrade: WebSocketUpgrade) -> Response {
-        upgrade.on_upgrade(|mut socket| async move {
-            let mut reconnected = false;
-
+    async fn bootstrap_ws(
+        upgrade: WebSocketUpgrade,
+        mut reconnect_on_user_events: bool,
+    ) -> Response {
+        upgrade.on_upgrade(move |mut socket| async move {
             while let Some(Ok(Message::Text(text))) = socket.next().await {
                 let request: Value = serde_json::from_str(&text).unwrap();
                 if request["method"] != "subscribe" {
@@ -10403,8 +11484,8 @@ mod tests {
                     .await
                     .unwrap();
 
-                if !reconnected && subscription["type"] == "userEvents" {
-                    reconnected = true;
+                if reconnect_on_user_events && subscription["type"] == "userEvents" {
+                    reconnect_on_user_events = false;
                     socket
                         .send(Message::Text(RECONNECTED.into()))
                         .await
@@ -10441,7 +11522,7 @@ mod tests {
     async fn test_overdue_cancel_waits_for_reconnect_notification() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let app = Router::new().route("/ws", get(bootstrap_ws));
+        let app = Router::new().route("/ws", get(|upgrade| bootstrap_ws(upgrade, true)));
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let connected = Arc::new(tokio::sync::Notify::new());
         let (publish, publication) = std::sync::mpsc::sync_channel(1);
@@ -10823,6 +11904,7 @@ mod tests {
                 client_order_id,
                 VenueOrderId::new(old_leg),
                 Quantity::from(target),
+                None,
             );
         }
 

@@ -1,0 +1,45 @@
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "result": [
+    {
+      "timestamp": 1797429600000,
+      "index_price": 43746.31,
+      "interest_8h": -0.000007593067403606469,
+      "interest_1h": 0.0000024511259515276417,
+      "prev_index_price": 44033.39
+    },
+    {
+      "timestamp": 1797433200000,
+      "index_price": 43401.8,
+      "interest_8h": -0.00000460033415936047,
+      "interest_1h": 4.4472219031781626E-8,
+      "prev_index_price": 43746.31
+    },
+    {
+      "timestamp": 1797436800000,
+      "index_price": 42794.3,
+      "interest_8h": -0.00000967809032389981,
+      "interest_1h": -0.000007445000009408704,
+      "prev_index_price": 43401.8
+    },
+    {
+      "timestamp": 1797440400000,
+      "index_price": 42815.16,
+      "interest_8h": -0.000016013058022119347,
+      "interest_1h": -0.000007398648460473693,
+      "prev_index_price": 42794.3
+    },
+    {
+      "timestamp": 1797444000000,
+      "index_price": 42646.64,
+      "interest_8h": -0.000015221088820372785,
+      "interest_1h": -4.938694999806444E-7,
+      "prev_index_price": 42815.16
+    }
+  ],
+  "usIn": 1798033453612305,
+  "usOut": 1798033453616610,
+  "usDiff": 4305,
+  "testnet": true
+}

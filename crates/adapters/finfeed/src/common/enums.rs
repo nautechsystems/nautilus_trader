@@ -256,7 +256,9 @@ pub enum OhlcvUnit {
     Other(Ustr),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, EnumString)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, AsRefStr, Display, EnumString,
+)]
 pub(crate) enum Exchange {
     #[strum(serialize = "KALSHI")]
     Kalshi,

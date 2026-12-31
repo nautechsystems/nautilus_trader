@@ -157,6 +157,7 @@ impl ExecutionClientFactory for DeribitExecutionClientFactory {
         let account_type = AccountType::Margin;
 
         let client_id = ClientId::from(name);
+
         let core = ExecutionClientCore::new(
             trader_id,
             client_id,
@@ -241,6 +242,7 @@ mod tests {
         setup_test_env();
 
         let factory = DeribitDataClientFactory::new();
+
         let config = DeribitDataClientConfig {
             product_types: vec![DeribitProductType::Future],
             environment: crate::common::enums::DeribitEnvironment::Testnet,

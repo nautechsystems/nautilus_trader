@@ -13,8 +13,6 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use std::cmp::Ord;
-
 use alloy_primitives::U256;
 
 use crate::defi::tick_map::liquidity_math::liquidity_math_add;

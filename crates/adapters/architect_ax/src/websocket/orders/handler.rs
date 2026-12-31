@@ -54,6 +54,8 @@ pub struct WsOrderInfo {
     pub symbol: Ustr,
     /// Numeric AX client ID.
     pub cid: u64,
+    /// Originating submit command ID for rejection correlation.
+    pub command_id: Option<UUID4>,
 }
 
 #[derive(Debug)]
@@ -115,12 +117,14 @@ pub(crate) struct AxOrdersWsFeedHandler {
     message_queue: VecDeque<AxOrdersWsMessage>,
     orders_metadata: Arc<DashMap<ClientOrderId, OrderMetadata>>,
     venue_to_client_order_id: Arc<DashMap<VenueOrderId, ClientOrderId>>,
+    cancel_tracking: Arc<parking_lot::Mutex<super::client::CancelTracking>>,
     has_authenticated_session: bool,
     needs_session_restore: bool,
 }
 
 impl AxOrdersWsFeedHandler {
     /// Creates a new [`AxOrdersWsFeedHandler`] instance.
+    #[expect(clippy::too_many_arguments)]
     #[must_use]
     pub(crate) fn new(
         signal: Arc<AtomicBool>,
@@ -130,6 +134,7 @@ impl AxOrdersWsFeedHandler {
         cancel_on_disconnect: Option<bool>,
         orders_metadata: Arc<DashMap<ClientOrderId, OrderMetadata>>,
         venue_to_client_order_id: Arc<DashMap<VenueOrderId, ClientOrderId>>,
+        cancel_tracking: Arc<parking_lot::Mutex<super::client::CancelTracking>>,
     ) -> Self {
         Self {
             signal,
@@ -148,6 +153,7 @@ impl AxOrdersWsFeedHandler {
             message_queue: VecDeque::new(),
             orders_metadata,
             venue_to_client_order_id,
+            cancel_tracking,
             has_authenticated_session: false,
             needs_session_restore: false,
         }
@@ -300,6 +306,7 @@ impl AxOrdersWsFeedHandler {
                                 .push_back(AxOrdersWsMessage::PlaceOrderError {
                                     client_order_id: order_info.client_order_id,
                                     reason,
+                                    command_id: order_info.command_id,
                                 });
                         }
                         OrderSendError::Ambiguous(reason) => {
@@ -344,11 +351,28 @@ impl AxOrdersWsFeedHandler {
             oid: order_id.to_string(),
         };
 
+        if let Some(command_id) = command_id {
+            let mut tracking = self.cancel_tracking.lock();
+            if !tracking.attempts.contains_key(&command_id) {
+                tracking
+                    .direct_cancels
+                    .entry(client_order_id)
+                    .or_default()
+                    .push_back((VenueOrderId::new(order_id), command_id));
+            }
+        }
+
         if let Err(e) = self.send_json(&msg).await {
             log::error!("Failed to send cancel order message: {e}");
 
             match e {
                 OrderSendError::NotSent(reason) => {
+                    if let Some(command_id) = command_id {
+                        self.cancel_tracking
+                            .lock()
+                            .remove_direct_cancel(client_order_id, command_id);
+                    }
+
                     self.message_queue
                         .push_back(AxOrdersWsMessage::CancelOrderError {
                             client_order_id,
@@ -453,6 +477,12 @@ impl AxOrdersWsFeedHandler {
                     } else {
                         self.auth_tracker.fail("Reconnecting");
                         self.needs_session_restore = true;
+                    }
+
+                    {
+                        let mut tracking = self.cancel_tracking.lock();
+                        tracking.direct_cancels.clear();
+                        tracking.ambiguous_cancel_rejections.clear();
                     }
 
                     return Some(vec![AxOrdersWsMessage::Reconnected]);
@@ -674,6 +704,9 @@ mod tests {
             cancel_on_disconnect,
             Arc::new(DashMap::new()),
             Arc::new(DashMap::new()),
+            Arc::new(parking_lot::Mutex::new(
+                super::super::client::CancelTracking::default(),
+            )),
         )
     }
 
@@ -836,6 +869,9 @@ mod tests {
             Some(true),
             Arc::new(DashMap::new()),
             Arc::new(DashMap::new()),
+            Arc::new(parking_lot::Mutex::new(
+                super::super::client::CancelTracking::default(),
+            )),
         );
         cmd_tx.send(HandlerCommand::SetClient(inner)).unwrap();
         raw_tx
@@ -890,6 +926,9 @@ mod tests {
             Some(true),
             Arc::new(DashMap::new()),
             Arc::new(DashMap::new()),
+            Arc::new(parking_lot::Mutex::new(
+                super::super::client::CancelTracking::default(),
+            )),
         );
         handler.session_failed = true;
         handler.awaiting_login = false;
@@ -900,6 +939,7 @@ mod tests {
             client_order_id,
             symbol: Ustr::from("EURUSD-PERP"),
             cid: 42,
+            command_id: None,
         };
 
         cmd_tx
@@ -937,6 +977,7 @@ mod tests {
             AxOrdersWsMessage::PlaceOrderError {
                 client_order_id: id,
                 reason,
+                ..
             } if id == client_order_id && reason == "Orders WebSocket session authentication failed"
         ));
         let cancel = handler.next().await.unwrap();
@@ -972,6 +1013,9 @@ mod tests {
             Some(true),
             Arc::new(DashMap::new()),
             Arc::new(DashMap::new()),
+            Arc::new(parking_lot::Mutex::new(
+                super::super::client::CancelTracking::default(),
+            )),
         );
         handler.session_failed = true;
         handler.awaiting_login = false;
@@ -981,6 +1025,7 @@ mod tests {
             client_order_id,
             symbol: Ustr::from("EURUSD-PERP"),
             cid: 42,
+            command_id: None,
         };
 
         let command_count = 32;
@@ -1063,6 +1108,7 @@ mod tests {
             client_order_id,
             symbol: Ustr::from("EURUSD-PERP"),
             cid: 42,
+            command_id: None,
         };
 
         handler
@@ -1100,6 +1146,7 @@ mod tests {
             AxOrdersWsMessage::PlaceOrderError {
                 client_order_id: id,
                 reason,
+                ..
             } if id == client_order_id && reason == "Orders WebSocket session login pending"
         ));
         let cancel = handler.message_queue.pop_front().unwrap();
@@ -1116,6 +1163,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_reconnected_clears_stale_direct_cancels_in_handler() {
+        let (_cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel();
+        let signal = Arc::new(AtomicBool::new(false));
+        let auth_tracker = AuthTracker::new();
+
+        let cancel_tracking = Arc::new(parking_lot::Mutex::new(
+            super::super::client::CancelTracking::default(),
+        ));
+
+        let client_order_id = ClientOrderId::from("CID-RECONNECT");
+        cancel_tracking
+            .lock()
+            .direct_cancels
+            .entry(client_order_id)
+            .or_default()
+            .push_back((VenueOrderId::from("OID-RECONNECT"), UUID4::new()));
+
+        let mut handler = AxOrdersWsFeedHandler::new(
+            signal,
+            cmd_rx,
+            raw_rx,
+            auth_tracker,
+            Some(false),
+            Arc::new(DashMap::new()),
+            Arc::new(DashMap::new()),
+            cancel_tracking.clone(),
+        );
+
+        raw_tx
+            .send((0, Message::Text(nautilus_network::RECONNECTED.into())))
+            .unwrap();
+
+        let msg = handler.next().await.expect("expected Reconnected message");
+        assert!(matches!(msg, AxOrdersWsMessage::Reconnected));
+        assert!(cancel_tracking.lock().direct_cancels.is_empty());
+    }
+
+    #[tokio::test]
     async fn test_login_timeout_emits_error_before_close() {
         let (_cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let (_raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1128,6 +1214,9 @@ mod tests {
             Some(true),
             Arc::new(DashMap::new()),
             Arc::new(DashMap::new()),
+            Arc::new(parking_lot::Mutex::new(
+                super::super::client::CancelTracking::default(),
+            )),
         );
         handler.login_deadline = Some(tokio::time::Instant::now());
 
@@ -1150,6 +1239,7 @@ mod tests {
                 client_order_id,
                 symbol: Ustr::from("EURUSD-PERP"),
                 cid: 1012,
+                command_id: None,
             },
         );
 
@@ -1183,6 +1273,7 @@ mod tests {
                 client_order_id,
                 symbol: Ustr::from("EURUSD-PERP"),
                 cid,
+                command_id: None,
             },
         );
 
@@ -1256,6 +1347,7 @@ mod tests {
             client_order_id,
             symbol: Ustr::from("EURUSD-PERP"),
             cid,
+            command_id: None,
         };
 
         if send_failure {
@@ -1363,6 +1455,7 @@ mod tests {
                 client_order_id,
                 symbol: Ustr::from("EURUSD-PERP"),
                 cid: 1018,
+                command_id: None,
             },
         );
 

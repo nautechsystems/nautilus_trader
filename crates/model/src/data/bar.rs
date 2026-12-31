@@ -178,26 +178,7 @@ pub const BAR_SPEC_12_MONTH_LAST: BarSpecification = BarSpecification {
 #[must_use]
 pub fn get_bar_interval(bar_type: &BarType) -> SignedDuration {
     let spec = bar_type.spec();
-    let step = step_to_i64(spec.step);
-    match spec.aggregation {
-        BarAggregation::Millisecond => SignedDuration::from_millis(step),
-        BarAggregation::Second => SignedDuration::from_secs(step),
-        BarAggregation::Minute => SignedDuration::from_mins(step),
-        BarAggregation::Hour => SignedDuration::from_hours(step),
-        BarAggregation::Day => duration_days(step),
-        BarAggregation::Week => {
-            duration_days(step.checked_mul(7).expect("`step` overflows i64 days"))
-        }
-        BarAggregation::Month => {
-            // Proxy for comparing bar lengths
-            duration_days(step.checked_mul(30).expect("`step` overflows i64 days"))
-        }
-        BarAggregation::Year => {
-            // Proxy for comparing bar lengths
-            duration_days(step.checked_mul(365).expect("`step` overflows i64 days"))
-        }
-        _ => panic!("Aggregation not time based"),
-    }
+    time_interval(spec.step, spec.aggregation).expect("Aggregation not time based")
 }
 
 /// Returns the bar interval as `UnixNanos`.
@@ -229,8 +210,9 @@ pub fn get_time_bar_start(
 /// Returns the previous, current, and next time bar boundaries in UTC.
 ///
 /// Days and longer periods follow local calendar boundaries in `time_zone`. The origin offset
-/// shifts the nominal civil boundary before resolving DST gaps and folds. Shorter periods retain
-/// UTC alignment. Gaps shift forward; folds use the first occurrence.
+/// shifts the nominal civil boundary before resolving DST gaps and folds. For months, a negative
+/// offset counts back from the start of each month. Shorter periods retain UTC alignment. Gaps
+/// shift forward; folds use the first occurrence.
 /// `calendar_origin` keeps the recurrence grid anchored to a timer's starting local date;
 /// `None` uses the current local date.
 ///
@@ -263,24 +245,18 @@ pub fn get_time_bar_bounds(
 
     match spec.aggregation {
         BarAggregation::Day | BarAggregation::Week => {
-            let (span, days_per_period) = if spec.aggregation == BarAggregation::Day {
-                (Span::new().try_days(step).expect("valid day step"), step)
+            let (span, days_per_period, date) = if spec.aggregation == BarAggregation::Day {
+                let span = Span::new().try_days(step).expect("valid day step");
+                (span, step, reference_date)
             } else {
-                (
-                    Span::new().try_weeks(step).expect("valid week step"),
-                    step * 7,
-                )
-            };
-
-            let date = if spec.aggregation == BarAggregation::Week {
-                reference_date
+                let span = Span::new().try_weeks(step).expect("valid week step");
+                let week_start = reference_date
                     .checked_sub(
                         Span::new()
                             .days(i64::from(reference_date.weekday().to_monday_zero_offset())),
                     )
-                    .expect("valid week start")
-            } else {
-                reference_date
+                    .expect("valid week start");
+                (span, step * 7, week_start)
             };
 
             let days = date
@@ -302,14 +278,20 @@ pub fn get_time_bar_bounds(
             let origin_year = reference_date.year();
             let base = Date::new(origin_year, 1, 1)
                 .expect("valid year start")
-                .at(0, 0, 0, 0)
-                .checked_add(origin)
-                .expect("valid month origin");
+                .at(0, 0, 0, 0);
 
             let boundary = |months: i64| {
-                let civil = base
-                    .checked_add(Span::new().try_months(months).expect("valid month step"))
-                    .expect("valid month boundary");
+                let months = Span::new().try_months(months).expect("valid month step");
+                // A positive origin names a day of the month, clamped in shorter months.
+                // A negative origin counts back from the start of each month.
+                let civil = if origin.is_negative() {
+                    base.checked_add(months)
+                        .and_then(|start| start.checked_add(origin))
+                } else {
+                    base.checked_add(origin)
+                        .and_then(|start| start.checked_add(months))
+                }
+                .expect("valid month boundary");
                 time_zone.to_timestamp(civil).expect("valid month boundary")
             };
 
@@ -336,31 +318,18 @@ pub fn get_time_bar_bounds(
             let index = origin_year + years.div_euclid(step) * step;
             find_calendar_bounds(now, index, step, boundary)
         }
-        _ => {
-            let origin_offset = origin;
-
-            let start = match spec.aggregation {
-                BarAggregation::Millisecond => {
-                    find_closest_smaller_time(now, origin_offset, SignedDuration::from_millis(step))
-                }
-                BarAggregation::Second => {
-                    find_closest_smaller_time(now, origin_offset, SignedDuration::from_secs(step))
-                }
-                BarAggregation::Minute => {
-                    find_closest_smaller_time(now, origin_offset, SignedDuration::from_mins(step))
-                }
-                BarAggregation::Hour => {
-                    find_closest_smaller_time(now, origin_offset, SignedDuration::from_hours(step))
-                }
-                _ => panic!(
-                    "Aggregation type {} not supported for time bars",
-                    spec.aggregation
-                ),
-            };
-
+        BarAggregation::Millisecond
+        | BarAggregation::Second
+        | BarAggregation::Minute
+        | BarAggregation::Hour => {
             let interval = get_bar_interval(bar_type);
+            let start = find_closest_smaller_time(now, origin, interval);
             (start - interval, start, start + interval)
         }
+        _ => panic!(
+            "Aggregation type {} not supported for time bars",
+            spec.aggregation
+        ),
     }
 }
 
@@ -410,6 +379,30 @@ fn find_closest_smaller_time(
     let num_periods = time_difference.as_nanos().div_euclid(period_ns);
 
     base_time + SignedDuration::from_nanos_i128(num_periods * period_ns)
+}
+
+// Months and years use proxies of 30 and 365 days for comparing bar lengths
+fn time_interval(step: NonZeroUsize, aggregation: BarAggregation) -> Option<SignedDuration> {
+    let step = step_to_i64(step);
+    let interval = match aggregation {
+        BarAggregation::Millisecond => SignedDuration::from_millis(step),
+        BarAggregation::Second => SignedDuration::from_secs(step),
+        BarAggregation::Minute => SignedDuration::from_mins(step),
+        BarAggregation::Hour => SignedDuration::from_hours(step),
+        BarAggregation::Day => duration_days(step),
+        BarAggregation::Week => {
+            duration_days(step.checked_mul(7).expect("`step` overflows i64 days"))
+        }
+        BarAggregation::Month => {
+            duration_days(step.checked_mul(30).expect("`step` overflows i64 days"))
+        }
+        BarAggregation::Year => {
+            duration_days(step.checked_mul(365).expect("`step` overflows i64 days"))
+        }
+        _ => return None,
+    };
+
+    Some(interval)
 }
 
 fn duration_days(days: i64) -> SignedDuration {
@@ -625,29 +618,12 @@ impl BarSpecification {
     /// large for the interval arithmetic.
     #[must_use]
     pub fn timedelta(&self) -> SignedDuration {
-        let step = step_to_i64(self.step);
-        match self.aggregation {
-            BarAggregation::Millisecond => SignedDuration::from_millis(step),
-            BarAggregation::Second => SignedDuration::from_secs(step),
-            BarAggregation::Minute => SignedDuration::from_mins(step),
-            BarAggregation::Hour => SignedDuration::from_hours(step),
-            BarAggregation::Day => duration_days(step),
-            BarAggregation::Week => {
-                duration_days(step.checked_mul(7).expect("`step` overflows i64 days"))
-            }
-            BarAggregation::Month => {
-                // Proxy for comparing bar lengths
-                duration_days(step.checked_mul(30).expect("`step` overflows i64 days"))
-            }
-            BarAggregation::Year => {
-                // Proxy for comparing bar lengths
-                duration_days(step.checked_mul(365).expect("`step` overflows i64 days"))
-            }
-            _ => panic!(
+        time_interval(self.step, self.aggregation).unwrap_or_else(|| {
+            panic!(
                 "Timedelta not supported for aggregation type: {:?}",
                 self.aggregation
-            ),
-        }
+            )
+        })
     }
 
     /// Return a value indicating whether the aggregation method is time-driven:
@@ -931,6 +907,17 @@ pub struct BarTypeParseError {
     position: usize,
 }
 
+impl BarTypeParseError {
+    #[cold]
+    fn new(input: &str, token: &str, position: usize) -> Self {
+        Self {
+            input: input.to_string(),
+            token: token.to_string(),
+            position,
+        }
+    }
+}
+
 impl FromStr for BarType {
     type Err = BarTypeParseError;
 
@@ -940,115 +927,57 @@ impl FromStr for BarType {
         let composite_str = parts.next();
 
         if let Some(extra) = parts.next() {
-            return Err(BarTypeParseError {
-                input: s.to_string(),
-                token: extra.to_string(),
-                position: 5,
-            });
+            return Err(BarTypeParseError::new(s, extra, 5));
         }
 
         let mut pieces = standard.rsplitn(5, '-');
         let mut rev_pieces = [""; 5];
         for piece in rev_pieces.iter_mut().rev() {
-            *piece = pieces.next().ok_or_else(|| BarTypeParseError {
-                input: s.to_string(),
-                token: String::new(),
-                position: 0,
-            })?;
+            *piece = pieces
+                .next()
+                .ok_or_else(|| BarTypeParseError::new(s, "", 0))?;
         }
 
-        let instrument_id =
-            InstrumentId::from_str(rev_pieces[0]).map_err(|_| BarTypeParseError {
-                input: s.to_string(),
-                token: rev_pieces[0].to_string(),
-                position: 0,
-            })?;
-
-        let step = rev_pieces[1].parse().map_err(|_| BarTypeParseError {
-            input: s.to_string(),
-            token: rev_pieces[1].to_string(),
-            position: 1,
-        })?;
-
-        let aggregation =
-            BarAggregation::from_str(rev_pieces[2]).map_err(|_| BarTypeParseError {
-                input: s.to_string(),
-                token: rev_pieces[2].to_string(),
-                position: 2,
-            })?;
-
-        let price_type = PriceType::from_str(rev_pieces[3]).map_err(|_| BarTypeParseError {
-            input: s.to_string(),
-            token: rev_pieces[3].to_string(),
-            position: 3,
-        })?;
-
-        let aggregation_source =
-            AggregationSource::from_str(rev_pieces[4]).map_err(|_| BarTypeParseError {
-                input: s.to_string(),
-                token: rev_pieces[4].to_string(),
-                position: 4,
-            })?;
-
-        let spec = BarSpecification::new_checked(step, aggregation, price_type).map_err(|_| {
-            BarTypeParseError {
-                input: s.to_string(),
-                token: rev_pieces[1].to_string(),
-                position: 1,
-            }
-        })?;
+        let instrument_id = InstrumentId::from_str(rev_pieces[0])
+            .map_err(|_| BarTypeParseError::new(s, rev_pieces[0], 0))?;
+        let step = rev_pieces[1]
+            .parse()
+            .map_err(|_| BarTypeParseError::new(s, rev_pieces[1], 1))?;
+        let aggregation = BarAggregation::from_str(rev_pieces[2])
+            .map_err(|_| BarTypeParseError::new(s, rev_pieces[2], 2))?;
+        let price_type = PriceType::from_str(rev_pieces[3])
+            .map_err(|_| BarTypeParseError::new(s, rev_pieces[3], 3))?;
+        let aggregation_source = AggregationSource::from_str(rev_pieces[4])
+            .map_err(|_| BarTypeParseError::new(s, rev_pieces[4], 4))?;
+        let spec = BarSpecification::new_checked(step, aggregation, price_type)
+            .map_err(|_| BarTypeParseError::new(s, rev_pieces[1], 1))?;
 
         if let Some(composite_str) = composite_str {
             let mut composite_pieces = composite_str.rsplitn(3, '-');
             let mut rev_composite_pieces = [""; 3];
             for piece in rev_composite_pieces.iter_mut().rev() {
-                *piece = composite_pieces.next().ok_or_else(|| BarTypeParseError {
-                    input: s.to_string(),
-                    token: String::new(),
-                    position: 5,
-                })?;
+                *piece = composite_pieces
+                    .next()
+                    .ok_or_else(|| BarTypeParseError::new(s, "", 5))?;
             }
 
-            let composite_step =
-                rev_composite_pieces[0]
-                    .parse()
-                    .map_err(|_| BarTypeParseError {
-                        input: s.to_string(),
-                        token: rev_composite_pieces[0].to_string(),
-                        position: 5,
-                    })?;
-
-            let composite_aggregation =
-                BarAggregation::from_str(rev_composite_pieces[1]).map_err(|_| {
-                    BarTypeParseError {
-                        input: s.to_string(),
-                        token: rev_composite_pieces[1].to_string(),
-                        position: 6,
-                    }
-                })?;
-
+            let composite_step = rev_composite_pieces[0]
+                .parse()
+                .map_err(|_| BarTypeParseError::new(s, rev_composite_pieces[0], 5))?;
+            let composite_aggregation = BarAggregation::from_str(rev_composite_pieces[1])
+                .map_err(|_| BarTypeParseError::new(s, rev_composite_pieces[1], 6))?;
             let composite_aggregation_source = AggregationSource::from_str(rev_composite_pieces[2])
-                .map_err(|_| BarTypeParseError {
-                    input: s.to_string(),
-                    token: rev_composite_pieces[2].to_string(),
-                    position: 7,
-                })?;
+                .map_err(|_| BarTypeParseError::new(s, rev_composite_pieces[2], 7))?;
 
-            BarSpecification::new_checked(composite_step, composite_aggregation, price_type)
-                .map_err(|_| BarTypeParseError {
-                    input: s.to_string(),
-                    token: rev_composite_pieces[0].to_string(),
-                    position: 5,
-                })?;
-
-            Ok(Self::new_composite(
+            Self::new_composite_checked(
                 instrument_id,
                 spec,
                 aggregation_source,
                 composite_step,
                 composite_aggregation,
                 composite_aggregation_source,
-            ))
+            )
+            .map_err(|_| BarTypeParseError::new(s, rev_composite_pieces[0], 5))
         } else {
             Ok(Self::Standard {
                 instrument_id,
@@ -1723,6 +1652,42 @@ mod tests {
         "2026-02-28T05:00:00Z",
         "2026-03-31T04:00:00Z"
     )]
+    #[case::negative_month_two_days(
+        BarAggregation::Month,
+        "UTC",
+        "2026-03-15T12:00:00Z",
+        -172_800,
+        "2026-01-30T00:00:00Z",
+        "2026-02-27T00:00:00Z",
+        "2026-03-30T00:00:00Z"
+    )]
+    #[case::negative_month_five_days(
+        BarAggregation::Month,
+        "America/New_York",
+        "2026-03-15T12:00:00Z",
+        -432_000,
+        "2026-01-27T05:00:00Z",
+        "2026-02-24T05:00:00Z",
+        "2026-03-27T04:00:00Z"
+    )]
+    #[case::negative_month_leap_february(
+        BarAggregation::Month,
+        "UTC",
+        "2024-03-15T12:00:00Z",
+        -172_800,
+        "2024-01-30T00:00:00Z",
+        "2024-02-28T00:00:00Z",
+        "2024-03-30T00:00:00Z"
+    )]
+    #[case::negative_month_over_one_month(
+        BarAggregation::Month,
+        "UTC",
+        "2026-03-15T12:00:00Z",
+        -3_456_000,
+        "2026-01-20T00:00:00Z",
+        "2026-02-20T00:00:00Z",
+        "2026-03-22T00:00:00Z"
+    )]
     #[case::leap_origin(
         BarAggregation::Year,
         "America/New_York",
@@ -2152,6 +2117,14 @@ mod tests {
         let bar_type = bar_type_with_raw_step(1_usize << 40, BarAggregation::Year);
         let now = timestamp("2024-07-21T12:00:00Z");
         let _ = get_time_bar_start(now, &bar_type, None);
+    }
+
+    #[rstest]
+    #[should_panic(expected = "Aggregation type VOLUME not supported for time bars")]
+    fn test_get_time_bar_bounds_unsupported_aggregation_panics() {
+        let bar_type = BarType::from("BTCUSDT-PERP.BINANCE-100-VOLUME-LAST-INTERNAL");
+        let now = timestamp("2024-07-21T12:00:00Z");
+        let _ = get_time_bar_bounds(now, &bar_type, None, &TimeZone::UTC, None);
     }
 
     #[rstest]
@@ -3053,5 +3026,11 @@ mod property_tests {
                 "now {now} must fall within one interval of start {start}"
             );
         }
+    }
+
+    #[rstest]
+    #[should_panic(expected = "Timedelta not supported for aggregation type: Tick")]
+    fn test_timedelta_unsupported_aggregation_panics() {
+        let _ = BarSpecification::new(1, BarAggregation::Tick, PriceType::Last).timedelta();
     }
 }

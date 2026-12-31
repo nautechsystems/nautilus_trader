@@ -22,10 +22,13 @@ use nautilus_core::UnixNanos;
 use nautilus_model::{
     data::{
         Bar, BarType, BookOrder, InstrumentStatus, OrderBookDelta, OrderBookDeltas, QuoteTick,
-        TradeTick,
+        TradeTick, bar::BAR_SPEC_5_MINUTE_LAST,
     },
-    enums::{BookAction, LiquiditySide, MarketStatusAction, OrderSide, OrderStatus, RecordFlag},
-    identifiers::{AccountId, ClientOrderId, InstrumentId, TradeId, VenueOrderId},
+    enums::{
+        AggregationSource, BookAction, LiquiditySide, MarketStatusAction, OrderSide, OrderStatus,
+        RecordFlag,
+    },
+    identifiers::{AccountId, InstrumentId, TradeId, VenueOrderId},
     instruments::{Instrument, InstrumentAny},
     reports::{FillReport, OrderStatusReport},
     types::{Money, Price, Quantity},
@@ -36,9 +39,10 @@ use ustr::Ustr;
 use crate::{
     common::enums::CoinbaseProductStatus,
     http::parse::{
-        coinbase_side_to_aggressor, parse_epoch_secs_timestamp, parse_order_side,
-        parse_order_side_optional, parse_order_status, parse_order_type, parse_price,
-        parse_quantity, parse_rfc3339_timestamp, parse_time_in_force,
+        coinbase_side_to_aggressor, parse_cancel_reason, parse_client_order_id,
+        parse_epoch_secs_timestamp, parse_order_side, parse_order_side_optional,
+        parse_order_status, parse_order_type, parse_price, parse_quantity, parse_rfc3339_timestamp,
+        parse_time_in_force,
     },
     websocket::messages::{
         WsBookSide, WsCandle, WsL2DataEvent, WsL2Update, WsOrderUpdate, WsStatusProduct, WsTicker,
@@ -55,7 +59,7 @@ pub fn parse_ws_trade(
     let price = parse_price(&trade.price, instrument.price_precision())?;
     let size = parse_quantity(&trade.size, instrument.size_precision())?;
     let aggressor_side = coinbase_side_to_aggressor(&trade.side);
-    let trade_id = TradeId::new(&trade.trade_id);
+    let trade_id = TradeId::new_checked(&trade.trade_id).context("failed to parse trade_id")?;
     let ts_event = parse_rfc3339_timestamp(&trade.time)?;
 
     TradeTick::new_checked(
@@ -89,6 +93,14 @@ pub fn parse_ws_ticker(
         ask_size,
         ts_event,
         ts_init,
+    )
+}
+
+pub(crate) fn candle_bar_type(instrument_id: InstrumentId) -> BarType {
+    BarType::new(
+        instrument_id,
+        BAR_SPEC_5_MINUTE_LAST,
+        AggregationSource::External,
     )
 }
 
@@ -238,9 +250,13 @@ fn ws_book_side_to_order_side(side: WsBookSide) -> OrderSide {
 /// promotes the `Accepted` status to `PartiallyFilled` when the cumulative
 /// fill is positive but below the total quantity, mirroring the REST parser.
 ///
+/// Omits an invalid client order ID and, unless it is empty, logs a warning with the venue order ID.
+///
 /// # Errors
 ///
-/// Returns an error if any numeric field cannot be parsed against the instrument precision.
+/// Returns an error if:
+/// - The order ID is invalid.
+/// - Any numeric field cannot be parsed against the instrument precision.
 pub fn parse_ws_user_event_to_order_status_report(
     update: &WsOrderUpdate,
     instrument: &InstrumentAny,
@@ -256,12 +272,9 @@ pub fn parse_ws_user_event_to_order_status_report(
     let time_in_force = parse_time_in_force(Some(update.time_in_force));
     let mut order_status = parse_order_status(update.status);
 
-    let venue_order_id = VenueOrderId::new(&update.order_id);
-    let client_order_id = if update.client_order_id.is_empty() {
-        None
-    } else {
-        Some(ClientOrderId::new(&update.client_order_id))
-    };
+    let venue_order_id =
+        VenueOrderId::new_checked(&update.order_id).context("failed to parse order_id")?;
+    let client_order_id = parse_client_order_id(&update.client_order_id, venue_order_id);
 
     let filled_qty = if update.cumulative_quantity.is_empty() {
         Quantity::zero(size_precision)
@@ -313,6 +326,12 @@ pub fn parse_ws_user_event_to_order_status_report(
         report = report.with_avg_px(avg_decimal);
     }
 
+    report.cancel_reason = parse_cancel_reason(
+        order_status,
+        &update.cancel_reason,
+        &[&update.reject_reason],
+    );
+
     Ok(report)
 }
 
@@ -327,6 +346,14 @@ pub fn parse_ws_user_event_to_order_status_report(
 ///   multi-fill orders)
 /// - `commission`: the commission delta since the previous cumulative state
 /// - `trade_id`: synthesized from the order ID plus the new cumulative total
+///
+/// Omits an invalid client order ID and, unless it is empty, logs a warning with the venue order ID.
+///
+/// # Errors
+///
+/// Returns an error if:
+/// - The order ID is invalid.
+/// - The order side is invalid.
 #[allow(clippy::too_many_arguments)]
 pub fn parse_ws_user_event_to_fill_report(
     update: &WsOrderUpdate,
@@ -342,12 +369,9 @@ pub fn parse_ws_user_event_to_fill_report(
 ) -> anyhow::Result<FillReport> {
     let instrument_id = instrument.id();
 
-    let venue_order_id = VenueOrderId::new(&update.order_id);
-    let client_order_id = if update.client_order_id.is_empty() {
-        None
-    } else {
-        Some(ClientOrderId::new(&update.client_order_id))
-    };
+    let venue_order_id =
+        VenueOrderId::new_checked(&update.order_id).context("failed to parse order_id")?;
+    let client_order_id = parse_client_order_id(&update.client_order_id, venue_order_id);
     let order_side = parse_order_side(&update.order_side)?;
 
     Ok(FillReport::new(
@@ -418,6 +442,7 @@ mod tests {
         types::{Currency, Price},
     };
     use rstest::rstest;
+    use serde_json::json;
 
     use super::*;
     use crate::{
@@ -470,6 +495,27 @@ mod tests {
             }
             _ => panic!("Expected MarketTrades"),
         }
+    }
+
+    #[rstest]
+    #[case::empty("")]
+    #[case::whitespace(" ")]
+    #[case::non_ascii("99509870é")]
+    #[case::overlong("1111111111111111111111111111111111111")]
+    fn test_parse_ws_trade_rejects_invalid_trade_id(#[case] trade_id: &str) {
+        let json = load_test_fixture("ws_market_trades.json");
+        let msg: CoinbaseWsMessage = serde_json::from_str(&json).unwrap();
+
+        let CoinbaseWsMessage::MarketTrades { mut events, .. } = msg else {
+            panic!("expected MarketTrades, was {msg:?}");
+        };
+
+        let trade = &mut events[0].trades[0];
+        trade.trade_id = trade_id.to_string();
+
+        let error = parse_ws_trade(trade, &test_instrument(), UnixNanos::default()).unwrap_err();
+
+        assert_eq!(error.to_string(), "failed to parse trade_id");
     }
 
     #[rstest]
@@ -765,6 +811,75 @@ mod tests {
         assert_eq!(report.ts_init, ts_init);
     }
 
+    fn user_order_update() -> WsOrderUpdate {
+        let json = load_test_fixture("ws_user.json");
+        let msg: CoinbaseWsMessage = serde_json::from_str(&json).unwrap();
+        match msg {
+            CoinbaseWsMessage::User { events, .. } => events[0].orders[0].clone(),
+            other => panic!("expected User, was {other:?}"),
+        }
+    }
+
+    fn parse_user_order(update: &WsOrderUpdate) -> anyhow::Result<OrderStatusReport> {
+        parse_ws_user_event_to_order_status_report(
+            update,
+            &test_instrument(),
+            AccountId::new("COINBASE-001"),
+            UnixNanos::from(2),
+            UnixNanos::from(3),
+        )
+    }
+
+    fn parse_user_fill(update: &WsOrderUpdate) -> anyhow::Result<FillReport> {
+        parse_ws_user_event_to_fill_report(
+            update,
+            Quantity::from("0.00050000"),
+            Price::from("68900.50"),
+            Money::from("0.05 USD"),
+            TradeId::new("trade-1"),
+            &test_instrument(),
+            AccountId::new("COINBASE-001"),
+            LiquiditySide::Maker,
+            UnixNanos::from(2),
+            UnixNanos::from(3),
+        )
+    }
+
+    #[rstest]
+    #[case::empty("")]
+    #[case::whitespace(" ")]
+    #[case::non_ascii("venue-é")]
+    fn test_parse_ws_user_event_rejects_invalid_order_id(#[case] order_id: &str) {
+        let mut update = user_order_update();
+        update.order_id = order_id.to_string();
+
+        let order_error = parse_user_order(&update).unwrap_err();
+        let fill_error = parse_user_fill(&update).unwrap_err();
+
+        assert_eq!(order_error.to_string(), "failed to parse order_id");
+        assert_eq!(fill_error.to_string(), "failed to parse order_id");
+    }
+
+    #[rstest]
+    #[case::whitespace(" ")]
+    #[case::non_ascii("client-é")]
+    fn test_parse_ws_user_event_omits_invalid_client_order_id(#[case] client_order_id: &str) {
+        let mut update = user_order_update();
+        let mut expected_order = parse_user_order(&update).unwrap();
+        let mut expected_fill = parse_user_fill(&update).unwrap();
+        update.client_order_id = client_order_id.to_string();
+
+        let order = parse_user_order(&update).unwrap();
+        let fill = parse_user_fill(&update).unwrap();
+
+        expected_order.client_order_id = None;
+        expected_order.report_id = order.report_id;
+        expected_fill.client_order_id = None;
+        expected_fill.report_id = fill.report_id;
+        assert_eq!(order, expected_order);
+        assert_eq!(fill, expected_fill);
+    }
+
     #[rstest]
     fn test_parse_ws_user_event_to_order_status_report_promotes_partial_fill() {
         let mut update = WsOrderUpdate {
@@ -804,6 +919,86 @@ mod tests {
         assert_eq!(report.order_status, OrderStatus::PartiallyFilled);
         assert_eq!(report.filled_qty, Quantity::from("0.50000000"));
         assert_eq!(report.quantity, Quantity::from("1.00000000"));
+    }
+
+    #[rstest]
+    #[case::canceled("CANCELLED", json!({"cancel_reason": "User requested cancel"}), Some("User requested cancel"))]
+    #[case::canceled_absent("CANCELLED", json!({}), None)]
+    #[case::canceled_blank("CANCELLED", json!({"cancel_reason": "  "}), None)]
+    #[case::canceled_unspecified("CANCELLED", json!({"cancel_reason": "REJECT_REASON_UNSPECIFIED"}), None)]
+    #[case::canceled_irrelevant("CANCELLED", json!({"reject_Reason": "HOLD_FAILURE"}), None)]
+    #[case::expired("EXPIRED", json!({"cancel_reason": "Order expired"}), Some("Order expired"))]
+    #[case::expired_absent("EXPIRED", json!({}), None)]
+    #[case::expired_blank("EXPIRED", json!({"cancel_reason": ""}), None)]
+    #[case::expired_unspecified("EXPIRED", json!({"cancel_reason": "REJECT_REASON_UNSPECIFIED"}), None)]
+    #[case::expired_irrelevant("EXPIRED", json!({"cancel_reason": "", "reject_Reason": "HOLD_FAILURE"}), None)]
+    #[case::rejected_sent_key("FAILED", json!({"reject_Reason": "HOLD_FAILURE"}), Some("HOLD_FAILURE"))]
+    #[case::rejected_documented_key("FAILED", json!({"reject_reason": "HOLD_FAILURE"}), Some("HOLD_FAILURE"))]
+    #[case::rejected_absent("FAILED", json!({}), None)]
+    #[case::rejected_blank("FAILED", json!({"reject_Reason": ""}), None)]
+    #[case::rejected_unspecified("FAILED", json!({"reject_Reason": "REJECT_REASON_UNSPECIFIED"}), None)]
+    #[case::rejected_irrelevant("FAILED", json!({"cancel_reason": "User requested cancel"}), None)]
+    #[case::open("OPEN", json!({"cancel_reason": "User requested cancel", "reject_Reason": "HOLD_FAILURE"}), None)]
+    #[case::cancel_queued("CANCEL_QUEUED", json!({"cancel_reason": "User requested cancel"}), None)]
+    #[case::filled("FILLED", json!({"cancel_reason": "User requested cancel"}), None)]
+    fn test_parse_ws_user_event_to_order_status_report_sets_only_cancel_reason(
+        #[case] status: &str,
+        #[case] reasons: serde_json::Value,
+        #[case] expected: Option<&str>,
+    ) {
+        let json = load_test_fixture("ws_user_canceled.json");
+        let mut payload: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let fields = payload["events"][0]["orders"][0].as_object_mut().unwrap();
+        fields.insert("status".to_string(), status.into());
+        fields.retain(|key, _| !["cancel_reason", "reject_Reason"].contains(&key.as_str()));
+
+        let mut expected_report = parse_user_payload(payload.clone());
+        payload["events"][0]["orders"][0]
+            .as_object_mut()
+            .unwrap()
+            .extend(reasons.as_object().unwrap().clone());
+
+        let report = parse_user_payload(payload);
+
+        expected_report.report_id = report.report_id;
+        expected_report.cancel_reason = expected.map(str::to_string);
+        assert_eq!(report, expected_report);
+    }
+
+    #[rstest]
+    #[case::canceled(
+        "ws_user_canceled.json",
+        OrderStatus::Canceled,
+        "User requested cancel"
+    )]
+    #[case::expired("ws_user_expired.json", OrderStatus::Expired, "Order expired")]
+    fn test_parse_ws_user_event_to_order_status_report_carries_captured_reason(
+        #[case] fixture: &str,
+        #[case] expected_status: OrderStatus,
+        #[case] expected_reason: &str,
+    ) {
+        let payload = serde_json::from_str(&load_test_fixture(fixture)).unwrap();
+
+        let report = parse_user_payload(payload);
+
+        assert_eq!(report.order_status, expected_status);
+        assert_eq!(report.cancel_reason.as_deref(), Some(expected_reason));
+    }
+
+    fn parse_user_payload(payload: serde_json::Value) -> OrderStatusReport {
+        let CoinbaseWsMessage::User { events, .. } = serde_json::from_value(payload).unwrap()
+        else {
+            panic!("expected User message");
+        };
+
+        parse_ws_user_event_to_order_status_report(
+            &events[0].orders[0],
+            &test_instrument(),
+            AccountId::new("COINBASE-001"),
+            UnixNanos::from(2),
+            UnixNanos::from(3),
+        )
+        .unwrap()
     }
 
     #[rstest]

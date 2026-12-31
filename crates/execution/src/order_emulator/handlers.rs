@@ -81,25 +81,140 @@ impl Handler<OrderEventAny> for OrderEmulatorOnEventHandler {
     }
 
     fn handle(&self, event: &OrderEventAny) {
-        if let Some(emulator) = self.emulator.upgrade() {
-            match emulator.try_borrow_mut() {
-                Ok(mut emulator) => emulator.on_event(event),
-                Err(_) => {
-                    // The emulator published this event while handling another
-                    // call; defer it so contingency handling is not dropped.
-                    if let Some(pending) = self.pending_messages.upgrade() {
-                        let message = PendingMessage::Event(Box::new(event.clone()));
-                        let mut pending = pending.borrow_mut();
+        let Some(emulator) = self.emulator.upgrade() else {
+            return;
+        };
 
-                        // Denial must cancel linked orders before queued callbacks can release them
-                        if matches!(event, OrderEventAny::Denied(_)) {
-                            pending.push_front(message);
-                        } else {
-                            pending.push_back(message);
-                        }
-                    }
-                }
-            }
+        if let Ok(mut emulator) = emulator.try_borrow_mut() {
+            emulator.on_event(event);
+            return;
         }
+
+        // The emulator published this event while handling another
+        // call; defer it so contingency handling is not dropped.
+        let Some(pending) = self.pending_messages.upgrade() else {
+            return;
+        };
+
+        let message = PendingMessage::Event(Box::new(event.clone()));
+        let mut pending = pending.borrow_mut();
+
+        // Denial must cancel linked orders before queued callbacks can release them
+        if matches!(event, OrderEventAny::Denied(_)) {
+            pending.push_front(message);
+        } else {
+            pending.push_back(message);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{cell::RefCell, collections::VecDeque, rc::Rc};
+
+    use nautilus_common::{cache::Cache, clock::VirtualClock, msgbus::Handler};
+    use nautilus_core::{UUID4, WeakCell};
+    use nautilus_model::{
+        enums::{OrderSide, OrderType, TriggerType},
+        events::{OrderCanceled, OrderDenied, OrderEventAny},
+        identifiers::{ClientOrderId, InstrumentId, StrategyId, TraderId},
+        orders::{Order, OrderTestBuilder},
+        types::{Price, Quantity},
+    };
+    use rstest::rstest;
+    use ustr::Ustr;
+
+    use super::*;
+
+    #[rstest]
+    fn test_on_event_handler_defers_reentrant_events_with_denied_first() {
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let cache = Rc::new(RefCell::new(Cache::new(None, None)));
+        let emulator = Rc::new(RefCell::new(OrderEmulator::new(clock, cache.clone())));
+        let pending = Rc::new(RefCell::new(VecDeque::new()));
+
+        let handler = OrderEmulatorOnEventHandler::new(
+            Ustr::from("test-handler"),
+            WeakCell::from(Rc::downgrade(&emulator)),
+            WeakCell::from(Rc::downgrade(&pending)),
+        );
+
+        let trader_id = TraderId::from("TRADER-001");
+        let strategy_id = StrategyId::from("STRATEGY-001");
+        let instrument_id = InstrumentId::from("ETHUSDT-PERP.BINANCE");
+        let canceled = OrderEventAny::Canceled(OrderCanceled::new(
+            trader_id,
+            strategy_id,
+            instrument_id,
+            ClientOrderId::from("O-CANCELED"),
+            UUID4::new(),
+            0.into(),
+            0.into(),
+            false,
+            None,
+            None,
+            None,
+            None,
+        ));
+        let denied = OrderEventAny::Denied(OrderDenied::new(
+            trader_id,
+            strategy_id,
+            instrument_id,
+            ClientOrderId::from("O-DENIED"),
+            Ustr::from("risk denied"),
+            UUID4::new(),
+            0.into(),
+            0.into(),
+            None,
+        ));
+
+        {
+            let _active_borrow = emulator.borrow_mut();
+            handler.handle(&canceled);
+            handler.handle(&denied);
+        }
+
+        let queued = pending.borrow();
+        assert_eq!(queued.len(), 2);
+        assert!(matches!(
+            &queued[0],
+            PendingMessage::Event(event) if matches!(event.as_ref(), OrderEventAny::Denied(e) if e.client_order_id == ClientOrderId::from("O-DENIED"))
+        ));
+        assert!(matches!(
+            &queued[1],
+            PendingMessage::Event(event) if matches!(event.as_ref(), OrderEventAny::Canceled(e) if e.client_order_id == ClientOrderId::from("O-CANCELED"))
+        ));
+        drop(queued);
+
+        // When unborrowed, handle dispatches directly to OrderEmulator::on_event
+        let order = OrderTestBuilder::new(OrderType::StopMarket)
+            .instrument_id(instrument_id)
+            .client_order_id(ClientOrderId::from("O-DIRECT"))
+            .side(OrderSide::Buy)
+            .trigger_price(Price::from("5100.00"))
+            .quantity(Quantity::from(1))
+            .emulation_trigger(TriggerType::BidAsk)
+            .build();
+        let direct_cancel = OrderEventAny::Canceled(OrderCanceled::new(
+            order.trader_id(),
+            order.strategy_id(),
+            order.instrument_id(),
+            order.client_order_id(),
+            UUID4::new(),
+            0.into(),
+            0.into(),
+            false,
+            None,
+            None,
+            None,
+            None,
+        ));
+        cache
+            .borrow_mut()
+            .add_order(order, None, None, false)
+            .unwrap();
+        handler.handle(&direct_cancel);
+
+        assert_eq!(pending.borrow().len(), 2);
     }
 }

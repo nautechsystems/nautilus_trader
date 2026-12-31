@@ -19,7 +19,7 @@ use std::{
     collections::HashMap,
     fmt::Debug,
     num::NonZeroUsize,
-    rc::Rc,
+    rc::{Rc, Weak},
     sync::Arc,
 };
 
@@ -48,21 +48,32 @@ use nautilus_model::{
 use serde::{Deserialize, Serialize};
 use ustr::Ustr;
 
-#[cfg(feature = "python")]
-use super::registry::registration_identity;
+#[cfg(feature = "defi")]
+use super::binding::{
+    DataActorBlockBinding, DataActorPoolBinding, DataActorPoolFeeCollectBinding,
+    DataActorPoolFlashBinding, DataActorPoolLiquidityUpdateBinding, DataActorPoolSwapBinding,
+};
 use super::{
     Actor,
-    binding::DataActorBinding,
+    access::{ActorAccessError, ActorGuard, BorrowAddressGuard, is_component_busy_sync},
+    binding::{
+        DataActorBarBinding, DataActorBinding, DataActorBookDeltaBinding,
+        DataActorBookDepthBinding, DataActorBookIntervalBinding, DataActorCustomDataBinding,
+        DataActorFundingRateBinding, DataActorIndexPriceBinding, DataActorInstrumentBinding,
+        DataActorInstrumentCloseBinding, DataActorInstrumentStatusBinding,
+        DataActorInstrumentsBinding, DataActorMarkPriceBinding, DataActorOptionChainBinding,
+        DataActorOptionGreeksBinding, DataActorQuoteBinding, DataActorQuoteUnsubscribeBinding,
+        DataActorTradeBinding,
+    },
     dispatch::queued,
     indicators::{Indicators, SharedActorIndicator},
     registry::{
-        ActorEntry, actor_exists, advance_lifecycle, reserve_actor, try_get_actor_unchecked,
+        ActorEntry, actor_exists, advance_lifecycle, get_actor, registration_identity,
+        registration_identity_for_address, reserve_actor, try_get_actor_unchecked,
     },
     storage::Payload,
     warmup_buffer::{BarReplay, BarWarmupBuffer},
 };
-#[cfg(feature = "defi")]
-use crate::defi;
 #[cfg(feature = "defi")]
 #[allow(unused_imports)]
 use crate::defi::data_actor as _; // Brings DeFi impl blocks into scope
@@ -72,19 +83,23 @@ use crate::{
     actor::requests::{RequestLifecycle, ResponseScope},
     cache::{Cache, CacheApi},
     clock::{Clock, ClockApi},
-    component::{Component, ComponentAccessError, DetachedHook, Lifecycle, Retired},
+    component::{
+        ActiveComponentGuard, Component, ComponentAccessError, DetachedHook, Lifecycle,
+        LifecycleStepGuard, Retired, ensure_component_state_bus_available, is_active_component,
+        publish_component_state_changed, short_type_name, with_component_borrow,
+    },
     enums::{ComponentState, ComponentTrigger},
     logging::{CMD, RECV, SEND},
     messages::{
         data::{
             BarsResponse, BookDeltasResponse, BookDepthResponse, BookResponse, CustomDataResponse,
             DataCommand, DataResponse, DataResponseEnvelope, FundingRatesResponse,
-            InstrumentResponse, InstrumentsResponse, IntoBarTypes, IntoInstrumentIds,
+            InstrumentResponse, InstrumentsResponse, IntoBarTypes, IntoInstrumentIds, QuoteRouting,
             QuotesResponse, RequestBars, RequestBookDeltas, RequestBookDepth, RequestBookSnapshot,
             RequestCommand, RequestCustomData, RequestFundingRates, RequestInstrument,
-            RequestInstruments, RequestQuotes, RequestTrades, SubscribeBars, SubscribeBookDeltas,
-            SubscribeBookDepth, SubscribeBookSnapshots, SubscribeCommand, SubscribeCustomData,
-            SubscribeFundingRates, SubscribeIndexPrices, SubscribeInstrument,
+            RequestInstruments, RequestQuotes, RequestTrades, SpreadQuoteParams, SubscribeBars,
+            SubscribeBookDeltas, SubscribeBookDepth, SubscribeBookSnapshots, SubscribeCommand,
+            SubscribeCustomData, SubscribeFundingRates, SubscribeIndexPrices, SubscribeInstrument,
             SubscribeInstrumentClose, SubscribeInstrumentStatus, SubscribeInstruments,
             SubscribeMarkPrices, SubscribeOptionChain, SubscribeOptionGreeks, SubscribeQuotes,
             SubscribeTrades, TradesResponse, UnsubscribeBars, UnsubscribeBookDeltas,
@@ -94,9 +109,9 @@ use crate::{
             UnsubscribeInstruments, UnsubscribeMarkPrices, UnsubscribeOptionChain,
             UnsubscribeOptionGreeks, UnsubscribeQuotes, UnsubscribeTrades,
             ensure_routable_bar_types, ensure_routable_instrument_ids, ensure_subscription_routes,
-            is_parent_subscription, quote_routing,
+            ensure_valid_quote_bar_params, is_parent_subscription, quote_routing,
         },
-        system::{QueueStateChanged, ShutdownSystem, SocketStateChanged},
+        system::{ComponentStateChanged, QueueStateChanged, ShutdownSystem, SocketStateChanged},
     },
     msgbus::{
         self, MStr, Pattern, ShareableMessageHandler, Topic, TypedHandler, get_message_bus,
@@ -295,8 +310,10 @@ pub trait DataActorNative {
 /// methods for data actors.
 ///
 /// Default methods backed only by the native runtime carry explicit
-/// [`DataActorNative`] and [`Component`] bounds. The actor ID and clock facades
-/// use [`DataActorBinding`] to access component state.
+/// [`DataActorNative`] and [`Component`] bounds. Actors without a native core can
+/// implement custom bindings for identity, clock access, and subscribing to and
+/// unsubscribing from market and custom data streams. The streaming method
+/// documentation describes the native bindings.
 pub trait DataActor {
     /// Returns the actor ID.
     ///
@@ -463,6 +480,16 @@ pub trait DataActor {
     /// Returns an error if handling the signal fails.
     #[allow(unused_variables)]
     fn on_signal(&mut self, signal: &Signal) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    /// Actions to be performed when receiving a component state change.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if handling the component state change fails.
+    #[allow(unused_variables)]
+    fn on_component_state(&mut self, event: &ComponentStateChanged) -> anyhow::Result<()> {
         Ok(())
     }
 
@@ -935,6 +962,23 @@ pub trait DataActor {
         }
 
         if let Err(e) = self.on_signal(signal) {
+            log_error(&e);
+        }
+    }
+
+    /// Handles a received component state change.
+    fn handle_component_state(&mut self, event: &ComponentStateChanged)
+    where
+        Self: Component,
+    {
+        log_received(&event);
+
+        if self.not_running() {
+            log_not_running(&event);
+            return;
+        }
+
+        if let Err(e) = self.on_component_state(event) {
             log_error(&e);
         }
     }
@@ -1461,6 +1505,21 @@ pub trait DataActor {
         None
     }
 
+    /// Returns the author hook for `event` when it must run while no access to this actor is held
+    /// under synchronous delivery.
+    ///
+    /// The provided implementation returns `None`: a native actor runs
+    /// [`handle_component_state`](Self::handle_component_state) while holding checked access.
+    /// A component whose hooks run Python overrides this to prepare the Python hook call and run
+    /// it after releasing actor access.
+    #[doc(hidden)]
+    fn detached_component_state_hook(
+        &mut self,
+        _event: &ComponentStateChanged,
+    ) -> Option<DetachedHook> {
+        None
+    }
+
     /// Calls [`on_save`](Self::on_save) for a synchronous entry.
     ///
     /// The provided implementation holds shared access to the actor while the hook runs. A
@@ -1625,21 +1684,19 @@ pub trait DataActor {
     }
 
     /// Subscribe to streaming `data_type` data.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the native actor is unregistered.
     fn subscribe_data(
         &mut self,
         data_type: DataType,
         client_id: Option<ClientId>,
         params: Option<Params>,
     ) where
-        Self: DataActorNative,
-        Self: 'static + Debug + Sized,
+        Self: DataActorCustomDataBinding,
     {
-        let actor_id = self.core().actor_id().inner();
-        let handler = ShareableMessageHandler::from_typed(move |data: &CustomData| {
-            deliver_actor(actor_id, data, "data", Self::handle_data);
-        });
-
-        DataActorCore::subscribe_data(self.core_mut(), handler, data_type, client_id, params);
+        self.binding_subscribe_data(data_type, client_id, params);
     }
 
     /// Subscribe to [`Signal`] data by `name`.
@@ -1672,6 +1729,74 @@ pub trait DataActor {
         });
 
         DataActorCore::subscribe_signal(self.core_mut(), handler, name, priority);
+    }
+
+    /// Subscribes to [`ComponentStateChanged`] events.
+    ///
+    /// `component_id=None` matches all components. Supplied IDs match literally, including dots
+    /// and wildcard characters.
+    ///
+    /// `priority` controls dispatch order when multiple actors subscribe to the event. Higher
+    /// values receive the event first. Re-subscribing does not update an existing priority; call
+    /// [`unsubscribe_component_state`](Self::unsubscribe_component_state) first.
+    fn subscribe_component_state(
+        &mut self,
+        component_id: Option<ComponentId>,
+        priority: Option<u32>,
+    ) where
+        Self: DataActorNative,
+        Self: 'static + Debug + Sized,
+    {
+        let actor_id = self.core().actor_id().inner();
+        let address = std::ptr::from_ref(self).cast::<()>();
+        self.core()
+            .subscription_handle
+            .bind_registration(&actor_id, address);
+        let owner_weak = self.core().subscription_handle.downgrade();
+        let handler = ShareableMessageHandler::from_typed(move |event: &ComponentStateChanged| {
+            let Some(owner) = owner_weak.upgrade() else {
+                return;
+            };
+
+            if let Some(expected) = owner.registration.borrow().as_ref()
+                && !registration_identity(&actor_id)
+                    .is_some_and(|current| Rc::ptr_eq(&current, expected))
+            {
+                return;
+            }
+
+            if !queued() {
+                deliver_component_state_sync::<Self>(actor_id, &owner, event);
+                return;
+            }
+
+            if owner.registration.borrow().is_none() {
+                let Some(actor_rc) = get_actor(&actor_id) else {
+                    return;
+                };
+
+                let current_address = Rc::as_ptr(&actor_rc).cast::<()>();
+
+                match ActorGuard::<Self>::acquire(actor_rc) {
+                    Ok(actor) if actor.core().subscription_handle.matches(&owner) => {
+                        actor
+                            .core()
+                            .subscription_handle
+                            .bind_registration(&actor_id, current_address);
+                    }
+                    Ok(_) | Err(_) => return,
+                }
+            }
+
+            deliver_actor(
+                actor_id,
+                event,
+                "component state change",
+                Self::handle_component_state,
+            );
+        });
+
+        DataActorCore::subscribe_component_state(self.core_mut(), handler, component_id, priority);
     }
 
     /// Subscribes to [`QueueStateChanged`] events.
@@ -1737,38 +1862,30 @@ pub trait DataActor {
         );
     }
 
-    /// Subscribe to streaming [`QuoteTick`] data for one or more instruments.
+    /// Subscribes to streaming [`QuoteTick`] data for one or more instruments.
     ///
-    /// Duplicate IDs are removed in first-occurrence order.
+    /// The native binding removes duplicate IDs in first-occurrence order. An explicit
+    /// external client routes the full list. Otherwise, a cached spread uses the spread
+    /// route when `aggregate_spread_quotes` is enabled.
     ///
     /// # Panics
     ///
     /// Panics if:
+    /// - The actor is unregistered or a cache, clock, or message bus borrow conflicts.
     /// - The identifier collection is empty.
     /// - The IDs span venues without an explicit client.
     /// - The client is not external and the list mixes client, synthetic, or spread quote routes.
+    /// - The client is not external and `aggregate_spread_quotes` is neither null nor a boolean.
+    /// - The route is spread and a setting is invalid for [`SpreadQuoteParams::from_params`].
     fn subscribe_quotes(
         &mut self,
         instrument_ids: impl IntoInstrumentIds,
         client_id: Option<ClientId>,
         params: Option<Params>,
     ) where
-        Self: DataActorNative,
-        Self: 'static + Debug + Sized,
+        Self: DataActorQuoteBinding,
     {
-        let actor_id = self.core().actor_id().inner();
-        let handler = TypedHandler::from(move |quote: &QuoteTick| {
-            deliver_actor(actor_id, quote, "quote", Self::handle_quote);
-        });
-
-        DataActorCore::subscribe_quotes(
-            self.core_mut(),
-            handler,
-            instrument_ids,
-            client_id,
-            params,
-        )
-        .expect("invalid quote subscription identifier list");
+        self.binding_subscribe_quotes(instrument_ids, client_id, params);
     }
 
     /// Subscribe to streaming [`InstrumentAny`] data for the `venue`.
@@ -1778,24 +1895,9 @@ pub trait DataActor {
         client_id: Option<ClientId>,
         params: Option<Params>,
     ) where
-        Self: DataActorNative,
-        Self: 'static + Debug + Sized,
+        Self: DataActorInstrumentsBinding,
     {
-        let actor_id = self.core().actor_id().inner();
-        let pattern = get_instruments_pattern(venue);
-
-        let handler = TypedHandler::from(move |instrument: &InstrumentAny| {
-            deliver_actor(actor_id, instrument, "instruments", Self::handle_instrument);
-        });
-
-        DataActorCore::subscribe_instruments(
-            self.core_mut(),
-            pattern,
-            handler,
-            venue,
-            client_id,
-            params,
-        );
+        self.binding_subscribe_instruments(venue, client_id, params);
     }
 
     /// Subscribe to streaming [`InstrumentAny`] data for one or more instruments.
@@ -1814,22 +1916,9 @@ pub trait DataActor {
         client_id: Option<ClientId>,
         params: Option<Params>,
     ) where
-        Self: DataActorNative,
-        Self: 'static + Debug + Sized,
+        Self: DataActorInstrumentBinding,
     {
-        let actor_id = self.core().actor_id().inner();
-        let handler = TypedHandler::from(move |instrument: &InstrumentAny| {
-            deliver_actor(actor_id, instrument, "instrument", Self::handle_instrument);
-        });
-
-        DataActorCore::subscribe_instrument(
-            self.core_mut(),
-            handler,
-            instrument_ids,
-            client_id,
-            params,
-        )
-        .expect("invalid instrument subscription identifier list");
+        self.binding_subscribe_instrument(instrument_ids, client_id, params);
     }
 
     /// Subscribe to streaming [`OrderBookDeltas`] data for one or more instruments.
@@ -1855,25 +1944,16 @@ pub trait DataActor {
         managed: bool,
         params: Option<Params>,
     ) where
-        Self: DataActorNative,
-        Self: 'static + Debug + Sized,
+        Self: DataActorBookDeltaBinding,
     {
-        let actor_id = self.core().actor_id().inner();
-        let handler = TypedHandler::from(move |deltas: &OrderBookDeltas| {
-            deliver_actor(actor_id, deltas, "book deltas", Self::handle_book_deltas);
-        });
-
-        DataActorCore::subscribe_book_deltas(
-            self.core_mut(),
-            handler,
+        self.binding_subscribe_book_deltas(
             instrument_ids,
             book_type,
             depth,
             client_id,
             managed,
             params,
-        )
-        .expect("invalid instrument subscription identifier list");
+        );
     }
 
     /// Subscribe to streaming [`OrderBookDepth`] data for one or more instruments.
@@ -1902,25 +1982,16 @@ pub trait DataActor {
         managed: bool,
         params: Option<Params>,
     ) where
-        Self: DataActorNative,
-        Self: 'static + Debug + Sized,
+        Self: DataActorBookDepthBinding,
     {
-        let actor_id = self.core().actor_id().inner();
-        let handler = TypedHandler::from(move |depth: &OrderBookDepth| {
-            deliver_actor(actor_id, depth, "book depth", Self::handle_book_depth);
-        });
-
-        DataActorCore::subscribe_book_depth(
-            self.core_mut(),
-            handler,
+        self.binding_subscribe_book_depth(
             instrument_ids,
             book_type,
             depth,
             client_id,
             managed,
             params,
-        )
-        .expect("invalid instrument subscription identifier list");
+        );
     }
 
     /// Subscribe to [`OrderBook`] snapshots at a specified interval for one or more instruments.
@@ -1942,25 +2013,16 @@ pub trait DataActor {
         client_id: Option<ClientId>,
         params: Option<Params>,
     ) where
-        Self: DataActorNative,
-        Self: 'static + Debug + Sized,
+        Self: DataActorBookIntervalBinding,
     {
-        let actor_id = self.core().actor_id().inner();
-        let handler = TypedHandler::from(move |book: &OrderBook| {
-            deliver_actor(actor_id, book, "book", Self::handle_book);
-        });
-
-        DataActorCore::subscribe_book_at_interval(
-            self.core_mut(),
-            handler,
+        self.binding_subscribe_book_at_interval(
             instrument_ids,
             book_type,
             depth,
             interval_ms,
             client_id,
             params,
-        )
-        .expect("invalid instrument subscription identifier list");
+        );
     }
 
     /// Subscribe to streaming [`TradeTick`] data for one or more instruments.
@@ -1978,22 +2040,9 @@ pub trait DataActor {
         client_id: Option<ClientId>,
         params: Option<Params>,
     ) where
-        Self: DataActorNative,
-        Self: 'static + Debug + Sized,
+        Self: DataActorTradeBinding,
     {
-        let actor_id = self.core().actor_id().inner();
-        let handler = TypedHandler::from(move |trade: &TradeTick| {
-            deliver_actor(actor_id, trade, "trade", Self::handle_trade);
-        });
-
-        DataActorCore::subscribe_trades(
-            self.core_mut(),
-            handler,
-            instrument_ids,
-            client_id,
-            params,
-        )
-        .expect("invalid trade subscription identifier list");
+        self.binding_subscribe_trades(instrument_ids, client_id, params);
     }
 
     /// Subscribe to streaming [`Bar`] data for one or more bar types.
@@ -2002,35 +2051,18 @@ pub trait DataActor {
     ///
     /// # Panics
     ///
-    /// Panics if the list is empty or spans venues without an explicit client.
+    /// Panics if:
+    /// - The list is empty or spans venues without an explicit client.
+    /// - A bar type fails [`ensure_valid_quote_bar_params`].
     fn subscribe_bars(
         &mut self,
         bar_types: impl IntoBarTypes,
         client_id: Option<ClientId>,
         params: Option<Params>,
     ) where
-        Self: DataActorNative,
-        Self: 'static + Debug + Sized,
+        Self: DataActorBarBinding,
     {
-        let actor_id = self.core().actor_id().inner();
-        let warmup = self.core().bar_warmup.clone();
-        let handler_id = Ustr::from(&UUID4::new().to_string());
-        let handler = TypedHandler::from_with_id(handler_id, move |bar: &Bar| {
-            let is_subscribed = || {
-                let topic = get_bars_topic(bar.bar_type.standard());
-                get_message_bus()
-                    .borrow()
-                    .router_bars
-                    .is_subscribed_id(topic.into(), handler_id)
-            };
-
-            if !warmup.hold(bar, is_subscribed) {
-                deliver_actor(actor_id, bar, "bar", Self::handle_bar);
-            }
-        });
-
-        DataActorCore::subscribe_bars(self.core_mut(), handler, bar_types, client_id, params)
-            .expect("invalid bar subscription type list");
+        self.binding_subscribe_bars(bar_types, client_id, params);
     }
 
     /// Subscribe to streaming [`MarkPriceUpdate`] data for one or more instruments.
@@ -2048,22 +2080,9 @@ pub trait DataActor {
         client_id: Option<ClientId>,
         params: Option<Params>,
     ) where
-        Self: DataActorNative,
-        Self: 'static + Debug + Sized,
+        Self: DataActorMarkPriceBinding,
     {
-        let actor_id = self.core().actor_id().inner();
-        let handler = TypedHandler::from(move |mark_price: &MarkPriceUpdate| {
-            deliver_actor(actor_id, mark_price, "mark price", Self::handle_mark_price);
-        });
-
-        DataActorCore::subscribe_mark_prices(
-            self.core_mut(),
-            handler,
-            instrument_ids,
-            client_id,
-            params,
-        )
-        .expect("invalid instrument subscription identifier list");
+        self.binding_subscribe_mark_prices(instrument_ids, client_id, params);
     }
 
     /// Subscribe to streaming [`IndexPriceUpdate`] data for one or more instruments.
@@ -2081,28 +2100,9 @@ pub trait DataActor {
         client_id: Option<ClientId>,
         params: Option<Params>,
     ) where
-        Self: DataActorNative,
-        Self: 'static + Debug + Sized,
+        Self: DataActorIndexPriceBinding,
     {
-        let actor_id = self.core().actor_id().inner();
-
-        let handler = TypedHandler::from(move |index_price: &IndexPriceUpdate| {
-            deliver_actor(
-                actor_id,
-                index_price,
-                "index price",
-                Self::handle_index_price,
-            );
-        });
-
-        DataActorCore::subscribe_index_prices(
-            self.core_mut(),
-            handler,
-            instrument_ids,
-            client_id,
-            params,
-        )
-        .expect("invalid instrument subscription identifier list");
+        self.binding_subscribe_index_prices(instrument_ids, client_id, params);
     }
 
     /// Subscribe to streaming [`FundingRateUpdate`] data for one or more instruments.
@@ -2120,28 +2120,9 @@ pub trait DataActor {
         client_id: Option<ClientId>,
         params: Option<Params>,
     ) where
-        Self: DataActorNative,
-        Self: 'static + Debug + Sized,
+        Self: DataActorFundingRateBinding,
     {
-        let actor_id = self.core().actor_id().inner();
-
-        let handler = TypedHandler::from(move |funding_rate: &FundingRateUpdate| {
-            deliver_actor(
-                actor_id,
-                funding_rate,
-                "funding rate",
-                Self::handle_funding_rate,
-            );
-        });
-
-        DataActorCore::subscribe_funding_rates(
-            self.core_mut(),
-            handler,
-            instrument_ids,
-            client_id,
-            params,
-        )
-        .expect("invalid instrument subscription identifier list");
+        self.binding_subscribe_funding_rates(instrument_ids, client_id, params);
     }
 
     /// Subscribe to streaming [`OptionGreeks`] data for one or more instruments.
@@ -2160,28 +2141,9 @@ pub trait DataActor {
         client_id: Option<ClientId>,
         params: Option<Params>,
     ) where
-        Self: DataActorNative,
-        Self: 'static + Debug + Sized,
+        Self: DataActorOptionGreeksBinding,
     {
-        let actor_id = self.core().actor_id().inner();
-
-        let handler = TypedHandler::from(move |option_greeks: &OptionGreeks| {
-            deliver_actor(
-                actor_id,
-                option_greeks,
-                "option greeks",
-                Self::handle_option_greeks,
-            );
-        });
-
-        DataActorCore::subscribe_option_greeks(
-            self.core_mut(),
-            handler,
-            instrument_ids,
-            client_id,
-            params,
-        )
-        .expect("invalid instrument subscription identifier list");
+        self.binding_subscribe_option_greeks(instrument_ids, client_id, params);
     }
 
     /// Subscribe to streaming [`InstrumentStatus`] data for one or more instruments.
@@ -2200,28 +2162,9 @@ pub trait DataActor {
         client_id: Option<ClientId>,
         params: Option<Params>,
     ) where
-        Self: DataActorNative,
-        Self: 'static + Debug + Sized,
+        Self: DataActorInstrumentStatusBinding,
     {
-        let actor_id = self.core().actor_id().inner();
-
-        let handler = ShareableMessageHandler::from_typed(move |status: &InstrumentStatus| {
-            deliver_actor(
-                actor_id,
-                status,
-                "instrument status",
-                Self::handle_instrument_status,
-            );
-        });
-
-        DataActorCore::subscribe_instrument_status(
-            self.core_mut(),
-            handler,
-            instrument_ids,
-            client_id,
-            params,
-        )
-        .expect("invalid instrument subscription identifier list");
+        self.binding_subscribe_instrument_status(instrument_ids, client_id, params);
     }
 
     /// Subscribe to streaming [`InstrumentClose`] data for one or more instruments.
@@ -2240,28 +2183,9 @@ pub trait DataActor {
         client_id: Option<ClientId>,
         params: Option<Params>,
     ) where
-        Self: DataActorNative,
-        Self: 'static + Debug + Sized,
+        Self: DataActorInstrumentCloseBinding,
     {
-        let actor_id = self.core().actor_id().inner();
-
-        let handler = ShareableMessageHandler::from_typed(move |close: &InstrumentClose| {
-            deliver_actor(
-                actor_id,
-                close,
-                "instrument close",
-                Self::handle_instrument_close,
-            );
-        });
-
-        DataActorCore::subscribe_instrument_close(
-            self.core_mut(),
-            handler,
-            instrument_ids,
-            client_id,
-            params,
-        )
-        .expect("invalid instrument subscription identifier list");
+        self.binding_subscribe_instrument_close(instrument_ids, client_id, params);
     }
 
     /// Subscribe to streaming [`OptionChainSlice`] snapshots for the option `series_id`.
@@ -2293,23 +2217,9 @@ pub trait DataActor {
         params: Option<Params>,
     ) -> anyhow::Result<()>
     where
-        Self: DataActorNative,
-        Self: 'static + Debug + Sized,
+        Self: DataActorOptionChainBinding,
     {
-        let actor_id = self.core().actor_id().inner();
-        let topic = get_option_chain_topic(series_id);
-
-        let handler = TypedHandler::from_with_id(
-            format!("OptionChainActor({actor_id},{series_id})"),
-            move |slice: &OptionChainSlice| {
-                deliver_actor(actor_id, slice, "option chain", Self::handle_option_chain);
-            },
-        );
-
-        DataActorCore::subscribe_option_chain(
-            self.core_mut(),
-            topic,
-            handler,
+        self.binding_subscribe_option_chain(
             series_id,
             strike_range,
             snapshot_interval_ms,
@@ -2328,17 +2238,9 @@ pub trait DataActor {
         client_id: Option<ClientId>,
         params: Option<Params>,
     ) where
-        Self: DataActorNative,
-        Self: 'static + Debug + Sized,
+        Self: DataActorBlockBinding,
     {
-        let actor_id = self.core().actor_id().inner();
-        let topic = defi::switchboard::get_defi_blocks_topic(chain);
-
-        let handler = TypedHandler::from(move |block: &Block| {
-            deliver_actor(actor_id, block, "block", Self::handle_block);
-        });
-
-        DataActorCore::subscribe_blocks(self.core_mut(), topic, handler, chain, client_id, params);
+        self.binding_subscribe_blocks(chain, client_id, params);
     }
 
     #[cfg(feature = "defi")]
@@ -2349,24 +2251,9 @@ pub trait DataActor {
         client_id: Option<ClientId>,
         params: Option<Params>,
     ) where
-        Self: DataActorNative,
-        Self: 'static + Debug + Sized,
+        Self: DataActorPoolBinding,
     {
-        let actor_id = self.core().actor_id().inner();
-        let topic = defi::switchboard::get_defi_pool_topic(instrument_id);
-
-        let handler = TypedHandler::from(move |pool: &Pool| {
-            deliver_actor(actor_id, pool, "pool", Self::handle_pool);
-        });
-
-        DataActorCore::subscribe_pool(
-            self.core_mut(),
-            topic,
-            handler,
-            instrument_id,
-            client_id,
-            params,
-        );
+        self.binding_subscribe_pool(instrument_id, client_id, params);
     }
 
     #[cfg(feature = "defi")]
@@ -2377,24 +2264,9 @@ pub trait DataActor {
         client_id: Option<ClientId>,
         params: Option<Params>,
     ) where
-        Self: DataActorNative,
-        Self: 'static + Debug + Sized,
+        Self: DataActorPoolSwapBinding,
     {
-        let actor_id = self.core().actor_id().inner();
-        let topic = defi::switchboard::get_defi_pool_swaps_topic(instrument_id);
-
-        let handler = TypedHandler::from(move |swap: &PoolSwap| {
-            deliver_actor(actor_id, swap, "pool swap", Self::handle_pool_swap);
-        });
-
-        DataActorCore::subscribe_pool_swaps(
-            self.core_mut(),
-            topic,
-            handler,
-            instrument_id,
-            client_id,
-            params,
-        );
+        self.binding_subscribe_pool_swaps(instrument_id, client_id, params);
     }
 
     #[cfg(feature = "defi")]
@@ -2405,29 +2277,9 @@ pub trait DataActor {
         client_id: Option<ClientId>,
         params: Option<Params>,
     ) where
-        Self: DataActorNative,
-        Self: 'static + Debug + Sized,
+        Self: DataActorPoolLiquidityUpdateBinding,
     {
-        let actor_id = self.core().actor_id().inner();
-        let topic = defi::switchboard::get_defi_liquidity_topic(instrument_id);
-
-        let handler = TypedHandler::from(move |update: &PoolLiquidityUpdate| {
-            deliver_actor(
-                actor_id,
-                update,
-                "pool liquidity update",
-                Self::handle_pool_liquidity_update,
-            );
-        });
-
-        DataActorCore::subscribe_pool_liquidity_updates(
-            self.core_mut(),
-            topic,
-            handler,
-            instrument_id,
-            client_id,
-            params,
-        );
+        self.binding_subscribe_pool_liquidity_updates(instrument_id, client_id, params);
     }
 
     #[cfg(feature = "defi")]
@@ -2438,29 +2290,9 @@ pub trait DataActor {
         client_id: Option<ClientId>,
         params: Option<Params>,
     ) where
-        Self: DataActorNative,
-        Self: 'static + Debug + Sized,
+        Self: DataActorPoolFeeCollectBinding,
     {
-        let actor_id = self.core().actor_id().inner();
-        let topic = defi::switchboard::get_defi_collect_topic(instrument_id);
-
-        let handler = TypedHandler::from(move |collect: &PoolFeeCollect| {
-            deliver_actor(
-                actor_id,
-                collect,
-                "pool fee collect",
-                Self::handle_pool_fee_collect,
-            );
-        });
-
-        DataActorCore::subscribe_pool_fee_collects(
-            self.core_mut(),
-            topic,
-            handler,
-            instrument_id,
-            client_id,
-            params,
-        );
+        self.binding_subscribe_pool_fee_collects(instrument_id, client_id, params);
     }
 
     #[cfg(feature = "defi")]
@@ -2471,37 +2303,25 @@ pub trait DataActor {
         client_id: Option<ClientId>,
         params: Option<Params>,
     ) where
-        Self: DataActorNative,
-        Self: 'static + Debug + Sized,
+        Self: DataActorPoolFlashBinding,
     {
-        let actor_id = self.core().actor_id().inner();
-        let topic = defi::switchboard::get_defi_flash_topic(instrument_id);
-
-        let handler = TypedHandler::from(move |flash: &PoolFlash| {
-            deliver_actor(actor_id, flash, "pool flash", Self::handle_pool_flash);
-        });
-
-        DataActorCore::subscribe_pool_flash_events(
-            self.core_mut(),
-            topic,
-            handler,
-            instrument_id,
-            client_id,
-            params,
-        );
+        self.binding_subscribe_pool_flash_events(instrument_id, client_id, params);
     }
 
     /// Unsubscribe from streaming `data_type` data.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the native actor is unregistered.
     fn unsubscribe_data(
         &mut self,
         data_type: DataType,
         client_id: Option<ClientId>,
         params: Option<Params>,
     ) where
-        Self: DataActorNative,
-        Self: 'static + Debug + Sized,
+        Self: DataActorCustomDataBinding,
     {
-        DataActorCore::unsubscribe_data(self.core_mut(), data_type, client_id, params);
+        self.binding_unsubscribe_data(data_type, client_id, params);
     }
 
     /// Unsubscribe from [`Signal`] data by `name`.
@@ -2511,6 +2331,17 @@ pub trait DataActor {
         Self: 'static + Debug + Sized,
     {
         DataActorCore::unsubscribe_signal(self.core_mut(), name);
+    }
+
+    /// Unsubscribes from [`ComponentStateChanged`] events for the same subscription filters.
+    ///
+    /// Omitted filters identify the all-components subscription, not every filtered subscription.
+    fn unsubscribe_component_state(&mut self, component_id: Option<ComponentId>)
+    where
+        Self: DataActorNative,
+        Self: 'static + Debug + Sized,
+    {
+        DataActorCore::unsubscribe_component_state(self.core_mut(), component_id);
     }
 
     /// Unsubscribes from [`QueueStateChanged`] events for the same subscription filters.
@@ -2542,10 +2373,9 @@ pub trait DataActor {
         client_id: Option<ClientId>,
         params: Option<Params>,
     ) where
-        Self: DataActorNative,
-        Self: 'static + Debug + Sized,
+        Self: DataActorInstrumentsBinding,
     {
-        DataActorCore::unsubscribe_instruments(self.core_mut(), venue, client_id, params);
+        self.binding_unsubscribe_instruments(venue, client_id, params);
     }
 
     /// Unsubscribe from streaming [`InstrumentAny`] data for one or more instruments.
@@ -2563,11 +2393,9 @@ pub trait DataActor {
         client_id: Option<ClientId>,
         params: Option<Params>,
     ) where
-        Self: DataActorNative,
-        Self: 'static + Debug + Sized,
+        Self: DataActorInstrumentBinding,
     {
-        DataActorCore::unsubscribe_instrument(self.core_mut(), instrument_ids, client_id, params)
-            .expect("invalid instrument subscription identifier list");
+        self.binding_unsubscribe_instrument(instrument_ids, client_id, params);
     }
 
     /// Unsubscribe from streaming [`OrderBookDeltas`] data for one or more instruments.
@@ -2585,11 +2413,9 @@ pub trait DataActor {
         client_id: Option<ClientId>,
         params: Option<Params>,
     ) where
-        Self: DataActorNative,
-        Self: 'static + Debug + Sized,
+        Self: DataActorBookDeltaBinding,
     {
-        DataActorCore::unsubscribe_book_deltas(self.core_mut(), instrument_ids, client_id, params)
-            .expect("invalid instrument subscription identifier list");
+        self.binding_unsubscribe_book_deltas(instrument_ids, client_id, params);
     }
 
     /// Unsubscribe from streaming [`OrderBookDepth`] data for one or more instruments.
@@ -2607,11 +2433,9 @@ pub trait DataActor {
         client_id: Option<ClientId>,
         params: Option<Params>,
     ) where
-        Self: DataActorNative,
-        Self: 'static + Debug + Sized,
+        Self: DataActorBookDepthBinding,
     {
-        DataActorCore::unsubscribe_book_depth(self.core_mut(), instrument_ids, client_id, params)
-            .expect("invalid instrument subscription identifier list");
+        self.binding_unsubscribe_book_depth(instrument_ids, client_id, params);
     }
 
     /// Unsubscribe from [`OrderBook`] snapshots at a specified interval for one or more instruments.
@@ -2630,17 +2454,9 @@ pub trait DataActor {
         client_id: Option<ClientId>,
         params: Option<Params>,
     ) where
-        Self: DataActorNative,
-        Self: 'static + Debug + Sized,
+        Self: DataActorBookIntervalBinding,
     {
-        DataActorCore::unsubscribe_book_at_interval(
-            self.core_mut(),
-            instrument_ids,
-            interval_ms,
-            client_id,
-            params,
-        )
-        .expect("invalid instrument subscription identifier list");
+        self.binding_unsubscribe_book_at_interval(instrument_ids, interval_ms, client_id, params);
     }
 
     /// Unsubscribe from streaming [`QuoteTick`] data for one or more instruments.
@@ -2658,11 +2474,9 @@ pub trait DataActor {
         client_id: Option<ClientId>,
         params: Option<Params>,
     ) where
-        Self: DataActorNative,
-        Self: 'static + Debug + Sized,
+        Self: DataActorQuoteUnsubscribeBinding,
     {
-        DataActorCore::unsubscribe_quotes(self.core_mut(), instrument_ids, client_id, params)
-            .expect("invalid quote subscription identifier list");
+        self.binding_unsubscribe_quotes(instrument_ids, client_id, params);
     }
 
     /// Unsubscribe from streaming [`TradeTick`] data for one or more instruments.
@@ -2680,11 +2494,9 @@ pub trait DataActor {
         client_id: Option<ClientId>,
         params: Option<Params>,
     ) where
-        Self: DataActorNative,
-        Self: 'static + Debug + Sized,
+        Self: DataActorTradeBinding,
     {
-        DataActorCore::unsubscribe_trades(self.core_mut(), instrument_ids, client_id, params)
-            .expect("invalid trade subscription identifier list");
+        self.binding_unsubscribe_trades(instrument_ids, client_id, params);
     }
 
     /// Unsubscribe from streaming [`Bar`] data for one or more bar types.
@@ -2700,11 +2512,9 @@ pub trait DataActor {
         client_id: Option<ClientId>,
         params: Option<Params>,
     ) where
-        Self: DataActorNative,
-        Self: 'static + Debug + Sized,
+        Self: DataActorBarBinding,
     {
-        DataActorCore::unsubscribe_bars(self.core_mut(), bar_types, client_id, params)
-            .expect("invalid bar subscription type list");
+        self.binding_unsubscribe_bars(bar_types, client_id, params);
     }
 
     /// Unsubscribe from streaming [`MarkPriceUpdate`] data for one or more instruments.
@@ -2722,11 +2532,9 @@ pub trait DataActor {
         client_id: Option<ClientId>,
         params: Option<Params>,
     ) where
-        Self: DataActorNative,
-        Self: 'static + Debug + Sized,
+        Self: DataActorMarkPriceBinding,
     {
-        DataActorCore::unsubscribe_mark_prices(self.core_mut(), instrument_ids, client_id, params)
-            .expect("invalid instrument subscription identifier list");
+        self.binding_unsubscribe_mark_prices(instrument_ids, client_id, params);
     }
 
     /// Unsubscribe from streaming [`IndexPriceUpdate`] data for one or more instruments.
@@ -2744,11 +2552,9 @@ pub trait DataActor {
         client_id: Option<ClientId>,
         params: Option<Params>,
     ) where
-        Self: DataActorNative,
-        Self: 'static + Debug + Sized,
+        Self: DataActorIndexPriceBinding,
     {
-        DataActorCore::unsubscribe_index_prices(self.core_mut(), instrument_ids, client_id, params)
-            .expect("invalid instrument subscription identifier list");
+        self.binding_unsubscribe_index_prices(instrument_ids, client_id, params);
     }
 
     /// Unsubscribe from streaming [`FundingRateUpdate`] data for one or more instruments.
@@ -2766,16 +2572,9 @@ pub trait DataActor {
         client_id: Option<ClientId>,
         params: Option<Params>,
     ) where
-        Self: DataActorNative,
-        Self: 'static + Debug + Sized,
+        Self: DataActorFundingRateBinding,
     {
-        DataActorCore::unsubscribe_funding_rates(
-            self.core_mut(),
-            instrument_ids,
-            client_id,
-            params,
-        )
-        .expect("invalid instrument subscription identifier list");
+        self.binding_unsubscribe_funding_rates(instrument_ids, client_id, params);
     }
 
     /// Unsubscribe from streaming [`OptionGreeks`] data for one or more instruments.
@@ -2793,16 +2592,9 @@ pub trait DataActor {
         client_id: Option<ClientId>,
         params: Option<Params>,
     ) where
-        Self: DataActorNative,
-        Self: 'static + Debug + Sized,
+        Self: DataActorOptionGreeksBinding,
     {
-        DataActorCore::unsubscribe_option_greeks(
-            self.core_mut(),
-            instrument_ids,
-            client_id,
-            params,
-        )
-        .expect("invalid instrument subscription identifier list");
+        self.binding_unsubscribe_option_greeks(instrument_ids, client_id, params);
     }
 
     /// Unsubscribe from streaming [`InstrumentStatus`] data for one or more instruments.
@@ -2820,16 +2612,9 @@ pub trait DataActor {
         client_id: Option<ClientId>,
         params: Option<Params>,
     ) where
-        Self: DataActorNative,
-        Self: 'static + Debug + Sized,
+        Self: DataActorInstrumentStatusBinding,
     {
-        DataActorCore::unsubscribe_instrument_status(
-            self.core_mut(),
-            instrument_ids,
-            client_id,
-            params,
-        )
-        .expect("invalid instrument subscription identifier list");
+        self.binding_unsubscribe_instrument_status(instrument_ids, client_id, params);
     }
 
     /// Unsubscribe from streaming [`InstrumentClose`] data for one or more instruments.
@@ -2847,25 +2632,17 @@ pub trait DataActor {
         client_id: Option<ClientId>,
         params: Option<Params>,
     ) where
-        Self: DataActorNative,
-        Self: 'static + Debug + Sized,
+        Self: DataActorInstrumentCloseBinding,
     {
-        DataActorCore::unsubscribe_instrument_close(
-            self.core_mut(),
-            instrument_ids,
-            client_id,
-            params,
-        )
-        .expect("invalid instrument subscription identifier list");
+        self.binding_unsubscribe_instrument_close(instrument_ids, client_id, params);
     }
 
     /// Unsubscribe from streaming [`OptionChainSlice`] snapshots for the option `series_id`.
     fn unsubscribe_option_chain(&mut self, series_id: OptionSeriesId, client_id: Option<ClientId>)
     where
-        Self: DataActorNative,
-        Self: 'static + Debug + Sized,
+        Self: DataActorOptionChainBinding,
     {
-        DataActorCore::unsubscribe_option_chain(self.core_mut(), series_id, client_id);
+        self.binding_unsubscribe_option_chain(series_id, client_id);
     }
 
     #[cfg(feature = "defi")]
@@ -2876,10 +2653,9 @@ pub trait DataActor {
         client_id: Option<ClientId>,
         params: Option<Params>,
     ) where
-        Self: DataActorNative,
-        Self: 'static + Debug + Sized,
+        Self: DataActorBlockBinding,
     {
-        DataActorCore::unsubscribe_blocks(self.core_mut(), chain, client_id, params);
+        self.binding_unsubscribe_blocks(chain, client_id, params);
     }
 
     #[cfg(feature = "defi")]
@@ -2890,10 +2666,9 @@ pub trait DataActor {
         client_id: Option<ClientId>,
         params: Option<Params>,
     ) where
-        Self: DataActorNative,
-        Self: 'static + Debug + Sized,
+        Self: DataActorPoolBinding,
     {
-        DataActorCore::unsubscribe_pool(self.core_mut(), instrument_id, client_id, params);
+        self.binding_unsubscribe_pool(instrument_id, client_id, params);
     }
 
     #[cfg(feature = "defi")]
@@ -2904,10 +2679,9 @@ pub trait DataActor {
         client_id: Option<ClientId>,
         params: Option<Params>,
     ) where
-        Self: DataActorNative,
-        Self: 'static + Debug + Sized,
+        Self: DataActorPoolSwapBinding,
     {
-        DataActorCore::unsubscribe_pool_swaps(self.core_mut(), instrument_id, client_id, params);
+        self.binding_unsubscribe_pool_swaps(instrument_id, client_id, params);
     }
 
     #[cfg(feature = "defi")]
@@ -2918,15 +2692,9 @@ pub trait DataActor {
         client_id: Option<ClientId>,
         params: Option<Params>,
     ) where
-        Self: DataActorNative,
-        Self: 'static + Debug + Sized,
+        Self: DataActorPoolLiquidityUpdateBinding,
     {
-        DataActorCore::unsubscribe_pool_liquidity_updates(
-            self.core_mut(),
-            instrument_id,
-            client_id,
-            params,
-        );
+        self.binding_unsubscribe_pool_liquidity_updates(instrument_id, client_id, params);
     }
 
     #[cfg(feature = "defi")]
@@ -2937,15 +2705,9 @@ pub trait DataActor {
         client_id: Option<ClientId>,
         params: Option<Params>,
     ) where
-        Self: DataActorNative,
-        Self: 'static + Debug + Sized,
+        Self: DataActorPoolFeeCollectBinding,
     {
-        DataActorCore::unsubscribe_pool_fee_collects(
-            self.core_mut(),
-            instrument_id,
-            client_id,
-            params,
-        );
+        self.binding_unsubscribe_pool_fee_collects(instrument_id, client_id, params);
     }
 
     #[cfg(feature = "defi")]
@@ -2956,15 +2718,9 @@ pub trait DataActor {
         client_id: Option<ClientId>,
         params: Option<Params>,
     ) where
-        Self: DataActorNative,
-        Self: 'static + Debug + Sized,
+        Self: DataActorPoolFlashBinding,
     {
-        DataActorCore::unsubscribe_pool_flash_events(
-            self.core_mut(),
-            instrument_id,
-            client_id,
-            params,
-        );
+        self.binding_unsubscribe_pool_flash_events(instrument_id, client_id, params);
     }
 
     /// Request historical custom data of the given `data_type`.
@@ -3397,21 +3153,13 @@ where
 
     fn transition_state(&mut self, trigger: ComponentTrigger) -> anyhow::Result<()> {
         let address = std::ptr::from_ref(self).cast::<()>();
-        let core = self.core_mut();
-        core.state = core.state.transition(&trigger)?;
-        advance_lifecycle(address);
-        core.bar_warmup.advance_lifecycle();
-
-        #[cfg(feature = "python")]
-        if core.state == ComponentState::Disposed {
-            core.message_bus.invalidate();
+        let event = apply_data_actor_state_transition(self, trigger)?;
+        if let Some(event) = event {
+            let _active = ActiveComponentGuard::enter(address);
+            let _borrowed = BorrowAddressGuard::enter(address);
+            publish_component_state_changed(&event);
         }
 
-        log::info!(
-            component = core.actor_id.inner().as_str();
-            "{}",
-            core.state.variant_name()
-        );
         Ok(())
     }
 
@@ -3421,16 +3169,7 @@ where
         clock: Rc<RefCell<dyn Clock>>,
         cache: Rc<RefCell<Cache>>,
     ) -> anyhow::Result<()> {
-        DataActorCore::register(self.core_mut(), trader_id, clock.clone(), cache)?;
-
-        // Register default time event handler for this actor
-        let actor_id = self.core().actor_id().inner();
-        let callback = TimeEventCallback::from(move |event: TimeEvent| {
-            deliver_actor(actor_id, &event, "time event", Self::handle_time_event);
-        });
-
-        clock.borrow_mut().register_default_handler(callback);
-
+        register_data_actor_without_initialize(self, trader_id, clock, cache)?;
         self.initialize()
     }
 
@@ -3476,6 +3215,92 @@ where
     }
 }
 
+/// Registers a [`DataActor`] core and default time event handler without transitioning to `Ready`.
+///
+/// # Errors
+///
+/// Returns an error if the actor core is already registered.
+pub fn register_data_actor_without_initialize<T>(
+    actor: &mut T,
+    trader_id: TraderId,
+    clock: Rc<RefCell<dyn Clock>>,
+    cache: Rc<RefCell<Cache>>,
+) -> anyhow::Result<()>
+where
+    T: DataActor + DataActorNative + Debug + 'static,
+{
+    DataActorCore::register(actor.core_mut(), trader_id, clock, cache)?;
+
+    let actor_id = actor.core().actor_id().inner();
+    let callback = TimeEventCallback::from(move |event: TimeEvent| {
+        deliver_actor(actor_id, &event, "time event", T::handle_time_event);
+    });
+
+    actor
+        .core()
+        .clock_rc()
+        .borrow_mut()
+        .register_default_handler(callback);
+    Ok(())
+}
+
+/// Transitions a registered [`DataActor`] from `PreInitialized` to `Ready` without publishing its
+/// `ComponentStateChanged` event yet, returning that event for publication after enclosing borrows
+/// drop.
+///
+/// # Errors
+///
+/// Returns an error if the actor is missing, busy, or cannot transition to `Ready`.
+pub fn initialize_registered_actor_event<T>(
+    actor_id: &Ustr,
+) -> anyhow::Result<Option<ComponentStateChanged>>
+where
+    T: DataActor + DataActorNative + Debug + 'static,
+{
+    let entry = ActorEntry::<T>::find(actor_id)
+        .ok_or_else(|| anyhow::anyhow!("Actor '{actor_id}' not found in global registry"))?;
+    entry
+        .step(|actor| apply_data_actor_state_transition(actor, ComponentTrigger::Initialize))
+        .map_err(|e| anyhow::anyhow!("Failed to initialize actor {actor_id}: {e}"))?
+}
+
+fn apply_data_actor_state_transition<T>(
+    actor: &mut T,
+    trigger: ComponentTrigger,
+) -> anyhow::Result<Option<ComponentStateChanged>>
+where
+    T: DataActor + DataActorNative + Debug + 'static,
+{
+    let address = std::ptr::from_ref(actor).cast::<()>();
+    let core = actor.core_mut();
+    let next_state = core.state.transition(&trigger)?;
+    let event = core.prepare_component_state_changed(next_state, short_type_name::<T>)?;
+
+    core.state = next_state;
+    advance_lifecycle(address);
+    core.bar_warmup.advance_lifecycle();
+
+    if core.state == ComponentState::Disposed {
+        core.subscription_handle = SubscriptionHandle::new();
+    } else {
+        core.subscription_handle
+            .bind_registration(&core.actor_id.inner(), address);
+    }
+
+    #[cfg(feature = "python")]
+    if core.state == ComponentState::Disposed {
+        core.message_bus.invalidate();
+    }
+
+    log::info!(
+        component = core.actor_id.inner().as_str();
+        "{}",
+        core.state.variant_name()
+    );
+
+    Ok(event)
+}
+
 /// Core functionality for all actors.
 #[derive(Clone)]
 pub struct DataActorCore {
@@ -3483,11 +3308,13 @@ pub struct DataActorCore {
     pub actor_id: ActorId,
     /// The actors configuration.
     pub config: DataActorConfig,
+    component_type: Option<Ustr>,
     trader_id: Option<TraderId>,
     clock: Option<Rc<RefCell<dyn Clock>>>, // Wired up on registration
     cache: Option<Rc<RefCell<Cache>>>,     // Wired up on registration
     state: ComponentState,
     stale_delivery: bool,
+    subscription_handle: SubscriptionHandle,
     topic_handlers: AHashMap<MStr<Pattern>, Subscription<ShareableMessageHandler>>,
     instrument_handlers: AHashMap<MStr<Pattern>, Subscription<TypedHandler<InstrumentAny>>>,
     deltas_handlers: AHashMap<MStr<Pattern>, Subscription<TypedHandler<OrderBookDeltas>>>,
@@ -3519,6 +3346,43 @@ pub struct DataActorCore {
     pool_flash_handlers: AHashMap<MStr<Topic>, Subscription<TypedHandler<PoolFlash>>>,
     #[cfg(feature = "python")]
     message_bus: Rc<PyMessageBusScope>,
+}
+
+#[derive(Debug)]
+struct SubscriptionOwner {
+    registration: RefCell<Option<Rc<()>>>,
+}
+
+#[derive(Debug)]
+struct SubscriptionHandle(Rc<SubscriptionOwner>);
+
+impl SubscriptionHandle {
+    fn new() -> Self {
+        Self(Rc::new(SubscriptionOwner {
+            registration: RefCell::new(None),
+        }))
+    }
+
+    fn bind_registration(&self, actor_id: &Ustr, address: *const ()) {
+        let mut registration = self.0.registration.borrow_mut();
+        if registration.is_none() {
+            *registration = registration_identity_for_address(actor_id, address);
+        }
+    }
+
+    fn downgrade(&self) -> Weak<SubscriptionOwner> {
+        Rc::downgrade(&self.0)
+    }
+
+    fn matches(&self, owner: &Rc<SubscriptionOwner>) -> bool {
+        Rc::ptr_eq(&self.0, owner)
+    }
+}
+
+impl Clone for SubscriptionHandle {
+    fn clone(&self) -> Self {
+        Self::new()
+    }
 }
 
 #[derive(Clone)]
@@ -4435,11 +4299,13 @@ impl DataActorCore {
         Self {
             actor_id,
             config,
+            component_type: None,
             trader_id: None, // None until registered
             clock: None,     // None until registered
             cache: None,     // None until registered
             state: ComponentState::default(),
             stale_delivery: false,
+            subscription_handle: SubscriptionHandle::new(),
             topic_handlers: AHashMap::new(),
             instrument_handlers: AHashMap::new(),
             deltas_handlers: AHashMap::new(),
@@ -4660,15 +4526,24 @@ impl DataActorCore {
             );
         }
 
-        // Validate clock by attempting to access it
+        // Validate state, clock, cache, and message bus before mutating registration state
+        let mut next_state = self.state;
+        next_state.transition(&ComponentTrigger::Initialize)?;
+
         {
-            let _timestamp = clock.borrow().timestamp_ns();
+            let _timestamp = clock
+                .try_borrow_mut()
+                .map_err(|_| anyhow::anyhow!("Clock is already borrowed"))?
+                .timestamp_ns();
         }
 
-        // Validate cache by attempting to access it
         {
-            let _cache_borrow = cache.borrow();
+            let _cache_borrow = cache
+                .try_borrow()
+                .map_err(|_| anyhow::anyhow!("Cache is already mutably borrowed"))?;
         }
+
+        ensure_component_state_bus_available()?;
 
         #[cfg(feature = "python")]
         self.message_bus.register();
@@ -4961,6 +4836,66 @@ impl DataActorCore {
         msgbus::subscribe_any(pattern, handler, priority);
     }
 
+    /// Sets the component type reported in [`ComponentStateChanged`] events.
+    #[doc(hidden)]
+    pub fn set_component_type(&mut self, component_type: Ustr) {
+        self.component_type = Some(component_type);
+    }
+
+    fn prepare_component_state_changed(
+        &self,
+        next_state: ComponentState,
+        default_type: impl FnOnce() -> Ustr,
+    ) -> anyhow::Result<Option<ComponentStateChanged>> {
+        if next_state == ComponentState::PreInitialized {
+            return Ok(None);
+        }
+
+        let Some(trader_id) = self.trader_id else {
+            return Ok(None);
+        };
+
+        let Some(clock) = self.clock.as_ref() else {
+            return Ok(None);
+        };
+
+        let ts_now = clock
+            .try_borrow()
+            .map_err(|_| anyhow::anyhow!("Clock is already mutably borrowed"))?
+            .timestamp_ns();
+        ensure_component_state_bus_available()?;
+
+        let component_type = self.component_type.unwrap_or_else(default_type);
+
+        Ok(Some(ComponentStateChanged::new(
+            trader_id,
+            self.actor_id.inner(),
+            component_type,
+            next_state,
+            IndexMap::new(),
+            UUID4::new(),
+            ts_now,
+            ts_now,
+        )))
+    }
+
+    /// Registers a component state change subscription from the trait.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the actor is not registered with a trader.
+    pub fn subscribe_component_state(
+        &mut self,
+        handler: ShareableMessageHandler,
+        component_id: Option<ComponentId>,
+        priority: Option<u32>,
+    ) {
+        self.check_registered();
+
+        let topic = MessagingSwitchboard::component_state_changed_pattern(component_id);
+        self.add_subscription_any(topic, handler, priority, None);
+    }
+
     /// Registers a queue state change subscription from the trait.
     ///
     /// # Panics
@@ -5004,6 +4939,8 @@ impl DataActorCore {
     /// - The list is empty.
     /// - The IDs span venues without an explicit client.
     /// - The client is not external and the list mixes client, synthetic, or spread quote routes.
+    /// - The client is not external and `aggregate_spread_quotes` is neither null nor a boolean.
+    /// - The route is spread and a setting is invalid for [`SpreadQuoteParams::from_params`].
     pub fn subscribe_quotes(
         &mut self,
         handler: TypedHandler<QuoteTick>,
@@ -5014,12 +4951,17 @@ impl DataActorCore {
         self.check_registered();
         let instrument_ids = instrument_ids.into_instrument_ids()?;
         ensure_routable_instrument_ids(&instrument_ids, client_id.is_some())?;
-        quote_routing(
+        let routing = quote_routing(
             &instrument_ids,
             client_id.as_ref(),
             params.as_ref(),
             &self.cache_ref(),
         )?;
+
+        if routing == QuoteRouting::Spread {
+            SpreadQuoteParams::from_params(params.as_ref())?;
+        }
+
         let first_venue = instrument_ids[0].venue;
         let venue = instrument_ids
             .iter()
@@ -5413,11 +5355,35 @@ impl DataActorCore {
         Ok(())
     }
 
+    pub(super) fn bar_subscription_handler<T>(&self) -> TypedHandler<Bar>
+    where
+        T: DataActor + DataActorNative + Debug + 'static,
+    {
+        let actor_id = self.actor_id().inner();
+        let warmup = self.bar_warmup.clone();
+        let handler_id = Ustr::from(&UUID4::new().to_string());
+        TypedHandler::from_with_id(handler_id, move |bar: &Bar| {
+            let is_subscribed = || {
+                let topic = get_bars_topic(bar.bar_type.standard());
+                get_message_bus()
+                    .borrow()
+                    .router_bars
+                    .is_subscribed_id(topic.into(), handler_id)
+            };
+
+            if !warmup.hold(bar, is_subscribed) {
+                deliver_actor(actor_id, bar, "bar", T::handle_bar);
+            }
+        })
+    }
+
     /// Subscribes the actor to bars for one or more full bar types.
     ///
     /// # Errors
     ///
-    /// Returns an error if the list is empty or spans venues without an explicit client.
+    /// Returns an error if:
+    /// - The list is empty or spans venues without an explicit client.
+    /// - A bar type fails [`ensure_valid_quote_bar_params`].
     #[expect(
         clippy::needless_pass_by_value,
         reason = "preserves the owned bar handler API"
@@ -5432,6 +5398,16 @@ impl DataActorCore {
         self.check_registered();
         let bar_types = bar_types.into_bar_types()?;
         ensure_routable_bar_types(&bar_types, client_id.is_some())?;
+
+        for bar_type in &bar_types {
+            ensure_valid_quote_bar_params(
+                *bar_type,
+                client_id.as_ref(),
+                params.as_ref(),
+                &self.cache_ref(),
+            )?;
+        }
+
         let first_venue = bar_types[0].instrument_id().venue;
         let venue = bar_types
             .iter()
@@ -5927,6 +5903,18 @@ impl DataActorCore {
                 self.actor_id,
             );
         }
+    }
+
+    /// Unsubscribes from component state changes.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the actor is not registered with a trader.
+    pub fn unsubscribe_component_state(&mut self, component_id: Option<ComponentId>) {
+        self.check_registered();
+
+        let topic = MessagingSwitchboard::component_state_changed_pattern(component_id);
+        let _ = self.remove_subscription_any(topic);
     }
 
     /// Unsubscribes from queue state changes.
@@ -7163,7 +7151,70 @@ impl DataActorNative for DataActorCore {
     }
 }
 
-fn deliver_actor<T, E>(actor_id: Ustr, event: &E, route: &str, handler: fn(&mut T, &E))
+fn deliver_component_state_sync<T>(
+    actor_id: Ustr,
+    expected_owner: &Rc<SubscriptionOwner>,
+    event: &ComponentStateChanged,
+) where
+    T: DataActor + DataActorNative + Debug + 'static,
+{
+    let Some(actor_rc) = get_actor(&actor_id) else {
+        log::error!("Actor {actor_id} not found for component state change handling");
+        return;
+    };
+
+    let address = Rc::as_ptr(&actor_rc).cast::<()>();
+    if is_active_component(address) {
+        return;
+    }
+
+    let detached = {
+        let _lifecycle_step = LifecycleStepGuard::enter();
+        with_component_borrow(actor_id, |acquired| {
+            if !acquired {
+                return None;
+            }
+
+            match ActorGuard::<T>::acquire(actor_rc) {
+                Ok(mut actor) => {
+                    if !actor.core().subscription_handle.matches(expected_owner) {
+                        return None;
+                    }
+
+                    actor
+                        .core()
+                        .subscription_handle
+                        .bind_registration(&actor_id, address);
+
+                    if let Some(hook) = actor.detached_component_state_hook(event) {
+                        return Some(hook);
+                    }
+
+                    T::handle_component_state(&mut actor, event);
+                    None
+                }
+                Err(ActorAccessError::Busy) => None,
+                Err(ActorAccessError::WrongType { .. } | ActorAccessError::Missing) => {
+                    if expected_owner.registration.borrow().is_some() {
+                        log::error!(
+                            "Actor {actor_id} not found for component state change handling"
+                        );
+                    }
+
+                    None
+                }
+            }
+        })
+    };
+
+    if let Some(hook) = detached
+        && let Err(e) = hook()
+    {
+        log_error(&e);
+    }
+}
+
+pub(super) fn deliver_actor<T, E>(actor_id: Ustr, event: &E, route: &str, handler: fn(&mut T, &E))
 where
     T: DataActor + DataActorNative + Debug + 'static,
     E: Payload,
@@ -7200,11 +7251,26 @@ where
     E: Payload,
 {
     if !queued() {
-        let Some(mut actor) = try_get_actor_unchecked::<T>(&actor_id) else {
+        let Some(actor_rc) = get_actor(&actor_id) else {
             return false;
         };
 
-        handler(&mut actor, event);
+        if is_component_busy_sync(Rc::as_ptr(&actor_rc).cast::<()>()) {
+            log::debug!("Skipping synchronous delivery to busy component {actor_id}");
+            return true;
+        }
+
+        let _lifecycle_step = LifecycleStepGuard::enter();
+
+        {
+            let Some(mut actor) = try_get_actor_unchecked::<T>(&actor_id) else {
+                return false;
+            };
+
+            let _active = ActiveComponentGuard::enter(std::ptr::from_ref(&*actor).cast::<()>());
+            handler(&mut actor, event);
+        }
+
         return true;
     }
 

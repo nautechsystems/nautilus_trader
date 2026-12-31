@@ -1112,19 +1112,15 @@ impl DataEngine {
 
         if let Some(price) = resp.price {
             log::info!("Reference price for {series_id}: {price} (instant bootstrap)");
+            let _ = self.create_option_chain_manager(
+                &pending.command,
+                Some(price),
+                pending.greeks_convention,
+            );
         } else {
             log::info!(
                 "No reference price available for {series_id}, will bootstrap from live data",
             );
-        }
-
-        if resp.price.is_some() {
-            let _ = self.create_option_chain_manager(
-                &pending.command,
-                resp.price,
-                pending.greeks_convention,
-            );
-        } else {
             self.create_option_chain_manager_with_greeks_bootstrap(pending);
         }
     }

@@ -43,10 +43,14 @@ mod identifiers;
 /// [`InstrumentId::parse_parent_components`]: nautilus_model::identifiers::InstrumentId::parse_parent_components
 pub const PARAMS_IS_PARENT: &str = "is_parent";
 
+/// Params key for the contract transitions of a continuous future bar request or subscription.
+pub const PARAMS_CONTINUOUS_FUTURE_TRANSITIONS: &str = "continuous_future_transitions";
+
 // Re-exports
 pub use identifiers::{
-    IdentifierCountError, IntoBarTypes, IntoInstrumentIds, QuoteRouting, ensure_routable_bar_types,
-    ensure_routable_instrument_ids, ensure_subscription_routes, quote_routing,
+    IdentifierCountError, IntoBarTypes, IntoInstrumentIds, QuoteRouting, SpreadQuoteParams,
+    ensure_routable_bar_types, ensure_routable_instrument_ids, ensure_subscription_routes,
+    ensure_valid_quote_bar_params, quote_routing,
 };
 pub use request::{
     RequestBars, RequestBookDeltas, RequestBookDepth, RequestBookSnapshot, RequestCustomData,
@@ -156,8 +160,8 @@ impl SubscribeCommand {
     /// # Errors
     ///
     /// Returns an error if an identifier or bar list is invalid or trade routes are mixed.
-    /// For non-external clients, also rejects mixed quote routes and unsupported lists with
-    /// multiple IDs containing synthetic members.
+    /// For non-external clients, also rejects a non-boolean `aggregate_spread_quotes`, mixed
+    /// quote routes, and unsupported lists with multiple IDs containing synthetic members.
     pub fn validate_routing(&self, cache: &Cache) -> anyhow::Result<()> {
         if let Some(bar_types) = self.bar_types() {
             ensure_routable_bar_types(bar_types, self.client_id().is_some())?;

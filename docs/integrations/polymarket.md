@@ -432,7 +432,7 @@ Construction fails when the funder equals the signing address. Before signing, t
 - Reads the signed nonce from the wallet's on-chain counter.
 
 Polygon RPC defaults to `https://polygon.drpc.org`. Pass `base_url_rpc` to the
-`PolymarketPositionClient` constructor to use another trusted Polygon endpoint.
+`PolymarketPositionClient` constructor to use another trusted Polygon endpoint. Rust callers use `with_rpc_url`.
 
 ## Session keys
 
@@ -450,6 +450,7 @@ administration process per wallet. Before authorizing a session:
   explicitly. The client does not read environment variables itself.
 - Generate and securely store the session keypair separately. Pass only its public address to the
   authorization method.
+- Confirm that no batch for the wallet from [any submitter](#submission-coordination) can still execute.
 
 The Python example reads credentials from the administration process's environment and passes them
 into the client:
@@ -517,10 +518,18 @@ request and idempotency key and rejects a different mutation until the pending o
 Keep the client alive until the operation resolves: pending requests are held in memory.
 Unresolved-outcome errors include the idempotency key and any known transaction ID for diagnosis.
 
+If a change is rejected or fails, its signed batch may still execute. The client refuses a new authorization
+until the wallet nonce advances past that batch. If the nonce does not advance,
+[reconcile outstanding batches](#reconcile-before-retrying), then authorize from a new client. A rejected or failed
+change does not block a revocation.
+
 :::warning
-Signed batches have a **600-second deadline**. If an unaccepted request expires, retrying cannot
+Signed session-key batches have a **600-second deadline**. If an unaccepted request expires, retrying cannot
 create a fresh batch, and the client remains blocked. Reconcile the registry and Relayer outcome
 before creating a new client. The same reconciliation is required after a process restart.
+In both cases, also [reconcile outstanding batches](#reconcile-before-retrying) from all submitters, including the
+interrupted change's own: a new change can sign the same nonce. Position client batches have a longer default
+deadline of 1,800 seconds. Do not wait to [revoke a key that may be exposed](#revoke-or-rotate-access).
 :::
 
 ### Configure session trading
@@ -577,6 +586,10 @@ Configure the node accordingly:
 Rotate keys from the administration environment. Coordinate outstanding orders and reconciliation
 before switching credentials: **a new session does not inherit visibility into an old session's orders**.
 
+If a key may be exposed, revoke it immediately, using a new administration client if the current one is blocked by an
+unresolved change. Repeat the revocation if it fails. For a routine revocation, first confirm that no
+batch for the wallet from [any submitter](#submission-coordination) can still execute.
+
 To revoke a key, use the administration client created above, from an async function:
 
 ```python
@@ -600,7 +613,8 @@ that authorization remains active.
 to pUSD, and redeems resolved CTF and V2 positions. It also exposes [V2 trading approval submissions](#setting-smart-wallet-allowances),
 which Relayer policy blocks for bounded Deposit Wallet limits.
 The client supports Deposit Wallet (`PolymarketSignatureType::Poly1271`) only. Safe, Proxy, and EOA paths are not available. The client does not deploy wallets, batch
-unrelated calls, size a merge to `"max"`, or redeem positions automatically. Combo products are unsupported.
+unrelated calls, size a merge to `"max"`, or redeem positions automatically. Combo products and directional
+bucket positions are unsupported.
 
 ### Inputs and approvals
 
@@ -608,7 +622,7 @@ Each split, merge, or redeem call verifies the public CLOB market's explicit pro
 and `neg_risk` value.
 CTF calls use the standard or negative-risk collateral adapter. V2 calls use
 [Router and PositionManager](https://docs.polymarket.com/migrate/polymarket-v2/contract-integrations)
-with verified binary or negative-risk position IDs. Callers do not supply contract addresses.
+with verified binary, negative-risk, or directional threshold position IDs. Callers do not supply contract addresses.
 
 - **Condition IDs**: Both protocols require a `0x` prefix. CTF requires a 32-byte value. V2 accepts native
   31-byte IDs or 32-byte IDs with a zero final byte. Nonzero padding is rejected before narrowing.
@@ -747,7 +761,7 @@ submitted ID.
 
 ### Submission coordination
 
-Clients in the same process share submission state for each wallet. A later operation requires a matching
+Position clients in the same process share submission state for each wallet. A later operation requires a matching
 terminal Relayer result and an advanced wallet nonce, or an automatic [expiry check](#expiry-checks)
 after the signed deadline passes on a finalized Polygon block. A failed or invalid operation that does not
 advance the nonce remains blocked until then.
@@ -761,7 +775,10 @@ execute.
 :::warning
 Do not restart and blindly retry an unknown submission. A process restart clears local submission state but
 does not cancel a signed transaction. Use a single submitting process per wallet. Coordination does not extend
-across processes or external wallet tools.
+across processes, external wallet tools, or `PolymarketSessionKeyClient`. Do not start a session-key change or a
+position operation while the other is in progress or its signed batch can still execute: both can sign the same
+nonce, and at most one of those batches can execute. Exception: do not wait to
+[revoke a session key that may be exposed](#revoke-or-rotate-access).
 :::
 
 ### Recover an unknown submission
@@ -787,15 +804,25 @@ retained record, preventing safe recovery without further evidence.
 #### Reconcile before retrying
 
 1. **Stop submissions.** Include other processes and external wallet tools using the wallet.
+1. **Reconcile outstanding batches for the wallet across all submitters before resuming operations.** Stopping a
+   submitter, such as a separate session-key process, does not cancel a batch it already signed. If that batch uses the
+   wallet's next nonce, a new position operation can sign a competing batch even after the original operation executed.
+   Resume only after confirming from finalized state that each batch executed or can no longer execute. The session-key
+   client does not log its batches. If a [session-key change](#recover-an-interrupted-operation) did not confirm, its
+   batch can no longer execute once a finalized block timestamp is more than 600 seconds after the latest time that
+   the signing host's clock showed before submissions stopped, provided the contract
+   [enforces the signed deadline](#expiry-checks).
 1. **Establish whether the operation executed.** Find the submission record and any Relayer
    transaction ID. Match the intended wallet, target, and calldata against finalized on-chain
    transaction receipts and effects. A successful HTTP response, a Relayer failure, or an advanced
    nonce alone does not establish whether the intended operation executed. If it executed, do not
-   repeat it.
+   repeat it; once the finalized nonce is also above the reserved nonce, the batch can no longer execute and a restart
+   unblocks the wallet. Before any restart, resolve any other submission or session-key change in the process, for any
+   wallet, because a restart clears their state.
 1. **Keep the wallet blocked while execution remains unknown.** To reconcile by expiry, perform all
    the [expiry checks](#expiry-checks) below. If the nonce advanced, inspect the transaction that
    consumed it instead of assuming failure.
-1. **Prove that retrying is safe before restarting.** Establish that the intended operation did not execute.
+1. **Prove that retrying is safe before restarting to retry.** Establish that the intended operation did not execute.
    Also establish that the original signed batch can no longer execute. If the record is missing, the RPC
    cannot provide consistent finalized state, or contract behavior is unverified, resolve the uncertainty with
    Polymarket before retrying.
@@ -808,20 +835,22 @@ signed deadline or cancel the batch.
 
 First verify that the deployed wallet contract enforces the signed deadline and consumes its nonce
 when a batch executes. Then read the wallet's `nonce()` with `eth_call` at a finalized Polygon block
-and obtain that same block's timestamp. Require both:
+and obtain that same block's timestamp. Finally, read `nonce()` again at the `latest` block. Require all three:
 
-- The nonce is unchanged from the reserved nonce.
-- The block timestamp is strictly after the signed deadline.
+- The nonce at the finalized block equals the reserved nonce.
+- The finalized block timestamp is strictly after the signed deadline.
+- The nonce at the `latest` block still equals the reserved nonce, so no later transaction has consumed it.
 
 Elapsed local time is insufficient. An advanced nonce requires inspection of the transaction that consumed it.
 It does not establish failure.
 
 When blocked by an unknown submission or by a terminal `STATE_FAILED` or `STATE_INVALID` submission whose
 nonce has not advanced, the client automatically runs this check on the next operation using
-`eth_getBlockByNumber("finalized", false)` and a canonical `eth_call` pinned to that finalized block hash.
-It releases the expired reservation only when both conditions hold and fails closed on RPC errors or a
-changed nonce, including one that changes during the check. Manual verification remains necessary across
-process restarts or for unverified contracts.
+`eth_getBlockByNumber("finalized", false)`, a canonical `eth_call` pinned to that block's hash, and one at `latest`.
+It releases the expired reservation only when all three conditions hold and fails closed on RPC errors or a
+changed nonce, including one that changes during the check. It does not run this check while the Relayer still
+reports a non-terminal state, such as after a `wait()` timeout. Manual verification remains necessary in that
+case, across process restarts, or for unverified contracts.
 Consult the [Polymarket contract registry](https://docs.polymarket.com/resources/contracts) when identifying
 the deployed contracts and the [JSON-RPC reference](https://ethereum.org/en/developers/docs/apis/json-rpc/)
 for block-specific calls.
@@ -1486,7 +1515,7 @@ adapter treats the change as a book epoch transition:
    prices must fit the new grid. If it reports a tick, that tick must match. Otherwise the
    snapshot must be no older than the tick change. When the adapter discards the baseline, including
    on reconnect or delta unsubscription, it checks the next snapshot against the same grid.
-   After reseeding, it still rejects off-grid frames at the replacement snapshot's venue timestamp
+   After reseeding, it still rejects off-grid frames that are no newer than the replacement snapshot
    until it publishes a newer book update.
 
 Trade ticks and the instrument update flow through unchanged. Quote handling follows
@@ -1500,15 +1529,31 @@ Gamma supplies the initial tick for a new instrument. Once the adapter caches th
 Gamma refreshes keep its current tick while other market metadata can change. A WebSocket
 `tick_size_change` updates the tick immediately. The adapter ignores older events by venue timestamp.
 
+Gamma can report a tick late or early. Until a token gets a `tick_size_change` or a confirmed CLOB
+check, the latest accepted `book` snapshot that reports a tick corrects the cached one if the
+snapshot's prices fit. This includes quote-only and trade-only subscriptions. The adapter publishes
+the updated instrument, then reseeds an active book in full from the same snapshot. It ignores
+older tick changes and CLOB checks, and rejects stale snapshots and off-grid frames that are no
+newer than that snapshot. At the same millisecond, a different snapshot tick requires a higher
+sequence in the same epoch or a new publisher epoch.
+
+After a `tick_size_change` (even one that matches the current tick) or a confirmed CLOB check,
+snapshots no longer change the tick, because an older one could undo the change. A token that then
+misses another change while disconnected or unsubscribed keeps its old tick, and its book and quotes
+can stay unavailable, until the CLOB check below succeeds. The check needs two Gamma refreshes that
+report the new tick, which takes one to two hours by default.
+
 A token can change grids before its first subscription or during a disconnect. If Gamma keeps
 reporting the same different tick for 10 minutes, the next live refresh checks the token against
 the CLOB `GET /book` endpoint. When the book reports the same tick as Gamma and is at least as
-recent as the last known tick change, the adapter publishes the recovered tick. It requests a fresh
-snapshot for an active book and also checks the first snapshot if the book subscribes later.
+recent as the last known tick change or accepted snapshot tick, the adapter publishes the recovered
+tick. It requests a fresh snapshot for an active book and also checks the first snapshot if the book
+subscribes later.
 The adapter ignores tick changes at or before the CLOB book's venue timestamp and rejects
 snapshots older than that timestamp. A different tick, stale reply, or failed lookup keeps the
 cached tick and starts another 10-minute wait.
-A WebSocket tick update or a Gamma refresh that reports the cached tick clears the pending check.
+A WebSocket tick update, snapshot tick correction, or Gamma refresh that reports the cached tick
+clears the pending check.
 Bulk requests can return the cached tick while a CLOB check is pending. Filters see the same tick
 that the adapter publishes.
 
@@ -2143,6 +2188,24 @@ Mass status caps REST matched quantity using fills already applied in core and a
 pending settlement from creating an inferred fill, with or without a lookback window. Applied fills
 outside the lookback window still contribute to the cap.
 
+#### Trade history scope
+
+The scope of a trade history request sets which wallets it covers:
+
+- **One trade or instrument**: Covers every wallet that shares the API key. A request for one order uses
+  the order's instrument when it is known.
+- **All instruments**, as in a mass status: Covers only the configured `funder` wallet, or the signing
+  address when `funder` is unset. It leaves out trades from other wallets that share the API key.
+
+Open orders cover every wallet on the API key, so reconciliation treats another wallet's orders as follows:
+
+- **Mass status**: Also requests trades for the markets of that wallet's partly filled open orders, over the
+  same window, so those orders keep their fills.
+- **Periodic open-order checks**: Do not detect a missed fill while that wallet's order stays open.
+
+That wallet's other trades and its positions stay out of the mass status. A trade that fills both an open
+and a closed order of that wallet includes both fills.
+
 #### Window bounds and match times
 
 - **Bounds**: Fill report time ranges include both bounds. Mass status with a lookback keeps trades
@@ -2264,6 +2327,12 @@ reconciliation does not apply that order's quantity or commission again.
 Runtime order checks fetch confirmed trade history when the venue's matched quantity exceeds the
 local order's applied fill quantity. Unpaired fill reports retain the normal fill-only path.
 
+If an initial trade history request for a mass status fails, startup stops with the error before applying
+that mass status. The adapter never treats the failure as an empty history. On an HTTP 5xx error, set
+`reconciliation_lookback_mins` on the node's `LiveExecutionEngineConfig`, or reduce it if already set, to
+request less history. The setting applies to every execution client on the node, and a bounded window has
+its own [completeness checks](#completeness-checks).
+
 A commission construction error fails the complete REST report request. Startup returns the error without
 applying a mass status. Periodic and targeted reconciliation defer the affected work. The adapter does not
 drop the failed fill because an order or position report could then recreate its quantity without the
@@ -2272,10 +2341,10 @@ Polymarket commission.
 ### Single-order recovery from trades
 
 `/data/order/{id}` can return live or terminal orders. When it returns no order for a known ID,
-`generate_order_status_report` falls back to `/data/trades` and filters the returned trades by the venue order
-ID. This recovers a cached order whose terminal WebSocket update was missed. In full-history mode, it
-prevents the engine from resolving a local `ACCEPTED` order as `REJECTED`. That false rejection would discard
-fills that already happened at the venue.
+`generate_order_status_report` falls back to `/data/trades` for the order's market and filters the returned
+trades by the venue order ID. This recovers a cached order whose terminal WebSocket update was missed. In
+full-history mode, it prevents the engine from resolving a local `ACCEPTED` order as `REJECTED`. That false
+rejection would discard fills that already happened at the venue.
 
 Only `CONFIRMED` trades contribute to recovered fills. Pending and failed settlement states do
 not. A fill or void still waiting for the engine does not contribute, even when REST reports that
@@ -2578,19 +2647,20 @@ batch. On the legacy feed, the adapter emits one [normalized delta batch](#price
 consecutive hash group. Quote processing remains in venue payload order.
 
 Both book output modes track the latest update's timestamp and the last published book's timestamp.
-Replacement snapshots must be at least as recent as the last publication and any CLOB tick
-confirmation. On the legacy feed, the newest withheld update advances the latest update mark. A
-replacement snapshot can precede that mark if it carries the withheld update's non-empty hash.
-The [sequenced feed](#market-feed-sequencing) has additional recovery rules.
+Replacement snapshots must be at least as recent as the last publication, any CLOB tick
+confirmation, and any retained snapshot tick. On the legacy feed, the newest withheld update
+advances the latest update mark. A replacement snapshot can precede that mark if it carries the
+withheld update's non-empty hash. The [sequenced feed](#market-feed-sequencing) has additional
+recovery rules.
 
 - Recovery subscription cycles retain the timestamps and withheld updates' recovery evidence.
 - WebSocket and CLOB tick changes retain sequenced books' cursors, timestamps, and withheld update
   evidence. A WebSocket tick change clears the timestamps for a legacy book. A CLOB-confirmed tick
   retains the last publication and establishes a minimum snapshot timestamp from the CLOB book.
 - Book-delta unsubscribe, reconnect, and disconnect clear the timestamps except for the publication
-  and tick timestamps retained for instruments with a recorded WebSocket or CLOB tick change.
-  A WebSocket tick change sets a minimum timestamp for snapshots without a tick field until the
-  book is first reseeded.
+  and tick timestamps retained for instruments with a recorded WebSocket or CLOB tick change. A
+  retained snapshot tick still keeps that snapshot's timestamp. A WebSocket tick change sets a
+  minimum timestamp for snapshots without a tick field until the book is first reseeded.
 - After a disconnect, a retained book can still reject snapshots older than its last update.
 
 Equal millisecond timestamps do not establish source order.
@@ -2745,12 +2815,14 @@ Mirrored outcomes share the market counter. The adapter tracks a separate cursor
   the adapter gates the book before publishing any part of that batch.
 - After a sequenced update is withheld, a snapshot can establish freshness with a newer timestamp,
   a sequence that covers the withheld position in its epoch, or a verified hash that matches the
-  withheld update. The last published book and any CLOB tick confirmation still bound the timestamp.
-  A snapshot in the withheld epoch must also meet its sequence floor.
+  withheld update. The last published book, any CLOB tick confirmation, and any retained snapshot
+  tick still bound the timestamp. A snapshot in the withheld epoch must also meet its sequence floor.
 - A withheld update without a complete position requires a snapshot timestamp strictly later than
   the update mark at the time of the loss. A replay leaves the recovery bounds in place.
 - An accepted replacement snapshot resumes publication and clears the withheld evidence.
-  Disconnect, book-delta unsubscribe, and reconnect clear the affected cursors.
+  Disconnect, book-delta unsubscribe, and reconnect clear the affected cursors, though a retained
+  snapshot tick still enforces its same-timestamp sequence floor and drops snapshots from
+  superseded publisher epochs.
 
 The adapter validates the complete sequenced group for an asset before applying its levels in wire
 order. This path uses the venue's reported changes without synthesizing crossed-book deletions.

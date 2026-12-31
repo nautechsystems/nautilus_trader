@@ -9,8 +9,7 @@ UTC nanosecond timestamps, and `type_name` schema metadata. Ordinary runtime que
 unread-record, and dataframe tests read these files directly.
 
 New fixtures must use the open Arrow format unless a test explicitly targets legacy
-normalization. The files under `test_data/binance/` and the top-level
-`quote_tick_*_rust.parquet` files are source-data fixtures, not Nautilus catalog format fixtures.
+normalization.
 
 Regenerate the current-schema market-data files from the frozen 64-bit inputs with:
 

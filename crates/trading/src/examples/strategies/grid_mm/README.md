@@ -92,12 +92,12 @@ node.add_strategy(strategy)?;
 
 ## Python usage (v2)
 
-Pass the config to `add_builtin_strategy` on a `LiveNode` or
+Construct the strategy and pass it to `add_strategy` on a `LiveNode` or
 `BacktestEngine`. Python provides the configuration; the strategy
 runs entirely in Rust.
 
 ```python
-from nautilus_trader.trading import GridMarketMakerConfig
+from nautilus_trader.trading import GridMarketMaker, GridMarketMakerConfig
 
 config = GridMarketMakerConfig(
     instrument_id=InstrumentId.from_str("BTC-USDT-SWAP.OKX"),
@@ -109,5 +109,5 @@ config = GridMarketMakerConfig(
     requote_threshold_bps=5,
 )
 
-node.add_builtin_strategy("GridMarketMaker", config)
+node.add_strategy(GridMarketMaker(config))
 ```

@@ -143,6 +143,7 @@ fn is_combo_symbol(symbol: &str) -> bool {
     if seg.is_empty() || seg == "PERPETUAL" {
         return false;
     }
+
     // Combo strategy codes are alphabetic; date segments start with a digit.
     seg.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
         && seg.chars().all(|c| c.is_ascii_alphabetic())
@@ -374,6 +375,7 @@ fn parse_option_instrument(
 
     let multiplier = deribit_amount_quantity_multiplier();
     let min_trade_amount = parse_min_trade_amount(instrument)?;
+
     let strike_currency = match instrument.counter_currency {
         Some(code) => code.as_str().parse()?,
         None if is_inverse || quote_currency == underlying => Currency::USD(),
@@ -603,6 +605,7 @@ pub fn parse_account_state(
         } else {
             (summary.margin_balance, summary.available_funds)
         };
+
         let balance = AccountBalance::from_total_and_free(total, free, currency)?;
         balances.push(balance);
 
@@ -686,6 +689,7 @@ pub fn parse_portfolio_to_account_state(
     } else {
         (portfolio.margin_balance, portfolio.available_funds)
     };
+
     let balance = AccountBalance::from_total_and_free(total, free, currency)?;
     let balances = vec![balance];
 
@@ -769,6 +773,7 @@ pub fn parse_trade_tick(
         "sell" => AggressorSide::Sell,
         other => anyhow::bail!("Invalid trade direction: {other}"),
     };
+
     let price = Price::from_decimal_dp(trade.price, price_precision)?;
     let size = Quantity::from_decimal_dp(trade.amount, size_precision)?;
     let ts_event = UnixNanos::from((trade.timestamp as u64) * NANOSECONDS_IN_MILLISECOND);
@@ -805,6 +810,7 @@ pub fn use_cost_for_bar_volume(instrument: &InstrumentAny) -> bool {
     if !instrument.is_inverse() {
         return false;
     }
+
     !matches!(
         instrument.instrument_class(),
         InstrumentClass::Option | InstrumentClass::OptionSpread
@@ -869,6 +875,7 @@ pub fn parse_bars(
             .with_context(|| format!("Invalid low price at index {i}"))?;
         let close = Price::from_decimal_dp(chart_data.close[i], price_precision)
             .with_context(|| format!("Invalid close price at index {i}"))?;
+
         let raw_volume = if use_cost_for_volume {
             chart_data.cost[i]
         } else {
@@ -915,6 +922,7 @@ pub fn parse_order_book(
     }
 
     let bids_len = order_book_data.bids.len();
+
     for (idx, [price, amount]) in order_book_data.asks.iter().enumerate() {
         let price = Price::from_decimal_dp(*price, price_precision)?;
         let size = Quantity::from_decimal_dp(*amount, size_precision)?;
@@ -1256,6 +1264,7 @@ mod tests {
         let InstrumentAny::CryptoPerpetual(perpetual) = instrument else {
             panic!("Expected CryptoPerpetual, was {instrument:?}");
         };
+
         assert_eq!(perpetual.id(), InstrumentId::from("BTC-PERPETUAL.DERIBIT"));
         assert_eq!(perpetual.raw_symbol(), Symbol::from("BTC-PERPETUAL"));
         assert_eq!(perpetual.base_currency().unwrap().code, "BTC");
@@ -1307,6 +1316,7 @@ mod tests {
         let InstrumentAny::CryptoFuture(future) = instrument else {
             panic!("Expected CryptoFuture, was {instrument:?}");
         };
+
         assert_eq!(future.id(), InstrumentId::from("BTC-27DEC24.DERIBIT"));
         assert_eq!(future.raw_symbol(), Symbol::from("BTC-27DEC24"));
         assert_eq!(future.underlying().unwrap(), "BTC");
@@ -1381,6 +1391,90 @@ mod tests {
         assert_eq!(option.size_increment, Quantity::from("0.1"));
         assert_eq!(option.multiplier, Quantity::from("1"));
         assert_eq!(option.lot_size, Quantity::from("0.1"));
+    }
+
+    #[rstest]
+    #[case::inverse(
+        "http_get_instrument_option_inverse.json",
+        InstrumentId::from("BTC-29JAN27-48000-C.DERIBIT"),
+        true,
+        (Currency::BTC(), Currency::USD()),
+        1_794_704_640_000,
+        (dec!(0.0001), dec!(0.005), dec!(0.0005)),
+        Quantity::from("0.1")
+    )]
+    #[case::linear(
+        "http_get_instrument_option_linear.json",
+        InstrumentId::from("BTC_USDC-29JAN27-48000-C.DERIBIT"),
+        false,
+        (Currency::USDC(), Currency::USDC()),
+        1_795_680_049_000,
+        (dec!(5.0), dec!(3000), dec!(20.0)),
+        Quantity::from("0.01")
+    )]
+    fn test_parse_option_instrument_with_tick_size_steps(
+        #[case] fixture: &str,
+        #[case] instrument_id: InstrumentId,
+        #[case] is_inverse: bool,
+        #[case] (quote_currency, strike_currency): (Currency, Currency),
+        #[case] creation_ms: u64,
+        #[case] (tick_size, above_price, step_tick_size): (Decimal, Decimal, Decimal),
+        #[case] size_increment: Quantity,
+    ) {
+        let json = load_test_json(fixture);
+        let response: DeribitJsonRpcResponse<DeribitInstrument> =
+            serde_json::from_slice(json.as_bytes()).unwrap();
+        let definition = response.result.unwrap();
+        let steps = definition.tick_size_steps.as_ref().unwrap();
+        let ts_init = UnixNanos::new(1_798_572_284_000_000_000);
+        let ts_event = extract_server_timestamp(response.us_out).unwrap();
+
+        let Some(InstrumentAny::CryptoOption(option)) =
+            parse_deribit_instrument_any(&definition, ts_init, ts_event).unwrap()
+        else {
+            panic!("Expected CryptoOption for {instrument_id}");
+        };
+
+        assert_eq!(definition.tick_size, tick_size);
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].above_price, above_price);
+        assert_eq!(steps[0].tick_size, step_tick_size);
+        assert_eq!(option.id, instrument_id);
+        assert_eq!(option.raw_symbol, instrument_id.symbol);
+        assert_eq!(option.underlying, Currency::BTC());
+        assert_eq!(option.underlying_instrument_id, None);
+        assert_eq!(option.option_kind, OptionKind::Call);
+        assert_eq!(option.strike_price.as_decimal(), dec!(48000));
+        assert_eq!(option.strike_currency, strike_currency);
+        assert_eq!(option.quote_currency, quote_currency);
+        assert_eq!(option.settlement_currency, quote_currency);
+        assert_eq!(option.is_inverse, is_inverse);
+        assert_eq!(option.premium_style, None);
+        assert_eq!(option.exercise_style, Some(ExerciseStyle::European));
+        assert_eq!(option.settlement_type, None);
+        assert_eq!(option.activation_ns, UnixNanos::from_millis(creation_ms));
+        assert_eq!(
+            option.expiration_ns,
+            UnixNanos::from_millis(1_801_209_600_000)
+        );
+        assert_eq!(option.price_precision, tick_size.scale() as u8);
+        assert_eq!(option.size_precision, size_increment.precision);
+        assert_eq!(option.price_increment.as_decimal(), tick_size);
+        assert_eq!(option.size_increment, size_increment);
+        assert_eq!(option.multiplier, Quantity::from(1));
+        assert_eq!(option.lot_size, size_increment);
+        assert_eq!(option.max_quantity, None);
+        assert_eq!(option.min_quantity, Some(size_increment));
+        assert_eq!(option.max_notional, None);
+        assert_eq!(option.min_notional, None);
+        assert_eq!(option.max_price, None);
+        assert_eq!(option.min_price, None);
+        assert_eq!(option.margin_init, Decimal::ZERO);
+        assert_eq!(option.margin_maint, Decimal::ZERO);
+        assert_eq!(option.tick_scheme, None);
+        assert_eq!(option.info, None);
+        assert_eq!(option.ts_event, ts_event);
+        assert_eq!(option.ts_init, ts_init);
     }
 
     #[rstest]
@@ -1972,6 +2066,7 @@ mod tests {
         let InstrumentAny::CryptoOptionSpread(spread) = any else {
             panic!("Expected CryptoOptionSpread, was {any:?}");
         };
+
         assert_eq!(
             spread.id,
             InstrumentId::from("BTC-STRG-19MAY26-74000_79000.DERIBIT")
@@ -2201,7 +2296,6 @@ mod tests {
         let response: DeribitJsonRpcResponse<DeribitTradesResponse> =
             serde_json::from_str(&json_data).unwrap();
         let result = response.result.expect("Test data must have result");
-
         for trade in &result.trades {
             assert_eq!(trade.instrument_name, "BTC-PERPETUAL");
             assert_eq!(trade.combo_id.as_deref(), Some("BTC-FS-25DEC26_PERP"));
@@ -2232,6 +2326,7 @@ mod tests {
         let InstrumentAny::CryptoFuturesSpread(spread) = any else {
             panic!("Expected CryptoFuturesSpread, was {any:?}");
         };
+
         assert_eq!(spread.id, InstrumentId::from("BTC-FS-19MAY26_PERP.DERIBIT"));
         assert_eq!(spread.underlying.code, "BTC");
         assert_eq!(spread.strategy_type, "FS");

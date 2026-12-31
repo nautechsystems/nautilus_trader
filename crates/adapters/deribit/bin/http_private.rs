@@ -33,6 +33,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         DeribitEnvironment::Testnet
     };
+
     let client =
         DeribitHttpClient::new_with_env(None, None, None, environment, 30, 3, 1000, 10_000, None)?;
 
@@ -40,6 +41,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Fetch account state for all currencies
     println!("Fetching account state...");
+
     match client.request_account_state(account_id).await {
         Ok(account_state) => println!("{account_state:?}"),
         Err(e) => {

@@ -150,8 +150,8 @@ impl DataEngine {
     /// Returns connection status for each registered client.
     #[must_use]
     pub fn client_connection_status(&self) -> Vec<(ClientId, bool)> {
-        self.get_clients()
-            .into_iter()
+        self.clients
+            .values()
             .map(|client| (client.client_id(), client.is_connected()))
             .collect()
     }
@@ -159,8 +159,8 @@ impl DataEngine {
     /// Returns a list of all registered client IDs, including the default client if set.
     #[must_use]
     pub fn registered_clients(&self) -> Vec<ClientId> {
-        self.get_clients()
-            .into_iter()
+        self.clients
+            .values()
             .map(|client| client.client_id())
             .collect()
     }
@@ -170,11 +170,7 @@ impl DataEngine {
         F: Fn(&DataClientAdapter) -> &AHashSet<T>,
         T: Clone,
     {
-        self.get_clients()
-            .into_iter()
-            .flat_map(get_subs)
-            .cloned()
-            .collect()
+        self.clients.values().flat_map(get_subs).cloned().collect()
     }
 
     #[must_use]

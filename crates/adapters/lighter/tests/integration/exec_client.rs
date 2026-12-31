@@ -95,6 +95,7 @@ use nautilus_lighter::{
     },
     config::{LighterBinaryOptionsConfig, LighterExecutionClientConfig},
     execution::LighterExecutionClient,
+    http::client::LighterHttpClient,
     signing::{
         field::Fp5,
         schnorr::Signature,
@@ -133,7 +134,9 @@ use nautilus_network::websocket::TransportBackend;
 use rstest::rstest;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
+use secp256k1::{Message as SecpMessage, SecretKey, ecdsa};
 use serde_json::{Value, json};
+use sha3::{Digest, Keccak256};
 use ustr::Ustr;
 
 const PRIVATE_KEY_HEX: &str =
@@ -148,6 +151,10 @@ const LIGHTER_ENV_VARS: [&str; 6] = [
 ];
 const TEST_ACCOUNT_INDEX: u64 = 12_345;
 const TEST_API_KEY_INDEX: u8 = 5;
+const ECDSA_PRIVATE_KEY_HEX: &str =
+    "0000000000000000000000000000000000000000000000000000000000000001";
+const ECDSA_CORE_ADDRESS: &str = "0xC7CDDBF948D1F78144306AC73F197482FE035C2A";
+const ECDSA_ROBINHOOD_ADDRESS: &str = "0xC928584a7e3C2EFba96CC128D0e86e28F6E35ca2";
 const ETH_PERP_SYMBOL: &str = "ETH-PERP";
 const ETH_SPOT_SYMBOL: &str = "ETH/USDC-SPOT";
 const TEST_MARKET_INDEX: i64 = 0;
@@ -389,6 +396,7 @@ async fn account(State(state): State<Arc<TestServerState>>) -> Response {
     let mut response = load_json("http_account.json");
     if let Some(account_type) = *state.account_type.lock().await {
         response["accounts"][0]["account_type"] = Value::from(account_type);
+
         if let Some(bo_positions) = state.account_bo_positions.lock().await.clone() {
             response["accounts"][0]["bo_positions"] = bo_positions;
         }
@@ -516,6 +524,7 @@ async fn referral_use(
         .await
         .push(authorization);
     state.referral_use_requests.lock().await.push(fields);
+
     if let Some(response) = state.next_referral_use_response.lock().await.take() {
         return (StatusCode::OK, response.to_string()).into_response();
     }
@@ -739,6 +748,7 @@ async fn trades(
 ) -> Response {
     state.trades_calls.fetch_add(1, Ordering::Relaxed);
     state.trades_queries.lock().await.push(query);
+
     if let Some(body) = state.trades_responses.lock().await.pop_front() {
         return (StatusCode::OK, body.to_string()).into_response();
     }
@@ -759,7 +769,7 @@ async fn handle_ws_upgrade(
 
 /// Build the typed `subscribed/account_all_*` payload the venue emits after
 /// each account subscribe ack. Returns `None` for non-account channels.
-fn account_subscribed_frame(channel: &str) -> Option<Value> {
+pub(super) fn account_subscribed_frame(channel: &str) -> Option<Value> {
     if channel.starts_with("account_tx:") {
         Some(json!({"type": "subscribed/account_tx", "channel": channel}))
     } else if channel.starts_with("account_all_orders:") {
@@ -1098,6 +1108,7 @@ async fn start_server() -> (SocketAddr, Arc<TestServerState>) {
         .await
         .expect("bind listener");
     let addr = listener.local_addr().expect("local addr");
+
     tokio::spawn(async move {
         axum::serve(listener, router).await.expect("serve");
     });
@@ -1110,7 +1121,7 @@ async fn start_server() -> (SocketAddr, Arc<TestServerState>) {
     (addr, state)
 }
 
-fn build_config(addr: SocketAddr) -> LighterExecutionClientConfig {
+pub(super) fn build_config(addr: SocketAddr) -> LighterExecutionClientConfig {
     // Pin every credential field explicitly so a stray `LIGHTER_*` env var
     // cannot leak into a test.
     LighterExecutionClientConfig {
@@ -1141,6 +1152,20 @@ fn build_config_no_credentials(addr: SocketAddr) -> LighterExecutionClientConfig
         private_key: None,
         account_index: None,
         api_key_index: None,
+        ..build_config(addr)
+    }
+}
+
+fn build_config_ecdsa(
+    addr: SocketAddr,
+    deployment: LighterDeployment,
+    environment: LighterEnvironment,
+) -> LighterExecutionClientConfig {
+    LighterExecutionClientConfig {
+        deployment,
+        environment,
+        venue: Some(*LIGHTER_VENUE),
+        private_key: Some(ECDSA_PRIVATE_KEY_HEX.into()),
         ..build_config(addr)
     }
 }
@@ -1257,7 +1282,7 @@ fn build_client_with(
     build_client_with_cache(config, cache)
 }
 
-fn build_client_with_data_rx(
+pub(super) fn build_client_with_data_rx(
     config: LighterExecutionClientConfig,
 ) -> (
     LighterExecutionClient,
@@ -1294,6 +1319,7 @@ async fn await_bo_position_coverage(
         UUID4::new(),
         UnixNanos::default(),
         instrument_id,
+        None,
         None,
         None,
         None,
@@ -1525,7 +1551,7 @@ async fn assert_local_order_denied_once(
     reason
 }
 
-fn make_limit_order(
+pub(super) fn make_limit_order(
     id: &str,
     side: OrderSide,
     qty: Quantity,
@@ -1647,7 +1673,7 @@ fn make_stop_market_order_with_tif(
     )
 }
 
-fn cache_order(cache: &Rc<RefCell<Cache>>, order: OrderAny) {
+pub(super) fn cache_order(cache: &Rc<RefCell<Cache>>, order: OrderAny) {
     cache
         .borrow_mut()
         .add_order(order, None, Some(client_id()), false)
@@ -1674,6 +1700,7 @@ fn cache_accepted_order(
         UnixNanos::default(),
         UnixNanos::default(),
         false,
+        None,
     ));
     cache
         .borrow_mut()
@@ -1701,6 +1728,7 @@ fn cache_pending_cancel_order(
         UnixNanos::default(),
         false,
         Some(venue_order_id),
+        None,
     ));
     cache
         .borrow_mut()
@@ -1708,7 +1736,7 @@ fn cache_pending_cancel_order(
         .expect("apply OrderPendingCancel");
 }
 
-fn submit_command(order: &OrderAny) -> SubmitOrder {
+pub(super) fn submit_command(order: &OrderAny) -> SubmitOrder {
     SubmitOrder::from_order(
         order,
         order.trader_id(),
@@ -1746,6 +1774,7 @@ fn submit_order_list_command(orders: &[OrderAny], order_list_id: &str) -> Submit
         None,
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
     )
 }
@@ -2364,50 +2393,113 @@ async fn connect_continues_when_referral_fails(
 }
 
 #[rstest]
-#[case::matching(Some(1), "0xC7CDDBF948D1F78144306AC73F197482FE035C2A", 1, None)]
+#[case::core_mainnet(
+    LighterDeployment::Lighter,
+    LighterEnvironment::Mainnet,
+    Some(1),
+    ECDSA_CORE_ADDRESS,
+    1,
+    None
+)]
+#[case::core_testnet(
+    LighterDeployment::Lighter,
+    LighterEnvironment::Testnet,
+    Some(1),
+    ECDSA_CORE_ADDRESS,
+    1,
+    None
+)]
+#[case::robinhood_mainnet(
+    LighterDeployment::Robinhood,
+    LighterEnvironment::Mainnet,
+    Some(1),
+    ECDSA_ROBINHOOD_ADDRESS,
+    1,
+    None
+)]
+#[case::robinhood_testnet(
+    LighterDeployment::Robinhood,
+    LighterEnvironment::Testnet,
+    Some(1),
+    ECDSA_ROBINHOOD_ADDRESS,
+    1,
+    None
+)]
+#[case::core_rejects_robinhood(
+    LighterDeployment::Lighter,
+    LighterEnvironment::Testnet,
+    Some(1),
+    ECDSA_ROBINHOOD_ADDRESS,
+    1,
+    Some("for deployment lighter")
+)]
+#[case::robinhood_rejects_core(
+    LighterDeployment::Robinhood,
+    LighterEnvironment::Testnet,
+    Some(1),
+    ECDSA_CORE_ADDRESS,
+    1,
+    Some("for deployment robinhood")
+)]
 #[case::schnorr_slot(
+    LighterDeployment::Lighter,
+    LighterEnvironment::Mainnet,
     Some(0),
-    "0xc7cddbf948d1f78144306ac73f197482fe035c2a",
+    ECDSA_CORE_ADDRESS,
     1,
     Some("does not identify")
 )]
 #[case::missing_type(
+    LighterDeployment::Lighter,
+    LighterEnvironment::Mainnet,
     None,
-    "0xc7cddbf948d1f78144306ac73f197482fe035c2a",
+    ECDSA_CORE_ADDRESS,
     1,
     Some("does not identify")
 )]
 #[case::address_mismatch(
+    LighterDeployment::Lighter,
+    LighterEnvironment::Mainnet,
     Some(1),
     "0x0000000000000000000000000000000000000001",
     1,
     Some("does not match")
 )]
-#[case::malformed_address(Some(1), "0x02", 1, Some("does not match"))]
-#[case::missing_slot(
+#[case::malformed_address(
+    LighterDeployment::Lighter,
+    LighterEnvironment::Mainnet,
     Some(1),
-    "0xc7cddbf948d1f78144306ac73f197482fe035c2a",
+    "0x02",
+    1,
+    Some("does not match")
+)]
+#[case::missing_slot(
+    LighterDeployment::Lighter,
+    LighterEnvironment::Mainnet,
+    Some(1),
+    ECDSA_CORE_ADDRESS,
     0,
     Some("missing the configured")
 )]
 #[case::duplicate_slot(
+    LighterDeployment::Lighter,
+    LighterEnvironment::Mainnet,
     Some(1),
-    "0xc7cddbf948d1f78144306ac73f197482fe035c2a",
+    ECDSA_CORE_ADDRESS,
     2,
     Some("duplicate records")
 )]
 #[tokio::test(flavor = "multi_thread")]
 async fn connect_verifies_ecdsa_key_before_signed_requests(
+    #[case] deployment: LighterDeployment,
+    #[case] environment: LighterEnvironment,
     #[case] key_type: Option<u8>,
     #[case] public_key: &str,
     #[case] slot_count: usize,
     #[case] expected_error: Option<&str>,
 ) {
     let (addr, state) = start_server().await;
-    let mut config = build_config(addr);
-    config.environment = LighterEnvironment::Mainnet;
-    config.private_key =
-        Some("0000000000000000000000000000000000000000000000000000000000000001".into());
+    let config = build_config_ecdsa(addr, deployment, environment);
     let mut keys = vec![
         json!({
             "account_index": TEST_ACCOUNT_INDEX,
@@ -2422,7 +2514,7 @@ async fn connect_verifies_ecdsa_key_before_signed_requests(
             "public_key": public_key,
         }),
     ];
-    keys.extend((0..slot_count).map(|_| {
+    keys.extend((0..slot_count).map(|index| {
         let mut slot = json!({
             "account_index": TEST_ACCOUNT_INDEX,
             "api_key_index": TEST_API_KEY_INDEX,
@@ -2431,6 +2523,11 @@ async fn connect_verifies_ecdsa_key_before_signed_requests(
 
         if let Some(key_type) = key_type {
             slot["key_type"] = json!(key_type);
+        }
+
+        if index == 1 {
+            slot["key_type"] = json!(0);
+            slot["public_key"] = json!("0x02");
         }
 
         slot
@@ -2462,44 +2559,148 @@ async fn connect_verifies_ecdsa_key_before_signed_requests(
         assert_eq!(state.referral_use_calls.load(Ordering::Relaxed), 0);
         assert_eq!(state.maker_only_calls.load(Ordering::Relaxed), 0);
         assert!(state.rest_send_txs().await.is_empty());
-        assert_eq!(*state.connection_count.lock().await, 0);
+        assert_eq!(state.total_connections.load(Ordering::Relaxed), 0);
     } else {
         result.unwrap();
         assert_eq!(next_nonce_requests.try_recv().unwrap(), TEST_NEXT_NONCE);
         let approvals = state.rest_send_txs().await;
-        assert_eq!(approvals.len(), 1);
-        assert_eq!(approvals[0]["tx_type"], 45);
-        let signature = approvals[0]["tx_info"]["Sig"].as_str().unwrap();
-        assert_eq!(STANDARD.decode(signature).unwrap().len(), 64);
-        let authorizations = state.maker_only_authorizations().await;
-        let (_message, signature) = authorizations[0].rsplit_once(':').unwrap();
+
+        if environment == LighterEnvironment::Mainnet {
+            assert_eq!(approvals.len(), 1);
+            assert_eq!(approvals[0]["tx_type"], 45);
+            let signature = approvals[0]["tx_info"]["Sig"].as_str().unwrap();
+            assert_eq!(STANDARD.decode(signature).unwrap().len(), 64);
+            let authorizations = state.maker_only_authorizations().await;
+            let (_message, signature) = authorizations[0].rsplit_once(':').unwrap();
+            assert_eq!(nautilus_core::hex::decode(signature).unwrap().len(), 64);
+        } else {
+            assert!(approvals.is_empty());
+        }
+
+        let subscribes = state.subscribes().await;
+        let orders_channel = format!("account_all_orders/{TEST_ACCOUNT_INDEX}");
+        let orders = subscribes
+            .iter()
+            .find(|message| message["channel"] == orders_channel)
+            .expect("subscribe to private orders");
+        let auth = orders["auth"].as_str().unwrap();
+        let (message, signature) = auth.rsplit_once(':').unwrap();
+        let (_deadline, account_and_key) = message.split_once(':').unwrap();
+        assert_eq!(
+            account_and_key,
+            format!("{TEST_ACCOUNT_INDEX}:{TEST_API_KEY_INDEX}")
+        );
         assert_eq!(nautilus_core::hex::decode(signature).unwrap().len(), 64);
         client.disconnect().await.unwrap();
     }
 }
 
 #[rstest]
-#[case::inline(false)]
-#[case::worker(true)]
-#[tokio::test(flavor = "multi_thread")]
-async fn disconnected_fill_reports_verify_ecdsa_key(#[case] worker: bool) {
+#[case::core_default(
+    LighterDeployment::Lighter,
+    ECDSA_CORE_ADDRESS,
+    ECDSA_ROBINHOOD_ADDRESS
+)]
+#[case::robinhood(
+    LighterDeployment::Robinhood,
+    ECDSA_ROBINHOOD_ADDRESS,
+    ECDSA_CORE_ADDRESS
+)]
+#[tokio::test]
+async fn ecdsa_http_verifier_uses_credential_deployment(
+    #[case] deployment: LighterDeployment,
+    #[case] expected_address: &str,
+    #[case] opposite_address: &str,
+) {
     let (addr, state) = start_server().await;
-    let mut config = build_config(addr);
-    config.environment = LighterEnvironment::Mainnet;
-    config.private_key =
-        Some("0000000000000000000000000000000000000000000000000000000000000001".into());
+    let client = LighterHttpClient::new(
+        LighterEnvironment::Mainnet,
+        Some(format!("http://{addr}")),
+        5,
+        None,
+    )
+    .unwrap();
+
+    let credential = match deployment {
+        LighterDeployment::Lighter => Credential::new(
+            TEST_API_KEY_INDEX,
+            ECDSA_PRIVATE_KEY_HEX,
+            TEST_ACCOUNT_INDEX,
+        )
+        .unwrap(),
+        LighterDeployment::Robinhood => Credential::resolve_for_deployment(
+            Some(ECDSA_PRIVATE_KEY_HEX.to_string()),
+            Some(TEST_ACCOUNT_INDEX),
+            Some(TEST_API_KEY_INDEX),
+            deployment,
+            LighterEnvironment::Mainnet,
+        )
+        .unwrap()
+        .unwrap(),
+    };
+
+    let mut slot = json!({
+        "account_index": TEST_ACCOUNT_INDEX,
+        "api_key_index": TEST_API_KEY_INDEX,
+        "key_type": 1,
+        "public_key": expected_address,
+    });
+    *state.api_keys.lock().await = vec![slot.clone()];
+
+    client
+        .verify_ecdsa_api_key(Some(&credential))
+        .await
+        .unwrap();
+
+    slot["public_key"] = json!(opposite_address);
+    *state.api_keys.lock().await = vec![slot];
+    let error = client
+        .verify_ecdsa_api_key(Some(&credential))
+        .await
+        .unwrap_err();
+
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "Lighter ECDSA API key address does not match the configured private key for deployment {deployment}"
+        ),
+    );
+    assert_eq!(state.api_key_queries.lock().await.len(), 2);
+}
+
+#[rstest]
+#[case::core(
+    LighterDeployment::Lighter,
+    ECDSA_CORE_ADDRESS,
+    ECDSA_ROBINHOOD_ADDRESS
+)]
+#[case::robinhood(
+    LighterDeployment::Robinhood,
+    ECDSA_ROBINHOOD_ADDRESS,
+    ECDSA_CORE_ADDRESS
+)]
+#[tokio::test(flavor = "multi_thread")]
+async fn disconnected_fill_reports_verify_ecdsa_key(
+    #[case] deployment: LighterDeployment,
+    #[case] expected_address: &str,
+    #[case] opposite_address: &str,
+    #[values(false, true)] worker: bool,
+) {
+    let (addr, state) = start_server().await;
+    let config = build_config_ecdsa(addr, deployment, LighterEnvironment::Testnet);
     let (client, _rx, _cache) = build_client_with(config);
     let mut slot = json!({
         "account_index": TEST_ACCOUNT_INDEX,
         "api_key_index": TEST_API_KEY_INDEX,
         "key_type": 1,
-        "public_key": "0x0000000000000000000000000000000000000001",
+        "public_key": opposite_address,
     });
     *state.api_keys.lock().await = vec![slot.clone()];
 
     let command = GenerateFillReports::new(
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
         None,
@@ -2514,12 +2715,14 @@ async fn disconnected_fill_reports_verify_ecdsa_key(#[case] worker: bool) {
 
     assert_eq!(
         error.to_string(),
-        "Lighter ECDSA API key address does not match the configured private key"
+        format!(
+            "Lighter ECDSA API key address does not match the configured private key for deployment {deployment}"
+        )
     );
     assert_eq!(state.trades_calls.load(Ordering::Relaxed), 0);
     assert_eq!(state.api_key_queries.lock().await.len(), 1);
 
-    slot["public_key"] = json!("0xc7cddbf948d1f78144306ac73f197482fe035c2a");
+    slot["public_key"] = json!(expected_address);
     *state.api_keys.lock().await = vec![slot];
     let reports = generate_fill_reports(&client, command, worker)
         .await
@@ -2529,6 +2732,144 @@ async fn disconnected_fill_reports_verify_ecdsa_key(#[case] worker: bool) {
     assert_eq!(state.trades_calls.load(Ordering::Relaxed), 1);
     assert_eq!(*state.connection_count.lock().await, 0);
     assert_eq!(state.api_key_queries.lock().await.len(), 2);
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn robinhood_mainnet_ecdsa_signs_order_and_cancel() {
+    let (addr, state) = start_server().await;
+    let config = build_config_ecdsa(
+        addr,
+        LighterDeployment::Robinhood,
+        LighterEnvironment::Mainnet,
+    );
+    *state.api_keys.lock().await = vec![json!({
+        "account_index": TEST_ACCOUNT_INDEX,
+        "api_key_index": TEST_API_KEY_INDEX,
+        "key_type": 1,
+        "public_key": ECDSA_ROBINHOOD_ADDRESS,
+    })];
+    let (mut client, mut rx, cache) = build_client_with(config);
+    client.connect().await.unwrap();
+
+    let order = make_limit_order(
+        "O-RH-ECDSA",
+        OrderSide::Buy,
+        Quantity::from("0.0050"),
+        Price::from("2361.31"),
+        TimeInForce::Gtc,
+        false,
+        false,
+    );
+    let client_order_id = order.client_order_id();
+    cache_order(&cache, order.clone());
+    client.submit_order(submit_command(&order)).unwrap();
+    let submitted = next_order_event(&mut rx, Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert!(
+        matches!(&submitted, OrderEventAny::Submitted(event) if event.client_order_id == client_order_id)
+    );
+    cache.borrow_mut().update_order(&submitted).unwrap();
+    await_send_tx_count(&state, 1).await;
+
+    let create = send_tx_info(&state.send_txs().await[0]);
+    let client_order_index = create["ClientOrderIndex"].as_i64().unwrap();
+    let nonce = create["Nonce"].as_i64().unwrap();
+    let venue_order_id = VenueOrderId::from("281476929510113");
+    let venue_index = venue_order_id.as_str().parse::<i64>().unwrap();
+    let mut entry = account_all_orders_open_entry(
+        client_order_index,
+        venue_order_id.as_str(),
+        &client_order_index.to_string(),
+        nonce,
+    );
+    entry["order_index"] = json!(venue_index);
+
+    let orders = |entry: &Value| {
+        json!({
+            "type": "update/account_all_orders",
+            "channel": format!("account_all_orders:{TEST_ACCOUNT_INDEX}"),
+            "orders": {"0": [entry]},
+        })
+    };
+
+    state.push_frame(&orders(&entry));
+    let accepted = next_order_event(&mut rx, Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert!(
+        matches!(&accepted, OrderEventAny::Accepted(event) if event.client_order_id == client_order_id && event.venue_order_id == venue_order_id)
+    );
+    cache.borrow_mut().update_order(&accepted).unwrap();
+
+    client
+        .cancel_order(CancelOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            eth_perp_id(),
+            client_order_id,
+            Some(venue_order_id),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+            None,
+        ))
+        .unwrap();
+    await_send_tx_count(&state, 2).await;
+    entry["status"] = json!("canceled");
+    state.push_frame(&orders(&entry));
+    let canceled = next_order_event(&mut rx, Duration::from_secs(2))
+        .await
+        .unwrap();
+    client.disconnect().await.unwrap();
+
+    let frames = state.send_txs().await;
+    assert_eq!(frames.len(), 2);
+    assert_eq!(send_tx_type(&frames[0]), LighterTxType::CreateOrder as u8);
+    assert_eq!(send_tx_type(&frames[1]), LighterTxType::CancelOrder as u8);
+    assert_eq!(create["BaseAmount"], 50);
+    assert_eq!(create["Price"], 236_131);
+    assert_eq!(create["IsAsk"], 0);
+    assert_eq!(create["Type"], 0);
+    assert_eq!(create["TimeInForce"], 1);
+    let cancel = send_tx_info(&frames[1]);
+    assert_eq!(cancel["Index"], venue_index);
+    assert_eq!(cancel["Nonce"], nonce + 1);
+    assert!(
+        matches!(canceled, OrderEventAny::Canceled(event) if event.client_order_id == client_order_id && event.venue_order_id == Some(venue_order_id))
+    );
+
+    let public_key = SecretKey::from_secret_bytes(
+        nautilus_core::hex::decode_array(ECDSA_PRIVATE_KEY_HEX).unwrap(),
+    )
+    .unwrap()
+    .public_key();
+
+    for (frame, info) in frames.iter().zip([create, cancel]) {
+        assert_eq!(info["AccountIndex"], TEST_ACCOUNT_INDEX);
+        assert_eq!(info["ApiKeyIndex"], TEST_API_KEY_INDEX);
+        assert_eq!(info["MarketIndex"], TEST_MARKET_INDEX);
+        let tx_hash = order_tx_hash(send_tx_type(frame), &info, 466_324);
+        assert_eq!(frame["data"]["id"], format!("tx:{tx_hash}"));
+        let hash = nautilus_core::hex::decode_array::<40>(&tx_hash).unwrap();
+        let digest = Keccak256::new()
+            .chain_update(b"\x19Ethereum Signed Message:\n40")
+            .chain_update(hash)
+            .finalize();
+        let signature = STANDARD.decode(info["Sig"].as_str().unwrap()).unwrap();
+        let signature = ecdsa::Signature::from_compact(&signature).unwrap();
+        assert_eq!(
+            ecdsa::verify(
+                &signature,
+                SecpMessage::from_digest(digest.into()),
+                &public_key
+            ),
+            Ok(())
+        );
+    }
 }
 
 #[rstest]
@@ -2714,6 +3055,7 @@ async fn connect_clears_prior_position_cache_across_reconnect() {
                         None,
                         None,
                         None,
+                        None,
                     ))
                     .await
                     .unwrap_or_default()
@@ -2736,6 +3078,7 @@ async fn connect_clears_prior_position_cache_across_reconnect() {
         .generate_position_status_reports(&GeneratePositionStatusReports::new(
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
             None,
@@ -2766,6 +3109,7 @@ mod serial_tests {
             let mut command =
                 Command::new(std::env::current_exe().expect("test executable must exist"));
             command.arg(&test_name).arg("--exact").arg("--ignored");
+
             for name in LIGHTER_ENV_VARS {
                 command.env_remove(name);
             }
@@ -3925,6 +4269,7 @@ async fn test_reconnect_during_create_probe_preserves_identity() {
             UnixNanos::default(),
             None,
             None,
+            None,
         ))
         .expect("reconnect tickle");
     await_subscribe_count(&state, subscribe_count + 4).await;
@@ -4353,6 +4698,7 @@ async fn test_query_recovers_unanswered_ioc_on_connected_socket(#[case] scenario
             None,
             None,
             None,
+            None,
         );
 
         for worker in [false, true] {
@@ -4742,6 +5088,7 @@ fn query_submitted_order(client: &LighterExecutionClient, cloid: ClientOrderId) 
             UnixNanos::default(),
             None,
             None,
+            None,
         ))
         .unwrap();
 }
@@ -5005,6 +5352,7 @@ async fn test_rejections_echoing_request_ids_reject_each_pending_order() {
     let baseline = state.send_txs().await.len();
     let mut orders = Vec::new();
     let mut completions = state.send_tx_completed.subscribe();
+
     for i in 0..3 {
         *state.next_send_tx_ack.lock().await = Some(Value::Null);
         let order = make_limit_order(
@@ -5127,6 +5475,7 @@ async fn test_cancel_rejection_echoing_request_id_emits_cancel_rejected() {
         UnixNanos::default(),
         None,
         None,
+        None,
     );
 
     client.cancel_order(cmd).expect("cancel_order");
@@ -5192,6 +5541,7 @@ async fn test_cancel_order_signs_cancel_sendtx() {
         UnixNanos::default(),
         None,
         None,
+        None,
     );
 
     client.cancel_order(cmd).expect("cancel_order");
@@ -5202,6 +5552,342 @@ async fn test_cancel_order_signs_cancel_sendtx() {
     let info = send_tx_info(&frames[0]);
     assert_eq!(info["MarketIndex"], TEST_MARKET_INDEX);
     assert_eq!(info["Index"], 281_476_929_510_110_i64);
+
+    client.disconnect().await.expect("disconnect");
+}
+
+async fn cancel_before_acceptance(
+    client: &LighterExecutionClient,
+    cache: &Rc<RefCell<Cache>>,
+    state: &TestServerState,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+) -> (ClientOrderId, [Value; 2]) {
+    let order = make_limit_order(
+        "O-CANCEL-EARLY",
+        OrderSide::Buy,
+        Quantity::from("0.0050"),
+        Price::from("2361.31"),
+        TimeInForce::Gtc,
+        false,
+        false,
+    );
+    let client_order_id = order.client_order_id();
+    cache_order(cache, order.clone());
+    client.submit_order(submit_command(&order)).expect("submit");
+    await_send_tx_count(state, 1).await;
+
+    let submitted = next_order_event(rx, Duration::from_secs(2))
+        .await
+        .expect("expected OrderSubmitted");
+    assert!(matches!(submitted, OrderEventAny::Submitted(_)));
+    let pending_cancel = OrderEventAny::PendingCancel(OrderPendingCancel::new(
+        trader_id(),
+        strategy_id(),
+        eth_perp_id(),
+        client_order_id,
+        Some(account_id()),
+        UUID4::new(),
+        UnixNanos::default(),
+        UnixNanos::default(),
+        false,
+        None,
+        None,
+    ));
+
+    for event in [&submitted, &pending_cancel] {
+        cache.borrow_mut().update_order(event).unwrap();
+    }
+
+    *state.next_send_tx_ack.lock().await = Some(Value::Null);
+    client
+        .cancel_order(CancelOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            eth_perp_id(),
+            client_order_id,
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+            None,
+        ))
+        .expect("cancel_order");
+    await_send_tx_count(state, 2).await;
+    let frames = state
+        .send_txs()
+        .await
+        .try_into()
+        .expect("create and cancel");
+    (client_order_id, frames)
+}
+
+#[rstest]
+#[case::canceled("open", false)]
+#[case::venue_rejected("open", true)]
+#[case::create_ended_first("canceled", true)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_cancel_before_acceptance_targets_client_order_index(
+    #[case] create_status: &str,
+    #[case] rejected: bool,
+) {
+    let (addr, state) = start_server().await;
+    let (mut client, mut rx, cache) = build_client(addr);
+    client.connect().await.expect("connect");
+
+    let venue_order_id = VenueOrderId::from("281476929510113");
+    let (client_order_id, [create_frame, cancel_frame]) =
+        cancel_before_acceptance(&client, &cache, &state, &mut rx).await;
+    let create = send_tx_info(&create_frame);
+    let client_order_index = create["ClientOrderIndex"].as_i64().unwrap();
+    let nonce = create["Nonce"].as_i64().unwrap();
+    let cancel = send_tx_info(&cancel_frame);
+    let mut entry = account_all_orders_open_entry(
+        client_order_index,
+        venue_order_id.as_str(),
+        &client_order_index.to_string(),
+        nonce,
+    );
+
+    let orders_frame = |entry: &Value| {
+        json!({
+            "type": "update/account_all_orders",
+            "channel": format!("account_all_orders:{TEST_ACCOUNT_INDEX}"),
+            "orders": {"0": [entry]}
+        })
+    };
+
+    let create_ended = create_status == "canceled";
+
+    // The create resolves before the cancel
+    entry["status"] = json!(create_status);
+    state.push_frame(&orders_frame(&entry));
+    let accepted = next_order_event(&mut rx, Duration::from_secs(2)).await;
+
+    if rejected {
+        state.push_frame(&json!({
+            "error": {"code": 21727, "message": "order is not cancelable"},
+            "id": cancel_frame["data"]["id"],
+        }));
+    } else {
+        entry["status"] = json!("canceled");
+        state.push_frame(&orders_frame(&entry));
+    }
+
+    let outcome = next_order_event(&mut rx, Duration::from_secs(2)).await;
+
+    let late_rejection = if create_ended {
+        next_order_event(&mut rx, Duration::from_secs(2)).await
+    } else {
+        None
+    };
+
+    assert_eq!(send_tx_type(&cancel_frame), 15);
+    assert_eq!(cancel["MarketIndex"], TEST_MARKET_INDEX);
+    assert_eq!(cancel["Index"], client_order_index);
+    assert_eq!(cancel["Nonce"], nonce + 1);
+    assert!(matches!(
+        accepted,
+        Some(OrderEventAny::Accepted(event))
+            if event.client_order_id == client_order_id && event.venue_order_id == venue_order_id
+    ));
+
+    match outcome.expect("expected cancel outcome") {
+        OrderEventAny::Canceled(event) if !rejected || create_ended => {
+            assert_eq!(event.client_order_id, client_order_id);
+            assert_eq!(event.venue_order_id, Some(venue_order_id));
+        }
+        OrderEventAny::CancelRejected(event) if rejected => {
+            assert_eq!(event.client_order_id, client_order_id);
+            assert_eq!(
+                event.reason.as_str(),
+                "LIGHTER_21727: order is not cancelable",
+            );
+        }
+        other => panic!("unexpected cancel outcome {other:?}"),
+    }
+
+    assert_eq!(
+        matches!(
+            &late_rejection,
+            Some(OrderEventAny::CancelRejected(event)) if event.client_order_id == client_order_id
+        ),
+        create_ended,
+    );
+
+    client.disconnect().await.expect("disconnect");
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_create_rejection_resolves_order_with_cancel_in_flight() {
+    let (addr, state) = start_server().await;
+    let (mut client, mut rx, cache) = build_client(addr);
+    client.connect().await.expect("connect");
+    *state.next_send_tx_ack.lock().await = Some(Value::Null);
+    let (client_order_id, [create_frame, cancel_frame]) =
+        cancel_before_acceptance(&client, &cache, &state, &mut rx).await;
+
+    for (frame, code, message) in [
+        (create_frame, 21029, "insufficient margin"),
+        (cancel_frame, 21727, "order is not cancelable"),
+    ] {
+        state.push_frame(&json!({
+            "error": {"code": code, "message": message},
+            "id": frame["data"]["id"],
+        }));
+    }
+
+    let rejected = next_order_event(&mut rx, Duration::from_secs(2))
+        .await
+        .expect("expected OrderRejected");
+    let cancel_rejected = next_order_event(&mut rx, Duration::from_secs(2)).await;
+    cache.borrow_mut().update_order(&rejected).unwrap();
+
+    assert_eq!(
+        cache.borrow().order(&client_order_id).unwrap().status(),
+        OrderStatus::Rejected,
+    );
+    assert!(matches!(
+        rejected,
+        OrderEventAny::Rejected(event) if event.reason == "LIGHTER_21029: insufficient margin"
+    ));
+    assert!(matches!(
+        cancel_rejected,
+        Some(OrderEventAny::CancelRejected(event))
+            if event.client_order_id == client_order_id
+                && event.reason == "LIGHTER_21727: order is not cancelable"
+    ));
+
+    client.disconnect().await.expect("disconnect");
+}
+
+#[rstest]
+#[case::batch(false, true)]
+#[case::cancel_all(true, true)]
+#[case::cancel_all_before_submitted(true, false)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_group_cancel_before_acceptance_targets_client_order_indexes(
+    #[case] cancel_all: bool,
+    #[case] submitted_applied: bool,
+) {
+    let (addr, state) = start_server().await;
+    let (mut client, mut rx, cache) = build_client(addr);
+    client.connect().await.expect("connect");
+
+    let orders = ["O-CANCEL-EARLY-1", "O-CANCEL-EARLY-2"].map(|id| {
+        make_limit_order(
+            id,
+            OrderSide::Buy,
+            Quantity::from("0.0050"),
+            Price::from("2361.31"),
+            TimeInForce::Gtc,
+            false,
+            false,
+        )
+    });
+
+    for (index, order) in orders.iter().enumerate() {
+        cache_order(&cache, order.clone());
+        client.submit_order(submit_command(order)).expect("submit");
+        await_send_tx_count(&state, index + 1).await;
+        let submitted = next_order_event(&mut rx, Duration::from_secs(2))
+            .await
+            .expect("expected OrderSubmitted");
+        let pending_cancel = OrderEventAny::PendingCancel(OrderPendingCancel::new(
+            trader_id(),
+            strategy_id(),
+            eth_perp_id(),
+            order.client_order_id(),
+            Some(account_id()),
+            UUID4::new(),
+            UnixNanos::default(),
+            UnixNanos::default(),
+            false,
+            None,
+            None,
+        ));
+
+        if submitted_applied {
+            cache.borrow_mut().update_order(&submitted).unwrap();
+        }
+
+        // A direct cancel-all command does not mark the cached orders pending cancel
+        if !cancel_all {
+            cache.borrow_mut().update_order(&pending_cancel).unwrap();
+        }
+    }
+
+    if cancel_all {
+        client
+            .cancel_all_orders(CancelAllOrders::new(
+                trader_id(),
+                Some(client_id()),
+                strategy_id(),
+                eth_perp_id(),
+                None,
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+                None,
+                None,
+            ))
+            .expect("cancel_all_orders");
+    } else {
+        let cancels = orders
+            .iter()
+            .map(|order| {
+                CancelOrder::new(
+                    trader_id(),
+                    Some(client_id()),
+                    strategy_id(),
+                    eth_perp_id(),
+                    order.client_order_id(),
+                    None,
+                    UUID4::new(),
+                    UnixNanos::default(),
+                    None,
+                    None,
+                    None,
+                )
+            })
+            .collect();
+
+        client
+            .batch_cancel_orders(BatchCancelOrders::new(
+                trader_id(),
+                Some(client_id()),
+                strategy_id(),
+                eth_perp_id(),
+                cancels,
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+                None,
+                None,
+            ))
+            .expect("batch_cancel_orders");
+    }
+
+    await_send_tx_count(&state, 3).await;
+
+    let frames = state.send_txs().await;
+    let client_order_index =
+        |frame: &Value| send_tx_info(frame)["ClientOrderIndex"].as_i64().unwrap();
+
+    let mut expected = [
+        client_order_index(&frames[0]),
+        client_order_index(&frames[1]),
+    ];
+
+    expected.sort_unstable();
+    let mut targets: Vec<_> = batch_cancel_infos(&frames[2])
+        .iter()
+        .map(|info| info["Index"].as_i64().unwrap())
+        .collect();
+    targets.sort_unstable();
+    assert_eq!(targets, expected);
 
     client.disconnect().await.expect("disconnect");
 }
@@ -5236,6 +5922,7 @@ async fn test_cancel_already_canceled_preserves_terminal_state(#[case] rejected:
         UnixNanos::default(),
         false,
         Some(venue_id),
+        None,
     ));
     cache.borrow_mut().update_order(&pending).unwrap();
     client
@@ -5248,6 +5935,7 @@ async fn test_cancel_already_canceled_preserves_terminal_state(#[case] rejected:
             Some(venue_id),
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         ))
@@ -5311,6 +5999,7 @@ async fn test_cancel_already_canceled_preserves_terminal_state(#[case] rejected:
                 Some(venue_id),
                 command_id,
                 UnixNanos::default(),
+                None,
                 None,
                 None,
             ))
@@ -5400,6 +6089,7 @@ async fn test_cancel_order_venue_rejection_emits_cancel_rejected_for_pending_can
         Some(venue_order_id),
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     );
@@ -5539,6 +6229,7 @@ async fn test_modify_order_signs_modify_sendtx(
                 UnixNanos::from(1),
                 UnixNanos::from(1),
                 false,
+                None,
             )))
             .unwrap();
     }
@@ -5557,6 +6248,7 @@ async fn test_modify_order_signs_modify_sendtx(
         UnixNanos::default(),
         order_version
             .map(|version| serde_json::from_value(json!({"order_version": version})).unwrap()),
+        None,
         None,
     );
 
@@ -5705,6 +6397,8 @@ async fn test_batch_modify_orders_shares_transport_and_child_outcomes(
             UnixNanos::default(),
             false,
             Some(voi),
+            None,
+            None,
         ));
         cache.borrow_mut().update_order(&pending).unwrap();
         modifies.push(ModifyOrder::new(
@@ -5719,6 +6413,7 @@ async fn test_batch_modify_orders_shares_transport_and_child_outcomes(
             None,
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         ));
@@ -5739,6 +6434,7 @@ async fn test_batch_modify_orders_shares_transport_and_child_outcomes(
             modifies.clone(),
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         ))
@@ -5896,6 +6592,7 @@ async fn test_modify_order_venue_rejection_emits_modify_rejected(
         UnixNanos::default(),
         order_version
             .map(|version| serde_json::from_value(json!({"order_version": version})).unwrap()),
+        None,
         None,
     );
 
@@ -6552,6 +7249,7 @@ async fn test_cancel_all_orders_batches_selected_open_orders() {
         UnixNanos::default(),
         None,
         None,
+        None,
     );
 
     client
@@ -6613,6 +7311,7 @@ async fn test_cancel_all_orders_venue_rejection_preserves_open_order() {
         None,
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     );
@@ -6687,6 +7386,7 @@ async fn test_cancel_all_orders_preserves_live_updates(#[case] failed: bool) {
             None,
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         ))
@@ -6793,6 +7493,7 @@ async fn test_cancel_all_orders_ignores_stale_terminal_probe() {
             UnixNanos::default(),
             None,
             None,
+            None,
         )
     };
 
@@ -6846,6 +7547,7 @@ async fn test_batch_cancel_recovers_terminal_rest_report(#[case] explicit: bool)
             UnixNanos::default(),
             false,
             Some(venue_id),
+            None,
         ));
         cache.borrow_mut().update_order(&event).unwrap();
     }
@@ -6882,9 +7584,11 @@ async fn test_batch_cancel_recovers_terminal_rest_report(#[case] explicit: bool)
                     UnixNanos::default(),
                     None,
                     None,
+                    None,
                 )],
                 UUID4::new(),
                 UnixNanos::default(),
+                None,
                 None,
                 None,
             ))
@@ -6899,6 +7603,7 @@ async fn test_batch_cancel_recovers_terminal_rest_report(#[case] explicit: bool)
                 None,
                 UUID4::new(),
                 UnixNanos::default(),
+                None,
                 None,
                 None,
             ))
@@ -6983,6 +7688,7 @@ async fn test_cancel_oco_member_cancels_both_siblings(#[case] mode: u8) {
         UnixNanos::default(),
         None,
         None,
+        None,
     );
 
     if mode == 0 {
@@ -7005,6 +7711,7 @@ async fn test_cancel_oco_member_cancels_both_siblings(#[case] mode: u8) {
             cancels,
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         );
@@ -7069,6 +7776,7 @@ async fn test_batch_cancel_orders_shares_one_transport_batch() {
                 UnixNanos::default(),
                 None,
                 None,
+                None,
             )
         })
         .collect::<Vec<_>>();
@@ -7081,6 +7789,7 @@ async fn test_batch_cancel_orders_shares_one_transport_batch() {
         cancels,
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     );
@@ -7161,6 +7870,7 @@ async fn test_batch_cancel_rejections_preserve_nonce_consumption(#[case] admitte
             UnixNanos::default(),
             None,
             None,
+            None,
         ));
     }
 
@@ -7173,6 +7883,7 @@ async fn test_batch_cancel_rejections_preserve_nonce_consumption(#[case] admitte
             cancels.clone(),
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         ))
@@ -7296,6 +8007,7 @@ async fn test_cancel_all_orders_batch_boundaries(
             UnixNanos::default(),
             None,
             None,
+            None,
         ))
         .unwrap();
     await_send_tx_count(&state, baseline + expected_sizes.len()).await;
@@ -7368,6 +8080,7 @@ async fn test_cancel_all_orders_retain_unsigned_after_ack_gap(#[case] lost_acks:
             None,
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         ))
@@ -7496,6 +8209,7 @@ async fn test_cancel_all_orders_retain_unsigned_concurrent_sides(#[case] disconn
                 UnixNanos::default(),
                 None,
                 None,
+                None,
             ))
             .unwrap();
     }
@@ -7604,6 +8318,7 @@ async fn test_cancel_all_orders_side_selection_shares_transport_batch(
             UnixNanos::default(),
             None,
             None,
+            None,
         ))
         .unwrap();
     await_send_tx_count(&state, baseline + 1).await;
@@ -7669,6 +8384,7 @@ async fn test_reconnect_replays_and_immediately_refreshes_authenticated_subscrip
         Some(VenueOrderId::from("1")),
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     ));
@@ -7749,7 +8465,7 @@ fn http_orders_payload(orders: &[Value], next_cursor: Option<&str>) -> Value {
     })
 }
 
-fn http_order_fixture(
+pub(super) fn http_order_fixture(
     order_id: &str,
     client_order_id: &str,
     status: &str,
@@ -7796,7 +8512,7 @@ fn http_order_fixture(
     })
 }
 
-fn http_trade_fixture(trade_id: i64, bid_client_id: i64) -> Value {
+pub(super) fn http_trade_fixture(trade_id: i64, bid_client_id: i64) -> Value {
     json!({
         "trade_id": trade_id,
         "trade_id_str": trade_id.to_string(),
@@ -7847,6 +8563,7 @@ async fn test_generate_mass_status_fans_out_active_inactive_position_and_trades(
                     .generate_position_status_reports(&GeneratePositionStatusReports::new(
                         UUID4::new(),
                         UnixNanos::default(),
+                        None,
                         None,
                         None,
                         None,
@@ -8049,6 +8766,7 @@ async fn test_order_reports_do_not_seed_market_after_end() {
             None,
             None,
             Some(UnixNanos::from_millis(end_ms)),
+            None,
             None,
             None,
         ))
@@ -8559,6 +9277,7 @@ async fn test_generate_bounded_mass_status_keeps_active_orders_when_history_is_i
                         None,
                         None,
                         None,
+                        None,
                     ))
                     .await
                     .is_ok_and(|reports| reports.len() == 1)
@@ -8621,6 +9340,7 @@ async fn test_generate_bounded_mass_status_keeps_active_orders_when_active_fetch
                     .generate_position_status_reports(&GeneratePositionStatusReports::new(
                         UUID4::new(),
                         UnixNanos::default(),
+                        None,
                         None,
                         None,
                         None,
@@ -8770,6 +9490,7 @@ async fn test_bounded_mass_status_keeps_current_fill_with_invalid_prior_trade(
     let mut prior = http_trade_fixture(19_209_006_907, 42);
     prior["timestamp"] = json!(prior_ms);
     prior["transaction_time"] = json!(prior_ms * 1_000);
+
     if unmapped_market {
         prior["market_id"] = json!(999);
     } else {
@@ -8930,6 +9651,7 @@ async fn test_account_all_trades_dedupes_across_reconnect(#[case] shutdown: bool
     }
 
     let subs_before_reconnect = state.subscribes().await.len();
+
     if shutdown {
         state.push_frame(&json!({"type":"shutdown", "close_in_ms":10000}));
         state.push_frame(&json!({"type":"shutdown", "close_in_ms":0}));
@@ -8956,6 +9678,7 @@ async fn test_account_all_trades_dedupes_across_reconnect(#[case] shutdown: bool
             Some(VenueOrderId::from("1")),
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         ));
@@ -9076,6 +9799,7 @@ async fn test_generate_reports_fixed_lifecycle_cutoff(
             end,
             None,
             None,
+            None,
         ),
         worker,
     )
@@ -9090,6 +9814,7 @@ async fn test_generate_reports_fixed_lifecycle_cutoff(
             None,
             start,
             end,
+            None,
             None,
             None,
         ),
@@ -9161,6 +9886,7 @@ async fn test_generate_fill_reports_keeps_recent_fill_on_start_boundary_page(
             None,
             None,
             None,
+            None,
         ),
         worker,
     )
@@ -9201,6 +9927,7 @@ async fn test_generate_fill_reports_dedupes_across_http_pages(#[values(false, tr
         GenerateFillReports::new(
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
             None,
@@ -9294,6 +10021,7 @@ async fn test_generate_fill_reports_skips_trade_seen_on_websocket(
             None,
             None,
             None,
+            None,
         ),
         worker,
     )
@@ -9324,6 +10052,7 @@ async fn test_generate_fill_reports_is_repeatable_for_reconciliation_source(
         GenerateFillReports::new(
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
             None,
@@ -9361,6 +10090,7 @@ async fn test_generate_fill_reports_rejects_repeated_cursor(#[values(false, true
         GenerateFillReports::new(
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
             None,
@@ -9476,6 +10206,7 @@ async fn test_commission_failure_fill_reports_recover_once(
             None,
             None,
             None,
+            None,
         )
     };
 
@@ -9566,6 +10297,7 @@ async fn test_commission_failure_targeted_order_defers_terminal_until_recovery(
         Some(eth_perp_id()),
         Some(cloid),
         Some(venue_order_id),
+        None,
         None,
         None,
     );
@@ -9808,6 +10540,7 @@ async fn test_generate_order_status_reports_rejects_repeated_inactive_cursor(
             None,
             None,
             None,
+            None,
         ),
         worker,
     )
@@ -9841,6 +10574,7 @@ async fn test_report_commands_reject_unknown_explicit_instrument_without_http_fa
             None,
             None,
             None,
+            None,
         ),
         worker,
     )
@@ -9857,6 +10591,7 @@ async fn test_report_commands_reject_unknown_explicit_instrument_without_http_fa
             None,
             None,
             None,
+            None,
         ),
         worker,
     )
@@ -9868,6 +10603,7 @@ async fn test_report_commands_reject_unknown_explicit_instrument_without_http_fa
             UUID4::new(),
             UnixNanos::default(),
             Some(unknown),
+            None,
             None,
             None,
             None,
@@ -9915,6 +10651,7 @@ async fn test_open_order_reports_fail_when_an_in_scope_row_cannot_be_parsed(
             None,
             None,
             None,
+            None,
         ),
         worker,
     )
@@ -9953,6 +10690,7 @@ async fn test_single_order_report_fails_when_matching_row_cannot_be_parsed(
             Some(eth_perp_id()),
             None,
             Some(venue_order_id),
+            None,
             None,
             None,
         ),
@@ -10007,6 +10745,7 @@ async fn test_generate_order_status_reports_excludes_order_before_identity_resto
     let second_ms = now_ms / 1_000 * 1_000;
     let bound_ms = second_ms + 500;
     let bound = UnixNanos::from_millis(bound_ms as u64);
+
     let excluded_ms = if before_start {
         bound_ms - 1
     } else {
@@ -10030,6 +10769,7 @@ async fn test_generate_order_status_reports_excludes_order_before_identity_resto
             Some(eth_perp_id()),
             before_start.then_some(bound),
             (!before_start).then_some(bound),
+            None,
             None,
             None,
         ),
@@ -10093,6 +10833,7 @@ async fn test_generate_order_status_report_rejects_repeated_inactive_cursor(
             Some(VenueOrderId::from("281476929510999")),
             None,
             None,
+            None,
         ),
         worker,
     )
@@ -10123,6 +10864,7 @@ async fn test_generate_order_status_report_client_index_does_not_search_inactive
             UnixNanos::default(),
             Some(eth_perp_id()),
             Some(ClientOrderId::from("O-NOT-FOUND")),
+            None,
             None,
             None,
             None,
@@ -10185,6 +10927,7 @@ async fn test_generate_order_status_report_resolves_single_active_client_index(
             None,
             None,
             None,
+            None,
         ),
         worker,
     )
@@ -10232,6 +10975,7 @@ async fn test_generate_order_status_report_preserves_pending_modify(
         UnixNanos::from(1),
         UnixNanos::from(1),
         false,
+        None,
     ));
     cache
         .borrow_mut()
@@ -10248,6 +10992,8 @@ async fn test_generate_order_status_report_preserves_pending_modify(
         UnixNanos::from(2),
         false,
         Some(venue_order_id),
+        None,
+        None,
     ));
     cache
         .borrow_mut()
@@ -10272,10 +11018,12 @@ async fn test_generate_order_status_report_preserves_pending_modify(
         Some(venue_order_id),
         None,
         None,
+        None,
     );
 
     let collected = if worker {
         let task = client.generate_order_status_report_task(&cmd).unwrap();
+
         tokio::spawn(task.collection).await.unwrap();
         Some(task.finish)
     } else {
@@ -10295,6 +11043,7 @@ async fn test_generate_order_status_report_preserves_pending_modify(
             None,
             UUID4::new(),
             UnixNanos::from(3),
+            None,
             None,
             None,
         ))
@@ -10381,6 +11130,7 @@ async fn test_generate_order_status_report_rejects_ambiguous_active_client_index
             None,
             None,
             None,
+            None,
         ),
         worker,
     )
@@ -10412,6 +11162,7 @@ async fn test_order_status_reports_stop_repeated_active_market_seed_cursor(
             UUID4::new(),
             UnixNanos::default(),
             true,
+            None,
             None,
             None,
             None,
@@ -10501,6 +11252,7 @@ async fn test_account_all_positions_empty_update_retains_cached_position(
             None,
             None,
             None,
+            None,
         ),
         worker,
     )
@@ -10553,6 +11305,7 @@ async fn test_account_all_positions_flat_snapshot_clears_cache_and_emits_flat_re
                     &GeneratePositionStatusReports::new(
                         UUID4::new(),
                         UnixNanos::default(),
+                        None,
                         None,
                         None,
                         None,
@@ -10647,6 +11400,7 @@ async fn test_account_all_positions_flat_snapshot_clears_cache_and_emits_flat_re
             None,
             None,
             None,
+            None,
         ),
         worker,
     )
@@ -10718,6 +11472,7 @@ async fn test_account_all_positions_invalid_known_market_does_not_flatten_cached
                         None,
                         None,
                         None,
+                        None,
                     ),
                     worker,
                 )
@@ -10739,6 +11494,7 @@ async fn test_account_all_positions_invalid_known_market_does_not_flatten_cached
             None,
             None,
             None,
+            None,
         ),
         worker,
     )
@@ -10752,6 +11508,32 @@ async fn test_account_all_positions_invalid_known_market_does_not_flatten_cached
         "unexpected error: {error:#}",
     );
 
+    let mass_status = client
+        .generate_mass_status(None)
+        .await
+        .expect("mass status")
+        .expect("mass status available");
+
+    assert!(!mass_status.reports_complete());
+    assert!(mass_status.position_reports().is_empty());
+
+    let mut flat_snapshot = load_json("ws_account_all_positions_update.json");
+    flat_snapshot["type"] = json!("subscribed/account_all_positions");
+    flat_snapshot["positions"] = json!({});
+    state.push_frame(&flat_snapshot);
+
+    next_event_matching(&mut rx, Duration::from_secs(2), |event| {
+        matches!(
+            event,
+            ExecutionEvent::Report(ExecutionReport::Position(report))
+                if report.instrument_id == eth_perp_id()
+                    && report.position_side == PositionSide::Flat
+                    && report.quantity.is_zero()
+        )
+    })
+    .await
+    .expect("flat position report after covered snapshot");
+
     client.disconnect().await.expect("disconnect");
 }
 
@@ -10759,7 +11541,7 @@ async fn test_account_all_positions_invalid_known_market_does_not_flatten_cached
 #[tokio::test(flavor = "multi_thread")]
 async fn test_bounded_mass_status_rejects_stale_position_coverage_after_reconnect() {
     let (addr, state) = start_server().await;
-    let (mut client, _rx, cache) = build_client(addr);
+    let (mut client, mut rx, cache) = build_client(addr);
     client.connect().await.expect("connect");
     await_subscribe_count(&state, 4).await;
 
@@ -10772,6 +11554,7 @@ async fn test_bounded_mass_status_rejects_stale_position_coverage_after_reconnec
                     .generate_position_status_reports(&GeneratePositionStatusReports::new(
                         UUID4::new(),
                         UnixNanos::default(),
+                        None,
                         None,
                         None,
                         None,
@@ -10813,6 +11596,7 @@ async fn test_bounded_mass_status_rejects_stale_position_coverage_after_reconnec
         UnixNanos::default(),
         None,
         None,
+        None,
     ));
     await_subscribe_count(&state, subs_before_reconnect + 4).await;
 
@@ -10839,15 +11623,40 @@ async fn test_bounded_mass_status_rejects_stale_position_coverage_after_reconnec
     let order_report = order_reports
         .get(&venue_order_id)
         .expect("active order report");
-    let position_report = &position_reports[&eth_perp_id()][0];
 
     assert!(mass_status.lookback_start().is_some());
     assert!(!mass_status.reports_complete());
     assert_eq!(order_reports.len(), 1);
     assert_eq!(order_report.order_status, OrderStatus::Accepted);
+    assert!(position_reports.is_empty());
+
+    let mut replacement = load_json("ws_account_all_positions_update.json");
+    replacement["type"] = json!("subscribed/account_all_positions");
+    replacement["positions"]["0"]["position"] = json!("0.7000");
+    state.push_frame(&replacement);
+
+    next_event_matching(&mut rx, Duration::from_secs(2), |event| {
+        matches!(
+            event,
+            ExecutionEvent::Report(ExecutionReport::Position(report))
+                if report.instrument_id == eth_perp_id()
+                    && report.quantity == Quantity::from("0.7000")
+        )
+    })
+    .await
+    .expect("replacement position report");
+
+    let mass_status = client
+        .generate_mass_status(Some(60))
+        .await
+        .expect("mass status")
+        .expect("mass status available");
+    let position_reports = mass_status.position_reports();
+    let position_report = &position_reports[&eth_perp_id()][0];
+
     assert_eq!(position_reports.len(), 1);
     assert_eq!(position_report.position_side, PositionSide::Long);
-    assert_eq!(position_report.quantity, Quantity::from("1.5000"));
+    assert_eq!(position_report.quantity, Quantity::from("0.7000"));
 
     client.disconnect().await.expect("disconnect");
 }
@@ -10874,6 +11683,7 @@ async fn test_account_all_positions_empty_snapshot_after_reconnect_flattens_prio
                     &GeneratePositionStatusReports::new(
                         UUID4::new(),
                         UnixNanos::default(),
+                        None,
                         None,
                         None,
                         None,
@@ -10918,6 +11728,7 @@ async fn test_account_all_positions_empty_snapshot_after_reconnect_flattens_prio
         UnixNanos::default(),
         None,
         None,
+        None,
     ));
     await_subscribe_count(&state, subs_before_reconnect + 4).await;
 
@@ -10956,6 +11767,7 @@ async fn test_account_all_positions_empty_snapshot_after_reconnect_flattens_prio
         &GeneratePositionStatusReports::new(
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
             None,
@@ -11077,6 +11889,7 @@ async fn test_report_task_fields_match_inline() {
         None,
         None,
         None,
+        None,
     );
 
     let inline = client.generate_order_status_reports(&orders).await.unwrap();
@@ -11097,6 +11910,7 @@ async fn test_report_task_fields_match_inline() {
         Some(eth_perp_id()),
         None,
         Some(VenueOrderId::from("281476929510301")),
+        None,
         None,
         None,
     );
@@ -11125,6 +11939,7 @@ async fn test_report_task_fields_match_inline() {
         None,
         None,
         None,
+        None,
     );
 
     let inline = client.generate_fill_reports(fills.clone()).await.unwrap();
@@ -11141,6 +11956,7 @@ async fn test_report_task_fields_match_inline() {
     let positions = GeneratePositionStatusReports::new(
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
         None,
@@ -11188,9 +12004,11 @@ async fn test_fill_report_task_finalizes_against_current_live_delivery(
         None,
         None,
         None,
+        None,
     );
 
     let task = client.generate_fill_reports_task(&cmd).unwrap();
+
     tokio::spawn(task.collection).await.unwrap();
 
     if stop {
@@ -11244,9 +12062,11 @@ async fn test_position_report_task_reads_snapshot_at_finish() {
         None,
         None,
         None,
+        None,
     );
 
     let task = client.generate_position_status_reports_task(&cmd).unwrap();
+
     tokio::spawn(task.collection).await.unwrap();
     let mut snapshot = load_json("ws_account_all_positions_update.json");
     snapshot["type"] = json!("subscribed/account_all_positions");
@@ -11272,6 +12092,7 @@ async fn test_fill_report_task_keeps_owned_instruments_during_update() {
         UUID4::new(),
         UnixNanos::default(),
         Some(eth_perp_id()),
+        None,
         None,
         None,
         None,
@@ -11339,9 +12160,11 @@ async fn test_report_task_rejects_receipt_after_disconnect(#[case] kind: u8) {
                 Some(VenueOrderId::from("281476929510301")),
                 None,
                 None,
+                None,
             );
 
             let task = client.generate_order_status_report_task(&cmd).unwrap();
+
             tokio::spawn(task.collection).await.unwrap();
             client.disconnect().await.unwrap();
             (task.finish)().unwrap_err()
@@ -11356,9 +12179,11 @@ async fn test_report_task_rejects_receipt_after_disconnect(#[case] kind: u8) {
                 None,
                 None,
                 None,
+                None,
             );
 
             let task = client.generate_order_status_reports_task(&cmd).unwrap();
+
             tokio::spawn(task.collection).await.unwrap();
             client.disconnect().await.unwrap();
             (task.finish)().unwrap_err()
@@ -11373,9 +12198,11 @@ async fn test_report_task_rejects_receipt_after_disconnect(#[case] kind: u8) {
                 None,
                 None,
                 None,
+                None,
             );
 
             let task = client.generate_fill_reports_task(&cmd).unwrap();
+
             tokio::spawn(task.collection).await.unwrap();
             client.disconnect().await.unwrap();
             (task.finish)().unwrap_err()
@@ -11389,9 +12216,11 @@ async fn test_report_task_rejects_receipt_after_disconnect(#[case] kind: u8) {
                 None,
                 None,
                 None,
+                None,
             );
 
             let task = client.generate_position_status_reports_task(&cmd).unwrap();
+
             tokio::spawn(task.collection).await.unwrap();
             client.disconnect().await.unwrap();
             (task.finish)().unwrap_err()
@@ -11427,9 +12256,11 @@ async fn test_bulk_report_task_records_discovered_markets_only_at_finish(
         None,
         None,
         None,
+        None,
     );
 
     let task = client.generate_order_status_reports_task(&scoped).unwrap();
+
     tokio::spawn(task.collection).await.unwrap();
     *state.active_orders_response.lock().await = Some(http_orders_payload(&[], None));
 
@@ -11437,6 +12268,7 @@ async fn test_bulk_report_task_records_discovered_markets_only_at_finish(
         UUID4::new(),
         UnixNanos::default(),
         true,
+        None,
         None,
         None,
         None,
@@ -11518,9 +12350,11 @@ async fn test_bulk_report_task_restores_identity_from_current_cache() {
         None,
         None,
         None,
+        None,
     );
 
     let task = client.generate_order_status_reports_task(&cmd).unwrap();
+
     tokio::spawn(task.collection).await.unwrap();
     let order = make_limit_order(
         "O-RESTORED-AFTER-COLLECTION",
@@ -11546,6 +12380,7 @@ async fn test_bulk_report_task_restores_identity_from_current_cache() {
             UnixNanos::from(1),
             UnixNanos::from(1),
             false,
+            None,
         )))
         .unwrap();
     let reports = (task.finish)().unwrap();
@@ -11707,6 +12542,8 @@ async fn test_order_batches_chunk_commands(
                     UnixNanos::default(),
                     false,
                     Some(venues[i]),
+                    None,
+                    None,
                 )))
                 .unwrap();
 
@@ -11739,6 +12576,7 @@ async fn test_order_batches_chunk_commands(
                 UnixNanos::default(),
                 None,
                 None,
+                None,
             )
         })
         .collect();
@@ -11753,6 +12591,7 @@ async fn test_order_batches_chunk_commands(
             modifies.clone(),
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         ))
@@ -11827,6 +12666,7 @@ async fn test_order_batches_chunk_commands(
                     UnixNanos::default(),
                     false,
                     Some(venues[i]),
+                    None,
                 )))
                 .unwrap();
 
@@ -11839,6 +12679,7 @@ async fn test_order_batches_chunk_commands(
                 Some(venues[i]),
                 UUID4::new(),
                 UnixNanos::default(),
+                None,
                 None,
                 None,
             )
@@ -11861,6 +12702,7 @@ async fn test_order_batches_chunk_commands(
                 UnixNanos::default(),
                 None,
                 None,
+                None,
             ),
         );
     }
@@ -11875,6 +12717,7 @@ async fn test_order_batches_chunk_commands(
             cancels,
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         ))
@@ -11981,6 +12824,7 @@ async fn test_order_batches_chunk_rejections_are_isolated(
             .map(|info| order_tx_hash(14, info, state.chain_id.load(Ordering::Relaxed)))
             .collect();
         *state.next_send_tx_ack.lock().await = Some(Value::Null);
+
         if i == rejected_chunk
             && let Some(nonce) = refreshed_nonce
         {
@@ -12239,6 +13083,7 @@ async fn assert_chunked_submit_events(
     for _ in orders {
         let event = next_order_event(rx, Duration::from_secs(5)).await.unwrap();
         cache.borrow_mut().update_order(&event).unwrap();
+
         match event {
             OrderEventAny::Submitted(e) => submitted.push(e.client_order_id),
             OrderEventAny::Denied(e) => {
@@ -12274,6 +13119,7 @@ async fn assert_chunked_modify_events(
     for _ in modifies {
         let event = next_order_event(rx, Duration::from_secs(5)).await.unwrap();
         cache.borrow_mut().update_order(&event).unwrap();
+
         match event {
             OrderEventAny::Updated(e) => {
                 let modify = modifies
@@ -12447,6 +13293,7 @@ async fn test_account_tx_confirms_modify_without_rest(
     entry["initial_base_amount"] = json!("0.0100");
     entry["remaining_base_amount"] = json!("0.0100");
     entry["base_size"] = json!(100);
+
     if let Some(version) = echo_version {
         entry["order_version"] = json!(version);
     }
@@ -12468,6 +13315,7 @@ async fn test_account_tx_confirms_modify_without_rest(
     if let Some(version) = order_version {
         let mut stale = order.clone();
         stale["orders"]["0"][0]["order_version"] = json!(version - 1);
+
         if !order_first {
             stale["orders"]["0"][0]["updated_at"] = json!(1_777_941_383_575_i64);
         }
@@ -12499,6 +13347,7 @@ async fn test_account_tx_confirms_modify_without_rest(
     cache.borrow_mut().update_order(&event).unwrap();
     state.push_frame(&transaction);
     state.push_frame(&order);
+
     if let Some(version) = order_version {
         let mut replay = order.clone();
         let row = &mut replay["orders"]["0"][0];
@@ -12652,6 +13501,7 @@ async fn test_acknowledged_modify_failure_recovers_rejection(
             UnixNanos::default(),
             None,
             None,
+            None,
         )
     };
 
@@ -12696,7 +13546,7 @@ async fn test_acknowledged_modify_failure_recovers_rejection(
     client.disconnect().await.unwrap();
 }
 
-fn modify_command(id: ClientOrderId, venue: VenueOrderId, price: &str) -> ModifyOrder {
+pub(super) fn modify_command(id: ClientOrderId, venue: VenueOrderId, price: &str) -> ModifyOrder {
     ModifyOrder::new(
         trader_id(),
         Some(client_id()),
@@ -12709,6 +13559,7 @@ fn modify_command(id: ClientOrderId, venue: VenueOrderId, price: &str) -> Modify
         None,
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     )
@@ -12734,6 +13585,7 @@ async fn test_modify_order_rest_confirms_cached_target_and_records_version(#[cas
     );
     let venue = VenueOrderId::new("281476929510590");
     let id = order.client_order_id();
+
     let (index, base_nonce, base_send_txs) = if unbound {
         cache_order(&cache, order.clone());
         client.submit_order(submit_command(&order)).unwrap();
@@ -12758,6 +13610,7 @@ async fn test_modify_order_rest_confirms_cached_target_and_records_version(#[cas
             UnixNanos::default(),
             UnixNanos::default(),
             false,
+            None,
         ));
         cache.borrow_mut().update_order(&submitted).unwrap();
         cache.borrow_mut().update_order(&accepted).unwrap();
@@ -12854,6 +13707,7 @@ async fn test_modify_order_rest_confirms_cached_target_and_records_version(#[cas
             UnixNanos::default(),
             None,
             None,
+            None,
         ))
         .unwrap();
     await_send_tx_count(&state, base_send_txs + 3).await;
@@ -12911,6 +13765,7 @@ async fn test_modify_order_uses_owned_version_from_rest_fill(#[case] bound: bool
             UnixNanos::default(),
             Some(eth_perp_id()),
             Some(venue),
+            None,
             None,
             None,
             None,
@@ -12979,6 +13834,7 @@ async fn test_modify_order_restores_version_after_reconnect() {
         UnixNanos::from(4),
         true,
         Some(eth_perp_id()),
+        None,
         None,
         None,
         None,
@@ -13074,6 +13930,7 @@ async fn test_acknowledged_modify_batch_isolates_outcomes() {
                 .collect(),
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         ))
@@ -13323,6 +14180,7 @@ async fn test_acknowledged_modify_unavailable_retains_outcome() {
             Some(venue),
             None,
             None,
+            None,
         ))
         .await
         .unwrap()
@@ -13391,6 +14249,7 @@ async fn test_acknowledged_modify_partial_batch_reconnect_retains_old_outcomes(
             modifies.clone(),
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         ))
@@ -13852,6 +14711,7 @@ async fn test_native_group_partial_parent_fill_preserves_child_execution(
             .reduce_only(true)
             .order_list_id(list_id)
             .parent_order_id(ids[0]);
+
         if legs == ids.len() {
             child
                 .contingency_type(ContingencyType::Oco)
@@ -13904,8 +14764,10 @@ async fn test_native_group_partial_parent_fill_preserves_child_execution(
             row["base_price"] = wire_legs[index]["Price"].clone();
             row["nonce"] = body["Nonce"].clone();
             row["order_expiry"] = wire_legs[index]["OrderExpiry"].clone();
+
             if index == 0 {
                 row["to_trigger_order_id_0"] = json!(venues[1].as_str());
+
                 if legs == ids.len() {
                     row["to_trigger_order_id_1"] = json!(venues[2].as_str());
                 }
@@ -13922,6 +14784,7 @@ async fn test_native_group_partial_parent_fill_preserves_child_execution(
                 row["trigger_status"] = json!("parent-order");
                 row["parent_order_index"] = json!(venue_indices[0]);
                 row["parent_order_id"] = json!(venues[0].as_str());
+
                 if legs == ids.len() {
                     row["to_cancel_order_id_0"] = json!(venues[venues.len() - index].as_str());
                 }
@@ -13980,6 +14843,7 @@ async fn test_native_group_partial_parent_fill_preserves_child_execution(
         UnixNanos::default(),
         true,
         Some(eth_perp_id()),
+        None,
         None,
         None,
         None,
@@ -14061,9 +14925,11 @@ async fn test_native_group_partial_parent_fill_preserves_child_execution(
         "canceled"
     });
     rows[0]["remaining_base_amount"] = json!("0.0000");
+
     if complete_parent {
         rows[0]["filled_base_amount"] = json!("0.0088");
         rows[0]["filled_quote_amount"] = json!("20.704200");
+
         for row in &mut rows[1..] {
             row["initial_base_amount"] = json!("0.0088");
             row["remaining_base_amount"] = json!("0.0088");
@@ -14121,6 +14987,7 @@ async fn test_native_group_partial_parent_fill_preserves_child_execution(
     rows[1]["filled_quote_amount"] = exit["usd_amount"].clone();
     rows[1]["type"] = json!("limit");
     rows[1]["trigger_price"] = json!("0.00");
+
     if legs == ids.len() {
         rows[2]["status"] = json!("canceled-oco");
         rows[2]["remaining_base_amount"] = json!("0.0000");
@@ -14345,6 +15212,7 @@ async fn shutdown_gap_fill_delivery_tracks_application(
         None,
         None,
         None,
+        None,
     );
 
     let reports = client.generate_fill_reports(command.clone()).await.unwrap();
@@ -14458,6 +15326,7 @@ async fn test_modify_reduce_remainder_after_http_restoration(
         UnixNanos::from(1),
         UnixNanos::from(1),
         false,
+        None,
     ));
     cache.borrow_mut().update_order(&accepted).unwrap();
 
@@ -14477,6 +15346,7 @@ async fn test_modify_reduce_remainder_after_http_restoration(
                 None,
                 None,
                 None,
+                None,
             );
 
             let mut reports = generate_order_status_reports(&client, &command, worker)
@@ -14491,6 +15361,7 @@ async fn test_modify_reduce_remainder_after_http_restoration(
                 Some(eth_perp_id()),
                 Some(cloid),
                 Some(venue),
+                None,
                 None,
                 None,
             );
@@ -14519,6 +15390,7 @@ async fn test_modify_reduce_remainder_after_http_restoration(
             None,
             UUID4::new(),
             UnixNanos::from(5),
+            None,
             None,
             None,
         ))
@@ -14565,6 +15437,7 @@ async fn test_resolved_single_cancel_probe_spends_no_rest_quota() {
         UnixNanos::default(),
         false,
         Some(venue_id),
+        None,
     ));
     cache.borrow_mut().update_order(&pending).unwrap();
     client
@@ -14577,6 +15450,7 @@ async fn test_resolved_single_cancel_probe_spends_no_rest_quota() {
             Some(venue_id),
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         ))
@@ -14641,6 +15515,7 @@ async fn test_streamed_cancel_stops_remaining_recovery_reads(#[case] stage: u8) 
         UnixNanos::default(),
         false,
         Some(venue),
+        None,
     ));
     cache.borrow_mut().update_order(&pending).unwrap();
     state
@@ -14673,6 +15548,7 @@ async fn test_streamed_cancel_stops_remaining_recovery_reads(#[case] stage: u8) 
             Some(venue),
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         ))
@@ -14777,6 +15653,7 @@ async fn test_executed_single_cancel_retries_until_terminal_status(#[case] worki
         UnixNanos::default(),
         false,
         Some(venue),
+        None,
     ));
     cache.borrow_mut().update_order(&pending).unwrap();
     let row = http_order_fixture(venue.as_str(), &index.to_string(), "open", "0.0000");
@@ -14824,6 +15701,7 @@ async fn test_executed_single_cancel_retries_until_terminal_status(#[case] worki
             Some(venue),
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         ))
@@ -15126,6 +16004,7 @@ async fn test_scheduled_cancel_shutdown_retains_deadline_and_restarts_once(#[cas
     config.scheduled_cancel_timeout_secs = Some(420);
     let (mut client, _, _) = build_client_with(config);
     client.connect().await.unwrap();
+
     if stop {
         client.stop().unwrap();
     } else {
@@ -15260,6 +16139,7 @@ async fn test_exec_discovers_binary_options_and_recovers_settled_instruments_for
             None,
             None,
             None,
+            None,
         ))
         .await
         .unwrap();
@@ -15299,6 +16179,7 @@ async fn test_exec_discovers_binary_options_and_recovers_settled_instruments_for
     let fill_cmd = GenerateFillReports::new(
         UUID4::new(),
         UnixNanos::from(10),
+        None,
         None,
         None,
         None,
@@ -15387,6 +16268,7 @@ async fn test_exec_recovers_expired_binary_option_for_scoped_order_and_settlemen
         None,
         None,
         None,
+        None,
     );
 
     assert!(
@@ -15405,6 +16287,7 @@ async fn test_exec_recovers_expired_binary_option_for_scoped_order_and_settlemen
         Some(order_bo_id),
         None,
         Some(VenueOrderId::from("123456")),
+        None,
         None,
         None,
     );
@@ -15437,6 +16320,7 @@ async fn test_exec_recovers_expired_binary_option_for_scoped_order_and_settlemen
         None,
         None,
         None,
+        None,
     );
 
     let empty_fills = generate_fill_reports(&client, out_of_window_cmd, true)
@@ -15451,6 +16335,7 @@ async fn test_exec_recovers_expired_binary_option_for_scoped_order_and_settlemen
     let fill_cmd = GenerateFillReports::new(
         UUID4::new(),
         UnixNanos::from(10),
+        None,
         None,
         None,
         None,
@@ -15477,6 +16362,7 @@ async fn test_exec_recovers_expired_binary_option_for_scoped_order_and_settlemen
     let perp_fill_cmd = GenerateFillReports::new(
         UUID4::new(),
         UnixNanos::from(10),
+        None,
         None,
         None,
         None,
@@ -15576,6 +16462,7 @@ async fn test_exec_binary_option_startup_mass_status_position_rejection_and_reco
         UUID4::new(),
         UnixNanos::from(10),
         Some(recovered_id),
+        None,
         None,
         None,
         None,
@@ -15928,6 +16815,7 @@ async fn test_exec_binary_option_order_lifecycle_fills_amendments_cancels_and_bo
             UUID4::new(),
             UnixNanos::from_millis(now_ms as u64),
             None,
+            None,
         ))
         .unwrap();
     assert!(matches!(
@@ -15966,6 +16854,7 @@ async fn test_exec_binary_option_order_lifecycle_fills_amendments_cancels_and_bo
             None,
             UUID4::new(),
             UnixNanos::from_millis(now_ms as u64),
+            None,
             None,
         ))
         .unwrap();
@@ -16053,6 +16942,7 @@ async fn test_exec_binary_option_order_lifecycle_fills_amendments_cancels_and_bo
             UUID4::new(),
             UnixNanos::from_millis(now_ms as u64),
             None,
+            None,
         ))
         .unwrap();
     let sell_submitted = next_order_event(&mut rx, Duration::from_secs(2))
@@ -16107,6 +16997,7 @@ async fn test_exec_binary_option_order_lifecycle_fills_amendments_cancels_and_bo
             None,
             UUID4::new(),
             UnixNanos::from_millis(now_ms as u64),
+            None,
             None,
             None,
         ))
@@ -16212,6 +17103,7 @@ async fn test_exec_binary_option_order_lifecycle_fills_amendments_cancels_and_bo
             UnixNanos::from_millis((now_ms + 1_100) as u64),
             None,
             None,
+            None,
         ))
         .unwrap();
     assert!(matches!(
@@ -16232,6 +17124,7 @@ async fn test_exec_binary_option_order_lifecycle_fills_amendments_cancels_and_bo
             Some(sell_venue_id),
             UUID4::new(),
             UnixNanos::from_millis((now_ms + 1_200) as u64),
+            None,
             None,
             None,
         ))
@@ -16350,6 +17243,7 @@ async fn test_exec_binary_option_reconnect_with_outstanding_delayed_taker_order(
             UUID4::new(),
             UnixNanos::from_millis(now_ms as u64),
             None,
+            None,
         ))
         .unwrap();
 
@@ -16413,6 +17307,7 @@ async fn test_exec_binary_option_reconnect_with_outstanding_delayed_taker_order(
             None,
             UUID4::new(),
             UnixNanos::from_millis((now_ms + 500) as u64),
+            None,
             None,
         ))
         .unwrap();
@@ -16643,6 +17538,7 @@ async fn test_exec_binary_option_collateral_reserves_positions_and_fee_accountin
             UUID4::new(),
             UnixNanos::from_millis(now_ms as u64),
             None,
+            None,
         ))
         .unwrap();
     assert!(matches!(
@@ -16680,6 +17576,7 @@ async fn test_exec_binary_option_collateral_reserves_positions_and_fee_accountin
             UUID4::new(),
             UnixNanos::from_millis(now_ms as u64),
             None,
+            None,
         ))
         .unwrap();
     assert!(matches!(
@@ -16713,6 +17610,7 @@ async fn test_exec_binary_option_collateral_reserves_positions_and_fee_accountin
             None,
             UUID4::new(),
             UnixNanos::from_millis(now_ms as u64),
+            None,
             None,
         ))
         .unwrap();
@@ -16769,6 +17667,7 @@ async fn test_exec_binary_option_collateral_reserves_positions_and_fee_accountin
             None,
             UUID4::new(),
             UnixNanos::from_millis(now_ms as u64),
+            None,
             None,
         ))
         .unwrap();
@@ -16957,6 +17856,7 @@ async fn test_exec_binary_option_collateral_reserves_positions_and_fee_accountin
             UUID4::new(),
             UnixNanos::from_millis(now_ms as u64),
             None,
+            None,
         ))
         .unwrap();
 
@@ -17082,6 +17982,7 @@ async fn test_exec_binary_option_batch_collateral_and_send_rejection_release() {
             UUID4::new(),
             UnixNanos::from_millis(now_ms as u64),
             None,
+            None,
         ))
         .unwrap();
 
@@ -17137,6 +18038,7 @@ async fn test_exec_binary_option_batch_collateral_and_send_rejection_release() {
             None,
             UUID4::new(),
             UnixNanos::from_millis(now_ms as u64),
+            None,
             None,
         ))
         .unwrap();
@@ -17272,6 +18174,7 @@ async fn test_exec_binary_option_rest_cancel_recovery_releases_collateral_withou
             UnixNanos::from_millis((now_ms - 5) as u64),
             None,
             None,
+            None,
         ))
         .unwrap();
     await_send_tx_count(&state, 1).await;
@@ -17316,6 +18219,7 @@ async fn test_exec_binary_option_rest_cancel_recovery_releases_collateral_withou
             None,
             UUID4::new(),
             UnixNanos::from_millis(now_ms as u64),
+            None,
             None,
         ))
         .unwrap();
@@ -17371,6 +18275,7 @@ async fn test_exec_binary_option_rest_cancel_recovery_releases_collateral_withou
             UnixNanos::from_millis((now_ms + 10) as u64),
             None,
             None,
+            None,
         ))
         .unwrap();
     await_send_tx_count(&state, 3).await;
@@ -17416,6 +18321,7 @@ async fn test_exec_binary_option_rest_cancel_recovery_releases_collateral_withou
             UUID4::new(),
             UnixNanos::from_millis((now_ms + 20) as u64),
             None,
+            None,
         ))
         .unwrap();
     let submitted_2 = next_order_event(&mut rx, Duration::from_secs(2)).await;
@@ -17440,6 +18346,7 @@ async fn test_exec_non_binary_client_connects_when_positions_snapshot_has_null_b
     let (mut client, _rx, _cache) = build_client_with(config);
 
     let state_pusher = state.clone();
+
     let pusher = tokio::spawn(async move {
         await_subscribe_count(&state_pusher, 4).await;
         state_pusher.push_frame(&json!({
@@ -17711,6 +18618,7 @@ async fn test_exec_binary_option_positions_no_entry_reductions_reversals_and_exp
             None,
             None,
             None,
+            None,
         ))
         .await
         .expect("complete BO snapshot should succeed");
@@ -17819,6 +18727,7 @@ async fn test_exec_binary_option_mixed_snapshots_missing_empty_and_malformed_cov
             None,
             None,
             None,
+            None,
         ))
         .await
         .expect("perp coverage must be independent of missing bo_positions");
@@ -17834,6 +18743,7 @@ async fn test_exec_binary_option_mixed_snapshots_missing_empty_and_malformed_cov
                 None,
                 None,
                 None,
+                None,
             ))
             .await
             .is_err(),
@@ -17844,6 +18754,7 @@ async fn test_exec_binary_option_mixed_snapshots_missing_empty_and_malformed_cov
             .generate_position_status_reports(&GeneratePositionStatusReports::new(
                 UUID4::new(),
                 UnixNanos::from(10),
+                None,
                 None,
                 None,
                 None,
@@ -17897,6 +18808,7 @@ async fn test_exec_binary_option_mixed_snapshots_missing_empty_and_malformed_cov
             None,
             None,
             None,
+            None,
         ))
         .await
         .expect("perp scoped query must succeed");
@@ -17907,6 +18819,7 @@ async fn test_exec_binary_option_mixed_snapshots_missing_empty_and_malformed_cov
             UUID4::new(),
             UnixNanos::from(11),
             Some(bo_id),
+            None,
             None,
             None,
             None,
@@ -17922,6 +18835,7 @@ async fn test_exec_binary_option_mixed_snapshots_missing_empty_and_malformed_cov
             .generate_position_status_reports(&GeneratePositionStatusReports::new(
                 UUID4::new(),
                 UnixNanos::from(11),
+                None,
                 None,
                 None,
                 None,
@@ -17953,6 +18867,7 @@ async fn test_exec_binary_option_mixed_snapshots_missing_empty_and_malformed_cov
                 None,
                 None,
                 None,
+                None,
             ))
             .await
             .is_ok(),
@@ -17964,6 +18879,7 @@ async fn test_exec_binary_option_mixed_snapshots_missing_empty_and_malformed_cov
                 UUID4::new(),
                 UnixNanos::from(12),
                 Some(bo_id),
+                None,
                 None,
                 None,
                 None,
@@ -18048,6 +18964,7 @@ async fn test_exec_binary_option_mixed_snapshots_missing_empty_and_malformed_cov
             None,
             None,
             None,
+            None,
         ))
         .await
         .expect("empty bo_positions snapshot restores complete mixed coverage");
@@ -18117,6 +19034,7 @@ async fn test_exec_binary_option_settlement_receipt_routing_and_no_premature_fla
         UnixNanos::from_millis((now_ms - 120_000) as u64),
         false,
         Some(PositionId::new("BO-17815-POS")),
+        None,
         None,
         None,
     );
@@ -18265,6 +19183,7 @@ async fn test_exec_binary_option_settlement_receipt_routing_and_no_premature_fla
                     None,
                     None,
                     None,
+                    None,
                 ))
                 .await
                 .is_ok_and(|reports| reports.is_empty())
@@ -18309,6 +19228,7 @@ async fn test_exec_binary_option_settlement_receipt_routing_and_no_premature_fla
             None,
             None,
             None,
+            None,
         ))
         .await
         .expect_err("scoped query for evicted open cached payout BO must fail coverage");
@@ -18322,6 +19242,7 @@ async fn test_exec_binary_option_settlement_receipt_routing_and_no_premature_fla
         .generate_position_status_reports(&GeneratePositionStatusReports::new(
             UUID4::new(),
             UnixNanos::from_millis((now_ms + 11) as u64),
+            None,
             None,
             None,
             None,
@@ -18365,6 +19286,7 @@ async fn test_exec_binary_option_settlement_receipt_routing_and_no_premature_fla
             None,
             UUID4::new(),
             UnixNanos::from_millis((now_ms + 15) as u64),
+            None,
             None,
         ))
         .unwrap();
@@ -18419,6 +19341,7 @@ async fn test_exec_binary_option_settlement_receipt_routing_and_no_premature_fla
                     UUID4::new(),
                     UnixNanos::default(),
                     Some(bo_b),
+                    None,
                     None,
                     None,
                     None,
@@ -18594,6 +19517,7 @@ async fn test_exec_binary_option_settlement_receipt_routing_and_no_premature_fla
             None,
             None,
             None,
+            None,
         ))
         .await
         .expect_err("dropped pre-settlement position row must leave scoped coverage incomplete");
@@ -18659,6 +19583,7 @@ async fn test_exec_binary_option_startup_reports_position_history_during_payout(
         UnixNanos::from_millis((now_ms - 120_000) as u64),
         false,
         Some(PositionId::new("BO-17815-POS")),
+        None,
         None,
         None,
     );
@@ -18888,6 +19813,7 @@ async fn test_exec_binary_option_reconnect_during_fill_rest_ws_overlap_single_ex
             UUID4::new(),
             UnixNanos::from_millis(now_ms as u64),
             None,
+            None,
         ))
         .unwrap();
     let submitted = next_order_event(&mut rx, Duration::from_secs(2))
@@ -19000,6 +19926,7 @@ async fn test_exec_binary_option_reconnect_during_fill_rest_ws_overlap_single_ex
         None,
         None,
         None,
+        None,
     );
 
     wait_until_async(
@@ -19020,6 +19947,7 @@ async fn test_exec_binary_option_reconnect_during_fill_rest_ws_overlap_single_ex
             UUID4::new(),
             UnixNanos::from_millis((now_ms + 100) as u64),
             Some(bo_id),
+            None,
             None,
             None,
             None,
@@ -19109,6 +20037,7 @@ async fn test_exec_binary_option_rest_queries_reconcile_collateral_amendments_an
             UUID4::new(),
             UnixNanos::from_millis(now_ms as u64),
             None,
+            None,
         ))
         .unwrap();
     assert!(matches!(
@@ -19162,6 +20091,7 @@ async fn test_exec_binary_option_rest_queries_reconcile_collateral_amendments_an
             UnixNanos::from_millis((now_ms + 10) as u64),
             None,
             None,
+            None,
         ))
         .unwrap();
 
@@ -19204,6 +20134,7 @@ async fn test_exec_binary_option_rest_queries_reconcile_collateral_amendments_an
             None,
             UUID4::new(),
             UnixNanos::from_millis((now_ms + 20) as u64),
+            None,
             None,
         ))
         .unwrap();
@@ -19257,6 +20188,7 @@ async fn test_exec_binary_option_rest_queries_reconcile_collateral_amendments_an
             None,
             None,
             None,
+            None,
         ),
         true,
     )
@@ -19294,6 +20226,7 @@ async fn test_exec_binary_option_rest_queries_reconcile_collateral_amendments_an
             UUID4::new(),
             UnixNanos::from_millis((now_ms + 40) as u64),
             None,
+            None,
         ))
         .unwrap();
     assert!(matches!(
@@ -19323,6 +20256,7 @@ async fn test_exec_binary_option_rest_queries_reconcile_collateral_amendments_an
             Some(bo_id),
             Some(cloid_2),
             Some(voi_2),
+            None,
             None,
             None,
         ))
@@ -19355,6 +20289,7 @@ async fn test_exec_binary_option_rest_queries_reconcile_collateral_amendments_an
             None,
             UUID4::new(),
             UnixNanos::from_millis((now_ms + 50) as u64),
+            None,
             None,
         ))
         .unwrap();
@@ -19393,6 +20328,7 @@ async fn test_exec_binary_option_rest_queries_reconcile_collateral_amendments_an
             None,
             None,
             None,
+            None,
         ),
         true,
     )
@@ -19408,6 +20344,7 @@ async fn test_exec_binary_option_rest_queries_reconcile_collateral_amendments_an
             Some(bo_id),
             Some(cloid_3),
             Some(VenueOrderId::from("888888")),
+            None,
             None,
             None,
         ))
@@ -19440,6 +20377,7 @@ async fn test_exec_binary_option_rest_queries_reconcile_collateral_amendments_an
             UUID4::new(),
             UnixNanos::from_millis((now_ms + 54) as u64),
             None,
+            None,
         ))
         .unwrap();
     let guard_ev = next_order_event(&mut rx, Duration::from_secs(2)).await;
@@ -19471,6 +20409,7 @@ async fn test_exec_binary_option_rest_queries_reconcile_collateral_amendments_an
             None,
             None,
             None,
+            None,
         ),
         true,
     )
@@ -19495,6 +20434,7 @@ async fn test_exec_binary_option_rest_queries_reconcile_collateral_amendments_an
             Some(bo_id),
             None,
             Some(VenueOrderId::from("95999")),
+            None,
             None,
             None,
         ))
@@ -19526,6 +20466,7 @@ async fn test_exec_binary_option_rest_queries_reconcile_collateral_amendments_an
             None,
             UUID4::new(),
             UnixNanos::from_millis((now_ms + 62) as u64),
+            None,
             None,
         ))
         .unwrap();
@@ -19584,6 +20525,7 @@ async fn test_exec_binary_option_rest_queries_reconcile_collateral_amendments_an
             None,
             UUID4::new(),
             UnixNanos::from_millis((now_ms + 65) as u64),
+            None,
             None,
         ))
         .unwrap();
@@ -19670,6 +20612,7 @@ async fn test_exec_binary_option_reconnect_snapshot_prunes_expired_resting_and_p
             UUID4::new(),
             UnixNanos::from_millis(now_ms as u64),
             None,
+            None,
         ))
         .unwrap();
     assert!(matches!(
@@ -19734,6 +20677,7 @@ async fn test_exec_binary_option_reconnect_snapshot_prunes_expired_resting_and_p
             UUID4::new(),
             UnixNanos::from_millis((now_ms + 5) as u64),
             None,
+            None,
         ))
         .unwrap();
     assert!(matches!(
@@ -19797,6 +20741,7 @@ async fn test_exec_binary_option_reconnect_snapshot_prunes_expired_resting_and_p
                 UUID4::new(),
                 UnixNanos::from_millis((now_ms + 50) as u64),
                 None,
+                None,
             ))
             .unwrap();
         let ev = next_order_event(&mut rx, Duration::from_secs(2)).await;
@@ -19845,6 +20790,7 @@ async fn test_exec_binary_option_reconnect_snapshot_prunes_expired_resting_and_p
             None,
             UUID4::new(),
             UnixNanos::from_millis((now_ms + 60) as u64),
+            None,
             None,
         ))
         .unwrap();
@@ -20039,6 +20985,7 @@ async fn test_exec_binary_option_unbounded_startup_active_flat_and_late_discover
             UUID4::new(),
             UnixNanos::from_millis((now_ms + 5) as u64),
             None,
+            None,
         ))
         .unwrap();
     assert!(matches!(
@@ -20145,6 +21092,7 @@ async fn test_exec_binary_option_unbounded_startup_active_flat_and_late_discover
                     UUID4::new(),
                     UnixNanos::default(),
                     Some(active_bo),
+                    None,
                     None,
                     None,
                     None,

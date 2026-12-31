@@ -19,34 +19,26 @@ to SELL 10 ETHUSD-PERP COIN_M margined Perpetual Futures Contracts. It activates
 
 ```rust tab="Rust"
 use nautilus_model::{
-    enums::{OrderSide, TimeInForce, TrailingOffsetType, TriggerType},
+    enums::{OrderSide, TrailingOffsetType, TriggerType},
     identifiers::InstrumentId,
     types::{Price, Quantity},
 };
 use rust_decimal::Decimal;
 use ustr::Ustr;
 
-let order = self.order().trailing_stop_market(
-    InstrumentId::from("ETHUSD-PERP.BINANCE"),
-    OrderSide::Sell,
-    Quantity::from(10),
-    Decimal::from(100),                    // trailing_offset
-    Some(TrailingOffsetType::BasisPoints), // optional (default PRICE)
-    Some(Price::from("5000")),             // activation_price
-    None,                                  // trigger_price (materializes from the offset on the first trail)
-    Some(TriggerType::LastPrice),          // optional (default DEFAULT)
-    Some(TimeInForce::Gtc),                // optional (default GTC)
-    None,                                  // expire_time
-    Some(true),                            // reduce_only (default false)
-    None,                                  // quote_quantity (default false)
-    None,                                  // display_qty
-    None,                                  // emulation_trigger
-    None,                                  // trigger_instrument_id
-    None,                                  // exec_algorithm_id
-    None,                                  // exec_algorithm_params
-    Some(vec![Ustr::from("TRAILING_STOP-1")]), // tags
-    None,                                  // client_order_id
-);
+let order = self
+    .order()
+    .trailing_stop_market()
+    .instrument_id(InstrumentId::from("ETHUSD-PERP.BINANCE"))
+    .order_side(OrderSide::Sell)
+    .quantity(Quantity::from(10))
+    .trailing_offset(Decimal::from(100))
+    .trailing_offset_type(TrailingOffsetType::BasisPoints) // optional (default PRICE)
+    .activation_price(Price::from("5000"))                 // optional
+    .trigger_type(TriggerType::LastPrice)                  // optional (default DEFAULT)
+    .reduce_only(true)                                     // optional (default false)
+    .tags(vec![Ustr::from("TRAILING_STOP-1")])             // optional (default None)
+    .call();
 ```
 
 ```python tab="Python"

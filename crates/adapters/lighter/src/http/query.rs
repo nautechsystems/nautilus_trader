@@ -549,7 +549,7 @@ where
         .map_err(serde::de::Error::custom)
 }
 
-pub(crate) fn validate_client_order_indexes(values: &[i64]) -> Result<(), String> {
+pub(super) fn validate_client_order_indexes(values: &[i64]) -> Result<(), String> {
     if (1..=20).contains(&values.len()) {
         Ok(())
     } else {

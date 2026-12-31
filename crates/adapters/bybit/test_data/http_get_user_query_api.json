@@ -5,7 +5,7 @@
     "id": "2208369",
     "note": "testnet",
     "apiKey": "XXXXXXXX",
-    "readOnly": 1,
+    "readOnly": 0,
     "secret": "",
     "permissions": {
       "ContractTrade": [
@@ -52,6 +52,9 @@
       ],
       "ByXPost": [
         "ByXPost"
+      ],
+      "Compliance": [
+        "ComplianceAppeal"
       ]
     },
     "ips": [

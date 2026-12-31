@@ -55,7 +55,6 @@ async fn start_test_server(state: TestServerState) -> SocketAddr {
         .await
         .expect("Failed to bind test server");
     let addr = listener.local_addr().expect("Failed to get local addr");
-
     tokio::spawn(async move {
         axum::serve(listener, app)
             .await
@@ -110,7 +109,6 @@ async fn handle_get_account_summaries(
 ) -> axum::response::Response {
     // Verify Authorization header exists
     let auth_header = headers.get("Authorization").and_then(|h| h.to_str().ok());
-
     if auth_header.is_none() {
         return Json(json!({
             "jsonrpc": "2.0",
@@ -126,7 +124,6 @@ async fn handle_get_account_summaries(
 
     // Verify the header has content
     let auth_value = auth_header.unwrap();
-
     if auth_value.is_empty() {
         return Json(json!({
             "jsonrpc": "2.0",
@@ -240,6 +237,7 @@ async fn test_get_account_summaries_missing_credentials() {
     let result = client.get_account_summaries(params).await;
 
     assert!(result.is_err(), "Request should fail without credentials");
+
     match result.unwrap_err() {
         DeribitHttpError::MissingCredentials => {
             // Expected error type

@@ -121,12 +121,14 @@ node.add_strategy(DeltaNeutralVol::new(config))?;
 
 ## Python usage (v2)
 
-Pass the equivalent configuration to `add_builtin_strategy` on a `LiveNode` or `BacktestEngine`.
+Construct the strategy from the equivalent configuration and pass it to `add_strategy` on a
+`LiveNode` or `BacktestEngine`.
 The strategy runs in Rust.
 
 ```python
 from nautilus_trader.model import ClientId
 from nautilus_trader.model import InstrumentId
+from nautilus_trader.trading import DeltaNeutralVol
 from nautilus_trader.trading import DeltaNeutralVolConfig
 
 config = DeltaNeutralVolConfig(
@@ -144,5 +146,5 @@ config = DeltaNeutralVolConfig(
     iv_param_key="order_iv",
 )
 
-node.add_builtin_strategy("DeltaNeutralVol", config)
+node.add_strategy(DeltaNeutralVol(config))
 ```

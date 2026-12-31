@@ -125,11 +125,11 @@ impl OptionChainManager {
         // Initial active set for msgbus handlers (subset of all instruments).
         // When ATM is unknown (ATM-based ranges), this is empty - deferred until bootstrap.
         let active_instrument_ids = aggregator.instrument_ids();
-        let all_instrument_ids = aggregator.all_instrument_ids();
+        let total_instruments = aggregator.instruments().len();
         // Fixed ranges never wait for ATM, even before their first matching listing
         let bootstrapped = matches!(cmd.strike_range, StrikeRange::Fixed(_))
             || !active_instrument_ids.is_empty()
-            || (cmd.atm_reference.is_none() && all_instrument_ids.is_empty());
+            || (cmd.atm_reference.is_none() && total_instruments == 0);
 
         let raw_mode = cmd.snapshot_interval_ms.is_none();
 
@@ -157,46 +157,12 @@ impl OptionChainManager {
 
         {
             let mut manager = manager_rc.borrow_mut();
-            if cmd.leg_source != OptionChainLegSource::Trades {
-                manager.quote_handler = Some(TypedHandler::new(OptionChainQuoteHandler::new(
-                    &manager_rc,
-                    series_id,
-                    slot,
-                )));
-            }
-
-            if cmd.leg_source != OptionChainLegSource::Quotes {
-                let weak = WeakCell::from(Rc::downgrade(&manager_rc));
-                manager.trade_handler = Some(TypedHandler::from_with_id(
-                    format!("OptionChainTradeHandler({series_id},{slot})"),
-                    move |trade| {
-                        if let Some(manager) = weak.upgrade() {
-                            manager.borrow_mut().handle_trade(trade);
-                        }
-                    },
-                ));
-            }
-
-            manager.greeks_handler = Some(TypedHandler::new(OptionChainGreeksHandler::new(
-                &manager_rc,
-                series_id,
-                slot,
-            )));
-            manager.reference = cmd.atm_reference.map(|source| {
-                ReferenceSubscription::new(
-                    source,
-                    &manager_rc,
-                    Ustr::from(&format!("OptionChainReference({series_id},{slot})")),
-                    msgbus_priority,
-                    clock.borrow().timestamp_ns(),
-                )
-            });
-
+            manager.setup_handlers(&manager_rc, cmd);
             manager.register_handlers_for_instruments_bulk(&active_instrument_ids);
             manager.forward_client_subscriptions(client, &active_instrument_ids);
             manager.timer_name = cmd
                 .snapshot_interval_ms
-                .map(|ms| Self::setup_timer(&manager_rc, series_id, slot, ms, clock));
+                .map(|ms| manager.setup_timer(&manager_rc, ms));
         }
 
         let mode_str = match cmd.snapshot_interval_ms {
@@ -204,9 +170,8 @@ impl OptionChainManager {
             None => "mode=raw".to_string(),
         };
         log::info!(
-            "Subscribed option chain for {series_id} ({} active/{} total instruments, {mode_str})",
+            "Subscribed option chain for {series_id} ({} active/{total_instruments} total instruments, {mode_str})",
             active_instrument_ids.len(),
-            all_instrument_ids.len(),
         );
 
         manager_rc
@@ -214,6 +179,43 @@ impl OptionChainManager {
 
     pub(crate) const fn slot(&self) -> usize {
         self.slot
+    }
+
+    fn setup_handlers(&mut self, manager_rc: &Rc<RefCell<Self>>, cmd: &SubscribeOptionChain) {
+        let series_id = self.aggregator.series_id();
+        let slot = self.slot;
+        if self.leg_source != OptionChainLegSource::Trades {
+            let handler = OptionChainQuoteHandler::new(manager_rc, series_id, slot);
+            self.quote_handler = Some(TypedHandler::new(handler));
+        }
+
+        if self.leg_source != OptionChainLegSource::Quotes {
+            let weak = WeakCell::from(Rc::downgrade(manager_rc));
+            self.trade_handler = Some(TypedHandler::from_with_id(
+                format!("OptionChainTradeHandler({series_id},{slot})"),
+                move |trade| {
+                    if let Some(manager) = weak.upgrade() {
+                        manager.borrow_mut().handle_trade(trade);
+                    }
+                },
+            ));
+        }
+
+        let greeks_handler = OptionChainGreeksHandler::new(manager_rc, series_id, slot);
+        self.greeks_handler = Some(TypedHandler::new(greeks_handler));
+
+        self.reference = cmd.atm_reference.map(|source| {
+            let handler_id = Ustr::from(&format!("OptionChainReference({series_id},{slot})"));
+            let ts_init = self.clock.borrow().timestamp_ns();
+
+            ReferenceSubscription::new(
+                source,
+                manager_rc,
+                handler_id,
+                self.msgbus_priority,
+                ts_init,
+            )
+        });
     }
 
     /// Forwards subscribe commands to the data client for all instruments.
@@ -238,18 +240,14 @@ impl OptionChainManager {
     }
 
     /// Sets up the snapshot timer for periodic publishing.
-    fn setup_timer(
-        manager_rc: &Rc<RefCell<Self>>,
-        series_id: OptionSeriesId,
-        slot: usize,
-        interval_ms: u64,
-        clock: &Rc<RefCell<dyn Clock>>,
-    ) -> Ustr {
+    fn setup_timer(&self, manager_rc: &Rc<RefCell<Self>>, interval_ms: u64) -> Ustr {
+        let series_id = self.aggregator.series_id();
+        let slot = self.slot;
         let interval_ns = DurationNanos::from_millis(interval_ms);
         let publisher = OptionChainSlicePublisher::new(manager_rc);
         let timer_name = Ustr::from(&format!("OptionChain|{series_id}|{slot}"));
 
-        let now_ns = clock.borrow().timestamp_ns();
+        let now_ns = self.clock.borrow().timestamp_ns();
         let start_time_ns = now_ns
             .floor(interval_ns)
             .checked_add(interval_ns)
@@ -258,7 +256,7 @@ impl OptionChainManager {
         let callback_fn: Rc<dyn Fn(TimeEvent)> = Rc::new(move |event| publisher.publish(&event));
         let callback = TimeEventCallback::from(callback_fn);
 
-        clock
+        self.clock
             .borrow_mut()
             .set_timer_ns(
                 &timer_name,
@@ -854,38 +852,24 @@ impl OptionChainManager {
 mod tests {
     use std::collections::VecDeque;
 
-    use nautilus_common::clock::VirtualClock;
-    use nautilus_core::UnixNanos;
-    use nautilus_model::{identifiers::Venue, types::Quantity};
-    use rstest::*;
+    use nautilus_common::{clock::VirtualClock, msgbus::stubs::get_typed_message_saving_handler};
+    use nautilus_model::data::{greeks::OptionGreekValues, option_chain::OptionChainSlice};
+    use rstest::rstest;
 
     use super::*;
-
-    fn make_series_id() -> OptionSeriesId {
-        OptionSeriesId::new_derived(
-            Venue::new("DERIBIT"),
-            ustr::Ustr::from("BTC"),
-            ustr::Ustr::from("BTC"),
-            UnixNanos::from(1_700_000_000_000_000_000_u64),
-        )
-    }
-
-    fn make_test_queue() -> DeferredCommandQueue {
-        Rc::new(RefCell::new(VecDeque::new()))
-    }
+    use crate::option_chains::fixtures::{
+        instruments, make_multi_strike_aggregator, make_quote, make_series_id, option_id,
+    };
 
     fn make_manager() -> (OptionChainManager, DeferredCommandQueue) {
-        let series_id = make_series_id();
-        let tracker = AtmTracker::new();
-
         let aggregator = OptionChainAggregator::new(
-            series_id,
+            make_series_id(),
             StrikeRange::Fixed(vec![]),
-            tracker,
+            AtmTracker::new(),
             HashMap::new(),
         );
         let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
-        let queue = make_test_queue();
+        let queue = Rc::new(RefCell::new(VecDeque::new()));
 
         let manager = OptionChainManager {
             aggregator,
@@ -910,281 +894,325 @@ mod tests {
         (manager, queue)
     }
 
-    #[rstest]
-    fn test_manager_handle_quote_no_instrument() {
-        let (mut manager, _queue) = make_manager();
-
-        // Should not panic - quote for unknown instrument
-        let quote = QuoteTick::new(
-            InstrumentId::from("BTC-20240101-50000-C.DERIBIT"),
-            Price::from("100.00"),
-            Price::from("101.00"),
-            Quantity::from("1.0"),
-            Quantity::from("1.0"),
-            UnixNanos::from(1_u64),
-            UnixNanos::from(1_u64),
-        );
-        manager.handle_quote(&quote);
-    }
-
-    #[rstest]
-    fn test_manager_publish_slice_empty() {
-        let (mut manager, _queue) = make_manager();
-        // Should not panic - empty slice skips publish
-        manager.publish_slice(UnixNanos::from(100_u64));
-    }
-
-    #[rstest]
-    fn test_manager_teardown_no_handlers() {
-        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
-        let (mut manager, _queue) = make_manager();
-        // Should not panic - no handlers to unregister
-        manager.teardown(&clock);
-        assert!(manager.quote_handler.is_none());
-    }
-
     fn make_option_chain_manager() -> (OptionChainManager, DeferredCommandQueue) {
-        let series_id = make_series_id();
-
-        let strikes = [45000, 47500, 50000, 52500, 55000];
-        let mut instruments = HashMap::new();
-
-        for s in &strikes {
-            let strike = Price::from(&s.to_string());
-            let call_id = InstrumentId::from(&format!("BTC-20240101-{s}-C.DERIBIT"));
-            let put_id = InstrumentId::from(&format!("BTC-20240101-{s}-P.DERIBIT"));
-            instruments.insert(call_id, (strike, OptionKind::Call));
-            instruments.insert(put_id, (strike, OptionKind::Put));
-        }
-
-        let tracker = AtmTracker::new();
-        let aggregator = OptionChainAggregator::new(
-            series_id,
-            StrikeRange::AtmRelative {
-                strikes_above: 1,
-                strikes_below: 1,
-            },
-            tracker,
-            instruments,
-        );
-        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
-        let queue = make_test_queue();
-
-        let manager = OptionChainManager {
-            aggregator,
-            owner_id: UUID4::new(),
-            slot: 0,
-            quote_handler: None,
-            trade_handler: None,
-            greeks_handler: None,
-            reference: None,
-            leg_source: OptionChainLegSource::Quotes,
-            timer_name: None,
-            msgbus_priority: 0,
-            bootstrapped: false,
-            deferred_cmd_queue: Rc::clone(&queue),
-            clock,
-            client_id: Some(ClientId::from("DERIBIT")),
-            params: None,
-            greeks_feed_params: None,
-            greeks_convention: GreeksConvention::BlackScholes,
-            raw_mode: false,
-        };
+        let (mut manager, queue) = make_manager();
+        manager.aggregator = make_multi_strike_aggregator();
+        manager.bootstrapped = false;
         (manager, queue)
     }
 
     fn bootstrap_via_greeks(manager: &mut OptionChainManager) {
-        use nautilus_model::data::option_chain::OptionGreeks;
         let greeks = OptionGreeks {
-            instrument_id: InstrumentId::from("BTC-20240101-50000-C.DERIBIT"),
+            instrument_id: option_id(50000, OptionKind::Call),
             underlying_price: Some(50000.0),
             ..Default::default()
         };
+
         manager.handle_greeks(&greeks);
+    }
+
+    #[rstest]
+    fn test_manager_handle_quote_no_instrument() {
+        let (mut manager, queue) = make_manager();
+        let id = option_id(50000, OptionKind::Call);
+        let quote = make_quote(id, "100.00", "101.00");
+        manager.handle_quote(&quote);
+
+        assert!(manager.aggregator.is_buffer_empty());
+        assert_eq!(
+            manager.aggregator.snapshot(2.into()).ts_event,
+            UnixNanos::default()
+        );
+        assert!(queue.borrow().is_empty());
+    }
+
+    #[rstest]
+    fn test_manager_publish_slice_empty() {
+        let (mut manager, queue) = make_manager();
+        let (handler, saved) = get_typed_message_saving_handler::<OptionChainSlice>(None);
+        msgbus::register_option_chain_owner(manager.owner_id, handler);
+        manager.publish_slice(100.into());
+        msgbus::unregister_option_chain_owner(manager.owner_id);
+
+        assert!(saved.get_messages().is_empty());
+        assert!(queue.borrow().is_empty());
+    }
+
+    #[rstest]
+    fn test_manager_teardown_no_handlers() {
+        let (mut manager, queue) = make_manager();
+        let clock = Rc::clone(&manager.clock);
+        manager.teardown(&clock);
+
+        assert!(manager.quote_handler.is_none());
+        assert!(manager.greeks_handler.is_none());
+        assert!(manager.trade_handler.is_none());
+        assert!(queue.borrow().is_empty());
     }
 
     #[rstest]
     fn test_manager_publish_slice_triggers_rebalance() {
         let (mut manager, queue) = make_option_chain_manager();
-        // Initially no instruments active (ATM unknown, deferred)
-        assert_eq!(manager.aggregator.instrument_ids().len(), 0);
-
-        // Feed ATM near 50000 via greeks - bootstrap computes active set (3 strikes × 2 = 6)
+        assert!(manager.aggregator.active_ids().is_empty());
         bootstrap_via_greeks(&mut manager);
-        assert!(manager.bootstrapped);
-        assert_eq!(manager.aggregator.instrument_ids().len(), 6); // 3 strikes × 2
-
-        // Deferred queue should contain subscribe commands (6 instruments × 3 = 18 commands)
+        assert!(manager.is_bootstrapped());
+        assert_eq!(manager.aggregator.active_ids().len(), 6);
         assert_eq!(queue.borrow().len(), 18);
+        queue.borrow_mut().clear();
+        manager.publish_slice(10.into());
+        assert_eq!(manager.aggregator.check_rebalance(10.into()), None);
+        assert!(queue.borrow().is_empty());
 
-        // publish_slice should still work normally after bootstrap
-        manager.publish_slice(UnixNanos::from(100_u64));
-        assert!(manager.aggregator.last_atm_strike().is_some());
+        let greeks = OptionGreeks {
+            instrument_id: option_id(50000, OptionKind::Call),
+            underlying_price: Some(55000.0),
+            ts_event: 20.into(),
+            ..Default::default()
+        };
+
+        manager.handle_greeks(&greeks);
+        assert!(queue.borrow().is_empty());
+        manager.publish_slice(100.into());
+
+        let added = instruments(&[55000]).into_keys().collect();
+        let removed = instruments(&[47500, 50000]).into_keys().collect();
+        assert_deferred_feeds(&queue, added, removed);
+        let active = instruments(&[52500, 55000]).into_keys().collect();
+        assert_eq!(manager.aggregator.active_ids(), &active);
+        assert_eq!(
+            manager.aggregator.check_rebalance(6_000_000_000_u64.into()),
+            None
+        );
+    }
+
+    fn assert_deferred_feeds(
+        queue: &DeferredCommandQueue,
+        mut added: Vec<InstrumentId>,
+        mut removed: Vec<InstrumentId>,
+    ) {
+        let mut subscriptions = Vec::new();
+        let mut releases = Vec::new();
+
+        for group in queue.borrow_mut().make_contiguous().chunks(3) {
+            match group {
+                [
+                    DeferredCommand::Subscribe(SubscribeCommand::Quotes(quote)),
+                    DeferredCommand::Subscribe(SubscribeCommand::OptionGreeks(greeks)),
+                    DeferredCommand::Subscribe(SubscribeCommand::InstrumentStatus(status)),
+                ] => {
+                    assert!(releases.is_empty());
+                    let id = quote.single_instrument_id().unwrap();
+                    assert_eq!(greeks.single_instrument_id().unwrap(), id);
+                    assert_eq!(status.single_instrument_id().unwrap(), id);
+                    subscriptions.push(id);
+                }
+                [
+                    DeferredCommand::Unsubscribe(UnsubscribeCommand::Quotes(quote)),
+                    DeferredCommand::Unsubscribe(UnsubscribeCommand::OptionGreeks(greeks)),
+                    DeferredCommand::Unsubscribe(UnsubscribeCommand::InstrumentStatus(status)),
+                ] => {
+                    let id = quote.single_instrument_id().unwrap();
+                    assert_eq!(greeks.single_instrument_id().unwrap(), id);
+                    assert_eq!(status.single_instrument_id().unwrap(), id);
+                    releases.push(id);
+                }
+                other => panic!("Unexpected deferred commands {other:?}"),
+            }
+        }
+
+        subscriptions.sort_unstable();
+        releases.sort_unstable();
+        added.sort_unstable();
+        removed.sort_unstable();
+        assert_eq!(subscriptions, added);
+        assert_eq!(releases, removed);
     }
 
     #[rstest]
-    fn test_manager_add_instrument_new() {
-        let (mut manager, _queue) = make_option_chain_manager();
-        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
-        let new_id = InstrumentId::from("BTC-20240101-57500-C.DERIBIT");
-        let strike = Price::from("57500");
-        let count_before = manager.aggregator.instruments().len();
+    #[case::new(57500, true)]
+    #[case::known(50000, false)]
+    fn test_manager_add_instrument(#[case] strike: i64, #[case] added: bool) {
+        let (mut manager, queue) = make_option_chain_manager();
+        let clock = Rc::clone(&manager.clock);
+        let id = option_id(strike, OptionKind::Call);
+        let price = Price::from(strike.to_string());
+        let mut catalog = manager.aggregator.instruments().clone();
+        catalog.insert(id, (price, OptionKind::Call));
 
-        let result = manager.add_instrument(new_id, strike, OptionKind::Call, None, &clock);
-
-        assert!(result);
-        assert_eq!(manager.aggregator.instruments().len(), count_before + 1);
-    }
-
-    #[rstest]
-    fn test_manager_add_instrument_already_known() {
-        let (mut manager, _queue) = make_option_chain_manager();
-        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
-        let existing_id = InstrumentId::from("BTC-20240101-50000-C.DERIBIT");
-        let strike = Price::from("50000");
-        let count_before = manager.aggregator.instruments().len();
-
-        let result = manager.add_instrument(existing_id, strike, OptionKind::Call, None, &clock);
-
-        assert!(!result);
-        assert_eq!(manager.aggregator.instruments().len(), count_before);
+        assert_eq!(
+            manager.add_instrument(id, price, OptionKind::Call, None, &clock),
+            added
+        );
+        assert_eq!(manager.aggregator.instruments(), &catalog);
+        assert!(manager.aggregator.active_ids().is_empty());
+        assert!(queue.borrow().is_empty());
     }
 
     #[rstest]
     fn test_manager_deferred_bootstrap_on_first_atm() {
         let (mut manager, queue) = make_option_chain_manager();
-        // Initially not bootstrapped, no active instruments
-        assert!(!manager.bootstrapped);
-        assert_eq!(manager.aggregator.instrument_ids().len(), 0);
+        assert!(!manager.is_bootstrapped());
+        assert!(manager.aggregator.active_ids().is_empty());
         assert!(queue.borrow().is_empty());
 
-        // Feed ATM via greeks → triggers bootstrap
-        bootstrap_via_greeks(&mut manager);
-
-        assert!(manager.bootstrapped);
-        assert_eq!(manager.aggregator.instrument_ids().len(), 6); // 3 strikes × 2
-        // 6 instruments × 3 commands each (quotes + greeks + instrument_status) = 18 deferred commands
-        assert_eq!(queue.borrow().len(), 18);
-
-        // All commands should be Subscribe variants
-        assert!(
-            queue
-                .borrow()
-                .iter()
-                .all(|cmd| matches!(cmd, DeferredCommand::Subscribe(_)))
-        );
-    }
-
-    #[rstest]
-    fn test_manager_bootstrap_idempotent() {
-        use nautilus_model::data::option_chain::OptionGreeks;
-
-        let (mut manager, _queue) = make_option_chain_manager();
-        bootstrap_via_greeks(&mut manager);
-        assert!(manager.bootstrapped);
-        let count = manager.aggregator.instrument_ids().len();
-
-        // Feed another ATM update - bootstrap should not fire again
-        let greeks2 = OptionGreeks {
-            instrument_id: InstrumentId::from("BTC-20240101-50000-C.DERIBIT"),
-            underlying_price: Some(50200.0),
-            ..Default::default()
-        };
-        manager.handle_greeks(&greeks2);
-        assert_eq!(manager.aggregator.instrument_ids().len(), count);
-    }
-
-    #[rstest]
-    fn test_manager_fixed_range_bootstrapped_immediately() {
-        // Fixed range manager is bootstrapped at creation (no ATM needed)
-        let (manager, queue) = make_manager();
-        assert!(manager.bootstrapped);
-        assert!(queue.borrow().is_empty());
-    }
-
-    #[rstest]
-    fn test_manager_forward_price_bootstrap_from_greeks() {
-        use nautilus_model::data::option_chain::OptionGreeks;
-
-        let (mut manager, _queue) = make_option_chain_manager();
-        assert!(!manager.bootstrapped);
-
-        // First greeks with underlying_price → updates ATM tracker and triggers bootstrap
-        let greeks = OptionGreeks {
-            instrument_id: InstrumentId::from("BTC-20240101-50000-C.DERIBIT"),
+        let first = OptionGreeks {
+            instrument_id: option_id(50000, OptionKind::Call),
             underlying_price: Some(50000.0),
-            ts_event: UnixNanos::from(20),
+            ts_event: 20.into(),
             ..Default::default()
         };
-        manager.handle_greeks(&greeks);
-        let slice = manager.aggregator.snapshot(UnixNanos::from(30));
-        assert!(manager.bootstrapped);
-        // 3 strikes × 2 sides = 6 active instruments
-        assert_eq!(manager.aggregator.instrument_ids().len(), 6);
+
+        manager.handle_greeks(&first);
+        let slice = manager.aggregator.snapshot(30.into());
+
         assert_eq!(slice.atm_strike, Some(Price::from("50000")));
         assert!(slice.is_empty());
-        assert_eq!(slice.ts_event, UnixNanos::from(20));
+        assert_eq!(slice.ts_event, first.ts_event);
         assert_eq!(slice.ts_init, UnixNanos::from(30));
-    }
 
-    #[rstest]
-    fn test_manager_forward_price_no_bootstrap_without_underlying() {
-        use nautilus_model::data::option_chain::OptionGreeks;
+        let expected: Vec<_> = instruments(&[47500, 50000, 52500]).into_keys().collect();
+        let active = expected.iter().copied().collect();
+        assert!(manager.is_bootstrapped());
+        assert_eq!(manager.aggregator.active_ids(), &active);
+        assert_deferred_feeds(&queue, expected, vec![]);
+        queue.borrow_mut().clear();
 
-        let (mut manager, _queue) = make_option_chain_manager();
-        assert!(!manager.bootstrapped);
-
-        // Greeks with no underlying_price → should not bootstrap
-        let greeks = OptionGreeks {
-            instrument_id: InstrumentId::from("BTC-20240101-50000-C.DERIBIT"),
-            underlying_price: None,
-            ts_event: UnixNanos::from(20),
-            ..Default::default()
+        let next = OptionGreeks {
+            underlying_price: Some(50200.0),
+            ts_event: 40.into(),
+            ..first
         };
-        manager.handle_greeks(&greeks);
-        assert!(!manager.bootstrapped);
+
+        manager.handle_greeks(&next);
         assert_eq!(
-            manager.aggregator.snapshot(UnixNanos::from(30)).ts_event,
-            UnixNanos::from(0)
+            manager.aggregator.atm_tracker().atm_price(),
+            Some(Price::from("50200"))
         );
+        assert_eq!(manager.aggregator.active_ids(), &active);
+        assert!(queue.borrow().is_empty());
     }
 
     #[rstest]
-    fn test_manager_forward_price_rejects_invalid_underlying() {
-        use nautilus_model::data::option_chain::OptionGreeks;
+    #[case::empty(&[])]
+    #[case::outside_range(&[47500])]
+    fn test_manager_fixed_range_bootstrapped_immediately(#[case] strikes: &[i64]) {
+        let series_id = make_series_id();
+        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
+        let queue = Rc::new(RefCell::new(VecDeque::new()));
+        let cmd = SubscribeOptionChain::new(
+            series_id,
+            StrikeRange::Fixed(vec![Price::from("50000")]),
+            None,
+            UUID4::new(),
+            1.into(),
+            None,
+            Some(series_id.venue),
+            None,
+        )
+        .unwrap();
+        let catalog = instruments(strikes);
+        let manager = OptionChainManager::create_and_setup(
+            series_id,
+            catalog,
+            &cmd,
+            &clock,
+            0,
+            None,
+            None,
+            GreeksConvention::BlackScholes,
+            Rc::clone(&queue),
+            0,
+        );
 
+        assert!(manager.borrow().is_bootstrapped());
+        assert!(manager.borrow().aggregator.active_ids().is_empty());
+        assert!(queue.borrow().is_empty());
+        assert!(manager.borrow().quote_handler.is_some());
+        assert!(manager.borrow().greeks_handler.is_some());
+
+        manager.borrow_mut().teardown(&clock);
+        assert!(manager.borrow().quote_handler.is_none());
+        assert!(manager.borrow().greeks_handler.is_none());
+    }
+
+    #[rstest]
+    fn test_option_chain_handlers_release_manager() {
+        let (manager, queue) = make_manager();
+        let series_id = manager.aggregator.series_id();
+        let manager = Rc::new(RefCell::new(manager));
+        let weak = Rc::downgrade(&manager);
+        let quotes = TypedHandler::new(OptionChainQuoteHandler::new(&manager, series_id, 1));
+        let greeks = TypedHandler::new(OptionChainGreeksHandler::new(&manager, series_id, 1));
+        let publisher = OptionChainSlicePublisher::new(&manager);
+        let expiry = series_id.expiration_ns;
+        let timer = TimeEvent::new(Ustr::from("chain"), UUID4::new(), expiry, 1.into());
+        let instrument_id = option_id(50000, OptionKind::Call);
+
+        let quote = QuoteTick {
+            ts_event: expiry,
+            ..make_quote(instrument_id, "100.00", "101.00")
+        };
+
+        let put_id = option_id(50000, OptionKind::Put);
+
+        let update = OptionGreeks {
+            instrument_id: put_id,
+            ts_event: expiry,
+            ..Default::default()
+        };
+
+        quotes.handle(&quote);
+        greeks.handle(&update);
+        publisher.publish(&timer);
+        assert!(matches!(queue.borrow_mut().make_contiguous(), [
+            DeferredCommand::ExpireInstrument(first),
+            DeferredCommand::ExpireInstrument(second),
+            DeferredCommand::ExpireSeries(series)
+        ] if *first == instrument_id && *second == put_id && *series == series_id));
+        queue.borrow_mut().clear();
+
+        drop(manager);
+        assert!(weak.upgrade().is_none());
+        quotes.handle(&quote);
+        greeks.handle(&update);
+        publisher.publish(&timer);
+        assert!(queue.borrow().is_empty());
+    }
+
+    #[rstest]
+    #[case::missing(None)]
+    #[case::invalid(Some(f64::NAN))]
+    fn test_manager_does_not_bootstrap_without_valid_underlying(#[case] forward: Option<f64>) {
         let (mut manager, queue) = make_option_chain_manager();
+        assert!(!manager.is_bootstrapped());
+
         let greeks = OptionGreeks {
-            instrument_id: InstrumentId::from("BTC-20240101-50000-C.DERIBIT"),
-            underlying_price: Some(f64::NAN),
+            instrument_id: option_id(50000, OptionKind::Call),
+            underlying_price: forward,
+            ts_event: 20.into(),
             ..Default::default()
         };
 
         manager.handle_greeks(&greeks);
 
-        assert!(!manager.bootstrapped);
-        assert!(manager.aggregator.atm_tracker().atm_price().is_none());
+        assert!(!manager.is_bootstrapped());
+        assert_eq!(manager.aggregator.atm_tracker().atm_price(), None);
+        assert_eq!(
+            manager.aggregator.snapshot(30.into()).ts_event,
+            UnixNanos::default()
+        );
+        assert!(manager.aggregator.active_ids().is_empty());
         assert!(queue.borrow().is_empty());
     }
 
     #[rstest]
     fn test_manager_forward_price_rejects_invalid_underlying_without_buffering_greeks() {
-        use nautilus_model::data::{greeks::OptionGreekValues, option_chain::OptionGreeks};
-
         let (mut manager, queue) = make_option_chain_manager();
         bootstrap_via_greeks(&mut manager);
         queue.borrow_mut().clear();
 
         let instrument_id = InstrumentId::from("BTC-20240101-50000-C.DERIBIT");
-        let quote = QuoteTick::new(
-            instrument_id,
-            Price::from("100.00"),
-            Price::from("101.00"),
-            Quantity::from("1.0"),
-            Quantity::from("1.0"),
-            UnixNanos::from(1_u64),
-            UnixNanos::from(1_u64),
-        );
+        let quote = make_quote(instrument_id, "100.00", "101.00");
         manager.handle_quote(&quote);
 
         let greeks = OptionGreeks {
@@ -1204,44 +1232,40 @@ mod tests {
             manager.aggregator.atm_tracker().atm_price().unwrap(),
             Price::from("50000.00")
         );
-        assert!(slice.get_call_greeks(&Price::from("50000")).is_none());
+        let data = slice.get_call(&Price::from("50000")).unwrap();
+        assert_eq!(data.quote, Some(quote));
+        assert_eq!(data.greeks, None);
         assert_eq!(slice.ts_event, UnixNanos::from(1));
         assert!(queue.borrow().is_empty());
     }
 
     #[rstest]
-    fn test_handle_instrument_expired_removes_from_aggregator() {
-        let (mut manager, queue) = make_option_chain_manager();
-        // Bootstrap so instruments are active
-        bootstrap_via_greeks(&mut manager);
-        assert!(manager.bootstrapped);
-        let initial_count = manager.aggregator.instruments().len();
-        queue.borrow_mut().clear(); // clear bootstrap commands
-
-        let expired_id = InstrumentId::from("BTC-20240101-50000-C.DERIBIT");
-        let is_empty = manager.handle_instrument_expired(&expired_id);
-
-        assert!(!is_empty);
-        assert_eq!(manager.aggregator.instruments().len(), initial_count - 1);
-        assert!(!manager.aggregator.active_ids().contains(&expired_id));
-    }
-
-    #[rstest]
-    fn test_handle_instrument_expired_pushes_deferred_unsubscribes() {
+    #[case::active(50000, true)]
+    #[case::inactive(45000, false)]
+    fn test_handle_instrument_expired_removes_from_aggregator(
+        #[case] strike: i64,
+        #[case] active: bool,
+    ) {
         let (mut manager, queue) = make_option_chain_manager();
         bootstrap_via_greeks(&mut manager);
+        assert!(manager.is_bootstrapped());
+        queue.borrow_mut().clear();
+        let expired_id = option_id(strike, OptionKind::Call);
+        let mut catalog = manager.aggregator.instruments().clone();
+        catalog.remove(&expired_id);
+        let mut remaining = manager.aggregator.active_ids().clone();
+        assert_eq!(remaining.remove(&expired_id), active);
+
+        assert!(!manager.handle_instrument_expired(&expired_id));
+        assert_eq!(manager.aggregator.instruments(), &catalog);
+        assert_eq!(manager.aggregator.active_ids(), &remaining);
+
+        let released = if active { vec![expired_id] } else { vec![] };
+        assert_deferred_feeds(&queue, vec![], released);
         queue.borrow_mut().clear();
 
-        let expired_id = InstrumentId::from("BTC-20240101-50000-C.DERIBIT");
-        manager.handle_instrument_expired(&expired_id);
-
-        // Should push 3 unsubscribe commands (quotes + greeks + instrument_status)
-        let cmds: Vec<_> = queue.borrow().iter().cloned().collect();
-        assert_eq!(cmds.len(), 3);
-        assert!(
-            cmds.iter()
-                .all(|c| matches!(c, DeferredCommand::Unsubscribe(_)))
-        );
+        assert!(!manager.handle_instrument_expired(&expired_id));
+        assert!(queue.borrow().is_empty());
     }
 
     #[rstest]
@@ -1258,29 +1282,9 @@ mod tests {
             tracker,
             instruments,
         );
-        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
-        let queue = make_test_queue();
 
-        let mut manager = OptionChainManager {
-            aggregator,
-            owner_id: UUID4::new(),
-            slot: 0,
-            quote_handler: None,
-            trade_handler: None,
-            greeks_handler: None,
-            reference: None,
-            leg_source: OptionChainLegSource::Quotes,
-            timer_name: None,
-            msgbus_priority: 0,
-            bootstrapped: true,
-            deferred_cmd_queue: queue,
-            clock,
-            client_id: Some(ClientId::from("DERIBIT")),
-            params: None,
-            greeks_feed_params: None,
-            greeks_convention: GreeksConvention::BlackScholes,
-            raw_mode: false,
-        };
+        let (mut manager, _) = make_manager();
+        manager.aggregator = aggregator;
 
         let is_empty = manager.handle_instrument_expired(&call_id);
         assert!(is_empty);
@@ -1290,8 +1294,6 @@ mod tests {
     #[rstest]
     fn test_handle_instrument_expired_unknown_noop() {
         let (mut manager, queue) = make_manager();
-        queue.borrow_mut().clear();
-
         let unknown = InstrumentId::from("ETH-20240101-3000-C.DERIBIT");
         let is_empty = manager.handle_instrument_expired(&unknown);
 
@@ -1356,35 +1358,25 @@ mod tests {
         bootstrap_via_greeks(&mut manager);
         queue.borrow_mut().clear();
 
-        // Publish at the expiration timestamp - should push ExpireSeries, not publish
-        let expiry_ns = manager.aggregator.series_id().expiration_ns;
-        manager.publish_slice(expiry_ns);
+        let series_id = manager.aggregator.series_id();
+        let (handler, saved) = get_typed_message_saving_handler::<OptionChainSlice>(None);
+        msgbus::register_option_chain_owner(manager.owner_id, handler);
+        let id = option_id(50000, OptionKind::Call);
+        let quote = make_quote(id, "100.00", "101.00");
+        manager.handle_quote(&quote);
+        manager.publish_slice(quote.ts_event);
+        assert_eq!(saved.get_messages().len(), 1);
+        manager.publish_slice(series_id.expiration_ns);
+        msgbus::unregister_option_chain_owner(manager.owner_id);
 
-        let cmds: Vec<_> = queue.borrow().iter().cloned().collect();
-        assert_eq!(cmds.len(), 1);
-        assert!(matches!(cmds[0], DeferredCommand::ExpireSeries(_)));
-    }
-
-    #[rstest]
-    fn test_expired_instrument_unsubscribes_include_instrument_status() {
-        let (mut manager, queue) = make_option_chain_manager();
-        bootstrap_via_greeks(&mut manager);
-        queue.borrow_mut().clear();
-
-        let expired_id = InstrumentId::from("BTC-20240101-50000-C.DERIBIT");
-        manager.handle_instrument_expired(&expired_id);
-
-        let cmds: Vec<_> = queue.borrow().iter().cloned().collect();
-        // Should have exactly one InstrumentStatus unsubscribe among the 3
-        let status_unsubs = cmds
-            .iter()
-            .filter(|c| {
-                matches!(
-                    c,
-                    DeferredCommand::Unsubscribe(UnsubscribeCommand::InstrumentStatus(_))
-                )
-            })
-            .count();
-        assert_eq!(status_unsubs, 1);
+        let slices = saved.get_messages();
+        assert_eq!(slices.len(), 1);
+        assert_eq!(
+            slices[0].get_call_quote(&Price::from("50000")),
+            Some(&quote)
+        );
+        assert!(
+            matches!(queue.borrow_mut().make_contiguous(), [DeferredCommand::ExpireSeries(id)] if *id == series_id)
+        );
     }
 }

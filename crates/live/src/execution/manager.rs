@@ -81,7 +81,8 @@ use nautilus_execution::{
         mark_lifecycle_replacement_fill, position_prices_match, preserve_order_amendment,
         process_mass_status_for_reconciliation,
         process_mass_status_for_reconciliation_without_synthetic_reports,
-        reconcile_order_report_with_commission, should_reconciliation_update,
+        reconcile_order_report_with_commission, report_confirms_venue_acceptance,
+        should_reconciliation_update, terminal_filled_reconciliation_update,
     },
 };
 use nautilus_model::{
@@ -92,7 +93,7 @@ use nautilus_model::{
         TraderId, VenueOrderId,
     },
     instruments::{Instrument, InstrumentAny},
-    orders::{Order, OrderAny, TRIGGERABLE_ORDER_TYPES},
+    orders::{INFLIGHT_TIMEOUT_REASON, Order, OrderAny, TRIGGERABLE_ORDER_TYPES},
     position::{Position, PositionFillVoid, PositionReplayEvent},
     reports::{ExecutionMassStatus, FillReport, OrderStatusReport, PositionStatusReport},
     types::{Money, Quantity},
@@ -122,8 +123,9 @@ use super::{
         PositionReportShape, ReconciliationFillQueue, RetainedFillState,
         create_orphan_fill_order_report, create_position_reconciliation_report,
         create_reconciliation_canceled, create_reconciliation_command_rejections,
-        distinct_position_reports, fill_report_key, has_active_inferred_fill, is_exact_order_match,
-        order_fill_key, order_report_has_missing_fills, position_avg_px, position_crosses_zero,
+        create_reconciliation_filled_update, distinct_position_reports, fill_report_key,
+        has_active_inferred_fill, is_exact_order_match, order_fill_key,
+        order_report_has_missing_fills, position_avg_px, position_crosses_zero,
         position_qty_aggregates, report_client, resolve_incremental_fill_commission,
         resolve_inferred_fill_commission, responsible_client_ids, should_project_fill,
         sort_reconciliation_events, weighted_entry_px,
@@ -139,7 +141,6 @@ static TAG_VENUE: LazyLock<Ustr> = LazyLock::new(|| Ustr::from("VENUE"));
 static TAG_RECONCILIATION: LazyLock<Ustr> = LazyLock::new(|| Ustr::from(RECONCILIATION_ORDER_TAG));
 
 const LOG_SAMPLES_MAX: usize = 5;
-const INFLIGHT_TIMEOUT_REASON: &str = "INFLIGHT_TIMEOUT";
 
 #[derive(Clone, Debug)]
 struct SubmissionRecoveryState {
@@ -338,11 +339,7 @@ impl ExecutionManager {
             return;
         }
 
-        if self
-            .order_inflight_checks
-            .get(&client_order_id)
-            .is_none_or(|check| check.command_ids.is_empty())
-        {
+        if !self.has_tracked_commands(client_order_id) {
             self.start_inflight_check(client_order_id);
         }
 
@@ -403,6 +400,12 @@ impl ExecutionManager {
         self.order_recon_retries.insert(client_order_id, 0);
         self.order_query_recency.remove(&client_order_id);
         self.order_activity.remove(&client_order_id);
+    }
+
+    fn has_tracked_commands(&self, client_order_id: ClientOrderId) -> bool {
+        self.order_inflight_checks
+            .get(&client_order_id)
+            .is_some_and(|check| !check.command_ids.is_empty())
     }
 
     fn track_submission(&mut self, initialized: &OrderInitialized, client_id: Option<ClientId>) {
@@ -629,6 +632,7 @@ impl ExecutionManager {
         self.order_lookback_warnings.shift_remove(client_order_id);
         self.order_coverage_unresolved.shift_remove(client_order_id);
         self.remove_targeted_order_queries(&[*client_order_id]);
+
         if drop_last_query {
             self.order_query_recency.remove(client_order_id);
         }
@@ -1011,12 +1015,8 @@ impl ExecutionManager {
                     log::debug!("Skipping order {client_order_id}: already in sync with venue");
                     orders_skipped_duplicate += 1;
 
-                    // Still ensure venue_order_id is indexed even when skipping
-                    index_venue_order_id(
-                        &mut self.cache.borrow_mut(),
-                        client_order_id,
-                        report.venue_order_id,
-                    );
+                    // Still ensure venue_order_id is indexed when skipping unless pre-acceptance INITIALIZED
+                    index_report_venue_order_id(&mut self.cache.borrow_mut(), cached_order, report);
                     continue;
                 }
 
@@ -1085,12 +1085,8 @@ impl ExecutionManager {
                 orders_reconciled += usize::from(!order_events.is_empty());
                 events.extend(order_events);
 
-                // Always ensure venue_order_id is indexed after reconciliation
-                index_venue_order_id(
-                    &mut self.cache.borrow_mut(),
-                    order.client_order_id(),
-                    report.venue_order_id,
-                );
+                // Ensure venue_order_id is indexed unless pre-acceptance INITIALIZED
+                index_report_venue_order_id(&mut self.cache.borrow_mut(), order, report);
             } else if let Some(instrument) = self.get_instrument(&report.instrument_id) {
                 // Synthetic orders (S- prefix) are generated by reconciliation logic
                 let is_synthetic = report.client_order_id.is_none()
@@ -1683,6 +1679,7 @@ impl ExecutionManager {
         adjusted_reports: &AdjustedReports,
     ) {
         let fill_key = order_fill_key(fill);
+
         if !historical
             || retained_fill_state.fill_keys.contains(&fill_key)
             || adjusted_reports.order_only_fill_keys.contains(&fill_key)
@@ -1849,6 +1846,7 @@ impl ExecutionManager {
                 order.trigger_price(),
                 None,
                 order.is_quote_quantity(),
+                None,
             )));
         }
 
@@ -2205,6 +2203,7 @@ impl ExecutionManager {
                     .client_order_id(&venue_order_id)
                     .copied()
                     .filter(|client_order_id| cache.order_exists(client_order_id));
+
                 for client_order_id in [direct_client_order_id, indexed_client_order_id]
                     .into_iter()
                     .flatten()
@@ -2267,7 +2266,7 @@ impl ExecutionManager {
     /// (rejection or cancellation) based on the order's status. Orders never accepted are
     /// retained when the recovery policy or their client requires definitive venue evidence.
     /// Under `RetainUnresolved`, a pending cancel or update on an accepted order generates
-    /// command rejections which restore its prior status.
+    /// command rejections which return it to its open status.
     pub fn check_inflight_orders(&mut self) -> InflightCheckResult {
         let mut result = InflightCheckResult::default();
         let now = dst::time::Instant::now();
@@ -2286,6 +2285,7 @@ impl ExecutionManager {
 
         for client_order_id in to_check {
             self.confirm_submission_outcome(&client_order_id);
+
             if self
                 .config
                 .filtered_client_order_ids
@@ -2358,12 +2358,16 @@ impl ExecutionManager {
                     .into_iter()
                     .collect()
             }
-            OrderStatus::PendingUpdate | OrderStatus::PendingCancel => {
+            _ if order.has_pending_update_command() || order.has_pending_cancel_command() => {
                 if self.config.submission_recovery_policy
                     == SubmissionRecoveryPolicy::RetainUnresolved
                 {
                     // Retention restores the pre-command status for later venue evidence
                     create_reconciliation_command_rejections(order, INFLIGHT_TIMEOUT_REASON, ts_now)
+                } else if !order.filled_qty().is_zero() && order.filled_qty() >= order.quantity() {
+                    // Already filled to or beyond confirmed quantity: settle as Filled without
+                    // fabricating a new confirmed quantity
+                    vec![create_reconciliation_filled_update(order, ts_now)]
                 } else {
                     // Generate cancellation for orders stuck in pending modify/cancel
                     let canceled = create_reconciliation_canceled(
@@ -2576,6 +2580,7 @@ impl ExecutionManager {
             None,
             None,
             None,
+            None,
         );
 
         command.log_receipt_level = LogLevel::Debug;
@@ -2697,6 +2702,7 @@ impl ExecutionManager {
             ts_now,
             None,
             None, // correlation_id
+            None, // causation_id
         ))
     }
 
@@ -2774,6 +2780,7 @@ impl ExecutionManager {
             let instrument = self.get_instrument(&report.instrument_id);
 
             let commission_client = report_client(clients, sourced.client_id);
+
             if order_report_has_missing_fills(
                 &report,
                 order.filled_qty(),
@@ -2979,6 +2986,7 @@ impl ExecutionManager {
                 order.venue_order_id(),
                 None,
                 None,
+                None,
             );
 
             targeted_queries.push(TargetedOrderQuery {
@@ -3011,6 +3019,7 @@ impl ExecutionManager {
         for result in results {
             let client_order_id = result.client_order_id;
             self.remove_targeted_order_queries(&[client_order_id]);
+
             if let Some(SourcedOrderStatusReport { client_id, report }) = result.report {
                 self.order_recon_retries.shift_remove(&client_order_id);
                 self.order_coverage_warnings.shift_remove(&client_order_id);
@@ -3164,6 +3173,7 @@ impl ExecutionManager {
             None, // end
             None, // params
             None, // correlation_id
+            None, // causation_id
         );
 
         command.log_receipt_level = LogLevel::Debug;
@@ -3219,6 +3229,7 @@ impl ExecutionManager {
             // A partial settlement can leave offsetting positions with no net discrepancy
             let partial_settlement = !comparison.cached_positions.is_empty()
                 && option_is_settled(&self.cache.borrow(), key.1, key.0);
+
             if comparison.quantities_match(tolerance) && !partial_settlement {
                 self.clear_position_reconciliation(&key);
                 continue;
@@ -3287,6 +3298,7 @@ impl ExecutionManager {
                     Some(query_end),
                     None,
                     Some(check.command.command_id),
+                    None,
                 );
 
                 command.log_receipt_level = LogLevel::Debug;
@@ -3794,26 +3806,138 @@ impl ExecutionManager {
             OrderEventAny::ModifyRejected(event) if event.causation_id.is_some() => {
                 self.clear_command_tracking(event.client_order_id, event.causation_id);
             }
+            OrderEventAny::ModifyRejected(event) => {
+                self.observe_uncorrelated_modify_rejected(event.client_order_id);
+            }
             OrderEventAny::CancelRejected(event) if event.causation_id.is_some() => {
                 self.clear_command_tracking(event.client_order_id, event.causation_id);
             }
+            OrderEventAny::CancelRejected(event) => {
+                self.observe_uncorrelated_cancel_rejected(event.client_order_id);
+            }
             OrderEventAny::Updated(event) if event.causation_id.is_some() => {
                 self.clear_command_tracking(event.client_order_id, event.causation_id);
+            }
+            OrderEventAny::Updated(event) => {
+                self.observe_uncorrelated_order_update(event.client_order_id, event.quantity);
             }
             OrderEventAny::Accepted(_)
             | OrderEventAny::Rejected(_)
             | OrderEventAny::Canceled(_)
             | OrderEventAny::Expired(_)
-            | OrderEventAny::Denied(_)
-            | OrderEventAny::Updated(_)
-            | OrderEventAny::ModifyRejected(_)
-            | OrderEventAny::CancelRejected(_) => {
+            | OrderEventAny::Denied(_) => {
                 self.clear_recon_tracking(&event.client_order_id(), true);
             }
             _ => {}
         }
 
         self.record_local_activity(event.client_order_id());
+    }
+
+    fn observe_uncorrelated_order_update(
+        &mut self,
+        client_order_id: ClientOrderId,
+        quantity: Quantity,
+    ) {
+        if !self.has_tracked_commands(client_order_id) {
+            self.clear_recon_tracking(&client_order_id, true);
+            return;
+        }
+
+        let Some(order) = self.get_order(client_order_id) else {
+            self.clear_recon_tracking(&client_order_id, true);
+            return;
+        };
+
+        if !order.has_pending_update_command() {
+            if !order.has_pending_cancel_command() {
+                self.clear_recon_tracking(&client_order_id, true);
+            }
+
+            return;
+        }
+
+        let resolved = order.resolved_pending_update_command_ids(quantity);
+        if resolved.is_empty() {
+            return;
+        }
+
+        let remaining = self
+            .order_inflight_checks
+            .get_mut(&client_order_id)
+            .map_or(0, |check| {
+                for command_id in resolved {
+                    check.remove_command(command_id);
+                }
+
+                check.command_ids.len()
+            });
+
+        if remaining == 0 && !order.has_pending_cancel_command() {
+            self.clear_recon_tracking(&client_order_id, true);
+        }
+    }
+
+    fn observe_uncorrelated_modify_rejected(&mut self, client_order_id: ClientOrderId) {
+        if !self.has_tracked_commands(client_order_id) {
+            self.clear_recon_tracking(&client_order_id, true);
+            return;
+        }
+
+        let Some(order) = self.get_order(client_order_id) else {
+            self.clear_recon_tracking(&client_order_id, true);
+            return;
+        };
+
+        if !order.has_pending_update_command() && !order.has_pending_cancel_command() {
+            self.clear_recon_tracking(&client_order_id, true);
+            return;
+        }
+
+        // An older retained quantity upsize absorbs this rejection ahead of currently pending updates
+        if order.has_pending_quantity_upsizes() || !order.has_pending_update_command() {
+            return;
+        }
+
+        let command_id = order.oldest_pending_update_command_id();
+        let remaining = self
+            .order_inflight_checks
+            .get_mut(&client_order_id)
+            .map_or(0, |check| {
+                check.remove_command(command_id);
+                check.command_ids.len()
+            });
+
+        if remaining == 0 {
+            self.clear_recon_tracking(&client_order_id, true);
+        }
+    }
+
+    fn observe_uncorrelated_cancel_rejected(&mut self, client_order_id: ClientOrderId) {
+        let Some(order) = self
+            .get_order(client_order_id)
+            .filter(Order::has_pending_update_command)
+        else {
+            self.clear_recon_tracking(&client_order_id, true);
+            return;
+        };
+
+        let update_ids = order.pending_command_ids(Some(OrderStatus::PendingUpdate));
+        if update_ids.is_empty() {
+            return;
+        }
+
+        let remaining = self
+            .order_inflight_checks
+            .get_mut(&client_order_id)
+            .map_or(0, |check| {
+                check.command_ids.retain(|id| update_ids.contains(id));
+                check.command_ids.len()
+            });
+
+        if remaining == 0 {
+            self.clear_recon_tracking(&client_order_id, true);
+        }
     }
 
     fn clear_command_tracking(
@@ -3855,7 +3979,7 @@ impl ExecutionManager {
     pub fn observe_execution_report(&mut self, report: &ExecutionReport) {
         match report {
             ExecutionReport::Order(order_report) => {
-                self.observe_order_report(order_report);
+                self.observe_order_report(order_report, false);
             }
             ExecutionReport::Fill(fill_report) => {
                 let client_order_id = fill_report.client_order_id.or_else(|| {
@@ -3872,7 +3996,7 @@ impl ExecutionManager {
                 self.record_position_activity(fill_report.instrument_id, fill_report.account_id);
             }
             ExecutionReport::OrderWithFills(order_report, fills) => {
-                self.observe_order_report(order_report);
+                self.observe_order_report(order_report, true);
 
                 for fill_report in fills {
                     self.record_position_activity(
@@ -3934,35 +4058,108 @@ impl ExecutionManager {
         false
     }
 
-    fn observe_order_report(&mut self, report: &OrderStatusReport) {
-        let Some(client_order_id) = report.client_order_id else {
-            return;
-        };
-
+    fn observe_order_report(&mut self, report: &OrderStatusReport, bundled_fills: bool) {
         if self.confirm_submitted_report(report) {
             return;
         }
 
-        let accepted_during_pending_command = report.order_status == OrderStatus::Accepted
-            && self.get_order(client_order_id).is_some_and(|order| {
-                matches!(
-                    order.status(),
-                    OrderStatus::PendingUpdate | OrderStatus::PendingCancel
+        let client_order_id = {
+            let cache = self.cache.borrow();
+            cache
+                .runtime_report_client_order_id(
+                    report.client_order_id,
+                    report.venue_order_id,
+                    report.account_id,
+                    report.instrument_id,
                 )
-            });
+                .or_else(|| cache.client_order_id(&report.venue_order_id).copied())
+        };
 
-        if !matches!(
-            report.order_status,
-            OrderStatus::PendingUpdate | OrderStatus::PendingCancel
-        ) && !accepted_during_pending_command
-        {
-            self.clear_recon_tracking(&client_order_id, report.order_status.is_closed());
+        let Some(client_order_id) = client_order_id else {
+            return;
+        };
+
+        let cached_order = self.get_order(client_order_id);
+
+        let confirms_pending_update = cached_order.as_ref().is_some_and(|order| {
+            let deferred_for_fills = !bundled_fills
+                && report.filled_qty > order.filled_qty()
+                && report.quantity <= order.quantity();
+
+            matches!(
+                report.order_status,
+                OrderStatus::Accepted | OrderStatus::Triggered | OrderStatus::PartiallyFilled
+            ) && order.has_pending_update_command()
+                && !deferred_for_fills
+                && should_reconciliation_update(order, report)
+        });
+
+        if confirms_pending_update {
+            self.observe_uncorrelated_order_update(client_order_id, report.quantity);
+        } else {
+            let defer_until_dispatch = cached_order
+                .as_ref()
+                .is_some_and(|order| report_leaves_command_pending(order, report));
+
+            if !matches!(
+                report.order_status,
+                OrderStatus::PendingUpdate | OrderStatus::PendingCancel
+            ) && !defer_until_dispatch
+            {
+                self.clear_recon_tracking(&client_order_id, report.order_status.is_closed());
+            }
         }
 
         // Dispatch may suppress a terminal report, such as a stale cancel for the
         // old leg of a cancel-replace. Keep the settling grace until the node
         // confirms the cached order closed after dispatch.
         self.record_local_activity(client_order_id);
+    }
+
+    /// Synchronizes inflight command tracking against the cached order after a dispatched
+    /// order report may have resolved pending updates without closing the order.
+    pub fn sync_inflight_after_report(&mut self, client_order_id: &ClientOrderId) {
+        if !self.order_inflight_checks.contains_key(client_order_id) {
+            return;
+        }
+
+        let Some(order) = self.get_order(*client_order_id) else {
+            return;
+        };
+
+        if order.status() == OrderStatus::Submitted {
+            return;
+        }
+
+        if order.is_closed()
+            || (!order.has_pending_update_command() && !order.has_pending_cancel_command())
+        {
+            self.clear_recon_tracking(client_order_id, order.is_closed());
+
+            if !order.is_closed() {
+                self.record_local_activity(*client_order_id);
+            }
+
+            return;
+        }
+
+        let active_ids = order.pending_command_ids(None);
+        if active_ids.is_empty() {
+            return;
+        }
+
+        let remaining = self
+            .order_inflight_checks
+            .get_mut(client_order_id)
+            .map_or(0, |check| {
+                check.command_ids.retain(|id| active_ids.contains(id));
+                check.command_ids.len()
+            });
+
+        if remaining == 0 {
+            self.clear_recon_tracking(client_order_id, false);
+            self.record_local_activity(*client_order_id);
+        }
     }
 
     /// Purges closed orders from the cache that are older than the configured buffer.
@@ -4201,6 +4398,44 @@ impl ExecutionManager {
             return events;
         }
 
+        if order.has_pending_update_command() || order.has_pending_cancel_command() {
+            log::debug!(
+                "Deferring resolution for {client_order_id}: still inflight as {}",
+                order.status()
+            );
+
+            if self.submission_recovery_pending(client_order_id) {
+                return events;
+            }
+
+            // Narrow tracking reset mirroring the Python engine:
+            // zero the retry ladder and stamp the query time so the
+            // inflight checker first observes a full threshold delay
+            // and then retries from scratch. The order must stay
+            // registered in `order_inflight_checks` - the inflight checker
+            // walks that map, unlike Python which rescans cached
+            // inflight orders every cycle - and keeps its
+            // local-activity mark.
+            self.order_recon_retries.shift_remove(&client_order_id);
+
+            if let Some(check) = self.order_inflight_checks.get_mut(&client_order_id) {
+                check.retry_count = 0;
+                check.last_query_at = Some(dst::time::Instant::now());
+            }
+
+            self.order_query_recency.mark(client_order_id);
+            return events;
+        }
+
+        if !order.filled_qty().is_zero() && order.filled_qty() >= order.quantity() {
+            log::warn!(
+                "Order {client_order_id} not found at venue after {retries} retries and a targeted query with filled_qty >= quantity, marking as FILLED"
+            );
+            events.push(create_reconciliation_filled_update(&order, ts_now));
+            self.clear_recon_tracking(&client_order_id, true);
+            return events;
+        }
+
         match order.status() {
             OrderStatus::Accepted | OrderStatus::Submitted => {
                 if order.status() == OrderStatus::Submitted
@@ -4228,34 +4463,6 @@ impl ExecutionManager {
                     "Order {client_order_id} not found at venue after {retries} retries and a targeted query, marking as CANCELED"
                 );
                 events.push(create_reconciliation_canceled(&order, None, ts_now));
-            }
-            OrderStatus::PendingUpdate | OrderStatus::PendingCancel => {
-                log::debug!(
-                    "Deferring resolution for {client_order_id}: still inflight as {}",
-                    order.status()
-                );
-
-                if self.submission_recovery_pending(client_order_id) {
-                    return events;
-                }
-
-                // Narrow tracking reset mirroring the Python engine:
-                // zero the retry ladder and stamp the query time so the
-                // inflight checker first observes a full threshold delay
-                // and then retries from scratch. The order must stay
-                // registered in `order_inflight_checks` - the inflight checker
-                // walks that map, unlike Python which rescans cached
-                // inflight orders every cycle - and keeps its
-                // local-activity mark.
-                self.order_recon_retries.shift_remove(&client_order_id);
-
-                if let Some(check) = self.order_inflight_checks.get_mut(&client_order_id) {
-                    check.retry_count = 0;
-                    check.last_query_at = Some(dst::time::Instant::now());
-                }
-
-                self.order_query_recency.mark(client_order_id);
-                return events;
             }
             status => {
                 log::warn!(
@@ -5005,10 +5212,20 @@ impl ExecutionManager {
         );
         let quantity_increased = ReportReconciler::is_quantity_increase(order, report);
 
+        let order_was_initialized = order.status() == OrderStatus::Initialized;
+
         if has_missing_fills
-            && requires_authoritative_fills
-            && (order.status() == OrderStatus::Submitted || quantity_increased)
+            && (order_was_initialized
+                || (requires_authoritative_fills
+                    && (order.status() == OrderStatus::Submitted || quantity_increased)))
         {
+            if !requires_authoritative_fills {
+                log::warn!(
+                    "Accepting {} while deferring terminal reconciliation: fill reports are incomplete",
+                    order.client_order_id(),
+                );
+            }
+
             let ts_now = self.clock.borrow().timestamp_ns();
             let events = generate_reconciliation_order_pre_fill_events(order, report, ts_now);
             return Ok(events);
@@ -5024,41 +5241,38 @@ impl ExecutionManager {
         let mut events = Vec::new();
         let mut amended = None;
 
-        let mut snapshot_fill = instrument
-            .and_then(|instrument| self.fills_snapshot.infer(order, report, instrument, ts_now));
-
-        if let (Some(OrderEventAny::Filled(fill)), Some(instrument)) =
-            (&mut snapshot_fill, instrument)
-        {
-            fill.commission = resolve_inferred_fill_commission(
-                fill.last_qty,
-                Some((fill.last_px, fill.liquidity_side)),
-                instrument,
-                commission_client,
-            )?;
+        if Self::should_project_pre_fill_events(order, report, quantity_increased) {
+            events = generate_reconciliation_order_pre_fill_events(order, report, ts_now);
+            amended = Some(Self::project_order_events(order, &events)?);
         }
 
-        if snapshot_fill.is_some()
-            || (quantity_increased
-                && report.order_status == OrderStatus::Filled
-                && (order.is_pending_update() || order.is_pending_cancel()))
-            || (order.status() == OrderStatus::PendingUpdate
-                && matches!(
-                    report.order_status,
-                    OrderStatus::Accepted | OrderStatus::Triggered | OrderStatus::PartiallyFilled
-                )
-                && should_reconciliation_update(order, report))
-        {
-            events = generate_reconciliation_order_pre_fill_events(order, report, ts_now);
-            events.extend(snapshot_fill);
-            let mut working = order.clone();
-            for event in &events {
-                working
-                    .apply(event.clone())
-                    .context("failed to project reconciled order events")?;
+        let current_order = amended.as_ref().unwrap_or(order);
+
+        let snapshot_fill = match self.infer_snapshot_fill(
+            current_order,
+            report,
+            instrument,
+            commission_client,
+            ts_now,
+        ) {
+            Ok(fill) => fill,
+            Err(e) if order_was_initialized && !events.is_empty() => {
+                log::error!(
+                    "Deferring inferred fill for {}: venue commission calculation failed: {e}",
+                    order.client_order_id(),
+                );
+                return Ok(events);
+            }
+            Err(e) => return Err(e),
+        };
+
+        if let Some(fill) = snapshot_fill {
+            if amended.is_none() {
+                events = generate_reconciliation_order_pre_fill_events(order, report, ts_now);
             }
 
-            amended = Some(working);
+            events.push(fill);
+            amended = Some(Self::project_order_events(order, &events)?);
         }
 
         let order = amended.as_ref().unwrap_or(order);
@@ -5066,7 +5280,18 @@ impl ExecutionManager {
             report.order_status,
             OrderStatus::PartiallyFilled | OrderStatus::Filled
         ) {
-            resolve_incremental_fill_commission(order, report, instrument, commission_client)?
+            match resolve_incremental_fill_commission(order, report, instrument, commission_client)
+            {
+                Ok(commission) => commission,
+                Err(e) if order_was_initialized && !events.is_empty() => {
+                    log::error!(
+                        "Deferring inferred fill for {}: venue commission calculation failed: {e}",
+                        order.client_order_id(),
+                    );
+                    return Ok(events);
+                }
+                Err(e) => return Err(e),
+            }
         } else {
             None
         };
@@ -5077,13 +5302,92 @@ impl ExecutionManager {
         ) && order.status() == OrderStatus::Filled
             && report.filled_qty == order.filled_qty()
         {
-            return Ok(Vec::new());
+            return Ok(events);
         }
 
-        events.extend(reconcile_order_report_with_commission(
-            order, report, instrument, ts_now, commission,
-        ));
+        if let Some(event) =
+            reconcile_order_report_with_commission(order, report, instrument, ts_now, commission)
+        {
+            let followup = terminal_filled_reconciliation_update(order, &event, report, ts_now);
+            events.push(event);
+            events.extend(followup);
+        }
+
         Ok(events)
+    }
+
+    fn infer_snapshot_fill(
+        &self,
+        order: &OrderAny,
+        report: &OrderStatusReport,
+        instrument: Option<&InstrumentAny>,
+        commission_client: Option<&dyn ExecutionClient>,
+        ts_now: UnixNanos,
+    ) -> anyhow::Result<Option<OrderEventAny>> {
+        let Some(instrument) = instrument else {
+            return Ok(None);
+        };
+
+        let mut snapshot_fill = self.fills_snapshot.infer(order, report, instrument, ts_now);
+        if let Some(OrderEventAny::Filled(fill)) = &mut snapshot_fill {
+            fill.commission = resolve_inferred_fill_commission(
+                fill.last_qty,
+                Some((fill.last_px, fill.liquidity_side)),
+                instrument,
+                commission_client,
+            )?;
+        }
+
+        Ok(snapshot_fill)
+    }
+
+    fn project_order_events(
+        order: &OrderAny,
+        events: &[OrderEventAny],
+    ) -> anyhow::Result<OrderAny> {
+        let mut working = order.clone();
+        for event in events {
+            working
+                .apply(event.clone())
+                .context("failed to project reconciled order events")?;
+        }
+
+        Ok(working)
+    }
+
+    fn should_project_pre_fill_events(
+        order: &OrderAny,
+        report: &OrderStatusReport,
+        quantity_increased: bool,
+    ) -> bool {
+        let needs_pre_acceptance = (order.status() == OrderStatus::Initialized
+            && report_confirms_venue_acceptance(report.order_status))
+            || (order.status() == OrderStatus::Submitted
+                && report.order_status == OrderStatus::Triggered);
+
+        if needs_pre_acceptance {
+            return true;
+        }
+
+        let has_amendment_in_flight = order.has_pending_update_command()
+            || order.pending_fill_quantity_limit() > order.quantity();
+
+        let confirmed_inflight_fill_upsize = quantity_increased
+            && report.order_status == OrderStatus::Filled
+            && (has_amendment_in_flight || order.has_pending_cancel_command());
+
+        let confirmed_inflight_amendment = has_amendment_in_flight
+            && matches!(
+                report.order_status,
+                OrderStatus::Accepted
+                    | OrderStatus::Triggered
+                    | OrderStatus::PartiallyFilled
+                    | OrderStatus::Canceled
+                    | OrderStatus::Expired
+            )
+            && should_reconciliation_update(order, report);
+
+        confirmed_inflight_fill_upsize || confirmed_inflight_amendment
     }
 
     /// Reconciles an order with its associated fills atomically.
@@ -5114,7 +5418,10 @@ impl ExecutionManager {
             report.order_status,
             OrderStatus::Canceled | OrderStatus::Expired
         ) && report.ts_triggered.is_some()
-            && working.status() != OrderStatus::Triggered
+            && !matches!(
+                working.status(),
+                OrderStatus::Initialized | OrderStatus::Submitted | OrderStatus::Triggered
+            )
             && TRIGGERABLE_ORDER_TYPES.contains(&working.order_type())
         {
             let triggered = create_reconciliation_triggered(&working, report, ts_now);
@@ -5129,6 +5436,7 @@ impl ExecutionManager {
                     || report.filled_qty < working.filled_qty()
                     || report.order_status == OrderStatus::Filled
                         && report.quantity < working.quantity());
+
         if !requires_snapshot_projection {
             match self.reconcile_order_report(&working, report, instrument, commission_client) {
                 Ok(order_events) => events.extend(order_events),
@@ -5368,6 +5676,7 @@ impl ExecutionManager {
             .cache
             .borrow()
             .external_order_claim(&report.instrument_id);
+
         let (strategy_id, tags) = if let Some(claimed_strategy) = claimed_strategy {
             let order_id = report
                 .client_order_id
@@ -5428,55 +5737,16 @@ impl ExecutionManager {
             return (Vec::new(), None);
         };
 
-        let mut initialized = match OrderInitialized::new_checked(
-            self.config.trader_id,
+        let (initialized, order) = match self.create_external_order(
+            report,
             strategy_id,
-            report.instrument_id,
             client_order_id,
             order_side,
-            report.order_type,
-            report.quantity,
-            report.time_in_force,
-            report.post_only,
-            report.reduce_only,
-            false, // quote_quantity
-            true,  // reconciliation
-            UUID4::new(),
-            ts_now,
-            ts_now,
-            report.price,
-            report.activation_price,
-            report.trigger_price,
-            report.trigger_type,
-            report.limit_offset,
-            report.trailing_offset,
-            report.trailing_offset_type,
-            report.expire_time,
-            report.display_qty,
-            None, // emulation_trigger
-            None, // trigger_instrument_id
-            report.contingency_type,
-            report.order_list_id,
-            report.linked_order_ids.clone(),
-            report.parent_order_id,
-            None, // exec_algorithm_id
-            None, // exec_algorithm_params
-            None, // exec_spawn_id
             tags,
+            !fills.is_empty(),
+            ts_now,
         ) {
-            Ok(initialized) => initialized,
-            Err(e) => {
-                log::error!("Failed to create order from report: {e}");
-                return (Vec::new(), None);
-            }
-        };
-
-        initialize_external_order_price(&mut initialized, report, !fills.is_empty());
-
-        let initialized = OrderEventAny::Initialized(initialized);
-
-        let order = match OrderAny::from_events(vec![initialized.clone()]) {
-            Ok(order) => order,
+            Ok(created) => created,
             Err(e) => {
                 log::error!("Failed to create order from report: {e}");
                 return (Vec::new(), None);
@@ -5587,45 +5857,8 @@ impl ExecutionManager {
             None
         };
 
-        {
-            let mut cache = self.cache.borrow_mut();
-
-            let source_client_id = if is_synthetic {
-                None
-            } else {
-                commission_client.map(ExecutionClient::client_id)
-            };
-
-            if let Err(e) = cache.add_order(order.clone(), None, source_client_id, false) {
-                // Deterministic synthetic reconciliation IDs hash the same logical event
-                // to the same client_order_id, so a restart replay can legitimately collide
-                // with a cached order. Differentiate expected dedup from stuck state.
-                match cache.order(&client_order_id) {
-                    Some(existing) if is_synthetic && existing.is_closed() => {
-                        log::debug!(
-                            "Skipping synthetic reconciliation order {client_order_id} for {}: \
-                             replay deduped (cached status={:?})",
-                            report.instrument_id,
-                            existing.status(),
-                        );
-                    }
-                    Some(existing) if is_synthetic => {
-                        log::warn!(
-                            "Synthetic reconciliation order {client_order_id} for {} exists in \
-                             cache in non-terminal state {:?}; fill not regenerated",
-                            report.instrument_id,
-                            existing.status(),
-                        );
-                    }
-                    _ => {
-                        log::error!("Failed to add external order to cache: {e}");
-                    }
-                }
-
-                return (Vec::new(), None);
-            }
-
-            index_venue_order_id(&mut cache, client_order_id, report.venue_order_id);
+        if !self.add_external_order(&order, report, is_synthetic, commission_client) {
+            return (Vec::new(), None);
         }
 
         Self::publish_order_event(&initialized);
@@ -5662,6 +5895,7 @@ impl ExecutionManager {
             });
 
             order_events.pop_if(|event| matches!(event, OrderEventAny::Filled(_)));
+
             for (fill_event, fill_key) in prepared_fills {
                 fill_queue.push(&mut order_events, fill_event, fill_key);
             }
@@ -5697,6 +5931,63 @@ impl ExecutionManager {
         };
 
         (order_events, Some(metadata))
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn create_external_order(
+        &self,
+        report: &OrderStatusReport,
+        strategy_id: StrategyId,
+        client_order_id: ClientOrderId,
+        order_side: OrderSide,
+        tags: Option<Vec<Ustr>>,
+        has_fills: bool,
+        ts_now: UnixNanos,
+    ) -> anyhow::Result<(OrderEventAny, OrderAny)> {
+        let mut initialized = OrderInitialized::new_checked(
+            self.config.trader_id,
+            strategy_id,
+            report.instrument_id,
+            client_order_id,
+            order_side,
+            report.order_type,
+            report.quantity,
+            report.time_in_force,
+            report.post_only,
+            report.reduce_only,
+            false, // quote_quantity
+            true,  // reconciliation
+            UUID4::new(),
+            ts_now,
+            ts_now,
+            report.price,
+            report.activation_price,
+            report.trigger_price,
+            report.trigger_type,
+            report.limit_offset,
+            report.trailing_offset,
+            report.trailing_offset_type,
+            report.expire_time,
+            report.display_qty,
+            None, // emulation_trigger
+            None, // trigger_instrument_id
+            report.contingency_type,
+            report.order_list_id,
+            report.linked_order_ids.clone(),
+            report.parent_order_id,
+            None, // exec_algorithm_id
+            None, // exec_algorithm_params
+            None, // exec_spawn_id
+            tags,
+            Some(report.report_id),
+        )?;
+
+        initialize_external_order_price(&mut initialized, report, has_fills);
+
+        let initialized = OrderEventAny::Initialized(initialized);
+        let order = OrderAny::from_events(vec![initialized.clone()])?;
+
+        Ok((initialized, order))
     }
 
     fn prepare_external_order_fills(
@@ -5755,6 +6046,55 @@ impl ExecutionManager {
         }
     }
 
+    fn add_external_order(
+        &self,
+        order: &OrderAny,
+        report: &OrderStatusReport,
+        is_synthetic: bool,
+        commission_client: Option<&dyn ExecutionClient>,
+    ) -> bool {
+        let mut cache = self.cache.borrow_mut();
+        let client_order_id = order.client_order_id();
+
+        let source_client_id = if is_synthetic {
+            None
+        } else {
+            commission_client.map(ExecutionClient::client_id)
+        };
+
+        if let Err(e) = cache.add_order(order.clone(), None, source_client_id, false) {
+            // Deterministic synthetic reconciliation IDs hash the same logical event
+            // to the same client_order_id, so a restart replay can legitimately collide
+            // with a cached order. Differentiate expected dedup from stuck state.
+            match cache.order(&client_order_id) {
+                Some(existing) if is_synthetic && existing.is_closed() => {
+                    log::debug!(
+                        "Skipping synthetic reconciliation order {client_order_id} for {}: \
+                         replay deduped (cached status={:?})",
+                        report.instrument_id,
+                        existing.status(),
+                    );
+                }
+                Some(existing) if is_synthetic => {
+                    log::warn!(
+                        "Synthetic reconciliation order {client_order_id} for {} exists in \
+                         cache in non-terminal state {:?}; fill not regenerated",
+                        report.instrument_id,
+                        existing.status(),
+                    );
+                }
+                _ => {
+                    log::error!("Failed to add external order to cache: {e}");
+                }
+            }
+
+            return false;
+        }
+
+        index_venue_order_id(&mut cache, client_order_id, report.venue_order_id);
+        true
+    }
+
     fn publish_order_event(event: &OrderEventAny) {
         let topic = switchboard::get_event_order_topic(event.strategy_id());
         msgbus::publish_order_event(topic, event);
@@ -5790,58 +6130,7 @@ impl ExecutionManager {
             return adjusted;
         }
 
-        let mut instruments_to_adjust = Vec::new();
-
-        for (instrument_id, position_reports) in mass_status.position_reports() {
-            if !self.should_reconcile_position_snapshot(&instrument_id) {
-                log::debug!(
-                    "Skipping fill adjustment for {instrument_id}: outside reconciliation scope or expired option"
-                );
-                continue;
-            }
-
-            // Skip hedge mode instruments (have venue_position_id) as partial-window
-            // adjustment assumes a single net position per instrument
-            let is_hedge_mode = position_reports
-                .iter()
-                .any(|r| r.venue_position_id.is_some());
-
-            if is_hedge_mode {
-                log::debug!(
-                    "Skipping fill adjustment for {instrument_id}: hedge mode (has venue_position_id)"
-                );
-                continue;
-            }
-
-            let has_retained_position = {
-                let cache = self.cache.borrow();
-                !cache
-                    .positions_open(
-                        None,
-                        Some(&instrument_id),
-                        None,
-                        Some(&mass_status.account_id),
-                        None,
-                    )
-                    .is_empty()
-            };
-
-            if has_retained_position {
-                log::debug!(
-                    "Skipping fill adjustment for {instrument_id}: retained open position in cache"
-                );
-                continue;
-            }
-
-            if let Some(instrument) = self.get_instrument(&instrument_id) {
-                instruments_to_adjust.push(instrument);
-            } else {
-                log::debug!(
-                    "Skipping fill adjustment for {instrument_id}: instrument not found in cache"
-                );
-            }
-        }
-
+        let instruments_to_adjust = self.fill_adjustment_instruments(mass_status);
         if instruments_to_adjust.is_empty() {
             return adjusted;
         }
@@ -5854,6 +6143,7 @@ impl ExecutionManager {
 
         for instrument in &instruments_to_adjust {
             let instrument_id = instrument.id();
+
             let result = if self.config.generate_missing_orders {
                 process_mass_status_for_reconciliation(mass_status, instrument, None)
             } else {
@@ -5899,6 +6189,62 @@ impl ExecutionManager {
         );
 
         adjusted
+    }
+
+    fn fill_adjustment_instruments(&self, mass_status: &ExecutionMassStatus) -> Vec<InstrumentAny> {
+        let mut instruments = Vec::new();
+
+        for (instrument_id, position_reports) in mass_status.position_reports() {
+            if !self.should_reconcile_position_snapshot(&instrument_id) {
+                log::debug!(
+                    "Skipping fill adjustment for {instrument_id}: outside reconciliation scope or expired option"
+                );
+                continue;
+            }
+
+            // Skip hedge mode instruments (have venue_position_id) as partial-window
+            // adjustment assumes a single net position per instrument
+            let is_hedge_mode = position_reports
+                .iter()
+                .any(|r| r.venue_position_id.is_some());
+
+            if is_hedge_mode {
+                log::debug!(
+                    "Skipping fill adjustment for {instrument_id}: hedge mode (has venue_position_id)"
+                );
+                continue;
+            }
+
+            let has_retained_position = {
+                let cache = self.cache.borrow();
+                !cache
+                    .positions_open(
+                        None,
+                        Some(&instrument_id),
+                        None,
+                        Some(&mass_status.account_id),
+                        None,
+                    )
+                    .is_empty()
+            };
+
+            if has_retained_position {
+                log::debug!(
+                    "Skipping fill adjustment for {instrument_id}: retained open position in cache"
+                );
+                continue;
+            }
+
+            if let Some(instrument) = self.get_instrument(&instrument_id) {
+                instruments.push(instrument);
+            } else {
+                log::debug!(
+                    "Skipping fill adjustment for {instrument_id}: instrument not found in cache"
+                );
+            }
+        }
+
+        instruments
     }
 
     fn defer_pending_cancel_history(
@@ -6060,6 +6406,7 @@ impl ExecutionManager {
             fill.venue_position_id,
             Some(fill.commission),
             None,
+            None,
         );
 
         Some((event, fill_key))
@@ -6070,6 +6417,26 @@ struct TargetedOrderCandidate {
     order: OrderAny,
     responsible_clients: IndexSet<ClientId>,
     report: Option<OrderStatusReport>,
+}
+
+fn report_leaves_command_pending(order: &OrderAny, report: &OrderStatusReport) -> bool {
+    let has_pending_update = order.has_pending_update_command();
+    let has_pending_command = has_pending_update || order.has_pending_cancel_command();
+    match report.order_status {
+        OrderStatus::Accepted => has_pending_command,
+        OrderStatus::Triggered if TRIGGERABLE_ORDER_TYPES.contains(&order.order_type()) => {
+            has_pending_command
+        }
+        OrderStatus::Triggered | OrderStatus::PartiallyFilled => has_pending_update,
+        status if status.is_closed() => {
+            has_pending_command
+                && (report.filled_qty > order.filled_qty()
+                    || order
+                        .venue_order_id()
+                        .is_some_and(|id| id != report.venue_order_id))
+        }
+        _ => false,
+    }
 }
 
 fn is_retryable_position_correction(
@@ -6185,6 +6552,14 @@ fn inverse_accumulation_has_opposing_legs<'a>(
                     != cached_signed_qty.is_sign_negative()
             })
     })
+}
+
+fn index_report_venue_order_id(cache: &mut Cache, order: &OrderAny, report: &OrderStatusReport) {
+    if order.status() != OrderStatus::Initialized
+        || report_confirms_venue_acceptance(report.order_status)
+    {
+        index_venue_order_id(cache, order.client_order_id(), report.venue_order_id);
+    }
 }
 
 fn index_venue_order_id(
@@ -6371,6 +6746,7 @@ fn position_fill_client_order_id(
     report: &FillReport,
 ) -> anyhow::Result<Option<ClientOrderId>> {
     let venue_owner = cache.client_order_id(&report.venue_order_id).copied();
+
     if report.client_order_id.is_some_and(|id| {
         id.as_str() == report.venue_order_id.as_str()
             && venue_owner.is_some_and(|owner| owner != id)
@@ -6414,6 +6790,7 @@ fn position_fill_report_totals<'a>(
         Quantity::zero(report.last_qty.precision),
         Money::zero(report.commission.currency),
     );
+
     let mut fills = replay.filter_map(|event| match event {
         PositionReplayEvent::Filled(fill)
             if fill.position_id == Some(position.id)
@@ -6425,6 +6802,7 @@ fn position_fill_report_totals<'a>(
         }
         _ => None,
     });
+
     let Some(source) = fills.next() else {
         return Some(zero);
     };
@@ -6449,7 +6827,6 @@ fn position_fill_report_totals<'a>(
         }
 
         let fee = fill.commission?;
-
         if fee.currency != commission.currency || fill.liquidity_side != source.liquidity_side {
             return None;
         }
@@ -6508,6 +6885,7 @@ fn corrected_fill_report_totals<'a>(
 
     let order = cache.order_ref(&source.client_order_id)?;
     let mut events = order.events_ref().iter();
+
     let original = events.find_map(|event| match event {
         OrderEventAny::Filled(fill) if fill.trade_id == source.trade_id => Some(fill),
         _ => None,
@@ -6526,6 +6904,7 @@ fn corrected_fill_report_totals<'a>(
         let fee = correction
             .commission_voided
             .unwrap_or(Money::zero(commission.currency));
+
         if fee.currency != commission.currency {
             return None;
         }
@@ -6620,8 +6999,8 @@ pub(crate) mod tests {
         accounts::AccountAny,
         data::InstrumentClose,
         enums::{
-            AccountType, InstrumentCloseType, LiquiditySide, OmsType, OrderType, PositionSide,
-            TimeInForce,
+            AccountType, ContingencyType, InstrumentCloseType, LiquiditySide, OmsType, OrderType,
+            PositionSide, TimeInForce,
         },
         events::order::{
             OrderEventType,
@@ -7144,6 +7523,7 @@ pub(crate) mod tests {
         .unwrap();
         let (mut report, mut fill) = external_report_with_partial_fill(&instrument);
         report.order_status = status;
+
         if status != OrderStatus::Filled {
             report.quantity = Quantity::from("20.0");
         }
@@ -7388,6 +7768,82 @@ pub(crate) mod tests {
         let inferred = inferred_fills(&events);
         assert_eq!(inferred.len(), 1);
         assert_eq!(inferred[0].commission, None);
+    }
+
+    #[rstest]
+    fn test_handle_external_order_indexes_venue_order_id() {
+        let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        cache
+            .borrow_mut()
+            .add_instrument(instrument.clone())
+            .expect("instrument is cacheable");
+        let manager =
+            ExecutionManager::new(clock, cache.clone(), ExecutionManagerConfig::default())
+                .expect("valid config");
+        let (report, _) = external_report_with_partial_fill(&instrument);
+        let client = CommissionStubClient::new(CommissionOutcome::NoOverride);
+
+        manager.handle_external_order(
+            &report,
+            AccountId::from("STUB-001"),
+            &instrument,
+            &[],
+            false,
+            None,
+            Some(&client),
+        );
+
+        assert_eq!(
+            cache.borrow().client_order_id(&report.venue_order_id),
+            Some(&ClientOrderId::from(report.venue_order_id.as_str()))
+        );
+    }
+
+    #[rstest]
+    #[case::contingency_without_linked_orders(true)]
+    #[case::limit_without_price(false)]
+    fn test_handle_external_order_skips_report_when_order_creation_fails(
+        #[case] invalid_contingency: bool,
+    ) {
+        let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        cache
+            .borrow_mut()
+            .add_instrument(instrument.clone())
+            .expect("instrument is cacheable");
+        let manager =
+            ExecutionManager::new(clock, cache.clone(), ExecutionManagerConfig::default())
+                .expect("valid config");
+        let (mut report, _) = external_report_with_partial_fill(&instrument);
+        if invalid_contingency {
+            report.contingency_type = Some(ContingencyType::Oco);
+        } else {
+            report.price = None;
+        }
+
+        let client = CommissionStubClient::new(CommissionOutcome::NoOverride);
+
+        let (events, metadata) = manager.handle_external_order(
+            &report,
+            AccountId::from("STUB-001"),
+            &instrument,
+            &[],
+            false,
+            None,
+            Some(&client),
+        );
+
+        assert!(events.is_empty());
+        assert!(metadata.is_none());
+        assert!(
+            cache
+                .borrow()
+                .order(&ClientOrderId::from(report.venue_order_id.as_str()))
+                .is_none()
+        );
     }
 
     #[rstest]
@@ -7911,6 +8367,7 @@ pub(crate) mod tests {
                 None,
                 None,
                 None,
+                None,
             ),
             filtered_orders: vec![order],
             client_coverage: IndexMap::from([(
@@ -7984,6 +8441,7 @@ pub(crate) mod tests {
                 None,
                 None,
                 None,
+                None,
             ),
             filtered_orders: vec![order],
             client_coverage: IndexMap::from([(
@@ -8052,6 +8510,7 @@ pub(crate) mod tests {
                 false,
                 None,
                 Some(start),
+                None,
                 None,
                 None,
                 None,
@@ -8136,6 +8595,7 @@ pub(crate) mod tests {
                 None,
                 None,
                 None,
+                None,
             ),
             filtered_orders: vec![order],
             client_coverage: IndexMap::from([(
@@ -8211,6 +8671,7 @@ pub(crate) mod tests {
                 false,
                 None,
                 Some(cutoff),
+                None,
                 None,
                 None,
                 None,
@@ -8496,6 +8957,7 @@ pub(crate) mod tests {
         let client_order_id = order.client_order_id();
         let account_id = AccountId::from("TEST-001");
         let submitted = TestOrderEventStubs::submitted(&order, account_id);
+
         if previously_registered {
             manager.register_submission(order.init_event(), None);
         }
@@ -8557,6 +9019,7 @@ pub(crate) mod tests {
         let second = UUID4::new();
         manager.register_inflight(client_order_id, first);
         manager.register_inflight(client_order_id, second);
+
         let (resolved, remaining) = if reverse {
             (second, first)
         } else {
@@ -9721,6 +10184,120 @@ pub(crate) mod tests {
     }
 
     #[rstest]
+    fn test_startup_ignores_expired_option_snapshot_without_cached_position(
+        mut crypto_option_btc_deribit: CryptoOption,
+    ) {
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        let mut manager = ExecutionManager::new(
+            clock.clone(),
+            cache.clone(),
+            ExecutionManagerConfig::default(),
+        )
+        .unwrap();
+
+        let snapshot_time = UnixNanos::from(99);
+        let expiry = UnixNanos::from(100);
+        crypto_option_btc_deribit.expiration_ns = expiry;
+        let instrument = InstrumentAny::CryptoOption(crypto_option_btc_deribit);
+        let instrument_id = instrument.id();
+        let account_id = AccountId::from("DERIBIT-001");
+        let venue_order_id = VenueOrderId::from("V-OPTION-1");
+        let trade_id = TradeId::from("T-OPTION-1");
+        cache.borrow_mut().add_instrument(instrument).unwrap();
+
+        let mut status = ExecutionMassStatus::new(
+            ClientId::from("DERIBIT"),
+            account_id,
+            instrument_id.venue,
+            snapshot_time,
+            None,
+        );
+
+        let order_report = OrderStatusReport::new(
+            account_id,
+            instrument_id,
+            None,
+            venue_order_id,
+            OrderSide::Buy.into(),
+            OrderType::Limit,
+            TimeInForce::Gtc,
+            OrderStatus::Filled,
+            Quantity::from("0.1"),
+            Quantity::from("0.1"),
+            snapshot_time,
+            snapshot_time,
+            snapshot_time,
+            None,
+        )
+        .with_price(Price::from("0.020"))
+        .with_avg_px(dec!(0.02));
+
+        let fill_report = FillReport::new(
+            account_id,
+            instrument_id,
+            venue_order_id,
+            trade_id,
+            OrderSide::Buy,
+            Quantity::from("0.1"),
+            Price::from("0.020"),
+            Money::from("0.0001 BTC"),
+            LiquiditySide::Taker,
+            None,
+            None,
+            snapshot_time,
+            snapshot_time,
+            None,
+        );
+
+        // The reported fill explains only part of the snapshot
+        let snapshot = PositionStatusReport::new(
+            account_id,
+            instrument_id,
+            PositionSide::Long,
+            Quantity::from("0.4"),
+            snapshot_time,
+            snapshot_time,
+            None,
+            None,
+            Some(dec!(0.02)),
+        );
+
+        status.add_order_reports(vec![order_report]);
+        status.add_fill_reports(vec![fill_report]);
+        status.add_position_reports(vec![snapshot]);
+
+        clock.borrow_mut().advance_time(expiry, true);
+        let engine = RefCell::new(ExecutionEngine::new(clock, cache, None));
+
+        let client = StubExecutionClient::new(
+            status.client_id,
+            account_id,
+            instrument_id.venue,
+            OmsType::Netting,
+            None,
+        );
+
+        engine
+            .borrow_mut()
+            .register_client(Box::new(client))
+            .unwrap();
+
+        let result = manager.reconcile_execution_mass_status(&status, &engine);
+
+        let fills: Vec<_> = result
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                OrderEventAny::Filled(fill) => Some((fill.trade_id, fill.last_qty)),
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(fills, vec![(trade_id, Quantity::from("0.1"))]);
+    }
+
+    #[rstest]
     #[case::before_expiry("HYPERLIQUID", 101, true)]
     #[case::at_expiry("HYPERLIQUID", 100, false)]
     #[case::unknown_expiry("HYPERLIQUID", 0, false)]
@@ -10174,8 +10751,12 @@ pub(crate) mod tests {
         use nautilus_model::{
             accounts::stubs::margin_account,
             events::{
-                OrderFillVoided, account::stubs::margin_account_state,
-                order::spec::OrderFillVoidedSpec,
+                OrderFillVoided,
+                account::stubs::margin_account_state,
+                order::spec::{
+                    OrderCancelRejectedSpec, OrderFillVoidedSpec, OrderFilledSpec,
+                    OrderModifyRejectedSpec, OrderPendingCancelSpec, OrderUpdatedSpec,
+                },
             },
         };
 
@@ -10256,6 +10837,7 @@ pub(crate) mod tests {
             }
 
             let trade_id = report.trade_id;
+
             if missing {
                 report.trade_id = TradeId::from("T-MISSING");
             }
@@ -10343,6 +10925,7 @@ pub(crate) mod tests {
 
                 fragment.last_qty = Quantity::from("3.000");
                 fragment.commission = Some(Money::from("0.29 USDT"));
+
                 if conflicting_liquidity {
                     fragment.liquidity_side = LiquiditySide::Maker;
                 }
@@ -10611,6 +11194,7 @@ pub(crate) mod tests {
 
             let original_after =
                 manager.position_fill_reports_contained_prefix(&[report.clone(), report.clone()]);
+
             if change == "missing_source" {
                 report.venue_position_id = None;
                 report.last_qty = Quantity::from("1.000");
@@ -10703,6 +11287,7 @@ pub(crate) mod tests {
             let mut closing = original.clone();
             closing.last_qty = Quantity::from("2.000");
             closing.commission = Money::from("0.50 USDT");
+
             let opening = {
                 let mut cache = cache.borrow_mut();
                 let mut position = cache.position_mut(&destination_id).unwrap();
@@ -10967,9 +11552,11 @@ pub(crate) mod tests {
             {
                 let mut cache = cache.borrow_mut();
                 let mut position = cache.position_mut(&position_id).unwrap();
+
                 let PositionReplayEvent::Filled(source) = &mut position.replay_events[0] else {
                     unreachable!()
                 };
+
                 source.event_id = UUID4::new();
             }
 
@@ -11004,6 +11591,7 @@ pub(crate) mod tests {
 
             let mut next = fill.clone();
             next.event_id = UUID4::new();
+
             if !stale_quantity {
                 next.last_qty = reduced.last_qty;
                 next.last_px = Price::from("3102.00");
@@ -11098,7 +11686,6 @@ pub(crate) mod tests {
                 let mut cache = cache.borrow_mut();
                 let mut position = cache.position_mut(&position_id).unwrap();
                 let mut fill = position.events[0].clone();
-
                 for version in [&intermediate, &report] {
                     fill.event_id = UUID4::new();
                     fill.last_px = version.last_px;
@@ -11115,11 +11702,13 @@ pub(crate) mod tests {
             let mut unknown = intermediate.clone();
             unknown.last_px = Price::from("3102.00");
             let mut wrong_liquidity = intermediate.clone();
+
             wrong_liquidity.liquidity_side = if liquidity == LiquiditySide::Maker {
                 LiquiditySide::Taker
             } else {
                 LiquiditySide::Maker
             };
+
             assert!(manager.position_contains_fill_report(&report));
             assert!(manager.position_contains_fill_report(&intermediate));
             assert!(!manager.position_contains_fill_report(&unknown));
@@ -11469,6 +12058,1226 @@ pub(crate) mod tests {
                 Some(&ReportClientCoverage::Unavailable(IndexSet::from([
                     client_id
                 ])))
+            );
+        }
+
+        fn pending_update_for(order: &OrderAny, command_id: UUID4, qty: &str) -> OrderEventAny {
+            OrderEventAny::PendingUpdate(
+                OrderPendingUpdateSpec::builder()
+                    .trader_id(order.trader_id())
+                    .strategy_id(order.strategy_id())
+                    .instrument_id(order.instrument_id())
+                    .client_order_id(order.client_order_id())
+                    .account_id(order.account_id().unwrap())
+                    .venue_order_id(order.venue_order_id().unwrap())
+                    .causation_id(command_id)
+                    .quantity(Quantity::from(qty))
+                    .build(),
+            )
+        }
+
+        fn uncorrelated_update_for(order: &OrderAny, qty: &str) -> OrderEventAny {
+            OrderEventAny::Updated(
+                OrderUpdatedSpec::builder()
+                    .trader_id(order.trader_id())
+                    .strategy_id(order.strategy_id())
+                    .instrument_id(order.instrument_id())
+                    .client_order_id(order.client_order_id())
+                    .quantity(Quantity::from(qty))
+                    .build(),
+            )
+        }
+
+        #[rstest]
+        fn test_amendment_fill_live_reconcile_order_report_closes_inferred_terminal_fill() {
+            let (manager, _cache, mut order, mut report, instrument) = cached_commission_fixtures();
+            let account_id = order.account_id().unwrap();
+
+            let fill = TestOrderEventStubs::filled(
+                &order,
+                &instrument,
+                Some(TradeId::from("T-LIVE-PARTIAL")),
+                None,
+                Some(Price::from("100.0")),
+                Some(Quantity::from("4.0")),
+                Some(LiquiditySide::Maker),
+                None,
+                None,
+                Some(account_id),
+            );
+            order.apply(fill).unwrap();
+            order
+                .apply(pending_update_for(&order, UUID4::new(), "20.0"))
+                .unwrap();
+
+            report.order_status = OrderStatus::Filled;
+            report.quantity = Quantity::from("10.0");
+            report.filled_qty = Quantity::from("10.0");
+
+            let client = CommissionStubClient::new(CommissionOutcome::NoOverride);
+            let events = manager
+                .reconcile_order_report(&order, &report, Some(&instrument), Some(&client))
+                .unwrap();
+
+            let [OrderEventAny::Filled(fill), OrderEventAny::Updated(updated)] = events.as_slice()
+            else {
+                panic!("expected inferred fill followed by closing update, was {events:?}");
+            };
+
+            assert_eq!(fill.last_qty, Quantity::from("6.0"));
+            assert_eq!(updated.quantity, Quantity::from("10.0"));
+            assert!(updated.reconciliation);
+
+            for event in events {
+                order.apply(event).unwrap();
+            }
+
+            assert_eq!(order.status(), OrderStatus::Filled);
+            assert_eq!(order.quantity(), Quantity::from("10.0"));
+            assert_eq!(order.filled_qty(), Quantity::from("10.0"));
+            assert_eq!(order.leaves_qty(), Quantity::from("0.0"));
+        }
+
+        #[rstest]
+        fn test_amendment_live_observe_uncorrelated_update_keeps_remaining_command_tracked() {
+            let (mut manager, cache, order, _report, _instrument) = cached_commission_fixtures();
+            let client_order_id = order.client_order_id();
+            let cmd1 = UUID4::new();
+            let cmd2 = UUID4::new();
+            for (cmd_id, qty) in [(cmd1, "15.0"), (cmd2, "20.0")] {
+                cache
+                    .borrow_mut()
+                    .update_order(&pending_update_for(&order, cmd_id, qty))
+                    .unwrap();
+                manager.register_inflight(client_order_id, cmd_id);
+            }
+
+            manager.observe_order_event(&uncorrelated_update_for(&order, "15.0"));
+            assert_eq!(
+                &manager.order_inflight_checks[&client_order_id].command_ids,
+                &vec![cmd2]
+            );
+
+            // Venue-side reduction at or below confirmed quantity must not drop active upsize tracking
+            manager.observe_order_event(&uncorrelated_update_for(&order, "8.0"));
+            assert_eq!(
+                &manager.order_inflight_checks[&client_order_id].command_ids,
+                &vec![cmd2]
+            );
+
+            manager.observe_order_event(&uncorrelated_update_for(&order, "20.0"));
+            assert!(!manager.order_inflight_checks.contains_key(&client_order_id));
+        }
+
+        #[rstest]
+        fn test_amendment_live_timeout_is_fixpoint_and_missing_order_closes_as_filled() {
+            let (mut manager, cache, order, _report, _instrument) = cached_commission_fixtures();
+            manager.config.submission_recovery_policy = SubmissionRecoveryPolicy::RetainUnresolved;
+            let client_order_id = order.client_order_id();
+            let account_id = order.account_id().unwrap();
+            let venue_order_id = order.venue_order_id().unwrap();
+
+            cache
+                .borrow_mut()
+                .update_order(&pending_update_for(&order, UUID4::new(), "20.0"))
+                .unwrap();
+
+            let fill = OrderEventAny::Filled(
+                OrderFilledSpec::builder()
+                    .trader_id(order.trader_id())
+                    .strategy_id(order.strategy_id())
+                    .instrument_id(order.instrument_id())
+                    .client_order_id(client_order_id)
+                    .venue_order_id(venue_order_id)
+                    .account_id(account_id)
+                    .trade_id(TradeId::from("T-FIXPOINT-1"))
+                    .order_side(order.order_side())
+                    .order_type(order.order_type())
+                    .last_qty(Quantity::from("10.0"))
+                    .last_px(Price::from("100.00"))
+                    .currency(Currency::USD())
+                    .build(),
+            );
+            cache.borrow_mut().update_order(&fill).unwrap();
+
+            let ts_now = UnixNanos::from(5_000);
+            let cached = cache.borrow().order_owned(&client_order_id).unwrap();
+            let timeout_events = manager.resolve_inflight_timeout(&cached, ts_now);
+
+            let [OrderEventAny::ModifyRejected(rejected)] = timeout_events.as_slice() else {
+                panic!("expected ModifyRejected on timeout, was {timeout_events:?}");
+            };
+
+            assert!(rejected.reconciliation);
+            assert_eq!(rejected.reason.as_str(), INFLIGHT_TIMEOUT_REASON);
+
+            cache.borrow_mut().update_order(&timeout_events[0]).unwrap();
+
+            let after_timeout = cache.borrow().order_owned(&client_order_id).unwrap();
+            assert_eq!(after_timeout.status(), OrderStatus::PartiallyFilled);
+            assert!(!after_timeout.has_pending_update_command());
+            assert_eq!(
+                after_timeout.pending_fill_quantity_limit(),
+                Quantity::from("20.0")
+            );
+
+            // Second timeout must be a no-op under both RetainUnresolved and ResolveLocally
+            assert!(
+                manager
+                    .resolve_inflight_timeout(&after_timeout, ts_now)
+                    .is_empty()
+            );
+            manager.config.submission_recovery_policy = SubmissionRecoveryPolicy::ResolveLocally;
+            assert!(
+                manager
+                    .resolve_inflight_timeout(&after_timeout, ts_now)
+                    .is_empty()
+            );
+
+            // Missing-order exhaustion closes the 100%-filled order as Filled, not Canceled
+            let missing_events = manager.resolve_missing_order(client_order_id);
+
+            let [OrderEventAny::Updated(updated)] = missing_events.as_slice() else {
+                panic!("expected terminal OrderUpdated, was {missing_events:?}");
+            };
+
+            assert!(updated.reconciliation);
+            assert_eq!(updated.quantity, Quantity::from("10.0"));
+
+            cache.borrow_mut().update_order(&missing_events[0]).unwrap();
+
+            let closed = cache.borrow().order_owned(&client_order_id).unwrap();
+            assert_eq!(closed.status(), OrderStatus::Filled);
+            assert_eq!(closed.quantity(), Quantity::from("10.0"));
+            assert_eq!(closed.filled_qty(), Quantity::from("10.0"));
+            assert_eq!(closed.leaves_qty(), Quantity::from("0.0"));
+        }
+
+        #[rstest]
+        #[case::resolve_locally_timeout(true)]
+        #[case::missing_order_exhaustion(false)]
+        fn test_amendment_live_overfilled_upsize_close_preserves_confirmed_quantity(
+            #[case] resolve_locally_timeout: bool,
+        ) {
+            let (mut manager, cache, order, _report, _instrument) = cached_commission_fixtures();
+            let client_order_id = order.client_order_id();
+            let account_id = order.account_id().unwrap();
+            let venue_order_id = order.venue_order_id().unwrap();
+
+            cache
+                .borrow_mut()
+                .update_order(&pending_update_for(&order, UUID4::new(), "20.0"))
+                .unwrap();
+
+            let fill = OrderEventAny::Filled(
+                OrderFilledSpec::builder()
+                    .trader_id(order.trader_id())
+                    .strategy_id(order.strategy_id())
+                    .instrument_id(order.instrument_id())
+                    .client_order_id(client_order_id)
+                    .venue_order_id(venue_order_id)
+                    .account_id(account_id)
+                    .trade_id(TradeId::from("T-OVERFILL-CLOSE-1"))
+                    .order_side(order.order_side())
+                    .order_type(order.order_type())
+                    .last_qty(Quantity::from("12.0"))
+                    .last_px(Price::from("100.00"))
+                    .currency(Currency::USD())
+                    .build(),
+            );
+            cache.borrow_mut().update_order(&fill).unwrap();
+
+            let ts_now = UnixNanos::from(6_000);
+
+            let events = if resolve_locally_timeout {
+                manager.config.submission_recovery_policy =
+                    SubmissionRecoveryPolicy::ResolveLocally;
+                let cached = cache.borrow().order_owned(&client_order_id).unwrap();
+                manager.resolve_inflight_timeout(&cached, ts_now)
+            } else {
+                manager.config.submission_recovery_policy =
+                    SubmissionRecoveryPolicy::RetainUnresolved;
+                let cached = cache.borrow().order_owned(&client_order_id).unwrap();
+                let timeout = manager.resolve_inflight_timeout(&cached, ts_now);
+                cache.borrow_mut().update_order(&timeout[0]).unwrap();
+                manager.resolve_missing_order(client_order_id)
+            };
+
+            let [OrderEventAny::Updated(updated)] = events.as_slice() else {
+                panic!("expected terminal OrderUpdated, was {events:?}");
+            };
+
+            assert!(updated.reconciliation);
+            assert_eq!(updated.quantity, Quantity::from("10.0"));
+
+            cache.borrow_mut().update_order(&events[0]).unwrap();
+
+            let closed = cache.borrow().order_owned(&client_order_id).unwrap();
+            assert_eq!(closed.status(), OrderStatus::Filled);
+            assert_eq!(closed.quantity(), Quantity::from("10.0"));
+            assert_eq!(closed.filled_qty(), Quantity::from("12.0"));
+            assert_eq!(closed.overfill_qty(), Quantity::from("2.0"));
+            assert_eq!(closed.leaves_qty(), Quantity::from("0.0"));
+        }
+
+        #[rstest]
+        fn test_amendment_live_reconcile_partially_filled_report_updates_timed_out_upsize() {
+            let (mut manager, cache, order, mut report, instrument) = cached_commission_fixtures();
+            manager.config.submission_recovery_policy = SubmissionRecoveryPolicy::RetainUnresolved;
+            let client_order_id = order.client_order_id();
+            let account_id = order.account_id().unwrap();
+            let venue_order_id = order.venue_order_id().unwrap();
+
+            cache
+                .borrow_mut()
+                .update_order(&pending_update_for(&order, UUID4::new(), "20.0"))
+                .unwrap();
+
+            let fill = OrderEventAny::Filled(
+                OrderFilledSpec::builder()
+                    .trader_id(order.trader_id())
+                    .strategy_id(order.strategy_id())
+                    .instrument_id(order.instrument_id())
+                    .client_order_id(client_order_id)
+                    .venue_order_id(venue_order_id)
+                    .account_id(account_id)
+                    .trade_id(TradeId::from("T-TIMED-OUT-PARTIAL-1"))
+                    .order_side(order.order_side())
+                    .order_type(order.order_type())
+                    .last_qty(Quantity::from("10.0"))
+                    .last_px(Price::from("100.00"))
+                    .currency(Currency::USD())
+                    .build(),
+            );
+            cache.borrow_mut().update_order(&fill).unwrap();
+
+            let cached = cache.borrow().order_owned(&client_order_id).unwrap();
+            let timeout = manager.resolve_inflight_timeout(&cached, UnixNanos::from(7_000));
+            cache.borrow_mut().update_order(&timeout[0]).unwrap();
+
+            let timed_out = cache.borrow().order_owned(&client_order_id).unwrap();
+            assert!(!timed_out.has_pending_update_command());
+            assert_eq!(timed_out.status(), OrderStatus::PartiallyFilled);
+
+            report.order_status = OrderStatus::PartiallyFilled;
+            report.quantity = Quantity::from("20.0");
+            report.filled_qty = Quantity::from("12.0");
+
+            let client = CommissionStubClient::new(CommissionOutcome::NoOverride);
+            let events = manager
+                .reconcile_order_report(&timed_out, &report, Some(&instrument), Some(&client))
+                .unwrap();
+
+            let [
+                OrderEventAny::Updated(updated),
+                OrderEventAny::Filled(inferred),
+            ] = events.as_slice()
+            else {
+                panic!("expected pre-fill OrderUpdated followed by inferred fill, was {events:?}");
+            };
+
+            assert_eq!(updated.quantity, Quantity::from("20.0"));
+            assert_eq!(inferred.last_qty, Quantity::from("2.0"));
+
+            for event in events {
+                cache.borrow_mut().update_order(&event).unwrap();
+            }
+
+            let reconciled = cache.borrow().order_owned(&client_order_id).unwrap();
+            assert_eq!(reconciled.status(), OrderStatus::PartiallyFilled);
+            assert_eq!(reconciled.quantity(), Quantity::from("20.0"));
+            assert_eq!(reconciled.filled_qty(), Quantity::from("12.0"));
+            assert_eq!(reconciled.overfill_qty(), Quantity::from("0.0"));
+            assert_eq!(reconciled.leaves_qty(), Quantity::from("8.0"));
+        }
+
+        #[rstest]
+        fn test_amendment_live_observe_uncorrelated_update_syncs_price_only_coalesced_and_duplicate()
+         {
+            let (mut manager, cache, order, _report, _instrument) = cached_commission_fixtures();
+            let client_order_id = order.client_order_id();
+            let account_id = order.account_id().unwrap();
+            let venue_order_id = order.venue_order_id().unwrap();
+
+            // 1. Price-only modify followed by upsize: update at old qty pops only price-only cmd
+            let cmd_price = UUID4::new();
+            let cmd_upsize = UUID4::new();
+            let price_pending = OrderEventAny::PendingUpdate(
+                OrderPendingUpdateSpec::builder()
+                    .trader_id(order.trader_id())
+                    .strategy_id(order.strategy_id())
+                    .instrument_id(order.instrument_id())
+                    .client_order_id(client_order_id)
+                    .account_id(account_id)
+                    .venue_order_id(venue_order_id)
+                    .causation_id(cmd_price)
+                    .build(),
+            );
+            cache.borrow_mut().update_order(&price_pending).unwrap();
+            manager.register_inflight(client_order_id, cmd_price);
+
+            cache
+                .borrow_mut()
+                .update_order(&pending_update_for(&order, cmd_upsize, "20.0"))
+                .unwrap();
+            manager.register_inflight(client_order_id, cmd_upsize);
+
+            let price_ack = uncorrelated_update_for(&order, "10.0");
+            manager.observe_order_event(&price_ack);
+            assert_eq!(
+                &manager.order_inflight_checks[&client_order_id].command_ids,
+                &vec![cmd_upsize]
+            );
+            cache.borrow_mut().update_order(&price_ack).unwrap();
+
+            let upsize_ack = uncorrelated_update_for(&order, "20.0");
+            manager.observe_order_event(&upsize_ack);
+            assert!(!manager.order_inflight_checks.contains_key(&client_order_id));
+            cache.borrow_mut().update_order(&upsize_ack).unwrap();
+
+            // 2. Coalesced downsize resolves both earlier and matched commands in one update
+            let cmd_down_1 = UUID4::new();
+            let cmd_down_2 = UUID4::new();
+            cache
+                .borrow_mut()
+                .update_order(&pending_update_for(&order, cmd_down_1, "15.0"))
+                .unwrap();
+            manager.register_inflight(client_order_id, cmd_down_1);
+            cache
+                .borrow_mut()
+                .update_order(&pending_update_for(&order, cmd_down_2, "8.0"))
+                .unwrap();
+            manager.register_inflight(client_order_id, cmd_down_2);
+
+            let down_ack = uncorrelated_update_for(&order, "8.0");
+            manager.observe_order_event(&down_ack);
+            assert!(!manager.order_inflight_checks.contains_key(&client_order_id));
+            cache.borrow_mut().update_order(&down_ack).unwrap();
+
+            // 3. Duplicate uncorrelated update at 8.0 must not clear a newly pending downsize to 6.0
+            let cmd_down_3 = UUID4::new();
+            cache
+                .borrow_mut()
+                .update_order(&pending_update_for(&order, cmd_down_3, "6.0"))
+                .unwrap();
+            manager.register_inflight(client_order_id, cmd_down_3);
+
+            manager.observe_order_event(&uncorrelated_update_for(&order, "8.0"));
+            assert_eq!(
+                &manager.order_inflight_checks[&client_order_id].command_ids,
+                &vec![cmd_down_3]
+            );
+        }
+
+        #[rstest]
+        fn test_amendment_live_observe_working_report_confirming_pending_update_clears_tracking() {
+            let (mut manager, cache, order, mut report, _instrument) = cached_commission_fixtures();
+            let client_order_id = order.client_order_id();
+            let cmd_id = UUID4::new();
+
+            cache
+                .borrow_mut()
+                .update_order(&pending_update_for(&order, cmd_id, "20.0"))
+                .unwrap();
+            manager.register_inflight(client_order_id, cmd_id);
+
+            // Unchanged PartiallyFilled report keeps pending update tracked
+            report.order_status = OrderStatus::PartiallyFilled;
+            report.quantity = Quantity::from("10.0");
+            report.filled_qty = Quantity::from("4.0");
+            manager.observe_execution_report(&ExecutionReport::Order(Box::new(report.clone())));
+            assert_eq!(
+                &manager.order_inflight_checks[&client_order_id].command_ids,
+                &vec![cmd_id]
+            );
+
+            // PartiallyFilled report confirming the upsize clears tracking
+            report.quantity = Quantity::from("20.0");
+            manager.observe_execution_report(&ExecutionReport::Order(Box::new(report)));
+            assert!(!manager.order_inflight_checks.contains_key(&client_order_id));
+        }
+
+        #[rstest]
+        fn test_amendment_live_observe_uncorrelated_modify_rejected_keeps_later_upsize_tracked() {
+            let (mut manager, cache, order, _report, _instrument) = cached_commission_fixtures();
+            let client_order_id = order.client_order_id();
+            let account_id = order.account_id().unwrap();
+            let venue_order_id = order.venue_order_id().unwrap();
+
+            let cmd_price = UUID4::new();
+            let cmd_upsize = UUID4::new();
+            let price_pending = OrderEventAny::PendingUpdate(
+                OrderPendingUpdateSpec::builder()
+                    .trader_id(order.trader_id())
+                    .strategy_id(order.strategy_id())
+                    .instrument_id(order.instrument_id())
+                    .client_order_id(client_order_id)
+                    .account_id(account_id)
+                    .venue_order_id(venue_order_id)
+                    .causation_id(cmd_price)
+                    .build(),
+            );
+            cache.borrow_mut().update_order(&price_pending).unwrap();
+            manager.register_inflight(client_order_id, cmd_price);
+
+            cache
+                .borrow_mut()
+                .update_order(&pending_update_for(&order, cmd_upsize, "20.0"))
+                .unwrap();
+            manager.register_inflight(client_order_id, cmd_upsize);
+
+            // Uncorrelated ModifyRejected for cmd_price removes only cmd_price and keeps cmd_upsize
+            let modify_rejected = OrderEventAny::ModifyRejected(
+                OrderModifyRejectedSpec::builder()
+                    .trader_id(order.trader_id())
+                    .strategy_id(order.strategy_id())
+                    .instrument_id(order.instrument_id())
+                    .client_order_id(client_order_id)
+                    .account_id(account_id)
+                    .venue_order_id(venue_order_id)
+                    .build(),
+            );
+            manager.observe_order_event(&modify_rejected);
+            assert_eq!(
+                &manager.order_inflight_checks[&client_order_id].command_ids,
+                &vec![cmd_upsize]
+            );
+        }
+
+        #[rstest]
+        fn test_amendment_live_observe_stale_working_report_preserves_new_upsize_tracking() {
+            let (mut manager, cache, order, mut report, _instrument) = cached_commission_fixtures();
+            let client_order_id = order.client_order_id();
+            let account_id = order.account_id().unwrap();
+            let venue_order_id = order.venue_order_id().unwrap();
+
+            // Apply confirmed downsize to 5.0 at ts_event = 2_000
+            let downsize = OrderEventAny::Updated(
+                OrderUpdatedSpec::builder()
+                    .trader_id(order.trader_id())
+                    .strategy_id(order.strategy_id())
+                    .instrument_id(order.instrument_id())
+                    .client_order_id(client_order_id)
+                    .account_id(account_id)
+                    .venue_order_id(venue_order_id)
+                    .quantity(Quantity::from("5.0"))
+                    .price(order.price().unwrap())
+                    .ts_event(UnixNanos::from(2_000))
+                    .build(),
+            );
+            cache.borrow_mut().update_order(&downsize).unwrap();
+
+            // Request a new upsize back to 10.0
+            let cmd_upsize = UUID4::new();
+            cache
+                .borrow_mut()
+                .update_order(&pending_update_for(&order, cmd_upsize, "10.0"))
+                .unwrap();
+            manager.register_inflight(client_order_id, cmd_upsize);
+
+            // Stale Accepted snapshot at 10.0 with ts_last < 2_000 must not clear tracking
+            report.order_status = OrderStatus::Accepted;
+            report.quantity = Quantity::from("10.0");
+            report.ts_last = UnixNanos::from(1_000);
+            manager.observe_execution_report(&ExecutionReport::Order(Box::new(report.clone())));
+            assert_eq!(
+                &manager.order_inflight_checks[&client_order_id].command_ids,
+                &vec![cmd_upsize]
+            );
+
+            // Fresh Accepted snapshot at 10.0 with ts_last >= 2_000 clears tracking
+            report.ts_last = UnixNanos::from(3_000);
+            manager.observe_execution_report(&ExecutionReport::Order(Box::new(report)));
+            assert!(!manager.order_inflight_checks.contains_key(&client_order_id));
+        }
+
+        #[rstest]
+        fn test_amendment_live_observe_uncorrelated_reject_after_timeout_keeps_new_upsize_tracked()
+        {
+            let (mut manager, cache, order, _report, _instrument) = cached_commission_fixtures();
+            let client_order_id = order.client_order_id();
+            let account_id = order.account_id().unwrap();
+            let venue_order_id = order.venue_order_id().unwrap();
+
+            // First upsize to 15.0 times out into pending_quantity_upsizes
+            cache
+                .borrow_mut()
+                .update_order(&pending_update_for(&order, UUID4::new(), "15.0"))
+                .unwrap();
+            let timeout = OrderEventAny::ModifyRejected(
+                OrderModifyRejectedSpec::builder()
+                    .trader_id(order.trader_id())
+                    .strategy_id(order.strategy_id())
+                    .instrument_id(order.instrument_id())
+                    .client_order_id(client_order_id)
+                    .account_id(account_id)
+                    .venue_order_id(venue_order_id)
+                    .reason(INFLIGHT_TIMEOUT_REASON.into())
+                    .reconciliation(true)
+                    .build(),
+            );
+            cache.borrow_mut().update_order(&timeout).unwrap();
+
+            // Newer upsize to 20.0 is now inflight
+            let cmd_20 = UUID4::new();
+            cache
+                .borrow_mut()
+                .update_order(&pending_update_for(&order, cmd_20, "20.0"))
+                .unwrap();
+            manager.register_inflight(client_order_id, cmd_20);
+
+            // Late uncorrelated rejection for 15.0 must leave cmd_20 tracked
+            let late_reject = OrderEventAny::ModifyRejected(
+                OrderModifyRejectedSpec::builder()
+                    .trader_id(order.trader_id())
+                    .strategy_id(order.strategy_id())
+                    .instrument_id(order.instrument_id())
+                    .client_order_id(client_order_id)
+                    .account_id(account_id)
+                    .venue_order_id(venue_order_id)
+                    .build(),
+            );
+            manager.observe_order_event(&late_reject);
+            assert_eq!(
+                &manager.order_inflight_checks[&client_order_id].command_ids,
+                &vec![cmd_20]
+            );
+        }
+
+        #[rstest]
+        fn test_amendment_live_observe_working_downsize_with_unseen_fills_keeps_tracking() {
+            let (mut manager, cache, order, mut report, _instrument) = cached_commission_fixtures();
+            let client_order_id = order.client_order_id();
+            let cmd_down = UUID4::new();
+
+            cache
+                .borrow_mut()
+                .update_order(&pending_update_for(&order, cmd_down, "8.0"))
+                .unwrap();
+            manager.register_inflight(client_order_id, cmd_down);
+
+            // Report reducing quantity to 8.0 with unseen fills may be deferred for authoritative fills
+            report.order_status = OrderStatus::PartiallyFilled;
+            report.quantity = Quantity::from("8.0");
+            report.filled_qty = Quantity::from("3.0");
+            manager.observe_execution_report(&ExecutionReport::Order(Box::new(report.clone())));
+            assert_eq!(
+                &manager.order_inflight_checks[&client_order_id].command_ids,
+                &vec![cmd_down]
+            );
+
+            // Bundled OrderWithFills applies immediately and retires the downsize command
+            manager.observe_execution_report(&ExecutionReport::OrderWithFills(
+                Box::new(report),
+                Vec::new(),
+            ));
+            assert!(!manager.order_inflight_checks.contains_key(&client_order_id));
+
+            // Re-register and verify sync_inflight_after_report clears tracking while keeping local activity
+            manager.register_inflight(client_order_id, cmd_down);
+            cache
+                .borrow_mut()
+                .update_order(&uncorrelated_update_for(&order, "8.0"))
+                .unwrap();
+            manager.sync_inflight_after_report(&client_order_id);
+            assert!(!manager.order_inflight_checks.contains_key(&client_order_id));
+            assert!(manager.order_activity.contains_key(&client_order_id));
+        }
+
+        #[rstest]
+        fn test_amendment_live_observe_order_report_behind_cache_fills_keeps_upsize_tracked() {
+            let (mut manager, cache, order, mut report, _instrument) = cached_commission_fixtures();
+            let client_order_id = order.client_order_id();
+            let cmd_upsize = UUID4::new();
+
+            cache
+                .borrow_mut()
+                .update_order(&pending_update_for(&order, cmd_upsize, "20.0"))
+                .unwrap();
+            manager.register_inflight(client_order_id, cmd_upsize);
+
+            let fill = OrderEventAny::Filled(
+                OrderFilledSpec::builder()
+                    .trader_id(order.trader_id())
+                    .strategy_id(order.strategy_id())
+                    .instrument_id(order.instrument_id())
+                    .client_order_id(client_order_id)
+                    .venue_order_id(order.venue_order_id().unwrap())
+                    .account_id(order.account_id().unwrap())
+                    .order_type(order.order_type())
+                    .last_qty(Quantity::from("4.0"))
+                    .last_px(Price::from("100.0"))
+                    .trade_id(TradeId::from("T-STALE-REPORT-1"))
+                    .build(),
+            );
+            cache.borrow_mut().update_order(&fill).unwrap();
+
+            // Stale Accepted report with filled_qty=0 < cached 4.0 is ignored by runtime recon
+            report.order_status = OrderStatus::Accepted;
+            report.quantity = Quantity::from("20.0");
+            report.filled_qty = Quantity::from("0.0");
+            manager.observe_execution_report(&ExecutionReport::Order(Box::new(report)));
+
+            assert_eq!(
+                &manager.order_inflight_checks[&client_order_id].command_ids,
+                &vec![cmd_upsize]
+            );
+        }
+
+        #[rstest]
+        fn test_amendment_live_observe_order_report_fallback_cloid_collision_keeps_inflight() {
+            let (mut manager, cache, order, mut report, _instrument) = cached_commission_fixtures();
+            let client_order_id = order.client_order_id();
+            let cmd_upsize = UUID4::new();
+
+            cache
+                .borrow_mut()
+                .update_order(&pending_update_for(&order, cmd_upsize, "20.0"))
+                .unwrap();
+            manager.register_inflight(client_order_id, cmd_upsize);
+
+            // External report using venue_order_id as fallback client_order_id colliding with local order
+            report.venue_order_id = VenueOrderId::from(client_order_id.as_str());
+            report.client_order_id = Some(client_order_id);
+            report.order_status = OrderStatus::Accepted;
+            report.quantity = Quantity::from("20.0");
+            report.filled_qty = Quantity::from("0.0");
+            manager.observe_execution_report(&ExecutionReport::Order(Box::new(report)));
+
+            assert_eq!(
+                &manager.order_inflight_checks[&client_order_id].command_ids,
+                &vec![cmd_upsize]
+            );
+        }
+
+        #[rstest]
+        fn test_amendment_live_reconcile_order_report_canceled_applies_pre_fill_update() {
+            let (manager, _cache, mut order, mut report, instrument) = cached_commission_fixtures();
+            let cmd_down = UUID4::new();
+
+            order
+                .apply(pending_update_for(&order, cmd_down, "4.0"))
+                .unwrap();
+            order
+                .apply(OrderEventAny::Filled(
+                    OrderFilledSpec::builder()
+                        .trader_id(order.trader_id())
+                        .strategy_id(order.strategy_id())
+                        .instrument_id(order.instrument_id())
+                        .client_order_id(order.client_order_id())
+                        .venue_order_id(order.venue_order_id().unwrap())
+                        .account_id(order.account_id().unwrap())
+                        .order_type(order.order_type())
+                        .last_qty(Quantity::from("4.0"))
+                        .last_px(Price::from("100.0"))
+                        .trade_id(TradeId::from("T-CANCEL-DOWN-1"))
+                        .build(),
+                ))
+                .unwrap();
+
+            report.order_status = OrderStatus::Canceled;
+            report.quantity = Quantity::from("4.0");
+            report.filled_qty = Quantity::from("4.0");
+
+            let events = manager
+                .reconcile_order_report(&order, &report, Some(&instrument), None)
+                .unwrap();
+
+            assert!(matches!(
+                events.as_slice(),
+                [OrderEventAny::Updated(updated)] if updated.quantity == Quantity::from("4.0")
+            ));
+
+            for event in events {
+                order.apply(event).unwrap();
+            }
+
+            assert_eq!(order.status(), OrderStatus::Filled);
+            assert_eq!(order.quantity(), Quantity::from("4.0"));
+        }
+
+        #[rstest]
+        fn test_amendment_live_observe_uncorrelated_cancel_rejected_keeps_pending_upsize_tracked() {
+            let (mut manager, cache, order, _report, _instrument) = cached_commission_fixtures();
+            let client_order_id = order.client_order_id();
+            let account_id = order.account_id().unwrap();
+            let venue_order_id = order.venue_order_id().unwrap();
+
+            let cmd_upsize = UUID4::new();
+            let cmd_cancel = UUID4::new();
+            cache
+                .borrow_mut()
+                .update_order(&pending_update_for(&order, cmd_upsize, "20.0"))
+                .unwrap();
+            manager.register_inflight(client_order_id, cmd_upsize);
+
+            let mut pending_cancel = OrderPendingCancelSpec::builder()
+                .trader_id(order.trader_id())
+                .strategy_id(order.strategy_id())
+                .instrument_id(order.instrument_id())
+                .client_order_id(client_order_id)
+                .account_id(account_id)
+                .venue_order_id(venue_order_id)
+                .build();
+            pending_cancel.causation_id = Some(cmd_cancel);
+            cache
+                .borrow_mut()
+                .update_order(&OrderEventAny::PendingCancel(pending_cancel))
+                .unwrap();
+            manager.register_inflight(client_order_id, cmd_cancel);
+
+            let cancel_rejected = OrderEventAny::CancelRejected(
+                OrderCancelRejectedSpec::builder()
+                    .trader_id(order.trader_id())
+                    .strategy_id(order.strategy_id())
+                    .instrument_id(order.instrument_id())
+                    .client_order_id(client_order_id)
+                    .account_id(account_id)
+                    .venue_order_id(venue_order_id)
+                    .build(),
+            );
+            manager.observe_order_event(&cancel_rejected);
+
+            assert_eq!(
+                &manager.order_inflight_checks[&client_order_id].command_ids,
+                &vec![cmd_upsize]
+            );
+        }
+
+        #[rstest]
+        fn test_amendment_live_resolve_locally_timeout_closes_protected_stop_market_order() {
+            let (mut manager, cache, _limit, _report, instrument) = cached_commission_fixtures();
+            manager.config.submission_recovery_policy = SubmissionRecoveryPolicy::ResolveLocally;
+
+            let account_id = AccountId::from("SIM-001");
+            let client_order_id = ClientOrderId::from("O-STOP-MKT-PROTECTED");
+            let venue_order_id = VenueOrderId::from("V-STOP-MKT-PROTECTED");
+            let mut order = OrderTestBuilder::new(OrderType::StopMarket)
+                .instrument_id(instrument.id())
+                .client_order_id(client_order_id)
+                .side(OrderSide::Buy)
+                .quantity(Quantity::from("10.0"))
+                .trigger_price(Price::from("105.00"))
+                .build();
+            order
+                .apply(TestOrderEventStubs::submitted(&order, account_id))
+                .unwrap();
+            order
+                .apply(TestOrderEventStubs::accepted(
+                    &order,
+                    account_id,
+                    venue_order_id,
+                ))
+                .unwrap();
+            order
+                .apply(OrderEventAny::Updated(OrderUpdated::new(
+                    order.trader_id(),
+                    order.strategy_id(),
+                    order.instrument_id(),
+                    client_order_id,
+                    Quantity::from("10.0"),
+                    UUID4::new(),
+                    UnixNanos::from(1_000),
+                    UnixNanos::from(1_000),
+                    false,
+                    Some(venue_order_id),
+                    Some(account_id),
+                    None,
+                    None,
+                    Some(Price::from("106.00")),
+                    order.is_quote_quantity(),
+                    None,
+                )))
+                .unwrap();
+            order
+                .apply(pending_update_for(&order, UUID4::new(), "20.0"))
+                .unwrap();
+
+            let fill = OrderEventAny::Filled(
+                OrderFilledSpec::builder()
+                    .trader_id(order.trader_id())
+                    .strategy_id(order.strategy_id())
+                    .instrument_id(order.instrument_id())
+                    .client_order_id(client_order_id)
+                    .venue_order_id(venue_order_id)
+                    .account_id(account_id)
+                    .trade_id(TradeId::from("T-STOP-MKT-1"))
+                    .order_side(order.order_side())
+                    .order_type(order.order_type())
+                    .last_qty(Quantity::from("10.0"))
+                    .last_px(Price::from("105.50"))
+                    .currency(Currency::USD())
+                    .build(),
+            );
+            order.apply(fill).unwrap();
+            cache
+                .borrow_mut()
+                .add_order(order.clone(), None, None, false)
+                .unwrap();
+
+            let events = manager.resolve_inflight_timeout(&order, UnixNanos::from(8_000));
+
+            let [OrderEventAny::Updated(updated)] = events.as_slice() else {
+                panic!("expected terminal OrderUpdated, was {events:?}");
+            };
+
+            assert_eq!(updated.price, None);
+            assert_eq!(updated.trigger_price, None);
+            assert_eq!(updated.quantity, Quantity::from("10.0"));
+
+            cache.borrow_mut().update_order(&events[0]).unwrap();
+
+            let closed = cache.borrow().order_owned(&client_order_id).unwrap();
+            assert_eq!(closed.status(), OrderStatus::Filled);
+            assert_eq!(closed.price(), Some(Price::from("106.00")));
+            assert_eq!(closed.trigger_price(), Some(Price::from("105.00")));
+            assert_eq!(closed.quantity(), Quantity::from("10.0"));
+            assert_eq!(closed.filled_qty(), Quantity::from("10.0"));
+            assert_eq!(closed.leaves_qty(), Quantity::from("0.0"));
+        }
+
+        #[rstest]
+        fn test_sync_inflight_after_report_prunes_resolved_update_with_copending_cancel() {
+            let (mut manager, cache, _limit, _report, instrument) = cached_commission_fixtures();
+            let account_id = AccountId::from("SIM-001");
+            let client_order_id = ClientOrderId::from("O-SYNC-COPENDING-CANCEL");
+            let venue_order_id = VenueOrderId::from("V-SYNC-COPENDING-CANCEL");
+            let update_id = UUID4::new();
+            let cancel_id = UUID4::new();
+
+            let mut order = OrderTestBuilder::new(OrderType::Limit)
+                .instrument_id(instrument.id())
+                .side(OrderSide::Buy)
+                .quantity(Quantity::from("100.0"))
+                .price(Price::from("100.00"))
+                .client_order_id(client_order_id)
+                .build();
+            order
+                .apply(TestOrderEventStubs::submitted(&order, account_id))
+                .unwrap();
+            order
+                .apply(TestOrderEventStubs::accepted(
+                    &order,
+                    account_id,
+                    venue_order_id,
+                ))
+                .unwrap();
+            order
+                .apply(pending_update_for(&order, update_id, "80.0"))
+                .unwrap();
+            let mut pending_cancel = OrderPendingCancelSpec::builder()
+                .trader_id(order.trader_id())
+                .strategy_id(order.strategy_id())
+                .instrument_id(order.instrument_id())
+                .client_order_id(client_order_id)
+                .maybe_account_id(Some(account_id))
+                .maybe_venue_order_id(Some(venue_order_id))
+                .build();
+            pending_cancel.causation_id = Some(cancel_id);
+            order
+                .apply(OrderEventAny::PendingCancel(pending_cancel))
+                .unwrap();
+            cache
+                .borrow_mut()
+                .add_order(order.clone(), None, None, false)
+                .unwrap();
+
+            manager.register_inflight(client_order_id, update_id);
+            manager.register_inflight(client_order_id, cancel_id);
+
+            let report = OrderStatusReport::new(
+                account_id,
+                instrument.id(),
+                Some(client_order_id),
+                venue_order_id,
+                Some(OrderSide::Buy),
+                OrderType::Limit,
+                TimeInForce::Gtc,
+                OrderStatus::PartiallyFilled,
+                Quantity::from("80.0"),
+                Quantity::from("50.0"),
+                UnixNanos::from(2_000),
+                UnixNanos::from(2_000),
+                UnixNanos::from(2_000),
+                None,
+            );
+
+            manager.observe_order_report(&report, false);
+            assert_eq!(
+                manager.order_inflight_checks[&client_order_id].command_ids,
+                vec![update_id, cancel_id]
+            );
+
+            cache
+                .borrow_mut()
+                .update_order(&OrderEventAny::Updated(OrderUpdated::new(
+                    order.trader_id(),
+                    order.strategy_id(),
+                    order.instrument_id(),
+                    client_order_id,
+                    Quantity::from("80.0"),
+                    UUID4::new(),
+                    UnixNanos::from(2_000),
+                    UnixNanos::from(2_000),
+                    true,
+                    Some(venue_order_id),
+                    Some(account_id),
+                    None,
+                    None,
+                    None,
+                    false,
+                    None,
+                )))
+                .unwrap();
+            manager.sync_inflight_after_report(&client_order_id);
+
+            assert_eq!(
+                manager.order_inflight_checks[&client_order_id].command_ids,
+                vec![cancel_id]
+            );
+
+            let mut cancel_rejected = OrderCancelRejectedSpec::builder()
+                .trader_id(order.trader_id())
+                .strategy_id(order.strategy_id())
+                .instrument_id(order.instrument_id())
+                .client_order_id(client_order_id)
+                .account_id(account_id)
+                .venue_order_id(venue_order_id)
+                .build();
+            cancel_rejected.causation_id = Some(cancel_id);
+            manager.observe_order_event(&OrderEventAny::CancelRejected(cancel_rejected));
+            assert!(!manager.order_inflight_checks.contains_key(&client_order_id));
+        }
+
+        #[rstest]
+        fn test_deferred_terminal_report_keeps_inflight_upsize_tracked_until_dispatch_closes() {
+            let (mut manager, cache, _limit, _report, instrument) = cached_commission_fixtures();
+            let account_id = AccountId::from("SIM-001");
+            let client_order_id = ClientOrderId::from("O-DEFERRED-TERMINAL");
+            let venue_order_id = VenueOrderId::from("V-DEFERRED-TERMINAL");
+            let upsize_id = UUID4::new();
+
+            let mut order = OrderTestBuilder::new(OrderType::Limit)
+                .instrument_id(instrument.id())
+                .side(OrderSide::Buy)
+                .quantity(Quantity::from("100.0"))
+                .price(Price::from("100.00"))
+                .client_order_id(client_order_id)
+                .build();
+            order
+                .apply(TestOrderEventStubs::submitted(&order, account_id))
+                .unwrap();
+            order
+                .apply(TestOrderEventStubs::accepted(
+                    &order,
+                    account_id,
+                    venue_order_id,
+                ))
+                .unwrap();
+            order
+                .apply(pending_update_for(&order, upsize_id, "200.0"))
+                .unwrap();
+            cache
+                .borrow_mut()
+                .add_order(order.clone(), None, None, false)
+                .unwrap();
+            manager.register_inflight(client_order_id, upsize_id);
+
+            let terminal_report = OrderStatusReport::new(
+                account_id,
+                instrument.id(),
+                Some(client_order_id),
+                venue_order_id,
+                Some(OrderSide::Buy),
+                OrderType::Limit,
+                TimeInForce::Gtc,
+                OrderStatus::Filled,
+                Quantity::from("100.0"),
+                Quantity::from("100.0"),
+                UnixNanos::from(2_000),
+                UnixNanos::from(2_000),
+                UnixNanos::from(2_000),
+                None,
+            );
+
+            manager.observe_order_report(&terminal_report, false);
+            assert_eq!(
+                manager.order_inflight_checks[&client_order_id].command_ids,
+                vec![upsize_id]
+            );
+
+            // Dispatch defers the terminal report while awaiting authoritative fills
+            manager.sync_inflight_after_report(&client_order_id);
+            assert_eq!(
+                manager.order_inflight_checks[&client_order_id].command_ids,
+                vec![upsize_id]
+            );
+
+            // Authoritative fill arrives (closure deferred for pending upsize)
+            let fill = OrderEventAny::Filled(
+                OrderFilledSpec::builder()
+                    .trader_id(order.trader_id())
+                    .strategy_id(order.strategy_id())
+                    .instrument_id(order.instrument_id())
+                    .client_order_id(client_order_id)
+                    .venue_order_id(venue_order_id)
+                    .account_id(account_id)
+                    .trade_id(TradeId::from("T-DEFERRED-TERM-1"))
+                    .order_side(order.order_side())
+                    .order_type(order.order_type())
+                    .last_qty(Quantity::from("100.0"))
+                    .last_px(Price::from("100.00"))
+                    .currency(Currency::USD())
+                    .build(),
+            );
+            cache.borrow_mut().update_order(&fill).unwrap();
+            manager.sync_inflight_after_report(&client_order_id);
+            assert_eq!(
+                manager.order_inflight_checks[&client_order_id].command_ids,
+                vec![upsize_id]
+            );
+
+            // Terminal reconciliation update closes the order and clears tracking
+            cache
+                .borrow_mut()
+                .update_order(&OrderEventAny::Updated(OrderUpdated::new(
+                    order.trader_id(),
+                    order.strategy_id(),
+                    order.instrument_id(),
+                    client_order_id,
+                    Quantity::from("100.0"),
+                    UUID4::new(),
+                    UnixNanos::from(3_000),
+                    UnixNanos::from(3_000),
+                    true,
+                    Some(venue_order_id),
+                    Some(account_id),
+                    None,
+                    None,
+                    None,
+                    false,
+                    None,
+                )))
+                .unwrap();
+            manager.sync_inflight_after_report(&client_order_id);
+            assert!(!manager.order_inflight_checks.contains_key(&client_order_id));
+        }
+
+        #[rstest]
+        fn test_stale_timestamp_accepted_report_behind_pending_cancel_does_not_confirm_upsize() {
+            let (mut manager, cache, _limit, _report, instrument) = cached_commission_fixtures();
+            let account_id = AccountId::from("SIM-001");
+            let client_order_id = ClientOrderId::from("O-STALE-TS-COPENDING");
+            let venue_order_id = VenueOrderId::from("V-STALE-TS-COPENDING");
+            let upsize_id = UUID4::new();
+            let cancel_id = UUID4::new();
+
+            let mut order = OrderTestBuilder::new(OrderType::Limit)
+                .instrument_id(instrument.id())
+                .side(OrderSide::Buy)
+                .quantity(Quantity::from("10.0"))
+                .price(Price::from("100.00"))
+                .client_order_id(client_order_id)
+                .build();
+            order
+                .apply(TestOrderEventStubs::submitted(&order, account_id))
+                .unwrap();
+            order
+                .apply(TestOrderEventStubs::accepted(
+                    &order,
+                    account_id,
+                    venue_order_id,
+                ))
+                .unwrap();
+            // Confirm downsize 10 -> 5 at ts_event = 2_000
+            order
+                .apply(OrderEventAny::Updated(OrderUpdated::new(
+                    order.trader_id(),
+                    order.strategy_id(),
+                    order.instrument_id(),
+                    client_order_id,
+                    Quantity::from("5.0"),
+                    UUID4::new(),
+                    UnixNanos::from(2_000),
+                    UnixNanos::from(2_000),
+                    false,
+                    Some(venue_order_id),
+                    Some(account_id),
+                    None,
+                    None,
+                    None,
+                    false,
+                    None,
+                )))
+                .unwrap();
+            order
+                .apply(pending_update_for(&order, upsize_id, "10.0"))
+                .unwrap();
+            let mut pending_cancel = OrderPendingCancelSpec::builder()
+                .trader_id(order.trader_id())
+                .strategy_id(order.strategy_id())
+                .instrument_id(order.instrument_id())
+                .client_order_id(client_order_id)
+                .maybe_account_id(Some(account_id))
+                .maybe_venue_order_id(Some(venue_order_id))
+                .build();
+            pending_cancel.causation_id = Some(cancel_id);
+            order
+                .apply(OrderEventAny::PendingCancel(pending_cancel))
+                .unwrap();
+            cache
+                .borrow_mut()
+                .add_order(order.clone(), None, None, false)
+                .unwrap();
+
+            manager.register_inflight(client_order_id, upsize_id);
+            manager.register_inflight(client_order_id, cancel_id);
+
+            let stale_report = OrderStatusReport::new(
+                account_id,
+                instrument.id(),
+                Some(client_order_id),
+                venue_order_id,
+                Some(OrderSide::Buy),
+                OrderType::Limit,
+                TimeInForce::Gtc,
+                OrderStatus::Accepted,
+                Quantity::from("10.0"),
+                Quantity::from("0.0"),
+                UnixNanos::from(1_000),
+                UnixNanos::from(1_000),
+                UnixNanos::from(1_000),
+                None,
+            );
+
+            // 1. Observe before dispatch preserves both pending commands
+            manager.observe_order_report(&stale_report, false);
+            assert_eq!(
+                manager.order_inflight_checks[&client_order_id].command_ids,
+                vec![upsize_id, cancel_id]
+            );
+
+            // 2. Reconciliation dispatch generates no events for the stale timestamp report
+            let events = nautilus_execution::reconciliation::generate_reconciliation_order_events(
+                &order,
+                &stale_report,
+                Some(&instrument),
+                UnixNanos::from(3_000),
+            );
+            assert!(
+                events.is_empty(),
+                "older Accepted report must not confirm pending upsize, was {events:?}"
+            );
+
+            // 3. Post-dispatch sync preserves both pending commands and quantity remains 5
+            manager.sync_inflight_after_report(&client_order_id);
+            assert_eq!(
+                manager.order_inflight_checks[&client_order_id].command_ids,
+                vec![upsize_id, cancel_id]
+            );
+            assert_eq!(
+                cache.borrow().order(&client_order_id).unwrap().quantity(),
+                Quantity::from("5.0")
             );
         }
     }

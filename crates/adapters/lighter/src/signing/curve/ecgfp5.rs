@@ -46,7 +46,7 @@ use core::ops::{Add, AddAssign, Mul, Neg};
 use std::sync::OnceLock;
 
 use super::scalar::Scalar;
-use crate::signing::field::{Fp, Fp5};
+use crate::signing::field::{Fp, Fp5, MODULUS};
 
 /// Curve coefficient `a = 2` (lifted into `Fp5`).
 const A: Fp5 = Fp5([
@@ -101,6 +101,15 @@ const B_MUL16: Fp5 = Fp5([
 /// `4` lifted into `Fp5`, used as a curve-formula constant in `mdouble`.
 const FOUR_FP5: Fp5 = Fp5([
     Fp::from_u64_reduce(4),
+    Fp::ZERO,
+    Fp::ZERO,
+    Fp::ZERO,
+    Fp::ZERO,
+]);
+
+/// `1 / 2` in `Fp5`, equal to `(MODULUS + 1) / 2` in the base field.
+const TWO_INV: Fp5 = Fp5([
+    Fp::from_u64_reduce((MODULUS >> 1) + 1),
     Fp::ZERO,
     Fp::ZERO,
     Fp::ZERO,
@@ -242,23 +251,15 @@ impl Point {
     pub fn decode(w: Fp5) -> Option<Self> {
         let e = w.square() - A;
         let delta = e.square() - B_MUL4;
-        let r_opt = delta.canonical_sqrt();
-        let success = r_opt.is_some();
-        let r = r_opt.unwrap_or(Fp5::ZERO);
 
-        if !success {
-            // Per Pornin: when delta is not a square, the only valid encoding
-            // is `w = 0`, which represents the neutral. Anything else fails.
-            return if w.is_zero() {
-                Some(Self::NEUTRAL)
-            } else {
-                None
-            };
-        }
+        // Per Pornin: when delta is not a square, the only valid encoding
+        // is `w = 0`, which represents the neutral. Anything else fails.
+        let Some(r) = delta.canonical_sqrt() else {
+            return w.is_zero().then_some(Self::NEUTRAL);
+        };
 
-        let two_inv = Fp5::from_u64s_reduce([2, 0, 0, 0, 0]).invert();
-        let x1 = (e + r) * two_inv;
-        let x2 = (e - r) * two_inv;
+        let x1 = (e + r) * TWO_INV;
+        let x2 = (e - r) * TWO_INV;
 
         // Pick the candidate whose Legendre symbol is `-1` (non-square): that
         // is the unique pre-image under the encoding.
@@ -532,10 +533,7 @@ fn generator_window() -> &'static [AffinePoint; WIN_SIZE] {
     WINDOW_CACHE.get_or_init(|| {
         let v = Point::GENERATOR.make_window_affine();
         let mut out = [AffinePoint::NEUTRAL; WIN_SIZE];
-        for (slot, entry) in out.iter_mut().zip(v.iter()) {
-            *slot = *entry;
-        }
-
+        out.copy_from_slice(&v);
         out
     })
 }
@@ -614,8 +612,7 @@ pub fn batch_to_affine(src: &[Point]) -> Vec<AffinePoint> {
 ///
 /// Despite the constant-shape walk over `win`, both the per-entry copy and
 /// the final negation branch on the digit's value, so secret digits leak
-/// through timing. A true constant-time variant requires masked-select Fp5
-/// primitives and lands in Phase D alongside the secret-scalar Schnorr path.
+/// through timing. Use [`lookup_ct`] for secret scalars.
 #[must_use]
 pub fn lookup(win: &[AffinePoint], k: i32) -> AffinePoint {
     let sign = (k >> 31) as u32;

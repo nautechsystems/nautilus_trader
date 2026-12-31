@@ -551,6 +551,7 @@ fn test_l3_uses_first_order_at_best_price() {
 #[case("managed_stop")]
 #[case("gtd_expiry")]
 #[case("contingent_orders")]
+#[case("algorithm_orders")]
 fn test_invalid_config(#[case] field: &str) {
     let mut config = config();
     match field {
@@ -573,6 +574,10 @@ fn test_invalid_config(#[case] field: &str) {
         "contingent_orders" => {
             config.dry_run = true;
             config.base.manage_contingent_orders = true;
+        }
+        "algorithm_orders" => {
+            config.dry_run = true;
+            config.base.cancel_algo_orders_on_start = true;
         }
         _ => unreachable!(),
     }

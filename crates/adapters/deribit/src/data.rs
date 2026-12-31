@@ -35,9 +35,10 @@ use nautilus_common::{
     messages::{
         DataEvent, DataResponse,
         data::{
-            BarsResponse, BookResponse, CustomDataResponse, DataRequestFailed, InstrumentResponse,
-            InstrumentsResponse, OptionChainReferencePriceResponse, RequestBars,
-            RequestBookSnapshot, RequestCustomData, RequestInstrument, RequestInstruments,
+            BarsResponse, BookResponse, CustomDataResponse, DataRequestFailed,
+            FundingRatesResponse, InstrumentResponse, InstrumentsResponse,
+            OptionChainReferencePriceResponse, RequestBars, RequestBookSnapshot, RequestCustomData,
+            RequestFundingRates, RequestInstrument, RequestInstruments,
             RequestOptionChainReferencePrice, RequestTrades, SubscribeBars, SubscribeBookDeltas,
             SubscribeBookDepth, SubscribeCustomData, SubscribeFundingRates, SubscribeIndexPrices,
             SubscribeInstrument, SubscribeInstrumentStatus, SubscribeInstruments,
@@ -247,8 +248,35 @@ impl DeribitDataClient {
     where
         F: std::future::Future<Output = anyhow::Result<T>> + Send + 'static,
     {
+        self.spawn_request_task(
+            description,
+            request_id,
+            move |cancelled| async move {
+                tokio::select! {
+                    biased;
+                    () = cancelled.cancelled() => Err(anyhow::anyhow!("Deribit {description} cancelled")),
+                    result = request => result,
+                }
+            },
+            publication_lock,
+            respond,
+        )
+    }
+
+    fn spawn_request_task<T, F>(
+        &self,
+        description: &'static str,
+        request_id: UUID4,
+        request: impl FnOnce(CancellationToken) -> F,
+        publication_lock: Option<Arc<Mutex<()>>>,
+        respond: impl FnOnce(T) -> anyhow::Result<DataResponse> + Send + 'static,
+    ) -> anyhow::Result<()>
+    where
+        F: std::future::Future<Output = anyhow::Result<T>> + Send + 'static,
+    {
         let tasks = self.command_tasks.spawner()?;
         let cancelled = tasks.cancellation_token();
+        let request = request(cancelled.clone());
 
         // Retain ownership until submission decides whether a dropped task owes a completion
         let completion = Arc::new(RequestCompletion {
@@ -262,11 +290,7 @@ impl DeribitDataClient {
         let task_completion = Arc::clone(&completion);
 
         tasks.spawn(async move {
-            let result = tokio::select! {
-                biased;
-                () = cancelled.cancelled() => Err(anyhow::anyhow!("Deribit {description} cancelled")),
-                result = request => result,
-            };
+            let result = request.await;
 
             // Serialize instrument responses with refresh updates on the same event channel
             let publication = publication_lock.as_ref().filter(|_| result.is_ok());
@@ -312,18 +336,19 @@ impl DeribitDataClient {
                 .context("failed to start Deribit data command task generation")?;
             self.cancellation_token = self.session_tasks.cancellation_token();
         }
+
         Ok(())
     }
 
     async fn teardown_partial_connect(&self) -> anyhow::Result<()> {
         self.session_tasks.begin_shutdown();
         self.command_tasks.begin_shutdown();
+
         if let Some(ws) = self.ws_client.as_ref() {
             ws.begin_shutdown();
         }
 
         let mut errors = Vec::new();
-
         if let Some(ws) = self.ws_client.as_ref()
             && let Err(e) = ws.close().await
         {
@@ -362,6 +387,7 @@ impl DeribitDataClient {
         {
             return Some(DeribitUpdateInterval::Raw);
         }
+
         None
     }
 
@@ -415,7 +441,6 @@ impl DeribitDataClient {
 
     fn instrument_refresh(&self) -> Option<impl Future<Output = ()> + Send + 'static> {
         let minutes = self.config.update_instruments_interval_mins;
-
         if minutes == 0 {
             return None;
         }
@@ -425,6 +450,7 @@ impl DeribitDataClient {
         } else {
             self.config.product_types.clone()
         };
+
         let interval = Duration::from_secs(minutes.saturating_mul(60));
         let cancellation = self.cancellation_token.clone();
         let http_client = self.http_client.clone();
@@ -608,6 +634,7 @@ impl DeribitDataClient {
                 "Instrument {instrument_id} not found and `auto_load_missing_instruments` is disabled"
             );
         }
+
         Ok(true)
     }
 
@@ -689,6 +716,7 @@ impl DeribitDataClient {
             ]
             .into(),
         );
+
         DataType::new(
             Self::BOOK_SUMMARY_TYPE_NAME,
             Some(metadata),
@@ -710,9 +738,11 @@ impl DeribitDataClient {
             InstrumentAny::CryptoFuturesSpread(spread) => spread.info,
             _ => return Vec::new(),
         };
+
         let Some(info) = info else {
             return Vec::new();
         };
+
         let Some(legs) = info
             .get("deribit_combo_legs")
             .and_then(serde_json::Value::as_array)
@@ -756,7 +786,6 @@ impl DeribitDataClient {
 
         subscriptions.rcu(|subscriptions| {
             let counts = subscriptions.entry(instrument_id).or_default();
-
             for leg_id in leg_ids {
                 counts
                     .entry(*leg_id)
@@ -783,6 +812,7 @@ impl DeribitDataClient {
                         false
                     }
                 });
+
                 counts.is_empty()
             } else {
                 leg_ids.clear();
@@ -900,6 +930,7 @@ impl DataClient for DeribitDataClient {
         self.session_tasks.begin_shutdown();
         let _guard = self.instruments_lock.lock();
         self.command_tasks.begin_shutdown();
+
         if let Some(ws) = self.ws_client.as_ref() {
             ws.begin_shutdown();
         }
@@ -912,6 +943,7 @@ impl DataClient for DeribitDataClient {
         log::info!("Resetting data client: {}", self.client_id);
         self.session_tasks.begin_shutdown();
         self.command_tasks.begin_shutdown();
+
         if let Some(ws) = self.ws_client.as_ref() {
             ws.begin_shutdown();
         }
@@ -922,6 +954,7 @@ impl DataClient for DeribitDataClient {
             let _guard = self.instruments_lock.lock();
             self.instruments.store(AHashMap::new());
         }
+
         self.combo_leg_trade_subs.store(AHashMap::new());
         Ok(())
     }
@@ -961,6 +994,7 @@ impl DataClient for DeribitDataClient {
         self.prepare_task_groups().await?;
         let cancellation_token = self.cancellation_token.clone();
         let ws_client = self.ws_client.clone();
+
         let setup_guard =
             TaskGroupGuard::new(&[&self.session_tasks, &self.command_tasks], move || {
                 cancellation_token.cancel();
@@ -1029,6 +1063,7 @@ impl DataClient for DeribitDataClient {
                     "Deribit data startup teardown failed: {teardown_error}"
                 )));
             }
+
             return Err(e);
         }
 
@@ -2162,9 +2197,10 @@ impl DataClient for DeribitDataClient {
                     params,
                 );
 
+                let response = DataResponse::Instruments(response);
                 match failure {
-                    Some(reason) => Err(PartialInstruments { reason, response }.into()),
-                    None => Ok(DataResponse::Instruments(response)),
+                    Some(reason) => Err(PartialResponse { reason, response }.into()),
+                    None => Ok(response),
                 }
             };
 
@@ -2268,25 +2304,97 @@ impl DataClient for DeribitDataClient {
         let start_nanos = datetime_to_unix_nanos(start);
         let end_nanos = datetime_to_unix_nanos(end);
 
-        self.spawn_request("trade request", request_id, async move {
-            let trades = http_client
-                .request_trades(instrument_id, start, end, limit)
-                .await
-                .with_context(|| format!("failed to request Deribit trades for {instrument_id}"))?;
+        self.spawn_request_task(
+            "trade request",
+            request_id,
+            move |cancelled| async move {
+                let mut trades = Vec::new();
+                let result = tokio::select! {
+                    biased;
+                    () = cancelled.cancelled() => Err(anyhow::anyhow!("Deribit trade request cancelled")),
+                    result = http_client.collect_trades(instrument_id, start, end, limit, &mut trades) => {
+                        result.with_context(|| format!("failed to request Deribit trades for {instrument_id}"))
+                    }
+                };
 
-            let response = TradesResponse::new(
-                request_id,
-                client_id,
-                instrument_id,
-                trades,
-                start_nanos,
-                end_nanos,
-                clock.get_time_ns(),
-                params,
-            );
+                let has_trades = !trades.is_empty();
 
-            Ok(DataResponse::Trades(response))
-        })
+                let respond = || {
+                    DataResponse::Trades(TradesResponse::new(
+                        request_id,
+                        client_id,
+                        instrument_id,
+                        trades,
+                        start_nanos,
+                        end_nanos,
+                        clock.get_time_ns(),
+                        params,
+                    ))
+                };
+
+                match result {
+                    Ok(()) => Ok(respond()),
+                    Err(e) if has_trades => Err(PartialResponse {
+                        reason: format!("{e:#}"),
+                        response: respond(),
+                    }
+                    .into()),
+                    Err(e) => Err(e),
+                }
+            },
+            None,
+            Ok,
+        )
+    }
+
+    fn request_funding_rates(&self, request: RequestFundingRates) -> anyhow::Result<()> {
+        let instrument_id = request.single_instrument_id()?;
+        let http_client = self.http_client.clone();
+        let start = request.start;
+        let end = request.end;
+        let limit = request.limit;
+        let request_id = request.request_id;
+        let client_id = request.client_id.unwrap_or(self.client_id);
+        let params = request.params;
+        let clock = self.clock;
+
+        self.spawn_request_task(
+            "funding rates request",
+            request_id,
+            move |cancelled| async move {
+                let (rates, result) = http_client
+                    .request_funding_rates(instrument_id, start, end, limit, &cancelled)
+                    .await;
+
+                let result = result.with_context(|| {
+                    format!("failed to request Deribit funding rates for {instrument_id}")
+                });
+
+                let has_rates = !rates.is_empty();
+                let response = DataResponse::FundingRates(FundingRatesResponse::new(
+                    request_id,
+                    client_id,
+                    instrument_id,
+                    rates,
+                    datetime_to_unix_nanos(start),
+                    datetime_to_unix_nanos(end),
+                    clock.get_time_ns(),
+                    params,
+                ));
+
+                match result {
+                    Ok(()) => Ok(response),
+                    Err(e) if has_rates => Err(PartialResponse {
+                        reason: format!("{e:#}"),
+                        response,
+                    }
+                    .into()),
+                    Err(e) => Err(e),
+                }
+            },
+            None,
+            Ok,
+        )
     }
 
     fn request_bars(&self, request: RequestBars) -> anyhow::Result<()> {
@@ -2460,6 +2568,7 @@ impl DataClient for DeribitDataClient {
                     None
                 }
             };
+
             let response = DataResponse::OptionChainReferencePrice(
                 OptionChainReferencePriceResponse::new(
                     request_id,
@@ -2482,9 +2591,9 @@ impl DataClient for DeribitDataClient {
 
 #[derive(Debug, thiserror::Error)]
 #[error("{reason}")]
-struct PartialInstruments {
+struct PartialResponse {
     reason: String,
-    response: InstrumentsResponse,
+    response: DataResponse,
 }
 
 struct RequestCompletion {
@@ -2504,9 +2613,9 @@ impl RequestCompletion {
             Err(e) => {
                 let reason = format!("{e:#}");
                 let response = e
-                    .downcast::<PartialInstruments>()
+                    .downcast::<PartialResponse>()
                     .ok()
-                    .map(|partial| DataResponse::Instruments(partial.response));
+                    .map(|partial| partial.response);
                 DataEvent::RequestFailed(DataRequestFailed {
                     request_id: self.request_id,
                     reason,
@@ -2783,6 +2892,7 @@ fn preserve_combo_leg_info(instrument: &mut InstrumentAny, cached: &InstrumentAn
             merged.insert(key.to_string(), value.clone());
         }
     }
+
     *info = Some(Params::new(merged));
 }
 
@@ -2861,7 +2971,6 @@ mod tests {
         let instrument_id = original.id();
         client.instruments.insert(instrument_id, original);
         let cancellation = client.cancellation_token.clone();
-
         match shutdown {
             "stop" => client.stop().unwrap(),
             "reset" => client.reset().unwrap(),
@@ -2949,6 +3058,7 @@ mod tests {
         let mut instrument = parse_deribit_instrument_any(&definition, ts_init, ts_init)
             .unwrap()
             .unwrap();
+
         let info = legs.map(|leg| {
             Params::new(IndexMap::from([(
                 "deribit_combo_legs".to_string(),
@@ -2961,6 +3071,7 @@ mod tests {
             InstrumentAny::CryptoFuturesSpread(spread) => spread.info = info,
             _ => panic!("expected spread, was {instrument:?}"),
         }
+
         instrument
     }
 
@@ -2970,6 +3081,7 @@ mod tests {
             InstrumentAny::CryptoFuturesSpread(spread) => spread.info.as_ref(),
             _ => None,
         }?;
+
         info.get("deribit_combo_legs")?[0]["instrument_name"].as_str()
     }
 

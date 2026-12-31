@@ -859,8 +859,6 @@ class LiveNode:
         config: typing.Mapping[str, typing.Any] | None = None,
         sha256: str | None = None,
     ) -> None: ...
-    def add_builtin_actor(self, type_name: str, config: typing.Any) -> None: ...
-    def add_builtin_strategy(self, type_name: str, config: typing.Any) -> None: ...
 
 @typing.final
 class LiveNodeBuilder:
@@ -1005,8 +1003,11 @@ class LiveNodeHandle:
     @property
     def is_running(self) -> bool: ...
     @property
+    def trading_state(self) -> model.TradingState: ...
+    @property
     def state(self) -> NodeState: ...
     def stop(self) -> None: ...
+    def set_trading_state(self, state: model.TradingState) -> None: ...
 
 @typing.final
 class LiveRiskEngineConfig:
@@ -1022,6 +1023,8 @@ class LiveRiskEngineConfig:
     def full_position_exit_venues(self) -> list[model.Venue]: ...
     @property
     def debug(self) -> bool: ...
+    @property
+    def initial_trading_state(self) -> model.TradingState: ...
     def __new__(
         cls,
         bypass: bool | None = None,
@@ -1030,6 +1033,7 @@ class LiveRiskEngineConfig:
         max_notional_per_order: typing.Mapping[str, typing.Any] | None = None,
         full_position_exit_venues: typing.Sequence[model.Venue] | None = None,
         debug: bool | None = None,
+        initial_trading_state: model.TradingState | None = None,
     ) -> LiveRiskEngineConfig: ...
 
 @typing.final
@@ -2066,13 +2070,28 @@ class _ClientOutput:
     def order_submitted_batch(self, events: typing.Sequence[model.OrderSubmitted]) -> None: ...
     def order_accepted_batch(self, events: typing.Sequence[model.OrderAccepted]) -> None: ...
     def order_canceled_batch(self, events: typing.Sequence[model.OrderCanceled]) -> None: ...
-    def order_denied(self, order: typing.Any, reason: str, ts_init: int) -> None: ...
-    def order_submitted(self, order: typing.Any, ts_init: int) -> None: ...
+    def order_denied(
+        self, order: typing.Any, reason: str, ts_init: int, causation_id: core.UUID4 | None = None
+    ) -> None: ...
+    def order_submitted(
+        self, order: typing.Any, ts_init: int, causation_id: core.UUID4 | None = None
+    ) -> None: ...
     def order_rejected(
-        self, order: typing.Any, reason: str, ts_event: int, ts_init: int, due_post_only: bool
+        self,
+        order: typing.Any,
+        reason: str,
+        ts_event: int,
+        ts_init: int,
+        due_post_only: bool,
+        causation_id: core.UUID4 | None = None,
     ) -> None: ...
     def order_accepted(
-        self, order: typing.Any, venue_order_id: model.VenueOrderId, ts_event: int, ts_init: int
+        self,
+        order: typing.Any,
+        venue_order_id: model.VenueOrderId,
+        ts_event: int,
+        ts_init: int,
+        causation_id: core.UUID4 | None = None,
     ) -> None: ...
     def order_modify_denied(
         self,
@@ -2118,6 +2137,7 @@ class _ClientOutput:
         protection_price: model.Price | None,
         ts_event: int,
         ts_init: int,
+        causation_id: core.UUID4 | None = None,
     ) -> None: ...
     def order_canceled(
         self,
@@ -2125,6 +2145,7 @@ class _ClientOutput:
         venue_order_id: model.VenueOrderId | None,
         ts_event: int,
         ts_init: int,
+        causation_id: core.UUID4 | None = None,
     ) -> None: ...
     def order_triggered(
         self,
@@ -2132,6 +2153,7 @@ class _ClientOutput:
         venue_order_id: model.VenueOrderId | None,
         ts_event: int,
         ts_init: int,
+        causation_id: core.UUID4 | None = None,
     ) -> None: ...
     def order_expired(
         self,
@@ -2139,6 +2161,7 @@ class _ClientOutput:
         venue_order_id: model.VenueOrderId | None,
         ts_event: int,
         ts_init: int,
+        causation_id: core.UUID4 | None = None,
     ) -> None: ...
     def order_filled(
         self,
@@ -2153,6 +2176,7 @@ class _ClientOutput:
         liquidity_side: model.LiquiditySide,
         ts_event: int,
         ts_init: int,
+        causation_id: core.UUID4 | None = None,
     ) -> None: ...
 
 @typing.final

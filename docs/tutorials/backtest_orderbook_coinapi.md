@@ -557,11 +557,13 @@ let results = node.run()?;
 ```
 
 ```python tab="Python"
+from nautilus_trader.trading import OrderBookImbalance
+
 node = BacktestNode(configs=[config])
 
 try:
     node.build()
-    node.add_builtin_strategy(config.id, "OrderBookImbalance", strategy_config)
+    node.add_strategy(config.id, OrderBookImbalance(strategy_config))
     results = node.run()
 
     orders = node.generate_orders_report(config.id)

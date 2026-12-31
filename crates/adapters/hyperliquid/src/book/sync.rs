@@ -111,6 +111,12 @@ impl BookSyncTracker {
         self.books.lock().clear();
     }
 
+    pub(crate) fn retain(&self, mut keep: impl FnMut(&InstrumentId) -> bool) {
+        self.books
+            .lock()
+            .retain(|instrument_id, _| keep(instrument_id));
+    }
+
     /// Accepts an `l2Book` frame as a snapshot, returning whether the book may emit it.
     pub(crate) fn record_snapshot(&self, instrument_id: InstrumentId, now: Instant) -> bool {
         self.books
@@ -236,21 +242,32 @@ impl BookSyncTracker {
             .count()
     }
 
-    pub(crate) fn take_expired_snapshots(&self, now: Instant) -> Vec<BookSyncSignal> {
+    pub(crate) fn claim_expired_recoveries(
+        &self,
+        now: Instant,
+    ) -> Vec<(BookSyncSignal, Arc<BookRecovery>)> {
         let mut expired = self
             .books
             .lock()
             .iter_mut()
             .filter_map(|(instrument_id, book)| {
-                book.sync.take_expired(now).then_some(BookSyncSignal {
+                if !book.sync.take_expired(now) {
+                    return None;
+                }
+
+                let recovery = book.sync.claim()?;
+
+                let signal = BookSyncSignal {
                     instrument_id: *instrument_id,
                     kind: BookSyncSignalKind::SnapshotMissing,
-                })
+                };
+
+                Some((signal, recovery))
             })
             .collect::<Vec<_>>();
 
         // Sort by instrument; the book map iterates in per-process hash order
-        expired.sort_by_key(|signal| signal.instrument_id);
+        expired.sort_by_key(|(signal, _)| signal.instrument_id);
         expired
     }
 
@@ -608,19 +625,53 @@ mod tests {
         let armed = tracker.seed_pending_snapshots(timeout, now);
         let owned = tracker.claim_recovery(synced);
         assert!(tracker.record_snapshot(recovered, now));
-        let early = tracker.take_expired_snapshots(now + Duration::from_secs(9));
-        let expired = tracker.take_expired_snapshots(now + timeout);
-        let again = tracker.take_expired_snapshots(now + timeout);
+        let early = tracker.claim_expired_recoveries(now + Duration::from_secs(9));
+        let expired = tracker.claim_expired_recoveries(now + timeout);
+        let again = tracker.claim_expired_recoveries(now + timeout);
 
         assert_eq!(armed, 2);
         assert!(owned.is_none(), "an armed deadline owns the book");
         assert!(early.is_empty());
         assert_eq!(expired.len(), 1);
-        assert_eq!(expired[0].instrument_id, synced);
-        assert_eq!(expired[0].kind, BookSyncSignalKind::SnapshotMissing);
+        let (signal, recovery) = &expired[0];
+        assert_eq!(signal.instrument_id, synced);
+        assert_eq!(signal.kind, BookSyncSignalKind::SnapshotMissing);
+        assert!(recovery.is_running());
         assert!(again.is_empty());
         assert_eq!(phase(&tracker, synced), Some(BookPhase::Recovering));
         assert_eq!(phase(&tracker, recovered), Some(BookPhase::Synced(())));
+    }
+
+    #[rstest]
+    #[case::replayed_snapshot(true)]
+    #[case::replaced_book(false)]
+    fn expired_recovery_cannot_replace_a_book_after_a_snapshot(#[case] replayed: bool) {
+        let tracker = BookSyncTracker::default();
+        let instrument_id = instrument_id();
+        let start = Instant::now();
+        let timeout = Duration::from_secs(10);
+        let deadline = start + timeout;
+        tracker.record_subscription(instrument_id, start, SnapshotGate::default());
+        assert!(tracker.record_snapshot(instrument_id, start));
+        tracker.reset_on_reconnect();
+        assert_eq!(tracker.seed_pending_snapshots(timeout, start), 1);
+        let [(_, recovery)] = tracker
+            .claim_expired_recoveries(deadline)
+            .try_into()
+            .unwrap();
+
+        if !replayed {
+            tracker.record_subscription(instrument_id, deadline, SnapshotGate::default());
+        }
+
+        let accepted = tracker.record_snapshot(instrument_id, deadline);
+        let replaced = recovery.begin_replacement();
+
+        assert!(accepted);
+        assert!(!replaced);
+        assert_eq!(phase(&tracker, instrument_id), Some(BookPhase::Synced(())));
+        assert_eq!(recovery.is_accepted(), replayed);
+        assert_eq!(recovery.cancellation.is_cancelled(), !replayed);
     }
 
     #[rstest]
@@ -665,5 +716,22 @@ mod tests {
 
         assert!(recovery.cancellation.is_cancelled());
         assert!(!tracker.books.lock().contains_key(&instrument_id));
+    }
+
+    #[rstest]
+    fn retain_removes_and_cancels_only_unkept_books() {
+        let tracker = BookSyncTracker::default();
+        let kept = InstrumentId::from("BTC-USD-PERP.HYPERLIQUID");
+        let removed = InstrumentId::from("ETH-USD-PERP.HYPERLIQUID");
+        let now = Instant::now();
+        let kept_cancel = tracker.record_subscription(kept, now, SnapshotGate::default());
+        let removed_cancel = tracker.record_subscription(removed, now, SnapshotGate::default());
+
+        tracker.retain(|id| *id == kept);
+
+        assert!(!kept_cancel.is_cancelled());
+        assert!(removed_cancel.is_cancelled());
+        assert!(tracker.books.lock().contains_key(&kept));
+        assert!(!tracker.books.lock().contains_key(&removed));
     }
 }

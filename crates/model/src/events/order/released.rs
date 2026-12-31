@@ -80,6 +80,7 @@ impl OrderReleased {
         event_id: UUID4,
         ts_event: UnixNanos,
         ts_init: UnixNanos,
+        causation_id: Option<UUID4>,
     ) -> Self {
         Self {
             trader_id,
@@ -90,7 +91,7 @@ impl OrderReleased {
             event_id,
             ts_event,
             ts_init,
-            causation_id: None,
+            causation_id,
         }
     }
 }
@@ -319,7 +320,7 @@ mod tests {
     };
 
     fn distinct_order_released() -> OrderReleased {
-        let mut event = OrderReleased::new(
+        OrderReleased::new(
             TraderId::from("TRADER-001"),
             StrategyId::from("S-002"),
             InstrumentId::from("ETHUSDT-PERP.BINANCE"),
@@ -328,10 +329,8 @@ mod tests {
             UUID4::new(),
             UnixNanos::from(111_222_333_444_555_666_u64),
             UnixNanos::from(777_888_999_111_222_333_u64),
-        );
-
-        event.causation_id = Some(UUID4::new());
-        event
+            Some(UUID4::new()),
+        )
     }
 
     #[rstest]

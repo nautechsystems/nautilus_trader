@@ -691,7 +691,8 @@ impl KrakenFuturesDataClient {
                 book_sync.reset_on_reconnect(now);
                 log::info!("Futures WebSocket reconnected");
             }
-            KrakenFuturesWsMessage::OpenOrdersCancel(_)
+            KrakenFuturesWsMessage::OpenOrdersSnapshot(_)
+            | KrakenFuturesWsMessage::OpenOrdersCancel(_)
             | KrakenFuturesWsMessage::OpenOrdersDelta(_)
             | KrakenFuturesWsMessage::FillsDelta(_)
             | KrakenFuturesWsMessage::Challenge(_) => {}

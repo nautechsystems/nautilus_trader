@@ -113,8 +113,10 @@ fn engine_fixture(cycles: usize, carry_replay_events: bool, candidate: Candidate
         let mut cache = cache.borrow_mut();
         cache.add_instrument(instrument.clone()).unwrap();
         cache.add_account(account).unwrap();
-        for _ in 0..cycles {
-            cache.snapshot_position(&position).unwrap();
+
+        for cycle in 0..cycles {
+            let archived = final_cycle_position(&instrument, cycle);
+            cache.snapshot_position(&archived).unwrap();
         }
         cache
             .add_position_without_order(&position, OmsType::Netting)
@@ -196,9 +198,9 @@ fn snapshot_fixture(cycles: usize) -> SnapshotFixture {
     }
 }
 
-fn final_cycle_position(instrument: &InstrumentAny, cycles: usize) -> Position {
-    let mut position = Position::new(instrument, fill(instrument, cycles, "OPEN", OrderSide::Buy));
-    position.apply(&fill(instrument, cycles, "CLOSE", OrderSide::Sell));
+fn final_cycle_position(instrument: &InstrumentAny, cycle: usize) -> Position {
+    let mut position = Position::new(instrument, fill(instrument, cycle, "OPEN", OrderSide::Buy));
+    position.apply(&fill(instrument, cycle, "CLOSE", OrderSide::Sell));
     position
 }
 

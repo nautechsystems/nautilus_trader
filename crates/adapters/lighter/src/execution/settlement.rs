@@ -43,12 +43,12 @@ use nautilus_model::{
     data::{Data, InstrumentClose},
     enums::{InstrumentCloseType, OmsType, OrderSide, OrderStatus, PositionSide},
     events::{OrderEventAny, OrderFilled},
-    identifiers::{AccountId, InstrumentId, StrategyId, TradeId, VenueOrderId},
+    identifiers::{AccountId, InstrumentId, PositionId, StrategyId, TradeId, VenueOrderId},
     instruments::{Instrument, InstrumentAny},
     orders::Order,
     position::{Position, PositionReplayEvent},
     reports::{FillReport, OrderStatusReport},
-    types::{Price, Quantity},
+    types::Price,
 };
 use parking_lot::Mutex;
 use rust_decimal::Decimal;
@@ -477,6 +477,7 @@ async fn collect_settlement(
     };
 
     let id = instrument.id();
+
     if registered.is_none() {
         client.publish_recovered_instrument(&instrument);
     }
@@ -500,8 +501,18 @@ async fn collect_settlement(
         u32::from(lifecycle.price_decimals),
     );
 
-    let order_command =
-        GenerateOrderStatusReports::new(UUID4::new(), now, false, Some(id), None, None, None, None);
+    let order_command = GenerateOrderStatusReports::new(
+        UUID4::new(),
+        now,
+        false,
+        Some(id),
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+
     let mut orders = client.collect_order_status_reports(&order_command).await;
     if let Some(e) = orders.error.take() {
         return Err(e);
@@ -527,6 +538,7 @@ async fn collect_settlement(
         start.is_none().then_some(id),
         None,
         start,
+        None,
         None,
         None,
         None,
@@ -790,7 +802,6 @@ impl SettlementEvidence {
         for fill in missing_fills {
             let mut accepted = order_reports[&fill.venue_order_id].clone();
             accepted.order_status = OrderStatus::Accepted;
-            accepted.filled_qty = Quantity::zero(accepted.filled_qty.precision);
             accepted.ts_last = accepted.ts_accepted;
             emitter.try_send_execution_report(ExecutionReport::OrderWithFills(
                 Box::new(accepted),
@@ -853,11 +864,7 @@ impl SettlementEvidence {
             }
 
             if !applied {
-                projected += if fill.order_side == OrderSide::Buy {
-                    qty
-                } else {
-                    -qty
-                };
+                projected += signed_qty(fill.order_side, qty);
             }
         }
 
@@ -1105,37 +1112,20 @@ fn positions_hold_order_fills(cache: &Cache, id: InstrumentId, account_id: Accou
     for order in cache.orders_refs(None, Some(&id), None, Some(&account_id), None) {
         let linked_id = cache.position_id(&order.client_order_id());
 
-        for event in order.events() {
+        fills.extend(order.events().iter().filter_map(|event| {
             let OrderEventAny::Filled(fill) = event else {
-                continue;
+                return None;
             };
 
-            let sequence = fill_order(fill.ts_event, fill.trade_id);
-            if positioned.contains(&(fill.venue_order_id, fill.trade_id)) {
-                if is_synthetic_position_fill(cache, fill) {
-                    fills.push((sequence, None));
-                }
-            } else if positions.iter().any(|position| {
-                position.is_open()
-                    && position.strategy_id == fill.strategy_id
-                    && linked_id.is_none_or(|id| position.id == *id)
-                    && follows_opening(cache, position, fill.ts_event, fill.trade_id)
-            }) {
-                let qty = match fill.order_side {
-                    OrderSide::Buy => fill.last_qty.as_decimal(),
-                    OrderSide::Sell => -fill.last_qty.as_decimal(),
-                };
-
-                fills.push((sequence, Some(qty)));
-            }
-        }
+            classify_order_fill_for_positions(cache, &positions, &positioned, linked_id, fill)
+        }));
     }
 
     fills.sort_unstable();
     let mut missing: Option<Decimal> = None;
 
-    for (_, qty) in fills {
-        match qty {
+    for entry in fills {
+        match entry.missing_qty {
             Some(qty) => *missing.get_or_insert_default() += qty,
             None if missing.is_some_and(|qty| qty.is_zero()) => return false,
             None => missing = None,
@@ -1143,6 +1133,48 @@ fn positions_hold_order_fills(cache: &Cache, id: InstrumentId, account_id: Accou
     }
 
     missing.is_none()
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct PositionFillOrderEntry {
+    sequence: (UnixNanos, Option<u128>),
+    missing_qty: Option<Decimal>,
+}
+
+fn classify_order_fill_for_positions(
+    cache: &Cache,
+    positions: &[PositionRef<'_>],
+    positioned: &AHashSet<(VenueOrderId, TradeId)>,
+    linked_id: Option<&PositionId>,
+    fill: &OrderFilled,
+) -> Option<PositionFillOrderEntry> {
+    let sequence = fill_order(fill.ts_event, fill.trade_id);
+
+    if positioned.contains(&(fill.venue_order_id, fill.trade_id)) {
+        return is_synthetic_position_fill(cache, fill).then_some(PositionFillOrderEntry {
+            sequence,
+            missing_qty: None,
+        });
+    }
+
+    let covered = positions.iter().any(|position| {
+        position.is_open()
+            && position.strategy_id == fill.strategy_id
+            && linked_id.is_none_or(|id| position.id == *id)
+            && follows_opening(cache, position, fill.ts_event, fill.trade_id)
+    });
+
+    covered.then(|| PositionFillOrderEntry {
+        sequence,
+        missing_qty: Some(signed_qty(fill.order_side, fill.last_qty.as_decimal())),
+    })
+}
+
+fn signed_qty(side: OrderSide, qty: Decimal) -> Decimal {
+    match side {
+        OrderSide::Buy => qty,
+        OrderSide::Sell => -qty,
+    }
 }
 
 // A position that reconciliation opened already includes every fill the venue had by then
@@ -1240,7 +1272,7 @@ mod tests {
         instruments::stubs::binary_option,
         orders::{OrderTestBuilder, stubs::TestOrderEventStubs},
         reports::{ExecutionMassStatus, PositionStatusReport},
-        types::{AccountBalance, Currency, Money},
+        types::{AccountBalance, Currency, Money, Quantity},
     };
     use rstest::rstest;
     use rust_decimal_macros::dec;
@@ -1660,6 +1692,7 @@ mod tests {
                     .build();
                 let (_, client_order_id) =
                     cache_accepted_order(&cache, order, venue_order_id, Some(client_id()));
+
                 if strategy.starts_with("S-LINKED") {
                     cache
                         .borrow_mut()
@@ -2621,6 +2654,7 @@ mod tests {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
         let config = crate::config::LighterExecutionClientConfig {
@@ -2663,6 +2697,7 @@ mod tests {
             let venue_order_id = VenueOrderId::new(trade_id.to_string());
             let (_, client_order_id) =
                 cache_accepted_order(&cache, order, venue_order_id, Some(client_id()));
+
             if *cached != Cached::Missing {
                 let order = cache.borrow().order(&client_order_id).unwrap().cloned();
                 let ts_fill = now_ms - 120 * MINUTE_MS + trade_id;
@@ -2848,6 +2883,7 @@ mod tests {
             UnixNanos::default(),
             false,
             true,
+            None,
         );
 
         cache
@@ -3028,13 +3064,31 @@ mod tests {
         let mut orders = Vec::new();
         let mut trades = Vec::new();
 
-        for (id, sell, price, ts) in [
-            (101, false, "0.200", start + 1_000),
-            (102, true, "0.400", start + 2_000),
-            (103, false, "0.600", start + 3_000),
+        for (id, sell, price, ts, fills) in [
+            (
+                101,
+                false,
+                "0.200",
+                start + 1_000,
+                &[(101, "1.000", "0.000")][..],
+            ),
+            (
+                102,
+                true,
+                "0.400",
+                start + 2_000,
+                &[(102, "1.000", "1.000")],
+            ),
+            (
+                103,
+                false,
+                "0.600",
+                start + 3_000,
+                &[(103, "0.400", "0.000"), (104, "0.600", "0.400")],
+            ),
         ]
         .into_iter()
-        .filter(|(id, _, _, _)| complete || *id == 103)
+        .filter(|(id, ..)| complete || *id == 103)
         {
             let mut order = order_fixture["orders"][0].clone();
             order["order_index"] = json!(id);
@@ -3057,25 +3111,28 @@ mod tests {
             order["updated_at"] = json!(ts);
             orders.push(order);
 
-            let mut trade = trade_fixture["trades"][0].clone();
-            trade["trade_id"] = json!(id);
-            trade["trade_id_str"] = json!(id.to_string());
-            trade["market_id"] = json!(market_id);
-            trade["market_symbol"] = json!("EXAMPLE-A");
-            trade["timestamp"] = json!(ts);
-            trade["size"] = json!("1.000");
-            trade["price"] = json!(price);
-            trade["usd_amount"] = json!(price);
-            trade["is_maker_ask"] = json!(sell);
-            trade["taker_fee"] = json!(0);
-            trade["maker_position_size_before"] = json!(if sell { "1.000" } else { "0.000" });
-            trade["ask_account_id"] = json!(if sell { TEST_ACCOUNT_INDEX_I64 } else { 20 });
-            trade["bid_account_id"] = json!(if sell { 20 } else { TEST_ACCOUNT_INDEX_I64 });
-            trade["ask_client_id_str"] = json!("0");
-            trade["bid_client_id_str"] = json!("0");
-            trade[if sell { "ask_id" } else { "bid_id" }] = json!(id);
-            trade[if sell { "ask_id_str" } else { "bid_id_str" }] = json!(id.to_string());
-            trades.push(trade);
+            for (trade_id, size, position_before) in fills {
+                let mut trade = trade_fixture["trades"][0].clone();
+                trade["trade_id"] = json!(trade_id);
+                trade["trade_id_str"] = json!(trade_id.to_string());
+                trade["market_id"] = json!(market_id);
+                trade["market_symbol"] = json!("EXAMPLE-A");
+                trade["timestamp"] = json!(ts);
+                trade["size"] = json!(size);
+                trade["price"] = json!(price);
+                trade["usd_amount"] =
+                    json!(price.parse::<Decimal>().unwrap() * size.parse::<Decimal>().unwrap());
+                trade["is_maker_ask"] = json!(sell);
+                trade["taker_fee"] = json!(0);
+                trade["maker_position_size_before"] = json!(position_before);
+                trade["ask_account_id"] = json!(if sell { TEST_ACCOUNT_INDEX_I64 } else { 20 });
+                trade["bid_account_id"] = json!(if sell { 20 } else { TEST_ACCOUNT_INDEX_I64 });
+                trade["ask_client_id_str"] = json!("0");
+                trade["bid_client_id_str"] = json!("0");
+                trade[if sell { "ask_id" } else { "bid_id" }] = json!(id);
+                trade[if sell { "ask_id_str" } else { "bid_id_str" }] = json!(id.to_string());
+                trades.push(trade);
+            }
         }
 
         let mut payout = trade_fixture["trades"][1].clone();
@@ -3120,6 +3177,7 @@ mod tests {
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
         let (client, cache, mut execution_rx) =
@@ -3149,9 +3207,9 @@ mod tests {
         };
 
         let expected_trade_ids = if complete {
-            &["101", "102", "103"][..]
+            &["101", "102", "103", "104"][..]
         } else {
-            &["103"][..]
+            &["103", "104"][..]
         };
 
         assert_eq!(
@@ -3200,12 +3258,43 @@ mod tests {
             None,
         );
 
+        let mut replayed_qtys = Vec::new();
+
         while let Ok(event) = execution_rx.try_recv() {
             if let ExecutionEvent::Report(report) = event {
+                if let ExecutionReport::OrderWithFills(order, fills) = &report {
+                    replayed_qtys.push((order.filled_qty, fills[0].last_qty));
+                }
+
                 engine.reconcile_execution_report(&report);
             }
         }
 
+        let applied_trade_ids: BTreeSet<_> = cache
+            .borrow()
+            .orders(None, Some(&id), None, None, None)
+            .iter()
+            .flat_map(|order| order.trade_ids().into_iter().copied().collect::<Vec<_>>())
+            .collect();
+
+        assert_eq!(
+            replayed_qtys,
+            [
+                ("1.000", "1.000"),
+                ("1.000", "1.000"),
+                ("1.000", "0.400"),
+                ("1.000", "0.600"),
+            ]
+            .map(|(filled_qty, last_qty)| (Quantity::from(filled_qty), Quantity::from(last_qty)))
+        );
+        assert_eq!(
+            applied_trade_ids,
+            expected_trade_ids
+                .iter()
+                .copied()
+                .map(TradeId::from)
+                .collect(),
+        );
         assert!(pending.is_applied(&cache.borrow(), client.core.account_id));
         assert_eq!(pending.payout, Decimal::ONE);
         let settled = settle_instrument_close(&mut cache.borrow_mut(), pending.close).unwrap();
@@ -3339,6 +3428,7 @@ mod tests {
             payout_time,
             false,
             Some(instrument_id),
+            None,
             None,
             None,
             None,

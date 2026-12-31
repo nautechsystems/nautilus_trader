@@ -168,6 +168,7 @@ impl KalshiExecutionClient {
             private_key: config.private_key.clone(),
             environment: config.environment,
             base_url_http: config.base_url_http.clone(),
+            base_url_http_read: config.base_url_http_read.clone(),
             base_url_ws: config.base_url_ws.clone(),
             proxy_url: config.proxy_url.clone(),
             http_timeout_secs: config.http_timeout_secs,
@@ -1047,6 +1048,7 @@ impl ExecutionClient for KalshiExecutionClient {
                     &mut order,
                     "VALIDATION_FAILED: unsupported Kalshi limit instruction combination",
                     &self.emitter,
+                    Some(cmd.command_id),
                 )?;
             return Ok(());
         }
@@ -1101,6 +1103,7 @@ impl ExecutionClient for KalshiExecutionClient {
                 cmd.command_id,
                 cmd.ts_init,
                 cmd.correlation_id,
+                None,
             );
 
             let order = self.submission_order(&child)?;
@@ -1134,7 +1137,12 @@ impl ExecutionClient for KalshiExecutionClient {
 
             for (mut order, _) in children {
                 if !state.orders.contains_key(&order.client_order_id()) {
-                    state.deny_submission(&mut order, &reason, &self.emitter)?;
+                    state.deny_submission(
+                        &mut order,
+                        &reason,
+                        &self.emitter,
+                        Some(cmd.command_id),
+                    )?;
                 }
             }
 
@@ -1160,7 +1168,7 @@ impl ExecutionClient for KalshiExecutionClient {
     }
 
     fn cancel_order(&self, cmd: CancelOrder) -> anyhow::Result<()> {
-        self.mutate(&Command::Cancel(cmd))
+        self.mutate(&Command::Cancel(cmd, None))
     }
 
     fn cancel_all_orders(&self, cmd: CancelAllOrders) -> anyhow::Result<()> {
@@ -1223,6 +1231,7 @@ impl ExecutionClient for KalshiExecutionClient {
                 cmd.ts_init,
                 cmd.params.clone(),
                 cmd.correlation_id.or(Some(cmd.command_id)),
+                Some(command_id),
             );
 
             cancels.push(cancel);
@@ -1231,7 +1240,7 @@ impl ExecutionClient for KalshiExecutionClient {
         drop(state);
         drop(cache);
         cancels.sort_by_key(|child| child.client_order_id);
-        self.cancel_batch(cancels, command_id)
+        self.cancel_batch(cancels, command_id, Some(command_id))
     }
 
     fn batch_cancel_orders(&self, cmd: BatchCancelOrders) -> anyhow::Result<()> {
@@ -1247,7 +1256,7 @@ impl ExecutionClient for KalshiExecutionClient {
                         && child.instrument_id == cmd.instrument_id),
             "Kalshi batch cancellation identity or parameters mismatch"
         );
-        self.cancel_batch(cmd.cancels, cmd.command_id)
+        self.cancel_batch(cmd.cancels, cmd.command_id, None)
     }
 
     fn query_account(&self, cmd: QueryAccount) -> anyhow::Result<()> {
@@ -1997,7 +2006,12 @@ impl KalshiExecutionClient {
                 self.private
                     .lock()
                     .expect("private state lock is not poisoned")
-                    .deny_submission(&mut order, &reason.to_string(), &self.emitter)?;
+                    .deny_submission(
+                        &mut order,
+                        &reason.to_string(),
+                        &self.emitter,
+                        Some(cmd.command_id),
+                    )?;
                 return Ok(None);
             }
         };
@@ -2014,7 +2028,12 @@ impl KalshiExecutionClient {
                 self.private
                     .lock()
                     .expect("private state lock is not poisoned")
-                    .deny_submission(&mut order, &reason.to_string(), &self.emitter)?;
+                    .deny_submission(
+                        &mut order,
+                        &reason.to_string(),
+                        &self.emitter,
+                        Some(cmd.command_id),
+                    )?;
                 return Ok(None);
             }
         };
@@ -2053,6 +2072,7 @@ impl KalshiExecutionClient {
         );
 
         Ok(Some(submit::Submission {
+            command_id: cmd.command_id,
             order,
             position_qty,
             definition,
@@ -2069,7 +2089,12 @@ impl KalshiExecutionClient {
         }))
     }
 
-    fn cancel_batch(&self, cancels: Vec<CancelOrder>, command_id: UUID4) -> anyhow::Result<()> {
+    fn cancel_batch(
+        &self,
+        cancels: Vec<CancelOrder>,
+        command_id: UUID4,
+        outcome_causation_id: Option<UUID4>,
+    ) -> anyhow::Result<()> {
         if self
             .private
             .lock()
@@ -2109,7 +2134,7 @@ impl KalshiExecutionClient {
                     && cached.exec_algorithm_id().is_none(),
                 "Kalshi batch cancellation command or cached identity mismatch"
             );
-            selected.push((Command::Cancel(cmd), cached));
+            selected.push((Command::Cancel(cmd, outcome_causation_id), cached));
         }
 
         self.private
@@ -2175,7 +2200,7 @@ impl KalshiExecutionClient {
                 cmd.instrument_id,
                 cmd.venue_order_id,
             ),
-            Command::Cancel(cmd) => (
+            Command::Cancel(cmd, _) => (
                 cmd.trader_id,
                 cmd.client_id,
                 cmd.strategy_id,
@@ -2303,6 +2328,7 @@ impl KalshiExecutionClient {
                 id,
                 PendingMutation {
                     command_id: command.id(),
+                    causation_id: command.causation_id(),
                     started: self.clock.get_time_ns(),
                     dispatched: false,
                     acknowledgement: None,
@@ -2421,7 +2447,7 @@ mod tests {
 
         let routes = Router::new()
             .route(
-                "/portfolio/events/orders",
+                "/write/portfolio/events/orders",
                 post({
                     let writes = Arc::clone(&writes);
                     move || {
@@ -2482,7 +2508,8 @@ mod tests {
         let config = KalshiExecutionClientConfig {
             api_key_id: transport.api_key_id,
             private_key: transport.private_key,
-            base_url_http: Some(url),
+            base_url_http: Some(format!("{}/write", url.expose_secret()).into()),
+            base_url_http_read: Some(url),
             quota_tier_override: Some("advanced".into()),
             ..Default::default()
         };
@@ -2939,7 +2966,13 @@ mod tests {
                 .refresh(Decimal::from(3), HashMap::new())
                 .unwrap();
             state
-                .submit(&mut order, Decimal::new(7845, 4), None, &client.emitter)
+                .submit(
+                    &mut order,
+                    Decimal::new(7845, 4),
+                    None,
+                    &client.emitter,
+                    None,
+                )
                 .unwrap();
         }
 
@@ -3047,11 +3080,14 @@ mod tests {
             let other_id = other.client_order_id();
             state.restore(other);
             state.epoch = Some((3, 4));
+
             if let Some(dispatched) = dispatched {
+                let command_id = UUID4::new();
                 state.mutations.insert(
                     if other_order { other_id } else { id },
                     PendingMutation {
-                        command_id: UUID4::new(),
+                        command_id,
+                        causation_id: command_id,
                         terms: None,
                         acknowledgement: None,
                         started: order.ts_last(),
@@ -3073,6 +3109,7 @@ mod tests {
                 None,
                 UUID4::new(),
                 UnixNanos::default(),
+                None,
                 None,
                 None,
             ))

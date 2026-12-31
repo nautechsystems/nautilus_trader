@@ -70,6 +70,32 @@ def test_deribit_data_config_book_timer_defaults() -> None:
     assert override.book_stale_threshold_secs == 0
 
 
+def test_deribit_data_config_heartbeat_default() -> None:
+    """
+    Preserve the 30 second default when the constructor omits the interval.
+    """
+    assert DeribitDataClientConfig().heartbeat_interval_secs == 30
+
+
+@pytest.mark.parametrize("interval", [10, 300])
+def test_deribit_data_config_accepts_heartbeat_interval_boundary(interval: int) -> None:
+    """
+    Preserve both inclusive limits in the Python config.
+    """
+    config = DeribitDataClientConfig(heartbeat_interval_secs=interval)
+
+    assert config.heartbeat_interval_secs == interval
+
+
+@pytest.mark.parametrize("interval", [0, 9, 301])
+def test_deribit_data_config_rejects_invalid_heartbeat_interval(interval: int) -> None:
+    """
+    Report the heartbeat field and allowed range in the Python exception.
+    """
+    with pytest.raises(ValueError, match=r"heartbeat_interval_secs.*\[10, 300\]"):
+        DeribitDataClientConfig(heartbeat_interval_secs=interval)
+
+
 def test_live_node_builder_accepts_deribit_data_factory() -> None:
     """
     Test live node builder accepts deribit data factory.

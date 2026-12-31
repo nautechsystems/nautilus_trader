@@ -22,17 +22,21 @@ use datafusion::arrow::ipc::reader::StreamReader;
 use nautilus_core::UnixNanos;
 use nautilus_model::{
     data::{
-        BookOrder, Data, FundingRateUpdate, OrderBookDelta, OrderBookDeltas, QuoteTick, TradeTick,
+        BookOrder, Data, FundingRateUpdate, InstrumentClose, OrderBookDelta, OrderBookDeltas,
+        QuoteTick, TradeTick,
     },
-    enums::{AggressorSide, BookAction, OrderSide},
-    identifiers::{InstrumentId, TradeId},
-    types::{Price, Quantity},
+    enums::{AggressorSide, BookAction, InstrumentCloseType, LiquiditySide, OrderSide},
+    identifiers::{AccountId, ClientId, InstrumentId, TradeId, Venue, VenueOrderId},
+    reports::{ExecutionMassStatus, FillReport, mass_status::OptionDelivery},
+    types::{Money, Price, Quantity},
 };
 use nautilus_persistence::{
     backend::parquet::catalog::ParquetDataCatalog,
     writer::feather::{FeatherWriter, RotationConfig, WriterClock},
 };
+use nautilus_serialization::arrow::DecodeTypedFromRecordBatch;
 use rstest::rstest;
+use rust_decimal::Decimal;
 use tempfile::TempDir;
 
 #[rstest]
@@ -325,6 +329,107 @@ fn test_write_batch_keeps_each_instrument_precision_in_one_file() {
         read_run(temp_dir.path()),
         deltas.into_iter().map(Data::from).collect::<Vec<_>>(),
     );
+}
+
+#[rstest]
+fn test_write_fill_reports_keeps_settlement_separate_from_ordinary_fill() {
+    let temp_dir = TempDir::new().unwrap();
+    let mut writer = run_writer(temp_dir.path());
+    let (ordinary, settlement) = fill_and_settlement();
+
+    writer.write(ordinary.clone()).unwrap();
+    writer.write(settlement.clone()).unwrap();
+    writer.close().unwrap();
+
+    assert_eq!(
+        read_records::<FillReport>(temp_dir.path()),
+        vec![ordinary, settlement],
+    );
+}
+
+#[rstest]
+fn test_write_mass_status_round_trips_with_and_without_evidence() {
+    let temp_dir = TempDir::new().unwrap();
+    let mut writer = run_writer(temp_dir.path());
+    let (ordinary, settlement) = fill_and_settlement();
+
+    let mut ordinary_only = ExecutionMassStatus::new(
+        ClientId::from("CLIENT-001"),
+        AccountId::from("SIM-001"),
+        Venue::from("SIM"),
+        UnixNanos::from(5),
+        None,
+    );
+
+    ordinary_only.add_fill_reports(vec![ordinary]);
+
+    let mut mixed = ordinary_only.clone();
+    mixed.ts_init = UnixNanos::from(6);
+    mixed.add_fill_reports(vec![settlement]);
+    mixed.set_option_deliveries(vec![OptionDelivery {
+        close: InstrumentClose::new(
+            InstrumentId::from("AUDUSD-C.SIM"),
+            Price::from("0.0215"),
+            InstrumentCloseType::ContractExpired,
+            UnixNanos::from(3),
+            UnixNanos::from(4),
+        ),
+        signed_qty: Decimal::new(-15, 1),
+    }]);
+    mixed.set_report_window(Some(UnixNanos::from(1)), false);
+
+    writer.write(ordinary_only.clone()).unwrap();
+    writer.write(mixed.clone()).unwrap();
+    writer.close().unwrap();
+
+    assert_eq!(
+        read_records::<ExecutionMassStatus>(temp_dir.path()),
+        vec![ordinary_only, mixed],
+    );
+}
+
+// Returns reports that share a venue order ID
+fn fill_and_settlement() -> (FillReport, FillReport) {
+    let ordinary = FillReport::new(
+        AccountId::from("SIM-001"),
+        InstrumentId::from("AUD/USD.SIM"),
+        VenueOrderId::from("V-1"),
+        TradeId::from("T-1"),
+        OrderSide::Sell,
+        Quantity::from("100"),
+        Price::from("0.80000"),
+        Money::from("1.25 USD"),
+        LiquiditySide::Taker,
+        None,
+        None,
+        UnixNanos::from(1),
+        UnixNanos::from(2),
+        None,
+    );
+
+    let settlement = FillReport {
+        trade_id: TradeId::from("T-SETTLEMENT"),
+        last_qty: Quantity::from("75"),
+        last_px: Price::from("0.25000"),
+        commission: Money::from("0.50 USD"),
+        ts_event: UnixNanos::from(3),
+        ts_init: UnixNanos::from(4),
+        is_settlement: true,
+        ..ordinary
+    };
+
+    (ordinary, settlement)
+}
+
+fn read_records<T: DecodeTypedFromRecordBatch>(root: &std::path::Path) -> Vec<T> {
+    collect_feather_files(root)
+        .into_iter()
+        .flat_map(|path| StreamReader::try_new(File::open(path).unwrap(), None).unwrap())
+        .flat_map(|batch| {
+            let batch = batch.unwrap();
+            T::decode_typed_batch(&batch.schema().metadata().into(), batch).unwrap()
+        })
+        .collect()
 }
 
 fn book_add(instrument_id: InstrumentId, price: Price, size: Quantity, ts: u64) -> OrderBookDelta {

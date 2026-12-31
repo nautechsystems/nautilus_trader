@@ -185,6 +185,7 @@ pub(super) async fn enqueue_refresh_after_delay(
     }
 
     log::debug!("Refreshing authentication token...");
+
     let mut refresh_params = DeribitRefreshTokenParams {
         grant_type: "refresh_token".to_string(),
         refresh_token,
@@ -226,9 +227,11 @@ mod tests {
         .await;
 
         let command = cmd_rx.try_recv().expect("refresh command");
+
         let HandlerCommand::Authenticate { auth_params } = command else {
             panic!("expected authenticate command");
         };
+
         let auth_params: serde_json::Value =
             serde_json::from_str(auth_params.expose_secret()).expect("valid auth params");
         assert_eq!(

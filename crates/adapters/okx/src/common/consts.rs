@@ -26,9 +26,12 @@ use nautilus_model::{
 };
 use ustr::Ustr;
 
-use super::enums::{
-    OKXBookChannel, OKXContractType, OKXInstrumentType, OKXTargetCurrency, OKXTradeMode,
-    OKXVipLevel,
+use super::{
+    enums::{
+        OKXBookChannel, OKXContractType, OKXInstrumentType, OKXTargetCurrency, OKXTradeMode,
+        OKXVipLevel,
+    },
+    models::OKXInstrument,
 };
 
 /// Venue identifier string.
@@ -54,6 +57,9 @@ pub const OKX_RECONCILIATION_LOOKBACK_DEFAULT_MINS: u64 = 3 * 24 * 60;
 /// Seven days is the longest complete window across the regular order history and spread trade
 /// history endpoints used for reconciliation.
 pub const OKX_RECONCILIATION_LOOKBACK_MAX_MINS: u64 = 7 * 24 * 60;
+
+/// Maximum number of regular orders per HTTP batch cancel request.
+pub const OKX_HTTP_CANCEL_BATCH_SIZE: usize = 20;
 
 // Use the canonical host with www to avoid cross-domain redirects which may
 // strip authentication headers in some HTTP clients and middleboxes.
@@ -470,6 +476,7 @@ pub fn spot_trade_quote_ccy_wire_value(
     let Some(ccy) = configured.map(str::trim).filter(|value| !value.is_empty()) else {
         return Ok(None);
     };
+
     let ccy = Ustr::from(ccy);
 
     if available.is_empty() {
@@ -514,6 +521,25 @@ pub fn resolve_instrument_families(
         }
         _ => Some(vec![]),
     }
+}
+
+pub(crate) fn instrument_family_in_scope(
+    instrument: &OKXInstrument,
+    families: Option<&[String]>,
+) -> bool {
+    let Some(families) = families.filter(|families| !families.is_empty()) else {
+        return true;
+    };
+
+    let family = match instrument.inst_type {
+        OKXInstrumentType::Swap | OKXInstrumentType::Futures | OKXInstrumentType::Option => {
+            Some(instrument.inst_family.as_str())
+        }
+        OKXInstrumentType::Events => instrument.series_id.map(|series| series.as_str()),
+        _ => return true,
+    };
+
+    family.is_some_and(|family| families.iter().any(|configured| configured == family))
 }
 
 /// Clamps a requested book depth to the nearest OKX-supported value.

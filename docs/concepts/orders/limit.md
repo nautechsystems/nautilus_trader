@@ -19,29 +19,20 @@ Futures contracts. Set a limit price of 5000 USDT to act as a market maker.
 
 ```rust tab="Rust"
 use nautilus_model::{
-    enums::{OrderSide, TimeInForce},
+    enums::OrderSide,
     identifiers::InstrumentId,
     types::{Price, Quantity},
 };
 
-let order = self.order().limit(
-    InstrumentId::from("ETHUSDT-PERP.BINANCE"),
-    OrderSide::Sell,
-    Quantity::from(20),
-    Price::from("5000.00"),
-    Some(TimeInForce::Gtc), // optional (default GTC)
-    None,                   // expire_time
-    Some(true),             // post_only (default false)
-    Some(false),            // reduce_only (default false)
-    None,                   // quote_quantity (default false)
-    None,                   // display_qty (default full display)
-    None,                   // emulation_trigger
-    None,                   // trigger_instrument_id
-    None,                   // exec_algorithm_id
-    None,                   // exec_algorithm_params
-    None,                   // tags
-    None,                   // client_order_id
-);
+let order = self
+    .order()
+    .limit()
+    .instrument_id(InstrumentId::from("ETHUSDT-PERP.BINANCE"))
+    .order_side(OrderSide::Sell)
+    .quantity(Quantity::from(20))
+    .price(Price::from("5000.00"))
+    .post_only(true) // optional (default false); time_in_force defaults to GTC
+    .call();
 ```
 
 ```python tab="Python"

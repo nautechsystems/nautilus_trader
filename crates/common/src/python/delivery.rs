@@ -46,9 +46,13 @@ use crate::{
         Actor, BarReplay, CallbackPayload, DataActorNative,
         data_actor::{DataActorCore, log_error, log_not_running, log_received},
         indicators::SharedActorIndicator,
-        registry::{DetachedCallback, actor_exists, reserve_actor_detached},
+        registry::{
+            DetachedCallback, actor_exists, registration_is_current, registration_snapshot,
+            reserve_actor_detached,
+        },
     },
-    messages::system::{QueueStateChanged, SocketStateChanged},
+    component::DetachedHook,
+    messages::system::{ComponentStateChanged, QueueStateChanged, SocketStateChanged},
     python::entry::failure,
     signal::Signal,
     timer::TimeEvent,
@@ -405,6 +409,50 @@ pub(super) fn call_current_hook(
     Ok(true)
 }
 
+/// Prepares a detached synchronous `on_component_state` hook for `component`.
+///
+/// Logs receipt and verifies `is_running()` while component access is held, then returns a
+/// closure that invokes the Python hook after that access is released while rechecking
+/// registration identity and lifecycle generation before invocation.
+pub fn component_state_hook<T: HookOwner>(
+    component: &T,
+    event: &ComponentStateChanged,
+) -> DetachedHook {
+    log_received(&event);
+
+    if !component.core().is_running() {
+        log_not_running(&event);
+        return Box::new(|| Ok(()));
+    }
+
+    let Some(call) = component.hook("on_component_state") else {
+        return Box::new(|| Ok(()));
+    };
+
+    let event = event.clone();
+    let actor_id = component.core().actor_id().inner();
+    let snapshot = registration_snapshot(&actor_id);
+
+    Box::new(move || {
+        let mut error = None;
+        call.call(
+            || {
+                snapshot.as_ref().is_none_or(|(identity, generation)| {
+                    registration_is_current(&actor_id, identity, *generation)
+                })
+            },
+            |py| event.to_pyobject(py),
+            |e| error = Some(failure("on_component_state", &e)),
+        );
+
+        if let Some(e) = error {
+            return Err(e);
+        }
+
+        Ok(())
+    })
+}
+
 /// Calls the Python hook for `event` on `instance` under synchronous delivery.
 ///
 /// The caller holds access to the component for the whole call. Does nothing when `instance` is
@@ -508,6 +556,8 @@ data_events! {
     Time(TimeEvent) => "on_time_event", |py, event| event.clone().into_py_any(py);
     Data(CustomData) => "on_data", |py, data| Ok(Py::new(py, data.clone())?.into_any());
     Signal(Signal) => "on_signal", |py, signal| signal.clone().into_py_any(py);
+    ComponentState(ComponentStateChanged) => "on_component_state",
+        |py, event| event.clone().into_py_any(py);
     QueueState(QueueStateChanged) => "on_queue_state", |py, event| event.clone().into_py_any(py);
     SocketState(SocketStateChanged) => "on_socket_state", |py, event| event.clone().into_py_any(py);
     Instrument(InstrumentAny) => "on_instrument",

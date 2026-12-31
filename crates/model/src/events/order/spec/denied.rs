@@ -46,6 +46,7 @@ pub struct OrderDeniedSpec {
     pub ts_event: UnixNanos,
     #[builder(default = UnixNanos::default())]
     pub ts_init: UnixNanos,
+    pub causation_id: Option<UUID4>,
 }
 
 impl<S: order_denied_spec_builder::IsComplete> OrderDeniedSpecBuilder<S> {
@@ -63,6 +64,7 @@ impl<S: order_denied_spec_builder::IsComplete> OrderDeniedSpecBuilder<S> {
             spec.event_id,
             spec.ts_event,
             spec.ts_init,
+            spec.causation_id,
         )
     }
 }

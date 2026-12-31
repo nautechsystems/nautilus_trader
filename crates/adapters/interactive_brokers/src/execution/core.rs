@@ -108,7 +108,7 @@ pub(super) use super::{
         parse_order_status_to_report,
     },
     reports::{IbReportClient, IbReportContext, OrderEvidence},
-    transform::nautilus_order_to_ib_order,
+    transform::{nautilus_order_to_ib_order, requested_display_size},
 };
 use super::{
     incarnations::OrderIncarnationGroup,
@@ -364,6 +364,8 @@ pub(super) struct TrackedOrder {
     pub(super) accepted: bool,
     pub(super) avg_px: Option<Price>,
     pub(super) pending_cancel: bool,
+    pub(super) pending_cancel_command_id: Option<UUID4>,
+    pub(super) pending_cancel_ambiguous: bool,
     pub(super) pending_modify: Option<PendingModifyValues>,
     pub(super) perm_id: i64,
     pub(super) spread_fill_ids: ahash::AHashSet<String>,
@@ -395,6 +397,7 @@ pub(super) struct PendingModifyValues {
     pub(super) limit_price: Option<f64>,
     pub(super) aux_price: Option<f64>,
     pub(super) trail_stop_price: Option<f64>,
+    pub(super) command_id: Option<UUID4>,
 }
 
 const AMENDMENT_TOLERANCE: f64 = 1e-9;
@@ -733,6 +736,17 @@ impl InteractiveBrokersExecutionClient {
         }
     }
 
+    fn modify_display_size(&self, cmd: &ModifyOrder) -> anyhow::Result<Option<i32>> {
+        if cmd.quantity.is_none() {
+            return Ok(None);
+        }
+
+        match self.core.cache().order(&cmd.client_order_id) {
+            Some(order) => requested_display_size(&order),
+            None => Ok(None),
+        }
+    }
+
     pub(super) fn reserve_next_local_order_id(
         next_order_id: &Arc<Mutex<i32>>,
     ) -> anyhow::Result<i32> {
@@ -893,6 +907,8 @@ impl InteractiveBrokersExecutionClient {
                         accepted: true,
                         avg_px: None,
                         pending_cancel: false,
+                        pending_cancel_command_id: None,
+                        pending_cancel_ambiguous: false,
                         pending_modify: None,
                         perm_id: data.order.perm_id,
                         spread_fill_ids: AHashSet::new(),
@@ -1125,6 +1141,7 @@ impl ExecutionClient for InteractiveBrokersExecutionClient {
                 cmd.instrument_id,
                 cmd.order_init.client_order_id,
                 &reason,
+                Some(cmd.command_id),
             )?;
             return Ok(());
         }
@@ -1832,6 +1849,7 @@ impl ExecutionClient for InteractiveBrokersExecutionClient {
                                 report.venue_position_id,
                                 Some(report.commission),
                                 None,
+                                None,
                             )))
                         } else {
                             ExecutionEvent::Report(ExecutionReport::Fill(Box::new(report)))
@@ -1849,6 +1867,8 @@ impl ExecutionClient for InteractiveBrokersExecutionClient {
                         && let Some(order) = state.order_by_client_mut(client_order_id)
                     {
                         order.pending_cancel = false;
+                        order.pending_cancel_ambiguous = false;
+                        order.pending_cancel_command_id = None;
                     }
 
                     // The order is absent from open orders, so any unfilled remainder
@@ -1878,6 +1898,7 @@ impl ExecutionClient for InteractiveBrokersExecutionClient {
                                 ts_init,
                                 &exec_sender,
                                 "cancelled remainder after partial-fill recovery",
+                                None,
                             );
                         }
                         Some(_) => {}
@@ -1896,7 +1917,11 @@ impl ExecutionClient for InteractiveBrokersExecutionClient {
             let was_pending_cancel = orders.lock().is_ok_and(|mut state| {
                 state
                     .order_by_client_mut(client_order_id)
-                    .is_some_and(|order| std::mem::replace(&mut order.pending_cancel, false))
+                    .is_some_and(|order| {
+                        order.pending_cancel_command_id = None;
+                        order.pending_cancel_ambiguous = false;
+                        std::mem::replace(&mut order.pending_cancel, false)
+                    })
             });
 
             if was_pending_cancel {
@@ -1910,6 +1935,7 @@ impl ExecutionClient for InteractiveBrokersExecutionClient {
                     ts_init,
                     &exec_sender,
                     "missing open order",
+                    None,
                 );
                 return;
             }
@@ -1984,10 +2010,12 @@ impl ExecutionClient for InteractiveBrokersExecutionClient {
         let ib_account = self.ib_account;
         let client_clone = client.as_arc().clone();
         let request_timeout_secs = self.config.request_timeout;
+        let display_size = self.modify_display_size(&cmd)?;
 
         let future = async move {
             if let Err(e) = Self::handle_modify_order_async(
                 &cmd,
+                display_size,
                 &client_clone,
                 &orders,
                 &instrument_provider,
@@ -2064,6 +2092,7 @@ impl ExecutionClient for InteractiveBrokersExecutionClient {
                 account_id,
                 &exec_sender,
                 clock.get_time_ns(),
+                Some(cmd.command_id),
             );
         }
 
@@ -2119,6 +2148,8 @@ impl ExecutionClient for InteractiveBrokersExecutionClient {
     }
 
     fn cancel_all_orders(&self, cmd: CancelAllOrders) -> anyhow::Result<()> {
+        let cancel_all_command_id = cmd.causation_id.unwrap_or(cmd.command_id);
+
         // Orders still awaiting submission have not reached IB, so they are canceled here and
         // their submissions stop before IB
         let awaiting = self
@@ -2137,6 +2168,7 @@ impl ExecutionClient for InteractiveBrokersExecutionClient {
                     self.core.account_id,
                     &exec_sender,
                     ts_event,
+                    Some(cancel_all_command_id),
                 )?;
             }
         }
@@ -2184,6 +2216,7 @@ impl ExecutionClient for InteractiveBrokersExecutionClient {
                 orders_to_cancel,
                 &provider,
                 cmd.order_side,
+                cancel_all_command_id,
             )
             .await
             {
@@ -2589,6 +2622,7 @@ impl InteractiveBrokersExecutionClient {
             cmd.instrument_id,
             cmd.order_init.client_order_id,
             &reason,
+            Some(cmd.command_id),
         )
     }
 
@@ -2600,6 +2634,7 @@ impl InteractiveBrokersExecutionClient {
                 cmd.instrument_id,
                 order_init.client_order_id,
                 reason,
+                Some(cmd.command_id),
             )?;
         }
 
@@ -2617,6 +2652,7 @@ impl InteractiveBrokersExecutionClient {
         ts_init: UnixNanos,
         exec_sender: &EventSender<ExecutionEvent>,
         context: &str,
+        causation_id: Option<UUID4>,
     ) {
         let event = OrderCanceled::new(
             trader_id,
@@ -2630,6 +2666,7 @@ impl InteractiveBrokersExecutionClient {
             Some(venue_order_id),
             Some(account_id),
             None,
+            causation_id,
         );
 
         if exec_sender
@@ -2652,6 +2689,7 @@ impl InteractiveBrokersExecutionClient {
         instrument_id: InstrumentId,
         client_order_id: ClientOrderId,
         reason: &str,
+        causation_id: Option<UUID4>,
     ) -> anyhow::Result<()> {
         let ts_event = get_atomic_clock_realtime().get_time_ns();
         let exec_sender = get_exec_event_sender();
@@ -2663,9 +2701,11 @@ impl InteractiveBrokersExecutionClient {
             reason,
             &exec_sender,
             ts_event,
+            causation_id,
         )
     }
 
+    #[allow(clippy::too_many_arguments)] // Event construction preserves the submit context.
     pub(super) fn send_order_denied_to(
         trader_id: TraderId,
         strategy_id: StrategyId,
@@ -2674,6 +2714,7 @@ impl InteractiveBrokersExecutionClient {
         reason: &str,
         exec_sender: &EventSender<ExecutionEvent>,
         ts_event: UnixNanos,
+        causation_id: Option<UUID4>,
     ) -> anyhow::Result<()> {
         let event = OrderDenied::new(
             trader_id,
@@ -2684,6 +2725,7 @@ impl InteractiveBrokersExecutionClient {
             UUID4::new(),
             ts_event,
             ts_event,
+            causation_id,
         );
 
         exec_sender
@@ -2698,7 +2740,7 @@ impl InteractiveBrokersExecutionClient {
         ts_event: UnixNanos,
         account_id: AccountId,
     ) -> anyhow::Result<()> {
-        let mut event = OrderModifyDenied::new(
+        let event = OrderModifyDenied::new(
             cmd.trader_id,
             cmd.strategy_id,
             cmd.instrument_id,
@@ -2709,8 +2751,9 @@ impl InteractiveBrokersExecutionClient {
             ts_event,
             cmd.venue_order_id,
             Some(account_id),
+            Some(cmd.command_id),
         );
-        event.causation_id = Some(cmd.command_id);
+
         exec_sender
             .send(ExecutionEvent::Order(OrderEventAny::ModifyDenied(event)))
             .map_err(|e| anyhow::anyhow!("Failed to send order modify denied event: {e}"))
@@ -2724,7 +2767,7 @@ impl InteractiveBrokersExecutionClient {
         ts_event: UnixNanos,
         account_id: AccountId,
     ) -> anyhow::Result<()> {
-        let mut event = OrderCancelDenied::new(
+        let event = OrderCancelDenied::new(
             target_order.map_or(cmd.trader_id, |order| order.trader_id()),
             target_order.map_or(cmd.strategy_id, |order| order.strategy_id()),
             target_order.map_or(cmd.instrument_id, |order| order.instrument_id()),
@@ -2737,8 +2780,9 @@ impl InteractiveBrokersExecutionClient {
                 .and_then(|order| order.venue_order_id())
                 .or(cmd.venue_order_id),
             Some(account_id),
+            Some(cmd.command_id),
         );
-        event.causation_id = Some(cmd.command_id);
+
         exec_sender
             .send(ExecutionEvent::Order(OrderEventAny::CancelDenied(event)))
             .map_err(|e| anyhow::anyhow!("Failed to send order cancel denied event: {e}"))
@@ -2752,7 +2796,7 @@ impl InteractiveBrokersExecutionClient {
         ts_event: UnixNanos,
         account_id: AccountId,
     ) -> anyhow::Result<()> {
-        let mut event = OrderCancelRejected::new(
+        let event = OrderCancelRejected::new(
             target_order.trader_id(),
             target_order.strategy_id(),
             target_order.instrument_id(),
@@ -2764,8 +2808,9 @@ impl InteractiveBrokersExecutionClient {
             false,
             target_order.venue_order_id(),
             Some(account_id),
+            Some(causation_id),
         );
-        event.causation_id = Some(causation_id);
+
         exec_sender
             .send(ExecutionEvent::Order(OrderEventAny::CancelRejected(event)))
             .map_err(|e| anyhow::anyhow!("Failed to send order cancel rejected event: {e}"))
@@ -2837,6 +2882,7 @@ impl InteractiveBrokersExecutionClient {
                 request_timeout_secs,
                 None,
                 target_order.is_pending_cancel(),
+                Some(cmd.command_id),
             )
             .await;
 
@@ -2969,7 +3015,8 @@ impl InteractiveBrokersExecutionClient {
 
         // A strategy cancel already published PENDING_CANCEL, so only the tracking records it
         let result = if target_order.is_pending_cancel() {
-            Self::track_pending_cancel(cmd.client_order_id, orders).map(|_| ())
+            Self::track_pending_cancel(cmd.client_order_id, orders, Some(cmd.command_id))
+                .map(|_| ())
         } else {
             Self::emit_order_pending_cancel(
                 ib_order_id,
@@ -2979,6 +3026,7 @@ impl InteractiveBrokersExecutionClient {
                 exec_sender,
                 ts_init,
                 account_id,
+                Some(cmd.command_id),
             )
         };
 
@@ -3077,6 +3125,7 @@ impl InteractiveBrokersExecutionClient {
                 Some(order_selector.venue_order_id()),
                 Some(account_id),
                 None,
+                None,
             );
             exec_sender
                 .send(ExecutionEvent::Order(OrderEventAny::Canceled(event)))
@@ -3167,6 +3216,7 @@ impl InteractiveBrokersExecutionClient {
         }
     }
 
+    #[allow(clippy::too_many_arguments)] // Cancel-all routing preserves the command context.
     async fn handle_cancel_all_orders_async(
         client: &Arc<Client>,
         orders: &OrderTracker,
@@ -3178,6 +3228,7 @@ impl InteractiveBrokersExecutionClient {
         orders_to_cancel: Vec<(ClientOrderId, Option<VenueOrderId>)>,
         provider: &Arc<InteractiveBrokersInstrumentProvider>,
         order_side: Option<OrderSide>,
+        command_id: UUID4,
     ) -> anyhow::Result<()> {
         let mut handled = AHashSet::new();
         let mut individual = Vec::new();
@@ -3198,6 +3249,7 @@ impl InteractiveBrokersExecutionClient {
                         request_timeout_secs,
                         order_side,
                         false,
+                        Some(command_id),
                     )
                     .await
                     .map_err(|failure| anyhow::anyhow!("Grouped cancel-all failed: {failure:?}"))?;
@@ -3266,6 +3318,7 @@ impl InteractiveBrokersExecutionClient {
                     exec_sender,
                     ts_init,
                     account_id,
+                    Some(command_id),
                 ) {
                     tracing::error!(
                         "Failed to emit pending cancel for order {} (IB order ID: {}): {e}",
@@ -3287,6 +3340,7 @@ impl InteractiveBrokersExecutionClient {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)] // Pending cancel emission preserves command correlation.
     pub(super) fn emit_order_pending_cancel(
         _order_id: i32,
         client_order_id: ClientOrderId,
@@ -3295,9 +3349,10 @@ impl InteractiveBrokersExecutionClient {
         exec_sender: &EventSender<ExecutionEvent>,
         ts_init: UnixNanos,
         account_id: AccountId,
+        causation_id: Option<UUID4>,
     ) -> anyhow::Result<()> {
         let Some((trader_id, strategy_id, instrument_id)) =
-            Self::track_pending_cancel(client_order_id, orders)?
+            Self::track_pending_cancel(client_order_id, orders, causation_id)?
         else {
             return Ok(());
         };
@@ -3313,6 +3368,7 @@ impl InteractiveBrokersExecutionClient {
             ts_init,
             false,
             Some(venue_order_id),
+            causation_id,
         );
 
         exec_sender
@@ -3326,6 +3382,7 @@ impl InteractiveBrokersExecutionClient {
     pub(super) fn track_pending_cancel(
         client_order_id: ClientOrderId,
         orders: &OrderTracker,
+        causation_id: Option<UUID4>,
     ) -> anyhow::Result<Option<(TraderId, StrategyId, InstrumentId)>> {
         let mut state = orders.lock()?;
         let order = state
@@ -3333,10 +3390,20 @@ impl InteractiveBrokersExecutionClient {
             .context("Tracked state not found for pending cancel order")?;
 
         if order.pending_cancel {
+            if let Some(new_id) = causation_id
+                && (order.pending_cancel_ambiguous
+                    || order.pending_cancel_command_id != Some(new_id))
+            {
+                order.pending_cancel_command_id = None;
+                order.pending_cancel_ambiguous = true;
+            }
+
             return Ok(None);
         }
 
         order.pending_cancel = true;
+        order.pending_cancel_command_id = causation_id;
+        order.pending_cancel_ambiguous = false;
         Ok(Some((
             order.trader_id,
             order.strategy_id,

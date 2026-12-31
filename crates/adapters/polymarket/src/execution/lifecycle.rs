@@ -377,7 +377,7 @@ impl PolymarketExecutionClient {
         let unfinished = self.ws_dispatch_state.lock().finish_unsubmitted_modifies();
         let ts_event = self.clock.get_time_ns();
 
-        for (client_order_id, venue_order_id, cancel_ts) in unfinished {
+        for (client_order_id, venue_order_id, cancel_ts, command_id) in unfinished {
             let Some(order) = self.core.cache().order_owned(&client_order_id) else {
                 log::error!(
                     "Cannot finish interrupted Polymarket modification for {client_order_id}: order not found in cache"
@@ -390,14 +390,18 @@ impl PolymarketExecutionClient {
                 Some(venue_order_id),
                 "Polymarket modification was interrupted during shutdown",
                 ts_event,
-                None,
+                command_id,
             );
 
             if let Some(cancel_ts) = cancel_ts
                 && !self.fill_tracker.is_fully_filled(&venue_order_id)
             {
-                self.emitter
-                    .emit_order_canceled(&order, Some(venue_order_id), cancel_ts);
+                self.emitter.emit_order_canceled(
+                    &order,
+                    Some(venue_order_id),
+                    cancel_ts,
+                    command_id,
+                );
             }
         }
     }
@@ -2932,6 +2936,7 @@ mod tests {
                 order.client_order_id(),
                 old_venue_order_id,
                 instrument.id(),
+                None,
             ));
             assert!(state.set_modify_replacement(
                 order.client_order_id(),
@@ -4356,6 +4361,7 @@ mod tests {
             UUID4::new(),
             UnixNanos::default(),
             None,
+            None,
         );
 
         let batch_error = client
@@ -4375,6 +4381,7 @@ mod tests {
             None,
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         );
@@ -4397,6 +4404,7 @@ mod tests {
             None,
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         );
@@ -4434,6 +4442,7 @@ mod tests {
                 None,
                 UUID4::new(),
                 UnixNanos::default(),
+                None,
                 None,
                 None,
             )
@@ -4764,6 +4773,7 @@ mod tests {
                 abandoned_client_order_id,
                 abandoned_venue_order_id,
                 instrument_id,
+                None,
             ));
             assert!(state.confirm_modify_cancel(
                 abandoned_client_order_id,
@@ -4774,6 +4784,7 @@ mod tests {
                 unresolved_client_order_id,
                 unresolved_venue_order_id,
                 instrument_id,
+                None,
             ));
             assert!(state.set_modify_replacement(
                 unresolved_client_order_id,
@@ -4798,6 +4809,7 @@ mod tests {
                 abandoned_client_order_id,
                 abandoned_venue_order_id,
                 instrument_id,
+                None,
             ));
             assert_eq!(
                 state
@@ -4845,11 +4857,13 @@ mod tests {
             abandoned_client_order_id,
             abandoned_venue_order_id,
             instrument_id,
+            None,
         ));
         assert!(!state.begin_modify(
             unresolved_client_order_id,
             unresolved_venue_order_id,
             instrument_id,
+            None,
         ));
         assert_eq!(
             state
@@ -4884,6 +4898,7 @@ mod tests {
                 abandoned_client_order_id,
                 abandoned_venue_order_id,
                 instrument_id,
+                None,
             ));
             assert!(state.confirm_modify_cancel(
                 abandoned_client_order_id,

@@ -28,7 +28,9 @@ use crate::{
 #[pymethods]
 impl OrderEmulated {
     /// Represents an event where an order has become emulated by the Nautilus system.
+    #[expect(clippy::too_many_arguments)]
     #[new]
+    #[pyo3(signature = (trader_id, strategy_id, instrument_id, client_order_id, event_id, ts_event, ts_init, causation_id=None))]
     fn py_new(
         trader_id: TraderId,
         strategy_id: StrategyId,
@@ -37,6 +39,7 @@ impl OrderEmulated {
         event_id: UUID4,
         ts_event: u64,
         ts_init: u64,
+        causation_id: Option<UUID4>,
     ) -> Self {
         Self::new(
             trader_id,
@@ -46,6 +49,7 @@ impl OrderEmulated {
             event_id,
             ts_event.into(),
             ts_init.into(),
+            causation_id,
         )
     }
 
@@ -130,11 +134,7 @@ impl OrderEmulated {
         dict.set_item("event_id", self.event_id.to_string())?;
         dict.set_item("ts_event", self.ts_event.as_u64())?;
         dict.set_item("ts_init", self.ts_init.as_u64())?;
-        match self.causation_id {
-            Some(causation_id) => dict.set_item("causation_id", causation_id.to_string())?,
-            None => dict.set_item("causation_id", py.None())?,
-        }
-
+        dict.set_item("causation_id", self.causation_id.map(|x| x.to_string()))?;
         Ok(dict.into())
     }
 }

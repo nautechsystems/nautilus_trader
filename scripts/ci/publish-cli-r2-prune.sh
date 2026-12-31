@@ -58,7 +58,7 @@ for d in "${to_delete[@]}"; do
   done
   if [ "$success" = false ]; then
     # Accept concurrent deletion: treat as success if the directory is now empty
-    if aws s3 ls "s3://${BUCKET}/${PREFIX}/${d}/" --recursive --endpoint-url="$R2_URL" --cli-connect-timeout 10 --cli-read-timeout 60 | grep -q .; then
+    if grep -q . < <(aws s3 ls "s3://${BUCKET}/${PREFIX}/${d}/" --recursive --endpoint-url="$R2_URL" --cli-connect-timeout 10 --cli-read-timeout 60); then
       echo "Error: failed to delete ${d} after retries (still present)"
       had_failures=true
     else

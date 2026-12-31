@@ -2,10 +2,11 @@
 # Update Cargo dependencies, then enforce the release cooldown and record the
 # publication-date database transactionally
 #
-# The final recording step is a full-scope check of every resolved registry
-# version, matching the compilation gate, so a version that already violated
-# the cooldown when it was committed also fails this update and restores the
-# pre-update lockfiles.
+# The final recording step checks every resolved registry version in the
+# lockfiles it updates, so a version that already violated the cooldown when it
+# was committed also fails this update and restores the pre-update lockfiles.
+# Unlike the compilation gate, it does not re-verify database entries against a
+# trusted base.
 
 set -euo pipefail
 
@@ -25,6 +26,7 @@ main() {
       --lock)
         (($# >= 2)) || {
           echo "--lock requires a value" >&2
+          usage >&2
           return 2
         }
         LOCKS+=("$2")
@@ -32,11 +34,12 @@ main() {
         shift 2
         ;;
       -h | --help)
-        echo "Usage: scripts/update-cargo-dependencies.bash [--lock PATH]..."
+        usage
         return 0
         ;;
       *)
         echo "Unknown argument: $1" >&2
+        usage >&2
         return 2
         ;;
     esac
@@ -131,6 +134,10 @@ main() {
 
   restore_required=false
   echo "Cargo dependency update complete; cooldown policy enforced"
+}
+
+usage() {
+  echo "Usage: scripts/update-cargo-dependencies.bash [--lock PATH]..."
 }
 
 manifest_for_lock() {

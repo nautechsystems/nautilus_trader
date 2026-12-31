@@ -1,0 +1,43 @@
+{
+  "channel": "user",
+  "events": [
+    {
+      "type": "update",
+      "orders": [
+        {
+          "avg_price": "0",
+          "cancel_reason": "",
+          "client_order_id": "TEST-1",
+          "completion_percentage": "0",
+          "contract_expiry_type": "UNKNOWN_CONTRACT_EXPIRY_TYPE",
+          "creation_time": "2026-12-28T11:53:30.315659Z",
+          "cumulative_quantity": "0",
+          "end_time": "2026-12-28T11:54:45.053Z",
+          "filled_value": "0",
+          "leaves_quantity": "0.00004",
+          "limit_price": "60684.84",
+          "number_of_fills": "0",
+          "order_id": "00000000-0000-4000-8000-000000000001",
+          "order_side": "BUY",
+          "order_type": "Stop Limit",
+          "outstanding_hold_amount": "0",
+          "post_only": "",
+          "product_id": "BTC-USDC",
+          "product_type": "SPOT",
+          "reject_Reason": "",
+          "retail_portfolio_id": "REDACTED",
+          "risk_managed_by": "UNKNOWN_RISK_MANAGEMENT_TYPE",
+          "start_time": "0001-01-01T00:00:00Z",
+          "status": "PENDING",
+          "stop_price": "60203.22",
+          "time_in_force": "GOOD_UNTIL_DATE_TIME",
+          "total_fees": "0",
+          "total_value_after_fees": "2.4273936",
+          "trigger_status": "STOP_PENDING"
+        }
+      ]
+    }
+  ],
+  "sequence_num": 19,
+  "timestamp": "2026-12-28T11:53:30.394036876Z"
+}

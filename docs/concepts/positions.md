@@ -287,8 +287,9 @@ previous snapshots stay accessible. The Portfolio includes their realized PnL in
 A fill void invalidates archived cycle boundaries when it increases a prior-cycle trade's voided quantity
 or restores an archived cycle:
 
-- **Archive update**: The engine replaces the archive with one snapshot of corrected PnL for closed cycles
-  before the current one, or removes it if none remain. Archived and current PnL each count once.
+- **Archive update**: The engine replaces the archived cycles in the position's replay history with one
+  snapshot of corrected PnL for closed cycles before the current one, or removes them if none remain.
+  Cycles restored from before that history stay archived. Archived and current PnL each count once.
 - **Replacement fields**: Earlier cycles supply `realized_pnl`; the current cycle supplies quantities,
   prices, commissions, and `trade_ids`. `events` is empty.
 
@@ -304,6 +305,27 @@ A cache with a Redis or Postgres backing also persists these snapshots. Without 
 publish snapshots on the in-process message bus without persisting them. See
 [`LiveExecutionEngineConfig`](/docs/python-api-latest/live.html#nautilus_trader.live.LiveExecutionEngineConfig)
 for these settings.
+:::
+
+### Restarts
+
+With a Redis or Postgres cache backing, startup restores the archived cycles of each loaded position, so
+their realized PnL survives the restart. After this load, later cycles do not overwrite archived ones.
+
+:::warning
+Fill voids, purges, and Postgres flushes leave the original archived cycles in the backing. A later restart
+can restore those cycles and make realized PnL wrong:
+
+- **Fill void**: The original cycles return, even if the void removed the archive.
+- **Purge from the database or Postgres flush**: The original cycles return if the same position ID trades
+  again.
+
+A cycle archived by 2.0.0rc9 or earlier can count twice if all its fills are voided but it retains
+commission. This requires the node to stop after archiving the cycle, before saving the reopened position.
+
+Starting with `load_cache=False` skips the load, as does `flush_on_start=True`. New cycles can then
+overwrite archived cycles that remain in the backing.
+
 :::
 
 ### Example scenario
@@ -441,9 +463,10 @@ the calculation fails.
 - `avg_px_open`: Decimal average entry price.
 - `avg_px_close`: Decimal quantity-weighted arithmetic average of exit fills.
 - `realized_pnl`: Realized profit/loss.
-- `realized_return`: Floating-point return ratio (for example, 0.05 for 5%). Non-premium inverse
-  positions divide cumulative gross closing PnL by the entry notional consumed by those closes.
-  Both amounts are in the settlement currency. The ratio excludes fees and funding.
+- `realized_return`: Floating-point return ratio (for example, 0.05 for 5%). It divides cumulative
+  gross closing PnL by the absolute entry value consumed by those closes. Both amounts are in the
+  settlement currency and exclude fees and funding. Each closing fill recalculates the ratio. A fill
+  that adds to an open position does not change it. The ratio is zero when the entry value is zero.
 - `quote_currency`: Quote currency of the instrument.
 - `base_currency`: Base currency if applicable.
 - `settlement_currency`: Currency for PnL settlement.

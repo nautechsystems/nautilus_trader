@@ -258,6 +258,7 @@ impl MarketRegistry {
         {
             self.by_id
                 .remove_if(&prior_id, |_, idx| *idx == market_index);
+
             if let Some(prior_pt) = product_type_from_instrument_id(&prior_id) {
                 let prior_key = Ustr::from(format_venue_symbol(&prior_id));
                 self.by_raw_symbol

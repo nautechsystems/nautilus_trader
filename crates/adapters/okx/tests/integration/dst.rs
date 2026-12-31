@@ -141,7 +141,6 @@ async fn public_spot_subscribe_sends_exact_wire_frame(#[case] channel: OKXWsChan
         client.connect().await.unwrap();
         client.wait_until_active(5.0).await.unwrap();
         let instrument_id = InstrumentId::from("BTC-USDT.OKX");
-
         match channel {
             OKXWsChannel::BboTbt => client.subscribe_quotes(instrument_id).await.unwrap(),
             OKXWsChannel::Trades => client.subscribe_trades(instrument_id, false).await.unwrap(),
@@ -245,7 +244,6 @@ async fn reconnect_resubscribes_multi_instrument_quotes_in_topic_order() {
 async fn private_connect_sends_deterministic_login_frame() {
     madsim::time::timeout(Duration::from_secs(5), async {
         let listener = TcpListener::bind("127.0.0.1:18093").await.unwrap();
-
         let peer = madsim::task::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut socket = accept_async(stream).await.unwrap();
@@ -281,6 +279,7 @@ async fn private_connect_sends_deterministic_login_frame() {
             "api_secret".to_string(),
             "passphrase".to_string(),
         );
+
         let expected_sign = credential.sign(&expected_timestamp, "GET", "/users/self/verify", "");
         assert_eq!(arg["sign"].as_str().unwrap(), expected_sign);
     })
@@ -292,7 +291,6 @@ async fn private_connect_sends_deterministic_login_frame() {
 async fn private_order_submit_sends_exact_wire_fields() {
     madsim::time::timeout(Duration::from_secs(5), async {
         let listener = TcpListener::bind("127.0.0.1:18094").await.unwrap();
-
         let peer = madsim::task::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut socket = accept_async(stream).await.unwrap();
@@ -371,7 +369,6 @@ async fn private_order_submit_sends_exact_wire_fields() {
 async fn private_batch_submit_preserves_input_order_on_wire() {
     madsim::time::timeout(Duration::from_secs(5), async {
         let listener = TcpListener::bind("127.0.0.1:18095").await.unwrap();
-
         let peer = madsim::task::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut socket = accept_async(stream).await.unwrap();
@@ -454,7 +451,6 @@ async fn private_batch_submit_preserves_input_order_on_wire() {
 async fn private_order_amend_sends_exact_wire_fields() {
     madsim::time::timeout(Duration::from_secs(5), async {
         let listener = TcpListener::bind("127.0.0.1:18096").await.unwrap();
-
         let peer = madsim::task::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut socket = accept_async(stream).await.unwrap();
@@ -516,7 +512,6 @@ async fn private_order_amend_sends_exact_wire_fields() {
 async fn private_order_cancel_sends_exact_wire_fields() {
     madsim::time::timeout(Duration::from_secs(5), async {
         let listener = TcpListener::bind("127.0.0.1:18097").await.unwrap();
-
         let peer = madsim::task::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut socket = accept_async(stream).await.unwrap();
@@ -600,7 +595,6 @@ async fn private_algo_submit_requires_http_before_connect() {
 async fn private_algo_cancel_sends_exact_wire_fields() {
     madsim::time::timeout(Duration::from_secs(5), async {
         let listener = TcpListener::bind("127.0.0.1:18099").await.unwrap();
-
         let peer = madsim::task::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut socket = accept_async(stream).await.unwrap();

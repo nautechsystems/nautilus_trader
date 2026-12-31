@@ -90,7 +90,8 @@ def _paths(paths: list[Path]) -> Iterator[Path]:
     if not config.is_file():
         config = root / "pyproject.toml"
 
-    # Reuse Ruff's discovery so exclusions and Git ignore rules agree with Ruff format
+    # Reuse Ruff's discovery so exclusions and Git ignore rules agree with Ruff format. Ruff
+    # resolves the relative exclusions of an explicit config against its working directory
     result = subprocess.run(  # noqa: S603
         [
             sys.executable,
@@ -102,11 +103,12 @@ def _paths(paths: list[Path]) -> Iterator[Path]:
             "--config",
             str(config),
             "--",
-            *map(str, paths),
+            *(str(path.absolute()) for path in paths),
         ],
         capture_output=True,
         text=True,
         check=False,
+        cwd=config.parent,
     )
 
     if result.returncode:
@@ -242,7 +244,10 @@ def _spacing(  # noqa: C901, PLR0911
             _construction(previous) or _construction(current)
         ):
             return None
-        message = f"Missing blank line above `{type(current).__name__.lower()}`"
+        keyword = (
+            "async for" if isinstance(current, ast.AsyncFor) else type(current).__name__.lower()
+        )
+        message = f"Missing blank line above `{keyword}`"
     elif _construction(previous) or _construction(current):
         message = "Missing blank line around multiline construction"
     else:

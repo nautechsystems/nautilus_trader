@@ -28,5 +28,6 @@ mod lifecycle;
 mod live;
 mod node;
 mod polling;
+mod websocket;
 
 mod workload;

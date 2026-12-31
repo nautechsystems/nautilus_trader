@@ -233,6 +233,7 @@ impl OKXExecutionClient {
 
         let trade_mode = Self::derive_default_trade_mode(core.account_type, &config);
         let clock = get_atomic_clock_realtime();
+
         let emitter = ExecutionEventEmitter::new(
             clock,
             core.trader_id,
@@ -286,6 +287,7 @@ impl OKXExecutionClient {
             if !config.uses_spot_margin() {
                 return OKXTradeMode::Cash;
             }
+
             return if is_cross_margin {
                 OKXTradeMode::Cross
             } else {
@@ -516,6 +518,7 @@ impl OKXExecutionClient {
             let cache = self.core.cache();
             cache.try_order_owned(&cmd.client_order_id)?
         };
+
         let ws_private = self.ws_private.clone();
         let trade_mode = self.trade_mode_for_order(cmd.instrument_id, cmd.params.as_ref());
 
@@ -548,10 +551,11 @@ impl OKXExecutionClient {
         let rpi = get_param_as_bool(cmd.params.as_ref(), "rpi");
         let rpi_taker_access = get_param_as_bool(cmd.params.as_ref(), "rpi_taker_access");
         let rpi_px_round = get_param_as_bool(cmd.params.as_ref(), "rpi_px_round");
+        let command_id = cmd.command_id;
 
         self.spawn_task("submit_order", async move {
             let result = ws_private
-                .submit_order(
+                .submit_order_with_causation(
                     trader_id,
                     strategy_id,
                     instrument_id,
@@ -575,6 +579,7 @@ impl OKXExecutionClient {
                     rpi,
                     rpi_taker_access,
                     rpi_px_round,
+                    Some(command_id),
                 )
                 .await;
 
@@ -586,6 +591,7 @@ impl OKXExecutionClient {
                     strategy_id,
                     instrument_id,
                     client_order_id,
+                    Some(command_id),
                 );
                 return Err(anyhow::Error::new(e).context("submit order failed"));
             }
@@ -605,6 +611,7 @@ impl OKXExecutionClient {
             let cache = self.core.cache();
             cache.try_order_owned(&cmd.client_order_id)?
         };
+
         let http_client = self.http_client.clone();
         let trade_mode = self.trade_mode_for_order(cmd.instrument_id, cmd.params.as_ref());
 
@@ -628,6 +635,7 @@ impl OKXExecutionClient {
         let rpi = get_param_as_bool(cmd.params.as_ref(), "rpi");
         let rpi_taker_access = get_param_as_bool(cmd.params.as_ref(), "rpi_taker_access");
         let rpi_px_round = get_param_as_bool(cmd.params.as_ref(), "rpi_px_round");
+        let command_id = cmd.command_id;
 
         self.spawn_task("submit_order_http", async move {
             let result = http_client
@@ -663,6 +671,7 @@ impl OKXExecutionClient {
                     strategy_id,
                     instrument_id,
                     client_order_id,
+                    Some(command_id),
                 );
                 return Err(anyhow::Error::new(e).context("submit order failed"));
             }
@@ -683,6 +692,7 @@ impl OKXExecutionClient {
             let cache = self.core.cache();
             cache.try_order_owned(&cmd.client_order_id)?
         };
+
         let http_client = self.http_client.clone();
         let trade_mode = self.trade_mode_for_order(cmd.instrument_id, cmd.params.as_ref());
 
@@ -706,7 +716,6 @@ impl OKXExecutionClient {
         let activation_price = order.activation_price();
 
         let close_fraction = get_param_as_string(cmd.params.as_ref(), "close_fraction");
-
         let reduce_only = if close_fraction.is_some() {
             Some(true)
         } else {
@@ -716,6 +725,7 @@ impl OKXExecutionClient {
         let (callback_ratio, callback_spread) = if order_type == OrderType::TrailingStopMarket {
             let offset = trailing_offset
                 .ok_or_else(|| anyhow::anyhow!("TrailingStopMarket requires trailing_offset"))?;
+
             let offset_type = trailing_offset_type.ok_or_else(|| {
                 anyhow::anyhow!("TrailingStopMarket requires trailing_offset_type")
             })?;
@@ -769,6 +779,7 @@ impl OKXExecutionClient {
 
         self.ws_dispatch_state.track_order_context(context);
         let dispatch_state = Arc::clone(&self.ws_dispatch_state);
+        let command_id = cmd.command_id;
 
         self.spawn_task("submit_algo_order", async move {
             let result = match request {
@@ -795,6 +806,7 @@ impl OKXExecutionClient {
                         strategy_id,
                         instrument_id,
                         client_order_id,
+                        Some(command_id),
                     );
                     return Err(anyhow::Error::new(e).context("submit algo order failed"));
                 }
@@ -813,7 +825,6 @@ impl OKXExecutionClient {
             .get(&cmd.client_order_id)
             .map(|state| state.order_type);
         let context = self.ws_dispatch_state.order_context(cmd.client_order_id);
-
         let request = match algo_amend_request(cmd, algo_type, context) {
             Ok(request) => request,
             Err(reason) => {
@@ -837,7 +848,6 @@ impl OKXExecutionClient {
         let clock = self.clock;
         self.spawn_task("modify_algo_order", async move {
             let result = http_client.amend_algo_order(request).await;
-
             let failure = match result {
                 Err(e) => Some(classify_okx_http_failure(&e)),
                 Ok(response) => response
@@ -1049,18 +1059,20 @@ impl OKXExecutionClient {
                     log_mass_cancel_failure(classify_okx_http_failure(&e), instrument_id);
                     return Err(anyhow::Error::new(e).context("mass cancel orders failed"));
                 }
+
                 Ok(())
             });
+
             return;
         }
 
         let ws_private = self.ws_private.clone();
-
         self.spawn_task("mass_cancel_orders", async move {
             if let Err(e) = ws_private.mass_cancel_orders(instrument_id).await {
                 log_mass_cancel_failure(classify_okx_ws_failure(&e), instrument_id);
                 return Err(anyhow::Error::new(e).context("mass cancel orders failed"));
             }
+
             Ok(())
         });
     }
@@ -1137,7 +1149,6 @@ impl OKXExecutionClient {
         let mut advance_contexts = Vec::new();
 
         let cache = self.core.cache();
-
         for (request, ctx) in items {
             let is_advance = cache
                 .order(&ctx.client_order_id)
@@ -1179,6 +1190,7 @@ impl OKXExecutionClient {
                         return Err(anyhow::Error::new(e).context("cancel algo orders failed"));
                     }
                 }
+
                 Ok(())
             });
         }
@@ -1210,6 +1222,7 @@ impl OKXExecutionClient {
                         );
                     }
                 }
+
                 Ok(())
             });
         }
@@ -1227,7 +1240,6 @@ impl OKXExecutionClient {
     /// Polls the cache until the account is registered or timeout is reached.
     async fn await_account_registered(&self, timeout_secs: f64) -> anyhow::Result<()> {
         let account_id = self.core.account_id;
-
         if self.core.cache().account(&account_id).is_some() {
             log::info!("Account {account_id} registered");
             return Ok(());
@@ -1236,7 +1248,6 @@ impl OKXExecutionClient {
         let start = Instant::now();
         let timeout = Duration::from_secs_f64(timeout_secs);
         let interval = Duration::from_millis(10);
-
         loop {
             time::sleep(interval).await;
 
@@ -1412,14 +1423,15 @@ impl OKXExecutionClient {
             self.clock,
             nautilus_common::live::runner::try_get_data_event_sender(),
         );
+
         let cancel = tasks.cancellation_token();
+
         tasks.spawn(worker.run(
             futures_util::stream::select(private_stream, business_stream),
             cancel,
         ))?;
 
         let order_routing_types = order_routing_instrument_types(&instrument_types);
-
         for inst_type in &order_routing_types {
             log::debug!("Subscribing to orders channel for {inst_type:?}");
             self.ws_private.subscribe_orders(*inst_type).await?;
@@ -1470,6 +1482,7 @@ impl OKXExecutionClient {
                 account_state.balances.len()
             );
         }
+
         self.emitter.send_account_state(account_state);
 
         // Wait for account to be registered in cache before completing connect
@@ -1554,6 +1567,7 @@ impl OKXExecutionClient {
             self.ws_business.clone(),
             definitions.iter().map(Instrument::id),
         ));
+
         let state = Arc::downgrade(&self.stream_state);
         let core = self.core.clone();
 
@@ -1614,9 +1628,20 @@ impl OKXExecutionClient {
             None,
             None,
             None,
+            None,
         );
-        let positions =
-            GeneratePositionStatusReports::new(UUID4::new(), ts_now, None, None, None, None, None);
+
+        let positions = GeneratePositionStatusReports::new(
+            UUID4::new(),
+            ts_now,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+
         let client = self.report_client();
         let (orders, (positions, _)) = tokio::try_join!(
             client.collect_order_status_reports(&orders, Some(0)),
@@ -1657,6 +1682,7 @@ impl OKXExecutionClient {
             if self.position_mode == OKXPositionMode::LongShortMode {
                 let report_client = self.report_client();
                 let scope = report_client.report_scope(&instrument_types);
+
                 for inst_type in &instrument_types {
                     if !matches!(
                         inst_type,
@@ -1837,8 +1863,10 @@ impl ExecutionClient for OKXExecutionClient {
         if self.is_connected() && self.pending_tasks.is_open() && self.session_tasks.is_open() {
             return Ok(());
         }
+
         let ws_private = self.ws_private.clone();
         let ws_business = self.ws_business.clone();
+
         let setup_guard =
             TaskGroupGuard::new(&[&self.session_tasks, &self.pending_tasks], move || {
                 ws_private.begin_shutdown();
@@ -1851,6 +1879,7 @@ impl ExecutionClient for OKXExecutionClient {
                     "OKX execution startup teardown failed: {teardown_error}"
                 )));
             }
+
             return Err(e);
         }
 
@@ -1917,6 +1946,7 @@ impl ExecutionClient for OKXExecutionClient {
         let authoritative_venue_order_id = venue_binding.map(|(venue_order_id, _)| venue_order_id);
         let has_bound_child = venue_binding.is_some_and(|(_, has_bound_child)| has_bound_child);
         let cached_venue_order_id = order_state.and_then(|state| state.venue_order_id);
+
         let regular_venue_order_id = if has_bound_child {
             authoritative_venue_order_id
         } else {
@@ -2099,6 +2129,7 @@ impl ExecutionClient for OKXExecutionClient {
             emitter.send_order_status_report(report);
             Ok(())
         });
+
         Ok(())
     }
 
@@ -2149,6 +2180,7 @@ impl ExecutionClient for OKXExecutionClient {
         if was_started {
             log::info!("Stopped: client_id={}", self.core.client_id);
         }
+
         Ok(())
     }
 
@@ -2293,11 +2325,13 @@ impl ExecutionClient for OKXExecutionClient {
         let lookback_mins = lookback_mins
             .unwrap_or(OKX_RECONCILIATION_LOOKBACK_DEFAULT_MINS)
             .min(OKX_RECONCILIATION_LOOKBACK_MAX_MINS);
+
         let fill_history = if lookback_mins <= OKX_RECONCILIATION_LOOKBACK_DEFAULT_MINS {
             FillHistory::Recent
         } else {
             FillHistory::Extended
         };
+
         let lookback = DurationNanos::try_from_mins(lookback_mins)?;
         let start = Some(ts_now.saturating_sub(lookback));
 
@@ -2362,6 +2396,7 @@ impl ExecutionClient for OKXExecutionClient {
                 ts_now,
             );
         }
+
         let reports_complete = orders_complete && fills_complete && positions_complete;
 
         let mut chase_client_ids = AHashMap::new();
@@ -2399,6 +2434,7 @@ impl ExecutionClient for OKXExecutionClient {
             ts_now,
             None,
         );
+
         mass_status.set_report_window(start, reports_complete);
         mass_status.add_order_reports(order_reports);
         mass_status.add_fill_reports(fill_reports);
@@ -2411,7 +2447,6 @@ impl ExecutionClient for OKXExecutionClient {
         let (route, position_side, algo_execution) = {
             let cache = self.core.cache();
             let order = cache.try_order(&cmd.client_order_id)?;
-
             if order.is_closed() {
                 log::warn!("Cannot submit closed order {}", order.client_order_id());
                 return Ok(());
@@ -2428,19 +2463,25 @@ impl ExecutionClient for OKXExecutionClient {
                 }) {
                 Ok(algo_execution) => algo_execution,
                 Err(reason) => {
-                    self.emitter.emit_order_denied(&order, &reason.to_string());
+                    self.emitter.emit_order_denied(
+                        &order,
+                        &reason.to_string(),
+                        Some(cmd.command_id),
+                    );
                     return Ok(());
                 }
             };
 
             let position_side = self.order_position_side(&*order, cmd.params.as_ref());
+
             if let Err(reason) = self
                 .validate_trade_mode(cmd.instrument_id, position_side, trade_mode)
                 .and_then(|()| {
                     validate_submit_position_id(cmd.instrument_id, position_side, cmd.position_id)
                 })
             {
-                self.emitter.emit_order_denied(&order, &reason.to_string());
+                self.emitter
+                    .emit_order_denied(&order, &reason.to_string(), Some(cmd.command_id));
                 return Ok(());
             }
 
@@ -2448,7 +2489,8 @@ impl ExecutionClient for OKXExecutionClient {
             let route = self.submit_order_route(cmd.instrument_id, order_type)?;
 
             log::debug!("OrderSubmitted client_order_id={}", order.client_order_id());
-            self.emitter.emit_order_submitted(&order);
+            self.emitter
+                .emit_order_submitted(&order, Some(cmd.command_id));
 
             (route, position_side, algo_execution)
         };
@@ -2465,6 +2507,7 @@ impl ExecutionClient for OKXExecutionClient {
     fn submit_order_list(&self, cmd: SubmitOrderList) -> anyhow::Result<()> {
         if self.http_client.is_spread(cmd.instrument_id) {
             let cache = self.core.cache();
+
             let denied = OrderDeniedReason::UnsupportedOrderList {
                 detail: "spread instruments are not supported in order lists".to_string(),
             }
@@ -2472,8 +2515,10 @@ impl ExecutionClient for OKXExecutionClient {
 
             for client_order_id in &cmd.order_list.client_order_ids {
                 let order = cache.try_order(client_order_id)?;
-                self.emitter.emit_order_denied(&order, &denied);
+                self.emitter
+                    .emit_order_denied(&order, &denied, Some(cmd.command_id));
             }
+
             return Ok(());
         }
 
@@ -2523,8 +2568,10 @@ impl ExecutionClient for OKXExecutionClient {
                         OrderDeniedReason::OrderListDenied { order_list_id },
                         |(_, reason)| reason.clone(),
                     );
-                self.emitter.emit_order_denied(order, &denied.to_string());
+                self.emitter
+                    .emit_order_denied(order, &denied.to_string(), Some(cmd.command_id));
             }
+
             return Ok(());
         }
 
@@ -2563,20 +2610,26 @@ impl ExecutionClient for OKXExecutionClient {
                 .insert(context.identity.client_order_id, context.identity);
 
             log::debug!("OrderSubmitted client_order_id={}", order.client_order_id());
-            self.emitter.emit_order_submitted(order);
+            self.emitter
+                .emit_order_submitted(order, Some(cmd.command_id));
         }
 
         let ws_private = self.ws_private.clone();
         let emitter = self.emitter.clone();
         let clock = self.clock;
+        let command_id = cmd.command_id;
         let instrument_id = cmd.instrument_id;
         let strategy_id = cmd.strategy_id;
         let client_order_ids: Vec<_> = cmd.order_list.client_order_ids;
+        let causation_ids: Vec<_> = client_order_ids
+            .iter()
+            .map(|cid| (*cid, command_id))
+            .collect();
         let dispatch_state = Arc::clone(&self.ws_dispatch_state);
 
         self.spawn_task("batch_submit_orders", async move {
             let result = ws_private
-                .batch_submit_orders(batch_orders)
+                .batch_submit_orders_with_causation(batch_orders, causation_ids)
                 .await;
 
             if let Err(e) = result {
@@ -2593,6 +2646,7 @@ impl ExecutionClient for OKXExecutionClient {
                                 &reason,
                                 ts_event,
                                 false,
+                                Some(command_id),
                             );
                         }
                     }
@@ -2603,6 +2657,7 @@ impl ExecutionClient for OKXExecutionClient {
                         );
                     }
                 }
+
                 return Err(anyhow::Error::new(e).context("batch submit orders failed"));
             }
 
@@ -2748,6 +2803,7 @@ impl ExecutionClient for OKXExecutionClient {
             OrderCommandRoute::AlgoHttp => self.cancel_algo_order(&cmd),
             OrderCommandRoute::SpreadHttp => self.cancel_order_http(&cmd),
         }
+
         Ok(())
     }
 
@@ -2758,6 +2814,8 @@ impl ExecutionClient for OKXExecutionClient {
                 Ok(())
             }
             CancelAllOrdersRoute::Batch => {
+                let cancel_all_id = cmd.causation_id.unwrap_or(cmd.command_id);
+
                 let cancels: Vec<_> = {
                     let cache = self.core.cache();
                     cache
@@ -2770,7 +2828,7 @@ impl ExecutionClient for OKXExecutionClient {
                             instrument_id: order.instrument_id(),
                             client_order_id: order.client_order_id(),
                             venue_order_id: order.venue_order_id(),
-                            command_id: cmd.command_id,
+                            command_id: cancel_all_id,
                             ts_init: cmd.ts_init,
                             params: cmd.params.clone(),
                             correlation_id: cmd.correlation_id,
@@ -2790,7 +2848,7 @@ impl ExecutionClient for OKXExecutionClient {
                     strategy_id: cmd.strategy_id,
                     instrument_id: cmd.instrument_id,
                     cancels,
-                    command_id: cmd.command_id,
+                    command_id: cancel_all_id,
                     ts_init: cmd.ts_init,
                     params: cmd.params,
                     correlation_id: cmd.correlation_id,
@@ -2848,6 +2906,7 @@ impl ExecutionClient for OKXExecutionClient {
                 }
             }
         }
+
         drop(cache);
 
         if !regular_payload.is_empty() {
@@ -2897,6 +2956,7 @@ impl ExecutionClient for OKXExecutionClient {
 
                     offset = end;
                 }
+
                 Ok(())
             });
         }
@@ -2916,6 +2976,7 @@ impl ExecutionClient for OKXExecutionClient {
                             None
                         },
                     };
+
                     let ctx = AlgoCancelContext {
                         causation_id: Some(cancel.command_id),
                         client_order_id: cancel.client_order_id,
@@ -2923,9 +2984,11 @@ impl ExecutionClient for OKXExecutionClient {
                         strategy_id: cancel.strategy_id,
                         venue_order_id: cancel.venue_order_id,
                     };
+
                     (request, ctx)
                 })
                 .collect();
+
             self.dispatch_algo_cancels(items);
         }
 
@@ -3326,6 +3389,7 @@ impl ReportContext {
         link: Option<ChaseOrderLink>,
     ) -> Option<OrderStatusReport> {
         self.register(report.iter().map(|report| report.instrument_id));
+
         if let (Some(report), Some(link)) = (&report, link) {
             self.restore_chase_order(report, link);
         }
@@ -3964,6 +4028,7 @@ impl OKXReportClient {
         fallback_parents: &mut AHashMap<usize, OrderStatusReport>,
     ) -> anyhow::Result<bool> {
         let mut recovered = Vec::with_capacity(reports.len());
+
         let recovery_candidate_count = reports
             .iter()
             .filter(|report| {
@@ -3971,6 +4036,7 @@ impl OKXReportClient {
                     && !ambiguous_triggered_child_ids.contains(&report.venue_order_id)
             })
             .count();
+
         let mut complete = true;
 
         if recovery_candidate_count > MAX_TRIGGERED_CHILD_RECOVERIES {
@@ -4013,6 +4079,7 @@ impl OKXReportClient {
                 complete = false;
                 continue;
             }
+
             request_count += 1;
 
             match self
@@ -4326,6 +4393,7 @@ fn emit_submit_failure(
     strategy_id: StrategyId,
     instrument_id: InstrumentId,
     client_order_id: ClientOrderId,
+    causation_id: Option<UUID4>,
 ) {
     match failure {
         CommandFailure::NotSent(reason) | CommandFailure::VenueRejected(reason) => {
@@ -4336,6 +4404,7 @@ fn emit_submit_failure(
                 &reason,
                 clock.get_time_ns(),
                 false,
+                causation_id,
             );
         }
         CommandFailure::Ambiguous(reason) => {
@@ -5405,7 +5474,9 @@ mod tests {
                     Some(VenueOrderId::from("1234567890123456789")),
                     None,
                     None,
+                    None,
                 );
+
                 let task = client.generate_order_status_report_task(&command).unwrap();
                 task.collection.await;
                 assert_eq!(cache.borrow().instrument(&instrument_id), None);
@@ -5645,6 +5716,7 @@ mod tests {
 
         let close_fraction = get_param_as_string(params.as_ref(), "close_fraction");
         let is_reduce_only = false;
+
         let reduce_only = if close_fraction.is_some() {
             Some(true)
         } else {
@@ -5661,6 +5733,7 @@ mod tests {
 
         let close_fraction = get_param_as_string(params.as_ref(), "close_fraction");
         let is_reduce_only = false;
+
         let reduce_only = if close_fraction.is_some() {
             Some(true)
         } else {
@@ -5677,6 +5750,7 @@ mod tests {
 
         let close_fraction = get_param_as_string(params.as_ref(), "close_fraction");
         let is_reduce_only = true;
+
         let reduce_only = if close_fraction.is_some() {
             Some(true)
         } else {
@@ -6171,6 +6245,7 @@ mod tests {
                 UnixNanos::default(),
                 None,
                 None,
+                None,
             ))
             .unwrap();
         let request = tokio::time::timeout(Duration::from_secs(5), request_rx.recv())
@@ -6293,7 +6368,9 @@ mod tests {
             UnixNanos::default(),
             None,
             None,
+            None,
         );
+
         let first = algo_amend_request(&command, Some(algo_type), Some(context)).unwrap();
         command.price = None;
         command.trigger_price = Some(Price::from("54000.0"));
@@ -6394,6 +6471,7 @@ mod tests {
             UnixNanos::default(),
             None,
             None,
+            None,
         ));
 
         let ExecutionEvent::Order(OrderEventAny::ModifyDenied(rejected)) =
@@ -6473,6 +6551,7 @@ mod tests {
         configure(&mut config);
 
         let cache = Rc::new(RefCell::new(Cache::default()));
+
         let core = ExecutionClientCore::new(
             TraderId::from("TESTER-001"),
             ClientId::from("OKX-TEST"),
@@ -6516,7 +6595,6 @@ mod tests {
         #[case] boundary: ExecutionTaskBoundary,
     ) {
         let mut client = build_test_exec_client();
-
         if matches!(boundary, ExecutionTaskBoundary::RepeatedStop) {
             client.stop().expect("initial stop");
         }
@@ -6681,6 +6759,7 @@ mod tests {
                 UnixNanos::default(),
                 None,
                 None,
+                None,
             ))
             .unwrap();
         let mut actual: Vec<_> = client
@@ -6767,6 +6846,7 @@ mod tests {
         let router = Router::new().fallback(post(
             move |uri: axum::http::Uri, Json(request): Json<Value>| {
                 let tx = request_tx.clone();
+
                 async move {
                     let mut response = serde_json::from_str::<Value>(include_str!(
                         "../test_data/http_cancel_algo_order_response.json"
@@ -6839,7 +6919,6 @@ mod tests {
             .enumerate()
             {
                 let index = copy * 4 + index;
-
                 let cached_order_type = if mixed_types && index % 4 >= 2 {
                     OrderType::TrailingStopMarket
                 } else {
@@ -6886,6 +6965,7 @@ mod tests {
                 UnixNanos::default(),
                 None,
                 None,
+                None,
             ))
             .unwrap();
         wait_until_async(
@@ -6928,6 +7008,7 @@ mod tests {
                 actual.push(request["ordId"].as_str().unwrap().to_string());
             } else {
                 batch_sizes.push(request.as_array().unwrap().len());
+
                 for item in request.as_array().unwrap() {
                     let index: usize = item["algoId"].as_str().unwrap().parse().unwrap();
 
@@ -6976,6 +7057,7 @@ mod tests {
                 Some(OrderSide::Buy),
                 UUID4::new(),
                 UnixNanos::default(),
+                None,
                 None,
                 None,
             ))
@@ -7156,6 +7238,7 @@ mod tests {
         #[values(false, true)] quote_quantity: bool,
     ) {
         let (request_tx, mut request_rx) = tokio::sync::mpsc::unbounded_channel();
+
         let router = Router::new().route("/api/v5/trade/order-algo", post(
             move |Json(request): Json<Value>| {
                 let tx = request_tx.clone();
@@ -7244,7 +7327,9 @@ mod tests {
             UnixNanos::default(),
             None,
             None,
+            None,
         );
+
         let amendment = algo_amend_request(&amend, Some(algo_type), context).unwrap();
         let amendment = serde_json::to_value(amendment).unwrap();
         wait_until_async(
@@ -7336,7 +7421,11 @@ mod tests {
         .unwrap();
         let msg = &mut child["data"][0];
 
-        let filled_qty = if quote_quantity { "0.00500" } else { "0.12345" };
+        let (target, size, filled_qty) = if quote_quantity {
+            ("quote_ccy", "12.34500", "0.00500")
+        } else {
+            ("base_ccy", "0.12345", "0.12345")
+        };
 
         for (key, value) in [
             ("algoId", "7003"),
@@ -7344,22 +7433,8 @@ mod tests {
             ("ordId", "7004"),
             ("ordType", "market"),
             ("tdMode", "cash"),
-            (
-                "tgtCcy",
-                if quote_quantity {
-                    "quote_ccy"
-                } else {
-                    "base_ccy"
-                },
-            ),
-            (
-                "sz",
-                if quote_quantity {
-                    "12.34500"
-                } else {
-                    "0.12345"
-                },
-            ),
+            ("tgtCcy", target),
+            ("sz", size),
             ("accFillSz", filled_qty),
             ("fillSz", filled_qty),
             ("avgPx", "2469.00"),
@@ -7399,7 +7474,18 @@ mod tests {
             );
         }
 
-        let events: Vec<_> = std::iter::from_fn(|| event_rx.try_recv().ok()).collect();
+        let mut events: Vec<_> = std::iter::from_fn(|| event_rx.try_recv().ok()).collect();
+        let mut applied = order.clone();
+        let mut quote_flags = Vec::new();
+
+        for event in &events {
+            if let ExecutionEvent::Order(event) = event {
+                applied.apply(event.clone()).unwrap();
+                quote_flags.push(applied.is_quote_quantity());
+            }
+        }
+
+        let conversion = quote_quantity.then(|| events.remove(4));
 
         let [
             ExecutionEvent::Order(OrderEventAny::Submitted(submitted)),
@@ -7414,15 +7500,6 @@ mod tests {
                 "Expected submitted, accepted, amended, bound, filled, and optional status, was {events:?}"
             );
         };
-
-        let mut applied = order.clone();
-
-        for event in &events {
-            if let ExecutionEvent::Order(event) = event {
-                applied.apply(event.clone()).unwrap();
-                assert_eq!(applied.is_quote_quantity(), quote_quantity);
-            }
-        }
 
         assert_eq!(submitted.client_order_id, client_order_id);
         assert_eq!(accepted.client_order_id, client_order_id);
@@ -7443,8 +7520,22 @@ mod tests {
         assert_eq!(filled.venue_order_id, VenueOrderId::from("7004"));
         assert_eq!(filled.last_qty, Quantity::from(filled_qty));
         assert_eq!(filled.last_px, Price::from("2469.00"));
+        assert_eq!(applied.status(), OrderStatus::Filled);
+        assert_eq!(applied.quantity(), Quantity::from(filled_qty));
 
         if quote_quantity {
+            let Some(ExecutionEvent::Order(OrderEventAny::Updated(converted))) = conversion else {
+                panic!("Expected base quantity before fill, was {conversion:?}");
+            };
+
+            assert_eq!(converted.client_order_id, client_order_id);
+            assert_eq!(converted.venue_order_id, Some(VenueOrderId::from("7004")));
+            assert_eq!(converted.quantity, Quantity::from(filled_qty));
+            assert_eq!(converted.price, None);
+            assert_eq!(converted.trigger_price, Some(Price::from("2456.78")));
+            assert!(!converted.is_quote_quantity);
+            assert_eq!(quote_flags, [true, true, true, true, false, false]);
+
             let [ExecutionEvent::Report(CommonExecutionReport::Order(report))] = reports else {
                 panic!("Expected one terminal quote-sized status report, was {reports:?}");
             };
@@ -7455,8 +7546,8 @@ mod tests {
             assert_eq!(report.quantity, Quantity::from(filled_qty));
             assert_eq!(report.filled_qty, Quantity::from(filled_qty));
         } else {
+            assert_eq!(quote_flags, [false; 5]);
             assert!(reports.is_empty(), "{reports:?}");
-            assert_eq!(applied.status(), OrderStatus::Filled);
         }
 
         assert_eq!(
@@ -7654,6 +7745,7 @@ mod tests {
                     }]),
                     _ => serde_json::json!([]),
                 };
+
                 Json(serde_json::json!({
                     "code": "0",
                     "msg": "",
@@ -7661,8 +7753,10 @@ mod tests {
                 }))
             }),
         );
+
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base_url_http = format!("http://{}", listener.local_addr().unwrap());
+
         tokio::spawn(async move {
             axum::serve(listener, router.into_make_service())
                 .await
@@ -7676,7 +7770,9 @@ mod tests {
             base_url_http: Some(base_url_http),
             ..OKXExecutionClientConfig::default()
         };
+
         let cache = Rc::new(RefCell::new(Cache::default()));
+
         let core = ExecutionClientCore::new(
             TraderId::from("TESTER-001"),
             ClientId::from("OKX-TEST"),
@@ -7687,6 +7783,7 @@ mod tests {
             None,
             Rc::clone(&cache),
         );
+
         let mut client = OKXExecutionClient::new(core, config).unwrap();
         let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
         client.emitter.set_sender(event_tx);
@@ -7805,6 +7902,7 @@ mod tests {
                 1,
             );
         }
+
         assert!(
             !events.iter().any(|event| matches!(
                 event,
@@ -7856,6 +7954,7 @@ mod tests {
                 UnixNanos::default(),
                 None,
                 None,
+                None,
             )
         });
 
@@ -7868,6 +7967,7 @@ mod tests {
                 cancels.to_vec(),
                 UUID4::new(),
                 UnixNanos::default(),
+                None,
                 None,
                 None,
             ))
@@ -7912,10 +8012,12 @@ mod tests {
         tokio::sync::mpsc::UnboundedReceiver<Value>,
     ) {
         let (request_tx, request_rx) = tokio::sync::mpsc::unbounded_channel();
+
         let router = Router::new().route(
             "/ws",
             get(move |ws: WebSocketUpgrade| {
                 let tx = request_tx.clone();
+
                 async move {
                     ws.on_upgrade(move |mut socket| async move {
                         while let Some(Ok(Message::Text(text))) = socket.next().await {
@@ -8017,11 +8119,13 @@ mod tests {
                 UnixNanos::default(),
                 None,
                 None,
+                None,
             ));
         }
 
         let target = cancels[0].client_order_id;
         let venue = cancels[0].venue_order_id;
+
         for cancel in cancels.iter_mut().skip(1).filter(|_| repeated) {
             cancel.client_order_id = target;
             cancel.venue_order_id = venue;
@@ -8038,7 +8142,9 @@ mod tests {
                 UnixNanos::default(),
                 None,
                 None,
+                None,
             );
+
             client.batch_cancel_orders(command).unwrap();
         } else {
             client.cancel_order(cancels[0].clone()).unwrap();
@@ -8068,7 +8174,6 @@ mod tests {
             assert_eq!(rejected.causation_id, Some(cancel.command_id));
 
             let index = if repeated { 0 } else { index };
-
             let expected_venue_order_id = if index % 2 == 0 {
                 Some(VenueOrderId::from(format!("authoritative-venue-{index}")))
             } else {
@@ -8533,6 +8638,7 @@ mod tests {
         let positions = Arc::new(Mutex::new(
             serde_json::json!({"code":"0", "data":[], "msg":""}),
         ));
+
         let positions_response = Arc::clone(&positions);
         let handler_response = Arc::clone(&response);
         let router = Router::new()
@@ -8767,6 +8873,7 @@ mod tests {
                     UUID4::new(),
                     UnixNanos::default(),
                     None,
+                    None,
                 ))
                 .unwrap();
         } else {
@@ -8806,6 +8913,7 @@ mod tests {
     #[tokio::test]
     async fn test_submit_spread_preserves_quote_quantity_handling(#[case] quote_quantity: bool) {
         let (request_tx, mut request_rx) = tokio::sync::mpsc::unbounded_channel();
+
         let router = Router::new().route(
             "/api/v5/sprd/order",
             post(move |Json(request): Json<Value>| {
@@ -9071,6 +9179,7 @@ mod tests {
                     Some(VenueOrderId::from("7003")),
                     UUID4::new(),
                     UnixNanos::default(),
+                    None,
                     None,
                     None,
                 ))
@@ -9369,6 +9478,7 @@ mod tests {
             Some(parent_id),
             None,
             None,
+            None,
         );
 
         let unresolved = matches!(
@@ -9424,6 +9534,7 @@ mod tests {
                         }),
                         UUID4::new(),
                         UnixNanos::default(),
+                        None,
                         None,
                         None,
                     ))
@@ -9564,6 +9675,7 @@ mod tests {
                     UnixNanos::default(),
                     None,
                     None,
+                    None,
                 ))
                 .unwrap();
             let request = tokio::time::timeout(Duration::from_secs(5), canceled.recv())
@@ -9581,6 +9693,7 @@ mod tests {
                     UnixNanos::default(),
                     Some(instrument_id),
                     Some(VenueOrderId::from("7005")),
+                    None,
                     None,
                     None,
                     None,
@@ -9629,6 +9742,7 @@ mod tests {
         let ws_tx = request_tx.clone();
         let router = Router::new().route("/ws", get(move |ws: WebSocketUpgrade| {
             let tx = ws_tx.clone();
+
             async move { ws.on_upgrade(move |mut socket| async move {
                 while let Some(Ok(Message::Text(text))) = socket.next().await {
                     let request: Value = serde_json::from_str(&text).unwrap();
@@ -9719,6 +9833,7 @@ mod tests {
                     vec![order.client_order_id()],
                     UnixNanos::default(),
                 );
+
                 client
                     .submit_order_list(SubmitOrderList::new(
                         client.core.trader_id,
@@ -9731,6 +9846,7 @@ mod tests {
                         None,
                         UUID4::new(),
                         UnixNanos::default(),
+                        None,
                         None,
                     ))
                     .unwrap();
@@ -9818,6 +9934,7 @@ mod tests {
         let router = Router::new().route("/ws", get(move |ws: WebSocketUpgrade| {
             let tx = ws_tx.clone();
             let barrier_tx = barrier_tx.clone();
+
             async move { ws.on_upgrade(move |mut socket| async move {
                 while let Some(Ok(Message::Text(text))) = socket.next().await {
                     let request: Value = serde_json::from_str(&text).unwrap();
@@ -9894,6 +10011,7 @@ mod tests {
                 vec![order.client_order_id()],
                 UnixNanos::default(),
             );
+
             client
                 .submit_order_list(SubmitOrderList::new(
                     client.core.trader_id,
@@ -9906,6 +10024,7 @@ mod tests {
                     Some(params),
                     UUID4::new(),
                     UnixNanos::default(),
+                    None,
                     None,
                 ))
                 .unwrap();
@@ -10314,6 +10433,7 @@ mod tests {
             None,
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
         );
 

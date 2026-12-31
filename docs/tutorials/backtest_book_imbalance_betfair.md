@@ -7,7 +7,7 @@ It does not use Python or Parquet.
 
 This tutorial backtests the Rust `OrderBookImbalance` strategy on a Betfair MATCH_ODDS market.
 It loads a raw historical streaming file, feeds it through `BacktestEngine`, and runs a strategy
-instance for each runner. Python tutorials use the same Rust implementation through the built-in registry.
+instance for each runner. Python tutorials use the same Rust implementation by constructing `OrderBookImbalance`.
 
 ## Introduction
 

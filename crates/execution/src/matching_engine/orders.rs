@@ -19,12 +19,19 @@ use std::{cell::RefCell, collections::VecDeque, rc::Rc};
 
 use indexmap::{IndexMap, IndexSet};
 use nautilus_common::cache::Cache;
+use nautilus_core::UUID4;
 use nautilus_model::{
-    events::OrderUpdated,
+    events::{OrderTriggered, OrderUpdated},
     identifiers::{AccountId, ClientOrderId, InstrumentId},
     orders::Order,
     types::Quantity,
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PendingTrigger {
+    pub(super) event: OrderTriggered,
+    pub(super) after_update_id: Option<UUID4>,
+}
 
 /// Pending order state shared by a simulated venue's instrument engines.
 ///
@@ -42,6 +49,7 @@ use nautilus_model::{
 #[derive(Clone, Debug, Default)]
 pub struct MatchingOrders {
     pub(super) pending_updates: Rc<RefCell<IndexMap<ClientOrderId, Vec<OrderUpdated>>>>,
+    pub(super) pending_triggers: Rc<RefCell<IndexMap<ClientOrderId, PendingTrigger>>>,
     pub(super) cached_filled_qty: Rc<RefCell<IndexMap<ClientOrderId, Quantity>>>,
     pub(super) pending_oto_order_ids: Rc<RefCell<IndexSet<ClientOrderId>>>,
     pub(super) released_oto_order_ids: Rc<RefCell<IndexSet<ClientOrderId>>>,
@@ -61,12 +69,14 @@ pub enum OtoCommand {
         parent_instrument_id: InstrumentId,
         parent_order_id: ClientOrderId,
         parent_quantity: Option<Quantity>,
+        causation_id: Option<UUID4>,
     },
     /// Recounts the parent's child allowance after a full-trigger child fill.
     Resize {
         instrument_id: InstrumentId,
         parent_order_id: ClientOrderId,
         quantity: Quantity,
+        causation_id: Option<UUID4>,
     },
     /// Cancels a child ahead of all queued commands.
     ///
@@ -77,6 +87,7 @@ pub enum OtoCommand {
         client_order_id: ClientOrderId,
         cancel_contingencies: bool,
         excluded: Vec<ClientOrderId>,
+        causation_id: Option<UUID4>,
     },
 }
 
@@ -89,12 +100,36 @@ impl OtoCommand {
             | Self::Cancel { instrument_id, .. } => *instrument_id,
         }
     }
+
+    /// Returns the causation ID that triggered this command, if any.
+    #[must_use]
+    pub const fn causation_id(&self) -> Option<UUID4> {
+        match self {
+            Self::Release { causation_id, .. }
+            | Self::Resize { causation_id, .. }
+            | Self::Cancel { causation_id, .. } => *causation_id,
+        }
+    }
 }
 
 impl MatchingOrders {
     /// Removes the next command without holding a borrow during matching.
     pub fn pop_command(&self) -> Option<OtoCommand> {
         self.commands.borrow_mut().pop_front()
+    }
+
+    /// Returns whether a resize command is already queued for `parent_order_id`.
+    #[must_use]
+    pub fn has_pending_oto_resize(&self, parent_order_id: ClientOrderId) -> bool {
+        self.commands.borrow().iter().any(|command| {
+            matches!(
+                command,
+                OtoCommand::Resize {
+                    parent_order_id: queued_parent,
+                    ..
+                } if *queued_parent == parent_order_id
+            )
+        })
     }
 
     pub(super) fn reset(&self, instrument_id: InstrumentId, cache: &Cache) {
@@ -105,6 +140,7 @@ impl MatchingOrders {
         };
 
         self.pending_updates.borrow_mut().retain(|id, _| keep(id));
+        self.pending_triggers.borrow_mut().retain(|id, _| keep(id));
         self.cached_filled_qty.borrow_mut().retain(|id, _| keep(id));
         self.pending_oto_order_ids.borrow_mut().retain(keep);
         self.released_oto_order_ids.borrow_mut().retain(keep);
@@ -121,7 +157,7 @@ impl MatchingOrders {
 mod tests {
     use nautilus_model::{
         enums::OrderType,
-        events::order::spec::OrderUpdatedSpec,
+        events::order::spec::{OrderTriggeredSpec, OrderUpdatedSpec},
         instruments::{CryptoPerpetual, Instrument, stubs::crypto_perpetual_ethusdt},
         orders::OrderTestBuilder,
     };
@@ -143,6 +179,14 @@ mod tests {
             .quantity(Quantity::from("4.560"))
             .build();
 
+        let trigger = PendingTrigger {
+            event: OrderTriggeredSpec::builder()
+                .instrument_id(second)
+                .client_order_id(second_id)
+                .build(),
+            after_update_id: Some(update.event_id),
+        };
+
         for (instrument, id, qty) in [(first, first_id, "1.230"), (second, second_id, "4.560")] {
             let order = OrderTestBuilder::new(OrderType::Market)
                 .instrument_id(instrument)
@@ -161,10 +205,26 @@ mod tests {
                     .build()
             };
 
+            let pending_trigger = if id == second_id {
+                trigger
+            } else {
+                PendingTrigger {
+                    event: OrderTriggeredSpec::builder()
+                        .instrument_id(instrument)
+                        .client_order_id(id)
+                        .build(),
+                    after_update_id: Some(pending.event_id),
+                }
+            };
+
             orders
                 .pending_updates
                 .borrow_mut()
                 .insert(id, vec![pending]);
+            orders
+                .pending_triggers
+                .borrow_mut()
+                .insert(id, pending_trigger);
             orders
                 .cached_filled_qty
                 .borrow_mut()
@@ -182,6 +242,7 @@ mod tests {
             parent_instrument_id: first,
             parent_order_id: first_id,
             parent_quantity: Some(Quantity::from("1.230")),
+            causation_id: None,
         });
 
         orders.commands.borrow_mut().push_back(OtoCommand::Cancel {
@@ -189,6 +250,7 @@ mod tests {
             client_order_id: second_id,
             cancel_contingencies: true,
             excluded: vec![first_id],
+            causation_id: None,
         });
 
         for (instrument_id, parent_order_id, quantity) in [
@@ -199,6 +261,7 @@ mod tests {
                 instrument_id,
                 parent_order_id,
                 quantity,
+                causation_id: None,
             });
         }
 
@@ -206,6 +269,10 @@ mod tests {
         assert_eq!(
             *orders.pending_updates.borrow(),
             IndexMap::from([(second_id, vec![update])])
+        );
+        assert_eq!(
+            *orders.pending_triggers.borrow(),
+            IndexMap::from([(second_id, trigger)])
         );
         assert_eq!(
             *orders.cached_filled_qty.borrow(),
@@ -233,6 +300,7 @@ mod tests {
             client_order_id,
             cancel_contingencies,
             excluded,
+            ..
         } = orders.pop_command().unwrap()
         else {
             panic!("Expected remaining peer cancellation");
@@ -247,6 +315,7 @@ mod tests {
             instrument_id,
             parent_order_id,
             quantity,
+            ..
         } = orders.pop_command().unwrap()
         else {
             panic!("Expected remaining peer resize");

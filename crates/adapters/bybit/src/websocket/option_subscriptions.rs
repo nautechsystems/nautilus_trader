@@ -266,6 +266,20 @@ impl OptionSubscriptions {
         self.remove_completed(topic);
     }
 
+    pub(super) fn discard_unsent_replay(&mut self, topic: &str) -> bool {
+        let unsent = self.topics.get(topic).is_some_and(|state| {
+            state.in_flight.is_none()
+                && state.queued.len() == 1
+                && matches!(state.queued.front(), Some(OptionSubscription::Replay(None)))
+        });
+
+        if unsent {
+            self.topics.remove(topic);
+        }
+
+        unsent
+    }
+
     fn prepare(
         &mut self,
         topic: &str,
@@ -628,6 +642,7 @@ mod tests {
         let topic = "tickers.BTC-26MAR27-45000-C-USDT";
         let state = SubscriptionState::new('.');
         let mut requests = OptionSubscriptions::default();
+        assert!(state.add_reference(topic));
         state.mark_subscribe(topic);
         assert_eq!(requests.reset(&state), [topic]);
         let deadline = tokio::time::Instant::now() + OPTION_ACK_TIMEOUT;
@@ -635,11 +650,34 @@ mod tests {
         assert_eq!(replay.op, BybitWsOperation::Subscribe);
 
         assert_eq!(requests.reconnect_deadline(), None);
+        assert!(state.remove_reference(topic));
         state.mark_unsubscribe(topic);
+        assert!(!requests.discard_unsent_replay(topic));
         requests.enqueue(topic, OptionSubscription::Unsubscribe);
         assert_eq!(requests.reconnect_deadline(), Some(deadline));
         assert!(requests.prepare(topic, &state).is_none());
         assert_eq!(state.pending_unsubscribe_topics(), [topic]);
+
+        assert!(requests.acknowledge(topic, None, None, true, &state));
+        let (removal, _) = requests.prepare(topic, &state).unwrap();
+        assert_eq!(removal.op, BybitWsOperation::Unsubscribe);
+        assert!(!requests.acknowledge(topic, None, None, true, &state));
+        assert!(state.pending_unsubscribe_topics().is_empty());
+        assert!(state.all_topics().is_empty());
+        assert_eq!(state.get_reference_count(topic), 0);
+    }
+
+    #[rstest::rstest]
+    fn option_subscription_discards_unsent_replay() {
+        let topic = "tickers.BTC-26MAR27-45000-C-USDT";
+        let state = SubscriptionState::new('.');
+        let mut requests = OptionSubscriptions::default();
+        state.mark_subscribe(topic);
+        assert_eq!(requests.reset(&state), [topic]);
+
+        assert!(requests.discard_unsent_replay(topic));
+        assert!(requests.prepare(topic, &state).is_none());
+        assert!(!requests.discard_unsent_replay(topic));
     }
 
     #[tokio::test(start_paused = true)]

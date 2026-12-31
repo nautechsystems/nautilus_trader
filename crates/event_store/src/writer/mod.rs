@@ -269,9 +269,7 @@ mod imp {
             let tx = self.tx.as_ref().ok_or(SubmitError::Closed)?;
             let ts_publish = self.clock.get_time_ns();
             let pending = WriterMessage::Entry { draft, ts_publish };
-            let start = Instant::now();
-
-            match self.enqueue_with_backpressure(tx, pending, start) {
+            match self.enqueue_with_backpressure(tx, pending) {
                 Ok(()) => Ok(()),
                 Err(EnqueueFailure::Stalled(elapsed)) => Err(SubmitError::HaltSignaled {
                     stalled_for: elapsed,
@@ -317,9 +315,8 @@ mod imp {
                 content_hash: content_hash.into(),
                 ack: ack_tx,
             };
-            let start = Instant::now();
 
-            if let Err(e) = self.enqueue_with_backpressure(tx, pending, start) {
+            if let Err(e) = self.enqueue_with_backpressure(tx, pending) {
                 match e {
                     EnqueueFailure::Stalled(elapsed) => {
                         return Err(EventStoreError::Backend(format!(
@@ -331,10 +328,12 @@ mod imp {
                 }
             }
 
+            let ack_start = Instant::now();
+
             match ack_rx.recv_timeout(self.halt_threshold) {
                 Ok(result) => result,
                 Err(RecvTimeoutError::Timeout) => {
-                    let elapsed = start.elapsed();
+                    let elapsed = ack_start.elapsed();
                     self.signal_backpressure_stall(elapsed);
                     Err(EventStoreError::Backend(format!(
                         "snapshot anchor ack stalled for {elapsed:?}, halt threshold {:?}",
@@ -350,14 +349,30 @@ mod imp {
         fn enqueue_with_backpressure(
             &self,
             tx: &SyncSender<WriterMessage>,
-            mut pending: WriterMessage,
-            start: Instant,
+            pending: WriterMessage,
         ) -> Result<(), EnqueueFailure> {
-            // Check elapsed before each try_send (including after a sleep) so that a
-            // stall which exceeds the threshold fires halt even when the next attempt
-            // would have succeeded. The first iteration's elapsed is ~0, so it falls
-            // through to try_send.
+            if self.halted.load(Ordering::Acquire) {
+                return Err(EnqueueFailure::Closed);
+            }
+
+            let start = Instant::now();
+
+            // Fast path: never report a backpressure stall when the channel accepts the
+            // entry immediately, even if the thread was preempted before reaching here.
+            let mut pending = match tx.try_send(pending) {
+                Ok(()) => return Ok(()),
+                Err(TrySendError::Full(returned)) => returned,
+                Err(TrySendError::Disconnected(_)) => return Err(EnqueueFailure::Closed),
+            };
+
+            // Check elapsed before each retry (including after a sleep) so a stall that
+            // exceeds the threshold fires halt even when the next attempt would have
+            // succeeded.
             loop {
+                if !self.halt_threshold.is_zero() {
+                    thread::sleep(SUBMIT_RETRY_INTERVAL);
+                }
+
                 // A halt latched while this submit waited is terminal: refuse the
                 // entry instead of accepting one the doomed writer thread would drop.
                 if self.halted.load(Ordering::Acquire) {
@@ -373,10 +388,7 @@ mod imp {
 
                 match tx.try_send(pending) {
                     Ok(()) => return Ok(()),
-                    Err(TrySendError::Full(returned)) => {
-                        pending = returned;
-                        thread::sleep(SUBMIT_RETRY_INTERVAL);
-                    }
+                    Err(TrySendError::Full(returned)) => pending = returned,
                     Err(TrySendError::Disconnected(_)) => return Err(EnqueueFailure::Closed),
                 }
             }
@@ -645,9 +657,12 @@ pub use imp::EventStoreWriter;
 #[cfg(test)]
 #[cfg(not(madsim))]
 mod tests {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Instant,
     };
 
     use bytes::Bytes;
@@ -1020,7 +1035,10 @@ mod tests {
             Box::new(wrapper),
             get_atomic_clock_static(),
             halt,
-            WriterConfig::default(),
+            WriterConfig {
+                halt_threshold: Duration::from_secs(30),
+                ..WriterConfig::default()
+            },
         )
         .expect("spawn");
 
@@ -1096,8 +1114,11 @@ mod tests {
     }
 
     #[rstest]
+    #[case::zero_threshold(Duration::ZERO)]
+    #[case::positive_threshold(Duration::from_millis(50))]
     fn submit_signals_halt_when_stalled_past_threshold(
         captured_halt: (HaltCallback, Arc<Mutex<Vec<HaltReason>>>),
+        #[case] halt_threshold: Duration,
     ) {
         // Channel capacity 1 with a backend gate held closed forces a stall: the first
         // submit fills the buffer, the writer thread blocks inside append_batch, and a
@@ -1114,7 +1135,6 @@ mod tests {
             Arc::clone(&appends_seen),
         );
 
-        let halt_threshold = Duration::from_millis(50);
         let config = WriterConfig {
             channel_capacity: 1,
             max_batch_entries: 1,
@@ -1126,16 +1146,20 @@ mod tests {
         let boxed = Box::new(backend);
 
         let writer = EventStoreWriter::spawn(boxed, clock, halt, config).expect("spawn");
+        let _gate_guard = GateGuard::new(&gate);
 
         // First submit fits in the channel; the writer thread takes it and blocks.
         writer.submit(entry_draft(10)).expect("first submit fits");
 
-        // Wait long enough for the writer to dequeue and become blocked at the gate.
-        std::thread::sleep(Duration::from_millis(20));
+        wait_until(
+            || appends_seen.load(Ordering::SeqCst) == 1,
+            "writer thread to reach gated append",
+        );
 
-        // Second and third submits saturate the slot; the channel buffer holds one,
-        // the next one stalls past the halt threshold.
-        let _ = writer.submit(entry_draft(11));
+        // Second submit fills the single channel buffer; the third stalls past halt_threshold.
+        writer
+            .submit(entry_draft(11))
+            .expect("second submit fills the slot");
         let stalled = writer.submit(entry_draft(12)).expect_err("must stall");
 
         match stalled {
@@ -1204,22 +1228,19 @@ mod tests {
         let boxed = Box::new(backend);
 
         let writer = EventStoreWriter::spawn(boxed, clock, halt, config).expect("spawn");
+        let _gate_guard = GateGuard::new(&gate);
 
         writer.submit(entry_draft(10)).expect("first submit fits");
 
-        let mut waited = Duration::ZERO;
-        while appends_seen.load(Ordering::SeqCst) == 0 && waited < Duration::from_secs(2) {
-            std::thread::sleep(Duration::from_millis(5));
-            waited += Duration::from_millis(5);
-        }
-        assert_eq!(
-            appends_seen.load(Ordering::SeqCst),
-            1,
-            "writer thread did not reach the gated append",
+        wait_until(
+            || appends_seen.load(Ordering::SeqCst) == 1,
+            "writer thread to reach gated append",
         );
 
-        // Fill the single channel slot; the next submit stalls past the threshold
-        let _ = writer.submit(entry_draft(11));
+        // Fill the single channel slot; the next submit stalls past the threshold.
+        writer
+            .submit(entry_draft(11))
+            .expect("second submit fills the slot");
         let stalled = writer.submit(entry_draft(12)).expect_err("must stall");
         assert!(
             matches!(stalled, SubmitError::HaltSignaled { .. }),
@@ -1267,25 +1288,20 @@ mod tests {
             channel_capacity: 0,
             max_batch_entries: 1,
             max_batch_latency: Duration::from_millis(1),
-            halt_threshold: Duration::from_millis(250),
+            halt_threshold: Duration::from_secs(30),
         };
 
         let clock = get_atomic_clock_static();
         let boxed = Box::new(backend);
 
         let writer = EventStoreWriter::spawn(boxed, clock, halt, config).expect("spawn");
+        let _gate_guard = GateGuard::new(&gate);
 
         writer.submit(entry_draft(10)).expect("first submit fits");
 
-        let mut waited = Duration::ZERO;
-        while appends_seen.load(Ordering::SeqCst) == 0 && waited < Duration::from_secs(2) {
-            std::thread::sleep(Duration::from_millis(5));
-            waited += Duration::from_millis(5);
-        }
-        assert_eq!(
-            appends_seen.load(Ordering::SeqCst),
-            1,
-            "writer thread did not reach the gated append",
+        wait_until(
+            || appends_seen.load(Ordering::SeqCst) == 1,
+            "writer thread to reach gated append",
         );
 
         // Release the gate before asserting so a regression fails instead of
@@ -1324,14 +1340,7 @@ mod tests {
 
         writer.submit(entry_draft(10)).expect("submit accepted");
 
-        let mut waited = Duration::ZERO;
-        while waited < Duration::from_secs(2) {
-            if !captured.lock().is_empty() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-            waited += Duration::from_millis(5);
-        }
+        wait_until(|| !captured.lock().is_empty(), "writer-thread halt to fire");
 
         let reasons = captured.lock();
         assert_eq!(reasons.len(), 1, "writer-thread halt did not fire");
@@ -1389,17 +1398,13 @@ mod tests {
             EventStoreWriter::spawn(Box::new(backend), clock, halt, config).expect("spawn"),
         );
 
+        let _gate_guard = GateGuard::new(&gate);
+
         writer.submit(entry_draft(10)).expect("first submit fits");
 
-        let mut waited = Duration::ZERO;
-        while appends_seen.load(Ordering::SeqCst) == 0 && waited < Duration::from_secs(2) {
-            std::thread::sleep(Duration::from_millis(5));
-            waited += Duration::from_millis(5);
-        }
-        assert_eq!(
-            appends_seen.load(Ordering::SeqCst),
-            1,
-            "writer thread did not reach the gated append",
+        wait_until(
+            || appends_seen.load(Ordering::SeqCst) == 1,
+            "writer thread to reach gated append",
         );
 
         writer
@@ -1426,12 +1431,11 @@ mod tests {
         let result = retrying.join().expect("retrying thread panicked");
         assert!(matches!(result, Err(SubmitError::Closed)), "was {result:?}");
 
-        // The refused entry never commits
-        let mut waited = Duration::ZERO;
-        while writer.high_watermark() < 2 && waited < Duration::from_secs(2) {
-            std::thread::sleep(Duration::from_millis(5));
-            waited += Duration::from_millis(5);
-        }
+        // The refused entry never commits.
+        wait_until(
+            || writer.high_watermark() >= 2,
+            "accepted entries to commit",
+        );
         assert_eq!(writer.high_watermark(), 2);
         assert_eq!(
             captured.lock().len(),
@@ -1474,8 +1478,13 @@ mod tests {
         )
         .expect("spawn");
 
+        let _gate_guard = GateGuard::new(&gate);
+
         writer.submit(entry_draft(10)).expect("first submit fits");
-        std::thread::sleep(Duration::from_millis(20));
+        wait_until(
+            || appends_seen.load(Ordering::SeqCst) == 1,
+            "writer thread to reach gated append",
+        );
 
         let err = writer
             .record_snapshot_anchor("cache://position-snapshots/P-1/0", "blake3:abc")
@@ -1548,16 +1557,12 @@ mod tests {
         )
         .expect("spawn");
 
+        let _gate_guard = GateGuard::new(&gate);
+
         writer.submit(entry_draft(10)).expect("first submit fits");
-        let mut waited = Duration::ZERO;
-        while appends_seen.load(Ordering::SeqCst) == 0 && waited < Duration::from_secs(1) {
-            std::thread::sleep(Duration::from_millis(2));
-            waited += Duration::from_millis(2);
-        }
-        assert_eq!(
-            appends_seen.load(Ordering::SeqCst),
-            1,
-            "writer must be blocked inside the first backend append",
+        wait_until(
+            || appends_seen.load(Ordering::SeqCst) == 1,
+            "writer to block inside the first backend append",
         );
         writer.submit(entry_draft(11)).expect("second submit fits");
 
@@ -1623,12 +1628,7 @@ mod tests {
             .expect("first submit fits in channel before writer fail-stops");
 
         // Wait until the writer fail-stops and the halt fires.
-        let mut waited = Duration::ZERO;
-        let deadline = Duration::from_millis(500);
-        while captured.lock().is_empty() && waited < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-            waited += Duration::from_millis(10);
-        }
+        wait_until(|| !captured.lock().is_empty(), "writer fail-stop halt");
 
         let captured_reasons = captured.lock();
         assert!(matches!(
@@ -1638,18 +1638,10 @@ mod tests {
         drop(captured_reasons);
 
         // Subsequent submits return Closed once the writer thread has exited.
-        let mut closed_seen = false;
-
-        for _ in 0..50 {
-            match writer.submit(entry_draft(11)) {
-                Err(SubmitError::Closed) => {
-                    closed_seen = true;
-                    break;
-                }
-                _ => std::thread::sleep(Duration::from_millis(10)),
-            }
-        }
-        assert!(closed_seen, "submits must surface Closed after fail-stop");
+        wait_until(
+            || matches!(writer.submit(entry_draft(11)), Err(SubmitError::Closed)),
+            "submits to surface Closed after fail-stop",
+        );
 
         // Close after fail-stop returns an error rather than panicking.
         let close_result = writer.close(run_ended_draft());
@@ -1682,12 +1674,11 @@ mod tests {
 
         writer.submit(entry_draft(10)).expect("submit");
 
-        // Wait long enough that the latency window has elapsed multiple times.
-        let mut waited = Duration::ZERO;
-        while writer.high_watermark() == 0 && waited < Duration::from_millis(500) {
-            std::thread::sleep(Duration::from_millis(5));
-            waited += Duration::from_millis(5);
-        }
+        // Wait for the latency window to flush the sub-batch entry before close.
+        wait_until(
+            || writer.high_watermark() >= 1,
+            "latency window to commit sub-batch entry",
+        );
         assert_eq!(
             writer.high_watermark(),
             1,
@@ -1718,6 +1709,34 @@ mod tests {
         assert_eq!(draft.payload, payload);
         assert_eq!(draft.ts_init, ts_init);
         assert!(draft.index_keys.is_empty());
+    }
+
+    struct GateGuard(Arc<(Mutex<bool>, parking_lot::Condvar)>);
+
+    impl GateGuard {
+        fn new(gate: &Arc<(Mutex<bool>, parking_lot::Condvar)>) -> Self {
+            Self(Arc::clone(gate))
+        }
+    }
+
+    impl Drop for GateGuard {
+        fn drop(&mut self) {
+            let (lock, cvar) = &*self.0;
+            *lock.lock() = true;
+            cvar.notify_all();
+        }
+    }
+
+    fn wait_until(mut predicate: impl FnMut() -> bool, label: &str) {
+        let start = Instant::now();
+
+        while !predicate() {
+            assert!(
+                start.elapsed() < Duration::from_secs(30),
+                "timed out waiting for {label}",
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
 
     fn assert_backpressure_stall(reason: Option<&HaltReason>, expected_threshold: Duration) {

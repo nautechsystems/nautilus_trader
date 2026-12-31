@@ -1623,6 +1623,7 @@ pub(crate) fn ensure_accepted_emitted(
         ts_event,
         ts_init,
         false,
+        None,
     );
 
     emitter.send_order_event(OrderEventAny::Accepted(accepted));
@@ -1657,6 +1658,7 @@ pub(crate) fn fill_report_to_order_filled(
         false,
         report.venue_position_id,
         Some(report.commission),
+        None,
         None,
     )
 }

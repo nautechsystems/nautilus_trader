@@ -14,11 +14,12 @@
 #  limitations under the License.
 # -------------------------------------------------------------------------------------------------
 """
-Poll one Polymarket outcome through FinFeed for 60 seconds, then stop the node.
+Stream quotes/trades and poll L2 books for one Polymarket outcome via FinFeed.
 
-Requires `FINFEED_API_KEY` with prediction-market access. Uses at most eight managed GET
+Runs for 60 seconds. Requires `FINFEED_API_KEY` with prediction-market access. Uses at most eight managed GET
 attempts with ten-second pacing and no application retries. Local attempts are not billing units.
-Quotes and trades share a poll; L2 book deltas replace the whole book at each accepted snapshot.
+Quotes and trades stream over the FinFeed WebSocket API; L2 book deltas poll REST snapshots and
+replace the whole book at each accepted snapshot.
 For longer runs or more outcomes, size the finite allowance and both connection deadlines
 using `docs/integrations/finfeed.md`; this example keeps its bounded one-outcome defaults.
 
@@ -41,6 +42,7 @@ from nautilus_trader.adapters.finfeed import finfeed_instrument_id
 from nautilus_trader.common import Environment
 from nautilus_trader.live import LiveNode
 from nautilus_trader.model import TraderId
+from nautilus_trader.testkit import DataTester
 from nautilus_trader.testkit import DataTesterConfig
 
 
@@ -89,16 +91,17 @@ async def main(market_id: str) -> None:
         .add_data_client(None, FinFeedDataClientFactory(), config)
         .build()
     )
-    node.add_builtin_actor(
-        "DataTester",
-        DataTesterConfig(
-            client_id=FINFEED_CLIENT_ID,
-            instrument_ids=[instrument_id],
-            subscribe_quotes=True,
-            subscribe_trades=True,
-            subscribe_book_deltas=True,
-            stats_interval_secs=0,
-            log_data=True,
+    node.add_actor(
+        DataTester(
+            DataTesterConfig(
+                client_id=FINFEED_CLIENT_ID,
+                instrument_ids=[instrument_id],
+                subscribe_quotes=True,
+                subscribe_trades=True,
+                subscribe_book_deltas=True,
+                stats_interval_secs=0,
+                log_data=True,
+            ),
         ),
     )
     handle = node.handle()
@@ -113,6 +116,9 @@ async def main(market_id: str) -> None:
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Poll one Polymarket outcome through FinFeed.")
+    parser = argparse.ArgumentParser(
+        description="Stream quotes/trades and poll L2 books for one Polymarket outcome through FinFeed.",
+    )
+
     parser.add_argument("market_id", metavar="MARKET_ID", help="Active Polymarket outcome ID")
     asyncio.run(main(parser.parse_args().market_id))

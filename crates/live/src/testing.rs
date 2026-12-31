@@ -278,7 +278,7 @@ impl ExecutionHarness {
         quantity: Option<Quantity>,
     ) {
         let command_id = UUID4::new();
-        self.mark_pending_update(order, command_id);
+        self.mark_pending_update(order, command_id, quantity);
         let venue_order_id = self
             .cache
             .borrow()
@@ -297,6 +297,7 @@ impl ExecutionHarness {
             None,
             command_id,
             UnixNanos::default(),
+            None,
             None,
             None,
         );
@@ -326,6 +327,7 @@ impl ExecutionHarness {
             venue_order_id,
             command_id,
             UnixNanos::default(),
+            None,
             None,
             None,
         );
@@ -402,7 +404,7 @@ impl ExecutionHarness {
         let cached = self.cached_order(order);
         let ts_now = self.clock.borrow().timestamp_ns();
 
-        let mut pending = OrderPendingCancel::new(
+        let pending = OrderPendingCancel::new(
             cached.trader_id(),
             cached.strategy_id(),
             cached.instrument_id(),
@@ -413,9 +415,9 @@ impl ExecutionHarness {
             ts_now,
             false,
             cached.venue_order_id(),
+            causation_id,
         );
 
-        pending.causation_id = causation_id;
         self.apply_pending_event(&OrderEventAny::PendingCancel(pending));
     }
 
@@ -438,11 +440,11 @@ impl ExecutionHarness {
         mass_status
     }
 
-    fn mark_pending_update(&self, order: &OrderAny, command_id: UUID4) {
+    fn mark_pending_update(&self, order: &OrderAny, command_id: UUID4, quantity: Option<Quantity>) {
         let cached = self.cached_order(order);
         let ts_now = self.clock.borrow().timestamp_ns();
 
-        let mut pending = OrderPendingUpdate::new(
+        let pending = OrderPendingUpdate::new(
             cached.trader_id(),
             cached.strategy_id(),
             cached.instrument_id(),
@@ -453,9 +455,10 @@ impl ExecutionHarness {
             ts_now,
             false,
             cached.venue_order_id(),
+            cached.pending_update_quantity(quantity),
+            Some(command_id),
         );
 
-        pending.causation_id = Some(command_id);
         self.apply_pending_event(&OrderEventAny::PendingUpdate(pending));
     }
 

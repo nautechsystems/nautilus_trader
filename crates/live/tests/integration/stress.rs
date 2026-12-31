@@ -191,6 +191,7 @@ fn sample_cancel(seq: u64, ts_init: UnixNanos) -> CancelOrder {
         ts_init,
         None,
         None, // correlation_id
+        None, // causation_id
     )
 }
 
@@ -478,6 +479,7 @@ async fn stress_cancel_starvation() {
             let now = driver_clock.borrow().timestamp_ns();
             latencies_us.push(u128::from(now.as_u64() - ts_init.as_u64()) / 1_000);
             yield_iters_total += u64::from(yield_iters);
+
             if yield_iters > yield_iters_max {
                 yield_iters_max = yield_iters;
             }

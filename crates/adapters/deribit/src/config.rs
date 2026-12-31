@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     common::{
-        consts::DERIBIT_VENUE,
+        consts::{DERIBIT_VENUE, DERIBIT_WS_HEARTBEAT_SECS},
         credential::credential_env_vars,
         enums::DeribitEnvironment,
         urls::{get_http_base_url, get_ws_url},
@@ -40,6 +40,7 @@ fn validate_load_ids(load_ids: Option<&[InstrumentId]>) -> ConfigResult<()> {
     };
 
     check_unique_values("load_ids", load_ids)?;
+
     for instrument_id in load_ids {
         if instrument_id.venue != *DERIBIT_VENUE {
             return Err(ConfigError::invalid_value(
@@ -47,6 +48,20 @@ fn validate_load_ids(load_ids: Option<&[InstrumentId]>) -> ConfigResult<()> {
                 format!("{instrument_id} is not a DERIBIT instrument"),
             ));
         }
+    }
+
+    Ok(())
+}
+
+pub(crate) fn validate_heartbeat_interval(interval: u64) -> ConfigResult<()> {
+    const MIN_SECS: u64 = 10;
+    const MAX_SECS: u64 = 300;
+
+    if !(MIN_SECS..=MAX_SECS).contains(&interval) {
+        return Err(ConfigError::range(
+            "heartbeat_interval_secs",
+            format!("must be in range [{MIN_SECS}, {MAX_SECS}] seconds, was {interval} seconds"),
+        ));
     }
 
     Ok(())
@@ -92,8 +107,8 @@ pub struct DeribitDataClientConfig {
     /// Maximum retry delay in milliseconds.
     #[builder(default = 10_000)]
     pub retry_delay_max_ms: u64,
-    /// Heartbeat interval in seconds for WebSocket connection.
-    #[builder(default = 30)]
+    /// WebSocket heartbeat interval in seconds, in the range [10, 300].
+    #[builder(default = DERIBIT_WS_HEARTBEAT_SECS)]
     pub heartbeat_interval_secs: u64,
     /// Optional WebSocket authentication timeout (seconds), defaulting to
     /// `AUTHENTICATION_TIMEOUT_SECS` when unset.
@@ -156,15 +171,16 @@ impl DeribitDataClientConfig {
         Self::default()
     }
 
-    /// Validates that configured selections contain no duplicates.
+    /// Validates the heartbeat interval, product types, and instrument IDs.
     ///
     /// # Errors
     ///
-    /// Returns an error if `product_types` or `load_ids` repeats a value, or a `load_ids` entry
-    /// is not a DERIBIT instrument.
+    /// Returns an error if the heartbeat interval is outside [10, 300] seconds, a product type
+    /// or instrument ID is repeated, or an instrument ID belongs to another venue.
     pub fn validate(&self) -> ConfigResult<()> {
         check_unique_values("product_types", &self.product_types)?;
-        validate_load_ids(self.load_ids.as_deref())
+        validate_load_ids(self.load_ids.as_deref())?;
+        validate_heartbeat_interval(self.heartbeat_interval_secs)
     }
 
     /// Returns `true` when API credentials are available (in config or env vars).
@@ -327,6 +343,37 @@ mod tests {
     use crate::{data::DeribitDataClient, execution::DeribitExecutionClient};
 
     #[rstest]
+    #[case::zero(0)]
+    #[case::below_minimum(9)]
+    #[case::above_maximum(301)]
+    fn test_data_config_rejects_invalid_heartbeat_interval(#[case] interval: u64) {
+        let config = DeribitDataClientConfig::builder()
+            .heartbeat_interval_secs(interval)
+            .build();
+        let expected = ConfigError::range(
+            "heartbeat_interval_secs",
+            format!("must be in range [10, 300] seconds, was {interval} seconds"),
+        );
+
+        assert_eq!(config.validate(), Err(expected.clone()));
+
+        let error = DeribitDataClient::new(ClientId::from("DERIBIT"), config)
+            .expect_err("invalid interval must fail before client setup");
+        assert_eq!(error.downcast_ref::<ConfigError>(), Some(&expected));
+    }
+
+    #[rstest]
+    #[case::minimum(10)]
+    #[case::maximum(300)]
+    fn test_data_config_accepts_heartbeat_interval_boundary(#[case] interval: u64) {
+        let config = DeribitDataClientConfig::builder()
+            .heartbeat_interval_secs(interval)
+            .build();
+
+        assert_eq!(config.validate(), Ok(()));
+    }
+
+    #[rstest]
     fn test_data_client_rejects_duplicate_types() {
         let config = DeribitDataClientConfig {
             product_types: vec![DeribitProductType::Future, DeribitProductType::Future],
@@ -384,6 +431,7 @@ mod tests {
             proxy_url: Some("http://user:data-proxy@localhost".into()),
             ..Default::default()
         };
+
         let execution = DeribitExecutionClientConfig {
             api_key: Some("exec-api-key".into()),
             api_secret: Some("exec-api-secret".into()),
@@ -444,6 +492,7 @@ mod tests {
             environment: DeribitEnvironment::Testnet,
             ..Default::default()
         };
+
         assert_eq!(config.http_base_url(), "https://test.deribit.com");
     }
 
@@ -459,6 +508,7 @@ mod tests {
             environment: DeribitEnvironment::Testnet,
             ..Default::default()
         };
+
         assert_eq!(config.ws_url(), "wss://test.deribit.com/ws/api/v2");
     }
 
@@ -498,6 +548,7 @@ mod tests {
             api_secret: Some("test_secret".into()),
             ..Default::default()
         };
+
         assert!(config.has_api_credentials());
     }
 

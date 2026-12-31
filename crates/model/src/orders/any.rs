@@ -16,7 +16,7 @@
 use std::fmt::Display;
 
 use enum_dispatch::enum_dispatch;
-use nautilus_core::UnixNanos;
+use nautilus_core::{UUID4, UnixNanos};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -29,7 +29,7 @@ use super::{
     trailing_stop_limit::TrailingStopLimitOrder, trailing_stop_market::TrailingStopMarketOrder,
 };
 use crate::{
-    enums::LiquiditySide,
+    enums::{LiquiditySide, OrderStatus},
     events::OrderEventAny,
     identifiers::OrderListId,
     types::{Price, Quantity},
@@ -86,18 +86,17 @@ impl OrderAny {
     ///   (e.g. missing required price/trigger fields, invalid quantity, invalid TIF/expire combo).
     /// - Any subsequent event has an invalid state transition when applied to the order.
     pub fn from_events(events: Vec<OrderEventAny>) -> Result<Self, OrderReplayError> {
-        let Some(init_event) = events.first() else {
-            return Err(OrderReplayError::EmptyInput);
+        let mut events = events.into_iter();
+        let init = match events.next() {
+            Some(OrderEventAny::Initialized(init)) => init,
+            Some(_) => return Err(OrderReplayError::WrongFirstEvent),
+            None => return Err(OrderReplayError::EmptyInput),
         };
 
-        let OrderEventAny::Initialized(init) = init_event else {
-            return Err(OrderReplayError::WrongFirstEvent);
-        };
-
-        let mut order = Self::try_from(init.clone())
+        let mut order = Self::try_from(init)
             .map_err(|source| OrderReplayError::InvalidInitialization { source })?;
 
-        for event in events.into_iter().skip(1) {
+        for event in events {
             order
                 .apply(event)
                 .map_err(|source| OrderReplayError::ApplyFailed { source })?;
@@ -201,6 +200,51 @@ impl OrderAny {
         init.order_list_id = Some(id);
     }
 
+    /// Returns the maximum fill quantity permitted by the confirmed quantity and any pending
+    /// modification requests.
+    #[must_use]
+    pub fn pending_fill_quantity_limit(&self) -> Quantity {
+        self.core().pending_fill_quantity_limit()
+    }
+
+    /// Normalizes a requested modification quantity for [`crate::events::OrderPendingUpdate`],
+    /// keeping it when it differs from the confirmed quantity or when another update command is
+    /// already pending.
+    #[must_use]
+    pub fn pending_update_quantity(&self, quantity: Option<Quantity>) -> Option<Quantity> {
+        quantity.filter(|&qty| qty != self.quantity() || self.has_pending_update_command())
+    }
+
+    /// Returns the pending update command IDs resolved by an uncorrelated update to `quantity`,
+    /// preserving `None` entries for pending updates recorded without a causation ID.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn resolved_pending_update_command_ids(&self, quantity: Quantity) -> Vec<Option<UUID4>> {
+        self.core().resolved_pending_update_command_ids(quantity)
+    }
+
+    /// Returns the causation ID of the oldest pending update command, if recorded.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn oldest_pending_update_command_id(&self) -> Option<UUID4> {
+        self.core().oldest_pending_update_command_id()
+    }
+
+    /// Returns the causation IDs of pending commands currently tracked on the order,
+    /// optionally filtered by command status.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn pending_command_ids(&self, status: Option<OrderStatus>) -> Vec<UUID4> {
+        self.core().pending_command_ids(status)
+    }
+
+    /// Returns whether any timed-out or superseded quantity upsizes remain awaiting a venue outcome.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn has_pending_quantity_upsizes(&self) -> bool {
+        self.core().has_pending_quantity_upsizes()
+    }
+
     fn core(&self) -> &OrderCore {
         match self {
             Self::Limit(order) => order,
@@ -240,21 +284,17 @@ impl Eq for OrderAny {}
 
 impl Display for OrderAny {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "{}",
-            match self {
-                Self::Limit(order) => order.to_string(),
-                Self::LimitIfTouched(order) => order.to_string(),
-                Self::Market(order) => order.to_string(),
-                Self::MarketIfTouched(order) => order.to_string(),
-                Self::MarketToLimit(order) => order.to_string(),
-                Self::StopLimit(order) => order.to_string(),
-                Self::StopMarket(order) => order.to_string(),
-                Self::TrailingStopLimit(order) => order.to_string(),
-                Self::TrailingStopMarket(order) => order.to_string(),
-            }
-        )
+        match self {
+            Self::Limit(order) => write!(f, "{order}"),
+            Self::LimitIfTouched(order) => write!(f, "{order}"),
+            Self::Market(order) => write!(f, "{order}"),
+            Self::MarketIfTouched(order) => write!(f, "{order}"),
+            Self::MarketToLimit(order) => write!(f, "{order}"),
+            Self::StopLimit(order) => write!(f, "{order}"),
+            Self::StopMarket(order) => write!(f, "{order}"),
+            Self::TrailingStopLimit(order) => write!(f, "{order}"),
+            Self::TrailingStopMarket(order) => write!(f, "{order}"),
+        }
     }
 }
 
@@ -366,10 +406,7 @@ impl PassiveOrderAny {
 
 impl PartialEq for PassiveOrderAny {
     fn eq(&self, rhs: &Self) -> bool {
-        match self {
-            Self::Limit(order) => order.client_order_id() == rhs.client_order_id(),
-            Self::Stop(order) => order.client_order_id() == rhs.client_order_id(),
-        }
+        self.client_order_id() == rhs.client_order_id()
     }
 }
 
@@ -407,15 +444,7 @@ impl LimitOrderAny {
 
 impl PartialEq for LimitOrderAny {
     fn eq(&self, rhs: &Self) -> bool {
-        match self {
-            Self::Limit(order) => order.client_order_id == rhs.client_order_id(),
-            Self::MarketToLimit(order) => order.client_order_id == rhs.client_order_id(),
-            Self::StopLimit(order) => order.client_order_id == rhs.client_order_id(),
-            Self::TrailingStopLimit(order) => order.client_order_id == rhs.client_order_id(),
-            Self::MarketOrderWithProtection(order) => {
-                order.client_order_id == rhs.client_order_id()
-            }
-        }
+        self.client_order_id() == rhs.client_order_id()
     }
 }
 
@@ -431,6 +460,8 @@ pub enum StopOrderAny {
 }
 
 impl StopOrderAny {
+    /// Returns the activation price when set on an unactivated trailing stop, otherwise the stop
+    /// trigger price.
     #[must_use]
     pub fn stop_px(&self) -> Option<Price> {
         match self {
@@ -438,22 +469,27 @@ impl StopOrderAny {
             Self::MarketIfTouched(o) => Some(o.trigger_price),
             Self::StopLimit(o) => Some(o.trigger_price),
             Self::StopMarket(o) => Some(o.trigger_price),
-            Self::TrailingStopLimit(o) => o.activation_price.or(o.trigger_price),
-            Self::TrailingStopMarket(o) => o.activation_price.or(o.trigger_price),
+            Self::TrailingStopLimit(o) => {
+                if o.is_activated {
+                    o.trigger_price
+                } else {
+                    o.activation_price.or(o.trigger_price)
+                }
+            }
+            Self::TrailingStopMarket(o) => {
+                if o.is_activated {
+                    o.trigger_price
+                } else {
+                    o.activation_price.or(o.trigger_price)
+                }
+            }
         }
     }
 }
 
 impl PartialEq for StopOrderAny {
     fn eq(&self, rhs: &Self) -> bool {
-        match self {
-            Self::LimitIfTouched(order) => order.client_order_id == rhs.client_order_id(),
-            Self::StopLimit(order) => order.client_order_id == rhs.client_order_id(),
-            Self::StopMarket(order) => order.client_order_id == rhs.client_order_id(),
-            Self::MarketIfTouched(order) => order.client_order_id == rhs.client_order_id(),
-            Self::TrailingStopLimit(order) => order.client_order_id == rhs.client_order_id(),
-            Self::TrailingStopMarket(order) => order.client_order_id == rhs.client_order_id(),
-        }
+        self.client_order_id() == rhs.client_order_id()
     }
 }
 
@@ -681,6 +717,7 @@ mod tests {
             UUID4::new(),
             UnixNanos::from(1),
             UnixNanos::from(1),
+            None,
         );
 
         order.apply(OrderEventAny::Denied(denied)).unwrap();
@@ -1184,6 +1221,58 @@ mod tests {
     }
 
     #[rstest]
+    #[case::trailing_stop_market(OrderType::TrailingStopMarket)]
+    #[case::trailing_stop_limit(OrderType::TrailingStopLimit)]
+    fn test_stop_order_any_stop_px_trailing_stop_activation(#[case] order_type: OrderType) {
+        let activation_price = Price::from("105.00");
+        let trigger_price = Price::from("102.00");
+
+        let mut builder = OrderTestBuilder::new(order_type);
+        builder
+            .instrument_id(InstrumentId::from("BTC-USDT.BINANCE"))
+            .quantity(Quantity::from(10))
+            .activation_price(activation_price)
+            .trigger_price(trigger_price)
+            .trigger_type(TriggerType::LastPrice)
+            .trailing_offset(dec!(1))
+            .trailing_offset_type(TrailingOffsetType::Price);
+
+        if order_type == OrderType::TrailingStopLimit {
+            builder.price(Price::from("101.00")).limit_offset(dec!(1));
+        }
+
+        let order = builder.build();
+        let mut stop_order = StopOrderAny::try_from(order).unwrap();
+
+        assert_eq!(stop_order.stop_px(), Some(activation_price));
+
+        let mut unactivated_no_activation = stop_order.clone();
+        match &mut unactivated_no_activation {
+            StopOrderAny::TrailingStopMarket(inner) => inner.activation_price = None,
+            StopOrderAny::TrailingStopLimit(inner) => inner.activation_price = None,
+            _ => unreachable!(),
+        }
+
+        assert_eq!(unactivated_no_activation.stop_px(), Some(trigger_price));
+
+        match &mut stop_order {
+            StopOrderAny::TrailingStopMarket(inner) => inner.set_activated(),
+            StopOrderAny::TrailingStopLimit(inner) => inner.set_activated(),
+            _ => unreachable!(),
+        }
+
+        assert_eq!(stop_order.stop_px(), Some(trigger_price));
+
+        match &mut stop_order {
+            StopOrderAny::TrailingStopMarket(inner) => inner.trigger_price = None,
+            StopOrderAny::TrailingStopLimit(inner) => inner.trigger_price = None,
+            _ => unreachable!(),
+        }
+
+        assert_eq!(stop_order.stop_px(), None);
+    }
+
+    #[rstest]
     fn test_trailing_stop_market_order_conversion() {
         // Create a trailing stop market order
         let trailing_stop_order = OrderTestBuilder::new(OrderType::TrailingStopMarket)
@@ -1260,5 +1349,37 @@ mod tests {
         assert_eq!(order_any.order_type(), OrderType::Limit);
         assert_eq!(order_any.quantity(), Quantity::from(10));
         assert_eq!(order_any.price(), Some(Price::new(100.0, 2)));
+    }
+
+    #[rstest]
+    #[case::same_id("O-1", true)]
+    #[case::different_id("O-2", false)]
+    fn test_order_wrappers_compare_by_client_order_id(
+        #[case] client_order_id: &str,
+        #[case] expected: bool,
+    ) {
+        let build = |order_type, id: &str, quantity: u64| {
+            OrderTestBuilder::new(order_type)
+                .instrument_id(InstrumentId::from("BTC-USDT.BINANCE"))
+                .client_order_id(ClientOrderId::from(id))
+                .quantity(Quantity::from(quantity))
+                .price(Price::from("100.00"))
+                .trigger_price(Price::from("99.00"))
+                .build()
+        };
+
+        let limit = build(OrderType::Limit, "O-1", 10);
+        let stop = build(OrderType::StopMarket, "O-1", 10);
+        let stop_limit = build(OrderType::StopLimit, client_order_id, 20);
+
+        let results = [
+            PassiveOrderAny::try_from(limit.clone()).unwrap()
+                == PassiveOrderAny::try_from(stop_limit.clone()).unwrap(),
+            LimitOrderAny::try_from(limit).unwrap()
+                == LimitOrderAny::try_from(stop_limit.clone()).unwrap(),
+            StopOrderAny::try_from(stop).unwrap() == StopOrderAny::try_from(stop_limit).unwrap(),
+        ];
+
+        assert_eq!(results, [expected; 3]);
     }
 }

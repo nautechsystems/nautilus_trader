@@ -660,6 +660,7 @@ fn query_collateral_account(h: &harness::Harness) {
             UnixNanos::default(),
             None,
             None,
+            None,
         )));
 }
 
@@ -1326,6 +1327,7 @@ async fn stalled_submit_query_and_buffered_trade_apply_fill_once(
             UnixNanos::default(),
             None,
             None,
+            None,
         )));
     assert!(
         h.pump_until(Duration::from_secs(1), |cache| {
@@ -1559,6 +1561,7 @@ async fn stalled_submit_query_retains_cancellation_after_local_close() {
             UnixNanos::default(),
             None,
             None,
+            None,
         )));
     let canceled = TestOrderEventStubs::canceled(
         &order,
@@ -1651,6 +1654,7 @@ async fn ambiguous_submit_found_after_local_close_is_canceled_at_venue(
         UnixNanos::default(),
         true,
         false,
+        None,
     ));
 
     let terminal = if rejected {
@@ -2552,6 +2556,7 @@ async fn query_order_defers_during_quarantine_and_resumes_after_settlement(
         UnixNanos::default(),
         None,
         None,
+        None,
     );
 
     if quarantine_during_read {
@@ -3280,6 +3285,7 @@ async fn reported_dust_terminal_after_prior_void_closes_order(#[case] queried: b
                 UnixNanos::default(),
                 None,
                 None,
+                None,
             )));
     } else {
         let report = generate_order_status_report(&h, &order, replacement_venue_order_id).await;
@@ -3576,6 +3582,7 @@ fn replace_venue_order(h: &harness::Harness, order: &OrderAny) {
             None,
             None,
             false,
+            None,
         )))
         .expect("replacement venue order id");
 }

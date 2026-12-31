@@ -47,6 +47,7 @@ Feature flags control code inclusion for Rust builds and Python bindings:
   [high-precision mode](https://nautilustrader.io/docs/nightly/getting_started/installation/#precision-mode)
   to use 128-bit value types.
 - `python`: Enables Python bindings from [PyO3](https://pyo3.rs).
+- `simulation`: Enables deterministic simulation with `cfg(madsim)`.
 
 Python bindings are intentionally narrow: configuration, enums, factory wiring, and the
 integrator revocation operation. Data and execution clients are consumed directly through the Rust
@@ -63,16 +64,18 @@ for approval, maker-only keys, and revocation.
 
 ## L2 transaction signer
 
-The crate hashes L2 transactions with Poseidon2 over the Goldilocks field. It signs with Schnorr
-over ECgFp5 or, on Lighter Core, secp256k1 ECDSA through libsecp256k1.
+The crate hashes L2 transactions with Poseidon2 over the Goldilocks field. On Lighter Core and
+Robinhood Chain it signs with Schnorr over ECgFp5 or secp256k1 ECDSA through libsecp256k1.
 The test suite checks both signing schemes:
 
 - **Vector parity** with the upstream Go reference (`elliottech/poseidon_crypto`)
   for every algebra layer.
 - **Compiled-signer oracle parity** with `lighter-go` v1.0.12, covering end-to-end outputs for
   create, cancel, modify, cancel-all, leverage, integrator approval, and grouped orders.
-- **ECDSA oracle parity** with `lighter-sdk` 1.3.2 for the signed cancel-order `tx_info` payload and
-  auth token.
+- **ECDSA reference parity** with `lighter-sdk` 1.3.2 for the Core signed cancel-order `tx_info`
+  payload and auth tokens from identical inputs on both deployments. The
+  [`lighter-go` v1.0.17 address vectors](https://github.com/elliottech/lighter-go/blob/v1.0.17/signer/ecdsa_key_manager_test.go)
+  cover the Core and Robinhood Chain addresses.
 - **Differential parity** with Thomas Pornin's MIT-licensed Rust reference
   (`pornin/ecgfp5`), kept in the publish=false fuzz crate so the crates.io
   package graph has no git dependencies. The fuzz targets assert every public
@@ -93,9 +96,10 @@ recorded in [`benches/BENCHMARKS.md`](benches/BENCHMARKS.md).
 
 ## Fuzzing
 
-Coverage-guided fuzz targets for the L2 signer live in [`fuzz/`](fuzz/README.md). They require the
-workspace-pinned `cargo-fuzz` binary and a Rust nightly toolchain; install them from the repository
-root with `make install-tools` and `rustup toolchain install nightly`.
+Coverage-guided fuzz targets for the L2 signer, REST and WebSocket parsers, execution and
+account-state parsers, and numeric converters require the workspace-pinned `cargo-fuzz` binary and a
+Rust nightly toolchain. See the [fuzz targets and setup guide](fuzz/README.md) for installation and
+run commands.
 
 ## Documentation
 

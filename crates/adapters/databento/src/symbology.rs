@@ -13,7 +13,7 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use std::borrow::Cow;
+use std::{borrow::Cow, collections::hash_map::Entry};
 
 use ahash::{AHashMap, AHashSet};
 use databento::dbn::{self, PitSymbolMap, SType};
@@ -48,14 +48,13 @@ impl MetadataCache {
     ///
     /// Returns an error if metadata for the given `date` cannot be retrieved.
     pub fn symbol_map_for_date(&mut self, date: time::Date) -> dbn::Result<&PitSymbolMap> {
-        if !self.date_metadata_map.contains_key(&date) {
-            let map = self.metadata.symbol_map_for_date(date)?;
-            self.date_metadata_map.insert(date, map);
+        match self.date_metadata_map.entry(date) {
+            Entry::Occupied(entry) => Ok(entry.into_mut()),
+            Entry::Vacant(entry) => {
+                let map = self.metadata.symbol_map_for_date(date)?;
+                Ok(entry.insert(map))
+            }
         }
-
-        self.date_metadata_map
-            .get(&date)
-            .ok_or_else(|| dbn::Error::decode(format!("metadata cache missing for date {date}")))
     }
 }
 
@@ -147,8 +146,7 @@ pub fn get_nautilus_instrument_id_for_record(
     if record.get::<dbn::MboMsg>().is_none()
         && record.get::<dbn::TradeMsg>().is_none()
         && record.get::<dbn::Mbp1Msg>().is_none()
-        && record.get::<dbn::Bbo1SMsg>().is_none()
-        && record.get::<dbn::Bbo1MMsg>().is_none()
+        && record.get::<dbn::BboMsg>().is_none()
         && record.get::<dbn::Mbp10Msg>().is_none()
         && record.get::<dbn::OhlcvMsg>().is_none()
         && record.get::<dbn::StatusMsg>().is_none()
@@ -170,7 +168,7 @@ pub fn get_nautilus_instrument_id_for_record(
     let date = datetime.date();
     let symbol_map = metadata.symbol_map_for_date(date)?;
     let raw_symbol = symbol_map
-        .get(instrument_id)
+        .get(u64::from(instrument_id))
         .ok_or_else(|| anyhow::anyhow!("No raw symbol found for {instrument_id}"))?;
 
     if futures_year_digits == FuturesYearDigits::Two
@@ -321,9 +319,7 @@ fn rewrite_futures_symbol(
     year_digits: u8,
     from_definition: bool,
 ) -> Option<String> {
-    let (code, suffix) = symbol
-        .split_once(' ')
-        .map_or((symbol, ""), |(code, suffix)| (code, suffix));
+    let (code, suffix) = symbol.split_once(' ').unwrap_or((symbol, ""));
 
     let legs = code
         .split('-')
@@ -356,68 +352,68 @@ pub(crate) fn resolve_futures_instrument_id(
     symbol_venue_map: &AHashMap<Symbol, Venue>,
     requested_symbols: Option<&AHashSet<Symbol>>,
 ) -> anyhow::Result<InstrumentId> {
-    if futures_year_digits != FuturesYearDigits::Two
-        || !record
-            .publisher()
-            .is_ok_and(|publisher| dataset_uses_futures_symbology(publisher.dataset().as_str()))
-    {
+    if futures_year_digits != FuturesYearDigits::Two {
         return Ok(instrument_id);
     }
 
-    let mut timestamp = record.raw_index_ts();
-    let definition = record.get::<dbn::InstrumentDefMsg>();
-    let maturity_year = definition
-        .filter(|msg| msg.instrument_class.to_ne_bytes()[0] != b'S')
-        .map(|msg| msg.maturity_year)
-        .filter(|year| !matches!(*year, 0 | u16::MAX))
-        .map(i32::from);
-
-    if let Some(msg) = definition {
-        if !matches!(
-            msg.instrument_class.to_ne_bytes()[0],
-            b'F' | b'S' | b'C' | b'P'
-        ) {
-            return Ok(instrument_id);
-        }
-
-        if msg.expiration == dbn::UNDEF_TIMESTAMP && maturity_year.is_none() {
-            log::warn!(
-                "Keeping raw futures symbol for {instrument_id}: definition has no expiration"
-            );
-            return Ok(instrument_id);
-        }
-
-        timestamp = msg.expiration;
+    if let Some(msg) = record.get::<dbn::InstrumentDefMsg>() {
+        return resolve_futures_definition_id(msg, instrument_id);
     }
 
-    let reference_year = if let Some(year) = maturity_year {
-        year
-    } else {
-        time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(timestamp))
-            .map_err(|e| anyhow::anyhow!("Invalid futures reference timestamp {timestamp}: {e}"))?
-            .year()
-    };
+    if !publisher_uses_futures_symbology(record.publisher()) {
+        return Ok(instrument_id);
+    }
 
-    let mut symbol = rewrite_futures_symbol(
+    let reference_year = futures_reference_year(record.raw_index_ts())?;
+    let symbol = rewrite_futures_symbol(instrument_id.symbol.as_str(), reference_year, 2, false);
+    let symbol = select_requested_futures_symbol(
+        symbol,
         instrument_id.symbol.as_str(),
         reference_year,
-        2,
-        definition.is_some(),
+        symbol_venue_map,
+        requested_symbols,
     );
-
-    if definition.is_none() {
-        symbol = select_requested_futures_symbol(
-            symbol,
-            instrument_id.symbol.as_str(),
-            reference_year,
-            symbol_venue_map,
-            requested_symbols,
-        );
-    }
 
     Ok(symbol.map_or(instrument_id, |symbol| {
         InstrumentId::new(Symbol::from(symbol.as_str()), instrument_id.venue)
     }))
+}
+
+pub(crate) fn resolve_futures_definition_id(
+    msg: &dbn::InstrumentDefMsg,
+    instrument_id: InstrumentId,
+) -> anyhow::Result<InstrumentId> {
+    let instrument_class = msg.instrument_class.to_ne_bytes()[0];
+    if !publisher_uses_futures_symbology(msg.hd.publisher())
+        || !matches!(instrument_class, b'F' | b'S' | b'C' | b'P')
+    {
+        return Ok(instrument_id);
+    }
+
+    let reference_year = if instrument_class != b'S' && !matches!(msg.maturity_year, 0 | u16::MAX) {
+        i32::from(msg.maturity_year)
+    } else if msg.expiration == dbn::UNDEF_TIMESTAMP {
+        log::warn!("Keeping raw futures symbol for {instrument_id}: definition has no expiration");
+        return Ok(instrument_id);
+    } else {
+        futures_reference_year(msg.expiration)?
+    };
+
+    let symbol = rewrite_futures_symbol(instrument_id.symbol.as_str(), reference_year, 2, true);
+
+    Ok(symbol.map_or(instrument_id, |symbol| {
+        InstrumentId::new(Symbol::from(symbol.as_str()), instrument_id.venue)
+    }))
+}
+
+fn publisher_uses_futures_symbology(publisher: dbn::Result<dbn::Publisher>) -> bool {
+    publisher.is_ok_and(|publisher| dataset_uses_futures_symbology(publisher.dataset().as_str()))
+}
+
+fn futures_reference_year(timestamp: u64) -> anyhow::Result<i32> {
+    time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(timestamp))
+        .map(time::OffsetDateTime::year)
+        .map_err(|e| anyhow::anyhow!("Invalid futures reference timestamp {timestamp}: {e}"))
 }
 
 fn select_requested_futures_symbol(

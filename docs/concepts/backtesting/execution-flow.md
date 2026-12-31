@@ -66,8 +66,10 @@ The callbacks for the events of one venue settling pass run after that pass, whe
 every event of the pass. See [Callback Queueing](../callback_queueing.md).
 
 Timer events use the same settle mechanism, batched by timestamp. All callbacks at timestamp T execute first.
-Then venues settle for T before the clock advances to T+1. A timestamp containing only portfolio snapshot
-timers does not release older latency-deferred commands.
+Then venues settle for T before the clock advances to T+1. Portfolio snapshots alone do not release
+older latency-deferred commands. The same rule applies when a [continuous future](../continuous_futures.md)
+subscription starts exactly at a roll. The engine switches the source after the last row at that time.
+For a subscription that started earlier, the scheduled roll releases all due commands.
 
 For timers used by internally aggregated bars, see
 [internal bar aggregation timing](bar-execution.md#internal-bar-aggregation-timing).
@@ -108,6 +110,7 @@ the engine releases it:
 | ------------------------------ | -------------------------------------------------------------------------- |
 | Market data                    | Same-timestamp commands and older commands for the data's instrument.      |
 | Portfolio snapshot timers only | Same-timestamp commands.                                                   |
+| Subscription starts at a roll  | Same-timestamp commands.                                                   |
 | Other timer                    | All commands due at the timer timestamp.                                   |
 | Funding-rate settlement        | All commands due at the funding settlement timestamp.                      |
 | Shutdown drain                 | All commands due as the clock advances through the final inflight arrival. |

@@ -260,15 +260,15 @@ pub(crate) fn split_unsubscribe(command: &UnsubscribeCommand) -> Vec<Unsubscribe
 
 #[cfg(test)]
 mod tests {
+    use nautilus_core::Params;
     use rstest::rstest;
+    use serde_json::json;
 
     use super::*;
 
-    #[rstest::rstest]
+    #[rstest]
     fn test_log_context_omits_custom_metadata() {
-        let metadata = nautilus_core::Params::new(
-            [("token".to_string(), serde_json::json!("SYN-secret"))].into(),
-        );
+        let metadata = Params::new([("token".to_string(), json!("SYN-secret"))].into());
 
         let data_type = DataType::new(
             "CustomTicks",

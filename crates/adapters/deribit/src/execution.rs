@@ -62,8 +62,8 @@ use nautilus_live::{
 };
 use nautilus_model::{
     accounts::AccountAny,
-    enums::{AccountType, OmsType, OrderType, PositionSide, TimeInForce},
-    events::{OrderDenied, OrderDeniedReason, OrderEventAny},
+    enums::{AccountType, OmsType, OrderSide, OrderType, PositionSide, TimeInForce},
+    events::{AccountState, OrderDenied, OrderDeniedReason, OrderEventAny},
     identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, Venue, VenueOrderId},
     instruments::{CryptoOption, Instrument, InstrumentAny},
     orders::{Order, OrderAny},
@@ -74,11 +74,13 @@ use nautilus_model::{
     types::{AccountBalance, MarginBalance, Quantity},
 };
 use parking_lot::Mutex;
+use rust_decimal::Decimal;
 use serde::Serialize;
 
 use crate::{
     common::{
-        capabilities::validate_order,
+        account::PortfolioState,
+        capabilities::{is_market_style_order, validate_order},
         consts::{DERIBIT_VENUE, DERIBIT_WS_HEARTBEAT_SECS},
         enums::{DeribitProductType, resolve_trigger_type},
     },
@@ -100,6 +102,9 @@ use crate::{
 
 const ACCOUNT_REGISTRATION_TIMEOUT: Duration = Duration::from_secs(10);
 const ACCOUNT_INSTRUMENT_TIMEOUT: Duration = Duration::from_secs(5);
+const ORDER_HISTORY_RETENTION: DurationNanos = DurationNanos::from_mins(30);
+const FILL_LOOKUP_MARGIN: DurationNanos = DurationNanos::from_mins(1);
+const ORDER_LOOKUP_CLOCK_SKEW: DurationNanos = DurationNanos::from_secs(5);
 
 /// Deribit live execution client.
 ///
@@ -111,6 +116,7 @@ pub struct DeribitExecutionClient {
     clock: &'static AtomicTime,
     config: DeribitExecutionClientConfig,
     emitter: ExecutionEventEmitter,
+    portfolio: Arc<Mutex<PortfolioState>>,
     http_client: DeribitHttpClient,
     ws_client: DeribitWebSocketClient,
     instrument_subscription: Option<InstrumentSubscription>,
@@ -145,6 +151,7 @@ impl DeribitExecutionClient {
             .proxy_url
             .as_ref()
             .map(|value| value.expose_secret().to_owned());
+
         let http_client = if config.has_api_credentials() {
             DeribitHttpClient::new_with_env(
                 api_key.clone(),
@@ -180,6 +187,7 @@ impl DeribitExecutionClient {
             proxy_url,
         )
         .context("failed to create WebSocket client for execution")?
+        .with_portfolio_for_execution(true)
         .with_socket_control(SocketControl::new(
             core.client_id,
             Some(*DERIBIT_VENUE),
@@ -189,6 +197,7 @@ impl DeribitExecutionClient {
         ws_client.set_account_id(core.account_id);
 
         let clock = get_atomic_clock_realtime();
+
         let emitter = ExecutionEventEmitter::new(
             clock,
             core.trader_id,
@@ -205,6 +214,7 @@ impl DeribitExecutionClient {
             clock,
             config,
             emitter,
+            portfolio: Arc::default(),
             http_client,
             ws_client,
             instrument_subscription: None,
@@ -272,6 +282,7 @@ impl DeribitExecutionClient {
         if let Err(e) = self.ws_client.close().await {
             errors.push(format!("WebSocket shutdown failed: {e}"));
         }
+
         let (session_result, pending_result) =
             tokio::join!(self.await_session_tasks(), self.await_pending_tasks());
 
@@ -331,7 +342,7 @@ impl DeribitExecutionClient {
             .request_account_state(account_id)
             .await
             .context("failed to request account state")?;
-        self.emitter.try_send_account_state(account_state)?;
+        publish_account_snapshot(account_state, &self.emitter, &self.portfolio)?;
 
         tokio::time::timeout(ACCOUNT_REGISTRATION_TIMEOUT, async {
             while self.core.cache().account(&account_id).is_none() {
@@ -362,11 +373,9 @@ impl DeribitExecutionClient {
         }
         .to_string();
 
-        let time_in_force = if matches!(
-            order.order_type(),
-            OrderType::Market | OrderType::StopMarket | OrderType::MarketIfTouched
-        ) {
-            // Deribit rejects `time_in_force` on market-style order types
+        let time_in_force = if is_market_style_order(order.order_type())
+            && order.time_in_force() != TimeInForce::Gtd
+        {
             None
         } else {
             Some(
@@ -381,6 +390,7 @@ impl DeribitExecutionClient {
                                 For custom expiry times, use managed GTD with emulation_trigger"
                             );
                         }
+
                         "good_til_day"
                     }
                     other => {
@@ -435,6 +445,7 @@ impl DeribitExecutionClient {
         order: &OrderAny,
         params: DeribitOrderParams,
         task_name: &'static str,
+        causation_id: Option<UUID4>,
     ) {
         let client_order_id = order.client_order_id();
         let trader_id = order.trader_id();
@@ -455,6 +466,7 @@ impl DeribitExecutionClient {
             trader_id,
             strategy_id,
             instrument_id,
+            causation_id,
         );
 
         let dispatch = if order.is_reduce_only() {
@@ -499,6 +511,7 @@ impl DeribitExecutionClient {
                         reason,
                         clock.get_time_ns(),
                         false,
+                        causation_id,
                     );
                 });
             }
@@ -515,8 +528,36 @@ impl DeribitExecutionClient {
                 REASON_NOT_STARTED,
                 self.clock.get_time_ns(),
                 false,
+                causation_id,
             );
         }
+    }
+
+    fn query_order_by_client_order_id(&self, cmd: &QueryOrder) {
+        let http_client = self.http_client.clone();
+        let ws_client = self.ws_client.clone();
+        let account_id = self.core.account_id;
+        let instrument_id = cmd.instrument_id;
+        let client_order_id = cmd.client_order_id;
+
+        let cached = self.core.cache().order(&client_order_id).map(|order| {
+            let ts_submitted = order.ts_submitted().unwrap_or(order.ts_init());
+            (order.instrument_id(), order.order_side(), ts_submitted)
+        });
+
+        self.spawn_task("query_order", async move {
+            let context = || format!("failed to query order {client_order_id}");
+            let (report, fills) = collect_order_with_fills(
+                http_client,
+                account_id,
+                instrument_id,
+                client_order_id,
+                cached,
+            )
+            .await
+            .with_context(context)?;
+            ws_client.report_order(report, fills).with_context(context)
+        });
     }
 
     /// Spawns a stream handler to dispatch WebSocket messages to the execution engine.
@@ -525,11 +566,13 @@ impl DeribitExecutionClient {
         stream: impl futures_util::Stream<Item = NautilusWsMessage> + Send + 'static,
     ) -> anyhow::Result<()> {
         let emitter = self.emitter.clone();
+        let portfolio = Arc::clone(&self.portfolio);
 
         self.session_tasks.spawn(async move {
             pin_mut!(stream);
+
             while let Some(message) = stream.next().await {
-                dispatch_ws_message(message, &emitter);
+                dispatch_ws_message(message, &emitter, &portfolio);
             }
         })?;
 
@@ -668,6 +711,7 @@ impl DeribitExecutionClient {
         refresh_engine_definitions: bool,
     ) -> bool {
         self.account_instrument_ids.borrow_mut().insert(id);
+
         if let Some(instrument) = self.http_client.get_instrument(&id.symbol.inner()) {
             self.publish_missing_account_instrument(sender, instrument);
             return false;
@@ -917,10 +961,15 @@ impl ExecutionClient for DeribitExecutionClient {
     }
 
     fn provides_bulk_position_coverage(&self, instrument_id: InstrumentId) -> bool {
-        self.core
-            .cache()
-            .instrument(&instrument_id)
-            .is_none_or(|instrument| !is_expired_option(instrument, self.clock.get_time_ns()))
+        instrument_id.venue == *DERIBIT_VENUE
+            && self.reconciliation_scope().includes(instrument_id)
+            && self
+                .core
+                .cache()
+                .instrument(&instrument_id)
+                .is_some_and(|instrument| {
+                    position_snapshot_covers(instrument, self.clock.get_time_ns())
+                })
     }
 
     fn on_instrument(&mut self, instrument: InstrumentAny) {
@@ -1019,6 +1068,7 @@ impl ExecutionClient for DeribitExecutionClient {
                     .await
                     .context("failed to close stale Deribit WebSocket")?;
             }
+
             self.await_session_tasks().await?;
             self.session_tasks
                 .start_generation()
@@ -1051,6 +1101,7 @@ impl ExecutionClient for DeribitExecutionClient {
         // Set account ID for order/fill reports
         self.ws_client.set_account_id(self.core.account_id);
 
+        self.portfolio.lock().clear_observations();
         self.initialize_account().await?;
 
         self.load_execution_instruments().await?;
@@ -1111,6 +1162,7 @@ impl ExecutionClient for DeribitExecutionClient {
                     "Deribit execution startup teardown failed: {teardown_error}"
                 )));
             }
+
             return Err(e);
         }
 
@@ -1317,6 +1369,25 @@ impl ExecutionClient for DeribitExecutionClient {
         let mut position_reports = position_read.reports;
 
         let now = self.clock.get_time_ns();
+
+        let complete = start.is_none_or(|start| {
+            !historical_incomplete
+                && start > now.saturating_sub(ORDER_HISTORY_RETENTION)
+                && fill_orders_reported(&order_reports, &fill_reports)
+        });
+
+        if start.is_some() {
+            add_flat_reports_without_position(
+                &mut position_reports,
+                &order_reports,
+                &fill_reports,
+                &self.http_client,
+                &self.core,
+                historical_incomplete,
+                now,
+            );
+        }
+
         reconcile_option_position_reports(
             &self.http_client,
             &options,
@@ -1341,14 +1412,8 @@ impl ExecutionClient for DeribitExecutionClient {
         mass_status.add_fill_reports(fill_reports);
         mass_status.add_position_reports(position_reports);
 
-        if start.is_some() && historical_incomplete {
-            add_flat_reports_without_position(
-                &mut mass_status,
-                &self.http_client,
-                self.core.account_id,
-                now,
-            );
-            mass_status.set_report_window(start, false);
+        if let Some(start) = start {
+            mass_status.set_report_window(Some(start), complete);
         }
 
         Ok(Some(mass_status))
@@ -1358,6 +1423,7 @@ impl ExecutionClient for DeribitExecutionClient {
         let http_client = self.http_client.clone();
         let account_id = self.core.account_id;
         let emitter = self.emitter.clone();
+        let portfolio = Arc::clone(&self.portfolio);
 
         self.spawn_task("query_account", async move {
             let account_state = http_client
@@ -1365,23 +1431,20 @@ impl ExecutionClient for DeribitExecutionClient {
                 .await
                 .context("failed to query account state (check API credentials are valid)")?;
 
-            emitter.send_account_state(account_state);
-            Ok(())
+            publish_account_snapshot(account_state, &emitter, &portfolio)
         });
 
         Ok(())
     }
 
     fn query_order(&self, cmd: QueryOrder) -> anyhow::Result<()> {
-        let ws_client = self.ws_client.clone();
-
         // Extract venue order ID (Deribit's order_id)
-        let order_id = cmd
-            .venue_order_id
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("venue_order_id required for query_order"))?
-            .to_string();
+        let Some(order_id) = cmd.venue_order_id.map(|id| id.to_string()) else {
+            self.query_order_by_client_order_id(&cmd);
+            return Ok(());
+        };
 
+        let ws_client = self.ws_client.clone();
         let client_order_id = cmd.client_order_id;
         let trader_id = cmd.trader_id;
         let strategy_id = cmd.strategy_id;
@@ -1420,12 +1483,19 @@ impl ExecutionClient for DeribitExecutionClient {
             Err(e) => {
                 let reason = e.downcast::<OrderDeniedReason>()?.to_string();
 
-                return try_emit_order_denied(&self.emitter, self.clock, &order, &reason);
+                return try_emit_order_denied(
+                    &self.emitter,
+                    self.clock,
+                    &order,
+                    &reason,
+                    Some(cmd.command_id),
+                );
             }
         };
 
-        self.emitter.try_emit_order_submitted(&order)?;
-        self.spawn_order_submit(&order, params, "submit_order");
+        self.emitter
+            .try_emit_order_submitted(&order, Some(cmd.command_id))?;
+        self.spawn_order_submit(&order, params, "submit_order", Some(cmd.command_id));
         Ok(())
     }
 
@@ -1474,7 +1544,13 @@ impl ExecutionClient for DeribitExecutionClient {
                         &list_reason
                     };
 
-                    try_emit_order_denied(&self.emitter, self.clock, order, reason)?;
+                    try_emit_order_denied(
+                        &self.emitter,
+                        self.clock,
+                        order,
+                        reason,
+                        Some(cmd.command_id),
+                    )?;
                 }
 
                 return Ok(());
@@ -1482,7 +1558,8 @@ impl ExecutionClient for DeribitExecutionClient {
         };
 
         for order in &orders {
-            self.emitter.try_emit_order_submitted(order)?;
+            self.emitter
+                .try_emit_order_submitted(order, Some(cmd.command_id))?;
         }
 
         log::debug!(
@@ -1493,7 +1570,12 @@ impl ExecutionClient for DeribitExecutionClient {
         );
 
         for (order, params) in orders.iter().zip(params) {
-            self.spawn_order_submit(order, params, "submit_order_list_item");
+            self.spawn_order_submit(
+                order,
+                params,
+                "submit_order_list_item",
+                Some(cmd.command_id),
+            );
         }
 
         Ok(())
@@ -1768,6 +1850,8 @@ impl ExecutionClient for DeribitExecutionClient {
                 .collect()
         };
 
+        let cancel_all_id = cmd.causation_id.unwrap_or(cmd.command_id);
+
         let orders_to_cancel: Vec<_> = open_orders
             .into_iter()
             .filter_map(|order| {
@@ -1776,7 +1860,7 @@ impl ExecutionClient for DeribitExecutionClient {
                         &order,
                         "venue_order_id required for cancel_order",
                         self.clock.get_time_ns(),
-                        Some(cmd.command_id),
+                        Some(cancel_all_id),
                     );
                     return None;
                 };
@@ -1815,7 +1899,7 @@ impl ExecutionClient for DeribitExecutionClient {
             let ws_client = self.ws_client.clone();
             let emitter = self.emitter.clone();
             let clock = self.clock;
-            let cause = cmd.command_id;
+            let cause = cancel_all_id;
             let venue_order_id_for_task = venue_order_id_str.clone();
 
             let future = async move {
@@ -2034,6 +2118,78 @@ async fn collect_order_status_report(
     Ok(Some(report))
 }
 
+async fn collect_order_with_fills(
+    http_client: DeribitHttpClient,
+    account_id: AccountId,
+    instrument_id: InstrumentId,
+    client_order_id: ClientOrderId,
+    cached: Option<(InstrumentId, OrderSide, UnixNanos)>,
+) -> anyhow::Result<(OrderStatusReport, Vec<FillReport>)> {
+    // The command names its instrument, so `load_ids` must not hide the order
+    let scope = ReconciliationScope::unrestricted();
+    let start = cached.map(|(_, _, ts)| ts.saturating_sub(ORDER_LOOKUP_CLOCK_SKEW));
+    let mut read = http_client
+        .request_order_status_reports_in_scope(
+            account_id,
+            Some(instrument_id),
+            Some(client_order_id),
+            start,
+            None,
+            false,
+            scope.clone(),
+        )
+        .await?;
+
+    if let Some(e) = read.historical_parse_error {
+        return Err(e);
+    }
+
+    // Deribit does not require unique labels: an order on another instrument or side, or created
+    // clearly before the submission, is another order that uses the client order ID
+    read.reports.retain(|report| {
+        cached.is_none_or(|(id, side, _)| {
+            report.instrument_id == id && report.order_side == Some(side)
+        }) && start.is_none_or(|start| report.ts_accepted >= start)
+    });
+
+    let [report] = <[_; 1]>::try_from(read.reports)
+        .map_err(|reports| anyhow::anyhow!("found {} matching orders", reports.len()))?;
+
+    if report.filled_qty.is_zero() {
+        return Ok((report, Vec::new()));
+    }
+
+    // Deribit can stamp a trade before its order's creation time
+    let start = report.ts_accepted.saturating_sub(FILL_LOOKUP_MARGIN);
+
+    // The local clock can be behind the trades that the report counts
+    let end = report.ts_last.saturating_add(FILL_LOOKUP_MARGIN);
+
+    let cmd = GenerateFillReports::new(
+        UUID4::new(),
+        report.ts_init,
+        Some(report.instrument_id),
+        Some(report.venue_order_id),
+        Some(start),
+        Some(end),
+        None,
+        None,
+        None,
+    );
+
+    let fills = collect_fill_reports(http_client, account_id, cmd, scope).await?;
+    let filled_qty: Decimal = fills.iter().map(|fill| fill.last_qty.as_decimal()).sum();
+    anyhow::ensure!(
+        (report.filled_qty.as_decimal()..=report.quantity.as_decimal()).contains(&filled_qty),
+        "fills cover {filled_qty}, expected [{}, {}] for {}",
+        report.filled_qty,
+        report.quantity,
+        report.venue_order_id
+    );
+
+    Ok((report, fills))
+}
+
 async fn collect_order_status_reports(
     http_client: DeribitHttpClient,
     account_id: AccountId,
@@ -2155,6 +2311,7 @@ async fn collect_option_deliveries(
 
     for option in options.iter().filter(|option| option.expiration_ns <= now) {
         let instrument_id = option.id();
+
         match http_client.request_option_delivery(option).await {
             Ok(Some(delivery)) => deliveries.push(delivery),
             Ok(None) => log::warn!("Option delivery evidence unavailable for {instrument_id}"),
@@ -2165,60 +2322,84 @@ async fn collect_option_deliveries(
     deliveries
 }
 
+fn fill_orders_reported(order_reports: &[OrderStatusReport], fill_reports: &[FillReport]) -> bool {
+    if fill_reports.is_empty() {
+        return true;
+    }
+
+    let order_ids: AHashSet<_> = order_reports
+        .iter()
+        .map(|report| report.venue_order_id)
+        .collect();
+    fill_reports
+        .iter()
+        .all(|fill| order_ids.contains(&fill.venue_order_id))
+}
+
 fn add_flat_reports_without_position(
-    mass_status: &mut ExecutionMassStatus,
+    position_reports: &mut Vec<PositionStatusReport>,
+    order_reports: &[OrderStatusReport],
+    fill_reports: &[FillReport],
     http_client: &DeribitHttpClient,
-    account_id: AccountId,
+    core: &ExecutionClientCore,
+    historical_incomplete: bool,
     ts_init: UnixNanos,
 ) {
-    let reported: Vec<InstrumentId> = mass_status.position_reports().keys().copied().collect();
-    let mut missing = Vec::new();
+    let retained: AHashSet<_> = if historical_incomplete {
+        AHashSet::new()
+    } else {
+        core.cache()
+            .positions_open_refs(
+                Some(&DERIBIT_VENUE),
+                None,
+                None,
+                Some(&core.account_id),
+                None,
+            )
+            .iter()
+            .map(|position| position.instrument_id)
+            .collect()
+    };
 
-    for report in mass_status.order_reports().values() {
-        if position_snapshot_covers(http_client, report.instrument_id, ts_init)
-            && !reported.contains(&report.instrument_id)
-            && !missing.contains(&report.instrument_id)
-        {
-            missing.push(report.instrument_id);
-        }
-    }
-
-    for fills in mass_status.fill_reports().values() {
-        let Some(fill) = fills.first() else {
-            continue;
-        };
-
-        if position_snapshot_covers(http_client, fill.instrument_id, ts_init)
-            && !reported.contains(&fill.instrument_id)
-            && !missing.contains(&fill.instrument_id)
-        {
-            missing.push(fill.instrument_id);
-        }
-    }
-
-    missing.sort();
-    if missing.is_empty() {
+    if !historical_incomplete && retained.is_empty() {
         return;
     }
 
-    let flats = missing
+    let reported: AHashSet<_> = position_reports
+        .iter()
+        .map(|report| report.instrument_id)
+        .collect();
+    let candidates: AHashSet<_> = order_reports
+        .iter()
+        .map(|order| order.instrument_id)
+        .chain(fill_reports.iter().map(|fill| fill.instrument_id))
+        .filter(|id| (historical_incomplete || retained.contains(id)) && !reported.contains(id))
+        .collect();
+
+    let mut missing: Vec<_> = candidates
         .into_iter()
-        .map(|instrument_id| {
-            PositionStatusReport::new(
-                account_id,
-                instrument_id,
-                PositionSide::Flat,
-                Quantity::from("0"),
-                ts_init,
-                ts_init,
-                None,
-                None,
-                None,
-            )
+        .filter(|id| {
+            http_client
+                .get_instrument(&id.symbol.inner())
+                .is_some_and(|instrument| position_snapshot_covers(&instrument, ts_init))
         })
         .collect();
 
-    mass_status.add_position_reports(flats);
+    missing.sort();
+
+    position_reports.extend(missing.into_iter().map(|instrument_id| {
+        PositionStatusReport::new(
+            core.account_id,
+            instrument_id,
+            PositionSide::Flat,
+            Quantity::from("0"),
+            ts_init,
+            ts_init,
+            None,
+            None,
+            None,
+        )
+    }));
 }
 
 fn publish_account_instrument(sender: Option<&EventSender<DataEvent>>, instrument: InstrumentAny) {
@@ -2250,37 +2431,69 @@ fn execution_instrument_changed(previous: &InstrumentAny, current: &InstrumentAn
                 || previous.info() != current.info())
 }
 
-fn position_snapshot_covers(
-    http_client: &DeribitHttpClient,
-    instrument_id: InstrumentId,
-    now: UnixNanos,
-) -> bool {
-    http_client
-        .get_instrument(&instrument_id.symbol.inner())
-        .is_some_and(|instrument| {
-            !matches!(instrument, InstrumentAny::CurrencyPair(_))
-                && !is_expired_option(&instrument, now)
-        })
+fn position_snapshot_covers(instrument: &InstrumentAny, now: UnixNanos) -> bool {
+    !matches!(instrument, InstrumentAny::CurrencyPair(_)) && !is_expired_option(instrument, now)
 }
 
 fn is_expired_option(instrument: &InstrumentAny, now: UnixNanos) -> bool {
     matches!(instrument, InstrumentAny::CryptoOption(option) if option.expiration_ns <= now)
 }
 
+fn publish_account_snapshot(
+    state: AccountState,
+    emitter: &ExecutionEventEmitter,
+    portfolio: &Mutex<PortfolioState>,
+) -> anyhow::Result<()> {
+    let balances = state.balances.clone();
+    let margins = state.margins.clone();
+    let ts_init = state.ts_init;
+    let mut portfolio = portfolio.lock();
+    emitter.try_send_account_state(state)?;
+    portfolio.record_snapshot(balances, margins, ts_init);
+    Ok(())
+}
+
+fn publish_portfolio_update(
+    mut state: AccountState,
+    emitter: &ExecutionEventEmitter,
+    portfolio: &Mutex<PortfolioState>,
+) -> anyhow::Result<()> {
+    let mut portfolio = portfolio.lock();
+
+    let Some((balance, margin)) = portfolio.changed_update(&state) else {
+        return Ok(());
+    };
+
+    // Applying a balance update replaces the account's complete margin set
+    state.margins = portfolio.margins_with_update(balance.currency, margin);
+    let ts_init = state.ts_init;
+    emitter.try_send_account_state(state)?;
+    portfolio.record_update(balance, margin, ts_init);
+    Ok(())
+}
+
 /// Dispatches a WebSocket message using the event emitter.
-fn dispatch_ws_message(message: NautilusWsMessage, emitter: &ExecutionEventEmitter) {
+fn dispatch_ws_message(
+    message: NautilusWsMessage,
+    emitter: &ExecutionEventEmitter,
+    portfolio: &Mutex<PortfolioState>,
+) {
     match message {
         NautilusWsMessage::AccountState(state) => {
-            emitter.send_account_state(state);
+            if let Err(e) = publish_portfolio_update(state, emitter, portfolio) {
+                log::warn!("{e}");
+            }
         }
         NautilusWsMessage::OrderStatusReports(reports) => {
             log::debug!("Processing {} order status report(s)", reports.len());
+
             for report in reports {
                 emitter.send_order_status_report(report);
             }
         }
         NautilusWsMessage::FillReports(reports) => {
             log::debug!("Processing {} fill report(s)", reports.len());
+
             for report in reports {
                 emitter.send_fill_report(report);
             }
@@ -2319,6 +2532,7 @@ fn dispatch_ws_message(message: NautilusWsMessage, emitter: &ExecutionEventEmitt
             log::warn!("WebSocket error: {e}");
         }
         NautilusWsMessage::Reconnected => {
+            portfolio.lock().clear_observations();
             log::info!("WebSocket reconnected");
         }
         NautilusWsMessage::Authenticated(auth) => {
@@ -2485,6 +2699,7 @@ fn try_emit_order_denied(
     clock: &AtomicTime,
     order: &OrderAny,
     reason: &str,
+    causation_id: Option<UUID4>,
 ) -> anyhow::Result<()> {
     let ts_init = clock.get_time_ns();
 
@@ -2497,6 +2712,7 @@ fn try_emit_order_denied(
         UUID4::new(),
         ts_init,
         ts_init,
+        causation_id,
     );
 
     emitter.try_send_order_event(OrderEventAny::Denied(event))
@@ -2577,7 +2793,6 @@ mod tests {
         types::{Currency, Money, Price, Quantity},
     };
     use rstest::rstest;
-    use ustr::Ustr;
 
     use super::*;
     use crate::{
@@ -2593,7 +2808,7 @@ mod tests {
         #[case] keep_option: bool,
         mut crypto_option_btc_deribit: CryptoOption,
     ) {
-        let (client, _, cache) = submission_test_rig(TimeInForce::Gtc);
+        let (mut client, _, cache) = submission_test_rig(TimeInForce::Gtc);
         let now = client.clock.get_time_ns();
         let option = &mut crypto_option_btc_deribit;
 
@@ -2609,8 +2824,9 @@ mod tests {
             .borrow_mut()
             .add_instrument(option_instrument.clone())
             .unwrap();
+        cache.borrow_mut().add_instrument(spot.clone()).unwrap();
         let http_client = &client.http_client;
-        http_client.cache_instruments(&[option_instrument, spot.clone()]);
+        http_client.cache_instruments(&[option_instrument.clone(), spot.clone()]);
         let account_id = AccountId::from("DERIBIT-001");
 
         let report = |id| {
@@ -2652,10 +2868,15 @@ mod tests {
             keep_option
         );
         assert_eq!(
-            position_snapshot_covers(http_client, option_id, now),
+            position_snapshot_covers(&option_instrument, now),
             keep_option
         );
-        assert!(!position_snapshot_covers(http_client, spot.id(), now));
+        assert!(!position_snapshot_covers(&spot, now));
+        assert!(!client.provides_bulk_position_coverage(spot.id()));
+        assert!(!client.provides_bulk_position_coverage(InstrumentId::from("UNKNOWN.DERIBIT")));
+
+        client.config.load_ids = Some(vec![spot.id()]);
+        assert!(!client.provides_bulk_position_coverage(option_id));
     }
 
     #[rstest]
@@ -2783,15 +3004,17 @@ mod tests {
     #[case(OrderType::Limit, TimeInForce::Gtc, true)]
     #[case(OrderType::Limit, TimeInForce::Ioc, false)]
     #[case(OrderType::Limit, TimeInForce::Fok, false)]
+    #[case(OrderType::Market, TimeInForce::Gtc, false)]
     #[case(OrderType::Market, TimeInForce::Ioc, false)]
     #[case(OrderType::StopLimit, TimeInForce::Gtc, false)]
-    fn routed_spot_supported_order_params(
+    fn spot_supported_order_params(
         #[case] order_type: OrderType,
         #[case] tif: TimeInForce,
         #[case] post_only: bool,
+        #[values(false, true)] routed: bool,
     ) {
         let (client, _, _) = submission_test_rig(TimeInForce::Gtc);
-        let instrument = routed_spot_instrument();
+        let instrument = spot_instrument(routed);
         client.http_client.cache_instruments(&[instrument]);
         let order = OrderTestBuilder::new(order_type)
             .instrument_id(InstrumentId::from("BTC_USDC.DERIBIT"))
@@ -2819,18 +3042,22 @@ mod tests {
             }
         );
         assert_eq!(params.price, order.price().map(|price| price.as_decimal()));
+
+        let expected_tif = if order_type == OrderType::Market {
+            None
+        } else {
+            Some(match tif {
+                TimeInForce::Gtc => "good_til_cancelled",
+                TimeInForce::Ioc => "immediate_or_cancel",
+                TimeInForce::Fok => "fill_or_kill",
+                _ => unreachable!(),
+            })
+        };
+
+        let wire = serde_json::to_value(&params).unwrap();
         assert_eq!(
-            params.time_in_force.as_deref(),
-            if order_type == OrderType::Market {
-                None
-            } else {
-                Some(match tif {
-                    TimeInForce::Gtc => "good_til_cancelled",
-                    TimeInForce::Ioc => "immediate_or_cancel",
-                    TimeInForce::Fok => "fill_or_kill",
-                    _ => unreachable!(),
-                })
-            }
+            wire.get("time_in_force").cloned(),
+            expected_tif.map(serde_json::Value::from)
         );
         assert_eq!(params.post_only, post_only.then_some(true));
         assert_eq!(params.reject_post_only, post_only.then_some(true));
@@ -2854,18 +3081,20 @@ mod tests {
     #[rstest]
     #[case(true)]
     #[case(false)]
-    fn all_spot_rejects_gtd(#[case] routed: bool) {
+    fn all_spot_rejects_gtd(
+        #[case] routed: bool,
+        #[values(OrderType::Limit, OrderType::StopMarket, OrderType::MarketIfTouched)]
+        order_type: OrderType,
+    ) {
         let (client, _, _) = submission_test_rig(TimeInForce::Gtc);
-        let mut instrument = routed_spot_instrument();
-        if !routed && let InstrumentAny::CurrencyPair(pair) = &mut instrument {
-            pair.info = None;
-        }
-
+        let instrument = spot_instrument(routed);
         client.http_client.cache_instruments(&[instrument]);
-        let order = OrderTestBuilder::new(OrderType::Limit)
+        let order = OrderTestBuilder::new(order_type)
             .instrument_id(InstrumentId::from("BTC_USDC.DERIBIT"))
             .quantity(Quantity::from("0.0042"))
             .price(Price::from("45000.25"))
+            .trigger_price(Price::from("46000.50"))
+            .trigger_type(TriggerType::LastPrice)
             .time_in_force(TimeInForce::Gtd)
             .expire_time(UnixNanos::from(1_800_000_000_000_000_000))
             .build();
@@ -2889,6 +3118,66 @@ mod tests {
         let params = client.build_order_params(&order).unwrap();
 
         assert_eq!(params.time_in_force.as_deref(), Some("good_til_day"));
+    }
+
+    #[rstest]
+    #[case(OrderType::Market, TimeInForce::Gtc, None)]
+    #[case(OrderType::StopMarket, TimeInForce::Gtc, None)]
+    #[case(OrderType::MarketIfTouched, TimeInForce::Gtc, None)]
+    #[case(OrderType::Limit, TimeInForce::Fok, Some("fill_or_kill"))]
+    fn derivatives_preserve_order_params(
+        #[case] order_type: OrderType,
+        #[case] tif: TimeInForce,
+        #[case] expected_tif: Option<&str>,
+    ) {
+        let (client, _, _) = submission_test_rig(TimeInForce::Gtc);
+        let order = OrderTestBuilder::new(order_type)
+            .instrument_id(InstrumentId::from("BTC-PERPETUAL.DERIBIT"))
+            .quantity(Quantity::from("20"))
+            .price(Price::from("51000"))
+            .trigger_price(Price::from("52000"))
+            .trigger_type(TriggerType::LastPrice)
+            .time_in_force(tif)
+            .reduce_only(true)
+            .build();
+        let params = client.build_order_params(&order).unwrap();
+        let wire = serde_json::to_value(&params).unwrap();
+
+        assert_eq!(
+            wire.get("time_in_force").cloned(),
+            expected_tif.map(serde_json::Value::from)
+        );
+        assert_eq!(wire["reduce_only"], true);
+    }
+
+    #[rstest]
+    #[case(OrderType::Market, TimeInForce::Gtc, "market", None)]
+    #[case(OrderType::Limit, TimeInForce::Fok, "limit", Some("fill_or_kill"))]
+    fn option_supported_order_params(
+        #[case] order_type: OrderType,
+        #[case] tif: TimeInForce,
+        #[case] expected_order_type: &str,
+        #[case] expected_tif: Option<&str>,
+        crypto_option_btc_deribit: CryptoOption,
+    ) {
+        let (client, _, _) = submission_test_rig(TimeInForce::Gtc);
+        let instrument_id = crypto_option_btc_deribit.id();
+        let instrument = InstrumentAny::CryptoOption(crypto_option_btc_deribit);
+        client.http_client.cache_instruments(&[instrument]);
+        let order = OrderTestBuilder::new(order_type)
+            .instrument_id(instrument_id)
+            .quantity(Quantity::from("0.7"))
+            .price(Price::from("0.023"))
+            .time_in_force(tif)
+            .build();
+        let params = client.build_order_params(&order).unwrap();
+        let wire = serde_json::to_value(&params).unwrap();
+
+        assert_eq!(wire["type"], expected_order_type);
+        assert_eq!(
+            wire.get("time_in_force").cloned(),
+            expected_tif.map(serde_json::Value::from)
+        );
     }
 
     #[rstest]
@@ -2969,41 +3258,170 @@ mod tests {
     }
 
     #[rstest]
-    #[case::single(false)]
-    #[case::list(true)]
-    fn option_combo_stop_fails_before_submission(#[case] batch: bool) {
+    #[case::ordinary_market_fok(
+        spot_instrument(false),
+        OrderType::Market,
+        TimeInForce::Fok,
+        false,
+        "UNSUPPORTED_TIME_IN_FORCE: FOK"
+    )]
+    #[case::ordinary_stop_market_fok(
+        spot_instrument(false),
+        OrderType::StopMarket,
+        TimeInForce::Fok,
+        false,
+        "UNSUPPORTED_TIME_IN_FORCE: FOK"
+    )]
+    #[case::ordinary_market_if_touched_fok(
+        spot_instrument(false),
+        OrderType::MarketIfTouched,
+        TimeInForce::Fok,
+        false,
+        "UNSUPPORTED_TIME_IN_FORCE: FOK"
+    )]
+    #[case::ordinary_market_at_the_open(
+        spot_instrument(false),
+        OrderType::Market,
+        TimeInForce::AtTheOpen,
+        false,
+        "UNSUPPORTED_TIME_IN_FORCE: AT_THE_OPEN"
+    )]
+    #[case::ordinary_stop_market_at_the_close(
+        spot_instrument(false),
+        OrderType::StopMarket,
+        TimeInForce::AtTheClose,
+        false,
+        "UNSUPPORTED_TIME_IN_FORCE: AT_THE_CLOSE"
+    )]
+    #[case::ordinary_market_if_touched_day(
+        spot_instrument(false),
+        OrderType::MarketIfTouched,
+        TimeInForce::Day,
+        false,
+        "UNSUPPORTED_TIME_IN_FORCE: DAY"
+    )]
+    #[case::routed_market_fok(
+        spot_instrument(true),
+        OrderType::Market,
+        TimeInForce::Fok,
+        false,
+        "UNSUPPORTED_TIME_IN_FORCE: FOK"
+    )]
+    #[case::ordinary_reduce_only(
+        spot_instrument(false),
+        OrderType::Limit,
+        TimeInForce::Gtc,
+        true,
+        "UNSUPPORTED_REDUCE_ONLY"
+    )]
+    #[case::ordinary_market_reduce_only(
+        spot_instrument(false),
+        OrderType::Market,
+        TimeInForce::Gtc,
+        true,
+        "UNSUPPORTED_REDUCE_ONLY"
+    )]
+    #[case::ordinary_market_ioc_reduce_only(
+        spot_instrument(false),
+        OrderType::Market,
+        TimeInForce::Ioc,
+        true,
+        "UNSUPPORTED_REDUCE_ONLY"
+    )]
+    #[case::ordinary_market_day_reduce_only(
+        spot_instrument(false),
+        OrderType::Market,
+        TimeInForce::Day,
+        true,
+        "UNSUPPORTED_TIME_IN_FORCE: DAY"
+    )]
+    #[case::routed_reduce_only(
+        spot_instrument(true),
+        OrderType::Limit,
+        TimeInForce::Gtc,
+        true,
+        "UNSUPPORTED_REDUCE_ONLY"
+    )]
+    #[case::perpetual_market_ioc(
+        perpetual_instrument(),
+        OrderType::Market,
+        TimeInForce::Ioc,
+        false,
+        "UNSUPPORTED_TIME_IN_FORCE: IOC"
+    )]
+    #[case::perpetual_stop_market_fok(
+        perpetual_instrument(),
+        OrderType::StopMarket,
+        TimeInForce::Fok,
+        false,
+        "UNSUPPORTED_TIME_IN_FORCE: FOK"
+    )]
+    #[case::perpetual_market_if_touched_day(
+        perpetual_instrument(),
+        OrderType::MarketIfTouched,
+        TimeInForce::Day,
+        false,
+        "UNSUPPORTED_TIME_IN_FORCE: DAY"
+    )]
+    #[case::option_stop_market(crypto_option_btc_deribit::default().into(), OrderType::StopMarket, TimeInForce::Gtc, false, "UNSUPPORTED_ORDER_TYPE: STOP_MARKET")]
+    #[case::option_stop_limit(crypto_option_btc_deribit::default().into(), OrderType::StopLimit, TimeInForce::Gtc, false, "UNSUPPORTED_ORDER_TYPE: STOP_LIMIT")]
+    #[case::option_market_if_touched(crypto_option_btc_deribit::default().into(), OrderType::MarketIfTouched, TimeInForce::Gtc, false, "UNSUPPORTED_ORDER_TYPE: MARKET_IF_TOUCHED")]
+    #[case::option_limit_if_touched(crypto_option_btc_deribit::default().into(), OrderType::LimitIfTouched, TimeInForce::Gtc, false, "UNSUPPORTED_ORDER_TYPE: LIMIT_IF_TOUCHED")]
+    #[case::combo_market(
+        option_combo_instrument(),
+        OrderType::Market,
+        TimeInForce::Gtc,
+        false,
+        "UNSUPPORTED_ORDER_TYPE: MARKET"
+    )]
+    #[case::combo_stop(
+        option_combo_instrument(),
+        OrderType::StopMarket,
+        TimeInForce::Gtc,
+        false,
+        "UNSUPPORTED_ORDER_TYPE: STOP_MARKET"
+    )]
+    fn instrument_order_denial_precedes_submission(
+        #[case] instrument: InstrumentAny,
+        #[case] order_type: OrderType,
+        #[case] tif: TimeInForce,
+        #[case] reduce_only: bool,
+        #[case] expected_reason: &str,
+        #[values(false, true)] batch: bool,
+    ) {
         let (mut client, _, cache) = submission_test_rig(TimeInForce::Gtc);
-        let response: DeribitJsonRpcResponse<Vec<DeribitInstrument>> = serde_json::from_str(
-            include_str!("../test_data/http_get_instruments_option_combo.json"),
-        )
-        .unwrap();
-        let instrument = parse_deribit_instrument_any(
-            &response.result.unwrap()[0],
-            UnixNanos::default(),
-            UnixNanos::default(),
-        )
-        .unwrap()
-        .unwrap();
         let instrument_id = instrument.id();
+        let price = instrument.price_increment();
         client.http_client.cache_instruments(&[instrument]);
-        let limit = OrderTestBuilder::new(OrderType::Limit)
-            .instrument_id(instrument_id)
-            .client_order_id(ClientOrderId::from("O-COMBO-LIMIT"))
-            .quantity(Quantity::from("1"))
-            .price(Price::from("0.02"))
-            .build();
-        let stop = OrderTestBuilder::new(OrderType::StopMarket)
-            .instrument_id(instrument_id)
-            .client_order_id(ClientOrderId::from("O-COMBO-STOP"))
-            .quantity(Quantity::from("1"))
-            .trigger_price(Price::from("0.03"))
-            .trigger_type(TriggerType::LastPrice)
-            .build();
+
+        let build_order = |client_order_id, order_type, tif, reduce_only| {
+            OrderTestBuilder::new(order_type)
+                .trader_id(TraderId::from("TESTER-001"))
+                .strategy_id(StrategyId::from("S-001"))
+                .instrument_id(instrument_id)
+                .client_order_id(client_order_id)
+                .quantity(Quantity::from("1"))
+                .price(price)
+                .trigger_price(price)
+                .trigger_type(TriggerType::LastPrice)
+                .time_in_force(tif)
+                .reduce_only(reduce_only)
+                .build()
+        };
+
+        let offending_id = ClientOrderId::from("O-UNSUPPORTED");
+        let offending = build_order(offending_id, order_type, tif, reduce_only);
 
         let orders = if batch {
-            vec![limit.clone(), stop]
+            let supported = build_order(
+                ClientOrderId::from("O-SUPPORTED"),
+                OrderType::Limit,
+                TimeInForce::Gtc,
+                false,
+            );
+            vec![supported, offending]
         } else {
-            vec![stop]
+            vec![offending]
         };
 
         for order in &orders {
@@ -3016,85 +3434,28 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ExecutionEvent>();
         client.emitter.set_sender(tx);
 
-        let limit_params = client.build_order_params(&limit).unwrap();
         submit_test_orders(&client, &orders, batch).unwrap();
 
-        let denials: Vec<_> = orders
-            .iter()
-            .map(|_| {
-                let event = rx.try_recv().unwrap();
+        for order in &orders {
+            let event = rx.try_recv().unwrap();
 
-                let ExecutionEvent::Order(OrderEventAny::Denied(denied)) = event else {
-                    panic!("Expected OrderDenied, was {event:?}");
-                };
+            let ExecutionEvent::Order(OrderEventAny::Denied(denied)) = event else {
+                panic!("Expected OrderDenied, was {event:?}");
+            };
 
-                (denied.client_order_id, denied.reason)
-            })
-            .collect();
+            let reason = if order.client_order_id() == offending_id {
+                expected_reason
+            } else {
+                "ORDER_LIST_DENIED: submit-list-001"
+            };
 
-        let stop_denial = (
-            ClientOrderId::from("O-COMBO-STOP"),
-            Ustr::from("UNSUPPORTED_ORDER_TYPE: STOP_MARKET"),
-        );
+            assert_eq!(denied.client_order_id, order.client_order_id());
+            assert_eq!(denied.trader_id, order.trader_id());
+            assert_eq!(denied.strategy_id, order.strategy_id());
+            assert_eq!(denied.instrument_id, instrument_id);
+            assert_eq!(denied.reason, reason);
+        }
 
-        let expected = if batch {
-            vec![
-                (
-                    limit.client_order_id(),
-                    Ustr::from("ORDER_LIST_DENIED: submit-list-001"),
-                ),
-                stop_denial,
-            ]
-        } else {
-            vec![stop_denial]
-        };
-
-        assert_eq!(limit_params.order_type, "limit");
-        assert_eq!(denials, expected);
-        assert_eq!(
-            rx.try_recv().unwrap_err(),
-            tokio::sync::mpsc::error::TryRecvError::Empty
-        );
-        assert!(client.pending_tasks.is_empty());
-    }
-
-    #[rstest]
-    #[case(false)]
-    #[case(true)]
-    #[tokio::test]
-    async fn routed_spot_rejection_precedes_submission(#[case] batch: bool) {
-        let (mut client, _, cache) = submission_test_rig(TimeInForce::Gtc);
-        let instrument = routed_spot_instrument();
-        client.http_client.cache_instruments(&[instrument]);
-
-        let orders = (0..2)
-            .map(|index| {
-                let order = OrderTestBuilder::new(OrderType::Limit)
-                    .trader_id(TraderId::from("TESTER-001"))
-                    .strategy_id(StrategyId::from("S-001"))
-                    .instrument_id(InstrumentId::from("BTC_USDC.DERIBIT"))
-                    .client_order_id(ClientOrderId::new(format!("routed-{index}")))
-                    .quantity(Quantity::from("0.0042"))
-                    .price(Price::from("45000.25"))
-                    .reduce_only(!batch || index == 1)
-                    .build();
-                cache
-                    .borrow_mut()
-                    .add_order(order.clone(), None, None, false)
-                    .unwrap();
-                order
-            })
-            .collect::<Vec<_>>();
-
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ExecutionEvent>();
-        client.emitter.set_sender(tx);
-
-        let error = submit_test_orders(&client, &orders, batch).unwrap_err();
-
-        assert_eq!(
-            error.to_string(),
-            "Deribit routed spot does not support reduce_only"
-        );
         assert_eq!(client.pending_tasks.len(), 0);
         assert_eq!(
             rx.try_recv().unwrap_err(),
@@ -3113,12 +3474,45 @@ mod tests {
         }
     }
 
+    fn spot_instrument(routed: bool) -> InstrumentAny {
+        let mut instrument = routed_spot_instrument();
+        if !routed && let InstrumentAny::CurrencyPair(pair) = &mut instrument {
+            pair.info = None;
+        }
+
+        instrument
+    }
+
+    fn perpetual_instrument() -> InstrumentAny {
+        first_instrument(include_str!("../test_data/http_get_instruments.json"))
+    }
+
+    fn option_combo_instrument() -> InstrumentAny {
+        first_instrument(include_str!(
+            "../test_data/http_get_instruments_option_combo.json"
+        ))
+    }
+
+    fn first_instrument(json: &str) -> InstrumentAny {
+        let response: DeribitJsonRpcResponse<Vec<DeribitInstrument>> =
+            serde_json::from_str(json).unwrap();
+
+        parse_deribit_instrument_any(
+            &response.result.unwrap()[0],
+            UnixNanos::default(),
+            UnixNanos::default(),
+        )
+        .unwrap()
+        .unwrap()
+    }
+
     fn dispatch_test_rig() -> (
         ExecutionEventEmitter,
         tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
     ) {
         let trader_id = TraderId::from("TRADER-001");
         let account_id = AccountId::from("DERIBIT-001");
+
         let mut emitter = ExecutionEventEmitter::new(
             get_atomic_clock_realtime(),
             trader_id,
@@ -3126,9 +3520,184 @@ mod tests {
             AccountType::Margin,
             None,
         );
+
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         emitter.set_sender(tx);
         (emitter, rx)
+    }
+
+    #[rstest]
+    fn account_publication_failure_leaves_portfolio_unchanged() {
+        let (mut emitter, rx) = dispatch_test_rig();
+        drop(rx);
+        let portfolio = Mutex::default();
+
+        let state = |total, locked, free, initial, maintenance| {
+            AccountState::new(
+                emitter.account_id(),
+                AccountType::Margin,
+                vec![AccountBalance::new(
+                    Money::from(total),
+                    Money::from(locked),
+                    Money::from(free),
+                )],
+                vec![MarginBalance::new(
+                    Money::from(initial),
+                    Money::from(maintenance),
+                    None,
+                )],
+                true,
+                UUID4::new(),
+                UnixNanos::default(),
+                UnixNanos::default(),
+                None,
+            )
+        };
+
+        let eth = state("12 ETH", "3 ETH", "9 ETH", "3 ETH", "1 ETH");
+        let btc = state("8 BTC", "2 BTC", "6 BTC", "2 BTC", "1 BTC");
+
+        let snapshot_error = publish_account_snapshot(eth, &emitter, &portfolio).unwrap_err();
+        let update_error = publish_portfolio_update(btc.clone(), &emitter, &portfolio).unwrap_err();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        emitter.set_sender(tx);
+        publish_portfolio_update(btc.clone(), &emitter, &portfolio).unwrap();
+
+        let ExecutionEvent::Account(published) = rx.try_recv().unwrap() else {
+            panic!("Expected account state");
+        };
+
+        assert!(
+            snapshot_error
+                .to_string()
+                .starts_with("Failed to send account state")
+        );
+        assert!(
+            update_error
+                .to_string()
+                .starts_with("Failed to send account state")
+        );
+        assert_eq!(published.balances, btc.balances);
+        assert_eq!(published.margins, btc.margins);
+        assert_eq!(published.event_id, btc.event_id);
+    }
+
+    #[rstest]
+    #[case::snapshot_includes_currency(true, false)]
+    #[case::snapshot_omits_currency(false, false)]
+    #[case::queued_reconnect(true, true)]
+    fn pending_portfolio_observation_respects_later_http_snapshot(
+        #[case] includes_btc: bool,
+        #[case] queued_reconnect: bool,
+    ) {
+        let (emitter, mut rx) = dispatch_test_rig();
+        let portfolio = Mutex::default();
+
+        let state = |balance, margin, time| {
+            let ts_init = UnixNanos::from(time);
+
+            AccountState::new(
+                emitter.account_id(),
+                AccountType::Margin,
+                vec![balance],
+                vec![margin],
+                true,
+                UUID4::new(),
+                ts_init,
+                ts_init,
+                None,
+            )
+        };
+
+        let btc = AccountBalance::new(
+            Money::from("10 BTC"),
+            Money::from("3 BTC"),
+            Money::from("7 BTC"),
+        );
+
+        let btc_margin = MarginBalance::new(Money::from("3 BTC"), Money::from("1 BTC"), None);
+        publish_portfolio_update(state(btc, btc_margin, 1), &emitter, &portfolio).unwrap();
+        rx.try_recv().unwrap();
+
+        let zero = Money::zero(Currency::BTC());
+
+        let queued_balance = if includes_btc {
+            btc
+        } else {
+            AccountBalance::new(zero, zero, zero)
+        };
+
+        let queued = state(queued_balance, btc_margin, 2);
+
+        let (snapshot_balance, snapshot_margin) = if includes_btc {
+            (
+                AccountBalance::new(
+                    Money::from("11 BTC"),
+                    Money::from("2 BTC"),
+                    Money::from("9 BTC"),
+                ),
+                MarginBalance::new(Money::from("2 BTC"), Money::from("1 BTC"), None),
+            )
+        } else {
+            (
+                AccountBalance::new(
+                    Money::from("20 ETH"),
+                    Money::from("4 ETH"),
+                    Money::from("16 ETH"),
+                ),
+                MarginBalance::new(Money::from("4 ETH"), Money::from("2 ETH"), None),
+            )
+        };
+
+        let mut snapshot = state(snapshot_balance, snapshot_margin, 3);
+        snapshot.ts_event = UnixNanos::from(1);
+        publish_account_snapshot(snapshot, &emitter, &portfolio).unwrap();
+
+        let ExecutionEvent::Account(snapshot) = rx.try_recv().unwrap() else {
+            panic!("Expected account snapshot");
+        };
+
+        assert_eq!(snapshot.balances, [snapshot_balance]);
+        assert_eq!(snapshot.margins, [snapshot_margin]);
+
+        if queued_reconnect {
+            dispatch_ws_message(NautilusWsMessage::Reconnected, &emitter, &portfolio);
+        }
+
+        publish_portfolio_update(queued.clone(), &emitter, &portfolio).unwrap();
+        let queued_result = rx.try_recv();
+
+        if includes_btc {
+            assert!(matches!(
+                queued_result,
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+            ));
+        } else {
+            let ExecutionEvent::Account(update) = queued_result.unwrap() else {
+                panic!("Expected queued balance for an omitted currency");
+            };
+
+            assert_eq!(update.event_id, queued.event_id);
+            assert_eq!(update.balances, [queued_balance]);
+            assert_eq!(update.margins, [snapshot_margin]);
+        }
+
+        let fresh = state(queued_balance, btc_margin, 4);
+        publish_portfolio_update(fresh.clone(), &emitter, &portfolio).unwrap();
+
+        let ExecutionEvent::Account(update) = rx.try_recv().unwrap() else {
+            panic!("Expected a portfolio event");
+        };
+
+        let margins = (!includes_btc)
+            .then_some(snapshot_margin)
+            .into_iter()
+            .chain([btc_margin])
+            .collect::<Vec<_>>();
+
+        assert_eq!(update.event_id, fresh.event_id);
+        assert_eq!(update.balances, [queued_balance]);
+        assert_eq!(update.margins, margins);
     }
 
     #[rstest]
@@ -3177,7 +3746,9 @@ mod tests {
                 UnixNanos::default(),
                 None,
                 None,
+                None,
             );
+
             let error = deny_modify_command(&emitter, clock, &command, "not sent", Some(&order))
                 .unwrap_err();
             assert_eq!(error.to_string(), "not sent");
@@ -3193,12 +3764,13 @@ mod tests {
                 UnixNanos::default(),
                 None,
                 None,
+                None,
             );
+
             deny_cancel_command(&emitter, clock, &command, Some(&order), "not sent");
         }
 
         let event = rx.try_recv().unwrap();
-
         let (trader, strategy, instrument, client, venue, account, reason, cause) = match event {
             ExecutionEvent::Order(OrderEventAny::ModifyDenied(event)) if modify => (
                 event.trader_id,
@@ -3264,6 +3836,7 @@ mod tests {
     fn dispatch_tracked_fill_uses_order_event_path() {
         let (emitter, mut rx) = dispatch_test_rig();
         let report = fill_report();
+
         let filled = OrderFilled::new(
             TraderId::from("TRADER-001"),
             StrategyId::from("S-001"),
@@ -3285,9 +3858,14 @@ mod tests {
             None,
             Some(report.commission),
             None,
+            None,
         );
 
-        dispatch_ws_message(NautilusWsMessage::OrderFilled(filled), &emitter);
+        dispatch_ws_message(
+            NautilusWsMessage::OrderFilled(filled),
+            &emitter,
+            &Mutex::default(),
+        );
 
         assert!(matches!(
             rx.try_recv().unwrap(),
@@ -3303,7 +3881,11 @@ mod tests {
         let (emitter, mut rx) = dispatch_test_rig();
         let report = fill_report();
 
-        dispatch_ws_message(NautilusWsMessage::FillReports(vec![report]), &emitter);
+        dispatch_ws_message(
+            NautilusWsMessage::FillReports(vec![report]),
+            &emitter,
+            &Mutex::default(),
+        );
 
         assert!(matches!(
             rx.try_recv().unwrap(),
@@ -3469,6 +4051,7 @@ mod tests {
                 UnixNanos::default(),
                 None,
                 None,
+                None,
             ))
             .unwrap();
 
@@ -3505,6 +4088,7 @@ mod tests {
                 Some(VenueOrderId::from("DERIBIT-ORDER-1")),
                 UUID4::new(),
                 UnixNanos::default(),
+                None,
                 None,
                 None,
             ))
@@ -3553,6 +4137,7 @@ mod tests {
                     UnixNanos::default(),
                     None,
                     None,
+                    None,
                 ))
                 .unwrap();
         } else {
@@ -3566,6 +4151,7 @@ mod tests {
                     Some(venue_order_id),
                     UUID4::new(),
                     UnixNanos::default(),
+                    None,
                     None,
                     None,
                 ))
@@ -3617,9 +4203,11 @@ mod tests {
                     UnixNanos::default(),
                     None,
                     None,
+                    None,
                 )],
                 UUID4::new(),
                 UnixNanos::default(),
+                None,
                 None,
                 None,
             ))
@@ -3664,6 +4252,7 @@ mod tests {
                 UnixNanos::default(),
                 None,
                 None,
+                None,
             ))
             .unwrap();
 
@@ -3698,7 +4287,9 @@ mod tests {
                 UUID4::new(),
                 UnixNanos::from(1),
                 UnixNanos::from(2),
+                None,
             );
+
             cache
                 .borrow_mut()
                 .update_order(&OrderEventAny::Denied(denied))
@@ -3708,7 +4299,8 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ExecutionEvent>();
         client.emitter.set_sender(tx);
 
-        submit_test_orders(&client, &orders, batch).unwrap();
+        let command_id = submit_test_orders(&client, &orders, batch).unwrap();
+
         let expected = if close_first {
             &orders[1..]
         } else if batch {
@@ -3732,6 +4324,7 @@ mod tests {
             match event {
                 ExecutionEvent::Order(OrderEventAny::Rejected(event)) => {
                     assert_eq!(event.reason.as_str(), "not authenticated");
+                    assert_eq!(event.causation_id, Some(command_id));
                     rejected.push(event.client_order_id);
                 }
                 other => panic!("Unexpected submission result: {other:?}"),
@@ -3750,7 +4343,7 @@ mod tests {
             assert_eq!(event.client_order_id, order.client_order_id());
             assert_eq!(event.account_id, client.core.account_id);
             assert_eq!(event.ts_event, event.ts_init);
-            assert_eq!(event.causation_id, None);
+            assert_eq!(event.causation_id, Some(command_id));
         }
     }
 
@@ -3873,6 +4466,7 @@ mod tests {
             order.trader_id(),
             order.strategy_id(),
             order.instrument_id(),
+            None,
         );
         DeferredSubmit::new(
             client.core,
@@ -3947,8 +4541,9 @@ mod tests {
         client: &DeribitExecutionClient,
         orders: &[OrderAny],
         batch: bool,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<UUID4> {
         let first = &orders[0];
+        let command_id = UUID4::new();
 
         if batch {
             let order_list = OrderList::new(
@@ -3958,6 +4553,7 @@ mod tests {
                 orders.iter().map(Order::client_order_id).collect(),
                 UnixNanos::default(),
             );
+
             client.submit_order_list(SubmitOrderList::new(
                 first.trader_id(),
                 Some(client.client_id()),
@@ -3970,10 +4566,11 @@ mod tests {
                 None,
                 None,
                 None,
-                UUID4::new(),
+                command_id,
                 UnixNanos::default(),
                 None,
-            ))
+                None,
+            ))?;
         } else {
             client.submit_order(SubmitOrder::new(
                 first.trader_id(),
@@ -3985,10 +4582,13 @@ mod tests {
                 None,
                 None,
                 None,
-                UUID4::new(),
+                command_id,
                 UnixNanos::default(),
                 None,
-            ))
+                None,
+            ))?;
         }
+
+        Ok(command_id)
     }
 }

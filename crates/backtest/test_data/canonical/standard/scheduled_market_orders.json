@@ -10,7 +10,7 @@
     "positions": 32,
     "accounts": 1,
     "account_digest": "blake3:be57c858fd2d34e157342f64260c4d517abc2f7a5f67dce73d43858ea1b2bf1a",
-    "state_digest": "blake3:5a68681560033ca43e2eb2432b906763a1b69ae93866edc0a0fa51d0f0054b65"
+    "state_digest": "blake3:f33a4a6fb40a9cb6c69a2ec03c7761346282a6c88f23df45099bf5859e35fe18"
   },
   "numerical_values": {
     "/position_snapshots/0/realized_return": "bf652b841dcb7792",
@@ -33,7 +33,7 @@
     "/position_snapshots/24/realized_return": "bf71eb28ef004aca",
     "/position_snapshots/25/realized_return": "3f42c38e0c6959f6",
     "/position_snapshots/26/realized_return": "3f70b61547df1986",
-    "/position_snapshots/27/realized_return": "3f6744ced076c664",
+    "/position_snapshots/27/realized_return": "3f6744ced076c665",
     "/position_snapshots/28/realized_return": "3f335d2da78b3605",
     "/position_snapshots/29/realized_return": "3f8b293e6c2a020d",
     "/position_snapshots/3/realized_return": "bf54ff0ebbb3cafc",
@@ -41,8 +41,8 @@
     "/position_snapshots/4/realized_return": "bf62a4c8f774fb18",
     "/position_snapshots/5/realized_return": "3f78f18d1709c417",
     "/position_snapshots/6/realized_return": "bf6d1f97fce12fb7",
-    "/position_snapshots/7/realized_return": "3f7ae3bf891e9643",
-    "/position_snapshots/8/realized_return": "bfa5db85d53a2409",
+    "/position_snapshots/7/realized_return": "3f7ae3bf891e9644",
+    "/position_snapshots/8/realized_return": "bfa5db85d53a2408",
     "/position_snapshots/9/realized_return": "bf91a51bd566e3f8",
     "/positions/0/realized_return": "3f8db0664d05e5ee",
     "/statistics/general/Long Ratio": "3ff0000000000000",

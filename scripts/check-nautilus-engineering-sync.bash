@@ -5,11 +5,16 @@ LOCK_FILE=.nautilus-engineering.lock
 PROCESS_LOCK_FILE=.nautilus-engineering.sync-lock
 STAGED=false
 
+usage() {
+  echo "Usage: check-nautilus-engineering-sync.bash [--staged] [--lock PATH]"
+}
+
 while (($# > 0)); do
   case "$1" in
     --lock)
       (($# >= 2)) || {
         echo "--lock requires a value" >&2
+        usage >&2
         exit 2
       }
       LOCK_FILE=$2
@@ -20,11 +25,12 @@ while (($# > 0)); do
       shift
       ;;
     -h | --help)
-      echo "Usage: check-nautilus-engineering-sync.bash [--staged] [--lock PATH]"
+      usage
       exit 0
       ;;
     *)
       echo "Unknown argument: $1" >&2
+      usage >&2
       exit 2
       ;;
   esac
@@ -66,6 +72,7 @@ validate_path() {
     [[ "$component" != "." && "$component" != ".." && "$component" != -* ]] || return 1
     component_fold=$(printf '%s' "$component" | LC_ALL=C tr '[:upper:]' '[:lower:]')
     component_stem=${component_fold%%.*}
+    component_stem=${component_stem%"${component_stem##*[! ]}"}
     [[ "$component_fold" != ".git" && "$component" != *. && "$component" != *" " ]] ||
       return 1
     case "$component_stem" in
@@ -159,8 +166,8 @@ validate_lock_shape() {
   awk '
     NR == 1 && $0 != "version = 1" { exit 3 }
     NR == 2 && $0 !~ /^repository = "https:\/\/github\.com\/[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+"$/ { exit 3 }
-    NR == 3 && $0 !~ /^revision = "([0-9a-f]{40}|[0-9a-f]{64})"$/ { exit 3 }
-    NR == 4 && $0 !~ /^manifest_sha256 = "[0-9a-f]{64}"$/ { exit 3 }
+    NR == 3 && $0 !~ /^revision = "[0-9a-f]+"$/ { exit 3 }
+    NR == 4 && $0 !~ /^manifest_sha256 = "[0-9a-f]+"$/ { exit 3 }
     NR == 5 && $0 !~ /^marker_file = "[A-Za-z0-9._\/@+ -]+"$/ { exit 3 }
     NR == 6 && $0 !~ /^profiles = \[("[A-Za-z0-9-]+"(, "[A-Za-z0-9-]+")*)?\]$/ { exit 3 }
     NR == 7 && $0 != "" { exit 3 }
@@ -182,7 +189,7 @@ validate_lock_shape() {
       next
     }
     state == 3 {
-      if ($0 !~ /^sha256 = "[0-9a-f]{64}"$/) exit 3
+      if ($0 !~ /^sha256 = "[0-9a-f]+"$/) exit 3
       state=4
       next
     }

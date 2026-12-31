@@ -402,9 +402,10 @@ mod tests {
                     OrderPendingUpdateSpec::builder()
                         .venue_order_id(venue_order_id)
                         .account_id(account_id)
+                        .quantity(Quantity::from("10"))
                         .build(),
                 ),
-                vec!["account_id", "venue_order_id"],
+                vec!["account_id", "quantity", "venue_order_id"],
             ),
             (
                 OrderEventAny::PendingCancel(

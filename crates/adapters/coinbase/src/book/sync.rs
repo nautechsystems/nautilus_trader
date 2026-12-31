@@ -35,13 +35,16 @@ use std::sync::Arc;
 use ahash::AHashMap;
 use nautilus_common::live::dst::time::{Duration, Instant};
 use nautilus_core::AtomicMap;
-use nautilus_live::book::{snapshot::SnapshotGate, sync::BookSync};
+use nautilus_live::book::{
+    snapshot::SnapshotGate,
+    sync::{BookPhase, BookSync},
+};
 use nautilus_model::identifiers::InstrumentId;
 use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
 use ustr::Ustr;
 
-use super::{BookSequenceOutcome, BookSyncSignal, BookSyncSignalKind, recovery::BookRecovery};
+use super::{BookSequenceOutcome, recovery::BookRecovery};
 use crate::websocket::error::CoinbaseWsError;
 
 type Book = BookSync<CoinbaseWsError>;
@@ -72,24 +75,32 @@ impl BookSyncTracker {
         self.books.lock().clear();
     }
 
-    pub(crate) fn record_snapshot(&self, instrument_id: InstrumentId, now: Instant) -> bool {
-        self.books
-            .lock()
-            .entry(instrument_id)
-            .or_insert_with(|| Book::new(now))
-            .accept_snapshot((), now)
-    }
-
-    pub(crate) fn validate_update(
+    pub(crate) fn record_snapshot_if(
         &self,
         instrument_id: InstrumentId,
         now: Instant,
+        is_current: impl FnOnce() -> bool,
+    ) -> bool {
+        self.books
+            .lock()
+            .get_mut(&instrument_id)
+            .is_some_and(|book| is_current() && book.accept_snapshot((), now))
+    }
+
+    pub(crate) fn validate_update_if(
+        &self,
+        instrument_id: InstrumentId,
+        now: Instant,
+        is_current: impl FnOnce() -> bool,
     ) -> BookSequenceOutcome {
         let mut books = self.books.lock();
-        let book = books.entry(instrument_id).or_insert_with(|| Book::new(now));
+
+        let Some(book) = books.get_mut(&instrument_id) else {
+            return BookSequenceOutcome::Suppress;
+        };
 
         // Updates before the initial write completes belong to an earlier subscription
-        if book.is_send_pending() {
+        if !is_current() || book.is_send_pending() {
             return BookSequenceOutcome::Suppress;
         }
 
@@ -100,26 +111,40 @@ impl BookSyncTracker {
         book.gap()
     }
 
+    pub(crate) fn claim_lost_snapshot_recovery(
+        &self,
+        instrument_id: InstrumentId,
+        is_current: impl FnOnce() -> bool,
+    ) -> Option<Arc<BookRecovery>> {
+        let mut books = self.books.lock();
+        let book = books.get_mut(&instrument_id).filter(|_| is_current())?;
+        let error = CoinbaseWsError::ChannelSend(
+            "book snapshot could not be retained before write confirmation".to_string(),
+        );
+
+        if book.is_send_pending()
+            || book.reject(error)
+            || book.gap() != BookSequenceOutcome::Recover
+        {
+            return None;
+        }
+
+        book.claim()
+    }
+
     /// Marks every subscribed book out of sync after a connection gap, returning the books that
     /// need a recovery started, sorted by instrument.
     ///
     /// A book whose initial subscription write is still in flight is skipped: its snapshot
     /// follows the write, after the lost envelope.
-    pub(crate) fn mark_connection_gap(
-        &self,
-        book_products: &AtomicMap<InstrumentId, Ustr>,
-        now: Instant,
-    ) -> Vec<InstrumentId> {
-        let instrument_ids = subscribed_instrument_ids(book_products);
-        let mut books = self.books.lock();
-
-        let mut recover = instrument_ids
-            .into_iter()
-            .filter(|instrument_id| {
-                let book = books
-                    .entry(*instrument_id)
-                    .or_insert_with(|| Book::new(now));
-                !book.is_send_pending() && book.gap() == BookSequenceOutcome::Recover
+    pub(crate) fn mark_connection_gap(&self) -> Vec<InstrumentId> {
+        let mut recover = self
+            .books
+            .lock()
+            .iter_mut()
+            .filter_map(|(&instrument_id, book)| {
+                (!book.is_send_pending() && book.gap() == BookSequenceOutcome::Recover)
+                    .then_some(instrument_id)
             })
             .collect::<Vec<_>>();
 
@@ -127,34 +152,26 @@ impl BookSyncTracker {
         recover
     }
 
-    pub(crate) fn reset_on_reconnect(&self, book_products: &AtomicMap<InstrumentId, Ustr>) {
-        let instrument_ids = subscribed_instrument_ids(book_products);
-        let mut books = self.books.lock();
-
-        for instrument_id in instrument_ids {
-            if let Some(book) = books.get_mut(&instrument_id) {
-                book.reset_on_reconnect();
-            }
-        }
-    }
-
-    pub(crate) fn seed_pending_snapshots(
+    pub(crate) fn resync(
         &self,
         book_products: &AtomicMap<InstrumentId, Ustr>,
         timeout: Duration,
         now: Instant,
     ) -> usize {
         let deadline = now + timeout;
-        let instrument_ids = subscribed_instrument_ids(book_products);
         let mut books = self.books.lock();
+        let products = book_products.load();
 
-        instrument_ids
-            .into_iter()
+        products
+            .keys()
             .filter(|instrument_id| {
-                books
-                    .entry(*instrument_id)
-                    .or_insert_with(|| Book::new(now))
-                    .arm_deadline(deadline)
+                let book = books
+                    .entry(**instrument_id)
+                    .or_insert_with(|| Book::new(now));
+                book.reset_on_reconnect();
+                !timeout.is_zero()
+                    && book.gap() == BookSequenceOutcome::Recover
+                    && book.arm_deadline(deadline)
             })
             .count()
     }
@@ -174,54 +191,96 @@ impl BookSyncTracker {
     }
 
     pub(crate) fn claim_recovery(&self, instrument_id: InstrumentId) -> Option<Arc<BookRecovery>> {
-        self.books
-            .lock()
-            .get_mut(&instrument_id)
-            .filter(|book| !book.is_send_pending())?
-            .claim()
+        self.claim_recovery_if(instrument_id, || true)
     }
 
-    pub(crate) fn take_expired_snapshots(
+    pub(crate) fn claim_recovery_if(
+        &self,
+        instrument_id: InstrumentId,
+        is_current: impl FnOnce() -> bool,
+    ) -> Option<Arc<BookRecovery>> {
+        let mut books = self.books.lock();
+        let book = books.get_mut(&instrument_id).filter(|_| is_current())?;
+
+        // A snapshot or a later subscription can supersede the original request
+        if !matches!(book.phase(), BookPhase::Recovering)
+            || book.is_send_pending()
+            || book.gap() != BookSequenceOutcome::Recover
+        {
+            return None;
+        }
+
+        book.claim()
+    }
+
+    pub(crate) fn claim_expired_snapshots(
         &self,
         book_products: &AtomicMap<InstrumentId, Ustr>,
         now: Instant,
-    ) -> Vec<BookSyncSignal> {
-        let instrument_ids = subscribed_instrument_ids(book_products);
+    ) -> Vec<(InstrumentId, Ustr, Arc<BookRecovery>)> {
         let mut books = self.books.lock();
+        let products = book_products.load();
 
-        let mut expired = instrument_ids
-            .into_iter()
-            .filter(|instrument_id| {
-                books
-                    .get_mut(instrument_id)
-                    .is_some_and(|book| book.take_expired(now))
-            })
-            .map(|instrument_id| BookSyncSignal {
-                instrument_id,
-                kind: BookSyncSignalKind::SnapshotMissing,
+        let mut expired = products
+            .iter()
+            .filter_map(|(&instrument_id, &product_id)| {
+                let book = books.get_mut(&instrument_id)?;
+                if book.take_expired(now)
+                    && book.position().is_none()
+                    && book.gap() == BookSequenceOutcome::Recover
+                {
+                    return book
+                        .claim()
+                        .map(|recovery| (instrument_id, product_id, recovery));
+                }
+
+                None
             })
             .collect::<Vec<_>>();
 
+        drop(books);
         // Sort by instrument; the product map iterates in per-process hash order
-        expired.sort_by_key(|signal| signal.instrument_id);
+        expired.sort_by_key(|(instrument_id, _, _)| *instrument_id);
         expired
     }
 }
 
-fn subscribed_instrument_ids(book_products: &AtomicMap<InstrumentId, Ustr>) -> Vec<InstrumentId> {
-    book_products.load().keys().copied().collect()
-}
-
 #[cfg(test)]
 mod tests {
+    use std::{
+        future::Future,
+        pin::pin,
+        sync::{Arc, mpsc},
+        task::{Context, Wake, Waker},
+        thread,
+    };
+
     use nautilus_common::live::dst::time::{Duration, Instant};
     use nautilus_core::AtomicMap;
-    use nautilus_live::book::{snapshot::SnapshotGate, sync::BookPhase};
+    use nautilus_live::book::{
+        recovery::BookRecoveryOutcome, snapshot::SnapshotGate, sync::BookPhase,
+    };
     use nautilus_model::identifiers::InstrumentId;
+    use parking_lot::Mutex;
     use rstest::rstest;
     use ustr::Ustr;
 
     use super::{BookSequenceOutcome, BookSyncTracker};
+    use crate::websocket::error::CoinbaseWsError;
+
+    impl BookSyncTracker {
+        pub(crate) fn record_snapshot(&self, id: InstrumentId, now: Instant) -> bool {
+            self.record_snapshot_if(id, now, || true)
+        }
+
+        pub(crate) fn validate_update(
+            &self,
+            id: InstrumentId,
+            now: Instant,
+        ) -> BookSequenceOutcome {
+            self.validate_update_if(id, now, || true)
+        }
+    }
 
     fn btc() -> InstrumentId {
         InstrumentId::from("BTC-USD.COINBASE")
@@ -251,13 +310,12 @@ mod tests {
     #[rstest]
     fn connection_gap_requests_one_recovery_per_book() {
         let now = Instant::now();
-        let books = products(&[btc(), eth()]);
         let tracker = synced(&[btc(), eth()], now);
 
-        let first = tracker.mark_connection_gap(&books, now);
+        let first = tracker.mark_connection_gap();
         let btc_recovery = tracker.claim_recovery(btc()).unwrap();
         let eth_recovery = tracker.claim_recovery(eth()).unwrap();
-        let second = tracker.mark_connection_gap(&books, now);
+        let second = tracker.mark_connection_gap();
 
         assert_eq!(first, [btc(), eth()]);
         assert!(second.is_empty());
@@ -269,9 +327,8 @@ mod tests {
     #[rstest]
     fn gap_suppresses_each_book_until_its_own_snapshot() {
         let now = Instant::now();
-        let books = products(&[btc(), eth()]);
         let tracker = synced(&[btc(), eth()], now);
-        tracker.mark_connection_gap(&books, now);
+        tracker.mark_connection_gap();
         let btc_recovery = tracker.claim_recovery(btc()).unwrap();
         let eth_recovery = tracker.claim_recovery(eth()).unwrap();
         assert!(btc_recovery.begin_replacement());
@@ -308,11 +365,48 @@ mod tests {
     }
 
     #[rstest]
+    fn lost_early_snapshot_recovers_only_the_current_book_without_a_deadline() {
+        let now = Instant::now();
+        let tracker = synced(&[eth()], now);
+        let products = products(&[btc(), eth()]);
+        let initial = tracker.record_subscription(btc(), now, SnapshotGate::default());
+        assert!(
+            tracker
+                .claim_lost_snapshot_recovery(btc(), || false)
+                .is_none()
+        );
+        assert!(!initial.is_cancelled());
+        assert_eq!(tracker.resync(&products, Duration::ZERO, now), 0);
+        assert!(tracker.record_snapshot(eth(), now));
+
+        let recovery = tracker
+            .claim_lost_snapshot_recovery(btc(), || true)
+            .unwrap();
+        assert!(recovery.begin_replacement());
+        recovery.gate.open();
+
+        assert!(
+            tracker
+                .claim_lost_snapshot_recovery(btc(), || true)
+                .is_none()
+        );
+        assert!(matches!(
+            &*recovery.outcome.borrow(),
+            BookRecoveryOutcome::Rejected(CoinbaseWsError::ChannelSend(message))
+                if message == "book snapshot could not be retained before write confirmation"
+        ));
+        assert!(tracker.claim_recovery(btc()).is_none());
+        assert_eq!(
+            tracker.validate_update(eth(), now),
+            BookSequenceOutcome::Accept
+        );
+    }
+
+    #[rstest]
     fn update_for_unowned_unsynced_book_requests_recovery_again() {
         let now = Instant::now();
-        let books = products(&[btc()]);
         let tracker = synced(&[btc()], now);
-        tracker.mark_connection_gap(&books, now);
+        tracker.mark_connection_gap();
 
         // Recovery could not start, so the next update asks again
         assert_eq!(
@@ -334,7 +428,6 @@ mod tests {
     #[rstest]
     fn initial_send_gate_suppresses_frames_and_skips_gap() {
         let now = Instant::now();
-        let books = products(&[btc()]);
         let tracker = BookSyncTracker::default();
         let gate = SnapshotGate::default();
         gate.lock().close();
@@ -345,7 +438,7 @@ mod tests {
             tracker.validate_update(btc(), now),
             BookSequenceOutcome::Suppress
         );
-        assert!(tracker.mark_connection_gap(&books, now).is_empty());
+        assert!(tracker.mark_connection_gap().is_empty());
         assert!(tracker.claim_recovery(btc()).is_none());
         assert!(!cancel.is_cancelled());
 
@@ -362,12 +455,11 @@ mod tests {
     #[rstest]
     fn gap_after_initial_write_retires_initial_wait() {
         let now = Instant::now();
-        let books = products(&[btc()]);
         let tracker = BookSyncTracker::default();
         let cancel = tracker.record_subscription(btc(), now, SnapshotGate::default());
 
         // The lost envelope may have been this book's initial snapshot
-        assert_eq!(tracker.mark_connection_gap(&books, now), [btc()]);
+        assert_eq!(tracker.mark_connection_gap(), [btc()]);
         let recovery = tracker.claim_recovery(btc()).unwrap();
 
         assert!(cancel.is_cancelled());
@@ -385,8 +477,7 @@ mod tests {
         let books = products(&[btc(), eth()]);
         let tracker = synced(&[btc(), eth()], now);
 
-        tracker.reset_on_reconnect(&books);
-        let armed = tracker.seed_pending_snapshots(&books, Duration::from_secs(10), now);
+        let armed = tracker.resync(&books, Duration::from_secs(10), now);
 
         // Armed deadlines own the books, so updates and gaps start nothing
         assert_eq!(armed, 2);
@@ -394,21 +485,137 @@ mod tests {
             tracker.validate_update(btc(), now),
             BookSequenceOutcome::Suppress
         );
-        assert!(tracker.mark_connection_gap(&books, now).is_empty());
+        assert!(tracker.mark_connection_gap().is_empty());
 
         assert!(tracker.record_snapshot(btc(), now));
-        let early = tracker.take_expired_snapshots(&books, now + Duration::from_secs(9));
-        let expired = tracker.take_expired_snapshots(&books, now + Duration::from_secs(10));
+        let early = tracker.claim_expired_snapshots(&books, now + Duration::from_secs(9));
+        let expired = tracker.claim_expired_snapshots(&books, now + Duration::from_secs(10));
 
         assert!(early.is_empty());
         assert_eq!(
             expired
                 .iter()
-                .map(|signal| signal.instrument_id)
+                .map(|(id, product, _)| (*id, *product))
                 .collect::<Vec<_>>(),
-            [eth()]
+            [(eth(), eth().symbol.inner())]
         );
-        assert!(tracker.claim_recovery(eth()).is_some());
+        assert!(expired[0].2.is_running());
+        assert!(tracker.claim_recovery(eth()).is_none());
+    }
+
+    #[rstest]
+    fn reconnect_deadline_claims_recovery_for_book_without_prior_tracker_entry() {
+        let now = Instant::now();
+        let books = products(&[btc()]);
+        let tracker = BookSyncTracker::default();
+        let timeout = Duration::from_secs(10);
+
+        assert_eq!(tracker.resync(&books, timeout, now), 1);
+        let expired = tracker.claim_expired_snapshots(&books, now + timeout);
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].0, btc());
+        let recovery = &expired[0].2;
+
+        assert!(recovery.is_running());
+    }
+
+    #[rstest]
+    fn expired_snapshot_cannot_replace_a_new_initial_wait_after_reconnect() {
+        let now = Instant::now();
+        let products = products(&[btc()]);
+        let tracker = synced(&[btc()], now);
+        let timeout = Duration::from_secs(10);
+        let expiry = now + timeout;
+
+        assert_eq!(tracker.resync(&products, timeout, now), 1);
+        let expired = tracker.claim_expired_snapshots(&products, expiry);
+        assert_eq!(expired.len(), 1);
+
+        tracker.remove(btc());
+        let initial = tracker.record_subscription(btc(), expiry, SnapshotGate::default());
+        let armed = tracker.resync(&products, timeout, expiry);
+
+        assert_eq!(armed, 0);
+        assert_eq!(expired[0].0, btc());
+        assert!(expired[0].2.cancellation.is_cancelled());
+        assert!(!expired[0].2.begin_replacement());
+        assert!(!initial.is_cancelled());
+        assert!(tracker.books.lock()[&btc()].has_pending_snapshot());
+        assert!(tracker.record_snapshot(btc(), expiry));
+        assert!(initial.is_cancelled());
+    }
+
+    #[rstest]
+    fn expired_snapshot_cannot_claim_during_reconnect_deadline_replacement() {
+        struct ExpiryWake {
+            reset: mpsc::Sender<()>,
+            contending: Mutex<mpsc::Receiver<()>>,
+        }
+
+        impl Wake for ExpiryWake {
+            fn wake(self: Arc<Self>) {
+                self.reset.send(()).unwrap();
+                self.contending
+                    .lock()
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+            }
+        }
+
+        let now = Instant::now();
+        let products = products(&[btc()]);
+        let tracker = synced(&[btc()], now);
+        let timeout = Duration::from_secs(10);
+        let expiry = now + timeout;
+
+        assert_eq!(tracker.resync(&products, timeout, now), 1);
+        let expired = tracker.claim_expired_snapshots(&products, expiry);
+        assert_eq!(expired.len(), 1);
+        assert!(tracker.record_snapshot(btc(), expiry));
+
+        // Reconnect cancels the accepted episode as it resets the book, before it seeds the deadline
+        let (reset, resetting) = mpsc::channel();
+        let (entered, contending) = mpsc::channel();
+
+        let wake = Waker::from(Arc::new(ExpiryWake {
+            reset,
+            contending: Mutex::new(contending),
+        }));
+
+        let mut cancelled = pin!(expired[0].2.cancellation.cancelled());
+        assert!(
+            cancelled
+                .as_mut()
+                .poll(&mut Context::from_waker(&wake))
+                .is_pending()
+        );
+
+        let (armed, (lock_held, obsolete_claim)) = thread::scope(|scope| {
+            let sync = &tracker;
+
+            let claimant = scope.spawn(move || {
+                resetting.recv_timeout(Duration::from_secs(5)).unwrap();
+                let lock_held = sync.books.try_lock().is_none();
+                entered.send(()).unwrap();
+                (lock_held, sync.claim_recovery(btc()))
+            });
+
+            let armed = tracker.resync(&products, timeout, expiry);
+            (armed, claimant.join().unwrap())
+        });
+
+        let stale_claims = tracker.claim_expired_snapshots(&products, expiry);
+
+        assert_eq!(armed, 1);
+        assert!(lock_held);
+        assert!(obsolete_claim.is_none());
+        assert!(stale_claims.is_empty());
+        assert!(!expired[0].2.begin_replacement());
+        assert!(tracker.claim_recovery(btc()).is_none());
+        let fresh = tracker.claim_expired_snapshots(&products, expiry + timeout);
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(fresh[0].0, btc());
+        assert!(fresh[0].2.is_running());
     }
 
     #[rstest]
@@ -416,11 +623,12 @@ mod tests {
         let now = Instant::now();
         let books = products(&[btc()]);
         let tracker = synced(&[btc()], now);
-        tracker.mark_connection_gap(&books, now);
+        tracker.mark_connection_gap();
         let recovery = tracker.claim_recovery(btc()).unwrap();
 
-        tracker.reset_on_reconnect(&books);
+        let armed = tracker.resync(&books, Duration::from_secs(10), now);
 
+        assert_eq!(armed, 0);
         assert!(recovery.is_running());
         assert!(tracker.claim_recovery(btc()).is_none());
         assert_eq!(*tracker.books.lock()[&btc()].phase(), BookPhase::Recovering);
@@ -431,9 +639,8 @@ mod tests {
     #[case::shutdown(true)]
     fn removing_book_cancels_recovery(#[case] clear: bool) {
         let now = Instant::now();
-        let books = products(&[btc()]);
         let tracker = synced(&[btc()], now);
-        tracker.mark_connection_gap(&books, now);
+        tracker.mark_connection_gap();
         let recovery = tracker.claim_recovery(btc()).unwrap();
 
         if clear {

@@ -471,6 +471,7 @@ mod tests {
     fn skip_window_caps_outstanding_allocations() {
         let mgr = NonceManager::new(4);
         mgr.refresh(ACCOUNT, API_KEY, 100);
+
         for _ in 0..4 {
             mgr.next_nonce(ACCOUNT, API_KEY).unwrap();
         }
@@ -539,6 +540,7 @@ mod tests {
     fn ack_success_advances_baseline_monotonically() {
         let mgr = NonceManager::new(8);
         mgr.refresh(ACCOUNT, API_KEY, 0);
+
         for _ in 0..5 {
             mgr.next_nonce(ACCOUNT, API_KEY).unwrap();
         }
@@ -574,6 +576,7 @@ mod tests {
         }
 
         let rolled_back = mgr.ack_failure_if_latest(ACCOUNT, API_KEY, issued).unwrap();
+
         if !ack_first {
             mgr.ack_success(ACCOUNT, API_KEY, issued).unwrap();
         }
@@ -592,6 +595,7 @@ mod tests {
         mgr.refresh(ACCOUNT, API_KEY, 0);
 
         let mut issued = Vec::with_capacity(total as usize);
+
         for i in 0..total {
             if i >= i64::from(window) {
                 // Ack the oldest outstanding tx; pre-fix the 17th allocation failed
@@ -628,6 +632,7 @@ mod tests {
     fn sync_from_venue_lifts_baseline_and_last_issued() {
         let mgr = NonceManager::new(2);
         mgr.refresh(ACCOUNT, API_KEY, 0);
+
         for _ in 0..2 {
             mgr.next_nonce(ACCOUNT, API_KEY).unwrap();
         }
@@ -660,6 +665,7 @@ mod tests {
     fn sync_from_venue_never_moves_backwards() {
         let mgr = NonceManager::new(8);
         mgr.refresh(ACCOUNT, API_KEY, 100);
+
         for _ in 0..2 {
             mgr.next_nonce(ACCOUNT, API_KEY).unwrap();
         }
@@ -768,6 +774,7 @@ mod tests {
     fn refresh_resets_after_skip_window_exhausted() {
         let mgr = NonceManager::new(2);
         mgr.refresh(ACCOUNT, API_KEY, 0);
+
         for _ in 0..2 {
             mgr.next_nonce(ACCOUNT, API_KEY).unwrap();
         }

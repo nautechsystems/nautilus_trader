@@ -296,10 +296,6 @@ impl BaseAccount {
     /// Purges all account state events which are outside the lookback window.
     ///
     /// Guaranteed to retain at least the latest event.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the purging implementation is changed and all events are purged.
     pub fn base_purge_account_events(&mut self, ts_now: UnixNanos, lookback_secs: u64) {
         let Ok(lookback_ns) = DurationNanos::try_from_secs(lookback_secs) else {
             log::warn!(
@@ -309,18 +305,18 @@ impl BaseAccount {
         };
 
         let purge_cutoff = ts_now.checked_sub(lookback_ns);
+        let mut retained_events: Vec<AccountState> = self
+            .events
+            .iter()
+            .filter(|event| purge_cutoff.is_none_or(|cutoff| event.ts_event > cutoff))
+            .cloned()
+            .collect();
 
-        let mut retained_events = Vec::new();
-
-        for event in self.events.iter() {
-            if purge_cutoff.is_none_or(|cutoff| event.ts_event > cutoff) {
-                retained_events.push(event.clone());
-            }
-        }
-
-        // Guarantee ≥ 1 event
-        if retained_events.is_empty() && !self.events.is_empty() {
-            retained_events.push(self.events.last().expect("events not empty").clone());
+        // Always retain the latest event
+        if retained_events.is_empty()
+            && let Some(last) = self.events.last()
+        {
+            retained_events.push(last.clone());
         }
 
         self.events = Arc::new(retained_events);
@@ -441,7 +437,7 @@ impl BaseAccount {
     }
 }
 
-fn calculate_notional(
+pub(crate) fn calculate_notional(
     instrument: &InstrumentAny,
     quantity: Quantity,
     price: Price,

@@ -61,7 +61,7 @@ use crate::{
         },
         models::OKXInstrument,
         parse::{
-            decode_messages, determine_order_type_with_alt, is_market_price,
+            decode_messages, determine_order_type_with_alt, is_market_price, merge_event_series,
             okx_channel_to_bar_spec, okx_status_to_market_action, parse_decoded_messages,
             parse_fee, parse_fee_currency, parse_funding_rate_msg, parse_instrument_any,
             parse_instrument_id, parse_message_vec, parse_millisecond_timestamp,
@@ -254,6 +254,7 @@ pub fn parse_order_event(
     {
         let ts_event = parse_millisecond_timestamp(msg.u_time);
         let quantity = parse_quantity(&msg.sz, instrument.size_precision())?;
+
         let price = if is_market_price(&msg.px) {
             None
         } else {
@@ -276,6 +277,7 @@ pub fn parse_order_event(
             None,  // trigger_price
             None,  // protection_price
             false, // is_quote_quantity
+            None,
         )));
     }
 
@@ -311,6 +313,7 @@ pub fn parse_order_event(
                 ts_event,
                 ts_init,
                 false, // reconciliation
+                None,
             )))
         }
         OKXOrderStatus::Canceled | OKXOrderStatus::MmpCanceled => {
@@ -328,6 +331,7 @@ pub fn parse_order_event(
                     false,
                     Some(venue_order_id),
                     Some(account_id),
+                    None,
                 )))
             } else {
                 Ok(ParsedOrderEvent::Canceled(OrderCanceled::new(
@@ -341,6 +345,7 @@ pub fn parse_order_event(
                     false,
                     Some(venue_order_id),
                     Some(account_id),
+                    None,
                     None,
                 )))
             }
@@ -391,6 +396,7 @@ pub fn parse_spread_order_event(
     {
         let ts_event = msg.u_time.map_or(ts_init, parse_millisecond_timestamp);
         let quantity = parse_quantity(&msg.sz, instrument.size_precision())?;
+
         let price = if is_market_price(&msg.px) {
             None
         } else {
@@ -413,6 +419,7 @@ pub fn parse_spread_order_event(
             None,
             None,
             false,
+            None,
         )));
     }
 
@@ -442,6 +449,7 @@ pub fn parse_spread_order_event(
                 ts_event,
                 ts_init,
                 false,
+                None,
             )))
         }
         OKXOrderStatus::Canceled | OKXOrderStatus::MmpCanceled => {
@@ -460,6 +468,7 @@ pub fn parse_spread_order_event(
                 false,
                 Some(venue_order_id),
                 Some(account_id),
+                None,
                 None,
             )))
         }
@@ -486,11 +495,13 @@ fn synthesize_trade_id(msg: &OKXOrderMsg) -> String {
     const FNV_PRIME: u64 = 0x0100_0000_01b3;
 
     let mut hasher: u64 = FNV_OFFSET;
+
     let mut update = |bytes: &[u8]| {
         for byte in bytes {
             hasher ^= u64::from(*byte);
             hasher = hasher.wrapping_mul(FNV_PRIME);
         }
+
         // Field separator so that "ab" + "c" doesn't hash to the same as "a" + "bc".
         hasher ^= 0xff;
         hasher = hasher.wrapping_mul(FNV_PRIME);
@@ -553,7 +564,6 @@ fn log_unknown_cancel_source_inner(
 ) -> bool {
     let source = msg.cancel_source.as_deref().unwrap_or("");
     let reason = msg.cancel_source_reason.as_deref().unwrap_or("");
-
     if source.is_empty() && reason.is_empty() {
         return false;
     }
@@ -564,7 +574,6 @@ fn log_unknown_cancel_source_inner(
 
     let key = format!("{source}|{reason}");
     let mut seen = seen.lock();
-
     if seen.len() >= max_tracked {
         return false;
     }
@@ -657,7 +666,6 @@ pub fn parse_book_msg_vec(
     ts_init: UnixNanos,
 ) -> anyhow::Result<Vec<Data>> {
     let mut deltas = Vec::with_capacity(data.len());
-
     for msg in data {
         deltas.push(Data::BookDeltas(Box::new(parse_book_msg(
             &msg,
@@ -686,7 +694,6 @@ pub fn parse_rpi_book_msg_vec(
     ts_init: UnixNanos,
 ) -> anyhow::Result<Vec<Data>> {
     let mut deltas = Vec::with_capacity(data.len());
-
     for msg in data {
         deltas.push(Data::BookDeltas(Box::new(parse_rpi_book_msg(
             &msg,
@@ -941,15 +948,14 @@ pub fn parse_book_msg(
     ts_init: UnixNanos,
 ) -> anyhow::Result<OrderBookDeltas> {
     let is_snapshot = action == &OKXBookAction::Snapshot;
-
     let flags = if is_snapshot {
         RecordFlag::F_SNAPSHOT as u8
     } else {
         0
     };
+
     let ts_event = parse_millisecond_timestamp(msg.ts);
     let mut deltas = Vec::with_capacity(msg.asks.len() + msg.bids.len() + usize::from(is_snapshot));
-
     if is_snapshot {
         deltas.push(OrderBookDelta::clear(
             instrument_id,
@@ -967,10 +973,12 @@ pub fn parse_book_msg(
                 _ => BookAction::Update,
             },
         };
+
         let price = parse_price(&bid.price, price_precision)?;
         let size = parse_quantity(&bid.size, size_precision)?;
         let order_id = 0; // TBD
         let order = BookOrder::new(OrderSide::Buy, price, size, order_id);
+
         let delta = OrderBookDelta::new(
             instrument_id,
             book_action,
@@ -980,6 +988,7 @@ pub fn parse_book_msg(
             ts_event,
             ts_init,
         );
+
         deltas.push(delta);
     }
 
@@ -991,10 +1000,12 @@ pub fn parse_book_msg(
                 _ => BookAction::Update,
             },
         };
+
         let price = parse_price(&ask.price, price_precision)?;
         let size = parse_quantity(&ask.size, size_precision)?;
         let order_id = 0; // TBD
         let order = BookOrder::new(OrderSide::Sell, price, size, order_id);
+
         let delta = OrderBookDelta::new(
             instrument_id,
             book_action,
@@ -1004,6 +1015,7 @@ pub fn parse_book_msg(
             ts_event,
             ts_init,
         );
+
         deltas.push(delta);
     }
 
@@ -1029,15 +1041,14 @@ pub fn parse_rpi_book_msg(
     ts_init: UnixNanos,
 ) -> anyhow::Result<OrderBookDeltas> {
     let is_snapshot = action == &OKXBookAction::Snapshot;
-
     let flags = if is_snapshot {
         RecordFlag::F_SNAPSHOT as u8
     } else {
         0
     };
+
     let ts_event = parse_millisecond_timestamp(msg.ts);
     let mut deltas = Vec::with_capacity(msg.asks.len() + msg.bids.len() + usize::from(is_snapshot));
-
     if is_snapshot {
         deltas.push(OrderBookDelta::clear(
             instrument_id,
@@ -1055,6 +1066,7 @@ pub fn parse_rpi_book_msg(
         } else {
             BookAction::Update
         };
+
         let price = Price::from_decimal_dp(bid.0, price_precision)?;
         let size = Quantity::from_decimal_dp(bid.1, size_precision)?;
         let order = BookOrder::new(OrderSide::Buy, price, size, 0);
@@ -1077,6 +1089,7 @@ pub fn parse_rpi_book_msg(
         } else {
             BookAction::Update
         };
+
         let price = Price::from_decimal_dp(ask.0, price_precision)?;
         let size = Quantity::from_decimal_dp(ask.1, size_precision)?;
         let order = BookOrder::new(OrderSide::Sell, price, size, 0);
@@ -1386,6 +1399,7 @@ pub fn update_fee_fill_caches(
         && !fee_str.is_empty()
     {
         let fee_dec = Decimal::from_str(fee_str).unwrap_or_default();
+
         let fee_ccy = parse_fee_currency(msg.fee_ccy.as_str(), fee_dec, || {
             format!("update_fee_fill_caches ord_id={}", msg.ord_id)
         });
@@ -1419,9 +1433,11 @@ fn has_acc_fill_sz_increased(
             if let Some(prev_qty) = previous_filled_qty {
                 return current_filled > prev_qty;
             }
+
             return !current_filled.is_zero();
         }
     }
+
     false
 }
 
@@ -1632,7 +1648,6 @@ pub fn parse_algo_order_status_report(
         .map_err(|e| anyhow::anyhow!("Unsupported OKX algo order status: {e}"))?;
 
     let quantity = parse_algo_order_quantity(msg, instrument)?;
-
     let filled_qty = if msg.state == OKXAlgoOrderStatus::Filled
         && !msg.actual_sz.is_empty()
         && msg.actual_sz != "0"
@@ -1828,28 +1843,8 @@ pub fn parse_order_status_report(
     let order_side = OrderSide::from(msg.side);
 
     let okx_order_type = msg.ord_type;
+    let order_type = parse_regular_order_type(msg)?;
 
-    // Determine order type based on presence of limit price for certain OKX order types
-    let order_type = match okx_order_type {
-        OKXOrderType::Trigger => {
-            if is_market_price(&msg.px) {
-                OrderType::StopMarket
-            } else {
-                OrderType::StopLimit
-            }
-        }
-        OKXOrderType::Fok | OKXOrderType::Ioc | OKXOrderType::OptimalLimitIoc => {
-            determine_order_type_with_alt(
-                okx_order_type,
-                &msg.px,
-                msg.px_vol.as_deref().unwrap_or(""),
-                msg.px_usd.as_deref().unwrap_or(""),
-            )?
-        }
-        other => other
-            .try_into()
-            .map_err(|e| anyhow::anyhow!("Unsupported OKX order type: {e}"))?,
-    };
     let order_status: OrderStatus = msg
         .state
         .try_into()
@@ -1863,23 +1858,8 @@ pub fn parse_order_status_report(
 
     let size_precision = instrument.size_precision();
 
-    // Parse quantities based on target currency
     // OKX always returns acc_fill_sz in base currency, but sz depends on tgt_ccy
-
-    // Determine if this is a quote-quantity order
-    // Method 1: Explicit tgt_ccy field set to QuoteCcy
-    let is_quote_qty_explicit = msg.tgt_ccy == Some(OKXTargetCurrency::QuoteCcy);
-
-    // Method 2: Use OKX defaults when tgt_ccy is None (old orders or missing field)
-    // OKX API defaults for SPOT market orders: BUY orders use quote_ccy, SELL orders use base_ccy
-    // Note: tgtCcy only applies to SPOT market orders (not limit orders)
-    // For limit orders, sz is always in base currency regardless of side
-    let is_quote_qty_heuristic = msg.tgt_ccy.is_none()
-        && (msg.inst_type == OKXInstrumentType::Spot || msg.inst_type == OKXInstrumentType::Margin)
-        && msg.side == OKXSide::Buy
-        && order_type == OrderType::Market;
-
-    let (quantity, filled_qty) = if is_quote_qty_explicit || is_quote_qty_heuristic {
+    let (quantity, filled_qty) = if is_quote_sized_order(msg) {
         // Quote-quantity order: sz is in quote currency, need to convert to base
         let sz_quote_dec = Decimal::from_str(&msg.sz).map_err(|e| {
             anyhow::anyhow!("Failed to parse sz='{}' as quote quantity: {}", msg.sz, e)
@@ -2083,10 +2063,90 @@ pub fn parse_order_status_report(
         } else {
             format!("cancel_source={source}")
         };
+
         report = report.with_cancel_reason(reason);
     }
 
     Ok(report)
+}
+
+fn parse_regular_order_type(msg: &OKXOrderMsg) -> anyhow::Result<OrderType> {
+    // Determine order type based on presence of limit price for certain OKX order types
+    match msg.ord_type {
+        OKXOrderType::Trigger => {
+            if is_market_price(&msg.px) {
+                Ok(OrderType::StopMarket)
+            } else {
+                Ok(OrderType::StopLimit)
+            }
+        }
+        OKXOrderType::Fok | OKXOrderType::Ioc | OKXOrderType::OptimalLimitIoc => {
+            determine_order_type_with_alt(
+                msg.ord_type,
+                &msg.px,
+                msg.px_vol.as_deref().unwrap_or(""),
+                msg.px_usd.as_deref().unwrap_or(""),
+            )
+        }
+        other => other
+            .try_into()
+            .map_err(|e| anyhow::anyhow!("Unsupported OKX order type: {e}")),
+    }
+}
+
+pub(crate) fn is_quote_sized_order(msg: &OKXOrderMsg) -> bool {
+    // Without tgt_ccy, OKX sizes SPOT and MARGIN market buys in quote currency.
+    // Limit orders and market sells use base currency.
+    msg.tgt_ccy.map_or_else(
+        || {
+            matches!(
+                msg.inst_type,
+                OKXInstrumentType::Spot | OKXInstrumentType::Margin
+            ) && msg.side == OKXSide::Buy
+                && parse_regular_order_type(msg).is_ok_and(|kind| kind == OrderType::Market)
+        },
+        |target| target == OKXTargetCurrency::QuoteCcy,
+    )
+}
+
+/// Parses the base quantity of a quote-sized order that carries a fill.
+///
+/// The quantity is exact when the order is filled. Before that it is an estimate that stays above
+/// everything filled so far, so the order remains open.
+///
+/// # Errors
+///
+/// Returns an error if the order or filled quantity cannot be parsed.
+pub(crate) fn parse_quote_order_quantity(
+    msg: &OKXOrderMsg,
+    instrument: &InstrumentAny,
+    previous_filled_qty: Option<Quantity>,
+) -> anyhow::Result<Quantity> {
+    let size_precision = instrument.size_precision();
+    let filled_qty = parse_quantity(msg.acc_fill_sz.as_deref().unwrap_or(""), size_precision)?;
+    if msg.state == OKXOrderStatus::Filled && filled_qty.is_positive() {
+        return Ok(filled_qty);
+    }
+
+    let filled_qty = previous_filled_qty.map_or(filled_qty, |previous| previous.max(filled_qty));
+    let minimum = filled_qty + instrument.size_increment();
+
+    let price = [&msg.avg_px, &msg.fill_px].into_iter().find_map(|px| {
+        Decimal::from_str(px)
+            .ok()
+            .filter(|price| *price > Decimal::ZERO)
+    });
+
+    let Some(price) = price else {
+        return Ok(minimum);
+    };
+
+    let quantity = Decimal::from_str(&msg.sz)?
+        .checked_div(price)
+        .context("quote quantity conversion overflowed")?;
+    let estimate = Quantity::from_decimal_dp(quantity, size_precision)?;
+
+    Ok(estimate.max(minimum))
 }
 
 fn parse_spread_order_fill_report(
@@ -2188,6 +2248,7 @@ pub fn parse_fill_report(
     } else {
         &msg.px
     };
+
     let last_px = parse_price(price_str, price_precision).map_err(|e| {
         anyhow::anyhow!(
             "Failed to parse price (fill_px='{}', avg_px='{}', px='{}'): {}",
@@ -2205,7 +2266,15 @@ pub fn parse_fill_report(
     let commission = parse_fill_commission(msg, previous_fee, previous_filled_qty, last_qty)?;
 
     let liquidity_side: LiquiditySide = msg.exec_type.into();
-    let ts_event = parse_millisecond_timestamp(msg.fill_time);
+
+    // OKX can close an order with neither a trade nor a fill time
+    let fill_time = if msg.fill_time == 0 {
+        msg.u_time
+    } else {
+        msg.fill_time
+    };
+
+    let ts_event = parse_millisecond_timestamp(fill_time);
 
     let is_liquidation = matches!(
         msg.category,
@@ -2491,15 +2560,17 @@ pub fn parse_ws_message_data(
 ) -> anyhow::Result<Option<NautilusWsMessage>> {
     match channel {
         OKXWsChannel::Instruments => {
-            if let Ok(msg) = serde_json::from_value::<OKXInstrument>(data) {
+            if let Ok(mut msg) = serde_json::from_value::<OKXInstrument>(data) {
                 let inst_key = msg.inst_id;
                 let cached_instrument = instruments_cache.get(&inst_key);
+                merge_event_series(&mut msg, cached_instrument);
                 let (margin_init, margin_maint) =
                     cached_instrument.map_or((None, None), extract_fees_from_cached_instrument);
                 let instrument_id =
                     cached_instrument.map_or_else(|| parse_instrument_id(inst_key), Instrument::id);
 
                 let status_action = okx_status_to_market_action(msg.state);
+
                 let status = InstrumentStatus::new(
                     instrument_id,
                     status_action,
@@ -2653,7 +2724,6 @@ mod tests {
         instrument: &InstrumentAny,
     ) -> anyhow::Result<bool> {
         let current_venue_id = VenueOrderId::new(msg.ord_id);
-
         if previous.venue_order_id != current_venue_id {
             return Ok(true);
         }
@@ -3043,6 +3113,7 @@ mod tests {
         let json_data = load_test_json("ws_books_update.json");
         let msg: OKXWsFrame = serde_json::from_str(&json_data).unwrap();
         let instrument_id = InstrumentId::from("BTC-USDT.OKX");
+
         let (okx_books, action): (Vec<OKXBookMsg>, OKXBookAction) = match msg {
             OKXWsFrame::BookData { data, action, .. } => (data, action),
             _ => panic!("Expected a `BookData` variant"),
@@ -3092,6 +3163,7 @@ mod tests {
             OKXWsFrame::RpiBookData { data, action, .. } => (data, action),
             _ => panic!("Expected an RPI book update"),
         };
+
         let instrument_id = InstrumentId::from("OMI-USD.OKX");
 
         let deltas =
@@ -3144,6 +3216,7 @@ mod tests {
             OKXWsFrame::Data { data, .. } => serde_json::from_value(data).unwrap(),
             _ => panic!("Expected a `Data` variant"),
         };
+
         let instrument_id = InstrumentId::from("BTC-USDT.OKX");
 
         let quote =
@@ -3190,11 +3263,13 @@ mod tests {
         };
 
         let instrument_id = InstrumentId::from("BTC-USDT.OKX");
+
         let bar_type = BarType::new(
             instrument_id,
             BAR_SPEC_1_DAY_LAST,
             AggregationSource::External,
         );
+
         let bar = parse_candle_msg(&okx_candles[0], bar_type, 2, 0, UnixNanos::default()).unwrap();
 
         assert_eq!(bar.bar_type, bar_type);
@@ -3211,7 +3286,6 @@ mod tests {
     fn test_parse_funding_rate() {
         let json_data = load_test_json("ws_funding_rate.json");
         let msg: OKXWsFrame = serde_json::from_str(&json_data).unwrap();
-
         let okx_funding_rates: Vec<crate::websocket::messages::OKXFundingRateMsg> = match msg {
             OKXWsFrame::Data { data, .. } => serde_json::from_value(data).unwrap(),
             _ => panic!("Expected a `Data` variant"),
@@ -3502,7 +3576,6 @@ mod tests {
 
         // Verify the parsed order report
         let report = &order_reports[0];
-
         if let ExecutionReport::Fill(fill_report) = report {
             assert_eq!(fill_report.account_id, account_id);
             assert_eq!(fill_report.instrument_id, instrument_id);
@@ -3644,6 +3717,82 @@ mod tests {
         assert_eq!(report.order_status, OrderStatus::try_from(state).unwrap());
         assert_eq!(report.quantity, Quantity::from(expected_quantity));
         assert_eq!(report.filled_qty, Quantity::from(filled));
+    }
+
+    #[rstest]
+    #[case::estimate_above_filled(&[], None, Some("42.83"))]
+    #[case::exact_when_filled(&[("state", "filled")], None, Some("42.82"))]
+    #[case::filled_ignores_previous(&[("state", "filled")], Some("50"), Some("42.82"))]
+    #[case::fill_price_without_average(
+        &[("avgPx", ""), ("fillPx", "0.04"), ("accFillSz", "10")],
+        None,
+        Some("50.00")
+    )]
+    #[case::fill_price_with_zero_average(
+        &[("avgPx", "0"), ("fillPx", "0.04"), ("accFillSz", "10")],
+        None,
+        Some("50.00")
+    )]
+    #[case::average_price_over_fill_price(
+        &[("avgPx", "0.05"), ("fillPx", "0.04"), ("accFillSz", "10")],
+        None,
+        Some("40.00")
+    )]
+    #[case::no_price(&[("avgPx", "0"), ("fillPx", "0")], None, Some("42.83"))]
+    #[case::estimate_equals_filled(
+        &[("avgPx", "0.05"), ("accFillSz", "40")],
+        None,
+        Some("40.01")
+    )]
+    #[case::estimate_below_previous(&[("accFillSz", "10")], Some("60"), Some("60.01"))]
+    #[case::sell(&[("side", "sell")], None, Some("42.83"))]
+    #[case::spot_buy_without_target(&[("tgtCcy", "")], None, Some("42.83"))]
+    #[case::margin_buy_without_target(
+        &[("tgtCcy", ""), ("instType", "MARGIN")],
+        None,
+        Some("42.83")
+    )]
+    #[case::sell_without_target(&[("tgtCcy", ""), ("side", "sell")], None, None)]
+    #[case::limit_buy_without_target(&[("tgtCcy", ""), ("ordType", "limit")], None, None)]
+    #[case::swap_buy_without_target(&[("tgtCcy", ""), ("instType", "SWAP")], None, None)]
+    #[case::base_target(&[("tgtCcy", "base_ccy")], None, None)]
+    fn test_parse_quote_order_quantity(
+        #[case] overrides: &[(&str, &str)],
+        #[case] previous_filled_qty: Option<&str>,
+        #[case] expected: Option<&str>,
+    ) {
+        let mut payload: Value =
+            serde_json::from_str(&load_test_json("ws_orders_spot_market_quote_ccy.json")).unwrap();
+        let order = &mut payload["data"][1];
+        for (key, value) in overrides {
+            order[key] = Value::from(*value);
+        }
+
+        let order: OKXOrderMsg = serde_json::from_value(order.clone()).unwrap();
+        let instrument = CurrencyPair::builder()
+            .instrument_id(InstrumentId::from("DOGE-USDC.OKX"))
+            .raw_symbol(Symbol::from("DOGE-USDC"))
+            .base_currency(Currency::DOGE())
+            .quote_currency(Currency::USDC())
+            .price_precision(5)
+            .size_precision(2)
+            .price_increment(Price::from("0.00001"))
+            .size_increment(Quantity::from("0.01"))
+            .ts_event(UnixNanos::default())
+            .ts_init(UnixNanos::default())
+            .build()
+            .unwrap();
+
+        let quantity = is_quote_sized_order(&order).then(|| {
+            parse_quote_order_quantity(
+                &order,
+                &InstrumentAny::CurrencyPair(instrument),
+                previous_filled_qty.map(Quantity::from),
+            )
+            .unwrap()
+        });
+
+        assert_eq!(quantity, expected.map(Quantity::from));
     }
 
     #[rstest]
@@ -4007,6 +4156,7 @@ mod tests {
             ("8446.83", "24"),
             ("8446.00", "95"),
         ];
+
         let expected_asks = [
             ("8476.98", "415"),
             ("8477.00", "7"),
@@ -4027,6 +4177,7 @@ mod tests {
         assert_eq!(depth.asks.len(), expected_asks.len());
         assert_eq!(depth.bid_counts.as_slice(), &[12, 1, 1, 1, 1, 1, 1, 3]);
         assert_eq!(depth.ask_counts.as_slice(), &[13, 2, 1, 1, 1, 1, 1, 2]);
+
         for (order, (price, size)) in depth.bids.iter().zip(expected_bids) {
             assert_eq!(order.side, Some(OrderSide::Buy));
             assert_eq!(order.price, Price::from(price));
@@ -4400,6 +4551,67 @@ mod tests {
     }
 
     #[rstest]
+    #[case::no_trade(
+        ("", "0", "", 0),
+        ("synth-c8eda807af36ab7a", "0.02", "49000.0", 1_746_947_317_409),
+    )]
+    #[case::trade_without_fill_time(
+        ("trade_2", "0.01", "50000.0", 0),
+        ("trade_2", "0.01", "50000.0", 1_746_947_317_409),
+    )]
+    #[case::trade(
+        ("trade_2", "0.01", "50000.0", 1_746_947_317_405),
+        ("trade_2", "0.01", "50000.0", 1_746_947_317_405),
+    )]
+    fn test_parse_order_msg_fill_event_time(
+        #[case] (trade_id, fill_sz, fill_px, fill_time): (&str, &str, &str, u64),
+        #[case] (expected_trade_id, expected_qty, expected_px, expected_ms): (
+            &str,
+            &str,
+            &str,
+            u64,
+        ),
+    ) {
+        let instrument = InstrumentAny::CryptoPerpetual(create_stub_instrument());
+        let mut msg =
+            create_stub_order_msg(fill_sz, Some("0.03".to_string()), "1234567890", trade_id);
+        msg.state = OKXOrderStatus::Filled;
+        msg.avg_px = "49000.0".to_string();
+        msg.fill_px = fill_px.to_string();
+        msg.fill_time = fill_time;
+        msg.u_time = 1_746_947_317_409;
+        msg.fee = Some("-3.0".to_string());
+        msg.fill_fee = Some("-2.0".to_string());
+        msg.fill_fee_ccy = Some(Ustr::from("USDT"));
+        let instruments = AHashMap::from([(msg.inst_id, instrument)]);
+        let mut fee_cache = FeeCache::new();
+        fee_cache.record(msg.ord_id, Money::from("1.0 USDT"), false);
+        let mut filled_qty_cache = FilledQtyCache::new();
+        filled_qty_cache.record(msg.ord_id, Quantity::from("0.01"), false);
+
+        let report = parse_order_msg(
+            &msg,
+            AccountId::new("OKX-001"),
+            &instruments,
+            &fee_cache,
+            &filled_qty_cache,
+            UnixNanos::from(7),
+        )
+        .unwrap();
+
+        let ExecutionReport::Fill(report) = report else {
+            panic!("Expected Fill, was {report:?}");
+        };
+
+        assert_eq!(report.trade_id, TradeId::from(expected_trade_id));
+        assert_eq!(report.last_qty, Quantity::from(expected_qty));
+        assert_eq!(report.last_px, Price::from(expected_px));
+        assert_eq!(report.commission, Money::from("2.0 USDT"));
+        assert_eq!(report.ts_event, UnixNanos::from(expected_ms * 1_000_000));
+        assert_eq!(report.ts_init, UnixNanos::from(7));
+    }
+
+    #[rstest]
     fn test_parse_fill_report_error_both_empty() {
         let instrument = create_stub_instrument();
         let account_id = AccountId::new("OKX-001");
@@ -4500,6 +4712,7 @@ mod tests {
 
         // Should generate a fill report (not a status report)
         assert!(matches!(report_1, ExecutionReport::Fill(_)));
+
         if let ExecutionReport::Fill(fill) = &report_1 {
             assert_eq!(fill.last_qty, Quantity::from("0.01"));
         }
@@ -4522,6 +4735,7 @@ mod tests {
 
         // Should still generate a fill report for the incremental 0.02
         assert!(matches!(report_2, ExecutionReport::Fill(_)));
+
         if let ExecutionReport::Fill(fill) = &report_2 {
             assert_eq!(fill.last_qty, Quantity::from("0.02"));
         }
@@ -4569,6 +4783,7 @@ mod tests {
         assert_eq!(depth.bids[0].order_id, 0);
         assert_eq!(depth.bid_counts.as_slice(), &[12]);
         assert_eq!(depth.ask_counts.as_slice(), &[13, 2]);
+
         for (order, (price, size)) in depth
             .asks
             .iter()
@@ -4579,6 +4794,7 @@ mod tests {
             assert_eq!(order.side, Some(OrderSide::Sell));
             assert_eq!(order.order_id, 0);
         }
+
         assert_eq!(depth.sequence, 123_456);
         assert_eq!(depth.flags, RecordFlag::F_SNAPSHOT as u8);
         assert_eq!(depth.ts_event, UnixNanos::from(1_597_026_383_085_000_000));
@@ -4611,7 +4827,6 @@ mod tests {
         let result = parse_algo_order_msg(msg, account_id, &instruments, UnixNanos::default());
 
         let report = result.unwrap().unwrap();
-
         if let ExecutionReport::Order(status_report) = report {
             assert_eq!(status_report.order_type, OrderType::StopMarket);
             assert_eq!(status_report.order_side, OrderSide::Sell.into());
@@ -4649,7 +4864,6 @@ mod tests {
         let result = parse_algo_order_msg(msg, account_id, &instruments, UnixNanos::default());
 
         let report = result.unwrap().unwrap();
-
         if let ExecutionReport::Order(status_report) = report {
             assert_eq!(status_report.order_type, OrderType::StopLimit);
             assert_eq!(status_report.order_side, OrderSide::Buy.into());
@@ -4685,6 +4899,7 @@ mod tests {
         let report = parse_algo_order_msg(msg, account_id, &instruments, UnixNanos::default())
             .unwrap()
             .unwrap();
+
         let ExecutionReport::Order(report) = report else {
             panic!("Expected Order report");
         };
@@ -4726,6 +4941,7 @@ mod tests {
         )
         .unwrap()
         .unwrap();
+
         let ExecutionReport::Order(report) = report else {
             panic!("Expected Order report");
         };
@@ -5261,6 +5477,68 @@ mod tests {
     }
 
     #[rstest]
+    #[case::matching(None, None, true, Some("BTC-UPDOWN-5MIN"))]
+    #[case::cached_without_code(None, None, false, Some("BTC-UPDOWN-5MIN"))]
+    #[case::different_id(Some("ETH-UPDOWN-5MIN-261226-2235-2240.OKX"), None, true, None)]
+    #[case::different_raw_symbol(None, Some("ETH-UPDOWN-5MIN-261226-2235-2240"), true, None)]
+    fn test_websocket_event_update_preserves_series_for_same_instrument(
+        #[case] cached_id: Option<&str>,
+        #[case] cached_raw_symbol: Option<&str>,
+        #[case] cached_has_code: bool,
+        #[case] expected_series: Option<&str>,
+    ) {
+        let initial: Value =
+            serde_json::from_str(&load_test_json("http_get_instruments_events.json")).unwrap();
+        let settlement: Value =
+            serde_json::from_str(&load_test_json("ws_instruments_events.json")).unwrap();
+        let mut raw: OKXInstrument = serde_json::from_value(initial["data"][0].clone()).unwrap();
+        if !cached_has_code {
+            raw.inst_id_code = None;
+        }
+
+        let instrument_id = parse_instrument_id(raw.inst_id);
+        let mut instrument = parse_instrument_any(&raw, None, None, UnixNanos::from(10))
+            .unwrap()
+            .unwrap();
+
+        let InstrumentAny::BinaryOption(cached) = &mut instrument else {
+            panic!("expected cached binary option");
+        };
+
+        if let Some(id) = cached_id {
+            cached.id = InstrumentId::from(id);
+        }
+
+        if let Some(symbol) = cached_raw_symbol {
+            cached.raw_symbol = Symbol::from(symbol);
+        }
+
+        let instruments_cache = AHashMap::from([(raw.inst_id, instrument)]);
+
+        let result = parse_ws_message_data(
+            &OKXWsChannel::Instruments,
+            settlement["data"][0].clone(),
+            &instrument_id,
+            3,
+            1,
+            UnixNanos::from(20),
+            &mut AHashMap::new(),
+            &instruments_cache,
+        )
+        .unwrap();
+
+        let Some(NautilusWsMessage::Instrument(instrument, _)) = result else {
+            panic!("expected event contract definition");
+        };
+
+        assert_eq!(instrument.id(), instrument_id);
+        assert_eq!(
+            instrument.info().unwrap().get_str("series_id"),
+            expected_series,
+        );
+    }
+
+    #[rstest]
     #[case::fok_order(OKXOrderType::Fok, TimeInForce::Fok)]
     #[case::ioc_order(OKXOrderType::Ioc, TimeInForce::Ioc)]
     #[case::optimal_limit_ioc_order(OKXOrderType::OptimalLimitIoc, TimeInForce::Ioc)]
@@ -5273,6 +5551,7 @@ mod tests {
         let payload: Value = serde_json::from_str(&load_test_json("ws_orders.json")).unwrap();
         let mut msg: OKXOrderMsg = serde_json::from_value(payload["data"][0].clone()).unwrap();
         msg.ord_type = okx_ord_type;
+
         msg.px = if okx_ord_type == OKXOrderType::Market {
             String::new()
         } else {
@@ -5441,7 +5720,6 @@ mod tests {
     fn test_deserialize_spread_orders_message() {
         let json_data = load_test_json("ws_sprd_orders.json");
         let frame: OKXWsFrame = serde_json::from_str(&json_data).unwrap();
-
         match frame {
             OKXWsFrame::Data { arg, data } => {
                 let orders: Vec<OKXSpreadOrder> = serde_json::from_value(data).unwrap();
@@ -5578,6 +5856,7 @@ mod tests {
         );
 
         assert!(result.is_ok());
+
         match result.unwrap() {
             ParsedOrderEvent::Accepted(accepted) => {
                 assert_eq!(accepted.client_order_id, client_order_id);
@@ -5825,6 +6104,7 @@ mod tests {
         );
 
         assert!(result.is_ok());
+
         match result.unwrap() {
             ParsedOrderEvent::Updated(updated) => {
                 assert_eq!(updated.client_order_id, client_order_id);
@@ -5871,6 +6151,7 @@ mod tests {
         );
 
         assert!(result.is_ok());
+
         match result.unwrap() {
             ParsedOrderEvent::Updated(updated) => {
                 assert_eq!(updated.client_order_id, client_order_id);
@@ -5911,6 +6192,7 @@ mod tests {
         );
 
         assert!(result.is_ok());
+
         match result.unwrap() {
             ParsedOrderEvent::Canceled(canceled) => {
                 assert_eq!(canceled.client_order_id, client_order_id);
@@ -5955,6 +6237,7 @@ mod tests {
         );
 
         assert!(result.is_ok());
+
         match result.unwrap() {
             ParsedOrderEvent::Expired(expired) => {
                 assert_eq!(expired.client_order_id, client_order_id);
@@ -5999,6 +6282,7 @@ mod tests {
         );
 
         assert!(result.is_ok());
+
         match result.unwrap() {
             ParsedOrderEvent::Fill(fill) => {
                 assert_eq!(fill.client_order_id, Some(client_order_id));
@@ -6145,6 +6429,7 @@ mod tests {
         );
 
         assert!(result.is_ok());
+
         match result.unwrap() {
             ParsedOrderEvent::Updated(updated) => {
                 assert_eq!(updated.client_order_id, client_order_id);
@@ -7558,10 +7843,13 @@ mod tests {
         let Some(NautilusWsMessage::Data(data_vec)) = result else {
             panic!("expected Data variant, was {result:?}");
         };
+
         assert_eq!(data_vec.len(), 1);
+
         let Data::Trade(trade) = &data_vec[0] else {
             panic!("expected Data::Trade, was {:?}", data_vec[0]);
         };
+
         assert_eq!(trade.instrument_id, instrument_id);
         assert_eq!(trade.price.as_decimal(), dec!(16.9));
         assert_eq!(trade.size.as_decimal(), dec!(100));

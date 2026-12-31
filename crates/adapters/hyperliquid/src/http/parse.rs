@@ -1190,8 +1190,8 @@ pub fn filter_recent_public_trades(
         && end < floor
     {
         log::warn!(
-            "Recent public trades for {instrument_id} are entirely older than the requested window; \
-             snapshot only covers back to {}",
+            "Requested window for {instrument_id} ends before the recent public trades snapshot, \
+             which starts at {}",
             unix_nanos_to_iso8601(floor),
         );
         return Vec::new();

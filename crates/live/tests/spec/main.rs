@@ -573,6 +573,7 @@ fn build_startup_node(
     let mut guard = StartupNodeGuard(builder.build().unwrap());
     let node = &mut guard.0;
     populate_startup_cache(world, node, account_id, restored);
+
     if let Some(netting) = &world.external_netting {
         netting.populate_cache(node, instrument);
     }
@@ -642,6 +643,7 @@ fn add_startup_client(world: &StartupWorld, builder: LiveNodeBuilder) -> LiveNod
 
     mass_status.add_order_reports(world.order_report.iter().cloned().collect());
     mass_status.add_position_reports(world.position_reports.clone());
+
     if let Some(closing) = &world.closing {
         let qty = world.retained_position.as_ref().unwrap().qty;
         closing.add_reports(&mut mass_status, instrument_id, qty);
@@ -708,6 +710,7 @@ fn populate_startup_cache(
 
     if let Some(retained) = &world.retained_position {
         populate_retained_position(node, instrument, account_id, retained);
+
         if let Some(closing) = &world.closing {
             closing.populate_cache(node, instrument_id, account_id, retained.qty);
         }
@@ -913,6 +916,7 @@ async fn submit_before_restart(
         assert_submissions_received(world, 1);
 
         let (order_report, fill_report) = accepted_order_reports(&order, world.account_id());
+
         if snapshot_status == OrderStatus::Submitted {
             let submitted = TestOrderEventStubs::submitted(&order, world.account_id());
             AsyncRunner::handle_exec_event(ExecutionEvent::Order(submitted));

@@ -161,18 +161,20 @@ impl PyOrderFactory {
         client_order_id: Option<ClientOrderId>,
     ) -> PyResult<Py<PyAny>> {
         py_order_from_factory(py, || {
-            self.0.borrow_mut().try_market(
-                instrument_id,
-                order_side,
-                quantity,
-                time_in_force,
-                reduce_only,
-                quote_quantity,
-                exec_algorithm_id,
-                exec_algorithm_params.map(str_indexmap_to_ustr),
-                tags.map(strings_to_ustrs),
-                client_order_id,
-            )
+            self.0
+                .borrow_mut()
+                .try_market()
+                .instrument_id(instrument_id)
+                .order_side(order_side)
+                .quantity(quantity)
+                .maybe_time_in_force(time_in_force)
+                .maybe_reduce_only(reduce_only)
+                .maybe_quote_quantity(quote_quantity)
+                .maybe_exec_algorithm_id(exec_algorithm_id)
+                .maybe_exec_algorithm_params(exec_algorithm_params.map(str_indexmap_to_ustr))
+                .maybe_tags(tags.map(strings_to_ustrs))
+                .maybe_client_order_id(client_order_id)
+                .call()
         })
     }
 

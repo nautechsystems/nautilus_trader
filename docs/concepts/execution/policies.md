@@ -105,8 +105,8 @@ For an ineligible order:
   its lifecycle, and its later client events apply normally.
 
 The **dispatch record is process-local**: a reset clears it, and it is absent after a restart. After restart,
-a still-`INITIALIZED` dispatched order is treated like any other unrouted order. This continues until the
-client's events or a venue cancel or expiry report resolve it.
+a still-`INITIALIZED` dispatched order is treated like any other unrouted order until client events or a
+matching venue order report resolves it.
 
 For modify or cancel preparation, NautilusTrader emits the matching denial only when the
 failure is attributable to that command and proves it was not sent. Otherwise, it logs the failure
@@ -163,7 +163,7 @@ When the safety test does not hold, the adapter sends the request once. The outc
 until stream updates, queries, polling, or reconciliation resolve the same semantic command.
 
 :::warning[Incomplete conformance]
-A transient failure can send some order commands twice, including on Bybit, OKX, and Kraken spot.
+A transient failure can send some order commands twice, including on Bybit and Kraken spot.
 That list is not a complete census. The
 [retry gate conformance](../../developer_guide/adapters.md#retry-gate-conformance) table records
 the checked HTTP gates.
@@ -216,11 +216,13 @@ adapter reports provide the venue evidence used to align that state. Reconciliat
 reports in order-status, fill, and position phases so position checks build on the reconciled order
 and fill state.
 
-The node restores available cache state before actors and strategies start. When enabled, startup
-reconciliation also runs before they start. A venue order report with the original client order ID can
-update a restored `SUBMITTED` order with its venue identity and any reported fills. Startup success
-alone does not prove the venue returned complete history. An empty or unavailable mass status can
-leave the original order unresolved when components start. See
+The node restores available cache state and, when enabled, runs startup reconciliation before actors and
+strategies start. A matching venue order report with the original client order ID can update a restored
+`INITIALIZED` or `SUBMITTED` order with its venue identity and account, and apply reported fills once
+required fill reports are available.
+
+Startup success alone does not prove the venue returned complete history. An empty or unavailable mass
+status can leave the original order unresolved when components start. See
 [Failure handling](reconciliation.md#failure-handling) for the startup outcome of each mass-status response.
 
 The application decides when to submit new orders after restart. While a submission remains unresolved:
@@ -279,13 +281,14 @@ distinguish a venue status report from a local policy resolution. The local poli
 when submission retention does not require the order to stay unresolved. Explicit venue status reports still
 reconcile retained orders:
 
-| Evidence path                                                     | Prior status                        | Terminal event                  | Available event provenance                                                                                                        |
-| ----------------------------------------------------------------- | ----------------------------------- | ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
-| Explicit venue status report                                      | Any transition allowed by the model | `OrderRejected`/`OrderCanceled` | `reconciliation=true`. A rejection keeps the reported reason, or `UNKNOWN` when absent. A cancellation keeps any reported reason. |
-| In-flight retry exhaustion                                        | `SUBMITTED`                         | `OrderRejected`                 | `reconciliation=true`, reason `INFLIGHT_TIMEOUT`.                                                                                 |
-| In-flight retry exhaustion under `ResolveLocally`                 | `PENDING_UPDATE`/`PENDING_CANCEL`   | `OrderCanceled`                 | `reconciliation=true`, reason `INFLIGHT_TIMEOUT`.                                                                                 |
-| Full-history order stays missing after retries and targeted query | `SUBMITTED`/`ACCEPTED`              | `OrderRejected`                 | `reconciliation=true`, reason `NOT_FOUND_AT_VENUE`.                                                                               |
-| Full-history order stays missing after retries and targeted query | `PARTIALLY_FILLED`                  | `OrderCanceled`                 | `reconciliation=true`, `reason=None`.                                                                                             |
+| Evidence path                                                     | Prior status                          | Terminal event                  | Available event provenance                                                                                                        |
+| ----------------------------------------------------------------- | ------------------------------------- | ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| Explicit venue status report                                      | Any transition allowed by the model   | `OrderRejected`/`OrderCanceled` | `reconciliation=true`. A rejection keeps the reported reason, or `UNKNOWN` when absent. A cancellation keeps any reported reason. |
+| In-flight retry exhaustion                                        | `SUBMITTED`                           | `OrderRejected`                 | `reconciliation=true`, reason `INFLIGHT_TIMEOUT`.                                                                                 |
+| In-flight retry exhaustion under `ResolveLocally`                 | `PENDING_UPDATE`/`PENDING_CANCEL`     | `OrderCanceled`                 | `reconciliation=true`, reason `INFLIGHT_TIMEOUT`.                                                                                 |
+| In-flight retry exhaustion under `ResolveLocally` (fully filled)  | `PENDING_UPDATE`/`PENDING_CANCEL`     | `OrderUpdated`                  | `reconciliation=true` (closes the order as `FILLED` at its confirmed quantity; carries no reason field).                          |
+| Full-history order stays missing after retries and targeted query | `SUBMITTED`/`ACCEPTED`                | `OrderRejected`                 | `reconciliation=true`, reason `NOT_FOUND_AT_VENUE`.                                                                               |
+| Full-history order stays missing after retries and targeted query | `PARTIALLY_FILLED` (or fully covered) | `OrderCanceled`/`OrderUpdated`  | `reconciliation=true`, `reason=None` (`OrderUpdated` closes as `FILLED` when confirmed quantity is already covered).              |
 
 The `submission_recovery_policy` setting defaults to `SubmissionRecoveryPolicy::RetainUnresolved`. Orders that
 have never been accepted keep their unacknowledged state after recovery exhaustion, including a pending cancel
@@ -297,10 +300,11 @@ reports can still resolve the order.
 
 `RetainUnresolved` also keeps an already accepted order open when a pending cancel or update exhausts
 its in-flight retries. The order receives `OrderCancelRejected` or `OrderModifyRejected` with
-`reconciliation=true` and reason `INFLIGHT_TIMEOUT`, and returns to its status before the command.
+`reconciliation=true` and reason `INFLIGHT_TIMEOUT`, and returns to its status before the command,
+or to the `TRIGGERED` or `PARTIALLY_FILLED` status it reached while the command was pending.
 These rejections do not prove that the venue refused the command; later venue events and reports can
 still close or amend the order. Client-required retention does not change this rule. Already accepted
-orders continue to use the missing-order rules above.
+orders continue to use the missing-order rules above, which leave a `TRIGGERED` order open.
 
 Under `RetainUnresolved`, no order closes on a timeout alone. The remaining local resolutions are the
 missing-order rows. They require repeated omissions from the bulk query in full-history mode and a

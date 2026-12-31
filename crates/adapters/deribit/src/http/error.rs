@@ -167,6 +167,7 @@ impl DeribitHttpError {
                         Some(format!(" (parameter '{param}': {reason})"))
                     })
                     .unwrap_or_default();
+
                 Self::ValidationError(format!("Invalid params: {message}{detail}"))
             }
             -32603 => Self::ValidationError(format!("Internal error: {message}")),

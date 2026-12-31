@@ -65,6 +65,14 @@ struct SubscriptionCounts {
     total: usize,
 }
 
+impl SubscriptionCounts {
+    fn is_queued(&self, client_id: u64, key: &str) -> bool {
+        self.queued
+            .iter()
+            .any(|(id, topic)| *id == client_id && topic == key)
+    }
+}
+
 impl WebSocketRateLimits {
     pub(super) fn new() -> Self {
         Self {
@@ -111,8 +119,20 @@ impl WebSocketRateLimits {
         client_id: u64,
         subscription: &SubscriptionRequest,
     ) -> Result<bool, String> {
-        let key = subscription_to_key(subscription);
-        let user = subscription_user(subscription).map(str::to_lowercase);
+        self.reserve_subscription_key(
+            client_id,
+            subscription_to_key(subscription),
+            subscription_user(subscription),
+        )
+    }
+
+    pub(super) fn reserve_subscription_key(
+        &self,
+        client_id: u64,
+        key: String,
+        user: Option<&str>,
+    ) -> Result<bool, String> {
+        let user = user.map(str::to_lowercase);
         let mut counts = self.subscriptions.lock();
 
         if counts
@@ -164,12 +184,15 @@ impl WebSocketRateLimits {
         }
     }
 
+    pub(super) fn is_subscription_queued(&self, client_id: u64, key: &str) -> bool {
+        self.subscriptions.lock().is_queued(client_id, key)
+    }
+
     pub(super) fn release_subscription(&self, client_id: u64, key: &str) {
         let mut counts = self.subscriptions.lock();
-        let mut queued = counts.queued.iter();
 
         // A queued subscribe was admitted on this slot
-        if queued.any(|(id, topic)| *id == client_id && topic == key) {
+        if counts.is_queued(client_id, key) {
             return;
         }
 

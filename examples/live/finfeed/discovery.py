@@ -40,6 +40,7 @@ from nautilus_trader.common import Environment
 from nautilus_trader.live import LiveNode
 from nautilus_trader.model import BinaryOption
 from nautilus_trader.model import TraderId
+from nautilus_trader.testkit import DataTester
 from nautilus_trader.testkit import DataTesterConfig
 
 
@@ -106,15 +107,16 @@ async def main() -> None:
         .add_data_client(None, FinFeedDataClientFactory(), config)
         .build()
     )
-    node.add_builtin_actor(
-        "DataTester",
-        DataTesterConfig(
-            client_id=FINFEED_CLIENT_ID,
-            instrument_ids=[instrument.id],
-            request_instruments=True,
-            subscribe_quotes=True,
-            stats_interval_secs=0,
-            log_data=True,
+    node.add_actor(
+        DataTester(
+            DataTesterConfig(
+                client_id=FINFEED_CLIENT_ID,
+                instrument_ids=[instrument.id],
+                request_instruments=True,
+                subscribe_quotes=True,
+                stats_interval_secs=0,
+                log_data=True,
+            ),
         ),
     )
     handle = node.handle()

@@ -88,6 +88,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let data_factory = DeribitDataClientFactory::new();
     let exec_factory = DeribitExecutionClientFactory::new();
+
     let exec_engine_config = LiveExecutionEngineConfig {
         open_check_interval_secs: Some(10.0),
         position_check_interval_secs: Some(30.0),

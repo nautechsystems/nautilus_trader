@@ -13,11 +13,9 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use std::str::FromStr;
-
 use nautilus_core::{
     UUID4,
-    python::{IntoPyObjectNautilusExt, serialization::from_dict_pyo3, to_pyvalue_err},
+    python::{IntoPyObjectNautilusExt, serialization::from_dict_pyo3},
 };
 use pyo3::{basic::CompareOp, prelude::*, types::PyDict};
 use ustr::Ustr;
@@ -36,6 +34,7 @@ impl OrderDenied {
     /// any other reason that an otherwise valid order is not able to be submitted.
     #[expect(clippy::too_many_arguments)]
     #[new]
+    #[pyo3(signature = (trader_id, strategy_id, instrument_id, client_order_id, reason, event_id, ts_event, ts_init, causation_id=None))]
     fn py_new(
         trader_id: TraderId,
         strategy_id: StrategyId,
@@ -45,18 +44,19 @@ impl OrderDenied {
         event_id: UUID4,
         ts_event: u64,
         ts_init: u64,
-    ) -> PyResult<Self> {
-        let reason = Ustr::from_str(reason).map_err(to_pyvalue_err)?;
-        Ok(Self::new(
+        causation_id: Option<UUID4>,
+    ) -> Self {
+        Self::new(
             trader_id,
             strategy_id,
             instrument_id,
             client_order_id,
-            reason,
+            Ustr::from(reason),
             event_id,
             ts_event.into(),
             ts_init.into(),
-        ))
+            causation_id,
+        )
     }
 
     fn __richcmp__(&self, other: &Self, op: CompareOp, py: Python<'_>) -> Py<PyAny> {
@@ -147,11 +147,7 @@ impl OrderDenied {
         dict.set_item("event_id", self.event_id.to_string())?;
         dict.set_item("ts_event", self.ts_event.as_u64())?;
         dict.set_item("ts_init", self.ts_init.as_u64())?;
-        match self.causation_id {
-            Some(causation_id) => dict.set_item("causation_id", causation_id.to_string())?,
-            None => dict.set_item("causation_id", py.None())?,
-        }
-
+        dict.set_item("causation_id", self.causation_id.map(|x| x.to_string()))?;
         Ok(dict.into())
     }
 }

@@ -36,6 +36,7 @@ pub mod live;
 #[cfg(feature = "live")]
 use nautilus_common::factories::{ClientConfig, DataClientFactory};
 use nautilus_core::python::{to_pyruntime_err, to_pyvalue_err};
+use nautilus_model::identifiers::futures::FuturesYearDigits;
 use nautilus_system::get_global_pyo3_registry;
 use pyo3::prelude::*;
 
@@ -44,6 +45,14 @@ use crate::types::register_databento_custom_data;
 use crate::{
     common::DATABENTO, data::DatabentoDataClientConfig, factories::DatabentoDataClientFactory,
 };
+
+pub(super) fn parse_futures_year_digits(value: Option<u8>) -> PyResult<FuturesYearDigits> {
+    value
+        .map(FuturesYearDigits::try_from)
+        .transpose()
+        .map_err(to_pyvalue_err)
+        .map(Option::unwrap_or_default)
+}
 
 #[cfg(feature = "live")]
 #[expect(clippy::needless_pass_by_value)]
