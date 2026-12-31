@@ -112,6 +112,7 @@ pub struct DataIterator {
     source_mode: bool,
     started: bool,
     refresh: bool,
+    refill_priority: Option<i32>,
     fault: Option<String>,
 }
 
@@ -289,6 +290,7 @@ impl DataIterator {
             self.sources.shift_remove(&priority);
             self.names.remove(&priority);
             self.refresh = true;
+            self.refill_priority = None;
 
             // Rebuild heap sans removed priority
             self.heap.retain(|e| e.priority != priority);
@@ -364,6 +366,7 @@ impl DataIterator {
         self.started = false;
         self.source_mode = !self.sources.is_empty();
         self.refresh = !self.sources.is_empty();
+        self.refill_priority = None;
         self.fault = None;
         self.rebuild_heap();
         Ok(())
@@ -525,6 +528,11 @@ impl DataIterator {
     }
 
     fn refresh_sources(&mut self) -> anyhow::Result<()> {
+        if let Some(priority) = self.refill_priority.take() {
+            self.refresh = self.poll_source(priority)? == SourceState::Pending;
+            return Ok(());
+        }
+
         for index in 0..self.sources.len() {
             let (priority, source) = self.sources.get_index(index).expect("source index exists");
             let needs_poll = match source.state {
@@ -535,29 +543,9 @@ impl DataIterator {
                 SourceState::Buffered | SourceState::Complete => false,
             };
 
-            if !needs_poll {
-                continue;
+            if needs_poll {
+                self.poll_source(*priority)?;
             }
-
-            let priority = *priority;
-            let name = &self.names[&priority];
-            let source = self
-                .sources
-                .get_index_mut(index)
-                .expect("source index exists")
-                .1;
-            let batch = source.poll(name)?;
-            match batch {
-                Some(data) => {
-                    self.streams
-                        .insert(priority, ReplayCursor { data, index: 0 });
-                }
-                None => {
-                    self.streams.remove(&priority);
-                }
-            }
-
-            self.rebuild_heap();
         }
 
         self.refresh = self
@@ -565,6 +553,35 @@ impl DataIterator {
             .values()
             .any(|source| matches!(source.state, SourceState::Pending | SourceState::Exhausted));
         Ok(())
+    }
+
+    fn poll_source(&mut self, priority: i32) -> anyhow::Result<SourceState> {
+        let source = self.sources.get_mut(&priority).expect("source exists");
+        let batch = source.poll(&self.names[&priority])?;
+        let state = source.state;
+
+        if let Some(data) = batch {
+            if let Some(cursor) = self.streams.get_mut(&priority) {
+                // The exhausted head was popped; all other heads are still valid
+                if self.single_priority.is_none() {
+                    self.heap.push(HeapEntry {
+                        key: replay_key(data.get(0).expect("batch is nonempty")),
+                        priority,
+                        index: 0,
+                    });
+                }
+                *cursor = ReplayCursor { data, index: 0 };
+                return Ok(state);
+            }
+
+            self.streams
+                .insert(priority, ReplayCursor { data, index: 0 });
+        } else {
+            self.streams.remove(&priority);
+        }
+
+        self.rebuild_heap();
+        Ok(state)
     }
 
     #[inline]
@@ -639,6 +656,9 @@ impl DataIterator {
             let key = replay_key(cursor.data.get(index).expect("selected row exists"));
             source.bound = Some(source.bound.map_or(key, |bound| bound.max(key)));
             source.state = SourceState::Exhausted;
+
+            // With no pending refresh, only this source needs polling on the next selection
+            self.refill_priority = (!self.refresh).then_some(priority);
             self.refresh = true;
             None
         } else {

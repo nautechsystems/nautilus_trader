@@ -94,3 +94,8 @@ harness = false
 [[bench]]
 name = "aggregation"
 harness = false
+
+# Run with `cargo bench -p nautilus-data --bench replay`
+[[bench]]
+name = "replay"
+harness = false
