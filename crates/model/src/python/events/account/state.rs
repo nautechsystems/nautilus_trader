@@ -159,15 +159,14 @@ impl AccountState {
     pub fn py_from_dict(values: &Bound<'_, PyDict>) -> PyResult<Self> {
         let account_id = get_required_string(values, "account_id")?;
         let _account_type = get_required_string(values, "account_type")?;
-        let base_currency_str = get_required_string(values, "base_currency")?;
-        let base_currency = if base_currency_str == "None" {
-            None
-        } else {
-            Some(
-                Currency::from_str(&base_currency_str)
-                    .map_err(|e| to_pyvalue_err(format!("Failed to parse 'base_currency': {e}")))?,
-            )
-        };
+
+        let base_currency = get_required::<Option<String>>(values, "base_currency")?
+            .filter(|s| s != "None")
+            .map(|s| {
+                Currency::from_str(&s)
+                    .map_err(|e| to_pyvalue_err(format!("Failed to parse 'base_currency': {e}")))
+            })
+            .transpose()?;
 
         let balances_list = get_required_list(values, "balances")?;
 
@@ -246,12 +245,10 @@ impl AccountState {
         dict.set_item("ts_event", self.ts_event.as_u64())?;
         dict.set_item("ts_init", self.ts_init.as_u64())?;
 
-        match self.base_currency {
-            Some(base_currency) => {
-                dict.set_item("base_currency", base_currency.code.to_string())?;
-            }
-            None => dict.set_item("base_currency", "None")?,
-        }
+        dict.set_item(
+            "base_currency",
+            self.base_currency.map(|c| c.code.to_string()),
+        )?;
 
         Ok(dict.into())
     }

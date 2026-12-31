@@ -54,6 +54,9 @@ Released on TBD (UTC).
 - Fixed Parquet consolidation and migration rejecting Arrow records written back from a catalog query
 - Fixed Python `LiveNode` runs omitting the underlying cause of reconciliation and component startup failures
 - Fixed Python `@customdataclass` JSON, Arrow, and Parquet catalog round trips for `Decimal` fields
+- Fixed Python `OrderTriggered` and `OrderModifyRejected` `to_dict()` encoding unset IDs as `"None"`
+- Fixed Python `AccountState` `to_dict()` encoding unset `base_currency` as `"None"`; `from_dict()` accepts both
+- Fixed Python `InstrumentClose.__repr__` returning `InstrumentStatus` instead of `InstrumentClose`
 - Fixed recurring calendar time bar schedules drifting off the calendar grid (#6002), thanks @faysou
 - Fixed reconciliation replacing valid fills after position flips (#6003), thanks @yutianjiang39
 - Fixed `next_bid_price` and `next_ask_price` to return `None` on decimal overflow without a tick scheme
