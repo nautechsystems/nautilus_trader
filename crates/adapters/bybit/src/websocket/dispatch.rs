@@ -129,6 +129,24 @@ pub struct OrderStateSnapshot {
     pub ts_venue: Option<UnixNanos>,
 }
 
+impl OrderStateSnapshot {
+    fn new(
+        quantity: Quantity,
+        price: Option<Price>,
+        trigger_price: Option<Price>,
+        ts_venue: Option<UnixNanos>,
+    ) -> Self {
+        Self {
+            quantity,
+            price,
+            trigger_price,
+            ts_price: price.and(ts_venue),
+            ts_trigger_price: trigger_price.and(ts_venue),
+            ts_venue,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct SpotRepayFill {
     quantity: Quantity,
@@ -276,13 +294,21 @@ impl WsDispatchState {
     pub(crate) fn seed_order_snapshot(&self, order: &OrderAny) {
         self.order_snapshots.insert(
             order.client_order_id(),
-            OrderStateSnapshot {
-                quantity: order.quantity(),
-                price: order.price(),
-                trigger_price: order.trigger_price(),
-                ..Default::default()
-            },
+            OrderStateSnapshot::new(order.quantity(), order.price(), order.trigger_price(), None),
         );
+    }
+
+    pub(crate) fn seed_restored_order_snapshot(&self, order: &OrderAny, ts_last: UnixNanos) {
+        self.order_snapshots
+            .entry(order.client_order_id())
+            .or_insert_with(|| {
+                OrderStateSnapshot::new(
+                    order.quantity(),
+                    order.price(),
+                    order.trigger_price(),
+                    Some(ts_last),
+                )
+            });
     }
 
     pub(crate) fn seed_report_snapshot(
@@ -290,17 +316,51 @@ impl WsDispatchState {
         client_order_id: ClientOrderId,
         report: &OrderStatusReport,
     ) {
-        let ts_venue = Some(report.ts_last);
         self.order_snapshots
             .entry(client_order_id)
-            .or_insert_with(|| OrderStateSnapshot {
-                quantity: report.quantity,
-                price: report.price,
-                trigger_price: report.trigger_price,
-                ts_price: report.price.and(ts_venue),
-                ts_trigger_price: report.trigger_price.and(ts_venue),
-                ts_venue,
+            .or_insert_with(|| {
+                OrderStateSnapshot::new(
+                    report.quantity,
+                    report.price,
+                    report.trigger_price,
+                    Some(report.ts_last),
+                )
             });
+    }
+
+    pub(crate) fn observe_reconciled_spot_stop(&self, event: &OrderEventAny) {
+        let cid = event.client_order_id();
+        let _guard = self.lock_order_lifecycle();
+
+        let Some(identity) = self.order_identities.get(&cid) else {
+            return;
+        };
+
+        if identity.instrument_id != event.instrument_id()
+            || identity.strategy_id != event.strategy_id()
+            || !TRIGGERABLE_ORDER_TYPES.contains(&identity.order_type)
+        {
+            return;
+        }
+
+        match event {
+            OrderEventAny::Accepted(_) => self.insert_accepted(cid),
+            OrderEventAny::Triggered(_) | OrderEventAny::Filled(_) => {
+                self.insert_accepted(cid);
+                self.insert_triggered(cid);
+            }
+            OrderEventAny::Updated(updated) => {
+                let mut snapshot = OrderStateSnapshot::new(
+                    updated.quantity,
+                    updated.price,
+                    updated.trigger_price,
+                    Some(updated.ts_event),
+                );
+
+                record_order_snapshot(&mut snapshot, cid, false, self);
+            }
+            _ => {}
+        }
     }
 
     pub(crate) fn track_quote_market_order(&self, order: &OrderAny, product: BybitProductType) {
@@ -2206,14 +2266,12 @@ fn parse_order_snapshot(
     let trigger_price = parse_price(&order.trigger_price, "order.triggerPrice")?;
 
     let ts_venue = parse_millis_timestamp(&order.updated_time, "order.updatedTime").ok();
-    Some(OrderStateSnapshot {
+    Some(OrderStateSnapshot::new(
         quantity,
         price,
         trigger_price,
-        ts_price: price.and(ts_venue),
-        ts_trigger_price: trigger_price.and(ts_venue),
         ts_venue,
-    })
+    ))
 }
 
 fn is_snapshot_updated(snapshot: &OrderStateSnapshot, previous: &OrderStateSnapshot) -> bool {
@@ -2434,6 +2492,17 @@ fn ensure_accepted_emitted(
     record_venue_order_id(client_order_id, venue_order_id, state);
     if state.emitted_accepted.contains(&client_order_id) {
         return;
+    }
+
+    // A private acceptance won the race, so the REST timestamp cannot suppress earlier amendments
+    if TRIGGERABLE_ORDER_TYPES.contains(&identity.order_type)
+        && BybitProductType::from_suffix(identity.instrument_id.symbol.as_str())
+            == Some(BybitProductType::Spot)
+        && let Some(mut snapshot) = state.order_snapshots.get_mut(&client_order_id)
+    {
+        snapshot.ts_venue = None;
+        snapshot.ts_price = None;
+        snapshot.ts_trigger_price = None;
     }
 
     state.insert_accepted(client_order_id);
