@@ -119,6 +119,7 @@ Released on TBD (UTC).
 - Upgraded `cargo-codspeed` tool to v6.2.0
 - Upgraded `cargo-nextest` tool to v0.9.154
 - Upgraded `cargo-vet` tool to v0.10.5
+- Upgraded `lychee` tool to v0.25.0
 - Upgraded `osv-scanner` tool to v2.8.1
 - Upgraded `prek` tool to v0.6.2
 - Upgraded `uv` tool to v0.14.0
@@ -129,15 +130,20 @@ Released on TBD (UTC).
 - Upgraded `uv` pre-commit hook to v0.14.0
 - Upgraded `alloy` crate to v2.9.1
 - Upgraded `async-trait` crate to v0.1.95
+- Upgraded `bon` crate to v3.11.0
 - Upgraded `codspeed-criterion-compat` crate to v6.2.0
 - Upgraded `databento` crate to v0.66.0
+- Upgraded `flate2` crate to v1.2.0
 - Upgraded `libc` crate to v0.2.192
 - Upgraded `object_store` crate to v0.14.3
+- Upgraded `proc-macro2` crate to v1.0.113
+- Upgraded `redis` crate to v1.8.6
 - Upgraded `thiserror` crate to v2.0.24
-- Upgraded `tokio` crate to v1.55.0
+- Upgraded `tokio` crate to v1.55.1
 - Upgraded `uuid` crate to v1.30.0
 - Upgraded `linkify-it-py` package (dev) to v2.2.3
 - Upgraded `myst-parser` package (dev) to v5.2.1
+- Upgraded `plotly` package to v7.3.0
 - Upgraded `pyarrow` package (test) to v27.0.0
 - Upgraded `ruff` package (dev) and pre-commit hook to v0.17.8
 - Upgraded `ty` package (dev) to v1.5.0
