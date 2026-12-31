@@ -107,17 +107,53 @@ fn test_canonical_result_reports_first_divergence_with_escaped_pointer() {
 }
 
 #[rstest]
-fn test_canonical_result_reports_missing_record() {
+#[case::missing_record(
+    json!([{"trade_id": "trade-1"}]),
+    json!([]),
+    "/fills/0",
+    Some(json!({"trade_id": "trade-1"})),
+    None
+)]
+#[case::extra_record(
+    json!([{"trade_id": "trade-1"}]),
+    json!([{"trade_id": "trade-1"}, {"trade_id": "trade-2"}]),
+    "/fills/1",
+    None,
+    Some(json!({"trade_id": "trade-2"}))
+)]
+#[case::missing_field(
+    json!([{"last_px": "1.00000", "trade_id": "trade-1"}]),
+    json!([{"trade_id": "trade-1"}]),
+    "/fills/0/last_px",
+    Some(json!("1.00000")),
+    None
+)]
+#[case::extra_field_before_changed_field(
+    json!([{"last_qty": "1", "trade_id": "trade-1"}]),
+    json!([{"last_px": "1.00000", "last_qty": "2", "trade_id": "trade-1"}]),
+    "/fills/0/last_px",
+    None,
+    Some(json!("1.00000"))
+)]
+fn test_canonical_result_reports_first_record_divergence(
+    #[case] expected_fills: Value,
+    #[case] actual_fills: Value,
+    #[case] path: &str,
+    #[case] expected_value: Option<Value>,
+    #[case] actual_value: Option<Value>,
+) {
     let mut expected_document = test_document();
-    expected_document["fills"] = json!([{"trade_id": "trade-1"}]);
+    expected_document["fills"] = expected_fills;
+    let mut actual_document = test_document();
+    actual_document["fills"] = actual_fills;
     let expected = canonical_from_document(&expected_document);
-    let actual = canonical_from_document(&test_document());
+    let actual = canonical_from_document(&actual_document);
 
     let divergence = expected.first_divergence(&actual).unwrap();
 
-    assert_eq!(divergence.path, "/fills/0");
-    assert_eq!(divergence.expected, Some(json!({"trade_id": "trade-1"})));
-    assert_eq!(divergence.actual, None);
+    assert_eq!(divergence.path, path);
+    assert_eq!(divergence.expected, expected_value);
+    assert_eq!(divergence.actual, actual_value);
 }
 
 #[rstest]

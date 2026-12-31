@@ -118,6 +118,7 @@ Released on TBD (UTC).
 - Optimized memory use when encoding small batches of records from JSON to Arrow
 - Refined order, position, order book, account, and DeFi pool internals in the domain model
 - Refined `DataTester` subscriptions, `ExecTester` order handling, and download checksum checks
+- Refined backtest engine, simulated exchange, and simulation module internals
 - Refined Databento live session handling, historical range queries, and DBN record dispatch
 - Improved test coverage for Hyperliquid compact `l2` depth-only stream recovery
 - Improved Kalshi resting order recovery query reuse and test coverage (#6046), thanks @wangschien

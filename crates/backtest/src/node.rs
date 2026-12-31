@@ -524,13 +524,6 @@ fn validate_data_configs(config: &BacktestRunConfig) -> anyhow::Result<()> {
         .collect();
 
     for data_config in config.data() {
-        if let (Some(start), Some(end)) = (data_config.start_time(), data_config.end_time()) {
-            anyhow::ensure!(
-                start <= end,
-                "Data config start_time ({start}) must be <= end_time ({end})"
-            );
-        }
-
         for instrument_id in data_config.get_instrument_ids()? {
             let venue = instrument_id.venue.to_string();
             anyhow::ensure!(
@@ -886,8 +879,8 @@ fn build_catalog_query(
         .with_identifiers(config.query_identifiers())
         .with_instrument_type(config.instrument_type())
         .with_range(
-            max_opt(config.start_time(), start),
-            min_opt(config.end_time(), end),
+            config.start_time().max(start),
+            config.end_time().into_iter().chain(end).min(),
         )
         .with_where_clause(config.filter_expr().map(str::to_string));
 
@@ -937,24 +930,6 @@ fn dispatch_batch_query(
 
 fn batches_book_deltas(config: &BacktestDataConfig) -> bool {
     config.batch_deltas() && *config.data_type() == NautilusDataType::OrderBookDelta
-}
-
-fn max_opt(a: Option<UnixNanos>, b: Option<UnixNanos>) -> Option<UnixNanos> {
-    match (a, b) {
-        (Some(a), Some(b)) => Some(a.max(b)),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
-    }
-}
-
-fn min_opt(a: Option<UnixNanos>, b: Option<UnixNanos>) -> Option<UnixNanos> {
-    match (a, b) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
-    }
 }
 
 // Regroups flat catalog deltas into `OrderBookDeltas` closed by `F_LAST`, so the engine applies

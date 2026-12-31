@@ -393,35 +393,11 @@ impl SimulatedVenueConfig {
             errors.push(ConfigError::empty_field("starting_balances"));
         }
 
-        if let Some(default_leverage) = self.default_leverage {
-            errors.check(
-                default_leverage > Decimal::ZERO,
-                ConfigError::range(
-                    "default_leverage",
-                    format!("must be positive, was {default_leverage}"),
-                ),
-            );
-        }
-
-        for (instrument_id, leverage) in &self.leverages {
-            errors.check(
-                *leverage > Decimal::ZERO,
-                ConfigError::range(
-                    "leverages",
-                    format!("leverage for {instrument_id} must be positive, was {leverage}"),
-                ),
-            );
-        }
-
-        errors.check(
-            self.liquidation_trigger_ratio.is_finite() && self.liquidation_trigger_ratio > 0.0,
-            ConfigError::range(
-                "liquidation_trigger_ratio",
-                format!(
-                    "must be a positive finite value, was {}",
-                    self.liquidation_trigger_ratio
-                ),
-            ),
+        check_margin_settings(
+            &mut errors,
+            self.default_leverage,
+            &self.leverages,
+            self.liquidation_trigger_ratio,
         );
 
         errors.into_result()
@@ -603,36 +579,11 @@ impl BacktestVenueConfig {
             ));
         }
 
-        if let Some(default_leverage) = self.default_leverage {
-            errors.check(
-                default_leverage > Decimal::ZERO,
-                ConfigError::range(
-                    "default_leverage",
-                    format!("must be positive, was {default_leverage}"),
-                ),
-            );
-        }
-
-        if let Some(leverages) = &self.leverages {
-            for (instrument_id, leverage) in leverages {
-                errors.check(
-                    *leverage > Decimal::ZERO,
-                    ConfigError::range(
-                        "leverages",
-                        format!("leverage for {instrument_id} must be positive, was {leverage}"),
-                    ),
-                );
-            }
-        }
-        errors.check(
-            self.liquidation_trigger_ratio.is_finite() && self.liquidation_trigger_ratio > 0.0,
-            ConfigError::range(
-                "liquidation_trigger_ratio",
-                format!(
-                    "must be a positive finite value, was {}",
-                    self.liquidation_trigger_ratio
-                ),
-            ),
+        check_margin_settings(
+            &mut errors,
+            self.default_leverage,
+            self.leverages.iter().flatten(),
+            self.liquidation_trigger_ratio,
         );
 
         for balance in &self.starting_balances {
@@ -871,6 +822,41 @@ impl BacktestVenueConfig {
             modules,
         )?)
     }
+}
+
+fn check_margin_settings<'a>(
+    errors: &mut ConfigErrorCollector,
+    default_leverage: Option<Decimal>,
+    leverages: impl IntoIterator<Item = (&'a InstrumentId, &'a Decimal)>,
+    liquidation_trigger_ratio: f64,
+) {
+    if let Some(default_leverage) = default_leverage {
+        errors.check(
+            default_leverage > Decimal::ZERO,
+            ConfigError::range(
+                "default_leverage",
+                format!("must be positive, was {default_leverage}"),
+            ),
+        );
+    }
+
+    for (instrument_id, leverage) in leverages {
+        errors.check(
+            *leverage > Decimal::ZERO,
+            ConfigError::range(
+                "leverages",
+                format!("leverage for {instrument_id} must be positive, was {leverage}"),
+            ),
+        );
+    }
+
+    errors.check(
+        liquidation_trigger_ratio.is_finite() && liquidation_trigger_ratio > 0.0,
+        ConfigError::range(
+            "liquidation_trigger_ratio",
+            format!("must be a positive finite value, was {liquidation_trigger_ratio}"),
+        ),
+    );
 }
 
 #[cfg(feature = "streaming")]
@@ -1174,39 +1160,28 @@ impl BacktestDataConfig {
             return Some(bar_types.to_vec());
         }
 
-        if self.data_type == NautilusDataType::Bar {
-            // Construct from instrument_id + bar_spec
-            if let Some(bar_spec) = &self.bar_spec {
-                if let Some(id) = self.instrument_id {
-                    return Some(vec![format!("{id}-{bar_spec}-EXTERNAL")]);
-                }
+        let instrument_ids = match &self.instrument_id {
+            Some(id) => std::slice::from_ref(id),
+            None => self.instrument_ids.as_deref().unwrap_or_default(),
+        };
 
-                if let Some(ids) = &self.instrument_ids {
-                    let bar_types: Vec<String> = ids
-                        .iter()
-                        .map(|id| format!("{id}-{bar_spec}-EXTERNAL"))
-                        .collect();
-
-                    if !bar_types.is_empty() {
-                        return Some(bar_types);
-                    }
-                }
-            }
+        if instrument_ids.is_empty() {
+            return None;
         }
 
-        // Fallback: instrument_id or instrument_ids
-        if let Some(id) = self.instrument_id {
-            return Some(vec![id.to_string()]);
-        }
+        let bar_spec = self
+            .bar_spec
+            .filter(|_| self.data_type == NautilusDataType::Bar);
 
-        if let Some(ids) = &self.instrument_ids {
-            let strs: Vec<String> = ids.iter().map(ToString::to_string).collect();
-            if !strs.is_empty() {
-                return Some(strs);
-            }
-        }
+        let identifiers = instrument_ids
+            .iter()
+            .map(|id| match bar_spec {
+                Some(bar_spec) => format!("{id}-{bar_spec}-EXTERNAL"),
+                None => id.to_string(),
+            })
+            .collect();
 
-        None
+        Some(identifiers)
     }
 
     /// Returns the instrument IDs selected by this config.

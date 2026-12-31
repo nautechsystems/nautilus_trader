@@ -228,7 +228,7 @@ impl CanonicalBacktestResult {
     /// Returns the first field-level or record-level difference.
     #[must_use]
     pub fn first_divergence(&self, actual: &Self) -> Option<CanonicalResultDivergence> {
-        first_divergence(&self.document, &actual.document, String::new())
+        first_divergence(Some(&self.document), Some(&actual.document), String::new())
     }
 
     pub(crate) fn from_state(mut state: CanonicalBacktestState) -> anyhow::Result<Self> {
@@ -1003,64 +1003,35 @@ fn stringify_numbers(value: &mut Value) -> anyhow::Result<()> {
 }
 
 fn first_divergence(
-    expected: &Value,
-    actual: &Value,
+    expected: Option<&Value>,
+    actual: Option<&Value>,
     path: String,
 ) -> Option<CanonicalResultDivergence> {
     match (expected, actual) {
-        (Value::Object(expected), Value::Object(actual)) => {
+        (Some(Value::Object(expected)), Some(Value::Object(actual))) => {
             let keys = expected
                 .keys()
                 .chain(actual.keys())
-                .cloned()
                 .collect::<BTreeSet<_>>();
 
-            for key in keys {
-                let next_path = format!("{path}/{}", escape_pointer_token(&key));
-                match (expected.get(&key), actual.get(&key)) {
-                    (Some(expected), Some(actual)) => {
-                        if let Some(divergence) = first_divergence(expected, actual, next_path) {
-                            return Some(divergence);
-                        }
-                    }
-                    (expected, actual) => {
-                        return Some(CanonicalResultDivergence {
-                            path: next_path,
-                            expected: expected.cloned(),
-                            actual: actual.cloned(),
-                        });
-                    }
-                }
-            }
-            None
+            keys.into_iter().find_map(|key| {
+                let path = format!("{path}/{}", escape_pointer_token(key));
+                first_divergence(expected.get(key), actual.get(key), path)
+            })
         }
-        (Value::Array(expected), Value::Array(actual)) => {
+        (Some(Value::Array(expected)), Some(Value::Array(actual))) => {
             let len = expected.len().max(actual.len());
-            for index in 0..len {
-                let next_path = format!("{path}/{index}");
 
-                match (expected.get(index), actual.get(index)) {
-                    (Some(expected), Some(actual)) => {
-                        if let Some(divergence) = first_divergence(expected, actual, next_path) {
-                            return Some(divergence);
-                        }
-                    }
-                    (expected, actual) => {
-                        return Some(CanonicalResultDivergence {
-                            path: next_path,
-                            expected: expected.cloned(),
-                            actual: actual.cloned(),
-                        });
-                    }
-                }
-            }
-            None
+            (0..len).find_map(|index| {
+                let path = format!("{path}/{index}");
+                first_divergence(expected.get(index), actual.get(index), path)
+            })
         }
         _ if expected == actual => None,
         _ => Some(CanonicalResultDivergence {
             path,
-            expected: Some(expected.clone()),
-            actual: Some(actual.clone()),
+            expected: expected.cloned(),
+            actual: actual.cloned(),
         }),
     }
 }

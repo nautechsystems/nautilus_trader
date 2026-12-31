@@ -123,6 +123,14 @@ impl BacktestExecutionClient {
         Ok(self.cache.borrow().try_order_owned(&client_order_id)?)
     }
 
+    fn send_command(&self, method: &str, command: TradingCommand) {
+        if let Some(exchange) = self.exchange.upgrade() {
+            exchange.borrow_mut().send(command);
+        } else {
+            log::error!("{method}: SimulatedExchange has been dropped");
+        }
+    }
+
     /// Drain buffered order events, sending each to the exec engine.
     pub fn drain_queued_events(&self) {
         DispatchQueue::drain(&self.queued_events, |events| {
@@ -231,11 +239,7 @@ impl ExecutionClient for BacktestExecutionClient {
             .generate_order_submitted(&order, ts_init, Some(cmd.command_id));
         self.queued_events.borrow_mut().push(event);
 
-        if let Some(exchange) = self.exchange.upgrade() {
-            exchange.borrow_mut().send(TradingCommand::SubmitOrder(cmd));
-        } else {
-            log::error!("submit_order: SimulatedExchange has been dropped");
-        }
+        self.send_command("submit_order", TradingCommand::SubmitOrder(cmd));
         Ok(())
     }
 
@@ -258,64 +262,32 @@ impl ExecutionClient for BacktestExecutionClient {
         }
         drop(queued);
 
-        if let Some(exchange) = self.exchange.upgrade() {
-            exchange
-                .borrow_mut()
-                .send(TradingCommand::SubmitOrderList(cmd));
-        } else {
-            log::error!("submit_order_list: SimulatedExchange has been dropped");
-        }
+        self.send_command("submit_order_list", TradingCommand::SubmitOrderList(cmd));
         Ok(())
     }
 
     fn modify_order(&self, cmd: ModifyOrder) -> anyhow::Result<()> {
-        if let Some(exchange) = self.exchange.upgrade() {
-            exchange.borrow_mut().send(TradingCommand::ModifyOrder(cmd));
-        } else {
-            log::error!("modify_order: SimulatedExchange has been dropped");
-        }
+        self.send_command("modify_order", TradingCommand::ModifyOrder(cmd));
         Ok(())
     }
 
     fn batch_modify_orders(&self, cmd: BatchModifyOrders) -> anyhow::Result<()> {
-        if let Some(exchange) = self.exchange.upgrade() {
-            exchange
-                .borrow_mut()
-                .send(TradingCommand::ModifyOrders(cmd));
-        } else {
-            log::error!("batch_modify_orders: SimulatedExchange has been dropped");
-        }
+        self.send_command("batch_modify_orders", TradingCommand::ModifyOrders(cmd));
         Ok(())
     }
 
     fn cancel_order(&self, cmd: CancelOrder) -> anyhow::Result<()> {
-        if let Some(exchange) = self.exchange.upgrade() {
-            exchange.borrow_mut().send(TradingCommand::CancelOrder(cmd));
-        } else {
-            log::error!("cancel_order: SimulatedExchange has been dropped");
-        }
+        self.send_command("cancel_order", TradingCommand::CancelOrder(cmd));
         Ok(())
     }
 
     fn cancel_all_orders(&self, cmd: CancelAllOrders) -> anyhow::Result<()> {
-        if let Some(exchange) = self.exchange.upgrade() {
-            exchange
-                .borrow_mut()
-                .send(TradingCommand::CancelAllOrders(cmd));
-        } else {
-            log::error!("cancel_all_orders: SimulatedExchange has been dropped");
-        }
+        self.send_command("cancel_all_orders", TradingCommand::CancelAllOrders(cmd));
         Ok(())
     }
 
     fn batch_cancel_orders(&self, cmd: BatchCancelOrders) -> anyhow::Result<()> {
-        if let Some(exchange) = self.exchange.upgrade() {
-            exchange
-                .borrow_mut()
-                .send(TradingCommand::CancelOrders(cmd));
-        } else {
-            log::error!("batch_cancel_orders: SimulatedExchange has been dropped");
-        }
+        self.send_command("batch_cancel_orders", TradingCommand::CancelOrders(cmd));
         Ok(())
     }
 

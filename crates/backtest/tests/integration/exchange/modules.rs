@@ -958,6 +958,7 @@ fn test_cfd_swap_price_and_acknowledgement_retry_and_reset_isolation() {
 
 #[rstest]
 fn test_cfd_swap_converts_to_single_currency_account_base(gbpusd_sim: CurrencyPair) {
+    let log_capture = start_log_capture();
     let cfd = InstrumentAny::Cfd(cfd_gold());
     let cfd_id = cfd.id();
     let xrate_instrument = InstrumentAny::CurrencyPair(gbpusd_sim);
@@ -988,15 +989,8 @@ fn test_cfd_swap_converts_to_single_currency_account_base(gbpusd_sim: CurrencyPa
             UnixNanos::from(2),
         ))
         .unwrap();
-    add_fx_quote(
-        &exchange,
-        &cache,
-        xrate_instrument.id(),
-        "2.00000",
-        "2.00000",
-    );
-    let instruments =
-        AHashMap::from_iter([(cfd_id, cfd), (xrate_instrument.id(), xrate_instrument)]);
+    let xrate_instrument_id = xrate_instrument.id();
+    let instruments = AHashMap::from_iter([(cfd_id, cfd), (xrate_instrument_id, xrate_instrument)]);
 
     let module = CfdSwapModule::new(
         vec![CfdSwapRate::new(
@@ -1008,21 +1002,47 @@ fn test_cfd_swap_converts_to_single_currency_account_base(gbpusd_sim: CurrencyPa
         Weekday::Friday,
     );
 
-    let exchange = exchange.borrow();
-    let cache = cache.borrow();
-
-    let ctx = ExchangeContext {
-        venue: Venue::new("SIM"),
-        base_currency: Some(Currency::GBP()),
-        instruments: &instruments,
-        matching_engines: exchange.get_matching_engines(),
-        cache: &cache,
+    let process = || {
+        let exchange = exchange.borrow();
+        let cache = cache.borrow();
+        module
+            .process(
+                cfd_rollover_timestamp(2020, 1, 16),
+                &ExchangeContext {
+                    venue: Venue::new("SIM"),
+                    base_currency: Some(Currency::GBP()),
+                    instruments: &instruments,
+                    matching_engines: exchange.get_matching_engines(),
+                    cache: &cache,
+                },
+            )
+            .unwrap()
     };
 
+    let without_xrate = [process(), process()];
+    let xrate_warnings = log_capture
+        .messages()
+        .into_iter()
+        .filter(|(level, message)| *level == Level::Warn && message.contains("exchange rate"))
+        .map(|(_, message)| message)
+        .collect::<Vec<_>>();
+    add_fx_quote(&exchange, &cache, xrate_instrument_id, "2.00000", "2.00000");
+
     assert_eq!(
-        module
-            .process(cfd_rollover_timestamp(2020, 1, 16), &ctx)
-            .unwrap(),
+        without_xrate,
+        [
+            SimulationModuleResult::NotReady,
+            SimulationModuleResult::NotReady
+        ]
+    );
+    assert_eq!(
+        xrate_warnings,
+        [
+            "Cannot calculate CFD swap for GOLD-CFD.SIM: exchange rate from USD to GBP: Quote maps must not be empty"
+        ]
+    );
+    assert_eq!(
+        process(),
         SimulationModuleResult::Completed(vec![Money::from("-0.20 GBP")])
     );
 }

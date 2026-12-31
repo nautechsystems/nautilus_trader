@@ -17,9 +17,11 @@ use std::{
     cell::{Cell, RefCell},
     fmt::Debug,
     rc::{Rc, Weak},
+    sync::Arc,
 };
 
 use indexmap::IndexMap;
+use nautilus_analysis::{Returns, statistic::PortfolioStatistic};
 use nautilus_backtest::{
     config::{BacktestEngineConfig, SimulatedVenueConfig},
     engine::BacktestEngine,
@@ -34,6 +36,7 @@ use nautilus_common::{
         data_actor::DataActorConfig,
         registry::{ActorEntry, try_get_actor_unchecked},
     },
+    cache::Cache,
     clock::{Clock, VirtualClock},
     component::{Component, component_state, register_component_actor, reset_component},
     enums::ComponentState,
@@ -2890,6 +2893,61 @@ fn test_managed_stop_skips_later_callback_at_same_timestamp() {
 
     assert_eq!(engine.backtest_end(), Some(end));
     assert!(!fired.get());
+}
+
+thread_local! {
+    static ANALYSIS_CACHE: RefCell<Option<Rc<RefCell<Cache>>>> = const { RefCell::new(None) };
+    static ANALYSIS_CACHE_MUTABLE: RefCell<Vec<bool>> = const { RefCell::new(Vec::new()) };
+}
+
+#[derive(Debug)]
+struct CacheBorrowStatistic;
+
+impl PortfolioStatistic for CacheBorrowStatistic {
+    type Item = f64;
+
+    fn name(&self) -> String {
+        "Cache Borrow".to_string()
+    }
+
+    fn calculate_from_returns(&self, _returns: &Returns) -> Option<f64> {
+        ANALYSIS_CACHE.with_borrow(|cache| {
+            let mutable = cache.as_ref().unwrap().try_borrow_mut().is_ok();
+            ANALYSIS_CACHE_MUTABLE.with_borrow_mut(|results| results.push(mutable));
+        });
+
+        None
+    }
+
+    fn calculate_from_realized_pnls(&self, _realized_pnls: &[f64]) -> Option<f64> {
+        None
+    }
+
+    fn calculate_from_positions(&self, _positions: &[Position]) -> Option<f64> {
+        None
+    }
+}
+
+#[rstest]
+fn test_post_run_analysis_blocks_cache_mutation(crypto_perpetual_ethusdt: CryptoPerpetual) {
+    let mut engine = create_engine();
+    let instrument_id = crypto_perpetual_ethusdt.id();
+    engine
+        .add_instrument(&InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt))
+        .unwrap();
+    let data = vec![quote(instrument_id, "1000.00", "1000.10", 1)];
+    engine.add_data(data, None, true, true).unwrap();
+    engine
+        .kernel()
+        .portfolio
+        .borrow_mut()
+        .register_statistic(Arc::new(CacheBorrowStatistic));
+    ANALYSIS_CACHE.set(Some(engine.kernel().cache.clone()));
+
+    engine.run(None, None, None, false).unwrap();
+
+    ANALYSIS_CACHE.set(None);
+    assert_eq!(ANALYSIS_CACHE_MUTABLE.take(), [false]);
 }
 
 #[rstest]

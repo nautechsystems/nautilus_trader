@@ -60,14 +60,20 @@ pub enum SimulationModuleAny {
     Python(crate::python::modules::PythonSimulationModule),
 }
 
+impl SimulationModuleAny {
+    fn as_module(&self) -> &dyn SimulationModule {
+        match self {
+            Self::CfdSwap(module) => module,
+            Self::FXRolloverInterest(module) => module,
+            #[cfg(feature = "python")]
+            Self::Python(module) => module,
+        }
+    }
+}
+
 impl SimulationModule for SimulationModuleAny {
     fn pre_process(&self, data: &Data) -> anyhow::Result<()> {
-        match self {
-            Self::CfdSwap(module) => module.pre_process(data),
-            Self::FXRolloverInterest(module) => module.pre_process(data),
-            #[cfg(feature = "python")]
-            Self::Python(module) => module.pre_process(data),
-        }
+        self.as_module().pre_process(data)
     }
 
     fn process(
@@ -75,39 +81,19 @@ impl SimulationModule for SimulationModuleAny {
         ts_now: UnixNanos,
         ctx: &ExchangeContext,
     ) -> anyhow::Result<SimulationModuleResult> {
-        match self {
-            Self::CfdSwap(module) => module.process(ts_now, ctx),
-            Self::FXRolloverInterest(module) => module.process(ts_now, ctx),
-            #[cfg(feature = "python")]
-            Self::Python(module) => module.process(ts_now, ctx),
-        }
+        self.as_module().process(ts_now, ctx)
     }
 
     fn acknowledge(&self, outcomes: &[AccountAdjustmentOutcome]) -> anyhow::Result<()> {
-        match self {
-            Self::CfdSwap(module) => module.acknowledge(outcomes),
-            Self::FXRolloverInterest(module) => module.acknowledge(outcomes),
-            #[cfg(feature = "python")]
-            Self::Python(module) => module.acknowledge(outcomes),
-        }
+        self.as_module().acknowledge(outcomes)
     }
 
     fn log_diagnostics(&self) -> anyhow::Result<()> {
-        match self {
-            Self::CfdSwap(module) => module.log_diagnostics(),
-            Self::FXRolloverInterest(module) => module.log_diagnostics(),
-            #[cfg(feature = "python")]
-            Self::Python(module) => module.log_diagnostics(),
-        }
+        self.as_module().log_diagnostics()
     }
 
     fn reset(&self) -> anyhow::Result<()> {
-        match self {
-            Self::CfdSwap(module) => module.reset(),
-            Self::FXRolloverInterest(module) => module.reset(),
-            #[cfg(feature = "python")]
-            Self::Python(module) => module.reset(),
-        }
+        self.as_module().reset()
     }
 }
 

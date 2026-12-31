@@ -856,10 +856,7 @@ impl PyBacktestEngine {
         let actor_id = Python::attach(|py| -> anyhow::Result<ActorId> {
             let bound = actor.bind(py);
 
-            let config_instance = bound
-                .getattr("config")
-                .ok()
-                .filter(|config| !config.is_none());
+            let config_instance = retained_config(bound);
 
             prepare_python_actor(bound, config_instance.as_ref())
         })
@@ -918,10 +915,7 @@ impl PyBacktestEngine {
         let actor_id = Python::attach(|py| -> anyhow::Result<ActorId> {
             let bound = exec_algorithm.bind(py);
 
-            let config_instance = bound
-                .getattr("config")
-                .ok()
-                .filter(|config| !config.is_none());
+            let config_instance = retained_config(bound);
 
             let mut py_data_actor_ref = bound
                 .extract::<PyRefMut<PyDataActor>>()
@@ -1000,10 +994,7 @@ impl PyBacktestEngine {
             Python::attach(|py| -> anyhow::Result<Option<PyExecutionAlgorithm>> {
                 let bound = exec_algorithm.bind(py);
 
-                let config_instance = bound
-                    .getattr("config")
-                    .ok()
-                    .filter(|config| !config.is_none());
+                let config_instance = retained_config(bound);
 
                 let Ok(mut py_exec_algorithm_ref) =
                     bound.extract::<PyRefMut<PyExecutionAlgorithm>>()
@@ -1066,6 +1057,13 @@ impl NativeStrategyHost for BacktestEngine {
     {
         self.add_strategy(strategy)
     }
+}
+
+fn retained_config<'py>(component: &Bound<'py, PyAny>) -> Option<Bound<'py, PyAny>> {
+    component
+        .getattr("config")
+        .ok()
+        .filter(|config| !config.is_none())
 }
 
 fn pyobject_to_data(_py: Python, obj: &Bound<'_, PyAny>) -> PyResult<Data> {

@@ -68,7 +68,6 @@ use nautilus_model::{
     enums::{AccountType, AggregationSource, BarIntervalType, BookType, PriceType},
     identifiers::{AccountId, ClientId, ComponentId, InstrumentId, StrategyId, TraderId, Venue},
     instruments::{Instrument, InstrumentAny},
-    position::Position,
 };
 #[cfg(feature = "streaming")]
 use nautilus_persistence::catalog::worker::CatalogReadTimeout;
@@ -883,16 +882,7 @@ impl BacktestEngine {
 
             if is_catalog_read_timeout(&e) {
                 self.abort_catalog_read(&e);
-            } else if callback_error.is_some()
-                || e.is::<CallbackDispatchError>()
-                || self.funding_error.is_some()
-                || self.terminal_error.is_some()
-                || self.kernel.portfolio.borrow().balance_error().is_some()
-                || self
-                    .venues
-                    .values()
-                    .any(|exchange| exchange.borrow().has_callback_error())
-            {
+            } else if callback_error.is_some() || self.requires_abort(&e) {
                 self.abort_run();
             } else {
                 return Err(self.settle_replay_error(e, stop_errors));
@@ -1128,10 +1118,7 @@ impl BacktestEngine {
                 break;
             }
 
-            if !self.replay_data_row(ts_init, ran_pre_data_timers)? {
-                continue;
-            }
-
+            self.replay_data_row(ts_init, ran_pre_data_timers)?;
             self.iteration += 1;
 
             if let Some(observer) = &mut self.replay_observer {
@@ -1177,12 +1164,9 @@ impl BacktestEngine {
         &mut self,
         ts_init: UnixNanos,
         ran_pre_data_timers: bool,
-    ) -> anyhow::Result<bool> {
+    ) -> anyhow::Result<()> {
         let settlement_scope = {
-            let Some(mut data) = self.data_iterator.peek() else {
-                return Ok(false);
-            };
-
+            let mut data = self.data_iterator.peek().expect("replay row exists");
             let settlement_scope = Self::settlement_scope(data);
 
             if matches!(data, DataRef::Instrument(_)) {
@@ -1219,22 +1203,17 @@ impl BacktestEngine {
             .peek()
             .is_none_or(|next| next.ts_init() > prev_last_ns)
         {
-            let timer_scope = if ran_pre_data_timers {
-                SettlementScope::All
+            let (timer_scope, settlement_scope) = if ran_pre_data_timers {
+                (SettlementScope::All, SettlementScope::All)
             } else {
-                SettlementScope::Data(None)
+                (SettlementScope::Data(None), settlement_scope)
             };
 
             self.flush_accumulator_events(prev_last_ns, timer_scope)?;
-            let settlement_scope = match timer_scope {
-                SettlementScope::All => timer_scope,
-                SettlementScope::Data(_) => settlement_scope,
-            };
-
             self.finalize_timestamp(prev_last_ns, settlement_scope)?;
         }
 
-        Ok(true)
+        Ok(())
     }
 
     fn update_replay_instrument(&mut self, ts_init: UnixNanos) -> anyhow::Result<()> {
@@ -1308,14 +1287,14 @@ impl BacktestEngine {
             | DataRef::Quote(_)
             | DataRef::Trade(_)
             | DataRef::Bar(_)
-            | DataRef::MarkPrice(_) => SettlementScope::Data(Some(data.instrument_id())),
-            DataRef::IndexPrice(_) => SettlementScope::Data(None),
-            DataRef::FundingRate(_) => SettlementScope::Data(Some(data.instrument_id())),
-            DataRef::OptionGreeks(_) => SettlementScope::Data(None),
-            DataRef::InstrumentStatus(_) | DataRef::InstrumentClose(_) => {
-                SettlementScope::Data(Some(data.instrument_id()))
-            }
-            DataRef::Instrument(_) | DataRef::Custom(_) => SettlementScope::Data(None),
+            | DataRef::MarkPrice(_)
+            | DataRef::FundingRate(_)
+            | DataRef::InstrumentStatus(_)
+            | DataRef::InstrumentClose(_) => SettlementScope::Data(Some(data.instrument_id())),
+            DataRef::Instrument(_)
+            | DataRef::IndexPrice(_)
+            | DataRef::OptionGreeks(_)
+            | DataRef::Custom(_) => SettlementScope::Data(None),
             #[cfg(feature = "defi")]
             DataRef::Defi(_) => SettlementScope::Data(None),
             #[cfg(not(feature = "defi"))]
@@ -1418,21 +1397,24 @@ impl BacktestEngine {
             if is_catalog_read_timeout(&e) {
                 self.abort_catalog_read(&e);
                 e
-            } else if e.is::<CallbackDispatchError>()
-                || self.funding_error.is_some()
-                || self.terminal_error.is_some()
-                || self.kernel.portfolio.borrow().balance_error().is_some()
-                || self
-                    .venues
-                    .values()
-                    .any(|exchange| exchange.borrow().has_callback_error())
-            {
+            } else if self.requires_abort(&e) {
                 self.abort_run();
                 e
             } else {
                 self.settle_error_callbacks(e)
             }
         })
+    }
+
+    fn requires_abort(&self, error: &anyhow::Error) -> bool {
+        error.is::<CallbackDispatchError>()
+            || self.funding_error.is_some()
+            || self.terminal_error.is_some()
+            || self.kernel.portfolio.borrow().balance_error().is_some()
+            || self
+                .venues
+                .values()
+                .any(|exchange| exchange.borrow().has_callback_error())
     }
 
     fn settle_error_callbacks(&mut self, error: anyhow::Error) -> anyhow::Error {
@@ -1934,15 +1916,8 @@ impl BacktestEngine {
 
     /// Clear the engine's internal data stream. Does not clear instruments.
     pub fn clear_data(&mut self) {
-        let metadata = &mut self.replay_metadata;
-        metadata.has_data.clear();
-        metadata.has_book_data.clear();
         self.data_iterator = BacktestDataIterator::new();
-        metadata.len = 0;
-        metadata.stream_count = 0;
-        metadata.ts_first = None;
-        metadata.ts_last = None;
-        metadata.unsorted = false;
+        self.replay_metadata = ReplayDataMetadata::default();
     }
 
     #[cfg(feature = "streaming")]
@@ -2056,31 +2031,8 @@ impl BacktestEngine {
         };
 
         let cache = self.kernel.cache.borrow();
-        let orders = cache.orders(None, None, None, None, None);
-        let total_events = event_count_as_usize(self.kernel.exec_engine.borrow().event_count());
-        let total_orders = orders.len();
-        let positions: Vec<Position> = cache
-            .positions(None, None, None, None, None)
-            .into_iter()
-            .map(|p| p.cloned())
-            .collect();
-        let cached_positions_count = positions.len();
-        let snapshot_positions = cache.position_snapshots(None, None).len();
-        let total_positions = Self::total_positions_with_snapshots(&cache, cached_positions_count);
-
-        let counts = ResultCounts {
-            events: total_events,
-            orders: total_orders,
-            positions: cached_positions_count,
-            position_snapshots: snapshot_positions,
-        };
-
+        let counts = self.result_counts(&cache);
         let summary = self.build_result_summary(&cache, counts);
-
-        let stats_pnls = stats.pnls;
-        let stats_returns = stats.returns;
-        let stats_general = stats.general;
-        let returns_series = stats.returns_series;
 
         BacktestResult {
             trader_id: self.config.trader_id().to_string(),
@@ -2094,14 +2046,23 @@ impl BacktestEngine {
             backtest_end: self.backtest_end,
             elapsed_time_secs,
             iterations: self.iteration,
-            total_events,
-            total_orders,
-            total_positions,
+            total_events: counts.events,
+            total_orders: counts.orders,
+            total_positions: counts.positions + counts.position_snapshots,
             summary,
-            stats_pnls,
-            stats_returns,
-            stats_general,
-            returns_series,
+            stats_pnls: stats.pnls,
+            stats_returns: stats.returns,
+            stats_general: stats.general,
+            returns_series: stats.returns_series,
+        }
+    }
+
+    fn result_counts(&self, cache: &Cache) -> ResultCounts {
+        ResultCounts {
+            events: event_count_as_usize(self.kernel.exec_engine.borrow().event_count()),
+            orders: cache.orders(None, None, None, None, None).len(),
+            positions: cache.positions(None, None, None, None, None).len(),
+            position_snapshots: cache.position_snapshots(None, None).len(),
         }
     }
 
@@ -2145,6 +2106,8 @@ impl BacktestEngine {
         for account in &accounts {
             portfolio_snapshots.extend(portfolio.snapshots(&account.id()));
         }
+
+        let balance_error = portfolio.balance_error().is_some();
         drop(portfolio);
 
         let trader = self.kernel.trader.borrow();
@@ -2166,7 +2129,6 @@ impl BacktestEngine {
             .collect();
         drop(trader);
 
-        let balance_error = self.kernel.portfolio.borrow().balance_error().is_some();
         let outcome = self.canonical_run_outcome(balance_error);
         let diagnostics = [
             self.funding_error
@@ -2178,7 +2140,8 @@ impl BacktestEngine {
         .flatten()
         .map(|code| CanonicalDiagnostic { code })
         .collect();
-        let statistics = nautilus_analysis::PortfolioStatistics {
+
+        let statistics = PortfolioStatistics {
             pnls: result.stats_pnls,
             returns: result.stats_returns,
             general: result.stats_general,
@@ -2344,72 +2307,52 @@ impl BacktestEngine {
             data,
             DataRef::Instrument(_) | DataRef::OptionGreeks(_) | DataRef::Custom(_)
         ) || is_index_reference(data)
+            || is_defi(data)
         {
             return Ok(());
         }
 
-        if is_defi(data) {
-            return Ok(());
-        }
-
         let venue = data.instrument_id().venue;
-        if let Some(exchange) = venues.get(&venue) {
-            let mut exchange_ref = exchange.borrow_mut();
-            let mut processed_book_data = false;
 
-            match data {
-                DataRef::BookDelta(delta) => {
-                    exchange_ref.process_order_book_delta(*delta)?;
-                    processed_book_data = true;
-                }
-                DataRef::BookDeltas(deltas) => {
-                    exchange_ref.process_order_book_deltas(deltas)?;
-                    processed_book_data = true;
-                }
-                DataRef::BookDepth(depth) => {
-                    exchange_ref.process_order_book_depth(depth)?;
-                    processed_book_data = true;
-                }
-                DataRef::Quote(quote) => exchange_ref.process_quote_tick(quote)?,
-                DataRef::Trade(trade) => exchange_ref.process_trade_tick(trade)?,
-                DataRef::Bar(bar) => exchange_ref.process_bar(*bar)?,
-                DataRef::MarkPrice(mark) => exchange_ref.process_mark_price(mark)?,
-                DataRef::IndexPrice(_) => {
-                    unreachable!("filtered before exchange routing")
-                }
-                DataRef::FundingRate(funding) => {
-                    let settlement_ns =
-                        exchange_ref.process_funding_rate_deferred(*funding, data.ts_init())?;
-                    Self::schedule_funding_settlement_if_required(clock, venue, settlement_ns);
-                }
-                DataRef::OptionGreeks(_) => unreachable!("filtered before exchange routing"),
-                DataRef::InstrumentStatus(status) => {
-                    exchange_ref.process_instrument_status(*status)?;
-                }
-                DataRef::InstrumentClose(close) => {
-                    exchange_ref.process_instrument_close(*close)?;
-                }
-                DataRef::Instrument(_) | DataRef::Custom(_) => {
-                    unreachable!("filtered before exchange routing")
-                }
-                #[cfg(feature = "defi")]
-                DataRef::Defi(_) => unreachable!("filtered before exchange routing"),
-                #[cfg(not(feature = "defi"))]
-                #[allow(
-                    unreachable_patterns,
-                    reason = "DeFi variants can exist without this crate's defi feature"
-                )]
-                _ => unreachable!("filtered before exchange routing"),
-            }
-
-            drop(exchange_ref);
-
-            if processed_book_data {
-                has_book_processed.insert(data.instrument_id());
-            }
-        } else {
+        let Some(exchange) = venues.get(&venue) else {
             log::warn!("No exchange found for venue {venue}, data not routed");
+            return Ok(());
+        };
+
+        let mut exchange_ref = exchange.borrow_mut();
+        match data {
+            DataRef::BookDelta(delta) => exchange_ref.process_order_book_delta(*delta)?,
+            DataRef::BookDeltas(deltas) => exchange_ref.process_order_book_deltas(deltas)?,
+            DataRef::BookDepth(depth) => exchange_ref.process_order_book_depth(depth)?,
+            DataRef::Quote(quote) => exchange_ref.process_quote_tick(quote)?,
+            DataRef::Trade(trade) => exchange_ref.process_trade_tick(trade)?,
+            DataRef::Bar(bar) => exchange_ref.process_bar(*bar)?,
+            DataRef::MarkPrice(mark) => exchange_ref.process_mark_price(mark)?,
+            DataRef::FundingRate(funding) => {
+                let settlement_ns =
+                    exchange_ref.process_funding_rate_deferred(*funding, data.ts_init())?;
+                Self::schedule_funding_settlement_if_required(clock, venue, settlement_ns);
+            }
+            DataRef::InstrumentStatus(status) => exchange_ref.process_instrument_status(*status)?,
+            DataRef::InstrumentClose(close) => exchange_ref.process_instrument_close(*close)?,
+            DataRef::Instrument(_)
+            | DataRef::IndexPrice(_)
+            | DataRef::OptionGreeks(_)
+            | DataRef::Custom(_) => unreachable!("filtered before exchange routing"),
+            #[cfg(feature = "defi")]
+            DataRef::Defi(_) => unreachable!("filtered before exchange routing"),
+            #[cfg(not(feature = "defi"))]
+            #[allow(
+                unreachable_patterns,
+                reason = "DeFi variants can exist without this crate's defi feature"
+            )]
+            _ => unreachable!("filtered before exchange routing"),
         }
+
+        if data.is_order_book_data() {
+            has_book_processed.insert(data.instrument_id());
+        }
+
         Ok(())
     }
 
@@ -2433,8 +2376,6 @@ impl BacktestEngine {
         // Process events with ts_event < ts_now
         let ts_before = ts_now.saturating_sub(DurationNanos::new(1));
 
-        let mut shutdown_at: Option<UnixNanos> = None;
-
         while let Some(ts_event) = self
             .accumulator
             .peek_next_time()
@@ -2443,32 +2384,24 @@ impl BacktestEngine {
             let settlement_scope =
                 self.run_timer_handlers_at(ts_event, SettlementScope::Data(None))?;
 
-            if self.kernel.is_shutdown_requested() {
-                self.accumulator.clear();
-                shutdown_at = Some(ts_event);
-                break;
+            if !self.kernel.is_shutdown_requested() {
+                self.finalize_timestamp(ts_event, settlement_scope)?;
             }
 
-            self.finalize_timestamp(ts_event, settlement_scope)?;
-
+            // On a mid-drain shutdown, anchor state at the firing timer's ts so
+            // post-run settlement and backtest_end reflect the graceful stop
             if self.kernel.is_shutdown_requested() {
                 self.accumulator.clear();
-                shutdown_at = Some(ts_event);
-                break;
+                self.last_ns = ts_event;
+                return Ok(());
             }
 
             self.accumulate_time_events(ts_now);
         }
 
-        // On a mid-drain shutdown, anchor state at the firing timer's ts so
-        // post-run settlement and backtest_end reflect the graceful stop
-        if let Some(ts_event) = shutdown_at {
-            self.last_ns = ts_event;
-        } else {
-            self.last_ns = ts_now;
-            Self::set_all_clocks_time(&self.collect_all_clocks(), ts_now);
-            logging_clock_set_static_time(ts_now.as_u64());
-        }
+        self.last_ns = ts_now;
+        Self::set_all_clocks_time(&self.collect_all_clocks(), ts_now);
+        logging_clock_set_static_time(ts_now.as_u64());
 
         Ok(())
     }
@@ -2499,13 +2432,9 @@ impl BacktestEngine {
             };
 
             let settlement_scope = self.run_timer_handlers_at(ts_event, prior_scope)?;
-
-            if self.kernel.is_shutdown_requested() {
-                self.accumulator.clear();
-                break;
+            if !self.kernel.is_shutdown_requested() {
+                self.finalize_timestamp(ts_event, settlement_scope)?;
             }
-
-            self.finalize_timestamp(ts_event, settlement_scope)?;
 
             if self.kernel.is_shutdown_requested() {
                 self.accumulator.clear();
@@ -2706,23 +2635,9 @@ impl BacktestEngine {
             }
         }
 
-        let next_boundaries = self
-            .venues
-            .iter()
-            .filter_map(|(venue, exchange)| {
-                exchange
-                    .borrow()
-                    .next_funding_boundary()
-                    .map(|boundary| (*venue, boundary))
-            })
-            .collect::<Vec<_>>();
-
-        for (venue, boundary) in next_boundaries {
-            Self::schedule_funding_settlement_if_required(
-                &self.kernel.clock,
-                venue,
-                Some(boundary),
-            );
+        for (venue, exchange) in &self.venues {
+            let boundary = exchange.borrow().next_funding_boundary();
+            Self::schedule_funding_settlement_if_required(&self.kernel.clock, *venue, boundary);
         }
 
         Ok(true)
@@ -3237,16 +3152,9 @@ impl BacktestEngine {
 
     #[rustfmt::skip]
     fn log_post_run(&self) -> anyhow::Result<()> {
+        // Held through analysis so custom statistics cannot mutate the cache
         let cache = self.kernel.cache.borrow();
-        let orders = cache.orders(None, None, None, None, None);
-        let total_events = event_count_as_usize(self.kernel.exec_engine.borrow().event_count());
-        let total_orders = orders.len();
-        let positions: Vec<Position> = cache
-            .positions(None, None, None, None, None)
-            .into_iter()
-            .map(|p| p.cloned())
-            .collect();
-        let total_positions = Self::total_positions_with_snapshots(&cache, positions.len());
+        let counts = self.result_counts(&cache);
 
         let config_id = self.run_config_id.as_deref().unwrap_or("None");
         let id = format_optional_uuid(self.run_id.as_ref());
@@ -3257,9 +3165,10 @@ impl BacktestEngine {
         let bt_end = format_optional_nanos(self.backtest_end);
         let bt_range = format_optional_duration(self.backtest_start, self.backtest_end);
         let iterations = self.iteration.separate_with_underscores();
-        let events = total_events.separate_with_underscores();
-        let num_orders = total_orders.separate_with_underscores();
-        let num_positions = total_positions.separate_with_underscores();
+        let events = counts.events.separate_with_underscores();
+        let num_orders = counts.orders.separate_with_underscores();
+        let num_positions =
+            (counts.positions + counts.position_snapshots).separate_with_underscores();
 
         log_info!("=================================================================", color = LogColor::Cyan);
         log_info!(" BACKTEST POST-RUN", color = LogColor::Cyan);
@@ -3297,27 +3206,38 @@ impl BacktestEngine {
         Ok(())
     }
 
-    fn total_positions_with_snapshots(cache: &Cache, cached_positions_count: usize) -> usize {
-        cached_positions_count + cache.position_snapshots(None, None).len()
-    }
-
     /// Registers a data client for the given `client_id` if one does not already exist.
     pub fn add_data_client_if_not_exists(&mut self, client_id: ClientId) {
-        if self
+        self.register_data_client_if_not_exists(client_id, None);
+    }
+
+    /// Registers a market data client for the given `venue` if one does not already exist.
+    pub fn add_market_data_client_if_not_exists(&mut self, venue: Venue) {
+        let client_id = ClientId::from(venue.as_str());
+        self.register_data_client_if_not_exists(client_id, Some(venue));
+    }
+
+    fn register_data_client_if_not_exists(
+        &self,
+        client_id: ClientId,
+        routing_venue: Option<Venue>,
+    ) {
+        let is_registered = self
             .kernel
             .data_engine
             .borrow()
             .registered_clients()
-            .contains(&client_id)
-        {
+            .contains(&client_id);
+
+        if is_registered {
             return;
         }
 
-        let venue = Venue::from(client_id.as_str());
+        let venue = routing_venue.unwrap_or_else(|| Venue::from(client_id.as_str()));
         let backtest_client = BacktestDataClient::new(client_id, venue, self.kernel.cache.clone());
         let data_client_adapter = DataClientAdapter::new(
-            backtest_client.client_id,
-            None,
+            client_id,
+            routing_venue,
             false,
             false,
             Box::new(backtest_client),
@@ -3326,34 +3246,7 @@ impl BacktestEngine {
         self.kernel
             .data_engine
             .borrow_mut()
-            .register_client(data_client_adapter, None);
-    }
-
-    /// Registers a market data client for the given `venue` if one does not already exist.
-    pub fn add_market_data_client_if_not_exists(&mut self, venue: Venue) {
-        let client_id = ClientId::from(venue.as_str());
-
-        if !self
-            .kernel
-            .data_engine
-            .borrow()
-            .registered_clients()
-            .contains(&client_id)
-        {
-            let backtest_client =
-                BacktestDataClient::new(client_id, venue, self.kernel.cache.clone());
-            let data_client_adapter = DataClientAdapter::new(
-                client_id,
-                Some(venue),
-                false,
-                false,
-                Box::new(backtest_client),
-            );
-            self.kernel
-                .data_engine
-                .borrow_mut()
-                .register_client(data_client_adapter, Some(venue));
-        }
+            .register_client(data_client_adapter, routing_venue);
     }
 }
 
@@ -3597,6 +3490,7 @@ mod tests {
             Order, OrderAny, OrderTestBuilder,
             stubs::{OrderFilledTestBuilder, TestOrderEventStubs},
         },
+        position::Position,
         types::{Currency, Money, Price, Quantity},
     };
     use nautilus_system::{KernelEventStore, RegisteredComponents};

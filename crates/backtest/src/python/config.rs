@@ -118,30 +118,35 @@ impl BacktestEngineConfig {
     ) -> PyResult<Self> {
         let defaults = Self::default();
 
-        let timeout_connection = match timeout_connection_secs {
-            Some(secs) => duration_from_secs_f64("timeout_connection_secs", secs)?,
-            None => defaults.timeout_connection,
-        };
+        let timeout_connection = duration_from_secs_f64(
+            "timeout_connection_secs",
+            timeout_connection_secs,
+            defaults.timeout_connection,
+        )?;
 
-        let timeout_reconciliation = match timeout_reconciliation_secs {
-            Some(secs) => duration_from_secs_f64("timeout_reconciliation_secs", secs)?,
-            None => defaults.timeout_reconciliation,
-        };
+        let timeout_reconciliation = duration_from_secs_f64(
+            "timeout_reconciliation_secs",
+            timeout_reconciliation_secs,
+            defaults.timeout_reconciliation,
+        )?;
 
-        let timeout_portfolio = match timeout_portfolio_secs {
-            Some(secs) => duration_from_secs_f64("timeout_portfolio_secs", secs)?,
-            None => defaults.timeout_portfolio,
-        };
+        let timeout_portfolio = duration_from_secs_f64(
+            "timeout_portfolio_secs",
+            timeout_portfolio_secs,
+            defaults.timeout_portfolio,
+        )?;
 
-        let timeout_disconnection = match timeout_disconnection_secs {
-            Some(secs) => duration_from_secs_f64("timeout_disconnection_secs", secs)?,
-            None => defaults.timeout_disconnection,
-        };
+        let timeout_disconnection = duration_from_secs_f64(
+            "timeout_disconnection_secs",
+            timeout_disconnection_secs,
+            defaults.timeout_disconnection,
+        )?;
 
-        let delay_post_stop = match delay_post_stop_secs {
-            Some(secs) => duration_from_secs_f64("delay_post_stop_secs", secs)?,
-            None => defaults.delay_post_stop,
-        };
+        let delay_post_stop = duration_from_secs_f64(
+            "delay_post_stop_secs",
+            delay_post_stop_secs,
+            defaults.delay_post_stop,
+        )?;
 
         Ok(Self {
             environment: Environment::Backtest,
@@ -1013,7 +1018,15 @@ impl BacktestRunConfig {
     }
 }
 
-fn duration_from_secs_f64(field: &str, value: f64) -> PyResult<Duration> {
+fn duration_from_secs_f64(
+    field: &str,
+    value: Option<f64>,
+    default: Duration,
+) -> PyResult<Duration> {
+    let Some(value) = value else {
+        return Ok(default);
+    };
+
     if !value.is_finite() || value < 0.0 {
         return Err(config_error_to_pyvalue_err(ConfigError::range(
             field,

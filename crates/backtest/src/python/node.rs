@@ -340,17 +340,18 @@ pub(crate) fn create_importable_component(
     config: &HashMap<String, serde_json::Value>,
     component_name: &str,
 ) -> PyResult<Py<PyAny>> {
-    let Some((module_name, class_name)) = component_path.split_once(':') else {
-        return Err(to_pyvalue_err(format!(
-            "{path_field} must be in format 'module.path:ClassName'",
-        )));
+    let (module_name, class_name) = match component_path.split_once(':') {
+        Some((module_name, class_name))
+            if !module_name.is_empty() && !class_name.is_empty() && !class_name.contains(':') =>
+        {
+            (module_name, class_name)
+        }
+        _ => {
+            return Err(to_pyvalue_err(format!(
+                "{path_field} must be in format 'module.path:ClassName'",
+            )));
+        }
     };
-
-    if module_name.is_empty() || class_name.is_empty() || class_name.contains(':') {
-        return Err(to_pyvalue_err(format!(
-            "{path_field} must be in format 'module.path:ClassName'",
-        )));
-    }
 
     log::info!("Importing {component_name} from module: {module_name} class: {class_name}");
 
@@ -418,33 +419,29 @@ pub(crate) fn create_config_instance<'py>(
         Err(kwargs_err) => {
             log::debug!("Failed to create config with kwargs: {kwargs_err}");
 
-            match config_class.call0() {
-                Ok(instance) => {
-                    log::debug!("Created default config instance, setting attributes");
+            let instance = config_class.call0().map_err(|default_err| {
+                anyhow::anyhow!(
+                    "Failed to create config instance. \
+                     Tried kwargs: {kwargs_err}, default: {default_err}"
+                )
+            })?;
 
-                    for (key, value) in config {
-                        let py_value = config_value_to_py(py, key, value)?;
+            log::debug!("Created default config instance, setting attributes");
 
-                        if let Err(setattr_err) = instance.setattr(key, py_value) {
-                            anyhow::bail!("Failed to set attribute {key}: {setattr_err}");
-                        }
-                    }
-
-                    // Only call __post_init__ if it exists (setattr path
-                    // needs it, kwargs path already triggered it via __init__)
-                    if instance.hasattr("__post_init__")? {
-                        instance.call_method0("__post_init__")?;
-                    }
-
-                    instance
-                }
-                Err(default_err) => {
-                    anyhow::bail!(
-                        "Failed to create config instance. \
-                         Tried kwargs: {kwargs_err}, default: {default_err}"
-                    );
-                }
+            for (key, value) in config {
+                let py_value = config_value_to_py(py, key, value)?;
+                instance.setattr(key, py_value).map_err(|setattr_err| {
+                    anyhow::anyhow!("Failed to set attribute {key}: {setattr_err}")
+                })?;
             }
+
+            // Only call __post_init__ if it exists (setattr path
+            // needs it, kwargs path already triggered it via __init__)
+            if instance.hasattr("__post_init__")? {
+                instance.call_method0("__post_init__")?;
+            }
+
+            instance
         }
     };
 

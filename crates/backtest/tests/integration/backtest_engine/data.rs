@@ -27,7 +27,7 @@ use nautilus_execution::models::fee::{FeeModelAny, MakerTakerFeeModel};
 use nautilus_model::{
     data::{Data, DataBatch, QuoteTick, stubs::stub_custom_data},
     enums::{AccountType, BookType, OmsType},
-    identifiers::{ClientId, InstrumentId, Venue},
+    identifiers::{AccountId, ClientId, InstrumentId, Venue},
     instruments::{CryptoPerpetual, Instrument, InstrumentAny, stubs::crypto_perpetual_ethusdt},
     types::{Money, Price, Quantity},
 };
@@ -563,6 +563,36 @@ fn test_add_data_reregisters_deregistered_venue_on_next_batch() {
 
     let clients = engine.kernel().data_engine.borrow().registered_clients();
     assert_eq!(clients, [first_client, second_client]);
+}
+
+#[rstest]
+fn test_add_existing_clients_while_data_engine_is_borrowed() {
+    let mut engine = create_engine();
+    let client_id = ClientId::from("CUSTOM");
+    let venue = Venue::from("BINANCE");
+    engine.add_data_client_if_not_exists(client_id);
+    engine.add_market_data_client_if_not_exists(venue);
+    let data_engine = engine.kernel().data_engine.clone();
+    let borrowed = data_engine.borrow();
+
+    engine.add_data_client_if_not_exists(client_id);
+    engine.add_market_data_client_if_not_exists(venue);
+
+    assert_eq!(
+        borrowed.registered_clients(),
+        [client_id, ClientId::from("BINANCE")]
+    );
+}
+
+#[rstest]
+fn test_add_market_data_client_accepts_account_issuer() {
+    let mut engine = create_engine();
+    let venue = AccountId::new("OTC:TEST-001").get_issuer();
+
+    engine.add_market_data_client_if_not_exists(venue);
+
+    let clients = engine.kernel().data_engine.borrow().registered_clients();
+    assert_eq!(clients, [ClientId::from("OTC:TEST")]);
 }
 
 #[rstest]

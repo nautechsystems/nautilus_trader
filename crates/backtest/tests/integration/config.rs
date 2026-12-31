@@ -481,18 +481,34 @@ fn test_data_config_query_identifiers_explicit_bar_types() {
 }
 
 #[rstest]
-fn test_data_config_query_identifiers_multiple_instruments() {
+#[case::quotes(NautilusDataType::QuoteTick, None, ["ETH/USDT.BINANCE", "BTC/USDT.BINANCE"])]
+#[case::quotes_ignore_bar_spec(
+    NautilusDataType::QuoteTick,
+    Some(BarSpecification::new(1, BarAggregation::Minute, PriceType::Last)),
+    ["ETH/USDT.BINANCE", "BTC/USDT.BINANCE"]
+)]
+#[case::bars(
+    NautilusDataType::Bar,
+    Some(BarSpecification::new(1, BarAggregation::Minute, PriceType::Last)),
+    [
+        "ETH/USDT.BINANCE-1-MINUTE-LAST-EXTERNAL",
+        "BTC/USDT.BINANCE-1-MINUTE-LAST-EXTERNAL",
+    ]
+)]
+fn test_data_config_query_identifiers_multiple_instruments(
+    #[case] data_type: NautilusDataType,
+    #[case] bar_spec: Option<BarSpecification>,
+    #[case] expected: [&str; 2],
+) {
     let id1 = InstrumentId::from("ETH/USDT.BINANCE");
     let id2 = InstrumentId::from("BTC/USDT.BINANCE");
-    let config = data_builder!(NautilusDataType::QuoteTick, "/tmp/catalog".to_string())
+    let config = data_builder!(data_type, "/tmp/catalog".to_string())
         .instrument_ids(vec![id1, id2])
+        .maybe_bar_spec(bar_spec)
         .build()
         .unwrap();
 
-    assert_eq!(
-        config.query_identifiers().unwrap(),
-        ["ETH/USDT.BINANCE", "BTC/USDT.BINANCE"]
-    );
+    assert_eq!(config.query_identifiers().unwrap(), expected);
     assert_eq!(config.get_instrument_ids().unwrap(), [id1, id2]);
 }
 

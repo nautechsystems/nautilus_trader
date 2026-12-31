@@ -20,7 +20,7 @@ use nautilus_backtest::{
     python::engine::PyBacktestEngine,
 };
 use nautilus_common::{
-    actor::{DataActor, registry::try_get_actor_unchecked},
+    actor::{DataActor, data_actor::ImportableActorConfig, registry::try_get_actor_unchecked},
     python::{
         actor::{PyDataActor, PyDataActorInner},
         wrappers::get_python_wrapper,
@@ -511,6 +511,104 @@ fn test_add_actor_registers_python_instance() {
                 .borrow()
                 .actor_ids()
                 .contains(&ActorId::from("A-INSTANCE-001"))
+        );
+    });
+}
+
+#[rstest]
+#[case::no_separator("actors")]
+#[case::empty_module(":Actor")]
+#[case::empty_class("actors:")]
+#[case::extra_separator("actors:Actor:Extra")]
+fn test_add_actor_from_config_rejects_malformed_path(#[case] actor_path: &str) {
+    Python::initialize();
+
+    Python::attach(|py| {
+        let py_engine = py
+            .get_type::<PyBacktestEngine>()
+            .call1((BacktestEngineConfig::default(),))
+            .unwrap();
+        let config = py
+            .get_type::<ImportableActorConfig>()
+            .call1((actor_path, "", PyDict::new(py)))
+            .unwrap();
+
+        let error = py_engine
+            .call_method1("add_actor_from_config", (config,))
+            .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "ValueError: actor_path must be in format 'module.path:ClassName'"
+        );
+    });
+}
+
+#[rstest]
+#[case::sets_attributes("AttributeConfig", Ok("A-IMPORT-001-POST"))]
+#[case::rejects_both(
+    "RejectingConfig",
+    Err(
+        "RuntimeError: Failed to create config instance. \
+         Tried kwargs: ValueError: rejected ['actor_id'], default: ValueError: rejected []"
+    )
+)]
+fn test_add_actor_from_config_falls_back_to_default_config(
+    #[case] config_class: &str,
+    #[case] expected: Result<&str, &str>,
+) {
+    Python::initialize();
+
+    Python::attach(|py| {
+        let module = PyModule::from_code(
+            py,
+            c_str!(
+                "
+class AttributeConfig:
+    def __init__(self):
+        self.actor_id = None
+
+    def __post_init__(self):
+        self.actor_id = f'{self.actor_id}-POST'
+
+
+class RejectingConfig:
+    def __init__(self, **kwargs):
+        raise ValueError(f'rejected {sorted(kwargs)}')
+"
+            ),
+            c_str!("importable_actor_configs.py"),
+            c_str!("importable_actor_configs"),
+        )
+        .unwrap();
+        module.add("Actor", py.get_type::<PyDataActor>()).unwrap();
+        let py_engine = py
+            .get_type::<PyBacktestEngine>()
+            .call1((BacktestEngineConfig::default(),))
+            .unwrap();
+        let fields = PyDict::new(py);
+        fields.set_item("actor_id", "A-IMPORT-001").unwrap();
+        let config = py
+            .get_type::<ImportableActorConfig>()
+            .call1((
+                "importable_actor_configs:Actor",
+                format!("importable_actor_configs:{config_class}"),
+                fields,
+            ))
+            .unwrap();
+
+        let result = py_engine
+            .call_method1("add_actor_from_config", (config,))
+            .map_err(|e| e.to_string());
+
+        let engine = py_engine.extract::<PyRef<'_, PyBacktestEngine>>().unwrap();
+        let actor_ids = engine.inner().kernel().trader.borrow().actor_ids();
+        let actual = result.map(|_| actor_ids);
+        assert_eq!(
+            actual,
+            expected
+                .map(|id| vec![ActorId::from(id)])
+                .map_err(ToString::to_string)
         );
     });
 }
