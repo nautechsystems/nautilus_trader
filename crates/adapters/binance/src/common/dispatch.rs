@@ -21,7 +21,7 @@
 //! - Untracked orders fall back to execution reports for reconciliation.
 //!
 //! Tracked terminal orders retain bounded replay evidence: order status reports are suppressed,
-//! and unseen late trades produce fill reports.
+//! and unseen late trades produce fill reports, or `OrderFilled` for Futures `TRADE_LITE`.
 
 use std::sync::Arc;
 
@@ -544,6 +544,14 @@ impl WsDispatchState {
         self.orders_terminal.lock().contains_key(cid)
     }
 
+    /// Returns the identity a terminal order had when its active context was removed.
+    pub(crate) fn terminal_identity(&self, cid: &ClientOrderId) -> Option<OrderIdentity> {
+        self.orders_terminal
+            .lock()
+            .get(cid)
+            .and_then(|order| order.identity.clone())
+    }
+
     pub(crate) fn register_cancels(&self, targets: impl Iterator<Item = CancelTarget> + Clone) {
         // Publish first so concurrent terminal cleanup can see the registrations
         let mut inserted = AHashSet::new();
@@ -666,7 +674,8 @@ impl WsDispatchState {
                 .algo_order_ids
                 .or_else(|| self.algo_order_ids.get(&cid).map(|ids| *ids));
 
-            self.mark_terminal_status(cid, Some(binding), None, None);
+            let identity = entry.get().clone();
+            self.mark_terminal_status(cid, Some(binding), Some(identity), None, None);
             entry.remove();
         }
 
@@ -684,7 +693,7 @@ impl WsDispatchState {
     }
 
     pub(crate) fn mark_terminal(&self, cid: ClientOrderId) {
-        self.mark_terminal_status(cid, None, None, None);
+        self.mark_terminal_status(cid, None, None, None, None);
     }
 
     pub(crate) fn mark_terminal_status_pending(
@@ -693,7 +702,7 @@ impl WsDispatchState {
         strategy_id: StrategyId,
         qty_pending: Option<Quantity>,
     ) {
-        self.mark_terminal_status(cid, None, Some(strategy_id), qty_pending);
+        self.mark_terminal_status(cid, None, None, Some(strategy_id), qty_pending);
     }
 
     pub(crate) fn has_terminal_qty_pending(&self, cid: &ClientOrderId) -> bool {
@@ -731,6 +740,7 @@ impl WsDispatchState {
         &self,
         cid: ClientOrderId,
         cancel_binding: Option<TerminalCancelBinding>,
+        identity: Option<OrderIdentity>,
         strategy_pending: Option<StrategyId>,
         qty_pending: Option<Quantity>,
     ) {
@@ -738,6 +748,10 @@ impl WsDispatchState {
         if let Some(order) = terminal.get_mut(&cid) {
             if cancel_binding.is_some() {
                 order.cancel_binding = cancel_binding;
+            }
+
+            if identity.is_some() {
+                order.identity = identity;
             }
 
             return;
@@ -751,6 +765,7 @@ impl WsDispatchState {
             cid,
             TerminalOrderState {
                 cancel_binding,
+                identity,
                 trade_ids,
                 strategy_pending,
                 qty_pending: strategy_pending.zip(qty_pending),
@@ -762,6 +777,7 @@ impl WsDispatchState {
 #[derive(Debug)]
 struct TerminalOrderState {
     cancel_binding: Option<TerminalCancelBinding>,
+    identity: Option<OrderIdentity>,
     trade_ids: AHashSet<TradeId>,
     strategy_pending: Option<StrategyId>,
     qty_pending: Option<(StrategyId, Quantity)>,
