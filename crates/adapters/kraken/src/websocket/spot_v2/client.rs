@@ -114,6 +114,8 @@ pub struct KrakenSpotWebSocketClient {
     /// Every `book` subscribe sent and not yet answered, by request id, so the data client can
     /// match the venue's answer to the subscription behind it.
     book_requests: BookRequests,
+    /// Request ID of the latest `instrument` channel subscribe, or `0` when inactive.
+    instrument_req_id: Arc<AtomicU64>,
     l3_subscriptions: L2Depths,
     l3_depths: Arc<parking_lot::Mutex<ahash::AHashMap<String, u32>>>,
     transport_backend: TransportBackend,
@@ -162,6 +164,7 @@ impl Clone for KrakenSpotWebSocketClient {
             l2_depths: self.l2_depths.clone(),
             book_commands: Arc::clone(&self.book_commands),
             book_requests: Arc::clone(&self.book_requests),
+            instrument_req_id: Arc::clone(&self.instrument_req_id),
             l3_subscriptions: self.l3_subscriptions.clone(),
             l3_depths: Arc::clone(&self.l3_depths),
             transport_backend: self.transport_backend,
@@ -248,12 +251,17 @@ impl KrakenSpotWebSocketClient {
             l2_depths: L2Depths::default(),
             book_commands: Arc::new(tokio::sync::Mutex::new(())),
             book_requests: Arc::new(parking_lot::Mutex::new(ahash::AHashMap::new())),
+            instrument_req_id: Arc::new(AtomicU64::new(0)),
             l3_subscriptions: L2Depths::default(),
             l3_depths: Arc::new(parking_lot::Mutex::new(ahash::AHashMap::new())),
             transport_backend,
             proxy_url: proxy_url.map(SecretString::from),
             socket_control: None,
         })
+    }
+
+    pub(crate) fn instrument_req_id_handle(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.instrument_req_id)
     }
 
     pub(crate) fn begin_shutdown(&self) {
@@ -496,6 +504,7 @@ impl KrakenSpotWebSocketClient {
         self.l3_subscriptions.clear();
         self.l2_depths.clear();
         self.book_requests.lock().clear();
+        self.instrument_req_id.store(0, Ordering::Release);
 
         if let Some(control) = &self.socket_control {
             control.deregister();
@@ -607,6 +616,12 @@ impl KrakenSpotWebSocketClient {
             ));
         }
 
+        if matches!(channel, KrakenWsChannel::Instrument) {
+            return Err(KrakenWsError::InvalidMessage(
+                "Use subscribe_instruments for the instrument channel".to_string(),
+            ));
+        }
+
         let mut symbols_to_subscribe = Vec::new();
         let channel_str = channel.as_ref();
 
@@ -652,6 +667,7 @@ impl KrakenSpotWebSocketClient {
                 token,
                 snap_orders: None,
                 snap_trades: None,
+                include_tokenized_assets: None,
             })),
             req_id: Some(req_id),
         };
@@ -706,6 +722,7 @@ impl KrakenSpotWebSocketClient {
                 token: None,
                 snap_orders: None,
                 snap_trades: None,
+                include_tokenized_assets: None,
             })),
             req_id: Some(req_id),
         };
@@ -760,6 +777,7 @@ impl KrakenSpotWebSocketClient {
                 token: None,
                 snap_orders: None,
                 snap_trades: None,
+                include_tokenized_assets: None,
             })),
             req_id: Some(req_id),
         };
@@ -844,6 +862,7 @@ impl KrakenSpotWebSocketClient {
                 token,
                 snap_orders: None,
                 snap_trades: None,
+                include_tokenized_assets: None,
             })),
             req_id: Some(req_id),
         };
@@ -1093,6 +1112,7 @@ impl KrakenSpotWebSocketClient {
                 token: None,
                 snap_orders: None,
                 snap_trades: None,
+                include_tokenized_assets: None,
             })),
             req_id: Some(req_id),
         };
@@ -1204,6 +1224,7 @@ impl KrakenSpotWebSocketClient {
                 token: Some(token),
                 snap_orders: None,
                 snap_trades: None,
+                include_tokenized_assets: None,
             })),
             req_id: Some(req_id),
         };
@@ -1275,6 +1296,7 @@ impl KrakenSpotWebSocketClient {
                 token,
                 snap_orders: None,
                 snap_trades: None,
+                include_tokenized_assets: None,
             })),
             req_id: Some(req_id),
         };
@@ -1385,6 +1407,7 @@ impl KrakenSpotWebSocketClient {
                 token: Some(token),
                 snap_orders: None,
                 snap_trades: None,
+                include_tokenized_assets: None,
             })),
             req_id: Some(self.get_next_req_id()),
         };
@@ -1513,6 +1536,7 @@ impl KrakenSpotWebSocketClient {
                 token: None,
                 snap_orders: None,
                 snap_trades: None,
+                include_tokenized_assets: None,
             })),
             req_id: Some(self.get_next_req_id()),
         };
@@ -1530,6 +1554,7 @@ impl KrakenSpotWebSocketClient {
                 token: None,
                 snap_orders: None,
                 snap_trades: None,
+                include_tokenized_assets: None,
             })),
             req_id: Some(req_id),
         };
@@ -1735,6 +1760,7 @@ impl KrakenSpotWebSocketClient {
                 token: None,
                 snap_orders: None,
                 snap_trades: None,
+                include_tokenized_assets: None,
             })),
             req_id: Some(req_id),
         };
@@ -1779,6 +1805,60 @@ impl KrakenSpotWebSocketClient {
             .await
     }
 
+    /// Subscribes to the Kraken Spot v2 `instrument` channel with tokenized assets included.
+    ///
+    /// Recorded under `"instrument"` in `subscription_payloads` so reconnect replay re-subscribes
+    /// automatically.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the subscribe frame cannot be serialized or sent.
+    pub async fn subscribe_instruments(&self) -> Result<(), KrakenWsError> {
+        let key = KrakenWsChannel::Instrument.as_ref().to_string();
+        if !self.subscriptions.add_reference(&key) {
+            return Ok(());
+        }
+
+        self.subscriptions.mark_subscribe(&key);
+        let req_id = self.get_next_req_id();
+        self.instrument_req_id.store(req_id, Ordering::Release);
+
+        let request = KrakenWsRequest {
+            method: KrakenWsMethod::Subscribe,
+            params: Some(KrakenWsParams::Channel(KrakenWsChannelParams {
+                channel: KrakenWsChannel::Instrument,
+                symbol: None,
+                snapshot: Some(true),
+                depth: None,
+                interval: None,
+                event_trigger: None,
+                token: None,
+                snap_orders: None,
+                snap_trades: None,
+                include_tokenized_assets: Some(true),
+            })),
+            req_id: Some(req_id),
+        };
+
+        let payload = match self.send_command(&request).await {
+            Ok(payload) => payload,
+            Err(e) => {
+                self.instrument_req_id.store(0, Ordering::Release);
+                self.subscriptions.remove_reference(&key);
+                self.subscriptions.mark_unsubscribe(&key);
+                self.subscriptions.confirm_unsubscribe(&key);
+                return Err(e);
+            }
+        };
+
+        self.subscriptions.confirm_subscribe(&key);
+        self.subscription_payloads
+            .write()
+            .await
+            .insert(key, payload);
+        Ok(())
+    }
+
     /// Subscribes to execution updates, asking for the open-orders snapshot when `snap_orders` is
     /// set. The subscription replayed after a reconnect always asks for it.
     pub(crate) async fn subscribe_executions_for_reconciliation(
@@ -1816,6 +1896,7 @@ impl KrakenSpotWebSocketClient {
                 token: Some(token),
                 snap_orders: Some(snap_orders),
                 snap_trades: Some(snap_trades),
+                include_tokenized_assets: None,
             })),
             req_id: Some(req_id),
         };
@@ -1884,6 +1965,7 @@ impl KrakenSpotWebSocketClient {
                 token: None,
                 snap_orders: None,
                 snap_trades: None,
+                include_tokenized_assets: None,
             })),
             req_id: Some(req_id),
         };
@@ -1920,6 +2002,7 @@ impl KrakenSpotWebSocketClient {
                 token: None,
                 snap_orders: None,
                 snap_trades: None,
+                include_tokenized_assets: None,
             })),
             req_id: Some(req_id),
         };
@@ -2607,6 +2690,7 @@ mod tests {
                 token: Some(SecretString::from(SECRET_MARKER)),
                 snap_orders: Some(true),
                 snap_trades: Some(false),
+                include_tokenized_assets: None,
             })),
             req_id: Some(426),
         };

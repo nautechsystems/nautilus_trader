@@ -46,6 +46,10 @@ pub enum KrakenSpotWsMessage {
         is_snapshot: bool,
     },
     Ohlc(Vec<KrakenWsOhlcData>),
+    Instrument {
+        pairs: Vec<KrakenWsInstrumentPair>,
+        is_snapshot: bool,
+    },
     Execution {
         data: Vec<KrakenWsExecutionData>,
         is_snapshot: bool,
@@ -120,6 +124,9 @@ pub struct KrakenWsChannelParams {
     /// Whether to include a snapshot of recent trades (executions channel).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub snap_trades: Option<bool>,
+    /// Whether to include tokenized assets in the `instrument` channel feed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub include_tokenized_assets: Option<bool>,
 }
 
 /// Parameters for the `add_order` WebSocket method.
@@ -710,6 +717,31 @@ pub struct KrakenWsFee {
     pub qty: Decimal,
 }
 
+/// Payload of the Kraken Spot v2 `instrument` channel (`data` object).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KrakenWsInstrumentData {
+    #[serde(default)]
+    pub pairs: Vec<KrakenWsInstrumentPair>,
+}
+
+/// Pair entry from the Kraken Spot v2 `instrument` channel.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KrakenWsInstrumentPair {
+    pub symbol: Ustr,
+    #[serde(default)]
+    pub price_precision: Option<u8>,
+    #[serde(default)]
+    pub ws_display_price_precision: Option<u8>,
+    #[serde(default)]
+    pub qty_precision: Option<u8>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "optional_decimal"
+    )]
+    pub qty_increment: Option<Decimal>,
+}
+
 #[cfg(test)]
 mod tests {
     use rstest::rstest;
@@ -729,6 +761,7 @@ mod tests {
             token: Some(SecretString::from("channel-token-value")),
             snap_orders: Some(true),
             snap_trades: Some(true),
+            include_tokenized_assets: None,
         };
 
         let cancel = KrakenWsCancelOrderParams {
@@ -1371,5 +1404,32 @@ mod tests {
         assert!(orders[1].order_id.is_none());
         assert_eq!(orders[1].cl_ord_id.as_deref(), Some("O-B"));
         assert_eq!(orders[1].error.as_deref(), Some("EOrder:Invalid price"));
+    }
+
+    #[rstest]
+    fn test_parse_instrument_snapshot() {
+        let raw = r#"{
+            "channel": "instrument",
+            "type": "snapshot",
+            "data": {
+                "assets": [],
+                "pairs": [{
+                    "symbol": "SPYx/USD",
+                    "price_precision": 2,
+                    "ws_display_price_precision": 5,
+                    "qty_precision": 6,
+                    "qty_increment": 0.000001
+                }]
+            }
+        }"#;
+        let value: Value = serde_json::from_str(raw).unwrap();
+        let data: KrakenWsInstrumentData = serde_json::from_value(value["data"].clone()).unwrap();
+
+        assert_eq!(data.pairs.len(), 1);
+        assert_eq!(data.pairs[0].symbol, Ustr::from("SPYx/USD"));
+        assert_eq!(data.pairs[0].price_precision, Some(2));
+        assert_eq!(data.pairs[0].ws_display_price_precision, Some(5));
+        assert_eq!(data.pairs[0].qty_precision, Some(6));
+        assert_eq!(data.pairs[0].qty_increment, Some(dec!(0.000001)));
     }
 }

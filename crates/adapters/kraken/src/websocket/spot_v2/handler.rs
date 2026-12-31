@@ -40,8 +40,9 @@ use super::{
     enums::{KrakenWsChannel, KrakenWsMessageType},
     level_2::BookRequests,
     messages::{
-        KrakenSpotWsMessage, KrakenWsBookData, KrakenWsExecutionData, KrakenWsOhlcData,
-        KrakenWsRawMessage, KrakenWsResponse, KrakenWsTickerData, KrakenWsTradeData,
+        KrakenSpotWsMessage, KrakenWsBookData, KrakenWsExecutionData, KrakenWsInstrumentData,
+        KrakenWsOhlcData, KrakenWsRawMessage, KrakenWsResponse, KrakenWsTickerData,
+        KrakenWsTradeData,
     },
     parse::parse_order_response,
 };
@@ -301,6 +302,7 @@ impl SpotFeedHandler {
     fn is_book_message(&self, msg: &KrakenSpotWsMessage) -> bool {
         match msg {
             KrakenSpotWsMessage::Book { .. }
+            | KrakenSpotWsMessage::Instrument { .. }
             | KrakenSpotWsMessage::L3Snapshot(_)
             | KrakenSpotWsMessage::L3Update(_) => true,
             KrakenSpotWsMessage::SubscriptionAck {
@@ -391,6 +393,12 @@ impl SpotFeedHandler {
             return self.handle_control_message(value);
         }
 
+        if value.get("channel").and_then(Value::as_str) == Some("instrument")
+            && value.get("data").is_some()
+        {
+            return self.handle_instrument_message(text);
+        }
+
         if value.get("channel").is_some() && value.get("data").is_some() {
             match serde_json::from_str::<KrakenWsRawMessage>(text) {
                 Ok(msg) => return self.handle_data_message(msg),
@@ -403,6 +411,31 @@ impl SpotFeedHandler {
 
         log::debug!("Unhandled message structure: {text}");
         None
+    }
+
+    fn handle_instrument_message(&self, text: &str) -> Option<KrakenSpotWsMessage> {
+        if !self.is_subscribed(KrakenWsChannel::Instrument.as_ref()) {
+            return None;
+        }
+
+        match serde_json::from_str::<InstrumentRawMessage>(text) {
+            Ok(msg) => {
+                let is_snapshot = msg.event_type == KrakenWsMessageType::Snapshot;
+
+                if !is_snapshot && msg.data.pairs.is_empty() {
+                    return None;
+                }
+
+                Some(KrakenSpotWsMessage::Instrument {
+                    pairs: msg.data.pairs,
+                    is_snapshot,
+                })
+            }
+            Err(e) => {
+                log::error!("Failed to deserialize instrument message: {e}");
+                None
+            }
+        }
     }
 
     /// Logs a control response and yields every `subscribe` answer to the stream, so a consumer
@@ -632,6 +665,13 @@ async fn send_book_payload(
     };
 
     sent.map_err(|e| KrakenWsError::ConnectionError(e.to_string()))
+}
+
+#[derive(Deserialize)]
+struct InstrumentRawMessage {
+    #[serde(rename = "type")]
+    event_type: KrakenWsMessageType,
+    data: KrakenWsInstrumentData,
 }
 
 #[derive(Deserialize)]
@@ -1469,5 +1509,52 @@ mod tests {
 
         assert_eq!(snap.bids[0].limit_price.raw, "42000.50000");
         assert_eq!(snap.bids[0].order_qty.raw, "0.01000000");
+    }
+
+    #[rstest]
+    fn test_instrument_channel_parsing_and_subscription_gate() {
+        let handler = create_test_handler();
+        let snapshot_json = r#"{
+            "channel": "instrument",
+            "type": "snapshot",
+            "data": {
+                "pairs": [{
+                    "symbol": "SPYx/USD",
+                    "price_precision": 2,
+                    "ws_display_price_precision": 5,
+                    "qty_precision": 6,
+                    "qty_increment": 0.000001
+                }]
+            }
+        }"#;
+
+        assert!(handler.parse_message(snapshot_json).is_none());
+
+        handler.subscriptions.mark_subscribe("instrument");
+        handler.subscriptions.confirm_subscribe("instrument");
+
+        let Some(KrakenSpotWsMessage::Instrument { pairs, is_snapshot }) =
+            handler.parse_message(snapshot_json)
+        else {
+            panic!("expected instrument snapshot");
+        };
+
+        assert!(is_snapshot);
+        assert_eq!(pairs.len(), 1);
+        assert_eq!(pairs[0].symbol.as_str(), "SPYx/USD");
+        assert_eq!(pairs[0].ws_display_price_precision, Some(5));
+        assert_eq!(pairs[0].qty_precision, Some(6));
+
+        let empty_snapshot = r#"{"channel":"instrument","type":"snapshot","data":{"pairs":[]}}"#;
+        assert!(matches!(
+            handler.parse_message(empty_snapshot),
+            Some(KrakenSpotWsMessage::Instrument {
+                pairs,
+                is_snapshot: true,
+            }) if pairs.is_empty()
+        ));
+
+        let empty_update = r#"{"channel":"instrument","type":"update","data":{"pairs":[]}}"#;
+        assert!(handler.parse_message(empty_update).is_none());
     }
 }

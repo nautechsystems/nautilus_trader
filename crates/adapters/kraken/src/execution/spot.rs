@@ -27,6 +27,7 @@ use ahash::{AHashMap, AHashSet};
 use anyhow::Context;
 use async_trait::async_trait;
 use futures_util::StreamExt;
+use indexmap::IndexMap;
 use jiff::Timestamp;
 use nautilus_common::{
     cache::InstrumentLookupError,
@@ -57,7 +58,7 @@ use nautilus_model::{
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, TradeId, Venue, VenueOrderId,
     },
-    instruments::{Instrument, InstrumentAny},
+    instruments::{Instrument, InstrumentAny, tokenized_asset::TokenizedAsset},
     orders::{Order, OrderAny},
     reports::{ExecutionMassStatus, FillReport, OrderStatusReport, PositionStatusReport},
     types::{AccountBalance, MarginBalance, Price, Quantity},
@@ -74,11 +75,15 @@ use super::{
 };
 use crate::{
     common::{
-        consts::{KRAKEN_SPOT_POST_ONLY_ERROR, KRAKEN_VENUE},
+        consts::{
+            KRAKEN_PAIR_DECIMALS_KEY, KRAKEN_QTY_DECIMALS_KEY, KRAKEN_SPOT_POST_ONLY_ERROR,
+            KRAKEN_VENUE, KRAKEN_WS_PRECISION_KEY,
+        },
         enums::{KrakenOrderSide, KrakenOrderType, KrakenSpotTrigger, KrakenTimeInForce},
         order_params::{
-            build_add_order_params, build_amend_order_params, build_cancel_order_params,
-            compute_ws_time_in_force, format_expire_time,
+            build_add_order_params_with_prices, build_amend_order_params_with_prices,
+            build_cancel_order_params, compute_ws_time_in_force, format_expire_time,
+            validate_and_scale_order_price,
         },
         parse::truncate_cl_ord_id,
     },
@@ -446,6 +451,19 @@ impl KrakenSpotExecutionClient {
             return;
         }
 
+        let (ws_price, ws_trigger_price) = match self.validate_order_prices(
+            order.instrument_id(),
+            order.price(),
+            order.trigger_price(),
+        ) {
+            Ok(prices) => prices,
+            Err(reason) => {
+                self.emitter
+                    .emit_order_denied(order, &reason, Some(command.command_id));
+                return;
+            }
+        };
+
         let client_order_id = order.client_order_id();
 
         log::debug!("OrderSubmitted: client_order_id={client_order_id}");
@@ -467,13 +485,36 @@ impl KrakenSpotExecutionClient {
         // (base units) on the WS path. Force REST.
         let use_ws_trade = resolve_use_ws_trade(command.params.as_ref(), self.config.use_ws_trade);
         if use_ws_trade && self.ws.is_active() && !order.is_quote_quantity() {
-            match self.submit_via_ws(command, order, leverage) {
+            match self.submit_via_ws(command, order, ws_price, ws_trigger_price, leverage) {
                 Ok(()) => return,
                 Err(e) => log::warn!("Kraken WS submit_order fallback to REST: {e}"),
             }
         }
 
         self.submit_via_rest(order, command.command_id, task_name, leverage);
+    }
+
+    fn validate_order_prices(
+        &self,
+        instrument_id: InstrumentId,
+        price: Option<Price>,
+        trigger_price: Option<Price>,
+    ) -> Result<(Option<Price>, Option<Price>), String> {
+        let Some(instrument) = self.instruments.load().get(&instrument_id).cloned() else {
+            return Ok((price, trigger_price));
+        };
+
+        let wire_price = price
+            .map(|p| validate_and_scale_order_price(&instrument, p, "price").map(|(_, wire)| wire))
+            .transpose()?;
+        let wire_trigger_price = trigger_price
+            .map(|tp| {
+                validate_and_scale_order_price(&instrument, tp, "trigger_price")
+                    .map(|(_, wire)| wire)
+            })
+            .transpose()?;
+
+        Ok((wire_price, wire_trigger_price))
     }
 
     /// Returns the function that links a submitted order to the venue order ID of its REST reply.
@@ -596,6 +637,8 @@ impl KrakenSpotExecutionClient {
         &self,
         command: &SubmitOrder,
         order: &OrderAny,
+        price: Option<Price>,
+        trigger_price: Option<Price>,
         leverage: Option<u16>,
     ) -> anyhow::Result<()> {
         let token = self
@@ -603,7 +646,14 @@ impl KrakenSpotExecutionClient {
             .auth_token_blocking()
             .ok_or_else(|| anyhow::anyhow!("missing WS auth token"))?;
 
-        let params = build_add_order_params(command, order, token, leverage)?;
+        let params = build_add_order_params_with_prices(
+            command,
+            order,
+            price,
+            trigger_price,
+            token,
+            leverage,
+        )?;
 
         let identity = PendingRequest {
             operation: PendingOperation::Submit,
@@ -768,9 +818,27 @@ impl KrakenSpotExecutionClient {
             }
         };
 
+        let (ws_price, ws_trigger_price) =
+            match self.validate_order_prices(cmd.instrument_id, cmd.price, cmd.trigger_price) {
+                Ok(prices) => prices,
+                Err(reason) => {
+                    log::warn!("{reason}: client_order_id={}", cmd.client_order_id);
+                    self.emitter.emit_order_modify_denied_event(
+                        cmd.strategy_id,
+                        cmd.instrument_id,
+                        cmd.client_order_id,
+                        cmd.venue_order_id,
+                        &reason,
+                        self.clock.get_time_ns(),
+                        Some(cmd.command_id),
+                    );
+                    return;
+                }
+            };
+
         let use_ws_trade = resolve_use_ws_trade(cmd.params.as_ref(), self.config.use_ws_trade);
         if use_ws_trade && self.ws.is_active() {
-            match self.amend_via_ws(&cmd) {
+            match self.amend_via_ws(&cmd, ws_price, ws_trigger_price) {
                 Ok(()) => return,
                 Err(e) => log::warn!("Kraken WS amend_order fallback to REST: {e}"),
             }
@@ -896,13 +964,18 @@ impl KrakenSpotExecutionClient {
         });
     }
 
-    fn amend_via_ws(&self, cmd: &ModifyOrder) -> anyhow::Result<()> {
+    fn amend_via_ws(
+        &self,
+        cmd: &ModifyOrder,
+        price: Option<Price>,
+        trigger_price: Option<Price>,
+    ) -> anyhow::Result<()> {
         let token = self
             .ws
             .auth_token_blocking()
             .ok_or_else(|| anyhow::anyhow!("missing WS auth token"))?;
 
-        let params = build_amend_order_params(cmd, token);
+        let params = build_amend_order_params_with_prices(cmd, price, trigger_price, token);
 
         let identity = PendingRequest {
             operation: PendingOperation::Amend,
@@ -1105,6 +1178,7 @@ impl KrakenSpotExecutionClient {
             | KrakenSpotWsMessage::Trade(_)
             | KrakenSpotWsMessage::Book { .. }
             | KrakenSpotWsMessage::Ohlc(_)
+            | KrakenSpotWsMessage::Instrument { .. }
             | KrakenSpotWsMessage::L3Snapshot(_)
             | KrakenSpotWsMessage::L3Update(_)
             | KrakenSpotWsMessage::SubscriptionAck { .. } => {}
@@ -1171,7 +1245,7 @@ impl KrakenSpotExecutionClient {
 
     fn batch_add_via_ws(
         &self,
-        orders: &[OrderAny],
+        orders: &[(OrderAny, Option<Price>, Option<Price>)],
         command_id: UUID4,
         leverage: Option<u16>,
     ) -> anyhow::Result<()> {
@@ -1180,7 +1254,7 @@ impl KrakenSpotExecutionClient {
             .auth_token_blocking()
             .ok_or_else(|| anyhow::anyhow!("missing WS auth token"))?;
 
-        let first = orders
+        let (first, _, _) = orders
             .first()
             .ok_or_else(|| anyhow::anyhow!("batch_add requires at least one order"))?;
         let symbol = first.instrument_id().symbol.inner().to_string();
@@ -1188,8 +1262,8 @@ impl KrakenSpotExecutionClient {
         let mut batch_orders = Vec::with_capacity(orders.len());
         let mut client_order_ids = Vec::with_capacity(orders.len());
 
-        for order in orders {
-            batch_orders.push(build_batch_order(order, leverage)?);
+        for (order, price, trigger_price) in orders {
+            batch_orders.push(build_batch_order(order, *price, *trigger_price, leverage)?);
             client_order_ids.push(order.client_order_id());
         }
 
@@ -1240,6 +1314,8 @@ type BatchOrderTuple = (
 
 fn build_batch_order(
     order: &OrderAny,
+    price: Option<Price>,
+    trigger_price: Option<Price>,
     leverage: Option<u16>,
 ) -> anyhow::Result<KrakenWsBatchAddOrder> {
     let order_type = order.order_type();
@@ -1279,7 +1355,7 @@ fn build_batch_order(
         OrderType::Limit | OrderType::StopLimit | OrderType::LimitIfTouched
     );
 
-    if is_limit_order && order.price().is_none() {
+    if is_limit_order && price.is_none() {
         anyhow::bail!("limit_price is required for batch order type {order_type:?}");
     }
 
@@ -1308,7 +1384,7 @@ fn build_batch_order(
             ),
         };
 
-        order.trigger_price().map(|tp| KrakenWsTriggerParams {
+        trigger_price.map(|tp| KrakenWsTriggerParams {
             reference: trigger_ref,
             price: tp.as_decimal(),
             price_type: None,
@@ -1327,7 +1403,7 @@ fn build_batch_order(
         order_type: kraken_order_type,
         side,
         order_qty: order.quantity().as_decimal(),
-        limit_price: order.price().map(|p| p.as_decimal()),
+        limit_price: price.map(|p| p.as_decimal()),
         cl_ord_id: Some(truncate_cl_ord_id(&order.client_order_id())),
         time_in_force: ws_tif,
         expire_time,
@@ -1336,6 +1412,57 @@ fn build_batch_order(
         leverage,
         trigger,
     })
+}
+
+fn is_ws_confirmed_tokenized(asset: &TokenizedAsset) -> bool {
+    asset
+        .info
+        .as_ref()
+        .and_then(|info| info.get(KRAKEN_WS_PRECISION_KEY))
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+}
+
+/// Preserves WebSocket-confirmed precision and wire-scale metadata from a cached `TokenizedAsset`
+/// (published by `KrakenSpotDataClient::connect`) onto a freshly fetched REST `AssetPairs` entry.
+fn preserve_tokenized_ws_precision(rest: &mut TokenizedAsset, ws_confirmed: &TokenizedAsset) {
+    let rest_tick = rest.price_increment.as_decimal().normalize();
+    let rest_tick_precision = u8::try_from(rest_tick.scale()).unwrap_or(rest.price_precision);
+    let merged_price_precision = ws_confirmed.price_precision.max(rest_tick_precision);
+
+    if let Ok(price_increment) = Price::from_decimal_dp(rest_tick, merged_price_precision) {
+        rest.price_precision = merged_price_precision;
+        rest.price_increment = price_increment;
+    }
+
+    let merged_size_precision = rest.size_precision.max(ws_confirmed.size_precision);
+    let ws_size_inc = ws_confirmed.size_increment.as_decimal().normalize();
+
+    if let Ok(size_increment) = Quantity::from_decimal_dp(ws_size_inc, merged_size_precision) {
+        rest.size_precision = merged_size_precision;
+        rest.size_increment = size_increment;
+    }
+
+    let mut info: IndexMap<String, serde_json::Value> = rest
+        .info
+        .iter()
+        .flat_map(Params::borrowed_entries)
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+
+    for key in [
+        KRAKEN_PAIR_DECIMALS_KEY,
+        KRAKEN_QTY_DECIMALS_KEY,
+        KRAKEN_WS_PRECISION_KEY,
+    ] {
+        if let Some(value) = ws_confirmed.info.as_ref().and_then(|m| m.get(key)) {
+            info.insert(key.to_string(), value.clone());
+        } else {
+            info.shift_remove(key);
+        }
+    }
+
+    rest.info = (!info.is_empty()).then(|| Params::new(info));
 }
 
 impl KrakenSpotExecutionClient {
@@ -1486,6 +1613,29 @@ impl ExecutionClient for KrakenSpotExecutionClient {
                 .await
                 .context("Failed to load Kraken spot instruments")?;
             let current = self.instruments.load();
+            let cache_tokenized: AHashMap<InstrumentId, TokenizedAsset> = {
+                let cache = self.core.cache();
+                snapshot
+                    .instruments
+                    .iter()
+                    .filter_map(|instrument| {
+                        let id = instrument.id();
+                        let cached = current
+                            .get(&id)
+                            .cloned()
+                            .or_else(|| cache.instrument(&id).cloned())?;
+
+                        match cached {
+                            InstrumentAny::TokenizedAsset(asset)
+                                if is_ws_confirmed_tokenized(&asset) =>
+                            {
+                                Some((id, asset))
+                            }
+                            _ => None,
+                        }
+                    })
+                    .collect()
+            };
             let accepted: Vec<_> = snapshot
                 .instruments
                 .iter()
@@ -1495,6 +1645,15 @@ impl ExecutionClient for KrakenSpotExecutionClient {
                         .is_none_or(|cached| cached.ts_init() <= instrument.ts_init())
                 })
                 .cloned()
+                .map(|mut instrument| {
+                    if let InstrumentAny::TokenizedAsset(ref mut asset) = instrument
+                        && let Some(ws_confirmed) = cache_tokenized.get(&asset.id)
+                    {
+                        preserve_tokenized_ws_precision(asset, ws_confirmed);
+                    }
+
+                    instrument
+                })
                 .collect();
 
             log::debug!("Loaded {} Spot instruments", accepted.len());
@@ -1937,6 +2096,19 @@ impl ExecutionClient for KrakenSpotExecutionClient {
                 continue;
             }
 
+            let (ws_price, ws_trigger_price) = match self.validate_order_prices(
+                order.instrument_id(),
+                order.price(),
+                order.trigger_price(),
+            ) {
+                Ok(prices) => prices,
+                Err(reason) => {
+                    self.emitter
+                        .emit_order_denied(order, &reason, Some(cmd.command_id));
+                    continue;
+                }
+            };
+
             let client_order_id = order.client_order_id();
             let kraken_cl_ord_id = truncate_cl_ord_id(&client_order_id);
 
@@ -1970,7 +2142,7 @@ impl ExecutionClient for KrakenSpotExecutionClient {
             ));
 
             order_meta.push((order.strategy_id(), order.instrument_id(), client_order_id));
-            prepared_orders.push(order.clone());
+            prepared_orders.push((order.clone(), ws_price, ws_trigger_price));
         }
 
         if order_tuples.is_empty() {
@@ -1979,10 +2151,12 @@ impl ExecutionClient for KrakenSpotExecutionClient {
 
         let use_ws_trade = resolve_use_ws_trade(cmd.params.as_ref(), self.config.use_ws_trade);
         if use_ws_trade && self.ws.is_active() && (2..=15).contains(&prepared_orders.len()) {
-            let any_quote_qty = prepared_orders.iter().any(|o| o.is_quote_quantity());
+            let any_quote_qty = prepared_orders
+                .iter()
+                .any(|(o, _, _)| o.is_quote_quantity());
             let symbols_match = prepared_orders
                 .windows(2)
-                .all(|w| w[0].instrument_id() == w[1].instrument_id());
+                .all(|w| w[0].0.instrument_id() == w[1].0.instrument_id());
 
             if any_quote_qty {
                 log::debug!(
@@ -3031,5 +3205,74 @@ mod tests {
         let trade_ids: Vec<TradeId> = fills.iter().map(|fill| fill.trade_id).collect();
         let expected: Vec<TradeId> = read_trades.iter().chain(added).map(TradeId::new).collect();
         assert_eq!(trade_ids, expected);
+    }
+
+    #[rstest]
+    fn test_preserve_tokenized_ws_precision_keeps_ws_scales_over_rest_defaults() {
+        use indexmap::IndexMap;
+        use nautilus_model::{
+            enums::{AssetClass, CurrencyType},
+            identifiers::Symbol,
+            instruments::tokenized_asset::TokenizedAsset,
+            types::Currency,
+        };
+
+        use super::{
+            KRAKEN_QTY_DECIMALS_KEY, KRAKEN_WS_PRECISION_KEY, is_ws_confirmed_tokenized,
+            preserve_tokenized_ws_precision,
+        };
+
+        let spyx = Currency::new("SPYx", 8, 0, "SPYx", CurrencyType::Crypto);
+
+        let mut rest = TokenizedAsset::builder()
+            .instrument_id(InstrumentId::from("SPYx/USD.KRAKEN"))
+            .raw_symbol(Symbol::new("SPYxUSD"))
+            .asset_class(AssetClass::Equity)
+            .base_currency(spyx)
+            .quote_currency(Currency::USD())
+            .price_precision(2)
+            .size_precision(8)
+            .price_increment(Price::from("0.01"))
+            .size_increment(Quantity::from("0.00000001"))
+            .ts_event(UnixNanos::new(200))
+            .ts_init(UnixNanos::new(200))
+            .build()
+            .unwrap();
+
+        let mut ws_info = IndexMap::new();
+        ws_info.insert(KRAKEN_QTY_DECIMALS_KEY.to_string(), serde_json::json!(6));
+        ws_info.insert(KRAKEN_WS_PRECISION_KEY.to_string(), serde_json::json!(true));
+        let ws_confirmed = TokenizedAsset::builder()
+            .instrument_id(InstrumentId::from("SPYx/USD.KRAKEN"))
+            .raw_symbol(Symbol::new("SPYxUSD"))
+            .asset_class(AssetClass::Equity)
+            .base_currency(spyx)
+            .quote_currency(Currency::USD())
+            .price_precision(5)
+            .size_precision(8)
+            .price_increment(Price::from("0.01000"))
+            .size_increment(Quantity::from("0.00000100"))
+            .info(Params::new(ws_info))
+            .ts_event(UnixNanos::new(100))
+            .ts_init(UnixNanos::new(100))
+            .build()
+            .unwrap();
+
+        assert!(is_ws_confirmed_tokenized(&ws_confirmed));
+        assert!(!is_ws_confirmed_tokenized(&rest));
+
+        preserve_tokenized_ws_precision(&mut rest, &ws_confirmed);
+
+        assert_eq!(rest.price_precision, 5);
+        assert_eq!(rest.price_increment, Price::from("0.01000"));
+        assert_eq!(rest.size_precision, 8);
+        assert_eq!(rest.size_increment, Quantity::from("0.00000100"));
+        assert!(is_ws_confirmed_tokenized(&rest));
+        assert_eq!(
+            rest.info
+                .as_ref()
+                .and_then(|m| m.get(KRAKEN_QTY_DECIMALS_KEY)),
+            Some(&serde_json::json!(6))
+        );
     }
 }
