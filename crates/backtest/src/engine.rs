@@ -167,6 +167,10 @@ impl BacktestEngine {
         config.cache = Some(cache_config);
 
         let kernel = NautilusKernel::new("BacktestEngine".to_string(), config.clone())?;
+        kernel
+            .data_engine
+            .borrow_mut()
+            .enable_backtest_continuous_future_rolls();
         let instance_id = kernel.instance_id;
 
         #[cfg(feature = "python")]
@@ -1091,13 +1095,21 @@ impl BacktestEngine {
             self.data_iterator.advance();
         }
 
-        // Initialize last_ns before first data point
-        if let Some(d) = self.data_iterator.peek() {
-            let ts = d.ts_init();
-            self.last_ns = ts.saturating_sub(DurationNanos::new(1));
-        } else {
-            self.last_ns = start_ns;
+        let first_ns = self.data_iterator.peek().map(|data| data.ts_init());
+
+        // Complete subscriptions opened at a roll without settling orders before the first row.
+        if self.iteration == 0 && first_ns != Some(start_ns) {
+            self.accumulate_time_events(start_ns);
+            let handlers = self.accumulator.take_at(start_ns, |handler| {
+                self.kernel
+                    .data_engine
+                    .borrow()
+                    .is_initial_continuous_future_roll(handler)
+            });
+            self.run_pre_data_handlers(handlers)?;
         }
+
+        self.last_ns = first_ns.map_or(start_ns, |ts| ts.saturating_sub(DurationNanos::new(1)));
 
         let mut ran_pre_data_timers = false;
 
@@ -1108,7 +1120,7 @@ impl BacktestEngine {
 
             if ts_init > self.last_ns {
                 self.advance_time_impl(ts_init)?;
-                ran_pre_data_timers = self.run_pre_data_timers(ts_init)?;
+                ran_pre_data_timers = self.run_pre_data_bar_timers(ts_init)?;
             }
 
             // A timer fired during clock advance may have requested shutdown,
@@ -2451,7 +2463,7 @@ impl BacktestEngine {
         Ok(())
     }
 
-    fn run_pre_data_timers(&mut self, ts_now: UnixNanos) -> anyhow::Result<bool> {
+    fn run_pre_data_bar_timers(&mut self, ts_now: UnixNanos) -> anyhow::Result<bool> {
         if self.kernel.is_shutdown_requested() || self.accumulator.peek_next_time() != Some(ts_now)
         {
             return Ok(false);
@@ -2459,20 +2471,24 @@ impl BacktestEngine {
 
         let handlers = {
             let data_engine = self.kernel.data_engine.borrow();
-            let is_right_open =
-                data_engine.config().time_bars_interval_type == BarIntervalType::RightOpen;
+            if data_engine.config().time_bars_interval_type != BarIntervalType::RightOpen {
+                return Ok(false);
+            }
+
             let replayed = OnceCell::new();
             self.accumulator.take_at(ts_now, |handler| {
-                data_engine.is_continuous_future_roll(handler)
-                    || (is_right_open
-                        && data_engine.is_time_bar_close_before_data(handler, |bar_type| {
-                            replayed
-                                .get_or_init(|| self.data_iterator.internal_bar_types_at(ts_now))
-                                .contains(&bar_type)
-                        }))
+                data_engine.is_time_bar_close_before_data(handler, |bar_type| {
+                    replayed
+                        .get_or_init(|| self.data_iterator.internal_bar_types_at(ts_now))
+                        .contains(&bar_type)
+                })
             })
         };
 
+        self.run_pre_data_handlers(handlers)
+    }
+
+    fn run_pre_data_handlers(&mut self, handlers: Vec<TimeEventHandler>) -> anyhow::Result<bool> {
         let ran = !handlers.is_empty();
 
         for handler in handlers {
@@ -2527,7 +2543,13 @@ impl BacktestEngine {
                 .pop_next_at_or_before(ts_event)
                 .expect("timer exists at timestamp");
 
-            if !is_snapshot_timer(handler.event.name.as_str()) {
+            if !is_snapshot_timer(handler.event.name.as_str())
+                && !self
+                    .kernel
+                    .data_engine
+                    .borrow()
+                    .is_initial_continuous_future_roll(&handler)
+            {
                 settlement_scope = SettlementScope::All;
             }
 

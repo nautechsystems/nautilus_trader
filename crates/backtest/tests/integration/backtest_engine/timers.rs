@@ -994,6 +994,10 @@ struct ContinuousFutureSubscriber {
     bar_type: BarType,
     params: Params,
     received: Rc<RefCell<Vec<Bar>>>,
+    subscribe_on_quote: Option<InstrumentId>,
+    timer_name: String,
+    timer_ns: UnixNanos,
+    bars_at_timer: Rc<Cell<Option<usize>>>,
 }
 
 nautilus_actor!(ContinuousFutureSubscriber);
@@ -1007,7 +1011,23 @@ impl Debug for ContinuousFutureSubscriber {
 
 impl DataActor for ContinuousFutureSubscriber {
     fn on_start(&mut self) -> anyhow::Result<()> {
+        if let Some(id) = self.subscribe_on_quote {
+            self.subscribe_quotes(id, None, None);
+        } else {
+            self.subscribe_bars(self.bar_type, None, Some(self.params.clone()));
+        }
+        self.clock()
+            .set_time_alert_ns(&self.timer_name, self.timer_ns, None, None)?;
+        Ok(())
+    }
+
+    fn on_quote(&mut self, _quote: &QuoteTick) -> anyhow::Result<()> {
         self.subscribe_bars(self.bar_type, None, Some(self.params.clone()));
+        Ok(())
+    }
+
+    fn on_time_event(&mut self, _event: &TimeEvent) -> anyhow::Result<()> {
+        self.bars_at_timer.set(Some(self.received.borrow().len()));
         Ok(())
     }
 
@@ -1017,13 +1037,17 @@ impl DataActor for ContinuousFutureSubscriber {
     }
 }
 
-#[rstest]
-fn test_replay_continuous_future_rolls_before_data_after_transition(
-    #[values(BarIntervalType::LeftOpen, BarIntervalType::RightOpen)] interval: BarIntervalType,
-) {
+const ES_ROLL_NS: u64 = 2_000_000_000;
+
+fn continuous_future_replay(
+    interval: BarIntervalType,
+    queued: bool,
+) -> (BacktestEngine, Params, [InstrumentId; 3]) {
     let config = BacktestEngineConfig {
         data_engine: Some(DataEngineConfig {
             time_bars_interval_type: interval,
+            time_bars_build_with_no_updates: false,
+            time_bars_timestamp_on_close: true,
             ..DataEngineConfig::default()
         }),
         ..BacktestEngineConfig::default()
@@ -1038,6 +1062,13 @@ fn test_replay_continuous_future_rolls_before_data_after_transition(
                 .account_type(AccountType::Margin)
                 .book_type(BookType::L1_MBP)
                 .starting_balances(vec![Money::from("1_000_000 USD")])
+                .use_message_queue(queued)
+                .latency_model(LatencyModelHandle::new(StaticLatencyModel::new(
+                    DurationNanos::default(),
+                    DurationNanos::new(u64::from(queued)),
+                    DurationNanos::default(),
+                    DurationNanos::default(),
+                )))
                 .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
                 .build()
                 .unwrap(),
@@ -1045,8 +1076,8 @@ fn test_replay_continuous_future_rolls_before_data_after_transition(
         .unwrap();
     let pre_id = InstrumentId::from("ESH24.GLBX");
     let post_id = InstrumentId::from("ESM24.GLBX");
-
-    for instrument_id in [pre_id, post_id] {
+    let order_instrument_id = InstrumentId::from("ESU24.GLBX");
+    for instrument_id in [pre_id, post_id, order_instrument_id] {
         let mut future = futures_contract_es(Some(0.into()), Some(10_000_000_000.into()));
         future.id = instrument_id;
         future.raw_symbol = instrument_id.symbol;
@@ -1055,12 +1086,10 @@ fn test_replay_continuous_future_rolls_before_data_after_transition(
             .unwrap();
     }
 
-    let transition_ns = 1_000_000_000;
-    let bar_type = BarType::from("ES.GLBX-1-TICK-LAST-INTERNAL");
     let params = serde_json::from_value(serde_json::json!({
         "continuous_future_adjustment_mode": "BACKWARD_SPREAD",
         "continuous_future_transitions": [{
-            "transition_time_ns": transition_ns,
+            "transition_time_ns": ES_ROLL_NS,
             "pre_instrument_id": pre_id.to_string(),
             "post_instrument_id": post_id.to_string(),
             "pre_price": "100.00",
@@ -1068,51 +1097,296 @@ fn test_replay_continuous_future_rolls_before_data_after_transition(
         }]
     }))
     .unwrap();
-    let received = Rc::default();
+    (engine, params, [pre_id, post_id, order_instrument_id])
+}
+
+#[rstest]
+fn test_continuous_future_startup_order(#[values(false, true)] empty_first_batch: bool) {
+    let (mut engine, params, [_, post_id, order_instrument_id]) =
+        continuous_future_replay(BarIntervalType::LeftOpen, false);
+    let received = Rc::new(RefCell::new(Vec::new()));
+    let bar_type = BarType::from("ES.GLBX-1-TICK-LAST-INTERNAL");
+    let transition_ns = ES_ROLL_NS;
     engine
         .add_actor(ContinuousFutureSubscriber {
             core: DataActorCore::new(DataActorConfig::default()),
             bar_type,
             params,
             received: Rc::clone(&received),
+            subscribe_on_quote: None,
+            timer_name: "after-roll".into(),
+            timer_ns: UnixNanos::from(transition_ns + 2),
+            bars_at_timer: Rc::default(),
         })
         .unwrap();
+
+    let mut strategy = BarSubscriberStrategy::new(
+        order_instrument_id,
+        BarType::from("ESU24.GLBX-1-TICK-BID-INTERNAL"),
+    );
+    strategy.startup_quantity = Some(Quantity::from(1));
+    engine.add_strategy(strategy).unwrap();
+
+    if empty_first_batch {
+        engine
+            .run(
+                Some(transition_ns.into()),
+                Some(transition_ns.into()),
+                None,
+                true,
+            )
+            .unwrap();
+        engine.clear_data();
+    }
     engine
         .add_data(
             vec![
-                trade(pre_id, "100.00", "1", transition_ns),
-                trade(post_id, "200.00", "1", transition_ns),
-                trade(pre_id, "101.00", "1", transition_ns + 1),
-                trade(post_id, "110.00", "1", transition_ns + 1),
+                quote_with_size(
+                    order_instrument_id,
+                    "1000.00",
+                    "1001.00",
+                    "1",
+                    transition_ns + 1,
+                ),
+                trade(post_id, "110.00", "1", transition_ns + 2),
             ],
             None,
             true,
             true,
         )
         .unwrap();
+    let start = (!empty_first_batch).then_some(transition_ns.into());
+    engine.run(start, None, None, false).unwrap();
+    let cache = engine.kernel().cache.borrow();
+    let orders = cache.orders(None, Some(&order_instrument_id), None, None, None);
+    assert_eq!(orders.len(), 1);
+    assert_eq!(orders[0].status(), OrderStatus::Filled);
+    assert_eq!(orders[0].avg_px(), Some(dec!(1001)));
+    assert_eq!(orders[0].filled_qty(), Quantity::from(1));
+    let bars = received.borrow();
+    assert_eq!(bars.len(), 1);
+    assert_eq!(bars[0].close, Price::from("110.00"));
+    assert_eq!(bars[0].ts_init, UnixNanos::from(transition_ns + 2));
+}
 
-    engine.run(None, None, None, false).unwrap();
+#[rstest]
+#[case::start_at_roll(false, false, None, None)]
+#[case::existing_subscription(false, false, None, Some(("1001.00", 0)))]
+#[case::subscribe_at_roll(true, false, None, Some(("2001.00", 1)))]
+#[case::same_named_actor_timer(true, false, Some("actor"), Some(("1001.00", 0)))]
+#[case::kernel_timer(true, false, Some("kernel"), Some(("1001.00", 0)))]
+#[case::rearm_kernel_timer(true, false, Some("rearm"), Some(("1001.00", 0)))]
+#[case::time_bar_close(false, true, None, None)]
+fn test_replay_continuous_future_rolls_before_data_after_transition(
+    #[case] subscribe_on_quote: bool,
+    #[case] time_bar: bool,
+    #[case] timer_at_roll: Option<&str>,
+    #[case] expected_fill: Option<(&str, u64)>,
+    #[values(BarIntervalType::LeftOpen, BarIntervalType::RightOpen)] interval: BarIntervalType,
+) {
+    let (mut engine, params, [pre_id, post_id, order_instrument_id]) =
+        continuous_future_replay(interval, true);
+    let transition_ns = ES_ROLL_NS;
+    let bar_type = if time_bar {
+        BarType::from("ES.GLBX-1-SECOND-LAST-INTERNAL")
+    } else {
+        BarType::from("ES.GLBX-1-TICK-LAST-INTERNAL")
+    };
+    let kernel_alerts = Rc::new(RefCell::new(Vec::new()));
+    let rearm = timer_at_roll == Some("rearm");
+    let occupied = subscribe_on_quote && timer_at_roll.is_none();
+    let start_name = format!("continuous-future-start:{bar_type}:0");
 
-    let bar = |price: &str, ts: u64| {
-        let price = Price::from(price);
+    if occupied || rearm {
+        let fired = Rc::clone(&kernel_alerts);
+        let clock = Rc::downgrade(&engine.kernel().clock);
+        let callback = TimeEventCallback::RustLocal(Rc::new(move |event| {
+            fired.borrow_mut().push(event.ts_event);
+            if event.ts_event == UnixNanos::from(transition_ns) {
+                clock
+                    .upgrade()
+                    .unwrap()
+                    .borrow_mut()
+                    .set_time_alert_ns(
+                        event.name.as_str(),
+                        UnixNanos::from(transition_ns + 1),
+                        None,
+                        None,
+                    )
+                    .unwrap();
+            }
+        }));
+        let deadline = if rearm {
+            transition_ns
+        } else {
+            transition_ns + 1
+        };
+        engine
+            .kernel()
+            .clock
+            .borrow_mut()
+            .set_time_alert_ns(&start_name, UnixNanos::from(deadline), Some(callback), None)
+            .unwrap();
+    }
+
+    if timer_at_roll == Some("kernel") {
+        engine
+            .kernel()
+            .clock
+            .borrow_mut()
+            .set_time_alert_ns(
+                "continuous-future-start:probe",
+                UnixNanos::from(transition_ns),
+                Some(TimeEventCallback::RustLocal(Rc::new(|_| {}))),
+                None,
+            )
+            .unwrap();
+    }
+
+    let actor_timer_at_roll = timer_at_roll == Some("actor");
+    let (timer_name, timer_ns) = if actor_timer_at_roll {
+        (start_name, transition_ns)
+    } else {
+        (
+            format!("continuous-future-roll:{bar_type}:0"),
+            transition_ns + 1,
+        )
+    };
+    let received = Rc::default();
+    let bars_at_timer = Rc::default();
+    engine
+        .add_actor(ContinuousFutureSubscriber {
+            core: DataActorCore::new(DataActorConfig::default()),
+            bar_type,
+            params,
+            received: Rc::clone(&received),
+            subscribe_on_quote: subscribe_on_quote.then_some(pre_id),
+            timer_name,
+            timer_ns: UnixNanos::from(timer_ns),
+            bars_at_timer: Rc::clone(&bars_at_timer),
+        })
+        .unwrap();
+    let mut data = Vec::new();
+    if subscribe_on_quote {
+        data.push(quote_with_size(
+            pre_id,
+            "99.00",
+            "100.00",
+            "1",
+            transition_ns,
+        ));
+    }
+
+    if time_bar {
+        data.push(trade(pre_id, "98.00", "2", transition_ns - 1));
+    }
+    data.extend([
+        trade(pre_id, "100.00", "1", transition_ns),
+        trade(post_id, "200.00", "1", transition_ns),
+        trade(pre_id, "101.00", "1", transition_ns + 1),
+        trade(post_id, "110.00", "1", transition_ns + 1),
+    ]);
+    engine.add_data(data, None, true, true).unwrap();
+
+    if expected_fill.is_some() {
+        // The order is due at the roll, when only the other contracts have data.
+        engine
+            .add_strategy(OpenOptionOnQuote::new(
+                order_instrument_id,
+                Quantity::from(1),
+            ))
+            .unwrap();
+        engine
+            .add_data(
+                vec![
+                    quote_with_size(
+                        order_instrument_id,
+                        "1000.00",
+                        "1001.00",
+                        "1",
+                        transition_ns - 1,
+                    ),
+                    quote_with_size(
+                        order_instrument_id,
+                        "2000.00",
+                        "2001.00",
+                        "1",
+                        transition_ns + 1,
+                    ),
+                ],
+                None,
+                true,
+                true,
+            )
+            .unwrap();
+    }
+
+    let next_close = transition_ns + 1_000_000_000;
+    engine
+        .run(None, time_bar.then_some(next_close.into()), None, false)
+        .unwrap();
+
+    if let Some((price, offset)) = expected_fill {
+        let cache = engine.kernel().cache();
+        let cache = cache.borrow();
+        let positions = cache.positions_open(None, Some(&order_instrument_id), None, None, None);
+        assert_eq!(positions.len(), 1);
+        assert_eq!(positions[0].events.len(), 1);
+        assert_eq!(positions[0].events[0].last_px, Price::from(price));
+        assert_eq!(
+            positions[0].events[0].ts_event,
+            UnixNanos::from(transition_ns + offset)
+        );
+    }
+
+    let expected_alerts = if rearm {
+        vec![
+            UnixNanos::from(transition_ns),
+            UnixNanos::from(transition_ns + 1),
+        ]
+    } else if occupied {
+        vec![UnixNanos::from(transition_ns + 1)]
+    } else {
+        vec![]
+    };
+    assert_eq!(*kernel_alerts.borrow(), expected_alerts);
+
+    let bar = |open: &str, close: &str, volume: &str, ts: u64| {
+        let open = Price::from(open);
+        let close = Price::from(close);
         Bar::new(
             bar_type,
-            price,
-            price,
-            price,
-            price,
-            Quantity::from("1"),
+            open,
+            close,
+            open,
+            close,
+            Quantity::from(volume),
             ts.into(),
             ts.into(),
         )
     };
-
+    let expected = match (time_bar, interval) {
+        (false, _) => [
+            bar("105.00", "105.00", "1", transition_ns),
+            bar("110.00", "110.00", "1", transition_ns + 1),
+        ],
+        (true, BarIntervalType::LeftOpen) => [
+            bar("103.00", "105.00", "3", transition_ns),
+            bar("110.00", "110.00", "1", next_close),
+        ],
+        (true, BarIntervalType::RightOpen) => [
+            bar("103.00", "103.00", "2", transition_ns),
+            bar("105.00", "110.00", "2", next_close),
+        ],
+    };
+    assert_eq!(*received.borrow(), expected);
     assert_eq!(
-        *received.borrow(),
-        [
-            bar("105.00", transition_ns),
-            bar("110.00", transition_ns + 1),
-        ]
+        bars_at_timer.get(),
+        Some(if time_bar || actor_timer_at_roll {
+            1
+        } else {
+            2
+        })
     );
 }
 

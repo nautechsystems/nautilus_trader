@@ -171,17 +171,18 @@ The pre contract owns data stamped at the transition time. A bar stamped at its 
 interval before that time, and `pre_price` and `post_price` are the contracts' prices at that time.
 
 The request path clips each segment to the requested time range and dispatches the segments in
-order. The subscription path uses the engine clock to select the active segment and schedules the
-next remaining transition one nanosecond after its time, so data stamped at the transition that has
-arrived by then reaches the pre contract. A backtest switches before it replays data stamped one
-nanosecond after the transition.
+order. A subscription uses the engine clock to select the active segment. In a backtest, the engine
+switches contracts after it processes all rows at the transition time and before it replays any
+later rows. In live trading, the engine schedules the switch one nanosecond after the transition.
+If the transition falls at the last representable timestamp, the pre contract stays active.
 
 A catalog applies the segment bounds to `ts_init`. A recorded live bar can close at the transition
 time and carry a later `ts_init`, which leaves it outside the pre contract's segment.
 
-A live feed can deliver data stamped at the transition after the switch. The engine then drops the
-pre contract's data and uses the post contract's. A transition time while the market is closed, for
-example over a weekend, avoids any data at the transition time.
+Live subscriptions use the active source when the engine processes each update. Until the roll
+callback runs, the engine uses the pre contract even if an update carries a later timestamp.
+After the switch, it drops late pre-contract data and uses the post contract even for updates
+stamped at the transition. Choose a time when the market is closed to avoid updates around the roll.
 
 ## Request flow
 

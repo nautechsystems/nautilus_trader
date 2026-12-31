@@ -2823,14 +2823,14 @@ fn test_continuous_future_subscription_gives_data_at_transition_to_pre_contract(
 }
 
 #[rstest]
-#[case::zero(0, 1)]
-#[case::positive(10, 11)]
-#[case::max(u64::MAX, u64::MAX)]
+#[case::zero(0, Some(1))]
+#[case::positive(10, Some(11))]
+#[case::max(u64::MAX, None)]
 fn test_continuous_future_subscription_rolls_after_transition(
     stub_msgbus: Rc<RefCell<MessageBus>>,
     client_id: ClientId,
     #[case] transition_ns: u64,
-    #[case] roll_ns: u64,
+    #[case] roll_ns: Option<u64>,
 ) {
     let _ = stub_msgbus;
     let cache = Rc::new(RefCell::new(Cache::default()));
@@ -2860,13 +2860,13 @@ fn test_continuous_future_subscription_rolls_after_transition(
 
     let events = clock
         .borrow_mut()
-        .advance_time(UnixNanos::from(roll_ns), true);
+        .advance_time(UnixNanos::from(roll_ns.unwrap_or(u64::MAX)), true);
     let handlers = clock.borrow().match_handlers(events);
     for handler in handlers {
         handler.callback.call(handler.event);
     }
 
-    assert_eq!(scheduled_ns, Some(UnixNanos::from(roll_ns)));
+    assert_eq!(scheduled_ns, roll_ns.map(UnixNanos::from));
     let sources: Vec<(bool, InstrumentId)> = recorder
         .borrow()
         .iter()
@@ -2880,10 +2880,11 @@ fn test_continuous_future_subscription_rolls_after_transition(
             other => panic!("unexpected child command {other:?}"),
         })
         .collect();
-    assert_eq!(
-        sources,
-        vec![(true, pre_id), (false, pre_id), (true, post_id)]
-    );
+    let mut expected = vec![(true, pre_id)];
+    if roll_ns.is_some() {
+        expected.extend([(false, pre_id), (true, post_id)]);
+    }
+    assert_eq!(sources, expected);
     assert!(clock.borrow().timer_names().is_empty());
 }
 
