@@ -779,16 +779,18 @@ pub trait Instrument: Any + Send {
 
     #[inline]
     fn next_bid_prices(&self, value: f64, n: usize) -> Vec<Price> {
+        if let Some(rule) = self.tick_scheme_rule() {
+            return next_scheme_prices(self, rule, OrderSide::Buy, value, n);
+        }
+
         let mut prices = Vec::with_capacity(n);
 
         for i in 0..n {
             let Ok(i) = i32::try_from(i) else { break };
-            match self.next_bid_price(value, i) {
-                Some(price) => prices.push(price),
-                // The price precision may not represent every tick in a scheme
-                None if self.tick_scheme_rule().is_some() => {}
-                None => break,
-            }
+            let Some(price) = self.next_bid_price(value, i) else {
+                break;
+            };
+            prices.push(price);
         }
 
         prices
@@ -796,20 +798,82 @@ pub trait Instrument: Any + Send {
 
     #[inline]
     fn next_ask_prices(&self, value: f64, n: usize) -> Vec<Price> {
+        if let Some(rule) = self.tick_scheme_rule() {
+            return next_scheme_prices(self, rule, OrderSide::Sell, value, n);
+        }
+
         let mut prices = Vec::with_capacity(n);
 
         for i in 0..n {
             let Ok(i) = i32::try_from(i) else { break };
-            match self.next_ask_price(value, i) {
-                Some(price) => prices.push(price),
-                // The price precision may not represent every tick in a scheme
-                None if self.tick_scheme_rule().is_some() => {}
-                None => break,
-            }
+            let Some(price) = self.next_ask_price(value, i) else {
+                break;
+            };
+            prices.push(price);
         }
 
         prices
     }
+}
+
+// Walks the ticks that the price precision can represent, so that one it cannot takes no place
+// among the `n`
+fn next_scheme_prices(
+    instrument: &(impl Instrument + ?Sized),
+    rule: &dyn TickSchemeRule,
+    side: OrderSide,
+    value: f64,
+    n: usize,
+) -> Vec<Price> {
+    let mut prices = Vec::with_capacity(n);
+
+    if value.is_nan() {
+        return prices;
+    }
+
+    // A value beyond the decimal range limits at the end of that range
+    let mut limit = Decimal::from_str(&value.to_string()).unwrap_or(if value < 0.0 {
+        Decimal::MIN
+    } else {
+        Decimal::MAX
+    });
+    let precision = instrument.price_precision();
+
+    for i in 0..n {
+        // A precision that can represent every tick needs no walk: the offset reaches each one
+        let walks = precision < FIXED_PRECISION;
+        let Ok(offset) = i32::try_from(if walks { 0 } else { i }) else {
+            break;
+        };
+        let Some(price) =
+            tick_scheme::next_representable_price(rule, side, limit, offset, precision)
+        else {
+            break;
+        };
+
+        if !is_outside_price_limits(instrument, price) {
+            prices.push(price);
+        }
+
+        if !walks {
+            continue;
+        }
+
+        // The next search starts one unit of the price precision past this tick
+        let units = price.raw() / PriceRaw::pow(10, u32::from(FIXED_PRECISION - precision));
+        let units = match side {
+            OrderSide::Buy => units - 1,
+            OrderSide::Sell => units + 1,
+        };
+        #[allow(clippy::useless_conversion, reason = "PriceRaw can be i64 or i128")]
+        let units = i128::from(units);
+        let Ok(next) = Decimal::try_from_i128_with_scale(units, u32::from(precision)) else {
+            break;
+        };
+        limit = next;
+    }
+
+    prices
 }
 
 #[inline(always)]
@@ -1605,17 +1669,58 @@ mod tests {
     }
 
     #[rstest]
-    fn next_price_lists_skip_unrepresentable_ticks(mut currency_pair_btcusdt: CurrencyPair) {
+    #[case::between_representable_ticks(2_000.25)]
+    #[case::next_to_unrepresentable_tick(2_000.75)]
+    fn next_price_lists_skip_unrepresentable_ticks(
+        mut currency_pair_btcusdt: CurrencyPair,
+        #[case] value: f64,
+    ) {
         currency_pair_btcusdt.price_precision = 0;
         currency_pair_btcusdt.price_increment = Price::from("1");
         currency_pair_btcusdt.tick_scheme = Some("TOPIX100".into());
+        let floor = value.floor();
 
         // Ticks are 0.5 apart here, so the precision cannot represent every other tick
-        let bids = currency_pair_btcusdt.next_bid_prices(2_000.25, 4);
-        let asks = currency_pair_btcusdt.next_ask_prices(2_000.25, 4);
+        let bids = currency_pair_btcusdt.next_bid_prices(value, 4);
+        let asks = currency_pair_btcusdt.next_ask_prices(value, 4);
 
-        assert_eq!(bids, [Price::from("2000"), Price::from("1999")]);
-        assert_eq!(asks, [Price::from("2001"), Price::from("2002")]);
+        let expected_bids = [0.0, 1.0, 2.0, 3.0].map(|i| Price::new(floor - i, 0));
+        let expected_asks = [1.0, 2.0, 3.0, 4.0].map(|i| Price::new(floor + i, 0));
+        assert_eq!(bids, expected_bids);
+        assert_eq!(asks, expected_asks);
+    }
+
+    // Above about 7.9e12, a `Decimal` cannot step by one unit of this precision
+    #[cfg(feature = "high-precision")]
+    #[rstest]
+    fn next_price_lists_at_high_magnitude_and_full_precision(
+        mut currency_pair_btcusdt: CurrencyPair,
+    ) {
+        currency_pair_btcusdt.price_precision = FIXED_PRECISION;
+        currency_pair_btcusdt.tick_scheme = Some("FIXED_PRECISION_0".into());
+        currency_pair_btcusdt.min_price = None;
+        currency_pair_btcusdt.max_price = None;
+
+        let bids = currency_pair_btcusdt.next_bid_prices(8_000_000_000_000.0, 3);
+        let asks = currency_pair_btcusdt.next_ask_prices(8_000_000_000_000.0, 3);
+
+        let expected_bids = ["8000000000000", "7999999999999", "7999999999998"].map(Price::from);
+        let expected_asks = ["8000000000000", "8000000000001", "8000000000002"].map(Price::from);
+        assert_eq!(bids, expected_bids);
+        assert_eq!(asks, expected_asks);
+    }
+
+    #[rstest]
+    fn next_price_lists_use_representable_ticks_of_finer_scheme(
+        mut currency_pair_btcusdt: CurrencyPair,
+    ) {
+        currency_pair_btcusdt.tick_scheme = Some("FIXED_PRECISION_3".into());
+
+        let bids = currency_pair_btcusdt.next_bid_prices(1.234, 2);
+        let asks = currency_pair_btcusdt.next_ask_prices(1.234, 2);
+
+        assert_eq!(bids, [Price::from("1.23"), Price::from("1.22")]);
+        assert_eq!(asks, [Price::from("1.24"), Price::from("1.25")]);
     }
 
     #[rstest]

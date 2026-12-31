@@ -33,8 +33,11 @@ A negative ratio reverses those execution sides.
 Net leg prices use exact fixed-point arithmetic, preserving precision when large opposing leg
 contributions cancel. The spread bid rounds down and the ask rounds up, including for negative
 spread prices. The data engine rounds on the spread instrument's registered tick scheme, or on its
-price increment when the instrument names no registered scheme. A negative price rounds on the
-scheme grid mirrored around zero. The engine suppresses a quote when the grid has no eligible tick.
+price increment when the instrument names no registered scheme, and follows an updated instrument.
+It uses the ticks that the spread price precision can represent. A scheme with negative ticks uses
+its own grid. Otherwise the grid is mirrored around zero, and rounding toward zero can cross it. The
+engine suppresses a quote when a side has no eligible tick, or when the bid or ask falls outside the
+instrument's `min_price` or `max_price`.
 
 A `SpreadQuoteAggregator` built without a rounder rounds at the spread price precision. A fixed tick
 rounder requires a tick representable at the spread price precision.
@@ -44,10 +47,10 @@ only when the cache holds them for every leg, so all cached Greeks must share on
 calculates percent vega weighted to a 30-day base for every leg, which needs each leg and its
 underlying in the cache with their prices.
 
-Vega-weighted prices round outward to the next eligible tick. A calculated price that differs from
-a price at the spread price precision only by floating-point error counts as that price. This applies
-only while a double resolves the price step with a wide margin. If the rounded vega bid and ask are
-equal, the aggregator keeps the bid at the locked price and moves the ask up one tick.
+Vega pricing applies a calculated width around the exact net midpoint of the legs, and rounds
+outward to the next eligible tick. Floating-point error in the width does not cost a tick while that
+error stays well below the price step. If the rounded vega bid and ask are equal, the aggregator
+keeps the bid at the locked price and moves the ask up one tick.
 
 A missing, zero, or non-finite vega on any leg, zero-width quotes on every leg, or a non-finite
 calculated price uses net leg pricing and starts the vega pricing timeout at the quote's `ts_event`.

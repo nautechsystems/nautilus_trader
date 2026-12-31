@@ -23,7 +23,8 @@ use super::{
     log_error_on_cache_insert, msgbus, parse_generic_spread_id_legs, switchboard,
 };
 use crate::aggregation::{
-    FixedTickSchemeRounder, GreeksVegaProvider, SpreadPriceRounder, TickSchemePriceRounder,
+    FixedTickSchemeRounder, GreeksVegaProvider, InstrumentPriceRounder, SpreadPriceRounder,
+    TickSchemePriceRounder,
 };
 
 impl DataEngine {
@@ -169,6 +170,26 @@ impl DataEngine {
         Ok(())
     }
 
+    // An active aggregator rounds on the latest instrument. One that yields no grid leaves the
+    // previous grid in place.
+    pub(super) fn update_spread_quote_instrument(&self, instrument: &InstrumentAny) {
+        let instrument_id = instrument.id();
+        let Some(state) = self.spread_quote_states.get(&instrument_id) else {
+            return;
+        };
+
+        match spread_price_rounder(instrument) {
+            Ok(rounder) => state.aggregator.borrow_mut().set_instrument_grid(
+                instrument.price_precision(),
+                instrument.size_precision(),
+                rounder,
+            ),
+            Err(e) => {
+                log::error!("Cannot update spread quote aggregator for {instrument_id}: {e}");
+            }
+        }
+    }
+
     pub(super) fn unsubscribe_spread_quotes(&mut self, cmd: &UnsubscribeQuotes) {
         let instrument_id = cmd
             .single_instrument_id()
@@ -230,17 +251,22 @@ fn spread_instrument_legs(instrument: &InstrumentAny) -> Option<Vec<(InstrumentI
 }
 
 fn spread_price_rounder(instrument: &InstrumentAny) -> anyhow::Result<Box<dyn SpreadPriceRounder>> {
-    if let Some(scheme) = instrument
+    let scheme = instrument
         .tick_scheme()
-        .and_then(|name| tick_scheme_rule_from_name(name.as_str()))
-    {
-        return Ok(Box::new(TickSchemePriceRounder::new(scheme)));
-    }
+        .and_then(|name| tick_scheme_rule_from_name(name.as_str()));
+    let grid: Box<dyn SpreadPriceRounder> = match scheme {
+        Some(scheme) => Box::new(TickSchemePriceRounder::new(scheme)),
+        None => Box::new(FixedTickSchemeRounder::new(
+            instrument.price_increment(),
+            instrument.price_precision(),
+        )?),
+    };
 
-    Ok(Box::new(FixedTickSchemeRounder::new(
-        instrument.price_increment(),
-        instrument.price_precision(),
-    )?))
+    Ok(Box::new(InstrumentPriceRounder {
+        grid,
+        min_price: instrument.min_price(),
+        max_price: instrument.max_price(),
+    }))
 }
 
 #[derive(Debug)]

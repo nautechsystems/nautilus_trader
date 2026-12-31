@@ -585,6 +585,102 @@ fn test_spread_quote_vega_on_grid(
     assert_eq!(*handler.lock(), vec![expected]);
 }
 
+// The legs differ by one unit that a double at their price cannot hold, and equal vegas lock the
+// vega prices at the spread midpoint
+#[rstest]
+#[case::above_zero(
+    9,
+    "0.000000001",
+    ("1000000000.000000001", "1000000002.000000001"),
+    ("1000000000.000000000", "1000000002.000000000"),
+    ("0.000000001", "0.000000002")
+)]
+#[case::below_zero(
+    9,
+    "0.000000001",
+    ("1000000000.000000000", "1000000002.000000000"),
+    ("1000000000.000000001", "1000000002.000000001"),
+    ("-0.000000001", "0.000000000")
+)]
+#[cfg_attr(
+    feature = "high-precision",
+    case::fine_grid(
+        16,
+        "0.0000000000000001",
+        ("100.000000000000001", "102.000000000000001"),
+        ("100.000000000000000", "102.000000000000000"),
+        ("0.0000000000000010", "0.0000000000000011")
+    )
+)]
+#[cfg_attr(
+    feature = "high-precision",
+    case::leg_grid(
+        15,
+        "0.000000000000001",
+        ("100.000000000000001", "102.000000000000001"),
+        ("100.000000000000000", "102.000000000000000"),
+        ("0.000000000000001", "0.000000000000002")
+    )
+)]
+fn test_spread_quote_vega_preserves_cancelling_midpoint(
+    #[case] precision: u8,
+    #[case] tick: &str,
+    #[case] long: (&str, &str),
+    #[case] short: (&str, &str),
+    #[case] expected: (&str, &str),
+    #[values(false, true)] use_rounder: bool,
+) {
+    let leg1 = InstrumentId::from("CALL.XNAS");
+    let leg2 = InstrumentId::from("PUT.XNAS");
+    let spread_id = InstrumentId::from("SPREAD.XNAS");
+    let (handler, record) = recording_handler();
+    let mut provider = MapVegaProvider::new();
+    provider.insert(leg1, 0.5);
+    provider.insert(leg2, 0.5);
+
+    let rounder = use_rounder.then(|| {
+        Box::new(FixedTickSchemeRounder::new(Price::from(tick), precision).unwrap())
+            as Box<dyn SpreadPriceRounder>
+    });
+
+    let mut agg = SpreadQuoteAggregator::new(
+        spread_id,
+        &[(leg1, 1), (leg2, -1)],
+        false,
+        precision,
+        0,
+        Box::new(record),
+        Rc::new(RefCell::new(VirtualClock::new())),
+        false,
+        None,
+        0,
+        false,
+        60,
+        Some(Box::new(provider)),
+        rounder,
+    );
+
+    let ts = UnixNanos::from(1);
+    let size = Quantity::from(100);
+
+    for (leg, (bid, ask)) in [(leg1, long), (leg2, short)] {
+        let bid = Price::from(bid);
+        let ask = Price::from(ask);
+        agg.handle_quote_tick(QuoteTick::new(leg, bid, ask, size, size, ts, ts));
+    }
+
+    let expected = QuoteTick::new(
+        spread_id,
+        Price::from(expected.0),
+        Price::from(expected.1),
+        size,
+        size,
+        ts,
+        ts,
+    );
+    assert_eq!(*handler.lock(), vec![expected]);
+}
+
 #[rstest]
 #[case::noisy_bid(
     2, "0.01", [("2.01", "2.05"), ("1.04", "1.06")], (0.30, 0.15), ("0.97", "0.99")

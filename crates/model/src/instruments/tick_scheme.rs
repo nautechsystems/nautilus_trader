@@ -202,6 +202,9 @@ pub const FIXED_PRECISION_TICK_SCHEME_PREFIX: &str = "FIXED_PRECISION_";
 pub const SIGNIFICANT_FIGURES_TICK_SCHEME_NAME: &str = "SIGNIFICANT_FIGURES_5";
 pub const SIGNIFICANT_FIGURES_TICK_SCHEME_DIGITS: u32 = 5;
 
+// Bounds the search for a tick that a price precision can represent, which some grids never have
+const REPRESENTABLE_TICK_SEARCH_MAX: usize = 100_000;
+
 static SIGNIFICANT_FIGURES_TICK_SCHEME: TickScheme = TickScheme::SignificantFigures;
 
 const BETFAIR_PRICE_TIERS: [(f64, f64, f64); 10] = [
@@ -902,6 +905,44 @@ pub fn check_tick_scheme<T: AsRef<str> + Copy>(tick_scheme: Option<T>) -> Correc
     }
 
     Ok(())
+}
+
+/// Returns the first tick that `precision` can represent, searching away from the market from
+/// the `n`th tick for a buy or sell limit of `value`.
+///
+/// Returns `None` if the grid ends first, or if the search exceeds its bound.
+#[must_use]
+pub fn next_representable_price(
+    rule: &dyn TickSchemeRule,
+    side: OrderSide,
+    value: Decimal,
+    n: i32,
+    precision: u8,
+) -> Option<Price> {
+    // Such a precision can represent every tick
+    if precision >= FIXED_PRECISION {
+        return rule.next_price_from_decimal(side, value, n, precision);
+    }
+
+    let unit = PriceRaw::pow(10, u32::from(FIXED_PRECISION - precision));
+    let (mut value, mut n) = (value, n);
+
+    for _ in 0..REPRESENTABLE_TICK_SEARCH_MAX {
+        let tick = rule.next_price_from_decimal(side, value, n, FIXED_PRECISION)?;
+
+        if tick.raw() % unit == 0 {
+            return price_from_raw_checked(tick.raw(), precision);
+        }
+
+        // No tick lies between this one and the next value that `precision` can represent
+        let units = tick.raw().div_euclid(unit) + PriceRaw::from(side == OrderSide::Sell);
+        #[allow(clippy::useless_conversion, reason = "PriceRaw can be i64 or i128")]
+        let units = i128::from(units);
+        value = Decimal::try_from_i128_with_scale(units, u32::from(precision)).ok()?;
+        n = 0;
+    }
+
+    None
 }
 
 /// Converts an f64 value to a `PriceRaw` fixed-point integer.
@@ -1650,6 +1691,40 @@ mod tests {
             scheme.next_bid_price(1_000_000.26, 0, 2),
             Some(Price::from("1000000.25"))
         );
+    }
+
+    #[rstest]
+    #[case::finer_grid("0.001", 2, OrderSide::Buy, "1.239", Some("1.23"))]
+    #[case::finer_grid_ask("0.001", 2, OrderSide::Sell, "1.231", Some("1.24"))]
+    #[case::sparse_grid_bid("0.3", 0, OrderSide::Buy, "2.9", Some("0"))]
+    #[case::sparse_grid_ask("0.3", 0, OrderSide::Sell, "1", Some("3"))]
+    fn representable_price_skips_ticks_finer_than_precision(
+        #[case] tick: &str,
+        #[case] precision: u8,
+        #[case] side: OrderSide,
+        #[case] value: &str,
+        #[case] expected: Option<&str>,
+    ) {
+        let scheme = FixedTickScheme::new(Price::from(tick)).unwrap();
+        let value = Decimal::from_str(value).unwrap();
+
+        let price = next_representable_price(&scheme, side, value, 0, precision);
+
+        assert_eq!(
+            price.map(|price| (price, price.precision)),
+            expected.map(|price| (Price::from(price), precision))
+        );
+    }
+
+    #[rstest]
+    #[case::bid(OrderSide::Buy)]
+    #[case::ask(OrderSide::Sell)]
+    fn representable_price_ends_with_the_grid(#[case] side: OrderSide) {
+        let ticks = vec![Price::from("0.5"), Price::from("1.5"), Price::from("2.5")];
+        let scheme = TieredTickScheme::from_ticks(ticks, 1).unwrap();
+        let value = Decimal::new(15, 1);
+
+        assert_eq!(next_representable_price(&scheme, side, value, 0, 0), None);
     }
 
     #[rstest]
