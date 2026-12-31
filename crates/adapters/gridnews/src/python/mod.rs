@@ -22,9 +22,10 @@ mod news;
 use nautilus_common::factories::{ClientConfig, DataClientFactory};
 use nautilus_core::python::{to_pyruntime_err, to_pyvalue_err};
 use nautilus_model::data::{
-    CustomDataTrait, ensure_custom_data_json_registered, ensure_py_extractor_registered,
-    ensure_rust_extractor_registered, get_rust_extractor,
+    CustomDataTrait, ensure_py_extractor_registered, ensure_rust_extractor_registered,
+    get_rust_extractor,
 };
+use nautilus_serialization::ensure_custom_data_registered;
 use nautilus_system::get_global_pyo3_registry;
 use pyo3::prelude::*;
 
@@ -42,7 +43,7 @@ use crate::{
 ///
 /// Returns an error if registering any custom data codec or extractor fails.
 pub fn register_custom_data() -> PyResult<()> {
-    ensure_custom_data_json_registered::<GridNewsEvent>().map_err(to_pyruntime_err)?;
+    ensure_custom_data_registered::<GridNewsEvent>();
     ensure_rust_extractor_registered::<GridNewsEvent>().map_err(to_pyruntime_err)?;
     let type_name = GridNewsEvent::type_name_static();
     if let Some(extractor) = get_rust_extractor(type_name) {

@@ -15,6 +15,9 @@ Released on TBD (UTC).
 - Added optional `max_quote_age_ns` for aggregated spread leg quotes (#6004), thanks @faysou
 - Added support for Binance Global Spot order book snapshots up to 7,500 levels per side
 - Added FinFeed WebSocket streaming for live Polymarket and Kalshi quotes and trades
+- Added Parquet catalog support and Python constructors for `GridNewsEvent` and `GridNewsSource`
+- Added `GridNewsEvent.withheld` to mark historical items that GridNews withholds from its stream
+- Added value equality, hashing, and `repr` for Python `GridNewsEvent` and `GridNewsSource`
 
 ### Breaking Changes
 
@@ -34,6 +37,7 @@ Released on TBD (UTC).
 - Changed Python `ExecutionMassStatus.to_dict()` to encode nested `avg_px` values as strings when set
 - Changed Python `@customdataclass` `to_dict()` to encode set `Decimal` fields as `str`; parse `str` with `Decimal`
 - Changed exhaustive `FinFeedDataClientConfig` literals to require `ws` (use `..Default::default()`)
+- Changed exhaustive `GridNewsEvent` literals to require `withheld`
 
 ### Security
 
