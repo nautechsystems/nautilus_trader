@@ -2220,6 +2220,14 @@ impl ExecutionClient for BybitExecutionClient {
             return Ok(());
         }
 
+        if let Some((_, denied)) =
+            find_reduce_only_denial(std::slice::from_ref(&order), product_type)
+        {
+            self.emitter
+                .emit_order_denied(&order, &denied.to_string(), Some(command_id));
+            return Ok(());
+        }
+
         log::debug!("OrderSubmitted client_order_id={}", order.client_order_id());
         self.emitter.emit_order_submitted(&order, Some(command_id));
 
@@ -2439,7 +2447,7 @@ impl ExecutionClient for BybitExecutionClient {
         {
             let cache = self.core.cache();
             let order_list_id = cmd.order_list.id;
-            let list_denied = OrderDeniedReason::OrderListDenied { order_list_id };
+            let list_denied = || OrderDeniedReason::OrderListDenied { order_list_id };
             // (offending leg, reason for the offending leg, reason for the remaining legs). A
             // single offending leg carries its specific reason and the rest render
             // `ORDER_LIST_DENIED`; a list-level failure renders the same reason for every leg.
@@ -2458,13 +2466,13 @@ impl ExecutionClient for BybitExecutionClient {
                         OrderDeniedReason::ValidationFailed {
                             detail: format!("cannot submit closed order {cid}"),
                         },
-                        list_denied,
+                        list_denied(),
                     ));
                     break;
                 }
 
                 if let Err(reason) = validate_order(&order, product_type) {
-                    denial = Some((*cid, reason, list_denied));
+                    denial = Some((*cid, reason, list_denied()));
                     break;
                 }
 
@@ -2473,7 +2481,7 @@ impl ExecutionClient for BybitExecutionClient {
                         .and_then(|()| self.validate_submit_params(&order, product_type, &tp_sl));
 
                 if let Err(reason) = validation {
-                    denial = Some((*cid, reason, list_denied));
+                    denial = Some((*cid, reason, list_denied()));
                     break;
                 }
 
@@ -2481,6 +2489,11 @@ impl ExecutionClient for BybitExecutionClient {
             }
 
             // Deny the entire list if any leg fails validation
+            let denial = denial.or_else(|| {
+                find_reduce_only_denial(&valid_orders, product_type)
+                    .map(|(offender, reason)| (offender, reason, list_denied()))
+            });
+
             if let Some((offender, offender_reason, rest_reason)) = denial {
                 let offender_reason = offender_reason.to_string();
                 let rest_reason = rest_reason.to_string();
@@ -3393,6 +3406,21 @@ fn validate_order(
     }
 
     Ok(())
+}
+
+fn find_reduce_only_denial(
+    orders: &[OrderAny],
+    product_type: BybitProductType,
+) -> Option<(ClientOrderId, OrderDeniedReason)> {
+    if !product_type.is_spot() {
+        return None;
+    }
+
+    let offender = orders.iter().find(|order| order.is_reduce_only())?;
+    Some((
+        offender.client_order_id(),
+        OrderDeniedReason::UnsupportedReduceOnly,
+    ))
 }
 
 fn validate_option_batch_instrument(
@@ -4498,10 +4526,16 @@ mod tests {
         common::{
             consts::{BYBIT_CLIENT_ID, BYBIT_VENUE},
             enums::{BybitMarketUnit, BybitOrderType, BybitTimeInForce},
-            parse::{parse_linear_instrument, parse_option_instrument, parse_spot_instrument},
+            parse::{
+                parse_inverse_instrument, parse_linear_instrument, parse_option_instrument,
+                parse_spot_instrument,
+            },
             testing::{eth_option_definition, load_test_json},
         },
-        http::models::{BybitInstrumentLinearResponse, BybitInstrumentSpotResponse},
+        http::models::{
+            BybitInstrumentInverseResponse, BybitInstrumentLinearResponse,
+            BybitInstrumentSpotResponse,
+        },
         websocket::messages::{BybitWsAccountExecutionMsg, BybitWsAccountOrderMsg, BybitWsMessage},
     };
 
@@ -5573,17 +5607,426 @@ mod tests {
     }
 
     #[rstest]
-    #[case(OrderType::Limit, false)]
-    #[case(OrderType::Limit, true)]
-    #[case(OrderType::Market, false)]
-    #[case(OrderType::StopLimit, false)]
-    #[case(OrderType::StopMarket, false)]
-    #[case(OrderType::LimitIfTouched, false)]
-    #[case(OrderType::MarketIfTouched, false)]
+    #[case::spot_plain(BybitProductType::Spot, false, false)]
+    #[case::spot_reduce_only(BybitProductType::Spot, true, false)]
+    #[case::spot_margin_reduce_only(BybitProductType::Spot, true, true)]
+    #[case::linear_reduce_only(BybitProductType::Linear, true, false)]
+    #[case::inverse_reduce_only(BybitProductType::Inverse, true, false)]
+    #[case::option_reduce_only(BybitProductType::Option, true, false)]
+    #[tokio::test]
+    async fn test_submit_order_reduce_only_by_product(
+        #[case] product_type: BybitProductType,
+        #[case] reduce_only: bool,
+        #[case] leverage: bool,
+        #[values(BybitEnvironment::Demo, BybitEnvironment::Testnet)] environment: BybitEnvironment,
+        #[values(false, true)] list: bool,
+    ) {
+        assert_reduce_only_submission(environment, product_type, reduce_only, leverage, list, None)
+            .await;
+    }
+
+    #[rstest]
+    #[case::spot(BybitProductType::Spot, "ETHUSDT-LINEAR.BYBIT")]
+    #[case::linear(BybitProductType::Linear, "BTCUSDT-SPOT.BYBIT")]
+    #[tokio::test]
+    async fn test_submit_order_list_reduce_only_uses_selected_product(
+        #[case] product_type: BybitProductType,
+        #[case] leg_instrument_id: &str,
+        #[values(BybitEnvironment::Demo, BybitEnvironment::Testnet)] environment: BybitEnvironment,
+    ) {
+        let leg_instrument_id = InstrumentId::from(leg_instrument_id);
+        assert_reduce_only_submission(
+            environment,
+            product_type,
+            true,
+            false,
+            true,
+            Some(leg_instrument_id),
+        )
+        .await;
+    }
+
+    async fn assert_reduce_only_submission(
+        environment: BybitEnvironment,
+        product_type: BybitProductType,
+        reduce_only: bool,
+        leverage: bool,
+        list: bool,
+        leg_instrument_id: Option<InstrumentId>,
+    ) {
+        use serde_json::{Value, json};
+
+        let (tx, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let router = submit_order_routes(tx);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let config = BybitExecutionClientConfig {
+            api_key: Some("test_key".into()),
+            api_secret: Some("test_secret".into()),
+            environment,
+            base_url_http: Some(format!("http://{addr}")),
+            base_url_ws_trade: Some(format!("ws://{addr}/v5/trade")),
+            max_retries: 0,
+            ..Default::default()
+        };
+
+        let (mut client, cache) = test_execution_client_with_config(config);
+        let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+        client.emitter.set_sender(tx);
+
+        if environment == BybitEnvironment::Testnet {
+            let epoch = client.ws_trade.connect_with_epoch().await.unwrap();
+            client
+                .ws_trade
+                .require_authenticated_on(&epoch)
+                .await
+                .unwrap();
+        }
+
+        let ts = UnixNanos::default();
+        let (instrument_id, price) = cache_submit_order_instrument(&client, product_type, ts);
+
+        let list_id = OrderListId::from("OL-REDUCE-ONLY");
+        let command_id = UUID4::new();
+        let mut orders = Vec::new();
+
+        let legs = [
+            ("leg-control", instrument_id),
+            ("leg-test", leg_instrument_id.unwrap_or(instrument_id)),
+        ];
+
+        for (cid, leg_instrument_id) in legs.into_iter().skip(usize::from(!list)) {
+            let client_order_id = ClientOrderId::from(cid);
+            let order = OrderTestBuilder::new(OrderType::Limit)
+                .trader_id(client.core.trader_id)
+                .instrument_id(leg_instrument_id)
+                .client_order_id(client_order_id)
+                .side(OrderSide::Sell)
+                .quantity(Quantity::from("1"))
+                .price(price)
+                .reduce_only(cid == "leg-test" && reduce_only)
+                .build();
+            cache
+                .borrow_mut()
+                .add_order(order.clone(), None, None, false)
+                .unwrap();
+            orders.push(order);
+        }
+
+        let params =
+            leverage.then(|| Params::new([("is_leverage".to_string(), json!(true))].into()));
+        let order = orders.last().unwrap();
+        let trader_id = order.trader_id();
+        let strategy_id = order.strategy_id();
+        let client_order_ids: Vec<_> = orders.iter().map(Order::client_order_id).collect();
+
+        if list {
+            let order_list = OrderList::new(
+                list_id,
+                instrument_id,
+                strategy_id,
+                client_order_ids.clone(),
+                ts,
+            );
+
+            let inits = orders
+                .iter()
+                .map(|order| order.init_event().clone())
+                .collect();
+
+            let command = SubmitOrderList::new(
+                trader_id,
+                Some(*BYBIT_CLIENT_ID),
+                strategy_id,
+                order_list,
+                inits,
+                None,
+                None,
+                params,
+                command_id,
+                ts,
+                None,
+                None,
+            );
+
+            client.submit_order_list(command).unwrap();
+        } else {
+            let mut command = SubmitOrder::from_order(
+                order,
+                trader_id,
+                Some(*BYBIT_CLIENT_ID),
+                None,
+                command_id,
+                ts,
+            );
+            command.params = params;
+            client.submit_order(command).unwrap();
+        }
+
+        if product_type.is_spot() && reduce_only {
+            assert_submit_order_denials(&mut events, &orders, list_id, command_id);
+            assert!(client.pending_tasks.is_empty());
+            assert!(client.dispatch_state.order_identities.is_empty());
+            assert!(client.dispatch_state.pending_requests.is_empty());
+            assert_eq!(
+                requests.try_recv().unwrap_err(),
+                tokio::sync::mpsc::error::TryRecvError::Empty
+            );
+        } else {
+            for cid in &client_order_ids {
+                assert_next_submitted(&mut events, *cid);
+            }
+
+            let bodies =
+                receive_submit_order_requests(&mut requests, environment, product_type, list).await;
+            assert_eq!(bodies.len(), client_order_ids.len());
+
+            for (body, cid) in bodies.iter().zip(client_order_ids) {
+                assert_eq!(body["orderLinkId"], cid.as_str());
+                assert_eq!(
+                    body["symbol"],
+                    extract_raw_symbol(instrument_id.symbol.as_str())
+                );
+                assert_eq!(
+                    body.get("reduceOnly"),
+                    (cid.as_str() == "leg-test" && reduce_only).then_some(&Value::Bool(true))
+                );
+            }
+        }
+
+        wait_for_spawned_tasks(&client).await;
+
+        if environment == BybitEnvironment::Testnet {
+            client.ws_trade.close().await.unwrap();
+        }
+
+        server.abort();
+    }
+
+    fn assert_submit_order_denials(
+        events: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+        orders: &[OrderAny],
+        list_id: OrderListId,
+        command_id: UUID4,
+    ) {
+        for order in orders {
+            let cid = order.client_order_id();
+            let reason = if cid.as_str() == "leg-test" {
+                "UNSUPPORTED_REDUCE_ONLY".to_string()
+            } else {
+                format!("ORDER_LIST_DENIED: {list_id}")
+            };
+
+            assert_next_order_denied(events, order, &reason, command_id);
+        }
+
+        assert_eq!(
+            events.try_recv().unwrap_err(),
+            tokio::sync::mpsc::error::TryRecvError::Empty
+        );
+    }
+
+    fn assert_next_order_denied(
+        events: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+        order: &OrderAny,
+        reason: &str,
+        command_id: UUID4,
+    ) {
+        let event = events.try_recv().unwrap();
+
+        let ExecutionEvent::Order(OrderEventAny::Denied(event)) = event else {
+            panic!("expected OrderDenied before submission, was {event:?}");
+        };
+
+        assert_eq!(event.client_order_id, order.client_order_id());
+        assert_eq!(event.trader_id, order.trader_id());
+        assert_eq!(event.strategy_id, order.strategy_id());
+        assert_eq!(event.instrument_id, order.instrument_id());
+        assert_eq!(event.causation_id, Some(command_id));
+        assert_eq!(event.reason.as_str(), reason);
+    }
+
+    fn submit_order_routes(tx: tokio::sync::mpsc::UnboundedSender<serde_json::Value>) -> Router {
+        use serde_json::{Value, json};
+
+        let http_tx = tx.clone();
+        Router::new()
+            .route(
+                "/v5/order/create",
+                post(move |Json(order): Json<Value>| async move {
+                    http_tx.send(order).unwrap();
+                    Json(json!({"retCode": 10001, "retMsg": "fixture rejection", "result": {}}))
+                }),
+            )
+            .route(
+                "/v5/trade",
+                get(move |ws: WebSocketUpgrade| async move {
+                    ws.on_upgrade(move |mut socket| async move {
+                        while let Some(Ok(Message::Text(text))) = socket.recv().await {
+                            let frame: Value = serde_json::from_str(&text).unwrap();
+                            match frame["op"].as_str() {
+                                Some("auth") => socket
+                                    .send(Message::Text(load_test_json(AUTH_ACCEPTED).into()))
+                                    .await
+                                    .unwrap(),
+                                Some("order.create" | "order.create-batch") => {
+                                    tx.send(frame).unwrap();
+                                }
+                                _ => {}
+                            }
+                        }
+                    })
+                }),
+            )
+    }
+
+    fn cache_submit_order_instrument(
+        client: &BybitExecutionClient,
+        product_type: BybitProductType,
+        ts: UnixNanos,
+    ) -> (InstrumentId, Price) {
+        match product_type {
+            BybitProductType::Spot => (cache_spot_instrument(client), Price::from("49000.2")),
+            BybitProductType::Linear => {
+                let mut instrument = crypto_perpetual_ethusdt();
+                instrument.id = InstrumentId::from("ETHUSDT-LINEAR.BYBIT");
+                let id = instrument.id;
+                client.http_client.cache_instrument(instrument.into());
+                (id, Price::from("3600.1"))
+            }
+            BybitProductType::Inverse => {
+                let response: BybitInstrumentInverseResponse =
+                    serde_json::from_str(&load_test_json("http_get_instruments_inverse.json"))
+                        .unwrap();
+                let instrument =
+                    parse_inverse_instrument(&response.result.list[0], ts, ts).unwrap();
+                let id = instrument.id();
+                client.http_client.cache_instrument(instrument);
+                (id, Price::from("49000.2"))
+            }
+            BybitProductType::Option => {
+                let instrument = parse_option_instrument(&eth_option_definition(), ts, ts).unwrap();
+                let id = instrument.id();
+                client.http_client.cache_instrument(instrument);
+                (id, Price::from("4.8"))
+            }
+        }
+    }
+
+    async fn receive_submit_order_requests(
+        requests: &mut tokio::sync::mpsc::UnboundedReceiver<serde_json::Value>,
+        environment: BybitEnvironment,
+        product_type: BybitProductType,
+        list: bool,
+    ) -> Vec<serde_json::Value> {
+        let receive = async {
+            let first = requests.recv().await.unwrap();
+
+            if environment == BybitEnvironment::Demo {
+                let mut bodies = vec![first];
+                if list {
+                    bodies.push(requests.recv().await.unwrap());
+                }
+
+                for body in &bodies {
+                    assert_eq!(body["category"], product_type.as_str());
+                }
+
+                bodies
+            } else if list {
+                assert_eq!(first["op"], "order.create-batch");
+                assert_eq!(first["args"][0]["category"], product_type.as_str());
+                first["args"][0]["request"].as_array().unwrap().clone()
+            } else {
+                assert_eq!(first["op"], "order.create");
+                let arg = &first["args"][0];
+                assert_eq!(arg["category"], product_type.as_str());
+                vec![arg.clone()]
+            }
+        };
+
+        tokio::time::timeout(Duration::from_secs(15), receive)
+            .await
+            .unwrap()
+    }
+
+    #[rstest]
+    #[case::missing_take_profit(
+        &[("tp_trigger_price", "51000")],
+        "VALIDATION_FAILED: TP override fields require 'take_profit' to be set"
+    )]
+    #[case::unsupported_bbo(
+        &[("bbo_side_type", "Queue"), ("bbo_level", "1")],
+        "VALIDATION_FAILED: `bbo_side_type` and `bbo_level` are only supported for Bybit linear and inverse products"
+    )]
+    #[case::unsupported_demo_trigger(
+        &[("take_profit", "51000"), ("tp_trigger_price", "50999")],
+        "UNSUPPORTED_TP_SL: TP/SL trigger prices are not supported in demo mode"
+    )]
+    #[tokio::test]
+    async fn test_submit_order_reduce_only_preserves_parameter_denial(
+        #[case] fields: &[(&str, &str)],
+        #[case] reason: &str,
+    ) {
+        let (mut client, cache) = test_execution_client();
+        let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+        client.emitter.set_sender(tx);
+        client.config.environment = BybitEnvironment::Demo;
+        let instrument_id = InstrumentId::from("BTCUSDT-SPOT.BYBIT");
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .trader_id(client.core.trader_id)
+            .instrument_id(instrument_id)
+            .side(OrderSide::Buy)
+            .price(Price::from("49000.1"))
+            .quantity(Quantity::from("0.02"))
+            .reduce_only(true)
+            .build();
+        let command_id = UUID4::new();
+        let ts = UnixNanos::default();
+        let mut command = SubmitOrder::from_order(
+            &order,
+            order.trader_id(),
+            Some(*BYBIT_CLIENT_ID),
+            None,
+            command_id,
+            ts,
+        );
+        let fields = fields
+            .iter()
+            .map(|&(key, value)| (key.to_owned(), serde_json::json!(value)));
+        command.params = Some(Params::new(fields.collect()));
+        cache
+            .borrow_mut()
+            .add_order(order.clone(), None, None, false)
+            .unwrap();
+
+        client.submit_order(command).unwrap();
+
+        assert_next_order_denied(&mut events, &order, reason, command_id);
+        assert_eq!(
+            events.try_recv().unwrap_err(),
+            tokio::sync::mpsc::error::TryRecvError::Empty
+        );
+        assert!(client.pending_tasks.is_empty());
+    }
+
+    #[rstest]
+    #[case(OrderType::Limit, false, false)]
+    #[case(OrderType::Limit, true, false)]
+    #[case(OrderType::Market, false, false)]
+    #[case(OrderType::StopLimit, false, false)]
+    #[case(OrderType::StopMarket, false, false)]
+    #[case(OrderType::LimitIfTouched, false, false)]
+    #[case(OrderType::MarketIfTouched, false, false)]
+    #[case::spot_reduce_only(OrderType::Limit, false, true)]
     #[tokio::test]
     async fn test_submit_order_unsupported_time_in_force_denied(
         #[case] order_type: OrderType,
         #[case] post_only: bool,
+        #[case] reduce_only: bool,
         #[values(
             BybitEnvironment::Demo,
             BybitEnvironment::Mainnet,
@@ -5598,7 +6041,13 @@ mod tests {
         client.emitter.set_sender(tx);
         client.config.environment = environment;
         let client_order_id = ClientOrderId::from("O-TIF-DENIED");
-        let instrument_id = InstrumentId::from("BTCUSDT-LINEAR.BYBIT");
+
+        let instrument_id = if reduce_only {
+            InstrumentId::from("BTCUSDT-SPOT.BYBIT")
+        } else {
+            InstrumentId::from("BTCUSDT-LINEAR.BYBIT")
+        };
+
         let order = OrderTestBuilder::new(order_type)
             .instrument_id(instrument_id)
             .client_order_id(client_order_id)
@@ -5608,6 +6057,7 @@ mod tests {
             .trigger_price(Price::from("10000.00"))
             .time_in_force(time_in_force)
             .post_only(post_only)
+            .reduce_only(reduce_only)
             .build();
 
         let command_id = UUID4::new();
@@ -5663,13 +6113,15 @@ mod tests {
     }
 
     #[rstest]
-    #[case(OrderType::Limit, false)]
-    #[case(OrderType::Limit, true)]
-    #[case(OrderType::Market, false)]
+    #[case(OrderType::Limit, false, false)]
+    #[case(OrderType::Limit, true, false)]
+    #[case(OrderType::Market, false, false)]
+    #[case::spot_reduce_only(OrderType::Limit, false, true)]
     #[tokio::test]
     async fn test_submit_order_list_unsupported_time_in_force_denied(
         #[case] order_type: OrderType,
         #[case] post_only: bool,
+        #[case] reduce_only: bool,
         #[values(
             BybitEnvironment::Demo,
             BybitEnvironment::Mainnet,
@@ -5683,7 +6135,13 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         client.emitter.set_sender(tx);
         client.config.environment = environment;
-        let instrument_id = InstrumentId::from("BTCUSDT-LINEAR.BYBIT");
+
+        let instrument_id = if reduce_only {
+            InstrumentId::from("BTCUSDT-SPOT.BYBIT")
+        } else {
+            InstrumentId::from("BTCUSDT-LINEAR.BYBIT")
+        };
+
         let client_order_ids = [
             ClientOrderId::from("O-TIF-VALID"),
             ClientOrderId::from("O-TIF-DENIED"),
@@ -5702,6 +6160,7 @@ mod tests {
                 .price(Price::from("12000.00"))
                 .time_in_force(tif)
                 .post_only(post_only)
+                .reduce_only(reduce_only)
                 .build();
             inits.push(order.init_event().clone());
             cache
