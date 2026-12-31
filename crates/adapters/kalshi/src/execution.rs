@@ -168,6 +168,7 @@ impl KalshiExecutionClient {
             private_key: config.private_key.clone(),
             environment: config.environment,
             base_url_http: config.base_url_http.clone(),
+            base_url_http_read: config.base_url_http_read.clone(),
             base_url_ws: config.base_url_ws.clone(),
             proxy_url: config.proxy_url.clone(),
             http_timeout_secs: config.http_timeout_secs,
@@ -2446,7 +2447,7 @@ mod tests {
 
         let routes = Router::new()
             .route(
-                "/portfolio/events/orders",
+                "/write/portfolio/events/orders",
                 post({
                     let writes = Arc::clone(&writes);
                     move || {
@@ -2507,7 +2508,8 @@ mod tests {
         let config = KalshiExecutionClientConfig {
             api_key_id: transport.api_key_id,
             private_key: transport.private_key,
-            base_url_http: Some(url),
+            base_url_http: Some(format!("{}/write", url.expose_secret()).into()),
+            base_url_http_read: Some(url),
             quota_tier_override: Some("advanced".into()),
             ..Default::default()
         };
