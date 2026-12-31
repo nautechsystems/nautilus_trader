@@ -225,7 +225,6 @@ pub(super) async fn collect_recovery_snapshot(
         collect_orders_window(http, account, None, Some(start), max_pages, observe).await?;
 
     let resting = collect_resting_orders_observed(http, account, None, max_pages, observe).await?;
-
     for order in resting.into_values() {
         merge(&mut orders, order.order_id.clone(), order)?;
     }
@@ -278,6 +277,7 @@ pub(super) async fn collect_recovery_snapshot(
         let venue = context.venue_order_id()?;
         Some((context, orders.get(venue.as_str())?))
     });
+
     recover_order_fills(
         http,
         account,
@@ -330,9 +330,11 @@ async fn recover_order(
     match http.get_order(id).await {
         Ok(response) => {
             validate_order_scope(&response.order, account, false)?;
+
             if let Some(observe) = observe {
                 observe(RecoverySource::Order(&response.order));
             }
+
             merge(orders, response.order.order_id.clone(), response.order)?;
         }
         Err(
@@ -513,13 +515,8 @@ async fn collect_orders_window(
                 })
                 .await?;
 
-            if let Some(observe) = observe {
-                for order in &page.orders {
-                    if matches!(validate_order_scope(order, account, true), Ok(true)) {
-                        observe(RecoverySource::Order(order));
-                    }
-                }
-            }
+            observe_orders(observe, &page.orders, account, true);
+
             let empty = page.orders.is_empty();
             Ok((page.orders, page.cursor, empty))
         },
@@ -542,10 +539,12 @@ async fn collect_orders_live(
     observe: RecoveryObserver<'_>,
 ) -> Result<HashMap<String, Order>, KalshiHttpError> {
     let mut orders = HashMap::new();
+
     let account = AccountQuery {
         subaccount: query.subaccount,
         exchange_index: query.exchange_index,
     };
+
     collect_pages(
         max_pages,
         &mut orders,
@@ -559,13 +558,8 @@ async fn collect_orders_live(
                 })
                 .await?;
 
-            if let Some(observe) = observe {
-                for order in &page.orders {
-                    if matches!(validate_order_scope(order, &account, false), Ok(true)) {
-                        observe(RecoverySource::Order(order));
-                    }
-                }
-            }
+            observe_orders(observe, &page.orders, &account, false);
+
             let empty = page.orders.is_empty();
             Ok((page.orders, page.cursor, empty))
         },
@@ -642,13 +636,8 @@ async fn collect_fills_observed(
                 })
                 .await?;
 
-            if let Some(observe) = observe {
-                for fill in &page.fills {
-                    if matches!(validate_fill_scope(fill, &account, false), Ok(true)) {
-                        observe(RecoverySource::Fill(fill));
-                    }
-                }
-            }
+            observe_fills(observe, &page.fills, &account, false);
+
             let empty = page.fills.is_empty();
             Ok((page.fills, page.cursor, empty))
         },
@@ -656,7 +645,7 @@ async fn collect_fills_observed(
     .await?;
 
     for fill in fills.values() {
-        validate_fill_scope(fill, &account, false)?;
+        validate_fill(fill, &account, false)?;
     }
 
     let mut archived_fills = HashMap::new();
@@ -676,13 +665,8 @@ async fn collect_fills_observed(
                 })
                 .await?;
 
-            if let Some(observe) = observe {
-                for fill in &page.fills {
-                    if matches!(validate_fill_scope(fill, &account, true), Ok(true)) {
-                        observe(RecoverySource::Fill(fill));
-                    }
-                }
-            }
+            observe_fills(observe, &page.fills, &account, true);
+
             let empty = page.fills.is_empty();
             Ok((page.fills, page.cursor, empty))
         },
@@ -690,7 +674,7 @@ async fn collect_fills_observed(
     .await?;
 
     for fill in archived_fills.into_values() {
-        if validate_fill_scope(&fill, &account, true)? {
+        if validate_fill(&fill, &account, true)? {
             let key = format!("{}:{}", fill.exchange_index, fill.fill_id);
             merge(&mut fills, key, fill)?;
         }
@@ -888,6 +872,40 @@ fn merge<T: PartialEq>(
     Ok(())
 }
 
+fn observe_fills(
+    observe: RecoveryObserver<'_>,
+    fills: &[Fill],
+    account: &AccountQuery,
+    historical: bool,
+) {
+    let Some(observe) = observe else {
+        return;
+    };
+
+    for fill in fills {
+        if matches!(validate_fill_scope(fill, account, historical), Ok(true)) {
+            observe(RecoverySource::Fill(fill));
+        }
+    }
+}
+
+fn observe_orders(
+    observe: RecoveryObserver<'_>,
+    orders: &[Order],
+    account: &AccountQuery,
+    historical: bool,
+) {
+    let Some(observe) = observe else {
+        return;
+    };
+
+    for order in orders {
+        if matches!(validate_order_scope(order, account, historical), Ok(true)) {
+            observe(RecoverySource::Order(order));
+        }
+    }
+}
+
 pub(super) fn validate_order_scope(
     order: &Order,
     account: &AccountQuery,
@@ -919,7 +937,7 @@ pub(super) fn validate_order_scope(
     }
 }
 
-fn validate_fill_scope(
+fn validate_fill(
     fill: &Fill,
     account: &AccountQuery,
     archived: bool,
@@ -928,6 +946,14 @@ fn validate_fill_scope(
         return Err(KalshiHttpError::Parse("missing fill identity".into()));
     }
 
+    validate_fill_scope(fill, account, archived)
+}
+
+fn validate_fill_scope(
+    fill: &Fill,
+    account: &AccountQuery,
+    archived: bool,
+) -> Result<bool, KalshiHttpError> {
     if matches!(fill.subaccount_number, Field::Value(value) if i64::from(value) != i64::from(account.subaccount))
     {
         return Err(KalshiHttpError::Parse("fill subaccount mismatch".into()));

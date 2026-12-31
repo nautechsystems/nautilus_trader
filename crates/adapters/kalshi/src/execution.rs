@@ -716,6 +716,7 @@ impl KalshiExecutionClient {
     fn recovery_guard(&self, token: CancellationToken) -> TaskGroupGuard<impl FnOnce() + use<>> {
         let private = Arc::clone(&self.private);
         let ready = Arc::clone(&self.ready);
+
         TaskGroupGuard::new(&[&self.session_tasks, &self.command_tasks], move || {
             private
                 .lock()

@@ -215,6 +215,7 @@ impl Peer {
         let position_gate = Arc::new(tokio::sync::Semaphore::new(
             tokio::sync::Semaphore::MAX_PERMITS,
         ));
+
         let hold_positions = Arc::clone(&position_gate);
         let order_responses = Arc::new(Mutex::new(Vec::new()));
         let delivered_orders = Arc::clone(&order_responses);
@@ -465,13 +466,16 @@ impl Peer {
                             gate.acquire_owned().await.unwrap().forget();
                             let _ = stream.write_all(response.as_bytes()).await;
                         });
+
                         continue;
                     }
+
                     read_position.notify_one();
                 }
 
                 stream.write_all(response.as_bytes()).await.unwrap();
                 stream.flush().await.unwrap();
+
                 if matches!(path, "/portfolio/orders" | "/historical/orders") {
                     delivered_orders.lock().unwrap().push(target.to_owned());
                 }
@@ -5047,7 +5051,7 @@ fn post_only_cross_session(account: &AccountState) -> Option<&str> {
     r#"{"client_order_id":"some-other-order","order_id":"native-2"}"#,
     false
 )]
-#[case::empty(None, "{}", true)]
+#[case::empty(None, "{}", false)]
 #[case::positive_fill(None, r#"{"fill_count":"0.25"}"#, false)]
 #[case::positive_remaining(None, r#"{"remaining_count":"1.25"}"#, false)]
 #[case::positive_price(None, r#"{"average_fill_price":"0.6000"}"#, false)]
@@ -5080,7 +5084,7 @@ fn post_only_cross_session(account: &AccountState) -> Option<&str> {
 )]
 #[case::numeric_fill(None, r#"{"fill_count":0.25}"#, false)]
 #[case::numeric_economics(None, r#"{"average_fill_price":0.60,"average_fee_paid":0.02}"#, false)]
-#[case::zero_only(None, r#"{"fill_count":"0.00","fill_count":0.00}"#, true)]
+#[case::zero_only(None, r#"{"fill_count":"0.00","fill_count":0.00}"#, false)]
 #[case::duplicate_unrelated(
     Some(("independent-order", "native-1")),
     r#"{"order_id":"native-2","order_id":"other-venue","client_order_id":"unrelated-order"}"#,
@@ -5187,7 +5191,7 @@ fn post_only_cross_session(account: &AccountState) -> Option<&str> {
     r#"{"extra":[{"order_id":"sol6040-fix3-orders-0"},{"order_id":"sol6040-fix3-orders-1"},{"order_id":"sol6040-fix3-orders-2"},{"order_id":"sol6040-fix3-orders-3"},{"order_id":"sol6040-fix3-orders-4"},{"order_id":"sol6040-fix3-orders-5"},{"order_id":"sol6040-fix3-orders-6"},{"order_id":"sol6040-fix3-orders-7"}]}"#,
     true
 )]
-#[case::fix3_amount_zero_long(None, r#"{"fill_count":"0.0000000000000000000000000000000"}"#, true)]
+#[case::fix3_amount_zero_long(None, r#"{"fill_count":"0.0000000000000000000000000000000"}"#, false)]
 #[case::fix3_control_unrelated_client(
     Some(("some-other-order", "native-1")),
     r#"{"order_id":"other-venue","client_order_id":"unrelated-order","fill_count":"0.00","remaining_count":"1.25","ts_ms":1798460000000,"orders":[{"client_order_id":"unrelated-order"}]}"#,
@@ -5216,12 +5220,12 @@ fn post_only_cross_session(account: &AccountState) -> Option<&str> {
 #[case::fix3_negative_strings(
     None,
     r#"{"fill_count":"-0.25","remaining_count":"-0.25000000000000000000000000000000"}"#,
-    true
+    false
 )]
 #[case::fix3_invalid_fixed_point(
     None,
     r#"{"fill_count":"0.25.0","remaining_count":"+1.25","average_fill_price":".25","average_fee_paid":"1."}"#,
-    true
+    false
 )]
 #[tokio::test]
 async fn post_only_cross_retains_create_response_evidence(
@@ -5233,21 +5237,25 @@ async fn post_only_cross_retains_create_response_evidence(
         .split('"')
         .filter(|part| part.starts_with("sol6040-fix3-"))
         .collect();
+
     let interned = || {
         raw_ids
             .iter()
             .filter(|id| ustr::Ustr::from_existing(id).is_some())
             .count()
     };
+
     assert_eq!(interned(), 0, "raw response sentinels before submission");
 
     Box::pin(tokio::time::timeout(Duration::from_secs(60), async {
         let peer = Peer::with_timeout(None, 12).await;
         peer.balance.lock().unwrap()["balance_dollars"] = "10.0001".into();
         let (harness, mut output, _data) = native_consumer(&peer).await;
+
         let connected = || {
             harness.exec_engine().borrow().get_client(&harness.client_id()).unwrap().is_connected()
         };
+
         let current_account = || {
             harness.cache().borrow().account(&harness.account_id()).unwrap().last_event().unwrap()
         };
@@ -5255,6 +5263,7 @@ async fn post_only_cross_retains_create_response_evidence(
         let (target, venue) = overlapping.unwrap_or(("malformed-target", "native-1"));
         let id = ClientOrderId::from(target);
         let mut events = Vec::new();
+
         let submissions = if overlapping.is_some() {
             vec![(target, "unknown"), ("ack-owner", response)]
         } else {
@@ -5268,9 +5277,11 @@ async fn post_only_cross_retains_create_response_evidence(
             let order = native_order(&harness, client, OrderSide::Buy, true);
             native_submit(&harness, &order, None);
             peer.submissions.written.notified().await;
+
             let submitted = native_wait(&mut output, || {
                 native_status(&harness, order.client_order_id()) == OrderStatus::Submitted
             }).await;
+
             events.extend(submitted.into_iter().filter(|event| event.client_order_id() == id));
             peer.submissions.ack_gate.add_permits(1);
 
@@ -5282,6 +5293,7 @@ async fn post_only_cross_retains_create_response_evidence(
                     break;
                 }
             }
+
             assert_eq!(native_status(&harness, order.client_order_id()), OrderStatus::Submitted);
         }
 
@@ -5304,15 +5316,18 @@ async fn post_only_cross_retains_create_response_evidence(
         while let Ok(event) = output.try_recv() {
             dispatch_post_only_cross(event, id, &mut events);
         }
+
         assert_eq!(native_balance(&harness).locked.as_decimal(), held);
 
         peer.cutoff_gate.add_permits(1);
+
         let incomplete = loop {
             let account = post_only_cross_account(&mut output, id, &mut events).await;
             if post_only_cross_session(&account) != post_only_cross_session(&previous) {
                 break account;
             }
         };
+
         assert!(post_only_cross_session(&incomplete).is_none());
         assert_eq!(native_status(&harness, id), OrderStatus::Submitted);
         assert_eq!(incomplete.balances[0].locked.as_decimal(), held);
@@ -5327,10 +5342,13 @@ async fn post_only_cross_retains_create_response_evidence(
         let observed = (native_status(&harness, id), events.iter().filter(|event| {
             matches!(event, OrderEventAny::Rejected(rejection) if rejection.due_post_only && !rejection.reconciliation)
         }).count(), native_balance(&harness).locked.as_decimal());
+
         assert_eq!(native_balance(&harness), recovered.balances[0]);
+
         if overlapping.is_some() {
             assert_eq!(native_status(&harness, ClientOrderId::from("ack-owner")), OrderStatus::Submitted);
         }
+
         assert_eq!(peer.submissions.writes.lock().unwrap().len(), submissions.len());
         native_disconnect(&harness).await;
 
@@ -5339,6 +5357,7 @@ async fn post_only_cross_retains_create_response_evidence(
         } else {
             (OrderStatus::Submitted, 0, held)
         };
+
         assert_eq!(
             (observed, recovered_session, ready),
             (expected, eligible, eligible),
@@ -5362,11 +5381,12 @@ async fn post_only_cross_retains_create_response_evidence(
 #[case::empty_body("unreadable-empty", false, false, false)]
 #[case::non_json("unreadable-text", false, false, false)]
 #[case::invalid_utf8("unreadable-utf8", false, false, false)]
-#[case::empty_object_notice_first("{}", true, false, true)]
-#[case::empty_object_reply_first("{}", false, false, true)]
+#[case::empty_object_notice_first("{}", true, false, false)]
+#[case::empty_object_reply_first("{}", false, false, false)]
 #[case::lost_before_headers("disconnect", true, false, true)]
 #[case::unknown_503("unknown", false, false, true)]
 #[case::gtd_null("unknown", false, true, false)]
+#[case::duplicate_client("duplicate", false, false, false)]
 #[tokio::test]
 async fn post_only_cross_literal_wire_evidence(
     #[case] mode: &str,
@@ -5379,6 +5399,7 @@ async fn post_only_cross_literal_wire_evidence(
         peer.balance.lock().unwrap()["balance_dollars"] = "10.0001".into();
         *peer.submissions.outcome.lock().unwrap() = mode.into();
         let (harness, mut output, _data) = native_consumer(&peer).await;
+
         let connected = || {
             harness
                 .exec_engine()
@@ -5387,6 +5408,7 @@ async fn post_only_cross_literal_wire_evidence(
                 .unwrap()
                 .is_connected()
         };
+
         let order = if gtd {
             let expiry = get_atomic_clock_realtime().get_time_ns().as_seconds() + 120;
             native_order_builder(&harness, "literal-evidence", OrderSide::Buy)
@@ -5397,13 +5419,16 @@ async fn post_only_cross_literal_wire_evidence(
         } else {
             native_order(&harness, "literal-evidence", OrderSide::Buy, true)
         };
+
         let id = order.client_order_id();
         native_submit(&harness, &order, None);
         peer.submissions.written.notified().await;
+
         let mut events = native_wait(&mut output, || {
             native_status(&harness, id) == OrderStatus::Submitted
         })
         .await;
+
         let held = native_balance(&harness);
         assert_eq!(held.total.as_decimal(), dec("10.0001"));
         assert_eq!(held.locked.as_decimal(), dec("0.7500"));
@@ -5445,6 +5470,7 @@ async fn post_only_cross_literal_wire_evidence(
         if notice_first {
             peer.submissions.ack_gate.add_permits(1);
         }
+
         peer.cutoff_gate.add_permits(1);
         let first = post_only_cross_account(&mut output, id, &mut events).await;
         assert!(post_only_cross_session(&first).is_none());
@@ -5459,8 +5485,9 @@ async fn post_only_cross_literal_wire_evidence(
         if eligible {
             assert!(matches!(
                 events.as_slice(),
-                [OrderEventAny::Submitted(_), OrderEventAny::Rejected(event)]
+                [OrderEventAny::Submitted(submitted), OrderEventAny::Rejected(event)]
                 if event.due_post_only && !event.reconciliation
+                    && submitted.causation_id.is_some() && event.causation_id == submitted.causation_id
             ));
             assert_eq!(native_status(&harness, id), OrderStatus::Rejected);
             assert_eq!(account.balances[0].locked.as_decimal(), Decimal::ZERO);
@@ -5468,6 +5495,7 @@ async fn post_only_cross_literal_wire_evidence(
             assert_eq!(account.balances[0], held);
 
             peer.cutoff_read.notified().await;
+
             let query = QueryOrder::new(
                 order.trader_id(),
                 Some(harness.client_id()),
@@ -5479,7 +5507,9 @@ async fn post_only_cross_literal_wire_evidence(
                 UnixNanos::default(),
                 None,
                 None,
+                None,
             );
+
             harness
                 .exec_engine()
                 .borrow()
@@ -5501,6 +5531,7 @@ async fn post_only_cross_literal_wire_evidence(
                 *peer.notification.lock().unwrap() = Some(notice);
                 peer.notification_ready.notify_one();
             }
+
             peer.cutoff_gate.add_permits(1);
             let account = post_only_cross_account(&mut output, id, &mut events).await;
             assert!(post_only_cross_session(&account).is_none());
@@ -5580,19 +5611,23 @@ async fn post_only_cross_waits_for_create(#[case] outcome: &str) {
             outcome
         }
         .into();
+
         let (harness, mut output, _data) = native_consumer(&peer).await;
         let order = native_order(&harness, "cross-pending", OrderSide::Buy, true);
         let id = order.client_order_id();
         native_submit(&harness, &order, None);
         peer.submissions.written.notified().await;
+
         let mut events = native_wait(&mut output, || {
             native_status(&harness, id) == OrderStatus::Submitted
         })
         .await;
+
         let held = native_balance(&harness);
         assert_eq!(held.locked.as_decimal(), dec("0.7500"));
 
         let request = peer.submissions.writes.lock().unwrap()[0].clone();
+
         let connected = || {
             harness
                 .exec_engine()
@@ -5601,6 +5636,7 @@ async fn post_only_cross_waits_for_create(#[case] outcome: &str) {
                 .unwrap()
                 .is_connected()
         };
+
         peer.cutoff_gate
             .forget_permits(peer.cutoff_gate.available_permits());
         let cutoff = peer.cutoff_read.notified();
@@ -5645,6 +5681,7 @@ async fn post_only_cross_waits_for_create(#[case] outcome: &str) {
         } else {
             OrderStatus::Rejected
         };
+
         peer.submissions.ack_gate.add_permits(1);
         events
             .extend(native_wait(&mut output, || native_status(&harness, id) == final_status).await);
@@ -5668,6 +5705,7 @@ async fn post_only_cross_waits_for_create(#[case] outcome: &str) {
             }
             _ => panic!("unexpected order transcript: {events:?}"),
         }
+
         native_disconnect(&harness).await;
     })
     .await
@@ -5688,10 +5726,12 @@ async fn post_only_cross_missing_without_notice(#[case] outcome: &str) {
         let id = order.client_order_id();
         native_submit(&harness, &order, None);
         peer.submissions.written.notified().await;
+
         let mut events = native_wait(&mut output, || {
             native_status(&harness, id) == OrderStatus::Submitted
         })
         .await;
+
         let held = native_balance(&harness);
         assert_eq!(held.total.as_decimal(), dec("10.0001"));
         assert_eq!(held.locked.as_decimal(), dec("0.7500"));
@@ -5703,6 +5743,7 @@ async fn post_only_cross_missing_without_notice(#[case] outcome: &str) {
             assert!(post_only_cross_session(&account).is_some());
             assert_eq!(account.balances[0], held);
         }
+
         assert_eq!(native_status(&harness, id), OrderStatus::Submitted);
         assert!(matches!(events.as_slice(), [OrderEventAny::Submitted(_)]));
         assert_eq!(peer.submissions.writes.lock().unwrap().len(), 1);
@@ -5754,6 +5795,7 @@ async fn post_only_cross_during_read(phase: CrossRead, ambiguous: bool, resting:
             .unwrap();
         let order = native_order(&harness, "cross-during-read", OrderSide::Buy, true);
         let id = order.client_order_id();
+
         let connected = || {
             harness
                 .exec_engine()
@@ -5762,13 +5804,16 @@ async fn post_only_cross_during_read(phase: CrossRead, ambiguous: bool, resting:
                 .unwrap()
                 .is_connected()
         };
+
         native_submit(&harness, &order, None);
         peer.submissions.written.notified().await;
         let request = peer.submissions.writes.lock().unwrap()[0].clone();
+
         let mut events = native_wait(&mut output, || {
             native_status(&harness, id) == OrderStatus::Submitted
         })
         .await;
+
         let held = native_balance(&harness);
         assert_eq!(held.locked.as_decimal(), dec("0.7500"));
 
@@ -5777,6 +5822,7 @@ async fn post_only_cross_during_read(phase: CrossRead, ambiguous: bool, resting:
 
             loop {
                 let account = post_only_cross_account(&mut output, id, &mut events).await;
+
                 if connected()
                     && post_only_cross_session(&account).is_some()
                     && post_only_cross_session(&account) != post_only_cross_session(&initial)
@@ -5795,6 +5841,7 @@ async fn post_only_cross_during_read(phase: CrossRead, ambiguous: bool, resting:
             CrossRead::Opening | CrossRead::Closing => {
                 peer.balance_gate
                     .forget_permits(peer.balance_gate.available_permits());
+
                 if matches!(phase, CrossRead::Closing) {
                     peer.balance_gate.add_permits(1);
                 }
@@ -5814,6 +5861,7 @@ async fn post_only_cross_during_read(phase: CrossRead, ambiguous: bool, resting:
             if ambiguous {
                 SubmissionPeer::create(&request, &fixtures, &peer.orders, "resting", "native-1");
             }
+
             let row = peer.orders.lock().unwrap()["orders"][0].clone();
             *peer.order_lookup.lock().unwrap() = Some(row);
             // Keep the notice older than the authoritative row while retaining its identity.
@@ -5835,6 +5883,7 @@ async fn post_only_cross_during_read(phase: CrossRead, ambiguous: bool, resting:
                 while peer.gated_position_reads.load(Ordering::SeqCst) == gated_positions {
                     peer.position_read.notified().await;
                 }
+
                 assert_eq!(peer.position_gate.available_permits(), 0);
             }
             CrossRead::Opening | CrossRead::Closing => {
@@ -5867,6 +5916,7 @@ async fn post_only_cross_during_read(phase: CrossRead, ambiguous: bool, resting:
                     .any(|target| target.contains("status=resting"))
             );
         }
+
         assert!(connected());
         *peer.notification.lock().unwrap() = Some(notice);
         peer.notification_ready.notify_one();
@@ -5875,6 +5925,7 @@ async fn post_only_cross_during_read(phase: CrossRead, ambiguous: bool, resting:
         while let Ok(event) = output.try_recv() {
             dispatch_post_only_cross(event, id, &mut events);
         }
+
         assert_eq!(native_status(&harness, id), OrderStatus::Submitted);
         assert_eq!(native_balance(&harness), held);
         assert!(matches!(events.as_slice(), [OrderEventAny::Submitted(_)]));
@@ -5887,7 +5938,9 @@ async fn post_only_cross_during_read(phase: CrossRead, ambiguous: bool, resting:
                 .balance_gate
                 .add_permits(tokio::sync::Semaphore::MAX_PERMITS),
         }
+
         let first = post_only_cross_account(&mut output, id, &mut events).await;
+
         if resting {
             assert_eq!(first.balances[0], held);
             assert_eq!(native_status(&harness, id), OrderStatus::Accepted);
@@ -5897,12 +5950,14 @@ async fn post_only_cross_during_read(phase: CrossRead, ambiguous: bool, resting:
             ));
             assert!(post_only_cross_session(&first).is_some());
             assert!(connected());
+
             let final_account = if ambiguous {
                 first
             } else {
                 peer.submissions.ack_gate.add_permits(1);
                 post_only_cross_account(&mut output, id, &mut events).await
             };
+
             assert!(post_only_cross_session(&final_account).is_some());
             assert!(connected());
             assert_eq!(final_account.balances[0], held);
@@ -5927,6 +5982,7 @@ async fn post_only_cross_during_read(phase: CrossRead, ambiguous: bool, resting:
             assert!(post_only_cross_session(&later).is_some());
             assert_eq!(later.balances[0].locked.as_decimal(), Decimal::ZERO);
         }
+
         assert_eq!(events.len(), 2);
         assert_eq!(peer.submissions.writes.lock().unwrap().len(), 1);
         native_disconnect(&harness).await;
@@ -5946,10 +6002,12 @@ async fn post_only_cross_fill_blocks() {
         let id = order.client_order_id();
         native_submit(&harness, &order, None);
         peer.submissions.written.notified().await;
+
         let mut events = native_wait(&mut output, || {
             native_status(&harness, id) == OrderStatus::Submitted
         })
         .await;
+
         peer.submissions.ack_gate.add_permits(1);
         let recovered = post_only_cross_account(&mut output, id, &mut events).await;
         assert!(post_only_cross_session(&recovered).is_some());
@@ -5983,6 +6041,7 @@ async fn post_only_cross_fill_blocks() {
             })
             .await,
         );
+
         let balance = native_balance(&harness);
         assert_eq!(balance.locked.as_decimal(), dec("0.6000"));
         assert_eq!(balance.free.as_decimal(), dec("0.2500"));
@@ -6055,6 +6114,7 @@ async fn post_only_cross_lifecycle(schedule: CrossSchedule) {
             schedule,
             CrossSchedule::PassiveExit | CrossSchedule::PassiveLost
         );
+
         let (harness, mut output, _data, opening) = if passive_exit {
             peer.market.lock().unwrap()["open_time"] = "2020-01-01T00:00:00Z".into();
             peer.market.lock().unwrap()["close_time"] = "2100-01-01T00:00:00Z".into();
@@ -6091,6 +6151,7 @@ async fn post_only_cross_lifecycle(schedule: CrossSchedule) {
                 .unwrap()
                 .is_connected()
         };
+
         let account = || {
             harness
                 .cache()
@@ -6100,13 +6161,17 @@ async fn post_only_cross_lifecycle(schedule: CrossSchedule) {
                 .last_event()
                 .unwrap()
         };
+
         let baseline = native_balance(&harness);
         assert!(connected());
         assert_eq!(baseline.total.as_decimal(), dec("10.0001"));
+
         if matches!(schedule, CrossSchedule::UnknownThenWs) {
             assert_eq!(baseline.locked.as_decimal(), dec("1.2002"));
         }
+
         let expires = get_atomic_clock_realtime().get_time_ns().as_seconds() + 60;
+
         let order = if passive_exit {
             native_order_builder(&harness, "cross", OrderSide::Sell)
                 .quantity(Quantity::from("0.25"))
@@ -6128,11 +6193,13 @@ async fn post_only_cross_lifecycle(schedule: CrossSchedule) {
         }
 
         let held = native_balance(&harness);
+
         let expected_hold = if passive_exit {
             dec("0.10")
         } else {
             dec("0.75")
         };
+
         assert_eq!(
             held.locked.as_decimal() - baseline.locked.as_decimal(),
             expected_hold
@@ -6161,6 +6228,7 @@ async fn post_only_cross_lifecycle(schedule: CrossSchedule) {
         }
 
         let notice = post_only_cross_notice(&peer, &request);
+
         let send_notice = || {
             assert!(
                 peer.notification
@@ -6203,12 +6271,14 @@ async fn post_only_cross_lifecycle(schedule: CrossSchedule) {
             while let Ok(event) = output.try_recv() {
                 dispatch_post_only_cross(event, id, &mut events);
             }
+
             assert!(matches!(events.as_slice(), [OrderEventAny::Submitted(_)]));
             assert_eq!(native_balance(&harness), held);
 
             if passive_exit {
                 peer.submissions.ack_gate.add_permits(1);
             }
+
             let mut recovered = None;
 
             for _ in 0..3 {
@@ -6218,6 +6288,7 @@ async fn post_only_cross_lifecycle(schedule: CrossSchedule) {
                     recovered = Some(pass);
                     break;
                 }
+
                 assert_eq!(native_status(&harness, id), OrderStatus::Submitted);
                 assert_eq!(pass.balances[0], held);
             }
@@ -6238,11 +6309,13 @@ async fn post_only_cross_lifecycle(schedule: CrossSchedule) {
             for event in native_reconnect(&harness, &mut output).await {
                 dispatch_post_only_cross(event, id, &mut events);
             }
+
             native_disconnect(&harness).await;
 
             while let Ok(event) = output.try_recv() {
                 dispatch_post_only_cross(event, id, &mut events);
             }
+
             assert!(matches!(
                 events.as_slice(),
                 [OrderEventAny::Submitted(_), OrderEventAny::Rejected(event)]
@@ -6262,6 +6335,7 @@ async fn post_only_cross_lifecycle(schedule: CrossSchedule) {
                 assert_eq!(position.quantity, opening.quantity);
                 assert_eq!(position.trade_ids(), opening.trade_ids());
             }
+
             return;
         }
 

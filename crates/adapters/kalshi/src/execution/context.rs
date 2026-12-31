@@ -87,7 +87,7 @@ pub struct PrivateState {
     pub(super) mutations: HashMap<ClientOrderId, PendingMutation>,
     pub(super) mutations_dispatched: HashSet<UUID4>,
     bindings: HashMap<VenueOrderId, ClientOrderId>,
-    single_creates: HashMap<ClientOrderId, SingleCreateEvidence>,
+    single_creates: SingleCreates,
     fills: FifoCache<TradeId, 100_000>,
     logged_fill_mismatches: Option<FifoCache<TradeId, 1_000>>,
     pub(super) positions: HashMap<InstrumentId, Decimal>,
@@ -112,12 +112,93 @@ pub(super) struct RecoveryRegistration {
     pub(super) retirement_session: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug, Default)]
+struct SingleCreates {
+    pending: HashMap<ClientOrderId, SingleCreateEvidence>,
+    // None excludes this venue ID from all pending creates
+    venues: HashMap<Arc<str>, Option<ClientOrderId>>,
+}
+
+impl SingleCreates {
+    fn remove(&mut self, client: &ClientOrderId) {
+        if self.pending.remove(client).is_some() && self.pending.is_empty() {
+            self.venues.clear();
+        }
+    }
+
+    fn observe(&mut self, client: Option<ClientOrderId>, venue: &str) {
+        if self.pending.is_empty() {
+            return;
+        }
+
+        if let Some(&prior) = self.venues.get(venue) {
+            if prior != client {
+                for id in prior.into_iter().chain(client) {
+                    self.remove(&id);
+                }
+            }
+
+            return;
+        }
+
+        let venue = Arc::<str>::from(venue);
+
+        if let Some(id) = client
+            && let Some(evidence) = self.pending.get_mut(&id)
+        {
+            if evidence.venue.is_none() {
+                evidence.venue = Some(Arc::clone(&venue));
+                self.venues.insert(venue, Some(id));
+                return;
+            }
+
+            self.remove(&id);
+        }
+
+        if !self.pending.is_empty() {
+            self.venues.insert(venue, None);
+        }
+    }
+}
+
+#[derive(Debug)]
 struct SingleCreateEvidence {
     self_trade_prevention_type: SelfTradePrevention,
-    expiration_time: Option<i64>,
     ambiguous: bool,
-    observed_venue_ids: HashSet<Arc<str>>,
+    venue: Option<Arc<str>>,
+}
+
+impl SingleCreateEvidence {
+    fn matches_cancellation(&self, order: &OrderAny, row: &VenueOrder) -> bool {
+        let expiry_matches = match row.expiration_time {
+            Field::Missing => true,
+            Field::Null => order.expire_time().is_none(),
+            Field::Value(_) => timestamp(&row.expiration_time)
+                .is_ok_and(|expiry| Some(expiry) == order.expire_time()),
+        };
+
+        row.status == VenueStatus::Canceled
+            && row.order_type == VenueOrderType::Limit
+            && row.ticker == order.instrument_id().symbol.as_str()
+            && reports::direction(row.book_side, row.outcome_side).ok() == Some(order.order_side())
+            && row.initial_count_fp.0 == order.quantity().as_decimal()
+            && order
+                .price()
+                .is_some_and(|price| price.as_decimal() == row.yes_price_dollars.0)
+            && reports::complementary(row.yes_price_dollars, row.no_price_dollars).is_ok()
+            && expiry_matches
+            && !matches!(row.self_trade_prevention_type, Field::Value(stp) if stp != self.self_trade_prevention_type)
+            && [
+                row.fill_count_fp,
+                row.remaining_count_fp,
+                row.maker_fill_cost_dollars,
+                row.taker_fill_cost_dollars,
+                row.maker_fees_dollars,
+                row.taker_fees_dollars,
+            ]
+            .into_iter()
+            .all(|amount| amount.0.is_zero())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,6 +216,28 @@ const EXECUTION_AMOUNTS: [&str; 4] = [
 
 fn existing_client_id(raw: &str) -> Option<ClientOrderId> {
     ustr::Ustr::from_existing(raw).and_then(|id| ClientOrderId::new_checked(id.as_str()).ok())
+}
+
+fn cross_expiry_matches(order: &OrderAny, value: &Value) -> bool {
+    match (order.time_in_force(), order.expire_time()) {
+        (TimeInForce::Gtc, None) => ["expiration_time", "expiration_ts_ms"]
+            .into_iter()
+            .all(|key| value.get(key).is_none_or(Value::is_null)),
+        (TimeInForce::Gtd, Some(expected)) => {
+            value
+                .get("expiration_ts_ms")
+                .is_none_or(|ms| ms.as_u64() == Some(expected.as_millis()))
+                && value.get("expiration_time").is_none_or(|expiry| {
+                    expiry
+                        .as_str()
+                        .and_then(|s| s.parse::<jiff::Timestamp>().ok())
+                        .is_some_and(|actual| {
+                            actual.as_nanosecond() == i128::from(expected.as_u64())
+                        })
+                })
+        }
+        _ => false,
+    }
 }
 
 fn same_unbound_submission(prior: &OrderAny, next: &OrderAny) -> bool {
@@ -244,7 +347,7 @@ impl PrivateState {
             mutations: HashMap::new(),
             mutations_dispatched: HashSet::new(),
             bindings: HashMap::new(),
-            single_creates: HashMap::new(),
+            single_creates: SingleCreates::default(),
             fills: FifoCache::new(),
             logged_fill_mismatches: None,
             positions: HashMap::new(),
@@ -374,6 +477,7 @@ impl PrivateState {
         if prior.is_none_or(|prior| !same_unbound_submission(&prior.order, &order)) {
             self.single_creates.remove(&id);
         }
+
         self.invalidate_coverage();
         let venue_id = order.venue_order_id();
 
@@ -384,7 +488,7 @@ impl PrivateState {
         };
 
         if let Some(venue_id) = venue_id {
-            self.bindings.insert(venue_id, id);
+            self.bind_order(venue_id, id);
         }
 
         self.orders.insert(id, context);
@@ -643,7 +747,7 @@ impl PrivateState {
             emitter.try_send_order_event(event)?;
             context.order = next;
             self.single_creates.remove(&id);
-            self.bindings.insert(venue_id, id);
+            self.bind_order(venue_id, id);
         }
 
         if uncovered_fill {
@@ -712,7 +816,7 @@ impl PrivateState {
         emitter: &ExecutionEventEmitter,
         causation_id: Option<UUID4>,
     ) -> anyhow::Result<()> {
-        let rejection = self.stage_rejection(id, reason, due_post_only, emitter)?;
+        let rejection = self.stage_rejection(id, reason, due_post_only, emitter, causation_id)?;
         let ts_event = rejection.1.ts_event();
         self.route_rejection(id, rejection, emitter)?;
         self.publish_balance(emitter, ts_event)
@@ -724,6 +828,7 @@ impl PrivateState {
         reason: &str,
         due_post_only: bool,
         emitter: &ExecutionEventEmitter,
+        causation_id: Option<UUID4>,
     ) -> anyhow::Result<(OrderAny, OrderEventAny)> {
         let order = &self
             .orders
@@ -774,8 +879,14 @@ impl PrivateState {
         Ok(&context.order)
     }
 
-    pub(super) fn clear_cross_notice(&mut self, venue: VenueOrderId) {
-        self.notices_orders.remove(&venue);
+    fn bind_order(&mut self, venue: VenueOrderId, client: ClientOrderId) {
+        self.bindings.insert(venue, client);
+        self.single_creates.venues.remove(venue.as_str());
+    }
+
+    pub(super) fn record_cross_rejection(&mut self, candidate: CrossCandidate) {
+        self.bind_order(candidate.venue, candidate.client);
+        self.notices_orders.remove(&candidate.venue);
     }
 
     pub(super) fn publish_balance(
@@ -833,6 +944,7 @@ impl PrivateState {
             token,
             retirement_session: UUID4::new().to_string(),
         });
+
         self.startup_cash = cash;
         Ok(())
     }
@@ -949,6 +1061,7 @@ impl PrivateState {
                 self.observe_affirmative_order(None, Some(venue.as_str()));
             }
         }
+
         let prior = prior.as_ref();
         let instrument = instrument_id
             .as_ref()
@@ -1011,7 +1124,6 @@ impl PrivateState {
     ) -> anyhow::Result<()> {
         let client = value["client_order_id"].as_str();
         let raw_venue = value["order_id"].as_str();
-
         if matches!(value["status"].as_str(), Some("resting" | "executed"))
             || EXECUTION_AMOUNTS
                 .into_iter()
@@ -1048,24 +1160,18 @@ impl PrivateState {
 
         let cross_client = self.post_only_cross_client(value, instrument_id);
         let client = client.and_then(|client| ClientOrderId::new_checked(client).ok());
-        if let Some(client) = &client
-            && self.conflicting_notice_identity(client.as_str(), id.as_str())
-        {
-            self.observe_affirmative_order(Some(client.as_str()), raw_venue);
+        if let Some(client) = client {
+            if self.bindings.contains_key(&id) {
+                self.single_creates.remove(&client);
+            } else {
+                self.single_creates.observe(Some(client), id.as_str());
+            }
         }
+
         let complete_cross = updated.is_ok()
             && cross_client
                 .zip(scope)
                 .is_some_and(|(client, scope)| self.complete_cross_terms(client, value, scope));
-        if complete_cross
-            && let Some(client) = cross_client
-            && self
-                .single_creates
-                .get(&client)
-                .is_some_and(|evidence| evidence.observed_venue_ids.contains(id.as_str()))
-        {
-            self.single_creates.remove(&client);
-        }
         let sequence = self.next_notice();
         let notice = self
             .notices_orders
@@ -1133,13 +1239,12 @@ impl PrivateState {
             && order.order_list_id().is_none()
             && !order.strategy_id().is_external()
         {
-            self.single_creates.insert(
+            self.single_creates.pending.insert(
                 order.client_order_id(),
                 SingleCreateEvidence {
                     self_trade_prevention_type: request.self_trade_prevention_type,
-                    expiration_time: request.expiration_time,
                     ambiguous: false,
-                    observed_venue_ids: HashSet::new(),
+                    venue: None,
                 },
             );
         }
@@ -1155,22 +1260,14 @@ impl PrivateState {
         {
             if disqualified {
                 self.single_creates.remove(&id);
-            } else if let Some(evidence) = self.single_creates.get_mut(&id) {
+            } else if let Some(evidence) = self.single_creates.pending.get_mut(&id) {
                 evidence.ambiguous = true;
             }
         }
     }
 
     pub(super) fn has_single_creates(&self) -> bool {
-        !self.single_creates.is_empty()
-    }
-
-    fn conflicting_notice_identity(&self, client: &str, venue: &str) -> bool {
-        self.notices_orders.iter().any(|(id, notice)| {
-            notice
-                .client
-                .is_some_and(|known| (id.as_str() == venue) != (known.as_str() == client))
-        })
+        !self.single_creates.pending.is_empty()
     }
 
     pub(super) fn observe_affirmative_order(&mut self, client: Option<&str>, venue: Option<&str>) {
@@ -1205,31 +1302,7 @@ impl PrivateState {
             }
         }
 
-        let mut key = None;
-
-        for evidence in self.single_creates.values_mut() {
-            if !evidence.observed_venue_ids.contains(raw) {
-                evidence
-                    .observed_venue_ids
-                    .insert(Arc::clone(key.get_or_insert_with(|| Arc::<str>::from(raw))));
-            }
-        }
-    }
-
-    pub(super) fn observe_notice_identity(
-        &mut self,
-        message: &KalshiWsMessage,
-        sources: &RecoverySources,
-    ) {
-        if let KalshiWsMessage::UserOrder(data) = message
-            && let (Some(client), Some(venue)) = (
-                data.msg["client_order_id"].as_str(),
-                data.msg["order_id"].as_str(),
-            )
-            && sources.conflicting_order_identity(client, venue)
-        {
-            self.observe_affirmative_order(Some(client), Some(venue));
-        }
+        self.single_creates.observe(None, raw);
     }
 
     pub(super) fn observe_recovery_source(
@@ -1243,73 +1316,22 @@ impl PrivateState {
 
         match source {
             RecoverySource::Order(order) => {
-                let client =
-                    (!order.client_order_id.is_empty()).then_some(order.client_order_id.as_str());
                 let venue = order.order_id.as_str();
-                let linked = client
-                    .and_then(existing_client_id)
-                    .filter(|id| self.single_creates.contains_key(id));
-                let conflicts = client.is_some_and(|client| {
-                    self.conflicting_notice_identity(client, venue)
-                        || sources.conflicting_order_identity(client, venue)
-                });
-
-                if conflicts && let Some(clients) = sources.links.get(venue) {
-                    for client in clients {
-                        self.observe_affirmative_order(Some(client), Some(venue));
-                    }
-                }
-                let venue_key = Arc::<str>::from(venue);
-                sources.venues.insert(Arc::clone(&venue_key));
-                if let Some(client) = client {
-                    let client = Arc::<str>::from(client);
-                    sources
-                        .links
-                        .entry(Arc::clone(&venue_key))
-                        .or_default()
-                        .insert(Arc::clone(&client));
-                    sources
-                        .venues_by_client
-                        .entry(client)
-                        .or_default()
-                        .insert(venue_key);
-                }
-
-                if let Some(client) = linked {
-                    sources.clients.insert(client);
-                    if self
-                        .single_creates
-                        .get(&client)
-                        .is_some_and(|evidence| evidence.observed_venue_ids.contains(venue))
-                    {
-                        self.single_creates.remove(&client);
-                    }
-                }
-
-                if conflicts
-                    || matches!(order.status, VenueStatus::Resting | VenueStatus::Executed)
-                    || [
-                        order.fill_count_fp,
-                        order.maker_fill_cost_dollars,
-                        order.taker_fill_cost_dollars,
-                        order.maker_fees_dollars,
-                        order.taker_fees_dollars,
-                    ]
-                    .into_iter()
-                    .any(|amount| amount.0 > Decimal::ZERO)
+                sources.insert(venue.to_owned());
+                let client = existing_client_id(&order.client_order_id);
+                if let Some(id) = client
+                    && let Some(evidence) = self.single_creates.pending.get(&id)
+                    && evidence.matches_cancellation(&self.orders[&id].order, order)
                 {
-                    self.observe_affirmative_order(client, Some(venue));
+                    self.single_creates.observe(client, venue);
+                } else {
+                    self.observe_affirmative_order(Some(&order.client_order_id), Some(venue));
                 }
             }
             RecoverySource::Fill(fill) => {
                 let venue = fill.order_id.as_str();
-                sources.venues.insert(Arc::from(venue));
+                sources.insert(venue.to_owned());
                 self.observe_affirmative_order(None, Some(venue));
-                if let Some(clients) = sources.links.get(venue) {
-                    for client in clients {
-                        self.observe_affirmative_order(Some(client), Some(venue));
-                    }
-                }
             }
         }
     }
@@ -1322,10 +1344,13 @@ impl PrivateState {
     ) -> bool {
         let context = &self.orders[&client];
         let order = &context.order;
-        let Some(evidence) = self.single_creates.get(&client) else {
+
+        let Some(evidence) = self.single_creates.pending.get(&client) else {
             return false;
         };
+
         let aliases = ["subaccount", "subaccount_number"];
+
         let accounts_match = aliases.iter().all(|key| {
             value
                 .get(key)
@@ -1333,44 +1358,10 @@ impl PrivateState {
         }) && (scope.subaccount == 0
             || aliases.iter().any(|key| value.get(key).is_some()));
 
-        let expected_expiry = evidence.expiration_time;
-        let expiry_matches = match order.time_in_force() {
-            TimeInForce::Gtc => {
-                expected_expiry.is_none()
-                    && order.expire_time().is_none()
-                    && ["expiration_time", "expiration_ts_ms"]
-                        .into_iter()
-                        .all(|key| value.get(key).is_none_or(Value::is_null))
-            }
-            TimeInForce::Gtd => expected_expiry.is_some_and(|seconds| {
-                u64::try_from(seconds)
-                    .ok()
-                    .and_then(|seconds| seconds.checked_mul(1_000_000_000))
-                    .map(UnixNanos::from)
-                    .is_some_and(|expiry| Some(expiry) == order.expire_time())
-                    && value.get("expiration_ts_ms").is_none_or(|expiry| {
-                        seconds
-                            .checked_mul(1_000)
-                            .is_some_and(|expected| expiry.as_i64() == Some(expected))
-                    })
-                    && value.get("expiration_time").is_none_or(|expiry| {
-                        expiry
-                            .as_str()
-                            .and_then(|timestamp| timestamp.parse::<jiff::Timestamp>().ok())
-                            .is_some_and(|actual| {
-                                jiff::Timestamp::from_second(seconds)
-                                    .is_ok_and(|expected| expected == actual)
-                            })
-                    })
-            }),
-            _ => false,
-        };
-
         accounts_match
             && value["exchange_index"].as_u64() == Some(u64::from(scope.exchange_index))
             && order.status() == OrderStatus::Submitted
             && order.venue_order_id().is_none()
-            && expiry_matches
             && value.get("self_trade_prevention_type").is_none_or(|stp| {
                 SelfTradePrevention::deserialize(stp).ok()
                     == Some(evidence.self_trade_prevention_type)
@@ -1391,7 +1382,12 @@ impl PrivateState {
         snapshot: &KalshiExecutionSnapshot,
         plans: &[OrderPlan],
     ) -> Vec<CrossCandidate> {
+        if !self.has_single_creates() {
+            return Vec::new();
+        }
+
         let barrier = self.barrier.lock().expect("settlement barrier lock");
+
         let mut candidates: Vec<_> = self
             .notices_orders
             .iter()
@@ -1399,8 +1395,7 @@ impl PrivateState {
                 let client = notice.post_only_cross_client?;
                 let candidate = CrossCandidate { client, venue };
                 (self.cross_is_current(candidate, reject_through, account, &barrier)
-                    && !sources.clients.contains(&client)
-                    && !sources.venues.contains(venue.as_str())
+                    && !sources.contains(venue.as_str())
                     && !snapshot.orders.iter().any(|row| {
                         row.order_id == venue.as_str() || row.client_order_id == client.as_str()
                     })
@@ -1419,12 +1414,14 @@ impl PrivateState {
                 .then_some(candidate)
             })
             .collect();
+
         candidates.sort_unstable_by(|a, b| {
             a.client
                 .as_str()
                 .cmp(b.client.as_str())
                 .then_with(|| a.venue.as_str().cmp(b.venue.as_str()))
         });
+
         candidates
     }
 
@@ -1438,19 +1435,23 @@ impl PrivateState {
         let Some(context) = self.orders.get(&client) else {
             return false;
         };
+
         let order = &context.order;
-        let Some(evidence) = self.single_creates.get(&client) else {
+
+        let Some(evidence) = self.single_creates.pending.get(&client) else {
             return false;
         };
+
         let Some(notice) = self.notices_orders.get(&venue) else {
             return false;
         };
+
         let Some(price) = order.price() else {
             return false;
         };
 
         evidence.ambiguous
-            && !evidence.observed_venue_ids.contains(venue.as_str())
+            && evidence.venue.as_deref() == Some(venue.as_str())
             && order.status() == OrderStatus::Submitted
             && order.account_id() == Some(account)
             && order.order_list_id().is_none()
@@ -1515,6 +1516,7 @@ impl PrivateState {
 
         // Ingress already scopes the message. Validate aliases and fields it can skip
         if instrument_id != Some(order.instrument_id())
+            || !cross_expiry_matches(order, value)
             || order.strategy_id().is_external()
             || [account, account_number, value.get("exchange_index")]
                 .into_iter()
@@ -1770,10 +1772,17 @@ impl PrivateState {
                 None => {
                     let covered = notice
                         .post_only_cross_client
-                        .filter(|client| self.bindings.get(id).is_none_or(|owner| owner == client))
                         .and_then(|client| self.orders.get(&client))
-                        .is_some_and(|order| notice.covered_by_post_only_rejection(order))
+                        .is_some_and(|order| {
+                            let client = order.order.client_order_id();
+                            notice.covered_by_post_only_rejection(order)
+                                && self
+                                    .bindings
+                                    .iter()
+                                    .all(|(venue, owner)| (venue == id) == (*owner == client))
+                        })
                         && !self.ledger.has_external(*id);
+
                     (covered
                         || crosses.iter().any(|candidate| {
                             candidate.venue == *id
@@ -1949,6 +1958,7 @@ impl PrivateState {
             self.observe_affirmative_order(None, Some(expected.as_str()));
             self.observe_affirmative_order(None, Some(&fill.order_id));
         }
+
         same_market.then_some(expected)
     }
 
@@ -2001,6 +2011,7 @@ impl PrivateState {
         self.notices_orders.retain(|id, notice| {
             notice.sequence > cutoff || crosses.iter().any(|candidate| candidate.venue == *id)
         });
+
         self.notices_positions
             .retain(|_, notice| notice.sequence > cutoff);
     }
@@ -2745,26 +2756,11 @@ impl PrivateState {
         }
 
         for report in orders {
-            let received = Self::order_report_received(cache, report);
-            let covered = report
-                .client_order_id
-                .is_some_and(|id| self.report_covered(id, None, report.filled_qty.as_decimal()));
-
-            if !received
-                && (cache.instrument_close(&report.instrument_id).is_some()
-                    || barrier.sealed(report.instrument_id) && !covered)
-            {
-                barrier.block();
-                anyhow::bail!("unapplied order report after settlement");
-            }
-
-            if !received {
+            if !self.check_order_report(cache, &mut barrier, report)? {
                 self.start = self.start.min(report.ts_accepted);
                 barrier.admit_order(report);
-                if !changed {
-                    self.record_report_admission(&mut barrier);
-                    changed = true;
-                }
+
+                self.record_report_admission(&mut barrier, &mut changed);
             }
 
             if !omissions.is_some_and(|(omitted, _)| omitted.contains(&report.venue_order_id)) {
@@ -2787,11 +2783,9 @@ impl PrivateState {
                 barrier.admit_fill(report);
                 self.start = self.start.min(report.ts_event);
 
-                if !changed {
-                    self.record_report_admission(&mut barrier);
-                    changed = true;
-                }
+                self.record_report_admission(&mut barrier, &mut changed);
             }
+
             let client = report
                 .client_order_id
                 .or_else(|| cache.client_order_id(&report.venue_order_id).copied());
@@ -2804,7 +2798,12 @@ impl PrivateState {
         Ok(())
     }
 
-    fn record_report_admission(&mut self, barrier: &mut SettlementBarrier) {
+    fn record_report_admission(&mut self, barrier: &mut SettlementBarrier, changed: &mut bool) {
+        if *changed {
+            return;
+        }
+
+        *changed = true;
         self.session = UUID4::new().to_string();
         self.epoch = None;
         barrier.invalidate(&self.session);
@@ -2845,6 +2844,28 @@ impl PrivateState {
             .client_order_id
             .and_then(|id| cache.order_ref(&id))
             .is_some_and(|order| order.filled_qty() >= report.filled_qty)
+    }
+
+    fn check_order_report(
+        &self,
+        cache: &Cache,
+        barrier: &mut SettlementBarrier,
+        report: &OrderStatusReport,
+    ) -> anyhow::Result<bool> {
+        let received = Self::order_report_received(cache, report);
+        let covered = report
+            .client_order_id
+            .is_some_and(|id| self.report_covered(id, None, report.filled_qty.as_decimal()));
+
+        if !received
+            && (cache.instrument_close(&report.instrument_id).is_some()
+                || barrier.sealed(report.instrument_id) && !covered)
+        {
+            barrier.block();
+            anyhow::bail!("unapplied order report after settlement");
+        }
+
+        Ok(received)
     }
 
     fn check_fill_report(
@@ -3051,6 +3072,7 @@ impl PrivateState {
                 // New external orders may only appear in the plans
                 plans_are_closed &= !depends_on_cross || closes(plan);
             }
+
             anyhow::ensure!(
                 plans_are_closed
                     && self.orders.values().all(|context| {
@@ -3124,6 +3146,7 @@ impl PrivateState {
                     "settlement precedes collected execution evidence"
                 );
             }
+
             apply_settlement(&mut positions, *id, *value)?;
         }
 
@@ -3224,7 +3247,7 @@ impl PrivateState {
                 .receipt(&plan.result);
         }
 
-        self.bindings.insert(plan.venue_id, id);
+        self.bind_order(plan.venue_id, id);
         self.single_creates.remove(&id);
         let accounted = self
             .orders
@@ -3330,6 +3353,7 @@ impl PrivateState {
         if !flat {
             self.flat_settlements.remove(&id);
         }
+
         self.positions_ts
             .entry(id)
             .and_modify(|last| *last = (*last).max(timestamp))
@@ -3375,6 +3399,7 @@ impl PrivateState {
             if !was_sealed {
                 self.flat_settlements.insert(instrument.id);
             }
+
             return Ok(());
         }
 
@@ -3405,31 +3430,12 @@ fn terminal_progress(order: &OrderAny, source: &VenueOrder) -> bool {
         && source.fill_count_fp.0 >= order.filled_qty().as_decimal()
 }
 
-#[derive(Debug, Default)]
-pub(super) struct RecoverySources {
-    venues: HashSet<Arc<str>>,
-    clients: HashSet<ClientOrderId>,
-    links: HashMap<Arc<str>, HashSet<Arc<str>>>,
-    venues_by_client: HashMap<Arc<str>, HashSet<Arc<str>>>,
-}
-
-impl RecoverySources {
-    fn conflicting_order_identity(&self, client: &str, venue: &str) -> bool {
-        self.links
-            .get(venue)
-            .is_some_and(|clients| clients.len() > 1 || !clients.contains(client))
-            || self
-                .venues_by_client
-                .get(client)
-                .is_some_and(|venues| venues.len() > 1 || !venues.contains(venue))
-    }
-}
+pub(super) type RecoverySources = HashSet<String>;
 
 #[derive(Debug, Default)]
 pub(super) struct RecoveryNotices {
     received: bool,
     positions: HashSet<InstrumentId>,
-    pub(super) sources: Arc<Mutex<RecoverySources>>,
 }
 
 impl RecoveryNotices {
@@ -3938,9 +3944,14 @@ pub(super) mod tests {
 
     fn neutral_recovery_row(instrument: &BinaryOption) -> VenueOrder {
         let mut row = source(instrument, OrderSide::Buy);
+        row.initial_count_fp = FixedPoint(Decimal::new(125, 2));
+        row.yes_price_dollars = FixedPoint(Decimal::new(60, 2));
+        row.no_price_dollars = FixedPoint(Decimal::new(40, 2));
+        row.self_trade_prevention_type = Field::Value(SelfTradePrevention::TakerAtCross);
         row.status = VenueStatus::Canceled;
         row.fill_count_fp = FixedPoint(Decimal::ZERO);
         row.remaining_count_fp = FixedPoint(Decimal::ZERO);
+
         for amount in [
             &mut row.maker_fill_cost_dollars,
             &mut row.taker_fill_cost_dollars,
@@ -3949,6 +3960,7 @@ pub(super) mod tests {
         ] {
             *amount = FixedPoint(Decimal::ZERO);
         }
+
         row
     }
 
@@ -4058,11 +4070,14 @@ pub(super) mod tests {
                 .time_in_force(TimeInForce::Gtd)
                 .expire_time(UnixNanos::from(expiry * 1_000_000_000));
         }
+
         submission.order = builder.build();
         submission.request = submit::request(&submission.order, None, 3, 0).unwrap();
+
         if maker {
             submission.request.self_trade_prevention_type = SelfTradePrevention::Maker;
         }
+
         submission
             .state
             .lock()
@@ -4101,6 +4116,7 @@ pub(super) mod tests {
     pub(in crate::execution) fn empty_cross_snapshot() -> KalshiExecutionSnapshot {
         let fixtures: Value =
             serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+
         KalshiExecutionSnapshot {
             orders: Vec::new(),
             fills: Vec::new(),
@@ -4120,6 +4136,7 @@ pub(super) mod tests {
                 Decimal::new(75, 2),
                 None,
                 &submission.emitter,
+                Some(submission.command_id),
             )
             .unwrap();
         state.record_single_create(&submission.order, &submission.request);
@@ -4127,6 +4144,7 @@ pub(super) mod tests {
 
     fn cross_notice(state: &mut PrivateState, wire: Value) {
         let message: KalshiWsMessage = serde_json::from_value(wire).unwrap();
+
         let _ = state.notice(
             &message,
             true,
@@ -4158,6 +4176,7 @@ pub(super) mod tests {
             total - hold
         );
         let candidates = state.cross_candidates(cutoff, account, sources, snapshot, &[]);
+
         if !qualifies {
             assert!(candidates.is_empty());
             assert_eq!(state.ledger.client_reservation(client), Some(hold));
@@ -4209,12 +4228,13 @@ pub(super) mod tests {
                 submit::POST_ONLY_CROSS_REASON,
                 true,
                 &submission.emitter,
+                Some(submission.command_id),
             )
             .unwrap();
         state
             .route_rejection(client, staged, &submission.emitter)
             .unwrap();
-        state.clear_cross_notice(venue);
+        state.record_cross_rejection(CrossCandidate { client, venue });
         assert_eq!(state.ledger.client_reservation(client), None);
         assert_eq!(state.ledger.balance().unwrap().free.as_decimal(), total);
         let order = &state.orders[&client].order;
@@ -4292,6 +4312,7 @@ pub(super) mod tests {
 
             let mut wire = cross_wire(&submission.order, "cross-recovery");
             let msg = wire["msg"].as_object_mut().unwrap();
+
             let change = match case {
                 "no_venue" => Some(("order_id", Value::Null)),
                 "no_client" => Some(("client_order_id", Value::Null)),
@@ -4336,6 +4357,7 @@ pub(super) mod tests {
                     if case == "omitted_expiry" {
                         msg.insert("self_trade_prevention_type".into(), "taker_at_cross".into());
                     }
+
                     (variant != 2).then_some((
                         "expiration_ts_ms",
                         (ms + i64::from(case == "wrong_expiry" && variant == 0)).into(),
@@ -4359,6 +4381,7 @@ pub(super) mod tests {
                     msg.insert(key.into(), value);
                 }
             }
+
             cross_notice(&mut submission.state.lock().unwrap(), wire);
             cross_oracle(
                 &submission,
@@ -4418,13 +4441,16 @@ pub(super) mod tests {
                 value
             };
         }
+
         {
             let mut state = submission.state.lock().unwrap();
             cross_notice(&mut state, wire);
+
             if !qualifies {
                 cross_notice(&mut state, omitted);
             }
         }
+
         cross_oracle(
             &submission,
             &mut output,
@@ -4437,7 +4463,7 @@ pub(super) mod tests {
 
     #[rstest]
     #[case::decode(false, false, "{", None, false)]
-    #[case::response(true, false, "{}", None, true)]
+    #[case::response(true, false, "{}", None, false)]
     #[case::wrapped_decode(false, true, "{}", Some(b"{".as_slice()), false)]
     #[case::wrapped_response(true, true, "{", None, false)]
     #[case::original_utf8(true, false, "{}", Some(b"{\"detail\":\"\xff\"}".as_slice()), false)]
@@ -4459,13 +4485,16 @@ pub(super) mod tests {
         admit_cross(&mut other);
 
         while output.try_recv().is_ok() {}
+
         while other_output.try_recv().is_ok() {}
+
         let evidence = Box::new(ResponseEvidence {
             body: retained.to_owned().into(),
             venue: None,
             retry_after: None,
             request_id: None,
         });
+
         let retained_error = if response {
             KalshiHttpError::Response {
                 status: 201,
@@ -4480,11 +4509,13 @@ pub(super) mod tests {
                 evidence,
             }
         };
+
         let retained_error = if wrapped {
             KalshiHttpError::AfterSend(Box::new(retained_error))
         } else {
             retained_error
         };
+
         assert!(!submission.resolve_outcome(
             Err(retained_error),
             Some(submit::SingleCreateBody(original))
@@ -4523,95 +4554,157 @@ pub(super) mod tests {
     }
 
     #[rstest]
-    #[case::forward(false)]
-    #[case::reverse(true)]
-    fn recovery_source_links_match_the_observed_relation(#[case] reverse: bool) {
-        let (mut submission, _output, _refresh) =
-            cross_submission("index-active", false, false, true);
-        admit_cross(&mut submission);
-        let mut state = submission.state.lock().unwrap();
+    fn recovery_shares_venue_evidence_until_last_create_resolves() {
+        let (mut first, _output, _refresh) = cross_submission("first", false, false, true);
+        let (mut second, _output, _refresh) = cross_submission("second", false, false, true);
+        second.state = Arc::clone(&first.state);
+        admit_cross(&mut first);
+        admit_cross(&mut second);
+        let mut state = first.state.lock().unwrap();
         let mut sources = RecoverySources::default();
-        let mut row = neutral_recovery_row(&submission.definition);
-        let clients = [
-            "raw-index-alpha",
-            "raw-index-beta",
-            "raw-index-gamma",
-            "absent",
-        ];
-        let venues = ["index-1", "index-2", "index-3", "absent"];
-        let mut edges = [(0, 0), (1, 1), (0, 0), (0, 2), (2, 0), (0, 1), (1, 1)];
-        if reverse {
-            edges.reverse();
-        }
-        let check = |sources: &RecoverySources, observed: &[(usize, usize)]| {
-            for (i, client) in clients.iter().enumerate() {
-                for (j, venue) in venues.iter().enumerate() {
-                    assert_eq!(
-                        sources.conflicting_order_identity(client, venue),
-                        observed.iter().any(|&(c, v)| (c == i) != (v == j)),
-                        "{client} {venue} {observed:?}"
-                    );
-                }
-            }
-        };
-        check(&sources, &[]);
-
-        for (index, &(c, v)) in edges.iter().enumerate() {
-            row.client_order_id = clients[c].to_owned();
-            row.order_id = venues[v].to_owned();
-            assert!(existing_client_id(&row.client_order_id).is_none());
-            state.observe_recovery_source(&mut sources, RecoverySource::Order(&row));
-            check(&sources, &edges[..=index]);
-        }
-        assert!(sources.clients.is_empty());
-        assert_eq!(sources.links[venues[0]].len(), 2);
-        assert_eq!(sources.venues_by_client[clients[0]].len(), 3);
-
-        row.client_order_id.clear();
-        row.order_id = "empty-client-venue".to_owned();
-        state.observe_recovery_source(&mut sources, RecoverySource::Order(&row));
-        let fixtures: Value =
-            serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
-        let mut fill: Fill = serde_json::from_value(fixtures["fills"]["fills"][0].clone()).unwrap();
-        fill.order_id = "fill-only-venue".to_owned();
-        state.observe_recovery_source(&mut sources, RecoverySource::Fill(&fill));
-        for venue in [&row.order_id, &fill.order_id] {
-            assert!(sources.venues.contains(venue.as_str()));
-            assert!(!sources.links.contains_key(venue.as_str()));
-            assert!(!sources.conflicting_order_identity("absent", venue));
-        }
-        assert!(!sources.venues_by_client.contains_key(""));
-        check(&sources, &edges);
-
-        let mut active_pass = RecoverySources::default();
-
+        let mut row = neutral_recovery_row(&first.definition);
         for i in 0..1_000 {
             row.client_order_id = format!("indexed-client-{i}");
             row.order_id = format!("indexed-venue-{i}");
+
             for _ in 0..2 {
-                state.observe_recovery_source(&mut active_pass, RecoverySource::Order(&row));
+                state.observe_recovery_source(&mut sources, RecoverySource::Order(&row));
+            }
+
+            assert!(existing_client_id(&row.client_order_id).is_none());
+        }
+
+        assert_eq!(sources.len(), 1_000);
+        assert_eq!(state.single_creates.venues.len(), 1_000);
+        assert_eq!(state.single_creates.pending.len(), 2);
+        cross_notice(&mut state, cross_wire(&first.order, "indexed-venue-500"));
+        assert!(
+            !state
+                .single_creates
+                .pending
+                .contains_key(&first.order.client_order_id())
+        );
+        assert_eq!(state.single_creates.venues.len(), 1_000);
+        state.bind_order("indexed-venue-999".into(), "bound-client".into());
+        state.observe_recovery_source(&mut sources, RecoverySource::Order(&row));
+        assert_eq!(state.single_creates.venues.len(), 999);
+        state.resolve_single_create(&second.order, true);
+        assert!(state.single_creates.venues.is_empty());
+    }
+
+    #[rstest]
+    #[case::different_venue("venue")]
+    #[case::shared_venue("collision")]
+    #[case::same_identity("same")]
+    #[case::external("external")]
+    #[case::unknown("unknown")]
+    #[case::remaining("remaining")]
+    #[case::price("price")]
+    #[case::quantity("quantity")]
+    #[case::prevention("prevention")]
+    fn recovery_identity_survives_failed_pass(#[case] case: &str) {
+        let (mut submission, mut output, _refresh) =
+            cross_submission("failed-pass", false, false, true);
+        admit_cross(&mut submission);
+
+        while output.try_recv().is_ok() {}
+
+        {
+            let mut state = submission.state.lock().unwrap();
+            state.resolve_single_create(&submission.order, false);
+            let mut row = neutral_recovery_row(&submission.definition);
+            row.client_order_id = submission.order.client_order_id().to_string();
+            row.order_id = "cross-recovery".to_owned();
+
+            match case {
+                "venue" | "collision" => row.order_id = "previous".to_owned(),
+                "external" => row.client_order_id.clear(),
+                "unknown" => row.status = VenueStatus::Unknown,
+                "remaining" => row.remaining_count_fp = FixedPoint(Decimal::ONE),
+                "price" => {
+                    row.yes_price_dollars = FixedPoint(Decimal::new(61, 2));
+                    row.no_price_dollars = FixedPoint(Decimal::new(39, 2));
+                }
+                "quantity" => row.initial_count_fp = FixedPoint(Decimal::from(2)),
+                "prevention" => {
+                    row.self_trade_prevention_type = Field::Value(SelfTradePrevention::Maker);
+                }
+                "same" => (),
+                _ => unreachable!(),
+            }
+
+            let mut sources = RecoverySources::default();
+            state.observe_recovery_source(&mut sources, RecoverySource::Order(&row));
+
+            if case == "collision" {
+                let mut notice = cross_wire(&submission.order, "previous");
+                notice["msg"]["client_order_id"] = "another-client".into();
+                cross_notice(&mut state, notice);
+                state.clear_notices(u64::MAX, &[]);
+                assert!(!state.has_single_creates());
             }
         }
-        assert_eq!(active_pass.links.len(), 1_000);
-        assert_eq!(active_pass.venues_by_client.len(), 1_000);
-        assert!(active_pass.links.values().all(|clients| clients.len() == 1));
-        assert!(
-            active_pass
-                .venues_by_client
-                .values()
-                .all(|venues| venues.len() == 1)
-        );
 
-        for i in [0, 500, 999] {
-            let client = format!("indexed-client-{i}");
-            let venue = format!("indexed-venue-{i}");
-            assert!(!active_pass.conflicting_order_identity(&client, &venue));
-            assert!(active_pass.conflicting_order_identity(&client, "absent"));
-            assert!(active_pass.conflicting_order_identity("absent", &venue));
+        cross_notice(
+            &mut submission.state.lock().unwrap(),
+            cross_wire(&submission.order, "cross-recovery"),
+        );
+        cross_oracle(
+            &submission,
+            &mut output,
+            &RecoverySources::default(),
+            &empty_cross_snapshot(),
+            case == "same",
+            false,
+        );
+    }
+
+    #[rstest]
+    #[case::venue(false, false)]
+    #[case::second_binding(false, true)]
+    #[case::expiry(true, false)]
+    fn post_only_cross_replay_identity(#[case] expiry: bool, #[case] second_binding: bool) {
+        let (mut submission, mut output, _refresh) = cross_submission("replay", true, false, true);
+        admit_cross(&mut submission);
+
+        while output.try_recv().is_ok() {}
+        let notice = cross_wire(&submission.order, "cross-recovery");
+
+        {
+            let mut state = submission.state.lock().unwrap();
+            state.resolve_single_create(&submission.order, false);
+            cross_notice(&mut state, notice.clone());
         }
-        assert!(!active_pass.conflicting_order_identity("absent", "absent"));
-        check(&RecoverySources::default(), &[]);
-        assert!(state.has_single_creates());
+
+        cross_oracle(
+            &submission,
+            &mut output,
+            &RecoverySources::default(),
+            &empty_cross_snapshot(),
+            true,
+            false,
+        );
+        let mut state = submission.state.lock().unwrap();
+        cross_notice(&mut state, notice);
+        state.check_order_notices([], u64::MAX).unwrap();
+        state.clear_notices(u64::MAX, &[]);
+        let mut replay = cross_wire(&submission.order, "cross-recovery");
+        if expiry {
+            replay["msg"]["expiration_ts_ms"] =
+                (submission.order.expire_time().unwrap().as_millis() + 1).into();
+        } else {
+            if second_binding {
+                state.bind_order(
+                    VenueOrderId::from("other-venue"),
+                    submission.order.client_order_id(),
+                );
+            }
+
+            replay["msg"]["order_id"] = "other-venue".into();
+        }
+
+        cross_notice(&mut state, replay);
+        assert!(state.check_order_notices([], u64::MAX).is_err());
     }
 
     #[rstest]
@@ -4644,12 +4737,11 @@ pub(super) mod tests {
         let mut fill: Fill = serde_json::from_value(fixtures["fills"]["fills"][0].clone()).unwrap();
         fill.order_id.clone_from(&row.order_id);
         let notice = cross_wire(&affected.order, "index-ws-venue");
+
         let observe = |state: &mut PrivateState, sources: &mut RecoverySources| {
             if use_fill {
                 state.observe_recovery_source(sources, RecoverySource::Fill(&fill));
             } else {
-                let message = serde_json::from_value(notice.clone()).unwrap();
-                state.observe_notice_identity(&message, sources);
                 cross_notice(state, notice.clone());
             }
         };
@@ -4657,10 +4749,13 @@ pub(super) mod tests {
         if !rest_first {
             observe(&mut state, &mut sources);
         }
+
         state.observe_recovery_source(&mut sources, RecoverySource::Order(&row));
+
         if rest_first {
             observe(&mut state, &mut sources);
         }
+
         state.clear_notices(u64::MAX, &[]);
         cross_notice(&mut state, cross_wire(&affected.order, &row.order_id));
         cross_notice(
@@ -4698,6 +4793,7 @@ pub(super) mod tests {
         if reverse {
             orders.reverse();
         }
+
         let mut sources = RecoverySources::default();
         let mut row = neutral_recovery_row(&first.definition);
         row.order_id = "index-shared-venue".to_owned();
@@ -4707,7 +4803,8 @@ pub(super) mod tests {
             row.client_order_id = order.client_order_id().to_string();
             state.observe_recovery_source(&mut sources, RecoverySource::Order(&row));
         }
-        assert_eq!(sources.links[row.order_id.as_str()].len(), 2);
+
+        assert_eq!(sources.len(), 1);
         assert!(!state.has_single_creates());
 
         for order in orders {
@@ -4718,6 +4815,7 @@ pub(super) mod tests {
                 Some(Decimal::new(75, 2))
             );
         }
+
         assert!(
             state
                 .cross_candidates(
@@ -4779,6 +4877,7 @@ pub(super) mod tests {
                 .unwrap();
             assert!(state.reports_admitted);
         }
+
         admit_cross(&mut submission);
         assert!(matches!(
             output.try_recv().unwrap(),
@@ -4864,6 +4963,7 @@ pub(super) mod tests {
                         now,
                         Decimal::ZERO,
                         &submission.emitter,
+                        Some(submission.command_id),
                     )
                     .unwrap();
                 assert!(matches!(
@@ -4885,6 +4985,7 @@ pub(super) mod tests {
                         now,
                         now,
                         false,
+                        None,
                     )))
                     .unwrap();
                 submission.state.lock().unwrap().restore(other);
@@ -4897,12 +4998,14 @@ pub(super) mod tests {
                     "different-venue"
                 }
                 .to_owned();
+
                 row.client_order_id = if case == "rest_client" {
                     id.as_str()
                 } else {
                     "different-client"
                 }
                 .to_owned();
+
                 submission
                     .state
                     .lock()
@@ -4918,6 +5021,7 @@ pub(super) mod tests {
                     serde_json::from_value(fixtures["fills"]["fills"][0].clone()).unwrap();
                 fill.ticker = submission.order.instrument_id().symbol.to_string();
                 fill.market_ticker.clone_from(&fill.ticker);
+
                 let ws_venue = if case == "ws_fill" {
                     venue.as_str()
                 } else {
@@ -4933,6 +5037,7 @@ pub(super) mod tests {
                     let instrument = other.instrument_id();
                     let client = other.client_order_id();
                     let quantity = other.quantity();
+
                     let other_fill = OrderFilled::new(
                         trader,
                         strategy,
@@ -4954,7 +5059,9 @@ pub(super) mod tests {
                         None,
                         Some(Money::from_decimal_exact(Decimal::ZERO, Currency::USD()).unwrap()),
                         None,
+                        None,
                     );
+
                     other
                         .apply(OrderEventAny::Accepted(OrderAccepted::new(
                             trader,
@@ -4967,6 +5074,7 @@ pub(super) mod tests {
                             now,
                             now,
                             false,
+                            None,
                         )))
                         .unwrap();
                     other.apply(OrderEventAny::Filled(other_fill)).unwrap();
@@ -4980,11 +5088,13 @@ pub(super) mod tests {
                         )
                         .unwrap();
                 }
+
                 let event = serde_json::json!({"type": "fill", "sid": 1, "msg": {
                     "trade_id": fill.fill_id, "order_id": ws_venue, "market_ticker": fill.ticker,
                     "client_order_id": if case == "ws_client" { id.as_str() } else { "unrelated-client" },
                 }});
                 cross_notice(&mut state, event);
+
                 if case == "ws_client" {
                     state
                         .check_recovery_notices(
@@ -5023,6 +5133,7 @@ pub(super) mod tests {
                     }
                     _ => unreachable!(),
                 }
+
                 cross_notice(&mut submission.state.lock().unwrap(), prior);
             }
             _ => (),
@@ -5062,6 +5173,7 @@ pub(super) mod tests {
         if notice_first {
             cross_notice(&mut target.state.lock().unwrap(), wire.clone());
         }
+
         let fixtures: Value =
             serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
         let mut response = fixtures["create"].clone();
@@ -5101,6 +5213,7 @@ pub(super) mod tests {
                     submit::POST_ONLY_CROSS_REASON,
                     true,
                     &target.emitter,
+                    Some(target.command_id),
                 )
                 .unwrap();
             state
@@ -5143,6 +5256,7 @@ pub(super) mod tests {
                 ExecutionEvent::Order(OrderEventAny::Rejected(event))
                 if event.client_order_id == target_id && event.due_post_only && !event.reconciliation));
         }
+
         assert!(events.try_recv().is_err());
         assert!(requester_events.try_recv().is_err());
     }
@@ -7392,6 +7506,7 @@ pub(super) mod tests {
         let sender: EventSender<_> = sender.into();
         let barrier = Arc::clone(&state.barrier);
         let _registration = Registration::new(sender.clone(), &barrier);
+
         let close = InstrumentClose::new(
             id,
             Price::from("1.00"),
@@ -7399,6 +7514,7 @@ pub(super) mod tests {
             initial_ts,
             initial_ts,
         );
+
         assert!(!publish_close(&sender, close).unwrap());
 
         if prepare_first {
@@ -7419,6 +7535,7 @@ pub(super) mod tests {
                 );
             }
         }
+
         assert!(events.is_empty());
 
         let report = PositionStatusReport::new(
@@ -7432,6 +7549,7 @@ pub(super) mod tests {
             None,
             None,
         );
+
         state.apply_position(report.clone(), &emitter).unwrap();
         assert!(
             matches!(events.try_recv().unwrap(), ExecutionEvent::Report(ExecutionReport::Position(actual)) if *actual == report)
@@ -7439,12 +7557,14 @@ pub(super) mod tests {
         state.invalidate_coverage();
 
         let timestamp = UnixNanos::from(timestamp);
+
         let settlements = [Settlement {
             instrument_id: id,
             value,
             ts_event: timestamp,
             net: None,
         }];
+
         let projected = state.preview(&[], &state.positions, &settlements, &[]);
         let settled = state.settle(
             &instrument,
@@ -7466,9 +7586,11 @@ pub(super) mod tests {
                 .unwrap();
             state.epoch = Some((1, 1));
             state.publish_balance(&emitter, current_ts).unwrap();
+
             let ExecutionEvent::Account(account) = events.try_recv().unwrap() else {
                 panic!("expected the marked account");
             };
+
             cache.add_account(AccountAny::from(account)).unwrap();
             barrier
                 .lock()
@@ -7494,6 +7616,7 @@ pub(super) mod tests {
             );
             assert!(!publish_close(&sender, close).unwrap());
         }
+
         assert_eq!(state.positions_ts[&id], current_ts);
         assert!(events.is_empty());
         assert!(closes.is_empty());
@@ -9362,12 +9485,14 @@ pub(super) mod tests {
             &[],
         );
         assert_eq!(crosses, [CrossCandidate { client, venue }]);
+
         let settlements = [Settlement {
             instrument_id: instrument.id,
             value: Decimal::ONE,
             ts_event: ts_settled,
             net: None,
         }];
+
         state
             .check_settlements(&[], &settlements, &crosses)
             .unwrap();
@@ -9409,10 +9534,10 @@ pub(super) mod tests {
         );
         assert!(!barrier.sealed(instrument.id));
         let rejection = state
-            .stage_rejection(client, submit::POST_ONLY_CROSS_REASON, true, emitter)
+            .stage_rejection(client, submit::POST_ONLY_CROSS_REASON, true, emitter, None)
             .unwrap();
         barrier.receipt(state.route_rejection(client, rejection, emitter).unwrap());
-        state.clear_cross_notice(venue);
+        state.record_cross_rejection(CrossCandidate { client, venue });
         state
             .settle(
                 instrument,
