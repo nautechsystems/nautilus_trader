@@ -217,8 +217,10 @@ currency and conversion is enabled, `base_currency_equity` is the whole account 
 - Each other balance is valued through its spot pair into the funding currency, such as `BTCUSDT`, with the
   [price fallback](#price-fallback) for a long or short position according to the sign of the balance. A pair on
   the account's own venue takes precedence.
-- The value is `None` when the account was funded in several currencies, or when a held currency has no such
-  pair or no price. A pair without a price also appears in `unpriced_instruments`.
+- If the account has no single funding currency or any other non-zero balance lacks a direct pair, the
+  snapshot leaves `base_currency_equity` as `None` and skips price checks for funding conversion.
+- Otherwise, if no matching pair has a usable price for a holding, the snapshot lists its preferred pair in
+  `unpriced_instruments` and leaves `base_currency_equity` as `None`.
 
 `total_equity` always keeps the native amounts.
 
@@ -428,8 +430,9 @@ analyzer falls back to position returns. An explicit tearsheet currency can sele
 equity where available.
 
 :::warning
-Annualized statistics such as the Sharpe ratio treat each return as one trading day. Position returns hold one
-value per closed position, so annualized statistics calculated from them do not describe the account.
+Annualized statistics based on position returns describe closed positions, not daily changes in account equity.
+The Sharpe ratio compounds returns within each UTC day and defaults to 252 days per year, even when the
+series includes weekends.
 :::
 
 For multi-currency portfolio returns, convert balances to a common currency first. Then calculate percentage

@@ -51,6 +51,7 @@ from nautilus_trader.analysis import tearsheet
 from nautilus_trader.analysis import themes
 from nautilus_trader.model import AccountId
 from nautilus_trader.model import Currency
+from nautilus_trader.model import CurrencyType
 from nautilus_trader.model import Money
 from nautilus_trader.model import Venue
 
@@ -1474,6 +1475,7 @@ def test_snapshot_equity_series_samples_midnight_in_requested_currency(
         target_currency="USD",
         account_id="SIM-001",
         one_day_ns=pd.Timedelta(days=1).value,
+        use_base_equity=False,
     )
 
     assert equity.index.tolist() == [pd.Timestamp(expected, tz="UTC")]
@@ -1625,6 +1627,25 @@ def test_resolve_snapshot_equity_rejects_implicit_multi_currency_total() -> None
     assert tearsheet._resolve_snapshot_equity(DummySnapshot(), None) is None
 
 
+@pytest.mark.parametrize("target_currency", [None, "TST18"])
+def test_resolve_snapshot_equity_rejects_unsupported_float_precision(
+    target_currency: str | None,
+) -> None:
+    """
+    Fall back to account reports when the funding token exceeds float precision.
+    """
+    token = Currency("TST18", 18, 0, "Test token", CurrencyType.CRYPTO)
+    balance = Money.from_raw(10**18, token)
+
+    snapshot = SimpleNamespace(
+        base_currency=None,
+        base_currency_equity=balance,
+        total_equity=[balance, Money.zero(Currency.from_str("USDT"))],
+    )
+
+    assert tearsheet._resolve_snapshot_equity(snapshot, target_currency) is None
+
+
 @pytest.mark.parametrize("target_currency", [None, "USDT"])
 def test_resolve_snapshot_equity_uses_whole_account_without_base_currency(
     target_currency: str | None,
@@ -1651,7 +1672,7 @@ def test_resolve_snapshot_equity_uses_whole_account_without_base_currency(
         pytest.param(None, [1_000.0, 600.0, 500.0], id="unresolved"),
     ],
 )
-def test_snapshot_equity_series_does_not_mix_account_value_and_cash(
+def test_collect_snapshot_equity_does_not_mix_account_value_and_cash(
     last_base_equity: float | None,
     expected: list[float],
 ) -> None:
@@ -1674,16 +1695,17 @@ def test_snapshot_equity_series_does_not_mix_account_value_and_cash(
         ]
     ]
 
-    result = tearsheet._snapshot_equity_series(
-        snapshots=snapshots,
+    result = tearsheet._collect_snapshot_equity(
+        venues=[Venue("BINANCE")],
+        cache=SimpleNamespace(account_for_venue=lambda _: SimpleNamespace(id="BINANCE-001")),
+        portfolio=SimpleNamespace(snapshots=lambda _: snapshots),
         target_currency="USDT",
-        account_id="BINANCE-001",
         one_day_ns=pd.Timedelta(days=1).value,
     )
 
     assert result is not None
     equity, currencies = result
-    assert equity.tolist() == expected
+    assert equity["BINANCE-001"].tolist() == expected
     assert currencies == {"USDT"}
 
 

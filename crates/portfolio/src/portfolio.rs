@@ -1224,7 +1224,7 @@ impl Portfolio {
             return None;
         }
 
-        Money::from_decimal(total, target).ok()
+        Money::from_decimal_native(total, target).ok()
     }
 
     /// Returns spot instruments into `quote` for each currency in `equity`, sorted by
@@ -3422,7 +3422,8 @@ impl Portfolio {
                 .instrument(instrument_id)
                 .is_some_and(Instrument::allows_negative_price)
         };
-        let is_valid = |price: &Price| price.as_decimal() > Decimal::ZERO || allows_non_positive();
+        let is_valid =
+            |price: &Price| !price.is_sentinel() && (price.is_positive() || allows_non_positive());
         let mark_price = if self.config.use_mark_prices {
             cache.mark_price(instrument_id).map(|mark| mark.value)
         } else {
