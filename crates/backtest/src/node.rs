@@ -1061,25 +1061,15 @@ mod tests {
         types::{Money, Price, Quantity},
     };
     use nautilus_persistence::config::DataCatalogConfig;
-    #[cfg(feature = "python")]
-    use pyo3::{ffi::c_str, prelude::*, types::PyDict};
     use rstest::rstest;
 
     use super::*;
     use crate::{
-        config::{
-            BacktestEngineConfig, BacktestVenueConfig, MAX_BACKTEST_CHUNK_SIZE,
-            SimulatedVenueConfig,
-        },
+        config::{BacktestEngineConfig, MAX_BACKTEST_CHUNK_SIZE, SimulatedVenueConfig},
         modules::{
             AccountAdjustmentOutcome, ExchangeContext, SimulationModule, SimulationModuleHandle,
             SimulationModuleResult,
         },
-    };
-    #[cfg(feature = "python")]
-    use crate::{
-        modules::SimulationModuleAny,
-        python::modules::{PySimulationModule, PythonSimulationModule},
     };
 
     fn quote(ts_init: u64) -> Data {
@@ -1708,82 +1698,6 @@ mod tests {
         assert_eq!(error.to_string(), "injected stream failure");
         assert!(engine.kernel().trader.borrow().is_stopped());
         assert!(engine.get_result().run_finished.is_some());
-    }
-
-    #[cfg(feature = "python")]
-    #[rstest]
-    fn build_engine_accepts_python_module_from_node_config() {
-        Python::initialize();
-
-        Python::attach(|py| {
-            let locals = PyDict::new(py);
-            locals
-                .set_item("SimulationModule", py.get_type::<PySimulationModule>())
-                .unwrap();
-            let module = py
-                .eval(
-                    c_str!(
-                        "type('NodeSimulationModule', (SimulationModule,), {\
-                            'process': lambda self, ts_now, context: \
-                                (setattr(self, 'calls', self.calls + 1), [])[1]\
-                        })()"
-                    ),
-                    None,
-                    Some(&locals),
-                )
-                .unwrap();
-            module.setattr("calls", 0).unwrap();
-
-            let venue = BacktestVenueConfig::builder()
-                .name("SIM")
-                .oms_type(OmsType::Netting)
-                .account_type(AccountType::Margin)
-                .book_type(BookType::L1_MBP)
-                .starting_balances(vec!["1000 USD".to_string()])
-                .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()))
-                .modules(vec![SimulationModuleAny::Python(
-                    PythonSimulationModule::new(module.clone().unbind()),
-                )])
-                .build()
-                .unwrap();
-            let config = BacktestRunConfig::builder()
-                .venues(vec![venue])
-                .data(Vec::new())
-                .build()
-                .unwrap();
-            let mut engine = build_engine(&config, &default_catalog_factories())
-                .unwrap()
-                .engine;
-
-            engine.run(None, None, None, false).unwrap();
-
-            assert_eq!(
-                module.getattr("calls").unwrap().extract::<u32>().unwrap(),
-                1
-            );
-        });
-    }
-
-    #[rstest]
-    fn test_build_engine_rejects_venue_without_fee_model() {
-        let venue = BacktestVenueConfig::builder()
-            .name("SIM")
-            .oms_type(OmsType::Netting)
-            .account_type(AccountType::Margin)
-            .book_type(BookType::L1_MBP)
-            .starting_balances(vec!["1_000_000 USD".to_string()])
-            .build()
-            .unwrap();
-        let config = BacktestRunConfig::builder()
-            .venues(vec![venue])
-            .data(Vec::new())
-            .build()
-            .unwrap();
-        let err = build_engine(&config, &default_catalog_factories()).unwrap_err();
-        assert!(
-            err.to_string().contains("explicit fee_model"),
-            "unexpected error: {err}"
-        );
     }
 
     #[rstest]

@@ -13,8 +13,6 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-#![cfg(feature = "examples")]
-
 use nautilus_backtest::{
     config::{BacktestEngineConfig, SimulatedVenueConfig},
     engine::BacktestEngine,
@@ -23,7 +21,7 @@ use nautilus_execution::models::fee::{FeeModelAny, MakerTakerFeeModel};
 use nautilus_model::{
     data::{Data, QuoteTick},
     enums::{AccountType, BookType, OmsType},
-    identifiers::{InstrumentId, StrategyId, Venue},
+    identifiers::{InstrumentId, Venue},
     instruments::{CryptoPerpetual, Instrument, InstrumentAny, stubs::crypto_perpetual_ethusdt},
     types::{Money, Price, Quantity},
 };
@@ -125,39 +123,4 @@ fn test_from_config_generates_orders(crypto_perpetual_ethusdt: CryptoPerpetual) 
         bt_result.total_positions > 0,
         "Expected positions from filled orders",
     );
-}
-
-#[rstest]
-fn test_from_config_with_custom_strategy_id(crypto_perpetual_ethusdt: CryptoPerpetual) {
-    let mut engine = create_engine();
-    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt);
-    let instrument_id = instrument.id();
-    engine.add_instrument(&instrument).unwrap();
-
-    let mut config = EmaCrossConfig::builder()
-        .instrument_id(instrument_id)
-        .trade_size(Quantity::from("0.100"))
-        .fast_period(5)
-        .slow_period(15)
-        .build();
-    config.base.strategy_id = Some(StrategyId::from("MY_EMA-002"));
-    config.base.order_id_tag = Some("002".to_string());
-
-    engine.add_strategy(EmaCross::from_config(config)).unwrap();
-
-    // Flat data to verify startup and shutdown without panics
-    let quotes: Vec<Data> = (0..20_u64)
-        .map(|i| {
-            quote(
-                instrument_id,
-                "999.95",
-                "1000.05",
-                1_000_000_000 + i * 1_000_000_000,
-            )
-        })
-        .collect();
-    engine.add_data(quotes, None, true, true).unwrap();
-
-    engine.run(None, None, None, false).unwrap();
-    assert_eq!(engine.get_result().iterations, 20);
 }

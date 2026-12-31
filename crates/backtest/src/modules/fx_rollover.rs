@@ -892,7 +892,6 @@ mod tests {
     use nautilus_model::identifiers::{InstrumentId, Venue};
     use rstest::rstest;
     use rust_decimal_macros::dec;
-    use serde_json::json;
 
     use super::*;
 
@@ -952,62 +951,6 @@ mod tests {
     }
 
     #[rstest]
-    fn test_interest_rate_record_serializes_to_json() {
-        let record = InterestRateRecord {
-            location: "AUS".into(),
-            time: "2020-Q1".into(),
-            value: dec!(0.75),
-        };
-
-        let value = serde_json::to_value(&record).unwrap();
-
-        assert_eq!(
-            value,
-            json!({
-                "location": "AUS",
-                "time": "2020-Q1",
-                "value": "0.75",
-            })
-        );
-    }
-
-    #[rstest]
-    fn test_calculator_quarterly_lookup() {
-        let calc = RolloverInterestCalculator::new(sample_records());
-        let date = Date::new(2020, 2, 15).unwrap();
-        let instrument_id = InstrumentId::from("AUDUSD.SIM");
-
-        let rate = calc.calc_overnight_rate(instrument_id, date).unwrap();
-
-        // (0.75 - 1.50) / 365 / 100 = -0.00002054...
-        let expected = (dec!(0.75) - dec!(1.50)) / dec!(36500);
-        assert_eq!(rate, expected);
-    }
-
-    #[rstest]
-    fn test_calculator_monthly_preferred_over_quarterly() {
-        let calc = RolloverInterestCalculator::new(sample_records());
-        let date = Date::new(2020, 1, 15).unwrap();
-        let instrument_id = InstrumentId::from("USDJPY.SIM");
-
-        let rate = calc.calc_overnight_rate(instrument_id, date).unwrap();
-
-        // Monthly USD rate (1.55) preferred over quarterly (1.50)
-        let expected = (dec!(1.55) - (dec!(-0.10))) / dec!(36500);
-        assert_eq!(rate, expected);
-    }
-
-    #[rstest]
-    fn test_calculator_missing_currency() {
-        let calc = RolloverInterestCalculator::new(sample_records());
-        let date = Date::new(2020, 1, 15).unwrap();
-        let instrument_id = InstrumentId::from("EURGBP.SIM");
-
-        let result = calc.calc_overnight_rate(instrument_id, date);
-        assert!(result.is_err());
-    }
-
-    #[rstest]
     fn test_module_reset() {
         let module = FXRolloverInterestModule::new(sample_records());
         module.initialize_rollover_day(Date::new(2020, 1, 15).unwrap());
@@ -1055,60 +998,6 @@ mod tests {
                 (date, instrument_id, RolloverFailureKind::Rate),
                 (next_date, instrument_id, RolloverFailureKind::Rate),
             ])
-        );
-    }
-
-    #[rstest]
-    #[case("CAN", "CADUSD.SIM")]
-    #[case("ZAF", "ZARUSD.SIM")]
-    fn test_calculator_maps_oecd_location_code(#[case] location: &str, #[case] symbol: &str) {
-        let records = vec![
-            InterestRateRecord {
-                location: location.to_string(),
-                time: "2020-Q1".to_string(),
-                value: dec!(2.0),
-            },
-            InterestRateRecord {
-                location: "USA".to_string(),
-                time: "2020-Q1".to_string(),
-                value: dec!(1.5),
-            },
-        ];
-        let calc = RolloverInterestCalculator::new(records);
-        let date = Date::new(2020, 2, 15).unwrap();
-
-        let rate = calc
-            .calc_overnight_rate(InstrumentId::from(symbol), date)
-            .unwrap();
-        let expected = (dec!(2.0) - dec!(1.5)) / dec!(36500);
-
-        assert_eq!(rate, expected);
-    }
-
-    #[rstest]
-    fn test_calculator_rejects_rate_difference_overflow() {
-        let records = vec![
-            InterestRateRecord {
-                location: "AUS".to_string(),
-                time: "2020-Q1".to_string(),
-                value: Decimal::MAX,
-            },
-            InterestRateRecord {
-                location: "USA".to_string(),
-                time: "2020-Q1".to_string(),
-                value: Decimal::MIN,
-            },
-        ];
-        let calculator = RolloverInterestCalculator::new(records);
-        let error = calculator
-            .calc_overnight_rate(
-                InstrumentId::from("AUDUSD.SIM"),
-                Date::new(2020, 1, 15).unwrap(),
-            )
-            .unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "overnight interest rate calculation overflow"
         );
     }
 

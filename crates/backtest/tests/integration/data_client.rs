@@ -13,19 +13,23 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, process::Command, rc::Rc};
 
 use nautilus_backtest::data_client::BacktestDataClient;
 use nautilus_common::{
     cache::Cache,
+    clients::DataClient,
     clock::{Clock, VirtualClock},
-    messages::data::{DataCommand, SubscribeCommand, SubscribeOptionChain},
+    messages::data::{
+        DataCommand, RequestInstruments, RequestOptionChainReferencePrice, SubscribeBars,
+        SubscribeCommand, SubscribeOptionChain, UnsubscribeBars,
+    },
     msgbus::MessageBus,
 };
 use nautilus_core::{UUID4, UnixNanos};
 use nautilus_data::{client::DataClientAdapter, engine::DataEngine};
 use nautilus_model::{
-    data::option_chain::StrikeRange,
+    data::{BarType, option_chain::StrikeRange},
     enums::OptionKind,
     identifiers::{ClientId, InstrumentId, OptionSeriesId, Symbol, TraderId, Venue},
     instruments::{CryptoOption, InstrumentAny},
@@ -34,6 +38,8 @@ use nautilus_model::{
 };
 use rstest::rstest;
 use ustr::Ustr;
+
+use crate::start_log_capture;
 
 const EXPIRATION_NS: u64 = 1_704_067_200_000_000_000;
 
@@ -71,6 +77,119 @@ fn make_btc_option(strike: &str, kind: OptionKind) -> InstrumentAny {
             .build()
             .unwrap(),
     )
+}
+
+#[rstest]
+fn test_bar_list_hooks_accept_every_full_type() {
+    let venue = Venue::from("SIM");
+
+    let mut client = BacktestDataClient::new(
+        ClientId::from("SIM"),
+        venue,
+        Rc::new(RefCell::new(Cache::default())),
+    );
+
+    let command = SubscribeBars::new(
+        [
+            BarType::from("AUD/USD.SIM-1-MINUTE-LAST-EXTERNAL"),
+            BarType::from("AUD/USD.SIM-5-MINUTE-LAST-EXTERNAL"),
+        ],
+        Some(client.client_id),
+        Some(venue),
+        UUID4::new(),
+        UnixNanos::from(17),
+        Some(UUID4::new()),
+        None,
+    );
+
+    let unsubscribe = UnsubscribeBars::new(
+        command.bar_types.clone(),
+        command.client_id,
+        command.venue,
+        UUID4::new(),
+        UnixNanos::from(23),
+        command.correlation_id,
+        command.params.clone(),
+    );
+
+    assert!(client.subscribe_bars(command).is_ok());
+    assert!(client.unsubscribe_bars(&unsubscribe).is_ok());
+}
+
+#[rstest]
+fn test_request_instruments_returns_unsupported_error() {
+    const CHILD: &str = "NAUTILUS_TEST_DATA_CLIENT_REQUEST_INSTRUMENTS_CHILD";
+
+    if std::env::var_os(CHILD).is_none() {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "data_client::test_request_instruments_returns_unsupported_error",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        return;
+    }
+
+    let log_capture = start_log_capture();
+
+    let client_id = ClientId::new("BACKTEST");
+    let venue = Venue::new("BACKTEST");
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let client = BacktestDataClient::new(client_id, venue, cache);
+
+    let request = RequestInstruments::new(
+        None,
+        None,
+        Some(client_id),
+        Some(venue),
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+    );
+
+    let result = client.request_instruments(request);
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        "Data client BACKTEST does not support RequestInstruments"
+    );
+    assert!(log_capture.messages().is_empty());
+}
+
+#[rstest]
+fn test_option_chain_reference_price_is_unsupported() {
+    let client_id = ClientId::new("BACKTEST");
+    let venue = Venue::new("BACKTEST");
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let client = BacktestDataClient::new(client_id, venue, cache);
+    let series_id = OptionSeriesId::new_derived(
+        venue,
+        Ustr::from("BTC"),
+        Ustr::from("BTC"),
+        UnixNanos::default(),
+    );
+
+    let request = RequestOptionChainReferencePrice::new(
+        series_id,
+        InstrumentId::from("BTC-TEST-50000-C.BACKTEST"),
+        Some(client_id),
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+    );
+
+    let result = client.request_option_chain_reference_price(request);
+    assert!(result.is_err());
+    let msg = result.unwrap_err().to_string();
+    assert!(msg.contains("backtest data client"));
 }
 
 #[rstest]

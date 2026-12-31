@@ -597,7 +597,7 @@ Boundary changes require exact sequence assertions for:
 Exercise queued routes through real native and Python components. Private dispatcher tests alone
 do not prove that runtime borrows end at the selected boundary.
 
-The [native](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/backtest/tests/integration/backtest_engine.rs) and
+The [native](https://github.com/nautechsystems/nautilus_trader/tree/develop/crates/backtest/tests/integration/backtest_engine) and
 [Python](https://github.com/nautechsystems/nautilus_trader/blob/develop/python/tests/unit/backtest/test_backtest_engine_custom_data.py) backtests
 check same-timestamp quotes followed by two timers. The first timer publishes enough signals to span
 two drain passes. The second sees the managed book that the last signal requested, before time advances.

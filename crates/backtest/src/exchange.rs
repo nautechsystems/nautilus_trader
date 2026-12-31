@@ -3026,7 +3026,7 @@ fn instrument_definitions_match(a: &InstrumentAny, b: &InstrumentAny) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use nautilus_common::messages::execution::{QueryAccount, QueryOrder, SubmitOrder};
+    use nautilus_common::messages::execution::{QueryOrder, SubmitOrder};
     use nautilus_core::DurationNanos;
     use nautilus_execution::models::{
         fee::{FeeModelAny, MakerTakerFeeModel},
@@ -3621,99 +3621,6 @@ mod tests {
     }
 
     #[rstest]
-    fn test_modify_order_priority_config_reaches_matching_engine(
-        #[values(
-            OrderPriorityResetPolicy::PriceChange,
-            OrderPriorityResetPolicy::PriceOrQuantityIncrease,
-            OrderPriorityResetPolicy::AnyModify
-        )]
-        policy: OrderPriorityResetPolicy,
-    ) {
-        let cache = Rc::new(RefCell::new(Cache::default()));
-        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
-        let config = SimulatedVenueConfig::builder()
-            .venue(Venue::from("SIM"))
-            .oms_type(OmsType::Netting)
-            .account_type(AccountType::Margin)
-            .book_type(BookType::L2_MBP)
-            .starting_balances(vec![Money::from("1_000 USD")])
-            .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
-            .order_priority_reset_policy(policy)
-            .build()
-            .unwrap();
-        let mut exchange = SimulatedExchange::new(config, cache.clone(), clock).unwrap();
-        let instrument = InstrumentAny::CurrencyPair(audusd_sim());
-        exchange.add_instrument(instrument.clone()).unwrap();
-        let engine = exchange.matching_engines.get_mut(&instrument.id()).unwrap();
-        engine.set_event_handler(Rc::new(move |event| {
-            cache.borrow_mut().update_order(&event).unwrap();
-        }));
-
-        let ids = [
-            ClientOrderId::from("MODIFY-FIRST"),
-            ClientOrderId::from("MODIFY-SECOND"),
-        ];
-
-        for id in ids {
-            let mut order = OrderTestBuilder::new(OrderType::Limit)
-                .instrument_id(instrument.id())
-                .client_order_id(id)
-                .side(OrderSide::Buy)
-                .price(Price::from("1.00000"))
-                .quantity(Quantity::from("5"))
-                .submit(true)
-                .build();
-            exchange
-                .cache
-                .borrow_mut()
-                .add_order(order.clone(), None, None, false)
-                .unwrap();
-            engine.process_order(&mut order, AccountId::from("SIM-001"));
-        }
-
-        let order = exchange.cache.borrow().order(&ids[0]).unwrap().clone();
-        engine.process_modify(
-            &ModifyOrder::new(
-                order.trader_id(),
-                None,
-                order.strategy_id(),
-                order.instrument_id(),
-                ids[0],
-                order.venue_order_id(),
-                Some(Quantity::from("3")),
-                None,
-                None,
-                UUID4::new(),
-                1.into(),
-                None,
-                None,
-                None,
-            ),
-            AccountId::from("SIM-001"),
-        );
-
-        let expected = if policy == OrderPriorityResetPolicy::AnyModify {
-            vec![ids[1], ids[0]]
-        } else {
-            ids.to_vec()
-        };
-
-        assert_eq!(
-            engine
-                .get_core()
-                .get_orders_bid()
-                .iter()
-                .map(|o| o.client_order_id)
-                .collect::<Vec<_>>(),
-            expected
-        );
-        assert_eq!(
-            exchange.cache.borrow().order(&ids[0]).unwrap().quantity(),
-            Quantity::from("3")
-        );
-    }
-
-    #[rstest]
     fn test_replay_instrument_expiration_change_is_rejected() {
         let mut exchange = setup_exchange(Dispatch::Queued);
         let mut option = nautilus_model::instruments::stubs::option_contract_appl();
@@ -3737,43 +3644,6 @@ mod tests {
         ] {
             assert_eq!(instrument.expiration_ns(), original.expiration_ns());
         }
-    }
-
-    #[rstest]
-    #[case::cash_account(
-        AccountType::Cash,
-        Currency::USD(),
-        Currency::USD(),
-        "Futures-style option TEST.SIM requires a margin account"
-    )]
-    #[case::different_currency(
-        AccountType::Margin,
-        Currency::EUR(),
-        Currency::EUR(),
-        "An explicit conversion is required to clear futures-style option TEST.SIM in EUR"
-    )]
-    #[case::unseeded_currency(
-        AccountType::Margin,
-        Currency::USD(),
-        Currency::EUR(),
-        "Futures-style option TEST.SIM requires an account balance in USD"
-    )]
-    fn test_futures_style_option_rejects_incompatible_terms(
-        #[case] account_type: AccountType,
-        #[case] settlement_currency: Currency,
-        #[case] account_currency: Currency,
-        #[case] expected: &str,
-    ) {
-        let mut exchange = setup_exchange(Dispatch::Queued);
-        exchange.account_type = account_type;
-        exchange.starting_balances = vec![Money::zero(account_currency)];
-        let mut option = option_contract_appl();
-        option.id = InstrumentId::from("TEST.SIM");
-        option.premium_style = Some(OptionPremiumStyle::FuturesStyle);
-        option.settlement_currency = settlement_currency;
-        let e = exchange.add_instrument(option.into_any()).unwrap_err();
-        assert_eq!(e.to_string(), expected);
-        assert!(exchange.instruments.is_empty());
     }
 
     #[rstest]
@@ -3877,19 +3747,6 @@ mod tests {
         ))
     }
 
-    fn query_account() -> TradingCommand {
-        TradingCommand::QueryAccount(QueryAccount::new(
-            TraderId::test_default(),
-            None,
-            AccountId::test_default(),
-            UUID4::new(),
-            UnixNanos::default(),
-            None,
-            None,
-            None,
-        ))
-    }
-
     #[rstest]
     fn test_inflight_command_matches_settlement_scope() {
         let inflight = InflightCommand::new(UnixNanos::from(1), 0, query_order());
@@ -3906,32 +3763,6 @@ mod tests {
         );
         assert!(!inflight.matches_scope(UnixNanos::from(1), SettlementScope::Data(None)));
         assert!(inflight.matches_scope(UnixNanos::default(), SettlementScope::Data(None)));
-    }
-
-    #[rstest]
-    #[case(Dispatch::Latency)]
-    #[case(Dispatch::Queued)]
-    #[case(Dispatch::Immediate)]
-    fn test_send_query_order_is_no_op(#[case] dispatch: Dispatch) {
-        let mut exchange = setup_exchange(dispatch);
-
-        exchange.send(query_order());
-
-        assert!(!exchange.has_pending_commands(UnixNanos::from(u64::MAX)));
-        assert_eq!(exchange.max_inflight_command_ts(), None);
-    }
-
-    #[rstest]
-    #[case(Dispatch::Latency)]
-    #[case(Dispatch::Queued)]
-    #[case(Dispatch::Immediate)]
-    fn test_send_query_account_is_no_op(#[case] dispatch: Dispatch) {
-        let mut exchange = setup_exchange(dispatch);
-
-        exchange.send(query_account());
-
-        assert!(!exchange.has_pending_commands(UnixNanos::from(u64::MAX)));
-        assert_eq!(exchange.max_inflight_command_ts(), None);
     }
 
     #[rstest]

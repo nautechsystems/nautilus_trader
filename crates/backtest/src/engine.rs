@@ -3524,20 +3524,23 @@ fn is_index_reference(data: DataRef<'_>) -> bool {
 }
 
 #[cfg(test)]
+use crate::modules::{
+    AccountAdjustmentOutcome, ExchangeContext, SimulationModule, SimulationModuleResult,
+};
+
+#[cfg(test)]
+#[path = "../tests/common/engine.rs"]
+mod fixtures;
+
+#[cfg(test)]
 mod tests {
     use std::{cell::Cell, rc::Rc};
 
     use indexmap::IndexMap;
+    #[cfg(feature = "defi")]
+    use nautilus_common::msgbus::stubs::get_typed_into_message_saving_handler;
     use nautilus_common::{
-        actor::{
-            Actor, DataActor, DataActorCore,
-            data_actor::DataActorConfig,
-            registry::{
-                ActorEntry, DetachedCallback, register_actor, reserve_actor_detached,
-                try_get_actor_unchecked,
-            },
-        },
-        component::{register_component_actor, reset_component},
+        actor::{DataActor, DataActorCore, data_actor::DataActorConfig, registry::register_actor},
         enums::Environment,
         messages::{
             data::{DataCommand, UnsubscribeCommand, UnsubscribeQuotes},
@@ -3545,25 +3548,23 @@ mod tests {
                 BatchModifyOrders, CancelAllOrders, ModifyOrder, QueryAccount, SubmitOrder,
                 TradingCommand,
             },
-            system::ShutdownSystem,
         },
         msgbus::{
-            self, MessagingSwitchboard, ShareableMessageHandler, TypedHandler, TypedIntoHandler,
-            stubs::{TypedIntoMessageSavingHandler, get_typed_into_message_saving_handler},
+            self, MessagingSwitchboard, TypedHandler, TypedIntoHandler,
             switchboard::{get_event_order_topic, get_quotes_topic},
         },
         nautilus_actor,
-        runner::{DataCommandSender, TradingCommandMessage, TradingCommandSender},
+        runner::{
+            DataCommandSender, SyncTradingCommandSender, TradingCommandMessage,
+            TradingCommandSender,
+        },
     };
     #[cfg(feature = "streaming")]
     use nautilus_execution::matching_engine::config::OrderPriorityResetPolicy;
-    #[cfg(feature = "python")]
-    use nautilus_execution::python::fill::pyobject_to_fill_model_handle;
     use nautilus_execution::{
         engine::{SnapshotAnchorer, stubs::StubExecutionClient},
         models::{
             fee::{FeeModelAny, MakerTakerFeeModel},
-            fill::{DefaultFillModel, FillModel, FillModelAny},
             latency::{LatencyModelHandle, StaticLatencyModel},
         },
     };
@@ -3573,6 +3574,7 @@ mod tests {
     use nautilus_model::{
         accounts::{AccountAny, MarginAccount},
         events::AccountState,
+        identifiers::PositionId,
         types::{AccountBalance, MarginBalance},
     };
     use nautilus_model::{
@@ -3585,11 +3587,8 @@ mod tests {
             LiquiditySide, MarketStatus, MarketStatusAction, OmsType, OrderSide, OrderStatus,
             OrderType, PositionSide, TimeInForce, TriggerType,
         },
-        events::{OrderEventAny, order::spec::OrderUpdatedSpec},
-        identifiers::{
-            AccountId, ActorId, ClientId, ClientOrderId, ExecAlgorithmId, OrderListId, PositionId,
-            StrategyId, TraderId, Venue, VenueOrderId,
-        },
+        events::OrderEventAny,
+        identifiers::{AccountId, ActorId, ClientId, ClientOrderId, StrategyId, TraderId, Venue},
         instruments::{
             BinaryOption, CryptoPerpetual, Instrument, InstrumentAny,
             stubs::{binary_option, crypto_perpetual_ethusdt},
@@ -3600,30 +3599,20 @@ mod tests {
         },
         types::{Currency, Money, Price, Quantity},
     };
-    use nautilus_system::{Controller, KernelEventStore, RegisteredComponents, trader::Trader};
-    use nautilus_testkit::{
-        cache::TestCacheDatabaseControl,
-        components::{StateActor, StateStrategy},
-    };
-    #[cfg(feature = "python")]
-    use nautilus_trading::python::strategy::PyStrategy;
+    use nautilus_system::{KernelEventStore, RegisteredComponents};
+    use nautilus_testkit::{cache::TestCacheDatabaseControl, components::StateActor};
     use nautilus_trading::{
-        algorithm::{ExecutionAlgorithmConfig, ExecutionAlgorithmCore},
-        nautilus_execution_algorithm, nautilus_strategy,
+        nautilus_strategy,
         strategy::{config::StrategyConfig, core::StrategyCore},
     };
     #[cfg(feature = "python")]
-    use pyo3::{ffi::c_str, prelude::*, types::PyDict};
+    use pyo3::{prelude::*, types::PyDict};
     use rstest::*;
     #[cfg(feature = "python")]
     use rust_decimal::Decimal;
-    use ustr::Ustr;
 
-    use super::*;
-    use crate::modules::{
-        AccountAdjustmentOutcome, ExchangeContext, SimulationModule, SimulationModuleHandle,
-        SimulationModuleResult,
-    };
+    use super::{fixtures::*, *};
+    use crate::modules::SimulationModuleHandle;
     #[cfg(feature = "python")]
     use crate::python::engine::PyBacktestEngine;
     #[cfg(feature = "streaming")]
@@ -3681,146 +3670,6 @@ mod tests {
             false
         }
     }
-
-    #[derive(Debug)]
-    struct TestStrategy {
-        core: StrategyCore,
-    }
-
-    impl TestStrategy {
-        fn new(config: StrategyConfig) -> Self {
-            Self {
-                core: StrategyCore::new(config),
-            }
-        }
-    }
-
-    impl DataActor for TestStrategy {
-        fn on_stop(&mut self) -> anyhow::Result<()> {
-            let _ = self.order().generate_client_order_id();
-            Ok(())
-        }
-    }
-
-    nautilus_strategy!(TestStrategy);
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum ClockCreation {
-        Start,
-        Quote,
-        Timer,
-    }
-
-    type ClockEvents = Rc<RefCell<Vec<(u8, &'static str, u64)>>>;
-
-    #[derive(Debug)]
-    struct DynamicClockActor {
-        core: DataActorCore,
-        events: ClockEvents,
-        trader: Rc<RefCell<Trader>>,
-        instrument_id: InstrumentId,
-        creation: ClockCreation,
-        generation: u8,
-    }
-
-    impl DataActor for DynamicClockActor {
-        fn on_start(&mut self) -> anyhow::Result<()> {
-            self.subscribe_quotes(self.instrument_id, None, None);
-            let now = self.clock().timestamp_ns().as_u64();
-
-            if self.generation == 0 {
-                match self.creation {
-                    ClockCreation::Start => self.spawn(1)?,
-                    ClockCreation::Quote => {}
-                    ClockCreation::Timer => {
-                        self.clock().set_time_alert_ns(
-                            "create-clock-actor",
-                            UnixNanos::from(120),
-                            None,
-                            Some(false),
-                        )?;
-                    }
-                }
-            } else {
-                self.events
-                    .borrow_mut()
-                    .push((self.generation, "start", now));
-                let timer_name = format!("dynamic-clock-{}", self.generation);
-
-                let deadline = if self.generation == 1 { now + 20 } else { now };
-                self.clock().set_time_alert_ns(
-                    &timer_name,
-                    UnixNanos::from(deadline),
-                    None,
-                    Some(false),
-                )?;
-            }
-
-            Ok(())
-        }
-
-        fn on_quote(&mut self, quote: &QuoteTick) -> anyhow::Result<()> {
-            if self.generation == 0 && self.creation == ClockCreation::Quote && quote.ts_init == 110
-            {
-                self.spawn(1)?;
-            }
-
-            if self.generation == 1 && quote.ts_init == 160 {
-                self.events.borrow_mut().push((
-                    self.generation,
-                    "quote",
-                    self.clock().timestamp_ns().as_u64(),
-                ));
-            }
-
-            Ok(())
-        }
-
-        fn on_time_event(&mut self, _event: &TimeEvent) -> anyhow::Result<()> {
-            if self.generation == 0 {
-                self.spawn(1)?;
-            } else {
-                self.events.borrow_mut().push((
-                    self.generation,
-                    "timer",
-                    self.clock().timestamp_ns().as_u64(),
-                ));
-
-                if self.generation == 1 {
-                    self.spawn(2)?;
-                }
-            }
-
-            Ok(())
-        }
-
-        fn on_stop(&mut self) -> anyhow::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl DynamicClockActor {
-        fn spawn(&self, generation: u8) -> anyhow::Result<()> {
-            let actor_id = ActorId::from(format!("DynamicClock-{generation}"));
-
-            let actor = Self {
-                core: DataActorCore::new(DataActorConfig {
-                    actor_id: Some(actor_id),
-                    ..Default::default()
-                }),
-                events: self.events.clone(),
-                trader: self.trader.clone(),
-                instrument_id: self.instrument_id,
-                creation: self.creation,
-                generation,
-            };
-
-            Controller::new(self.trader.clone(), None).create_actor(actor, true)?;
-            Ok(())
-        }
-    }
-
-    nautilus_actor!(DynamicClockActor);
 
     #[rstest]
     #[case::incomplete(None, None, false, false, false, CanonicalRunOutcome::Incomplete)]
@@ -3881,375 +3730,6 @@ mod tests {
         engine.kernel.shutdown_flag().set(shutdown);
 
         assert_eq!(engine.canonical_run_outcome(balance_error), expected);
-    }
-
-    #[rstest]
-    fn test_shutdown_reason_is_excluded_from_canonical_summary() {
-        let engine = create_engine();
-        let reason = "Traceback from /machine-specific/strategy.py";
-
-        let command = ShutdownSystem::new(
-            engine.trader_id(),
-            "TestComponent".into(),
-            Some(reason.to_string()),
-            UUID4::new(),
-            UnixNanos::from(1),
-            None,
-        );
-
-        let topic = MessagingSwitchboard::shutdown_system_topic();
-        msgbus::publish_any(topic, command.as_any());
-
-        let result = engine.get_result();
-        let canonical = engine.get_canonical_result().unwrap();
-        assert_eq!(result.summary[SHUTDOWN_REASON], reason);
-        assert_eq!(canonical.as_value()["summary"].get(SHUTDOWN_REASON), None);
-    }
-
-    #[rstest]
-    fn test_replay_observer_reads_processed_rows_across_reset(
-        crypto_perpetual_ethusdt: CryptoPerpetual,
-    ) {
-        let mut engine = create_immediate_engine(&crypto_perpetual_ethusdt);
-        let instrument_id = crypto_perpetual_ethusdt.id();
-        let data_engine = Rc::clone(&engine.kernel.data_engine);
-        let observed = Rc::new(RefCell::new(Vec::new()));
-        let quotes = Rc::clone(&observed);
-
-        engine.set_replay_observer(Some(Box::new(move || {
-            let engine = data_engine.borrow();
-            let quote = *engine.cache().borrow().quote(&instrument_id).unwrap();
-            quotes.borrow_mut().push(quote);
-        })));
-
-        let expected = [
-            (110_u64, "1000.00", "1001.00"),
-            (110, "1002.00", "1003.00"),
-            (120, "1004.00", "1005.00"),
-        ]
-        .map(|(time, bid, ask)| {
-            QuoteTick::new(
-                instrument_id,
-                Price::from(bid),
-                Price::from(ask),
-                Quantity::from("1.000"),
-                Quantity::from("2.000"),
-                time.into(),
-                time.into(),
-            )
-        });
-
-        let data = expected.map(Data::Quote).into();
-        engine.add_data(data, None, true, true).unwrap();
-
-        engine.run(None, None, None, false).unwrap();
-        assert_eq!(observed.borrow().as_slice(), expected);
-
-        engine.reset().unwrap();
-        engine.run(None, None, None, false).unwrap();
-        assert_eq!(observed.borrow().as_slice(), expected.repeat(2));
-
-        engine.set_replay_observer(None);
-        engine.reset().unwrap();
-        engine.run(None, None, None, false).unwrap();
-        assert_eq!(observed.borrow().as_slice(), expected.repeat(2));
-    }
-
-    #[rstest]
-    fn test_dispose_releases_replay_observer() {
-        let mut engine = create_engine();
-        let observations = Rc::new(Cell::new(0));
-        let captured = Rc::clone(&observations);
-        engine.set_replay_observer(Some(Box::new(move || captured.set(captured.get() + 1))));
-
-        engine.dispose();
-
-        assert_eq!(Rc::strong_count(&observations), 1);
-    }
-
-    #[rstest]
-    #[case::startup(ClockCreation::Start, false, 100)]
-    #[case::quote(ClockCreation::Quote, false, 110)]
-    #[case::timer(ClockCreation::Timer, false, 120)]
-    #[case::tail(ClockCreation::Timer, true, 120)]
-    fn test_dynamic_component_clocks_preserve_replay_order(
-        #[case] creation: ClockCreation,
-        #[case] tail: bool,
-        #[case] creation_ns: u64,
-        crypto_perpetual_ethusdt: CryptoPerpetual,
-    ) {
-        let mut engine = create_immediate_engine(&crypto_perpetual_ethusdt);
-        let instrument_id = crypto_perpetual_ethusdt.id();
-        let events = Rc::new(RefCell::new(Vec::new()));
-        engine
-            .add_actor(DynamicClockActor {
-                core: DataActorCore::new(DataActorConfig {
-                    actor_id: Some(ActorId::from("DynamicClock-0")),
-                    ..Default::default()
-                }),
-                events: events.clone(),
-                trader: engine.kernel.trader.clone(),
-                instrument_id,
-                creation,
-                generation: 0,
-            })
-            .unwrap();
-
-        let quotes = if tail {
-            vec![110_u64]
-        } else {
-            vec![110_u64, 160]
-        };
-
-        let data = quotes
-            .into_iter()
-            .map(|timestamp| {
-                let ts = UnixNanos::from(timestamp);
-                Data::Quote(QuoteTick::new(
-                    instrument_id,
-                    Price::from("1000.00"),
-                    Price::from("1001.00"),
-                    Quantity::from("1.000"),
-                    Quantity::from("2.000"),
-                    ts,
-                    ts,
-                ))
-            })
-            .collect();
-
-        engine.add_data(data, None, true, true).unwrap();
-
-        engine
-            .run(
-                Some(UnixNanos::from(100)),
-                Some(UnixNanos::from(200)),
-                None,
-                !tail,
-            )
-            .unwrap();
-
-        let mut expected = vec![
-            (1, "start", creation_ns),
-            (1, "timer", creation_ns + 20),
-            (2, "start", creation_ns + 20),
-            (2, "timer", creation_ns + 20),
-        ];
-
-        if !tail {
-            expected.push((1, "quote", 160));
-        }
-
-        assert_eq!(*events.borrow(), expected);
-        let clocks = engine.kernel.trader.borrow().get_component_clocks();
-        assert_eq!(clocks.len(), 3);
-
-        for clock in clocks {
-            let expected_ns = if tail { creation_ns + 20 } else { 160 };
-            assert_eq!(clock.borrow().timestamp_ns().as_u64(), expected_ns);
-        }
-
-        engine.dispose();
-    }
-
-    // How the canceled order's submit and acceptance events come to be deferred
-    #[derive(Clone, Copy, Debug)]
-    enum DeferredAcceptance {
-        // Limit order submitted earlier in the canceling handler
-        Initialized,
-        // Emulated stop-limit order released by the quote being handled
-        Released,
-        // OCO sibling of a leg submitted earlier in the canceling handler
-        OcoSibling,
-        // Take-profit and stop-loss parked by the venue until the bracket entry fills
-        BracketChildren,
-    }
-
-    // Cancels a resting order while its submit and acceptance events are deferred
-    #[derive(Debug)]
-    struct DeferredAcceptanceCancelStrategy {
-        core: StrategyCore,
-        instrument_id: InstrumentId,
-        scenario: DeferredAcceptance,
-        cancel_all: bool,
-        quote_count: usize,
-        target: Option<ClientOrderId>,
-    }
-
-    impl DeferredAcceptanceCancelStrategy {
-        const STRATEGY_ID: &str = "DEFERRED-CANCEL-001";
-
-        fn new(
-            instrument_id: InstrumentId,
-            scenario: DeferredAcceptance,
-            cancel_all: bool,
-        ) -> Self {
-            Self {
-                core: StrategyCore::new(StrategyConfig {
-                    strategy_id: Some(StrategyId::from(Self::STRATEGY_ID)),
-                    ..Default::default()
-                }),
-                instrument_id,
-                scenario,
-                cancel_all,
-                quote_count: 0,
-                target: None,
-            }
-        }
-
-        fn oco_leg(
-            &self,
-            client_order_id: &str,
-            sibling_id: &str,
-            side: OrderSide,
-            price: &str,
-        ) -> OrderAny {
-            OrderTestBuilder::new(OrderType::Limit)
-                .trader_id(self.trader_id().unwrap())
-                .strategy_id(StrategyId::from(Self::STRATEGY_ID))
-                .instrument_id(self.instrument_id)
-                .client_order_id(ClientOrderId::from(client_order_id))
-                .side(side)
-                .quantity(Quantity::from("1.000"))
-                .price(Price::from(price))
-                .contingency_type(ContingencyType::Oco)
-                .linked_order_ids(vec![ClientOrderId::from(sibling_id)])
-                .build()
-        }
-
-        fn submit(&mut self) -> anyhow::Result<()> {
-            let instrument_id = self.instrument_id;
-            let quantity = Quantity::from("1.000");
-            let price = Price::from("900.00");
-
-            match self.scenario {
-                DeferredAcceptance::Initialized => {
-                    let order = self
-                        .order()
-                        .limit()
-                        .instrument_id(instrument_id)
-                        .order_side(OrderSide::Buy)
-                        .quantity(quantity)
-                        .price(price)
-                        .call();
-                    self.target = Some(order.client_order_id());
-                    self.submit_order(order, None, None, None)
-                }
-                DeferredAcceptance::Released => {
-                    let order = self
-                        .order()
-                        .stop_limit()
-                        .instrument_id(instrument_id)
-                        .order_side(OrderSide::Buy)
-                        .quantity(quantity)
-                        .price(price)
-                        .trigger_price(Price::from("1002.00"))
-                        .emulation_trigger(TriggerType::Default)
-                        .call();
-                    self.target = Some(order.client_order_id());
-                    self.submit_order(order, None, None, None)
-                }
-                DeferredAcceptance::OcoSibling => {
-                    let leg = self.oco_leg("O-OCO-A", "O-OCO-B", OrderSide::Buy, "900.00");
-                    let sibling = self.oco_leg("O-OCO-B", "O-OCO-A", OrderSide::Sell, "1100.00");
-                    self.target = Some(leg.client_order_id());
-                    self.submit_order_list(vec![leg, sibling], None, None, None)
-                }
-                DeferredAcceptance::BracketChildren => {
-                    let orders = self
-                        .order()
-                        .bracket()
-                        .instrument_id(instrument_id)
-                        .order_side(OrderSide::Buy)
-                        .quantity(quantity)
-                        .entry_order_type(OrderType::Limit)
-                        .entry_price(price)
-                        .tp_price(Price::from("1100.00"))
-                        .sl_trigger_price(Price::from("800.00"))
-                        .call();
-                    self.target = Some(orders[0].client_order_id());
-                    self.submit_order_list(orders, None, None, None)
-                }
-            }
-        }
-    }
-
-    impl DataActor for DeferredAcceptanceCancelStrategy {
-        fn on_start(&mut self) -> anyhow::Result<()> {
-            self.subscribe_quotes(self.instrument_id, None, None);
-            Ok(())
-        }
-
-        fn on_quote(&mut self, _quote: &QuoteTick) -> anyhow::Result<()> {
-            self.quote_count += 1;
-
-            if self.quote_count == 1 {
-                self.submit()?;
-            }
-
-            // The second quote triggers and releases the emulated order before this handler
-            let cancel_quote = match self.scenario {
-                DeferredAcceptance::Released => 2,
-                DeferredAcceptance::Initialized
-                | DeferredAcceptance::OcoSibling
-                | DeferredAcceptance::BracketChildren => 1,
-            };
-
-            if self.quote_count != cancel_quote {
-                return Ok(());
-            }
-
-            if self.cancel_all {
-                self.cancel_all_orders(self.instrument_id, None, None, true, None)
-            } else {
-                self.cancel_order(self.target.unwrap(), None, None)
-            }
-        }
-    }
-
-    nautilus_strategy!(DeferredAcceptanceCancelStrategy);
-
-    #[derive(Default)]
-    struct TestSimulationModule {
-        fail_diagnostics: Cell<bool>,
-        process_count: Rc<Cell<u32>>,
-        callback_trace: Rc<RefCell<Vec<String>>>,
-    }
-
-    impl SimulationModule for TestSimulationModule {
-        fn pre_process(&self, _data: &Data) -> anyhow::Result<()> {
-            Ok(())
-        }
-
-        fn process(
-            &self,
-            _ts_now: UnixNanos,
-            ctx: &ExchangeContext,
-        ) -> anyhow::Result<SimulationModuleResult> {
-            self.process_count.set(self.process_count.get() + 1);
-            let venue = ctx.venue;
-            queue_turn_callback(&self.callback_trace, move || venue.to_string());
-            Ok(SimulationModuleResult::NotReady)
-        }
-
-        fn acknowledge(&self, _outcomes: &[AccountAdjustmentOutcome]) -> anyhow::Result<()> {
-            Ok(())
-        }
-
-        fn log_diagnostics(&self) -> anyhow::Result<()> {
-            if self.fail_diagnostics.replace(false) {
-                anyhow::bail!("Diagnostics failed");
-            }
-
-            queue_turn_callback(&self.callback_trace, || "delivered".to_string());
-            self.callback_trace
-                .borrow_mut()
-                .push("published".to_string());
-            Ok(())
-        }
-
-        fn reset(&self) -> anyhow::Result<()> {
-            Ok(())
-        }
     }
 
     fn create_engine() -> BacktestEngine {
@@ -4325,125 +3805,8 @@ mod tests {
         engine
     }
 
-    fn create_engine_with_strategy(manage_stop: bool) -> (BacktestEngine, StrategyId) {
-        let mut engine = create_engine();
-        let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
-        let strategy_id = StrategyId::from(if manage_stop {
-            "MANAGED-STOP-001"
-        } else {
-            "IMMEDIATE-STOP-001"
-        });
-        engine.add_instrument(&instrument).unwrap();
-        engine
-            .add_strategy(TestStrategy::new(StrategyConfig {
-                strategy_id: Some(strategy_id),
-                manage_stop,
-                ..Default::default()
-            }))
-            .unwrap();
-
-        if manage_stop {
-            let order = OrderTestBuilder::new(OrderType::Market)
-                .trader_id(engine.trader_id())
-                .strategy_id(strategy_id)
-                .instrument_id(instrument.id())
-                .side(OrderSide::Buy)
-                .quantity(Quantity::from("1.000"))
-                .build();
-            let fill = OrderFilledTestBuilder::new(&order, &instrument).build();
-            let OrderEventAny::Filled(fill) = fill else {
-                unreachable!();
-            };
-            let position = Position::new(&instrument, fill);
-            engine
-                .kernel
-                .cache
-                .borrow_mut()
-                .add_position_without_order(&position, OmsType::Netting)
-                .unwrap();
-        }
-
-        (engine, strategy_id)
-    }
-
     fn send_execution_command(command: TradingCommand) {
         msgbus::send_trading_command(MessagingSwitchboard::exec_engine_execute(), command);
-    }
-
-    const TURN_ACTOR_ID: &str = "TURN-ACTOR";
-    const TURN_COMMAND_ENDPOINT: &str = "TurnCommand.execute";
-    const TURN_FAILURE_TOPIC: &str = "turn.failure";
-
-    #[derive(Debug)]
-    struct TurnActor;
-
-    impl Actor for TurnActor {
-        fn id(&self) -> Ustr {
-            Ustr::from(TURN_ACTOR_ID)
-        }
-
-        fn handle(&mut self, _msg: &dyn Any) {}
-
-        fn as_any(&self) -> &dyn Any {
-            self
-        }
-    }
-
-    // Stands in for a queued author callback and records what it observes when delivered
-    struct TurnCallback {
-        observe: Option<Box<dyn FnOnce() -> String>>,
-        trace: Rc<RefCell<Vec<String>>>,
-    }
-
-    impl DetachedCallback<TurnActor> for TurnCallback {
-        type Invocation = Box<dyn FnOnce() -> String>;
-
-        fn prepare(&mut self, _actor: &mut TurnActor, _current: bool) -> Option<Self::Invocation> {
-            self.observe.take()
-        }
-
-        fn invoke(&mut self, observe: Self::Invocation, _is_current: impl Fn() -> bool) {
-            self.trace.borrow_mut().push(observe());
-        }
-    }
-
-    fn queue_turn_callback(
-        trace: &Rc<RefCell<Vec<String>>>,
-        observe: impl FnOnce() -> String + 'static,
-    ) {
-        reserve_actor_detached::<TurnActor, TurnCallback>(Ustr::from(TURN_ACTOR_ID), 0)
-            .expect("callback admission")
-            .commit(TurnCallback {
-                observe: Some(Box::new(observe)),
-                trace: trace.clone(),
-            });
-    }
-
-    fn register_turn_actor_and_command(trace: &Rc<RefCell<Vec<String>>>) {
-        register_actor(TurnActor);
-        let trace = trace.clone();
-        msgbus::register_trading_command_endpoint(
-            TURN_COMMAND_ENDPOINT.into(),
-            TypedIntoHandler::from(move |_: TradingCommand| {
-                trace.borrow_mut().push("command".to_string());
-            }),
-        );
-    }
-
-    // Queues a trading command the way a synchronous subscriber does during an operation
-    fn send_turn_command() {
-        let command = TradingCommand::QueryAccount(QueryAccount::new(
-            TraderId::from("TRADER-001"),
-            None,
-            AccountId::from("BINANCE-001"),
-            UUID4::new(),
-            UnixNanos::default(),
-            None,
-            None,
-            None,
-        ));
-        let message = TradingCommandMessage::new(TURN_COMMAND_ENDPOINT.into(), command);
-        SyncTradingCommandSender.execute(message);
     }
 
     // For each order event publication, records it, sends a command, and queues a callback
@@ -4469,23 +3832,6 @@ mod tests {
                 });
             }),
             None,
-        );
-    }
-
-    // Latches a callback dispatch failure from inside a subscriber or command handler
-    fn latch_publication_failure() {
-        msgbus::subscribe_any(
-            TURN_FAILURE_TOPIC.into(),
-            ShareableMessageHandler::from_any(|_: &dyn Any| panic!("simulated subscriber failure")),
-            None,
-        );
-        let result =
-            std::panic::catch_unwind(|| msgbus::publish_any(TURN_FAILURE_TOPIC.into(), &0));
-
-        assert!(result.is_err());
-        assert_eq!(
-            actor::callback_failure(),
-            Some(CallbackDispatchError::PublicationUnwound)
         );
     }
 
@@ -4548,54 +3894,6 @@ mod tests {
                 "command",
             ]
         );
-    }
-
-    #[rstest]
-    #[case::one_pass(1)]
-    #[case::two_passes(CALLBACK_DRAIN_BUDGET + 1)]
-    fn test_replay_row_delivers_callbacks_before_queued_commands(
-        crypto_perpetual_ethusdt: CryptoPerpetual,
-        #[case] callbacks: usize,
-    ) {
-        let mut engine = create_engine();
-        let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt);
-        engine.add_instrument(&instrument).unwrap();
-        let trace = Rc::new(RefCell::new(Vec::new()));
-        register_turn_actor_and_command(&trace);
-        let observed = trace.clone();
-        msgbus::subscribe_quotes(
-            get_quotes_topic(instrument.id()).into(),
-            TypedHandler::from(move |_: &QuoteTick| {
-                observed.borrow_mut().push("published quote".to_string());
-                send_turn_command();
-
-                for _ in 0..callbacks {
-                    queue_turn_callback(&observed, || "delivered quote".to_string());
-                }
-            }),
-            None,
-        );
-
-        let quote = QuoteTick::new(
-            instrument.id(),
-            Price::from("1000.00"),
-            Price::from("1001.00"),
-            Quantity::from("1.000"),
-            Quantity::from("1.000"),
-            UnixNanos::from(1),
-            UnixNanos::from(1),
-        );
-
-        engine
-            .add_data(vec![Data::Quote(quote)], None, true, true)
-            .unwrap();
-
-        engine.run(None, None, None, false).unwrap();
-
-        let mut expected = vec!["published quote"];
-        expected.extend(vec!["delivered quote"; callbacks]);
-        expected.push("command");
-        assert_eq!(*trace.borrow(), expected);
     }
 
     // A marketable order is accepted and filled in the command pass.
@@ -4815,26 +4113,6 @@ mod tests {
     }
 
     #[rstest]
-    fn test_end_drains_diagnostics_callbacks() {
-        let trace = Rc::new(RefCell::new(Vec::new()));
-        register_actor(TurnActor);
-
-        let module = TestSimulationModule {
-            callback_trace: trace.clone(),
-            ..Default::default()
-        };
-
-        let mut engine = create_engine_with_modules(vec![SimulationModuleHandle::new(module)]);
-        engine
-            .run(Some(0.into()), Some(1.into()), None, true)
-            .unwrap();
-        trace.borrow_mut().clear();
-        engine.end().unwrap();
-
-        assert_eq!(*trace.borrow(), ["published", "delivered"]);
-    }
-
-    #[rstest]
     #[case(false, false, 0, &[])]
     #[case(false, true, 1, &["SIM"])]
     #[case(true, true, 1, &["BINANCE", "SIM"])]
@@ -4863,6 +4141,7 @@ mod tests {
                 })
                 .into_iter()
                 .collect();
+
             let venue_config = SimulatedVenueConfig::builder()
                 .venue(venue)
                 .oms_type(OmsType::Netting)
@@ -5342,6 +4621,7 @@ mod tests {
                 None,
             )));
         }
+
         {
             let cache = engine.kernel.cache.borrow();
             let cached = cache.order(&order.client_order_id()).unwrap();
@@ -5349,7 +4629,9 @@ mod tests {
             assert_eq!(cached.price(), Some(Price::from("1000.00")));
             assert_eq!(cached.event_count(), 3);
         }
+
         engine.drain_command_queues().unwrap();
+
         {
             let cache = engine.kernel.cache.borrow();
             let cached = cache.order(&order.client_order_id()).unwrap();
@@ -5367,6 +4649,7 @@ mod tests {
             UnixNanos::from(2),
             UnixNanos::from(2),
         );
+
         msgbus::send_quote(
             format!(
                 "SimulatedExchange.process_new_quote.{}",
@@ -5382,9 +4665,11 @@ mod tests {
         assert_eq!(cached.filled_qty(), Quantity::from("2.000"));
         assert_eq!(cached.leaves_qty(), Quantity::from("0.000"));
         assert_eq!(cached.event_count(), 6);
+
         let OrderEventAny::Filled(fill) = cached.last_event() else {
             panic!("Expected final fill");
         };
+
         assert_eq!(fill.last_px, Price::from("1005.00"));
         assert_eq!(fill.last_qty, Quantity::from("2.000"));
         assert_eq!(fill.liquidity_side, LiquiditySide::Maker);
@@ -5439,6 +4724,7 @@ mod tests {
             .side(OrderSide::Sell)
             .quantity(Quantity::from("0.500"))
             .build();
+
         let closing =
             [("O-CLOSE-FIRST", "0.400"), ("O-CLOSE-SECOND", "0.300")].map(|(id, quantity)| {
                 OrderTestBuilder::new(OrderType::Limit)
@@ -5478,6 +4764,7 @@ mod tests {
             exchange.borrow_mut().process(UnixNanos::default());
             engine.drain_command_queues().unwrap();
         }
+
         {
             let cache = engine.kernel.cache.borrow();
             let position = cache
@@ -5493,6 +4780,7 @@ mod tests {
                 assert_eq!(cached.filled_qty(), Quantity::from("0.000"));
             }
         }
+
         let modifies = closing
             .iter()
             .map(|order| {
@@ -5514,6 +4802,7 @@ mod tests {
                 )
             })
             .collect();
+
         exchange.borrow_mut().process(UnixNanos::from(1));
         send_execution_command(TradingCommand::ModifyOrders(BatchModifyOrders::new(
             opening.trader_id(),
@@ -5594,6 +4883,7 @@ mod tests {
             UnixNanos::from(1),
             UnixNanos::from(1),
         );
+
         msgbus::send_quote(
             format!(
                 "SimulatedExchange.process_new_quote.{}",
@@ -5735,436 +5025,6 @@ mod tests {
                 .status(),
             OrderStatus::Filled,
         );
-    }
-
-    #[rstest]
-    fn test_immediate_cancel_of_order_with_deferred_acceptance(
-        #[values(
-            DeferredAcceptance::Initialized,
-            DeferredAcceptance::Released,
-            DeferredAcceptance::OcoSibling,
-            DeferredAcceptance::BracketChildren
-        )]
-        scenario: DeferredAcceptance,
-        #[values(true, false)] cancel_all: bool,
-        crypto_perpetual_ethusdt: CryptoPerpetual,
-    ) {
-        let mut engine = create_immediate_engine(&crypto_perpetual_ethusdt);
-        let instrument_id = crypto_perpetual_ethusdt.id;
-        engine
-            .add_strategy(DeferredAcceptanceCancelStrategy::new(
-                instrument_id,
-                scenario,
-                cancel_all,
-            ))
-            .unwrap();
-        let quote = |bid: &str, ask: &str, ts: u64| {
-            Data::Quote(QuoteTick::new(
-                instrument_id,
-                Price::from(bid),
-                Price::from(ask),
-                Quantity::from("1.000"),
-                Quantity::from("1.000"),
-                UnixNanos::from(ts),
-                UnixNanos::from(ts),
-            ))
-        };
-        engine
-            .add_data(
-                vec![
-                    quote("1000.00", "1001.00", 1),
-                    quote("1002.00", "1003.00", 2),
-                ],
-                None,
-                true,
-                true,
-            )
-            .unwrap();
-
-        engine.run(None, None, None, false).unwrap();
-
-        assert!(
-            engine.venues[&instrument_id.venue]
-                .borrow()
-                .get_open_orders(Some(instrument_id))
-                .is_empty()
-        );
-        let cache = engine.kernel.cache.borrow();
-        let orders = cache.orders(None, Some(&instrument_id), None, None, None);
-        let expected_orders = match scenario {
-            DeferredAcceptance::BracketChildren => 3,
-            DeferredAcceptance::OcoSibling => 2,
-            DeferredAcceptance::Initialized | DeferredAcceptance::Released => 1,
-        };
-        assert_eq!(orders.len(), expected_orders);
-
-        for order in &orders {
-            assert_eq!(order.status(), OrderStatus::Canceled);
-            let events = order.events();
-
-            // Parked bracket children are canceled before the venue accepts them
-            let matched = if order.parent_order_id().is_some() {
-                matches!(
-                    events.as_slice(),
-                    [
-                        OrderEventAny::Initialized(_),
-                        OrderEventAny::Submitted(_),
-                        OrderEventAny::Canceled(_),
-                    ]
-                )
-            } else {
-                matches!(
-                    events.as_slice(),
-                    [
-                        ..,
-                        OrderEventAny::Submitted(_),
-                        OrderEventAny::Accepted(_),
-                        OrderEventAny::Canceled(_),
-                    ]
-                )
-            };
-            assert!(matched, "unexpected events {events:?}");
-        }
-    }
-
-    // Cancels a bracket's parked take-profit, then lets the entry fill on a later quote
-    #[derive(Debug)]
-    struct CancelParkedChildStrategy {
-        core: StrategyCore,
-        instrument_id: InstrumentId,
-        same_handler: bool,
-        quote_count: usize,
-        take_profit: Option<ClientOrderId>,
-    }
-
-    impl CancelParkedChildStrategy {
-        fn new(instrument_id: InstrumentId, same_handler: bool) -> Self {
-            Self {
-                core: StrategyCore::new(StrategyConfig {
-                    strategy_id: Some(StrategyId::from("PARKED-CANCEL-001")),
-                    ..Default::default()
-                }),
-                instrument_id,
-                same_handler,
-                quote_count: 0,
-                take_profit: None,
-            }
-        }
-    }
-
-    impl DataActor for CancelParkedChildStrategy {
-        fn on_start(&mut self) -> anyhow::Result<()> {
-            self.subscribe_quotes(self.instrument_id, None, None);
-            Ok(())
-        }
-
-        fn on_quote(&mut self, _quote: &QuoteTick) -> anyhow::Result<()> {
-            self.quote_count += 1;
-
-            if self.quote_count == 1 {
-                let instrument_id = self.instrument_id;
-                let orders = self
-                    .order()
-                    .bracket()
-                    .instrument_id(instrument_id)
-                    .order_side(OrderSide::Buy)
-                    .quantity(Quantity::from("1.000"))
-                    .entry_order_type(OrderType::Limit)
-                    .entry_price(Price::from("1000.00"))
-                    .tp_price(Price::from("1100.00"))
-                    .sl_trigger_price(Price::from("800.00"))
-                    .call();
-                self.take_profit = orders
-                    .iter()
-                    .find(|order| {
-                        order.order_type() == OrderType::Limit && order.parent_order_id().is_some()
-                    })
-                    .map(Order::client_order_id);
-                self.submit_order_list(orders, None, None, None)?;
-            }
-
-            let cancel_quote = if self.same_handler { 1 } else { 2 };
-
-            if self.quote_count == cancel_quote {
-                self.cancel_order(self.take_profit.unwrap(), None, None)?;
-            }
-            Ok(())
-        }
-    }
-
-    nautilus_strategy!(CancelParkedChildStrategy);
-
-    #[rstest]
-    fn test_cancel_parked_oto_child_stays_canceled_after_entry_fills(
-        #[values(false, true)] use_message_queue: bool,
-        #[values(false, true)] same_handler: bool,
-        crypto_perpetual_ethusdt: CryptoPerpetual,
-    ) {
-        let mut engine =
-            create_engine_with_message_queue(&crypto_perpetual_ethusdt, use_message_queue);
-        let instrument_id = crypto_perpetual_ethusdt.id;
-        engine
-            .add_strategy(CancelParkedChildStrategy::new(instrument_id, same_handler))
-            .unwrap();
-        let quote = |bid: &str, ask: &str, ts: u64| {
-            Data::Quote(QuoteTick::new(
-                instrument_id,
-                Price::from(bid),
-                Price::from(ask),
-                Quantity::from("1.000"),
-                Quantity::from("1.000"),
-                UnixNanos::from(ts),
-                UnixNanos::from(ts),
-            ))
-        };
-        engine
-            .add_data(
-                vec![
-                    quote("999.00", "1001.00", 1),
-                    quote("999.00", "1001.00", 2),
-                    quote("999.00", "1000.00", 3),
-                ],
-                None,
-                true,
-                true,
-            )
-            .unwrap();
-
-        engine.run(None, None, None, false).unwrap();
-
-        assert!(
-            engine.venues[&instrument_id.venue]
-                .borrow()
-                .get_open_orders(Some(instrument_id))
-                .is_empty()
-        );
-        let cache = engine.kernel.cache.borrow();
-        let orders = cache.orders(None, Some(&instrument_id), None, None, None);
-        assert_eq!(orders.len(), 3);
-
-        for order in &orders {
-            // Canceling the take-profit also cancels its OUO stop-loss
-            let expected = if order.parent_order_id().is_some() {
-                OrderStatus::Canceled
-            } else {
-                OrderStatus::Filled
-            };
-            assert_eq!(
-                order.status(),
-                expected,
-                "unexpected events {:?}",
-                order.events()
-            );
-        }
-    }
-
-    // Submits a bracket whose post-only entry crosses, then starts a market exit
-    #[derive(Debug)]
-    struct RejectedEntryExitStrategy {
-        core: StrategyCore,
-        instrument_id: InstrumentId,
-        quote_count: usize,
-        exits: Rc<Cell<usize>>,
-    }
-
-    impl DataActor for RejectedEntryExitStrategy {
-        fn on_start(&mut self) -> anyhow::Result<()> {
-            self.subscribe_quotes(self.instrument_id, None, None);
-            Ok(())
-        }
-
-        fn on_quote(&mut self, _quote: &QuoteTick) -> anyhow::Result<()> {
-            self.quote_count += 1;
-
-            match self.quote_count {
-                1 => {
-                    let instrument_id = self.instrument_id;
-                    let orders = self
-                        .order()
-                        .bracket()
-                        .instrument_id(instrument_id)
-                        .order_side(OrderSide::Buy)
-                        .quantity(Quantity::from("1.000"))
-                        .entry_order_type(OrderType::Limit)
-                        .entry_price(Price::from("1001.00"))
-                        .entry_post_only(true)
-                        .tp_price(Price::from("1100.00"))
-                        .sl_trigger_price(Price::from("800.00"))
-                        .call();
-                    self.submit_order_list(orders, None, None, None)
-                }
-                2 => self.market_exit(),
-                _ => Ok(()),
-            }
-        }
-    }
-
-    nautilus_strategy!(RejectedEntryExitStrategy, {
-        fn post_market_exit(&mut self) {
-            self.exits.set(self.exits.get() + 1);
-        }
-    });
-
-    #[rstest]
-    fn test_rejected_oto_parent_rejects_children_and_market_exit_completes(
-        #[values(false, true)] use_message_queue: bool,
-        crypto_perpetual_ethusdt: CryptoPerpetual,
-    ) {
-        let mut engine =
-            create_engine_with_message_queue(&crypto_perpetual_ethusdt, use_message_queue);
-        let instrument_id = crypto_perpetual_ethusdt.id;
-        let exits = Rc::new(Cell::new(0));
-        engine
-            .add_strategy(RejectedEntryExitStrategy {
-                core: StrategyCore::new(StrategyConfig {
-                    strategy_id: Some(StrategyId::from("REJECTED-ENTRY-001")),
-                    ..Default::default()
-                }),
-                instrument_id,
-                quote_count: 0,
-                exits: Rc::clone(&exits),
-            })
-            .unwrap();
-        let quotes = [1, 2, 3]
-            .into_iter()
-            .map(|secs: u64| {
-                let ts = UnixNanos::from(secs * 1_000_000_000);
-                Data::Quote(QuoteTick::new(
-                    instrument_id,
-                    Price::from("1000.00"),
-                    Price::from("1001.00"),
-                    Quantity::from("1.000"),
-                    Quantity::from("1.000"),
-                    ts,
-                    ts,
-                ))
-            })
-            .collect();
-        engine.add_data(quotes, None, true, true).unwrap();
-
-        engine.run(None, None, None, false).unwrap();
-
-        let cache = engine.kernel.cache.borrow();
-        let orders = cache.orders(None, Some(&instrument_id), None, None, None);
-        assert_eq!(orders.len(), 3);
-
-        for order in &orders {
-            assert_eq!(
-                order.status(),
-                OrderStatus::Rejected,
-                "unexpected events {:?}",
-                order.events()
-            );
-        }
-        assert_eq!(exits.get(), 1);
-    }
-
-    // Submits a bracket whose market entry is larger than the top-of-book size
-    #[derive(Debug)]
-    struct MultiStepEntryStrategy {
-        core: StrategyCore,
-        instrument_id: InstrumentId,
-        submitted: bool,
-    }
-
-    impl DataActor for MultiStepEntryStrategy {
-        fn on_start(&mut self) -> anyhow::Result<()> {
-            self.subscribe_quotes(self.instrument_id, None, None);
-            Ok(())
-        }
-
-        fn on_quote(&mut self, _quote: &QuoteTick) -> anyhow::Result<()> {
-            if self.submitted {
-                return Ok(());
-            }
-            self.submitted = true;
-            let orders = self
-                .order()
-                .bracket()
-                .instrument_id(self.instrument_id)
-                .order_side(OrderSide::Buy)
-                .quantity(Quantity::from("2.000"))
-                .tp_price(Price::from("1100.00"))
-                .sl_trigger_price(Price::from("800.00"))
-                .call();
-            self.submit_order_list(orders, None, None, None)
-        }
-    }
-
-    nautilus_strategy!(MultiStepEntryStrategy);
-
-    #[rstest]
-    fn test_full_trigger_market_entry_filling_in_steps_releases_children(
-        crypto_perpetual_ethusdt: CryptoPerpetual,
-    ) {
-        let mut engine = BacktestEngine::new(BacktestEngineConfig::default()).unwrap();
-        let instrument_id = crypto_perpetual_ethusdt.id;
-        let venue_config = SimulatedVenueConfig::builder()
-            .venue(instrument_id.venue)
-            .oms_type(OmsType::Netting)
-            .account_type(AccountType::Margin)
-            .book_type(BookType::L1_MBP)
-            .starting_balances(vec![Money::from("1_000_000 USDT")])
-            .oto_full_trigger(true)
-            .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
-            .build()
-            .unwrap();
-        engine.add_venue(venue_config).unwrap();
-        engine
-            .add_instrument(&InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt))
-            .unwrap();
-        engine
-            .add_strategy(MultiStepEntryStrategy {
-                core: StrategyCore::new(StrategyConfig {
-                    strategy_id: Some(StrategyId::from("MULTI-STEP-001")),
-                    ..Default::default()
-                }),
-                instrument_id,
-                submitted: false,
-            })
-            .unwrap();
-        let quotes = [1, 2]
-            .into_iter()
-            .map(|secs: u64| {
-                let ts = UnixNanos::from(secs * 1_000_000_000);
-                Data::Quote(QuoteTick::new(
-                    instrument_id,
-                    Price::from("1000.00"),
-                    Price::from("1001.00"),
-                    Quantity::from("1.000"),
-                    Quantity::from("1.000"),
-                    ts,
-                    ts,
-                ))
-            })
-            .collect();
-        engine.add_data(quotes, None, true, true).unwrap();
-
-        engine.run(None, None, None, false).unwrap();
-
-        let cache = engine.kernel.cache.borrow();
-        let orders = cache.orders(None, Some(&instrument_id), None, None, None);
-        assert_eq!(orders.len(), 3);
-
-        for order in &orders {
-            let fill_count = order
-                .events()
-                .iter()
-                .filter(|event| matches!(event, OrderEventAny::Filled(_)))
-                .count();
-            let expected = if order.parent_order_id().is_none() {
-                assert!(fill_count > 1, "entry filled in {fill_count} step(s)");
-                OrderStatus::Filled
-            } else {
-                OrderStatus::Accepted
-            };
-            assert_eq!(
-                order.status(),
-                expected,
-                "unexpected events {:?}",
-                order.events()
-            );
-        }
     }
 
     #[rstest]
@@ -7068,144 +5928,6 @@ mod tests {
         assert_eq!(best_ask_after, Some(Price::from("2001.00")));
     }
 
-    #[rstest]
-    #[case::duplicate_client(false)]
-    #[case::occupied_route(true)]
-    fn test_add_venue_execution_registration_failure_publishes_nothing(
-        #[case] occupied_route: bool,
-    ) {
-        let mut engine = BacktestEngine::new(BacktestEngineConfig::default()).unwrap();
-        let venue = Venue::from("SIM");
-        let client_id = ClientId::from(if occupied_route { "OTHER" } else { "SIM" });
-        engine
-            .kernel
-            .exec_engine
-            .borrow_mut()
-            .register_client(Box::new(StubExecutionClient::new(
-                client_id,
-                AccountId::from("SIM-001"),
-                venue,
-                OmsType::Netting,
-                None,
-            )))
-            .unwrap();
-        engine
-            .kernel
-            .exec_engine
-            .borrow_mut()
-            .register_venue_routing(client_id, venue)
-            .unwrap();
-        let client_ids_before = engine.kernel.exec_engine.borrow().client_ids();
-
-        let endpoint = format!("SimulatedExchange.process_new_quote.{venue}");
-        let received_quotes = Rc::new(RefCell::new(Vec::new()));
-        let received_quotes_handler = Rc::clone(&received_quotes);
-        let sentinel = TypedHandler::from_with_id("venue-setup-sentinel", move |quote| {
-            received_quotes_handler.borrow_mut().push(*quote);
-        });
-        msgbus::register_quote_endpoint(endpoint.as_str().into(), sentinel);
-
-        let venue_config = SimulatedVenueConfig::builder()
-            .venue(venue)
-            .oms_type(OmsType::Netting)
-            .account_type(AccountType::Margin)
-            .book_type(BookType::L1_MBP)
-            .starting_balances(vec![Money::from("1_000_000 USD")])
-            .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
-            .build()
-            .unwrap();
-        assert!(engine.add_venue(venue_config).is_err());
-
-        assert!(!engine.venues.contains_key(&venue));
-        assert!(engine.exec_clients.is_empty());
-        assert_eq!(
-            engine.kernel.exec_engine.borrow().client_ids(),
-            client_ids_before
-        );
-
-        let quote = QuoteTick::new(
-            InstrumentId::from("TEST.SIM"),
-            Price::from("100.00"),
-            Price::from("101.00"),
-            Quantity::from("1"),
-            Quantity::from("1"),
-            UnixNanos::from(1),
-            UnixNanos::from(1),
-        );
-        msgbus::send_quote(endpoint.as_str().into(), &quote);
-        assert_eq!(received_quotes.borrow().as_slice(), &[quote]);
-    }
-
-    #[rstest]
-    fn test_add_strategy_registers_configured_hedging_oms_type() {
-        let mut engine = create_engine();
-        let instrument = crypto_perpetual_ethusdt();
-        let strategy_id = StrategyId::from("FUNDING_ARBITRAGE-001");
-
-        engine
-            .add_instrument(&InstrumentAny::CryptoPerpetual(instrument.clone()))
-            .unwrap();
-        engine
-            .add_strategy(TestStrategy::new(StrategyConfig {
-                strategy_id: Some(strategy_id),
-                oms_type: Some(OmsType::Hedging),
-                ..Default::default()
-            }))
-            .unwrap();
-
-        let order = OrderTestBuilder::new(OrderType::Market)
-            .trader_id(engine.trader_id())
-            .strategy_id(strategy_id)
-            .instrument_id(instrument.id())
-            .quantity(Quantity::from("1.000"))
-            .build();
-        let position_id = PositionId::new("CUSTOM-POSITION-001");
-
-        engine
-            .kernel
-            .exec_engine
-            .borrow()
-            .cache()
-            .borrow_mut()
-            .add_order(
-                order.clone(),
-                Some(position_id),
-                Some(ClientId::from("BINANCE")),
-                true,
-            )
-            .unwrap();
-
-        let submit_order = SubmitOrder::new(
-            order.trader_id(),
-            Some(ClientId::from("BINANCE")),
-            strategy_id,
-            instrument.id(),
-            order.client_order_id(),
-            order.init_event().clone(),
-            order.exec_algorithm_id(),
-            Some(position_id),
-            None,
-            UUID4::new(),
-            UnixNanos::default(),
-            None,
-            None,
-        );
-
-        engine
-            .kernel
-            .exec_engine
-            .borrow()
-            .execute(TradingCommand::SubmitOrder(submit_order));
-
-        let exec_engine = engine.kernel.exec_engine.borrow();
-        let cache = exec_engine.cache().borrow();
-        let cached_order = cache
-            .order(&order.client_order_id())
-            .expect("Order should be cached");
-
-        assert_eq!(cached_order.status(), OrderStatus::Initialized);
-    }
-
     fn create_engine_with_replay_store(fail_restore: bool) -> BacktestEngine {
         let config = BacktestEngineConfig {
             load_state: true,
@@ -7229,16 +5951,6 @@ mod tests {
         engine
     }
 
-    fn create_stop_market_order(instrument: &CryptoPerpetual) -> OrderAny {
-        OrderTestBuilder::new(OrderType::StopMarket)
-            .instrument_id(instrument.id())
-            .side(OrderSide::Buy)
-            .trigger_price(Price::from("5100.00"))
-            .quantity(Quantity::from(1))
-            .emulation_trigger(TriggerType::BidAsk)
-            .build()
-    }
-
     fn create_submit_order_command(order: &OrderAny) -> SubmitOrder {
         SubmitOrder::new(
             order.trader_id(),
@@ -7255,16 +5967,6 @@ mod tests {
             None, // correlation_id
             None, // causation_id
         )
-    }
-
-    fn register_data_command_handler(id: &str) -> TypedIntoMessageSavingHandler<DataCommand> {
-        let (handler, saving_handler) =
-            get_typed_into_message_saving_handler::<DataCommand>(Some(Ustr::from(id)));
-        msgbus::register_data_command_endpoint(
-            MessagingSwitchboard::data_engine_queue_execute(),
-            handler,
-        );
-        saving_handler
     }
 
     #[rstest]
@@ -7417,57 +6119,6 @@ mod tests {
     }
 
     #[rstest]
-    fn test_terminal_cleanup_stops_managed_strategy_and_actor(
-        #[values(false, true)] deferred: bool,
-        #[values(false, true)] reset: bool,
-        #[values(false, true)] remove: bool,
-    ) {
-        let (mut engine, strategy_id) = create_engine_with_strategy(true);
-        let actor_id = ActorId::from("EXIT-ACTOR");
-        let (_, control) = TestCacheDatabaseControl::create();
-        engine
-            .add_actor(StateActor::new(actor_id, control.clone(), IndexMap::new()))
-            .unwrap();
-        engine
-            .run(Some(0.into()), Some(1.into()), None, true)
-            .unwrap();
-
-        if deferred {
-            engine.kernel.stop_trader();
-        }
-
-        if remove {
-            engine
-                .kernel
-                .trader
-                .borrow_mut()
-                .remove_strategy(&strategy_id)
-                .unwrap();
-        }
-
-        if deferred && remove {
-            assert_eq!(
-                component_state(&actor_id.inner()).unwrap(),
-                ComponentState::Stopped
-            );
-        }
-
-        if reset {
-            engine.reset().unwrap();
-            assert_eq!(
-                component_state(&actor_id.inner()).unwrap(),
-                ComponentState::Ready
-            );
-        } else {
-            engine.dispose();
-            assert!(engine.kernel.trader.borrow().is_disposed());
-            assert_eq!(engine.kernel.trader.borrow().component_count(), 0);
-        }
-
-        assert_eq!(control.events(), ["actor.on_start", "actor.on_stop"]);
-    }
-
-    #[rstest]
     fn test_abort_stops_managed_strategy_and_actor_before_reset() {
         let (mut engine, strategy_id) = create_engine_with_strategy(true);
         let actor_id = ActorId::from("EXIT-ACTOR");
@@ -7486,93 +6137,6 @@ mod tests {
         }
 
         engine.reset().unwrap();
-        engine
-            .run(Some(0.into()), Some(1.into()), None, false)
-            .unwrap();
-    }
-
-    #[rstest]
-    fn test_reset_after_managed_stop_timer_panic() {
-        let (mut engine, strategy_id) = create_engine_with_strategy(true);
-        engine
-            .run(Some(0.into()), Some(1.into()), None, true)
-            .unwrap();
-        let clock = engine.kernel.trader.borrow().get_component_clocks()[0].clone();
-        let timer = TimeEventCallback::RustLocal(Rc::new(|_| panic!("exit timer panic")));
-        clock
-            .borrow_mut()
-            .set_time_alert_ns("panic", 2.into(), Some(timer), None)
-            .unwrap();
-
-        let panic =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.end())).unwrap_err();
-        assert_eq!(panic.downcast_ref::<&str>(), Some(&"exit timer panic"));
-        engine.reset().unwrap();
-
-        assert_eq!(
-            component_state(&strategy_id.inner()).unwrap(),
-            ComponentState::Ready
-        );
-        engine
-            .run(Some(0.into()), Some(1.into()), None, false)
-            .unwrap();
-    }
-
-    #[rstest]
-    fn test_managed_stop_skips_later_callback_at_same_timestamp() {
-        let mut engine = create_engine();
-        engine
-            .add_strategy(TestStrategy::new(StrategyConfig {
-                strategy_id: Some(StrategyId::from("MANAGED-STOP-001")),
-                manage_stop: true,
-                market_exit_interval_ms: 100,
-                ..Default::default()
-            }))
-            .unwrap();
-
-        engine
-            .run(Some(0.into()), Some(1.into()), None, true)
-            .unwrap();
-        let clock = engine.kernel.trader.borrow().get_component_clocks()[0].clone();
-        let end = clock.borrow().timestamp_ns() + DurationNanos::new(100_000_000);
-        let fired = Rc::new(Cell::new(false));
-        let flag = fired.clone();
-        let callback = TimeEventCallback::RustLocal(Rc::new(move |_| flag.set(true)));
-        clock
-            .borrow_mut()
-            .set_time_alert_ns("zzz", end, Some(callback), None)
-            .unwrap();
-
-        engine.end().unwrap();
-
-        assert_eq!(engine.backtest_end(), Some(end));
-        assert!(!fired.get());
-    }
-
-    #[rstest]
-    fn test_end_completes_managed_stop_before_reset() {
-        let (mut engine, strategy_id) = create_engine_with_strategy(true);
-
-        let result = engine.run(
-            Some(UnixNanos::from(0)),
-            Some(UnixNanos::from(1)),
-            None,
-            false,
-        );
-
-        assert!(result.is_ok());
-        assert_eq!(
-            component_state(&strategy_id.inner()).unwrap(),
-            ComponentState::Stopped
-        );
-        assert!(engine.running_strategy_ids().is_empty());
-
-        engine.reset().unwrap();
-
-        assert_eq!(
-            component_state(&strategy_id.inner()).unwrap(),
-            ComponentState::Ready,
-        );
         engine
             .run(Some(0.into()), Some(1.into()), None, false)
             .unwrap();
@@ -7755,227 +6319,6 @@ mod tests {
         assert!(engine.kernel.is_event_store_replay_configured());
         assert!(!engine.kernel.is_event_store_replay());
         assert!(!engine.kernel.trader.borrow().is_running());
-    }
-
-    #[rstest]
-    fn test_backtest_state_persistence_loads_before_start_and_saves_after_settle() {
-        let actor_id = ActorId::from("BACKTEST-STATE-ACTOR");
-        let strategy_id = StrategyId::from("BACKTEST-STATE-STRATEGY-001");
-        let actor_load = IndexMap::from([("actor-load".to_string(), b"actor-loaded".to_vec())]);
-        let strategy_load =
-            IndexMap::from([("strategy-load".to_string(), b"strategy-loaded".to_vec())]);
-        let actor_save = IndexMap::from([("actor-save".to_string(), b"actor-saved".to_vec())]);
-        let strategy_save =
-            IndexMap::from([("strategy-save".to_string(), b"strategy-saved".to_vec())]);
-        let (database, control) = TestCacheDatabaseControl::create();
-        control.set_actor_state(actor_id, &actor_load);
-        control.set_strategy_state(strategy_id, &strategy_load);
-        let config = BacktestEngineConfig {
-            load_state: true,
-            save_state: true,
-            run_analysis: false,
-            ..Default::default()
-        };
-        let mut engine = BacktestEngine::new(config).unwrap();
-        engine
-            .kernel
-            .cache
-            .borrow_mut()
-            .set_database(Box::new(database));
-        engine
-            .add_actor(StateActor::new(
-                actor_id,
-                control.clone(),
-                actor_save.clone(),
-            ))
-            .unwrap();
-        engine
-            .add_strategy(StateStrategy::new(
-                strategy_id,
-                control.clone(),
-                strategy_save.clone(),
-            ))
-            .unwrap();
-
-        engine
-            .run(
-                Some(UnixNanos::from(0)),
-                Some(UnixNanos::from(1)),
-                None,
-                false,
-            )
-            .unwrap();
-        engine.dispose();
-
-        assert_eq!(
-            control.events(),
-            vec![
-                "actor.load:BACKTEST-STATE-ACTOR",
-                "actor.on_load",
-                "strategy.load:BACKTEST-STATE-STRATEGY-001",
-                "strategy.on_load",
-                "actor.on_start",
-                "strategy.on_start",
-                "strategy.on_stop",
-                "actor.on_stop",
-                "actor.on_save",
-                "actor.update:BACKTEST-STATE-ACTOR",
-                "strategy.on_save",
-                "strategy.update:BACKTEST-STATE-STRATEGY-001",
-                "database.close",
-            ]
-        );
-        assert_eq!(control.actor_state(&actor_id), Some(actor_save));
-        assert_eq!(control.strategy_state(&strategy_id), Some(strategy_save));
-        assert_eq!(engine.backtest_end, Some(UnixNanos::from(0)));
-    }
-
-    #[rstest]
-    fn test_backtest_state_persistence_reports_callback_errors_after_shutdown() {
-        let actor_id = ActorId::from("BACKTEST-FAIL-SAVE-ACTOR");
-        let strategy_id = StrategyId::from("BACKTEST-FAIL-SAVE-STRATEGY-001");
-        let (database, control) = TestCacheDatabaseControl::create();
-        let config = BacktestEngineConfig {
-            save_state: true,
-            run_analysis: false,
-            ..Default::default()
-        };
-        let mut engine = BacktestEngine::new(config).unwrap();
-        engine
-            .kernel
-            .cache
-            .borrow_mut()
-            .set_database(Box::new(database));
-        engine
-            .add_actor(StateActor::new(actor_id, control.clone(), IndexMap::new()).with_fail_save())
-            .unwrap();
-        engine
-            .add_strategy(
-                StateStrategy::new(strategy_id, control.clone(), IndexMap::new()).with_fail_save(),
-            )
-            .unwrap();
-
-        let error = engine
-            .run(
-                Some(UnixNanos::from(0)),
-                Some(UnixNanos::from(1)),
-                None,
-                false,
-            )
-            .unwrap_err();
-        engine.dispose();
-
-        assert_eq!(
-            error.to_string(),
-            "Failed to save component state: actor BACKTEST-FAIL-SAVE-ACTOR callback: test actor \
-             on_save failure; strategy BACKTEST-FAIL-SAVE-STRATEGY-001 callback: test strategy \
-             on_save failure"
-        );
-        assert_eq!(
-            control.events(),
-            vec![
-                "actor.on_start",
-                "strategy.on_start",
-                "strategy.on_stop",
-                "actor.on_stop",
-                "actor.on_save",
-                "strategy.on_save",
-                "database.close",
-            ]
-        );
-        assert!(!engine.kernel.trader.borrow().is_running());
-        assert_eq!(engine.backtest_end, Some(UnixNanos::from(0)));
-    }
-
-    #[rstest]
-    #[case(None)]
-    #[case(Some(true))]
-    #[case(Some(false))]
-    fn test_new_forces_drop_instruments_on_reset_false(
-        crypto_perpetual_ethusdt: CryptoPerpetual,
-        #[case] user_value: Option<bool>,
-    ) {
-        use nautilus_common::cache::CacheConfig;
-
-        let config = match user_value {
-            None => BacktestEngineConfig::builder().build(),
-            Some(value) => BacktestEngineConfig::builder()
-                .cache(
-                    CacheConfig::builder()
-                        .drop_instruments_on_reset(value)
-                        .build()
-                        .unwrap(),
-                )
-                .build(),
-        };
-        let mut engine = BacktestEngine::new(config).unwrap();
-
-        let venue_config = SimulatedVenueConfig::builder()
-            .venue(Venue::from("BINANCE"))
-            .oms_type(OmsType::Netting)
-            .account_type(AccountType::Margin)
-            .book_type(BookType::L1_MBP)
-            .starting_balances(vec![Money::from("1_000_000 USDT")])
-            .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
-            .build()
-            .unwrap();
-        engine.add_venue(venue_config).unwrap();
-
-        let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt);
-        let instrument_id = instrument.id();
-        engine.add_instrument(&instrument).unwrap();
-
-        engine.kernel.trader.borrow_mut().initialize().unwrap();
-        engine.reset().unwrap();
-
-        assert!(
-            engine
-                .kernel()
-                .cache
-                .borrow()
-                .instrument(&instrument_id)
-                .is_some(),
-            "instrument must survive engine.reset(); user-supplied \
-             drop_instruments_on_reset={user_value:?} must not leak through",
-        );
-    }
-
-    #[rstest]
-    fn test_reset_resets_order_emulator_state(crypto_perpetual_ethusdt: CryptoPerpetual) {
-        let mut engine = create_engine();
-        let data_commands =
-            register_data_command_handler("DataEngine.queue_execute.backtest_reset");
-        let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt.clone());
-        let instrument_id = instrument.id();
-        engine.add_instrument(&instrument).unwrap();
-        let order = create_stop_market_order(&crypto_perpetual_ethusdt);
-        let command = create_submit_order_command(&order);
-        engine
-            .kernel
-            .cache
-            .borrow_mut()
-            .add_order(order, None, None, false)
-            .unwrap();
-        let order_emulator = engine.kernel.order_emulator.emulator();
-        let mut order_emulator = order_emulator.borrow_mut();
-        order_emulator.cache_submit_order_command(command.clone());
-        order_emulator.handle_submit_order(&command);
-        drop(order_emulator);
-        data_commands.clear();
-
-        engine.kernel.trader.borrow_mut().initialize().unwrap();
-        engine.reset().unwrap();
-
-        let commands = data_commands.get_messages();
-        let emulator = engine.kernel.order_emulator.get_emulator();
-        assert!(emulator.subscribed_quotes().is_empty());
-        assert!(emulator.subscribed_trades().is_empty());
-        assert!(emulator.get_matching_core(&instrument_id).is_none());
-        assert!(commands.iter().any(|command| matches!(
-            command,
-            DataCommand::Unsubscribe(UnsubscribeCommand::Quotes(command))
-                if command.instrument_ids == [instrument_id]
-        )));
     }
 
     #[rstest]
@@ -8162,661 +6505,6 @@ mod tests {
     }
 
     #[rstest]
-    fn test_reset_repeats_strategy_order_ids_and_clears_gtd_alert() {
-        #[derive(Debug)]
-        struct GtdStrategy {
-            core: StrategyCore,
-            instrument_id: InstrumentId,
-            order_list_ids: Rc<RefCell<Vec<OrderListId>>>,
-        }
-
-        nautilus_strategy!(GtdStrategy);
-
-        impl DataActor for GtdStrategy {
-            fn on_start(&mut self) -> anyhow::Result<()> {
-                let mut ids = self.order_list_ids.borrow_mut();
-                let (tif, expiry) = if ids.is_empty() {
-                    (TimeInForce::Gtd, Some(3.into()))
-                } else {
-                    (TimeInForce::Gtc, None)
-                };
-
-                ids.push(self.order().generate_order_list_id());
-                drop(ids);
-                let order = self
-                    .order()
-                    .limit()
-                    .instrument_id(self.instrument_id)
-                    .order_side(OrderSide::Buy)
-                    .quantity(Quantity::from("1.000"))
-                    .price(Price::from("900.00"))
-                    .time_in_force(tif)
-                    .maybe_expire_time(expiry)
-                    .call();
-                self.submit_order(order, None, None, None)
-            }
-        }
-
-        let mut engine = create_engine();
-        let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
-        let instrument_id = instrument.id();
-        let order_list_ids = Rc::new(RefCell::new(Vec::new()));
-        engine.add_instrument(&instrument).unwrap();
-        engine
-            .add_strategy(GtdStrategy {
-                core: StrategyCore::new(StrategyConfig {
-                    strategy_id: Some(StrategyId::from("RESET-GTD-001")),
-                    manage_gtd_expiry: true,
-                    ..Default::default()
-                }),
-                instrument_id,
-                order_list_ids: Rc::clone(&order_list_ids),
-            })
-            .unwrap();
-
-        let quote = |ts| {
-            Data::Quote(QuoteTick::new(
-                instrument_id,
-                Price::from("1000.00"),
-                Price::from("1001.00"),
-                Quantity::from("3.000"),
-                Quantity::from("4.000"),
-                UnixNanos::new(ts),
-                UnixNanos::new(ts),
-            ))
-        };
-
-        engine
-            .add_data(vec![quote(1), quote(4)], None, true, true)
-            .unwrap();
-
-        engine
-            .run(Some(1.into()), Some(2.into()), None, false)
-            .unwrap();
-        let id = ClientOrderId::from("O-19700101-000000-001-001-1");
-        assert_eq!(
-            engine.kernel.cache.borrow().order(&id).unwrap().status(),
-            OrderStatus::Accepted
-        );
-        let strategy_id = StrategyId::from("RESET-GTD-001");
-        let has_gtd_timer = || {
-            try_get_actor_unchecked::<GtdStrategy>(&strategy_id.inner())
-                .unwrap()
-                .has_gtd_expiry_timer(&id)
-        };
-
-        assert!(has_gtd_timer());
-
-        engine.reset().unwrap();
-        assert!(!has_gtd_timer());
-        engine
-            .run(Some(1.into()), Some(4.into()), None, false)
-            .unwrap();
-
-        let cache = engine.kernel.cache.borrow();
-        let order = cache.order(&id).unwrap();
-        assert_eq!(order.time_in_force(), TimeInForce::Gtc);
-        assert_eq!(order.status(), OrderStatus::Accepted);
-        let list_id = OrderListId::from("OL-19700101-000000-001-001-1");
-        assert_eq!(*order_list_ids.borrow(), vec![list_id, list_id]);
-    }
-
-    #[rstest]
-    fn test_reset_clears_component_timers_and_preserves_default_handler() {
-        #[derive(Debug)]
-        struct TimerActor {
-            core: DataActorCore,
-            received: Rc<RefCell<Vec<Ustr>>>,
-        }
-
-        nautilus_actor!(TimerActor);
-
-        impl DataActor for TimerActor {
-            fn on_time_event(&mut self, event: &TimeEvent) -> anyhow::Result<()> {
-                self.received.borrow_mut().push(event.name);
-                Ok(())
-            }
-        }
-
-        let mut engine = create_engine();
-        let received = Rc::new(RefCell::new(Vec::new()));
-        engine
-            .add_actor(TimerActor {
-                core: DataActorCore::new(DataActorConfig {
-                    actor_id: Some(ActorId::from("ResetTimerActor")),
-                    ..Default::default()
-                }),
-                received: Rc::clone(&received),
-            })
-            .unwrap();
-
-        let clock = engine.kernel.trader.borrow().get_component_clocks()[0].clone();
-        clock
-            .borrow_mut()
-            .set_time_alert_ns("old", 3.into(), None, None)
-            .unwrap();
-        engine
-            .run(Some(1.into()), Some(2.into()), None, false)
-            .unwrap();
-        assert_eq!(clock.borrow().timer_names(), vec!["old"]);
-
-        engine.reset().unwrap();
-        clock
-            .borrow_mut()
-            .set_time_alert_ns("new", 4.into(), None, None)
-            .unwrap();
-        engine
-            .run(Some(1.into()), Some(5.into()), None, false)
-            .unwrap();
-
-        assert_eq!(*received.borrow(), vec![Ustr::from("new")]);
-    }
-
-    #[rstest]
-    fn test_reset_clears_kernel_named_callbacks_and_start_time() {
-        let mut engine = create_engine();
-        let clock = engine.kernel.clock.clone();
-        let callback = TimeEventCallback::from(|_: TimeEvent| {});
-        clock
-            .borrow_mut()
-            .set_time_alert_ns("previous-run", 3.into(), Some(callback), None)
-            .unwrap();
-        engine
-            .run(Some(1.into()), Some(2.into()), None, false)
-            .unwrap();
-        assert_eq!(engine.kernel.ts_started(), Some(1.into()));
-
-        engine.reset().unwrap();
-
-        assert_eq!(engine.kernel.ts_started(), None);
-        assert_eq!(clock.borrow().timestamp_ns(), UnixNanos::default());
-        let error = clock
-            .borrow_mut()
-            .set_time_alert_ns("previous-run", 3.into(), None, None)
-            .unwrap_err();
-        assert!(error.to_string().contains("No callbacks provided"));
-    }
-
-    #[rstest]
-    fn test_reset_clears_strategy_contingent_quantity() {
-        let mut engine = create_engine();
-        let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
-        let instrument_id = instrument.id();
-        let strategy_id = StrategyId::from("RESET-OTO-001");
-        let trader_id = engine.trader_id();
-        let child_id = ClientOrderId::from("RESET-CHILD");
-        let account_id = AccountId::from("BINANCE-001");
-        engine.add_instrument(&instrument).unwrap();
-        engine
-            .add_strategy(TestStrategy::new(StrategyConfig {
-                strategy_id: Some(strategy_id),
-                manage_contingent_orders: true,
-                ..Default::default()
-            }))
-            .unwrap();
-
-        let child_order = || {
-            let mut child = OrderTestBuilder::new(OrderType::Limit)
-                .trader_id(trader_id)
-                .strategy_id(strategy_id)
-                .instrument_id(instrument_id)
-                .client_order_id(child_id)
-                .side(OrderSide::Sell)
-                .price(Price::from("1100.00"))
-                .quantity(Quantity::from("2.000"))
-                .build();
-            child
-                .apply(TestOrderEventStubs::submitted(&child, account_id))
-                .unwrap();
-            let venue_id = VenueOrderId::from("RESET-VENUE-CHILD");
-            child
-                .apply(TestOrderEventStubs::accepted(&child, account_id, venue_id))
-                .unwrap();
-            child
-        };
-
-        let publish = |event| {
-            let topic = get_event_order_topic(strategy_id);
-            msgbus::publish_order_event(topic, &event);
-        };
-
-        let cached_status = |engine: &BacktestEngine| {
-            engine
-                .kernel
-                .cache
-                .borrow()
-                .order(&child_id)
-                .unwrap()
-                .status()
-        };
-
-        let start = Some(UnixNanos::new(1));
-        engine.run(start, start, None, true).unwrap();
-        let mut parent = OrderTestBuilder::new(OrderType::Limit)
-            .trader_id(trader_id)
-            .strategy_id(strategy_id)
-            .instrument_id(instrument_id)
-            .client_order_id(ClientOrderId::from("RESET-PARENT"))
-            .side(OrderSide::Buy)
-            .price(Price::from("1000.00"))
-            .quantity(Quantity::from("2.000"))
-            .contingency_type(ContingencyType::Oto)
-            .linked_order_ids(vec![child_id])
-            .build();
-        parent
-            .apply(TestOrderEventStubs::submitted(&parent, account_id))
-            .unwrap();
-        let venue_id = VenueOrderId::from("RESET-VENUE-PARENT");
-        parent
-            .apply(TestOrderEventStubs::accepted(&parent, account_id, venue_id))
-            .unwrap();
-        let fill = OrderFilledTestBuilder::new(&parent, &instrument)
-            .last_qty(Quantity::from("1.000"))
-            .without_position_id()
-            .build();
-        parent.apply(fill.clone()).unwrap();
-
-        let cache = Rc::clone(&engine.kernel.cache);
-        cache
-            .borrow_mut()
-            .add_order(parent, None, None, false)
-            .unwrap();
-        cache
-            .borrow_mut()
-            .add_order(child_order(), None, None, false)
-            .unwrap();
-        publish(fill);
-        assert_eq!(cached_status(&engine), OrderStatus::PendingUpdate);
-
-        // Keep the first run's quantity change pending
-        clear_command_queues();
-        engine.reset().unwrap();
-        engine.run(start, start, None, true).unwrap();
-
-        let child = child_order();
-        let updated = OrderUpdatedSpec::builder()
-            .trader_id(trader_id)
-            .strategy_id(strategy_id)
-            .instrument_id(instrument_id)
-            .client_order_id(child_id)
-            .maybe_venue_order_id(child.venue_order_id())
-            .account_id(account_id)
-            .quantity(child.quantity())
-            .maybe_price(child.price())
-            .build();
-        cache
-            .borrow_mut()
-            .add_order(child, None, None, false)
-            .unwrap();
-        publish(OrderEventAny::Updated(updated));
-
-        assert_eq!(cached_status(&engine), OrderStatus::Accepted);
-    }
-
-    fn run_strategy_for_reset(manage_stop: bool) -> (BacktestEngine, StrategyId) {
-        let (mut engine, strategy_id) = create_engine_with_strategy(manage_stop);
-        engine
-            .run(Some(1.into()), Some(2.into()), None, manage_stop)
-            .unwrap();
-
-        if manage_stop {
-            engine
-                .kernel
-                .trader
-                .borrow_mut()
-                .stop_strategy(&strategy_id)
-                .unwrap();
-            assert!(
-                try_get_actor_unchecked::<TestStrategy>(&strategy_id.inner())
-                    .unwrap()
-                    .is_exiting()
-            );
-        }
-
-        (engine, strategy_id)
-    }
-
-    #[rstest]
-    #[case::stopped(false, ComponentState::Stopped)]
-    #[case::managed_stop_pending(true, ComponentState::Running)]
-    fn test_reset_can_retry_after_factory_borrow(
-        #[case] manage_stop: bool,
-        #[case] initial_state: ComponentState,
-    ) {
-        let (mut engine, strategy_id) = run_strategy_for_reset(manage_stop);
-        let factory = try_get_actor_unchecked::<TestStrategy>(&strategy_id.inner())
-            .unwrap()
-            .order_factory_rc();
-        factory.borrow_mut().set_client_order_id_count(7);
-
-        let borrowed = factory.borrow();
-        let error = engine.reset().unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("Cannot reset strategy order factory")
-        );
-        assert_eq!(borrowed.client_order_id_count(), 7);
-        assert_eq!(
-            component_state(&strategy_id.inner()).unwrap(),
-            initial_state
-        );
-        drop(borrowed);
-
-        engine.reset().unwrap();
-        assert_eq!(factory.borrow().client_order_id_count(), 0);
-        assert_eq!(
-            component_state(&strategy_id.inner()).unwrap(),
-            ComponentState::Ready
-        );
-    }
-
-    #[rstest]
-    fn test_reset_rejects_component_borrow_in_lifecycle_hook() {
-        #[derive(Debug)]
-        struct ResetStrategy {
-            core: StrategyCore,
-            engine: Weak<RefCell<BacktestEngine>>,
-        }
-
-        nautilus_strategy!(ResetStrategy);
-
-        impl DataActor for ResetStrategy {
-            fn on_reset(&mut self) -> anyhow::Result<()> {
-                self.engine.upgrade().unwrap().borrow_mut().reset()
-            }
-        }
-
-        let engine = Rc::new(RefCell::new(create_engine()));
-        let strategy_id = StrategyId::from("RESET-BORROW-001");
-        engine
-            .borrow_mut()
-            .add_strategy(ResetStrategy {
-                core: StrategyCore::new(StrategyConfig {
-                    strategy_id: Some(strategy_id),
-                    ..Default::default()
-                }),
-                engine: Rc::downgrade(&engine),
-            })
-            .unwrap();
-
-        let error = reset_component(&strategy_id.inner()).unwrap_err();
-
-        assert_eq!(
-            error.to_string(),
-            "Component 'RESET-BORROW-001' is already mutably borrowed"
-        );
-    }
-
-    #[rstest]
-    #[case::kernel(true, "Cannot reset kernel clock")]
-    #[case::strategy(false, "Cannot reset clock for MANAGED-STOP-001")]
-    fn test_reset_can_retry_after_clock_borrow(
-        #[case] kernel_clock: bool,
-        #[case] error_context: &str,
-    ) {
-        let (mut engine, strategy_id) = run_strategy_for_reset(true);
-        let clock = if kernel_clock {
-            engine.kernel.clock.clone()
-        } else {
-            engine.kernel.trader.borrow().get_component_clocks()[0].clone()
-        };
-
-        let borrowed = clock.borrow_mut();
-
-        let error = engine.reset().unwrap_err();
-
-        assert!(error.to_string().contains(error_context));
-        assert_eq!(
-            component_state(&strategy_id.inner()).unwrap(),
-            ComponentState::Running
-        );
-        drop(borrowed);
-
-        engine.reset().unwrap();
-        assert_eq!(
-            component_state(&strategy_id.inner()).unwrap(),
-            ComponentState::Ready
-        );
-    }
-
-    #[rstest]
-    fn test_reset_rewinds_externally_registered_strategy() {
-        let mut engine = create_engine();
-        let strategy_id = StrategyId::from("RESET-EXTERNAL-001");
-
-        let mut strategy = TestStrategy::new(StrategyConfig {
-            strategy_id: Some(strategy_id),
-            manage_gtd_expiry: true,
-            ..Default::default()
-        });
-
-        let external_clock = VirtualClock::new();
-        external_clock.set_time(2.into());
-        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(external_clock));
-        let callback = TimeEventCallback::from(|_: TimeEvent| {});
-        clock
-            .borrow_mut()
-            .register_default_handler(callback.clone());
-        let mut trader = engine.kernel.trader.borrow_mut();
-        trader
-            .prepare_strategy_for_registration(&mut strategy)
-            .unwrap();
-        strategy
-            .strategy_core_mut()
-            .register(
-                engine.trader_id(),
-                clock.clone(),
-                engine.kernel.cache.clone(),
-                engine.kernel.portfolio.clone(),
-            )
-            .unwrap();
-        strategy.initialize().unwrap();
-        let order = OrderTestBuilder::new(OrderType::Limit)
-            .trader_id(engine.trader_id())
-            .strategy_id(strategy_id)
-            .instrument_id(crypto_perpetual_ethusdt().id())
-            .client_order_id(ClientOrderId::from("RESET-EXTERNAL-GTD"))
-            .side(OrderSide::Buy)
-            .quantity(Quantity::from("1.000"))
-            .price(Price::from("900.00"))
-            .time_in_force(TimeInForce::Gtd)
-            .expire_time(3.into())
-            .build();
-        strategy.set_gtd_expiry(&order).unwrap();
-
-        let factory = strategy.order_factory_rc();
-        register_component_actor(strategy);
-        trader
-            .add_strategy_id_with_subscriptions::<TestStrategy>(strategy_id)
-            .unwrap();
-        assert!(trader.get_component_clocks().is_empty());
-        drop(trader);
-
-        clock
-            .borrow_mut()
-            .set_time_alert_ns("external-alert", 4.into(), Some(callback), None)
-            .unwrap();
-
-        let start = Some(UnixNanos::new(1));
-        engine.run(start, start, None, false).unwrap();
-        assert_eq!(factory.borrow().client_order_id_count(), 1);
-        assert_eq!(
-            clock.borrow().timer_names(),
-            vec!["GTD-EXPIRY:RESET-EXTERNAL-GTD", "external-alert"],
-        );
-
-        engine.reset().unwrap();
-
-        assert_eq!(factory.borrow().client_order_id_count(), 0);
-        assert_eq!(clock.borrow().timer_names(), vec!["external-alert"]);
-        assert_eq!(
-            clock.borrow().next_time_ns("external-alert"),
-            Some(4.into())
-        );
-        assert_eq!(clock.borrow().timestamp_ns(), UnixNanos::new(2));
-        assert_eq!(
-            component_state(&strategy_id.inner()).unwrap(),
-            ComponentState::Ready
-        );
-    }
-
-    #[rstest]
-    fn test_standalone_strategy_reset_preserves_order_sequences() {
-        let (mut engine, strategy_id) = create_engine_with_strategy(false);
-        engine
-            .run(Some(1.into()), Some(2.into()), None, false)
-            .unwrap();
-        let factory = try_get_actor_unchecked::<TestStrategy>(&strategy_id.inner())
-            .unwrap()
-            .order_factory_rc();
-        factory.borrow_mut().set_client_order_id_count(7);
-        factory.borrow_mut().set_order_list_id_count(9);
-
-        reset_component(&strategy_id.inner()).unwrap();
-
-        let factory = factory.borrow();
-        assert_eq!(factory.client_order_id_count(), 7);
-        assert_eq!(factory.order_list_id_count(), 9);
-    }
-
-    #[rstest]
-    fn test_reset_repeats_native_algorithm_spawn_ids() {
-        #[derive(Debug)]
-        struct SpawnAlgorithm {
-            core: ExecutionAlgorithmCore,
-            ids: Rc<RefCell<Vec<ClientOrderId>>>,
-            reset_probe_id: ClientOrderId,
-        }
-
-        impl DataActor for SpawnAlgorithm {
-            fn on_reset(&mut self) -> anyhow::Result<()> {
-                let sequence = self.core.spawn_sequence(&self.reset_probe_id);
-                anyhow::ensure!(
-                    sequence == Some(1),
-                    "Expected first probe spawn, found {sequence:?}"
-                );
-                Ok(())
-            }
-        }
-
-        nautilus_execution_algorithm!(SpawnAlgorithm, {
-            fn on_order(&mut self, mut order: OrderAny) -> anyhow::Result<()> {
-                let child = self.spawn_market(
-                    &mut order,
-                    Quantity::from("1.000"),
-                    TimeInForce::Gtc,
-                    false,
-                    None,
-                    false,
-                )?;
-                self.ids.borrow_mut().push(child.client_order_id());
-                Ok(())
-            }
-        });
-
-        #[derive(Debug)]
-        struct AlgorithmStrategy {
-            core: StrategyCore,
-            instrument_id: InstrumentId,
-            algorithm_id: ExecAlgorithmId,
-            primary_id: ClientOrderId,
-            reset_probe_id: ClientOrderId,
-        }
-
-        nautilus_strategy!(AlgorithmStrategy);
-
-        impl DataActor for AlgorithmStrategy {
-            fn on_start(&mut self) -> anyhow::Result<()> {
-                self.subscribe_quotes(self.instrument_id, None, None);
-                Ok(())
-            }
-
-            fn on_quote(&mut self, _quote: &QuoteTick) -> anyhow::Result<()> {
-                let order = self
-                    .order()
-                    .market()
-                    .instrument_id(self.instrument_id)
-                    .order_side(OrderSide::Buy)
-                    .quantity(Quantity::from("1.000"))
-                    .exec_algorithm_id(self.algorithm_id)
-                    .client_order_id(self.primary_id)
-                    .call();
-                self.submit_order(order, None, None, None)
-            }
-
-            fn on_reset(&mut self) -> anyhow::Result<()> {
-                let entry = ActorEntry::<SpawnAlgorithm>::find(&self.algorithm_id.inner()).unwrap();
-                entry.step(|algo| {
-                    let sequence = algo.core.spawn_sequence(&self.primary_id);
-                    anyhow::ensure!(
-                        sequence.is_none(),
-                        "Found a stale spawn sequence: {sequence:?}"
-                    );
-                    let _ = algo.core.spawn_client_order_id(&self.reset_probe_id);
-                    Ok(())
-                })??;
-
-                Ok(())
-            }
-        }
-
-        let primary_id = ClientOrderId::from("RESET-PRIMARY");
-        let reset_probe_id = ClientOrderId::from("RESET-PROBE");
-        let mut engine = create_engine();
-        let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
-        engine.add_instrument(&instrument).unwrap();
-        let ids = Rc::new(RefCell::new(Vec::new()));
-        let algorithm_id = ExecAlgorithmId::from("ResetSpawn");
-        engine
-            .add_exec_algorithm(SpawnAlgorithm {
-                core: ExecutionAlgorithmCore::new(ExecutionAlgorithmConfig {
-                    exec_algorithm_id: Some(algorithm_id),
-                    ..Default::default()
-                }),
-                ids: Rc::clone(&ids),
-                reset_probe_id,
-            })
-            .unwrap();
-
-        engine
-            .add_strategy(AlgorithmStrategy {
-                core: StrategyCore::new(StrategyConfig {
-                    strategy_id: Some(StrategyId::from("RESET-ALGO-001")),
-                    ..Default::default()
-                }),
-                instrument_id: instrument.id(),
-                algorithm_id,
-                primary_id,
-                reset_probe_id,
-            })
-            .unwrap();
-
-        let quote = QuoteTick::new(
-            instrument.id(),
-            Price::from("1000.00"),
-            Price::from("1001.00"),
-            Quantity::from("3.000"),
-            Quantity::from("4.000"),
-            1.into(),
-            1.into(),
-        );
-
-        engine
-            .add_data(vec![Data::Quote(quote)], None, true, true)
-            .unwrap();
-
-        engine.run(None, None, None, false).unwrap();
-        engine.reset().unwrap();
-        engine.run(None, None, None, false).unwrap();
-
-        assert_eq!(
-            *ids.borrow(),
-            vec![ClientOrderId::from("RESET-PRIMARY-E1"); 2]
-        );
-    }
-
-    #[rstest]
     fn test_reset_removes_replay_instruments_and_retains_registrations() {
         let mut engine = create_engine();
         let configured = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
@@ -8958,133 +6646,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case::enum_handle(true)]
-    #[case::concrete_handle(false)]
-    fn test_reset_restarts_seeded_fill_model(#[case] enum_handle: bool) {
-        let mut engine = create_engine();
-        let model = DefaultFillModel::new(0.5, 0.5, Some(42)).unwrap();
-        let mut handle = if enum_handle {
-            FillModelAny::Default(model).into()
-        } else {
-            FillModelHandle::new(model)
-        };
-
-        engine.change_fill_model(Venue::from("BINANCE"), handle.clone());
-        let start = Some(UnixNanos::new(1));
-        engine.run(start, start, None, false).unwrap();
-
-        let expected = [
-            false, false, false, true, true, true, false, false, true, true, false, false,
-        ];
-
-        let outcome = std::array::from_fn::<_, 12, _>(|_| handle.is_slipped().unwrap());
-        assert_eq!(outcome, expected);
-
-        engine.reset().unwrap();
-
-        let outcome = std::array::from_fn::<_, 12, _>(|_| handle.is_slipped().unwrap());
-        assert_eq!(outcome, expected);
-    }
-
-    #[cfg(feature = "python")]
-    #[rstest]
-    fn test_reset_rewinds_python_strategy_before_hook() {
-        Python::initialize();
-
-        let mut engine = create_engine();
-
-        Python::attach(|py| {
-            let globals = PyDict::new(py);
-            globals
-                .set_item("Strategy", py.get_type::<PyStrategy>())
-                .unwrap();
-            py.run(
-                c_str!(
-                    r"
-class ResetStrategy(Strategy):
-    def on_start(self):
-        self.order_factory.generate_client_order_id()
-        self.order_factory.generate_order_list_id()
-
-    def on_reset(self):
-        factory = self.order_factory
-        self.counts_at_reset = (
-            factory.get_client_order_id_count(),
-            factory.get_order_list_id_count(),
-        )
-        factory.generate_client_order_id()
-
-config = type('Config', (), {'strategy_id': 'RESET-PY-001'})()
-instance = ResetStrategy(config)
-"
-                ),
-                Some(&globals),
-                None,
-            )
-            .unwrap();
-            let instance = globals.get_item("instance").unwrap().unwrap();
-            PyBacktestEngine::add_python_strategy(&mut engine, &instance.clone().unbind()).unwrap();
-
-            let start = Some(UnixNanos::new(1));
-            engine.run(start, start, None, false).unwrap();
-            engine.reset().unwrap();
-
-            let counts = instance
-                .getattr("counts_at_reset")
-                .unwrap()
-                .extract::<(usize, usize)>()
-                .unwrap();
-            assert_eq!(counts, (0, 0));
-            let factory = instance.getattr("order_factory").unwrap();
-            let count = factory
-                .call_method0("get_client_order_id_count")
-                .unwrap()
-                .extract::<usize>()
-                .unwrap();
-            assert_eq!(count, 1);
-        });
-    }
-
-    #[cfg(feature = "python")]
-    #[rstest]
-    fn test_reset_preserves_custom_python_fill_model_state() {
-        Python::initialize();
-        let mut engine = create_engine();
-
-        Python::attach(|py| {
-            let model = py
-                .eval(
-                    c_str!(
-                        r"type('CustomFillModel', (), {
-                            'calls': [],
-                            'is_limit_filled': lambda self: True,
-                            'is_slipped': lambda self: self.calls.append('slip') or False,
-                            'reset': lambda self: self.calls.clear(),
-                        })()"
-                    ),
-                    None,
-                    None,
-                )
-                .unwrap();
-            let mut handle = pyobject_to_fill_model_handle(&model).unwrap();
-            engine.change_fill_model(Venue::from("BINANCE"), handle.clone());
-            let start = Some(UnixNanos::new(1));
-            engine.run(start, start, None, false).unwrap();
-            assert!(!handle.is_slipped().unwrap());
-
-            engine.reset().unwrap();
-            assert!(!handle.is_slipped().unwrap());
-
-            let calls = model
-                .getattr("calls")
-                .unwrap()
-                .extract::<Vec<String>>()
-                .unwrap();
-            assert_eq!(calls, vec!["slip", "slip"]);
-        });
-    }
-
-    #[rstest]
     fn test_reset_preserves_error_from_end() {
         let mut engine = create_engine();
         engine.run(None, None, None, true).unwrap();
@@ -9148,5 +6709,537 @@ instance = ResetStrategy(config)
             .unwrap()
             .market_status;
         assert_eq!(market_status, MarketStatus::Closed);
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum DeferredAcceptance {
+        // Limit order submitted earlier in the canceling handler
+        Initialized,
+        // Emulated stop-limit order released by the quote being handled
+        Released,
+        // OCO sibling of a leg submitted earlier in the canceling handler
+        OcoSibling,
+        // Take-profit and stop-loss parked by the venue until the bracket entry fills
+        BracketChildren,
+    }
+
+    // Cancels a resting order while its submit and acceptance events are deferred
+    #[derive(Debug)]
+    struct DeferredAcceptanceCancelStrategy {
+        core: StrategyCore,
+        instrument_id: InstrumentId,
+        scenario: DeferredAcceptance,
+        cancel_all: bool,
+        quote_count: usize,
+        target: Option<ClientOrderId>,
+    }
+
+    impl DeferredAcceptanceCancelStrategy {
+        const STRATEGY_ID: &str = "DEFERRED-CANCEL-001";
+
+        fn new(
+            instrument_id: InstrumentId,
+            scenario: DeferredAcceptance,
+            cancel_all: bool,
+        ) -> Self {
+            Self {
+                core: StrategyCore::new(StrategyConfig {
+                    strategy_id: Some(StrategyId::from(Self::STRATEGY_ID)),
+                    ..Default::default()
+                }),
+                instrument_id,
+                scenario,
+                cancel_all,
+                quote_count: 0,
+                target: None,
+            }
+        }
+
+        fn oco_leg(
+            &self,
+            client_order_id: &str,
+            sibling_id: &str,
+            side: OrderSide,
+            price: &str,
+        ) -> OrderAny {
+            OrderTestBuilder::new(OrderType::Limit)
+                .trader_id(self.trader_id().unwrap())
+                .strategy_id(StrategyId::from(Self::STRATEGY_ID))
+                .instrument_id(self.instrument_id)
+                .client_order_id(ClientOrderId::from(client_order_id))
+                .side(side)
+                .quantity(Quantity::from("1.000"))
+                .price(Price::from(price))
+                .contingency_type(ContingencyType::Oco)
+                .linked_order_ids(vec![ClientOrderId::from(sibling_id)])
+                .build()
+        }
+
+        fn submit(&mut self) -> anyhow::Result<()> {
+            let instrument_id = self.instrument_id;
+            let quantity = Quantity::from("1.000");
+            let price = Price::from("900.00");
+
+            match self.scenario {
+                DeferredAcceptance::Initialized => {
+                    let order = self
+                        .order()
+                        .limit()
+                        .instrument_id(instrument_id)
+                        .order_side(OrderSide::Buy)
+                        .quantity(quantity)
+                        .price(price)
+                        .call();
+                    self.target = Some(order.client_order_id());
+                    self.submit_order(order, None, None, None)
+                }
+                DeferredAcceptance::Released => {
+                    let order = self
+                        .order()
+                        .stop_limit()
+                        .instrument_id(instrument_id)
+                        .order_side(OrderSide::Buy)
+                        .quantity(quantity)
+                        .price(price)
+                        .trigger_price(Price::from("1002.00"))
+                        .emulation_trigger(TriggerType::Default)
+                        .call();
+                    self.target = Some(order.client_order_id());
+                    self.submit_order(order, None, None, None)
+                }
+                DeferredAcceptance::OcoSibling => {
+                    let leg = self.oco_leg("O-OCO-A", "O-OCO-B", OrderSide::Buy, "900.00");
+                    let sibling = self.oco_leg("O-OCO-B", "O-OCO-A", OrderSide::Sell, "1100.00");
+                    self.target = Some(leg.client_order_id());
+                    self.submit_order_list(vec![leg, sibling], None, None, None)
+                }
+                DeferredAcceptance::BracketChildren => {
+                    let orders = self
+                        .order()
+                        .bracket()
+                        .instrument_id(instrument_id)
+                        .order_side(OrderSide::Buy)
+                        .quantity(quantity)
+                        .entry_order_type(OrderType::Limit)
+                        .entry_price(price)
+                        .tp_price(Price::from("1100.00"))
+                        .sl_trigger_price(Price::from("800.00"))
+                        .call();
+                    self.target = Some(orders[0].client_order_id());
+                    self.submit_order_list(orders, None, None, None)
+                }
+            }
+        }
+    }
+
+    impl DataActor for DeferredAcceptanceCancelStrategy {
+        fn on_start(&mut self) -> anyhow::Result<()> {
+            self.subscribe_quotes(self.instrument_id, None, None);
+            Ok(())
+        }
+
+        fn on_quote(&mut self, _quote: &QuoteTick) -> anyhow::Result<()> {
+            self.quote_count += 1;
+
+            if self.quote_count == 1 {
+                self.submit()?;
+            }
+
+            // The second quote triggers and releases the emulated order before this handler
+            let cancel_quote = match self.scenario {
+                DeferredAcceptance::Released => 2,
+                DeferredAcceptance::Initialized
+                | DeferredAcceptance::OcoSibling
+                | DeferredAcceptance::BracketChildren => 1,
+            };
+
+            if self.quote_count != cancel_quote {
+                return Ok(());
+            }
+
+            if self.cancel_all {
+                self.cancel_all_orders(self.instrument_id, None, None, true, None)
+            } else {
+                self.cancel_order(self.target.unwrap(), None, None)
+            }
+        }
+    }
+
+    nautilus_strategy!(DeferredAcceptanceCancelStrategy);
+
+    #[rstest]
+    fn test_immediate_cancel_of_order_with_deferred_acceptance(
+        #[values(
+            DeferredAcceptance::Initialized,
+            DeferredAcceptance::Released,
+            DeferredAcceptance::OcoSibling,
+            DeferredAcceptance::BracketChildren
+        )]
+        scenario: DeferredAcceptance,
+        #[values(true, false)] cancel_all: bool,
+        crypto_perpetual_ethusdt: CryptoPerpetual,
+    ) {
+        let mut engine = create_engine_with_message_queue(&crypto_perpetual_ethusdt, false);
+        let instrument_id = crypto_perpetual_ethusdt.id;
+        engine
+            .add_strategy(DeferredAcceptanceCancelStrategy::new(
+                instrument_id,
+                scenario,
+                cancel_all,
+            ))
+            .unwrap();
+
+        let quote = |bid: &str, ask: &str, ts: u64| {
+            Data::Quote(QuoteTick::new(
+                instrument_id,
+                Price::from(bid),
+                Price::from(ask),
+                Quantity::from("1.000"),
+                Quantity::from("1.000"),
+                UnixNanos::from(ts),
+                UnixNanos::from(ts),
+            ))
+        };
+
+        engine
+            .add_data(
+                vec![
+                    quote("1000.00", "1001.00", 1),
+                    quote("1002.00", "1003.00", 2),
+                ],
+                None,
+                true,
+                true,
+            )
+            .unwrap();
+
+        engine.run(None, None, None, false).unwrap();
+
+        assert!(
+            engine.venues[&instrument_id.venue]
+                .borrow()
+                .get_open_orders(Some(instrument_id))
+                .is_empty()
+        );
+        let cache = engine.kernel.cache.borrow();
+        let orders = cache.orders(None, Some(&instrument_id), None, None, None);
+
+        let expected_orders = match scenario {
+            DeferredAcceptance::BracketChildren => 3,
+            DeferredAcceptance::OcoSibling => 2,
+            DeferredAcceptance::Initialized | DeferredAcceptance::Released => 1,
+        };
+
+        assert_eq!(orders.len(), expected_orders);
+
+        for order in &orders {
+            assert_eq!(order.status(), OrderStatus::Canceled);
+            let events = order.events();
+
+            // Parked bracket children are canceled before the venue accepts them
+            let matched = if order.parent_order_id().is_some() {
+                matches!(
+                    events.as_slice(),
+                    [
+                        OrderEventAny::Initialized(_),
+                        OrderEventAny::Submitted(_),
+                        OrderEventAny::Canceled(_),
+                    ]
+                )
+            } else {
+                matches!(
+                    events.as_slice(),
+                    [
+                        ..,
+                        OrderEventAny::Submitted(_),
+                        OrderEventAny::Accepted(_),
+                        OrderEventAny::Canceled(_),
+                    ]
+                )
+            };
+
+            assert!(matched, "unexpected events {events:?}");
+        }
+    }
+
+    // Cancels a bracket's parked take-profit, then lets the entry fill on a later quote
+    #[derive(Debug)]
+    struct CancelParkedChildStrategy {
+        core: StrategyCore,
+        instrument_id: InstrumentId,
+        same_handler: bool,
+        quote_count: usize,
+        take_profit: Option<ClientOrderId>,
+    }
+
+    impl CancelParkedChildStrategy {
+        fn new(instrument_id: InstrumentId, same_handler: bool) -> Self {
+            Self {
+                core: StrategyCore::new(StrategyConfig {
+                    strategy_id: Some(StrategyId::from("PARKED-CANCEL-001")),
+                    ..Default::default()
+                }),
+                instrument_id,
+                same_handler,
+                quote_count: 0,
+                take_profit: None,
+            }
+        }
+    }
+
+    impl DataActor for CancelParkedChildStrategy {
+        fn on_start(&mut self) -> anyhow::Result<()> {
+            self.subscribe_quotes(self.instrument_id, None, None);
+            Ok(())
+        }
+
+        fn on_quote(&mut self, _quote: &QuoteTick) -> anyhow::Result<()> {
+            self.quote_count += 1;
+
+            if self.quote_count == 1 {
+                let instrument_id = self.instrument_id;
+                let orders = self
+                    .order()
+                    .bracket()
+                    .instrument_id(instrument_id)
+                    .order_side(OrderSide::Buy)
+                    .quantity(Quantity::from("1.000"))
+                    .entry_order_type(OrderType::Limit)
+                    .entry_price(Price::from("1000.00"))
+                    .tp_price(Price::from("1100.00"))
+                    .sl_trigger_price(Price::from("800.00"))
+                    .call();
+                self.take_profit = orders
+                    .iter()
+                    .find(|order| {
+                        order.order_type() == OrderType::Limit && order.parent_order_id().is_some()
+                    })
+                    .map(Order::client_order_id);
+
+                self.submit_order_list(orders, None, None, None)?;
+            }
+
+            let cancel_quote = if self.same_handler { 1 } else { 2 };
+            if self.quote_count == cancel_quote {
+                self.cancel_order(self.take_profit.unwrap(), None, None)?;
+            }
+
+            Ok(())
+        }
+    }
+
+    nautilus_strategy!(CancelParkedChildStrategy);
+
+    #[rstest]
+    fn test_cancel_parked_oto_child_stays_canceled_after_entry_fills(
+        #[values(false, true)] use_message_queue: bool,
+        #[values(false, true)] same_handler: bool,
+        crypto_perpetual_ethusdt: CryptoPerpetual,
+    ) {
+        let mut engine =
+            create_engine_with_message_queue(&crypto_perpetual_ethusdt, use_message_queue);
+        let instrument_id = crypto_perpetual_ethusdt.id;
+        engine
+            .add_strategy(CancelParkedChildStrategy::new(instrument_id, same_handler))
+            .unwrap();
+
+        let quote = |bid: &str, ask: &str, ts: u64| {
+            Data::Quote(QuoteTick::new(
+                instrument_id,
+                Price::from(bid),
+                Price::from(ask),
+                Quantity::from("1.000"),
+                Quantity::from("1.000"),
+                UnixNanos::from(ts),
+                UnixNanos::from(ts),
+            ))
+        };
+
+        engine
+            .add_data(
+                vec![
+                    quote("999.00", "1001.00", 1),
+                    quote("999.00", "1001.00", 2),
+                    quote("999.00", "1000.00", 3),
+                ],
+                None,
+                true,
+                true,
+            )
+            .unwrap();
+
+        engine.run(None, None, None, false).unwrap();
+
+        assert!(
+            engine.venues[&instrument_id.venue]
+                .borrow()
+                .get_open_orders(Some(instrument_id))
+                .is_empty()
+        );
+        let cache = engine.kernel.cache.borrow();
+        let orders = cache.orders(None, Some(&instrument_id), None, None, None);
+        assert_eq!(orders.len(), 3);
+
+        for order in &orders {
+            // Canceling the take-profit also cancels its OUO stop-loss
+            let expected = if order.parent_order_id().is_some() {
+                OrderStatus::Canceled
+            } else {
+                OrderStatus::Filled
+            };
+
+            assert_eq!(
+                order.status(),
+                expected,
+                "unexpected events {:?}",
+                order.events()
+            );
+        }
+    }
+
+    #[rstest]
+    #[case::duplicate_client(false)]
+    #[case::occupied_route(true)]
+    fn test_add_venue_execution_registration_failure_publishes_nothing(
+        #[case] occupied_route: bool,
+    ) {
+        let mut engine = BacktestEngine::new(BacktestEngineConfig::default()).unwrap();
+        let venue = Venue::from("SIM");
+        let client_id = ClientId::from(if occupied_route { "OTHER" } else { "SIM" });
+        engine
+            .kernel
+            .exec_engine
+            .borrow_mut()
+            .register_client(Box::new(StubExecutionClient::new(
+                client_id,
+                AccountId::from("SIM-001"),
+                venue,
+                OmsType::Netting,
+                None,
+            )))
+            .unwrap();
+        engine
+            .kernel
+            .exec_engine
+            .borrow_mut()
+            .register_venue_routing(client_id, venue)
+            .unwrap();
+        let client_ids_before = engine.kernel.exec_engine.borrow().client_ids();
+
+        let endpoint = format!("SimulatedExchange.process_new_quote.{venue}");
+        let received_quotes = Rc::new(RefCell::new(Vec::new()));
+        let received_quotes_handler = Rc::clone(&received_quotes);
+        let sentinel = TypedHandler::from_with_id("venue-setup-sentinel", move |quote| {
+            received_quotes_handler.borrow_mut().push(*quote);
+        });
+
+        msgbus::register_quote_endpoint(endpoint.as_str().into(), sentinel);
+
+        let venue_config = SimulatedVenueConfig::builder()
+            .venue(venue)
+            .oms_type(OmsType::Netting)
+            .account_type(AccountType::Margin)
+            .book_type(BookType::L1_MBP)
+            .starting_balances(vec![Money::from("1_000_000 USD")])
+            .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
+            .build()
+            .unwrap();
+        assert!(engine.add_venue(venue_config).is_err());
+
+        assert!(!engine.venues.contains_key(&venue));
+        assert!(engine.exec_clients.is_empty());
+        assert_eq!(
+            engine.kernel.exec_engine.borrow().client_ids(),
+            client_ids_before
+        );
+
+        let quote = QuoteTick::new(
+            InstrumentId::from("TEST.SIM"),
+            Price::from("100.00"),
+            Price::from("101.00"),
+            Quantity::from("1"),
+            Quantity::from("1"),
+            UnixNanos::from(1),
+            UnixNanos::from(1),
+        );
+
+        msgbus::send_quote(endpoint.as_str().into(), &quote);
+        assert_eq!(received_quotes.borrow().as_slice(), &[quote]);
+    }
+
+    const TURN_COMMAND_ENDPOINT: &str = "TurnCommand.execute";
+
+    fn register_turn_actor_and_command(trace: &Rc<RefCell<Vec<String>>>) {
+        register_actor(TurnActor);
+        let trace = trace.clone();
+        msgbus::register_trading_command_endpoint(
+            TURN_COMMAND_ENDPOINT.into(),
+            TypedIntoHandler::from(move |_: TradingCommand| {
+                trace.borrow_mut().push("command".to_string());
+            }),
+        );
+    }
+
+    fn send_turn_command() {
+        let command = TradingCommand::QueryAccount(QueryAccount::new(
+            TraderId::from("TRADER-001"),
+            None,
+            AccountId::from("BINANCE-001"),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+            None,
+        ));
+        let message = TradingCommandMessage::new(TURN_COMMAND_ENDPOINT.into(), command);
+        SyncTradingCommandSender.execute(message);
+    }
+
+    #[rstest]
+    #[case::one_pass(1)]
+    #[case::two_passes(CALLBACK_DRAIN_BUDGET + 1)]
+    fn test_replay_row_delivers_callbacks_before_queued_commands(
+        crypto_perpetual_ethusdt: CryptoPerpetual,
+        #[case] callbacks: usize,
+    ) {
+        let mut engine = create_engine();
+        let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt);
+        engine.add_instrument(&instrument).unwrap();
+        let trace = Rc::new(RefCell::new(Vec::new()));
+        register_turn_actor_and_command(&trace);
+        let observed = trace.clone();
+        msgbus::subscribe_quotes(
+            get_quotes_topic(instrument.id()).into(),
+            TypedHandler::from(move |_: &QuoteTick| {
+                observed.borrow_mut().push("published quote".to_string());
+                send_turn_command();
+
+                for _ in 0..callbacks {
+                    queue_turn_callback(&observed, || "delivered quote".to_string());
+                }
+            }),
+            None,
+        );
+
+        let quote = QuoteTick::new(
+            instrument.id(),
+            Price::from("1000.00"),
+            Price::from("1001.00"),
+            Quantity::from("1.000"),
+            Quantity::from("1.000"),
+            UnixNanos::from(1),
+            UnixNanos::from(1),
+        );
+
+        engine
+            .add_data(vec![Data::Quote(quote)], None, true, true)
+            .unwrap();
+
+        engine.run(None, None, None, false).unwrap();
+
+        let mut expected = vec!["published quote"];
+        expected.extend(vec!["delivered quote"; callbacks]);
+        expected.push("command");
+        assert_eq!(*trace.borrow(), expected);
     }
 }
