@@ -30,10 +30,11 @@ use indexmap::IndexMap;
 use jiff::Timestamp;
 use nautilus_common::cache::InstrumentLookupError;
 use nautilus_core::{
-    AtomicMap, AtomicTime, UUID4, nanos::UnixNanos, time::get_atomic_clock_realtime,
+    AtomicMap, AtomicTime, UUID4, datetime::NANOSECONDS_IN_SECOND, nanos::UnixNanos,
+    time::get_atomic_clock_realtime,
 };
 use nautilus_model::{
-    data::{Bar, BarType, BookOrder, FundingRateUpdate, TradeTick},
+    data::{Bar, BarType, BookOrder, FundingRateUpdate, TradeTick, bar::get_bar_interval_ns},
     enums::{
         AccountType, BookType, CurrencyType, MarketStatusAction, OrderSide, OrderType, TimeInForce,
         TriggerType,
@@ -1195,6 +1196,46 @@ pub(crate) struct FuturesBatchSubmitItem {
     pub status: FuturesSendStatus,
 }
 
+/// Public trades as the venue sends them for one request, oldest first.
+pub(crate) struct FuturesPublicTrades {
+    pub(crate) trades: Vec<TradeTick>,
+    // The trades of the first page, which the result does not exceed
+    page_len: usize,
+}
+
+impl FuturesPublicTrades {
+    // Bounds, order, and `ts_init` follow `ts_event`, so a trade needs its final time before this
+    pub(crate) fn into_bounded(
+        self,
+        start: Option<Timestamp>,
+        end: Option<Timestamp>,
+        limit: Option<u64>,
+    ) -> Vec<TradeTick> {
+        let (start_ns, end_ns) = unix_nanos_bounds(start, end);
+        let mut trades = self.trades;
+        trades.retain(|trade| (start_ns..=end_ns).contains(&trade.ts_event.as_u64()));
+
+        for trade in &mut trades {
+            // The data engine trims responses on `ts_init`
+            trade.ts_init = trade.ts_event;
+        }
+
+        // Feed times can reorder the trades of one millisecond
+        trades.sort_by_key(|trade| trade.ts_event);
+
+        let page_len = self.page_len as u64;
+        let limit = limit.map_or(page_len, |limit| limit.min(page_len));
+        apply_count_limit(&mut trades, start, Some(limit));
+
+        trades
+    }
+}
+
+fn unix_nanos_bounds(start: Option<Timestamp>, end: Option<Timestamp>) -> (u64, u64) {
+    let nanos = |dt: Timestamp| u64::try_from(dt.as_nanosecond()).unwrap_or(0);
+    (start.map_or(0, nanos), end.map_or(u64::MAX, nanos))
+}
+
 /// High-level HTTP client for the Kraken Futures REST API.
 ///
 /// This client wraps the raw client and provides Nautilus domain types.
@@ -1538,6 +1579,22 @@ impl KrakenFuturesHttpClient {
         end: Option<Timestamp>,
         limit: Option<u64>,
     ) -> anyhow::Result<Vec<TradeTick>, KrakenHttpError> {
+        let public_trades = self
+            .fetch_public_trades(instrument_id, start, end, limit)
+            .await?;
+
+        Ok(public_trades.into_bounded(start, end, limit))
+    }
+
+    // Reads the trades of the milliseconds from `start` through `end`, which `into_bounded` then
+    // cuts to the exact bounds
+    pub(crate) async fn fetch_public_trades(
+        &self,
+        instrument_id: InstrumentId,
+        start: Option<Timestamp>,
+        end: Option<Timestamp>,
+        limit: Option<u64>,
+    ) -> anyhow::Result<FuturesPublicTrades, KrakenHttpError> {
         let instrument = self
             .get_cached_instrument(&instrument_id.symbol.inner())
             .ok_or_else(|| {
@@ -1547,29 +1604,53 @@ impl KrakenFuturesHttpClient {
             })?;
 
         let raw_symbol = instrument.raw_symbol().to_string();
-        let ts_init = self.generate_ts_init();
 
+        // The venue takes `since` as inclusive and `before` as exclusive, and compares them with a
+        // finer time than the milliseconds it sends
         let since = start.map(|dt| dt.as_millisecond());
-        let before = end.map(|dt| dt.as_millisecond());
+        let before = end.map(|dt| dt.as_millisecond().saturating_add(1));
 
         // Executions are oldest-anchored for `sort=asc`; count-only fetches the
         // newest page with `sort=desc` (reversed to ascending below)
         let sort = if start.is_some() { "asc" } else { "desc" };
 
+        let parse = |response: &FuturesPublicExecutionsResponse| -> Vec<TradeTick> {
+            response
+                .elements
+                .iter()
+                .filter_map(|element| {
+                    let execution = &element.event.execution.execution;
+                    parse_futures_public_execution(execution, &instrument, UnixNanos::default())
+                        .inspect_err(|e| log::warn!("Failed to parse futures trade tick: {e}"))
+                        .ok()
+                })
+                .collect()
+        };
+
         let response = self
             .inner
             .get_public_executions(&raw_symbol, since, before, Some(sort), None)
             .await?;
+        let mut trades = parse(&response);
+        let page_len = trades.len();
 
-        let mut trades = Vec::new();
+        if let Some(token) = response.continuation_token.as_deref() {
+            let (start_ns, end_ns) = unix_nanos_bounds(start, end);
 
-        for element in &response.elements {
-            let execution = &element.event.execution.execution;
-            match parse_futures_public_execution(execution, &instrument, ts_init) {
-                Ok(trade_tick) => trades.push(trade_tick),
-                Err(e) => {
-                    log::warn!("Failed to parse futures trade tick: {e}");
-                }
+            // The exact bounds can cut rows from a full page: a feed time is up to 1 millisecond
+            // later than the one here. Read as many more from the next page
+            let at_risk = trades
+                .iter()
+                .map(|trade| trade.ts_event.as_u64())
+                .filter(|ts| *ts < start_ns || ts.saturating_add(999_999) > end_ns)
+                .count();
+
+            if at_risk > 0 && limit.is_none_or(|limit| limit as usize + at_risk > page_len) {
+                let next = self
+                    .inner
+                    .get_public_executions(&raw_symbol, since, before, Some(sort), Some(token))
+                    .await?;
+                trades.extend(parse(&next).into_iter().take(at_risk));
             }
         }
 
@@ -1577,9 +1658,7 @@ impl KrakenFuturesHttpClient {
             trades.reverse();
         }
 
-        apply_count_limit(&mut trades, start, limit);
-
-        Ok(trades)
+        Ok(FuturesPublicTrades { trades, page_len })
     }
 
     pub async fn request_bars(
@@ -1600,15 +1679,27 @@ impl KrakenFuturesHttpClient {
             })?;
 
         let raw_symbol = instrument.raw_symbol().to_string();
-        let ts_init = self.generate_ts_init();
         let tick_type = "trade";
         let resolution = bar_type_to_futures_resolution(bar_type)
             .map_err(|e| KrakenHttpError::ParseError(e.to_string()))?;
+        let interval_ns = get_bar_interval_ns(&bar_type);
 
-        // Kraken Futures OHLC API expects Unix timestamp in seconds
-        let from = start.map(|dt| dt.as_second());
-        let to = end.map(|dt| dt.as_second());
-        let end_ns = end.map(|dt| u64::try_from(dt.as_nanosecond()).unwrap_or(0));
+        let (start_ns, end_ns) = unix_nanos_bounds(start, end);
+
+        // Kraken Futures OHLC API takes the opens to return, in Unix seconds. Ask for exactly
+        // those which close within the bounds: a page holds 2,000 candles, so one outside them
+        // costs one inside
+        let from = start.map(|_| {
+            start_ns
+                .saturating_sub(interval_ns.as_u64())
+                .div_ceil(NANOSECONDS_IN_SECOND)
+                .cast_signed()
+        });
+        let to = end.map(|_| {
+            (end_ns.saturating_sub(interval_ns.as_u64()) / NANOSECONDS_IN_SECOND).cast_signed()
+        });
+        // Read before the request: a candle closed by now is also complete in the response
+        let now_ns = self.generate_ts_init();
 
         let response = self
             .inner
@@ -1629,10 +1720,13 @@ impl KrakenFuturesHttpClient {
                 count: 0,
             };
 
-            match parse_bar(&ohlc, &instrument, bar_type, ts_init) {
-                Ok(bar) => {
-                    if let Some(end_nanos) = end_ns
-                        && bar.ts_event.as_u64() > end_nanos
+            match parse_bar(&ohlc, &instrument, bar_type, UnixNanos::default()) {
+                Ok(mut bar) => {
+                    // The data engine trims responses on `ts_init`
+                    bar.ts_init = bar.ts_event + interval_ns;
+
+                    // Kraken also returns the candle which is still forming
+                    if bar.ts_init > now_ns || !(start_ns..=end_ns).contains(&bar.ts_init.as_u64())
                     {
                         continue;
                     }
@@ -1758,18 +1852,14 @@ impl KrakenFuturesHttpClient {
                 None,
                 None,
                 ts_event,
-                ts_init,
+                // The data engine trims responses on `ts_init`
+                ts_event,
             ));
-
-            if let Some(lim) = limit
-                && rates.len() >= lim
-            {
-                break;
-            }
         }
 
-        // Kraken returns newest-first; reverse to ascending chronological order
-        rates.reverse();
+        // Kraken sends oldest-first, but sort so that the result does not depend on it
+        rates.sort_by_key(|rate| rate.ts_event);
+        apply_count_limit(&mut rates, start, limit.map(|n| n as u64));
 
         Ok(rates)
     }

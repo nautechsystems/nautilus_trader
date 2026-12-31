@@ -19,7 +19,12 @@ use std::{fmt::Display, str::FromStr};
 
 use anyhow::Context;
 use indexmap::IndexMap;
-use nautilus_core::{Params, datetime::NANOSECONDS_IN_MILLISECOND, nanos::UnixNanos, uuid::UUID4};
+use nautilus_core::{
+    Params,
+    datetime::{NANOSECONDS_IN_MILLISECOND, NANOSECONDS_IN_SECOND},
+    nanos::UnixNanos,
+    uuid::UUID4,
+};
 use nautilus_model::{
     data::{Bar, BarType, TradeTick},
     enums::{
@@ -34,7 +39,7 @@ use nautilus_model::{
     reports::{FillReport, OrderStatusReport, PositionStatusReport},
     types::{Currency, Money, Price, Quantity, fixed::FIXED_PRECISION},
 };
-use rust_decimal::Decimal;
+use rust_decimal::{Decimal, prelude::ToPrimitive};
 use rust_decimal_macros::dec;
 
 use crate::{
@@ -544,11 +549,13 @@ pub fn parse_trade_tick_from_array(
         .context("Missing or invalid volume")?;
     let size = parse_quantity_with_precision(size_str, instrument.size_precision(), "trade.size")?;
 
+    // `Number::to_string` gives back the digits Kraken sent: it sends the shortest form of an
+    // `f64`, and `nautilus-model` enables the `float_roundtrip` feature of `serde_json`
     let time = trade_array
         .get(2)
-        .and_then(|v| v.as_f64())
+        .and_then(|v| v.as_number())
         .context("Missing or invalid timestamp")?;
-    let ts_event = parse_millis_timestamp(time, "trade.time")?;
+    let ts_event = parse_nanos_timestamp(&time.to_string(), "trade.time")?;
 
     let side_str = trade_array
         .get(3)
@@ -681,6 +688,15 @@ pub fn parse_millis_timestamp(value: f64, field: &str) -> anyhow::Result<UnixNan
     let nanos = millis
         .checked_mul(NANOSECONDS_IN_MILLISECOND)
         .with_context(|| format!("{field} timestamp overflowed when converting to nanoseconds"))?;
+    Ok(UnixNanos::from(nanos))
+}
+
+// Takes decimal seconds and keeps their digits down to the nanosecond
+fn parse_nanos_timestamp(value: &str, field: &str) -> anyhow::Result<UnixNanos> {
+    let nanos = parse_decimal(value)?
+        .checked_mul(Decimal::from(NANOSECONDS_IN_SECOND))
+        .and_then(|nanos| nanos.to_u64())
+        .with_context(|| format!("{field} timestamp is out of range: {value}"))?;
     Ok(UnixNanos::from(nanos))
 }
 

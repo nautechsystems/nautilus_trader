@@ -1374,18 +1374,22 @@ impl DataClient for KrakenFuturesDataClient {
         let unified = matches!(self.ws, FuturesFeed::Unified(_));
         let requested_at = clock.get_time_ns();
         self.spawn_command(async move {
-            match http.request_trades(instrument_id, start, end, limit).await {
-                Ok(mut trades) => {
+            match http
+                .fetch_public_trades(instrument_id, start, end, limit)
+                .await
+            {
+                Ok(mut public_trades) => {
                     if unified {
                         unified::match_trades_to_feed(
                             &http,
                             instrument_id,
-                            &mut trades,
+                            &mut public_trades.trades,
                             requested_at,
                         )
                         .await;
                     }
 
+                    let trades = public_trades.into_bounded(start, end, limit);
                     let response = DataResponse::Trades(TradesResponse::new(
                         request_id,
                         client_id,

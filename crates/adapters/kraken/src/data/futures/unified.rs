@@ -805,6 +805,7 @@ fn apply_feed_ids(history: &[FuturesHistoryTrade], trades: &mut [TradeTick]) -> 
 #[cfg(test)]
 mod tests {
     use std::{
+        num::NonZeroUsize,
         ops::Range,
         sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     };
@@ -1563,6 +1564,8 @@ mod tests {
         HangingOnce,
         // Answers every request with the newest trades.
         Unpaged,
+        // Lists only the first captured trade.
+        FirstTradeOnly,
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -1619,7 +1622,10 @@ mod tests {
         Json(tickers).into_response()
     }
 
-    async fn serve_executions(State(state): State<Arc<VenueState>>) -> Response {
+    async fn serve_executions(
+        State(state): State<Arc<VenueState>>,
+        Query(query): Query<AHashMap<String, String>>,
+    ) -> Response {
         state.execution_requests.fetch_add(1, Ordering::SeqCst);
 
         while state.hold_executions.load(Ordering::SeqCst) {
@@ -1627,22 +1633,34 @@ mod tests {
         }
 
         let captured = include_str!("../../../test_data/http_futures_executions_unified.json");
+        let mut response: Value = serde_json::from_str(captured).unwrap();
         let recent = state.recent_trades.lock().clone();
-        if recent.is_empty() {
-            return captured.into_response();
+
+        if !recent.is_empty() {
+            let captured = response["elements"][0].clone();
+            let elements = recent.iter().map(|trade| {
+                let mut element = captured.clone();
+                let execution = &mut element["event"]["Execution"]["execution"];
+                execution["uid"] = json!(trade.uid());
+                execution["timestamp"] = json!(trade.time.as_millisecond());
+                element
+            });
+
+            response["elements"] = elements.collect();
         }
 
-        let mut response: Value = serde_json::from_str(captured).unwrap();
-        let captured = response["elements"][0].clone();
-        let elements = recent.iter().map(|trade| {
-            let mut element = captured.clone();
-            let execution = &mut element["event"]["Execution"]["execution"];
-            execution["uid"] = json!(trade.uid());
-            execution["timestamp"] = json!(trade.time.as_millisecond());
-            element
-        });
-
-        response["elements"] = elements.collect();
+        // Kraken returns the executions at or after `since` and before `before`
+        let bound = |name: &str| query.get(name).map(|value| value.parse::<i64>().unwrap());
+        let since = bound("since").unwrap_or(i64::MIN);
+        let before = bound("before").unwrap_or(i64::MAX);
+        response["elements"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|element| {
+                let execution = &element["event"]["Execution"]["execution"];
+                let time = execution["timestamp"].as_i64().unwrap();
+                time >= since && time < before
+            });
         Json(response).into_response()
     }
 
@@ -1687,6 +1705,15 @@ mod tests {
                 include_str!("../../../test_data/http_futures_trade_history.json").into_response()
             }
             History::Refused => StatusCode::FORBIDDEN.into_response(),
+            History::FirstTradeOnly => Json(json!({
+                "result": "success",
+                "history": [{
+                    "time": "2026-12-28T12:29:14.978413349Z",
+                    "uid": "4869708f-57ec-41ee-8afe-8227a457af86",
+                    "sequence_id": "119637461",
+                }],
+            }))
+            .into_response(),
         }
     }
 
@@ -2997,6 +3024,117 @@ mod tests {
             received,
             expected.map(|(id, ts_event)| (id.to_string(), ts_event))
         );
+        client.disconnect().await.unwrap();
+    }
+
+    // The venue lists the captured trades at 12:29:14.978, and the feed at 12:29:14.978413349
+    #[rstest]
+    #[case::start_before_the_trades(
+        History::Served,
+        "2026-12-28T12:29:14.978100Z",
+        None,
+        None,
+        &[("119637462", true), ("119637463", true)]
+    )]
+    #[case::start_with_a_limit(
+        History::Served,
+        "2026-12-28T12:29:14.978100Z",
+        None,
+        Some(1),
+        &[("119637462", true)]
+    )]
+    #[case::end_before_the_trades(
+        History::Served,
+        "2026-12-28T00:00:00Z",
+        Some("2026-12-28T12:29:14.978300Z"),
+        None,
+        &[("4869708f-57ec-41ee-8afe-8227a457af86", false)]
+    )]
+    #[case::end_after_the_trades(
+        History::Served,
+        "2026-12-28T00:00:00Z",
+        Some("2026-12-28T12:29:14.978500Z"),
+        None,
+        &[
+            ("4869708f-57ec-41ee-8afe-8227a457af86", false),
+            ("119637462", true),
+            ("119637463", true),
+        ]
+    )]
+    #[case::only_the_first_listed(
+        History::FirstTradeOnly,
+        "2026-12-28T00:00:00Z",
+        None,
+        None,
+        &[
+            ("c4290bc8-5099-4267-9b01-656c03d900e1", false),
+            ("12ab074d-afdc-4af3-8499-aa2fefbd5525", false),
+            ("119637461", true),
+        ]
+    )]
+    #[case::history_refused(
+        History::Refused,
+        "2026-12-28T12:29:14.978100Z",
+        None,
+        None,
+        &[]
+    )]
+    #[case::history_refused_with_an_end(
+        History::Refused,
+        "2026-12-28T00:00:00Z",
+        Some("2026-12-28T12:29:14.978500Z"),
+        Some(2),
+        &[
+            ("4869708f-57ec-41ee-8afe-8227a457af86", false),
+            ("c4290bc8-5099-4267-9b01-656c03d900e1", false),
+        ]
+    )]
+    #[tokio::test]
+    async fn test_requested_trades_are_bounded_on_feed_times(
+        #[case] history: History,
+        #[case] start: Timestamp,
+        #[case] end: Option<&str>,
+        #[case] limit: Option<usize>,
+        #[case] expected: &[(&str, bool)],
+    ) {
+        let venue = Venue::start().await;
+        let (mut client, mut receiver) = venue.client(KrakenEnvironment::Live);
+        *venue.state.history.lock() = history;
+        client.connect().await.unwrap();
+        age_captured_trades(&mut client, LIVE_TRADE_DELAY);
+
+        client
+            .request_trades(RequestTrades::new(
+                xbt(),
+                Some(start),
+                end.map(|end| end.parse().unwrap()),
+                limit.and_then(NonZeroUsize::new),
+                Some(*KRAKEN_CLIENT_ID),
+                UUID4::new(),
+                START,
+                None,
+            ))
+            .unwrap();
+
+        let trades = next_trades(&mut receiver).await;
+
+        let received: Vec<_> = trades
+            .iter()
+            .map(|t| (t.trade_id.to_string(), t.ts_event, t.ts_init))
+            .collect();
+        let expected: Vec<_> = expected
+            .iter()
+            .map(|(id, listed)| {
+                let time = if *listed {
+                    "2026-12-28T12:29:14.978413349Z"
+                } else {
+                    CAPTURED_TRADE_TIME
+                };
+                let time = UnixNanos::from(time);
+                (id.to_string(), time, time)
+            })
+            .collect();
+        assert_eq!(received, expected);
         client.disconnect().await.unwrap();
     }
 
