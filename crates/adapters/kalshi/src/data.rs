@@ -1742,26 +1742,6 @@ fn apply_instrument(
     self::lifecycle::ensure_fresh(context, id)
 }
 
-fn apply_instruments(
-    lifecycle: &LifecycleTracker,
-    instruments: Vec<BinaryOption>,
-    mut failures: Vec<String>,
-    stamp: self::lifecycle::ReadStamp,
-    context: &Mutex<HashMap<InstrumentId, BinaryOption>>,
-    sender: &EventSender<DataEvent>,
-) -> anyhow::Result<()> {
-    let staged = lifecycle.stage(instruments, stamp, context);
-
-    if let Err(rejected) = &staged {
-        failures.extend(rejected.iter().map(|(id, e)| format!("{id} ({e})")));
-    }
-
-    match staged {
-        Ok(batch) if failures.is_empty() => batch.commit(context, sender),
-        _ => anyhow::bail!("failed to load Kalshi markets: {}", failures.join(", ")),
-    }
-}
-
 async fn refresh(
     provider: &KalshiInstrumentProvider,
     ids: &[InstrumentId],
@@ -1781,7 +1761,7 @@ async fn refresh(
     // The data engine drops connect error text, so the failed markets are logged here
     loaded
         .and_then(|(instruments, failures)| {
-            apply_instruments(lifecycle, instruments, failures, stamp, context, sender)
+            lifecycle.apply_batch(instruments, failures, stamp, context, sender)
         })
         .inspect_err(|e| {
             if !sender.is_closed() {

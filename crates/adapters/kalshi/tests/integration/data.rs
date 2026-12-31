@@ -867,12 +867,17 @@ impl Wake for ConnectWake {
     }
 }
 
+#[rstest::rstest]
+#[case::ticker_count(3, 100)]
+#[case::encoded_length(73, 86)]
 #[tokio::test]
-async fn connect_reads_each_event_and_series_once_per_pass() {
+async fn connect_reads_each_event_and_series_once_per_pass(
+    #[case] width: usize,
+    #[case] split: usize,
+) {
     tokio::time::timeout(Duration::from_secs(15), async {
         let peer = Peer::new().await;
-        // One market more than a list request holds
-        let tickers: Vec<_> = (0..=100).map(|n| format!("MARKET-{n:03}")).collect();
+        let tickers: Vec<_> = (0..=100).map(|n| format!("MARKET-{n:0width$}")).collect();
         let ids = market_ids(&tickers);
 
         for (n, ticker) in tickers.iter().enumerate() {
@@ -890,9 +895,12 @@ async fn connect_reads_each_event_and_series_once_per_pass() {
         let per_pass = vec![
             format!(
                 "/trade-api/v2/markets?tickers={}",
-                tickers[..100].join("%2C")
+                tickers[..split].join("%2C")
             ),
-            "/trade-api/v2/markets?tickers=MARKET-100".into(),
+            format!(
+                "/trade-api/v2/markets?tickers={}",
+                tickers[split..].join("%2C")
+            ),
             "/trade-api/v2/events/EVENT-A?exclude_markets=true".into(),
             "/trade-api/v2/series/SERIES-A".into(),
             "/trade-api/v2/events/EVENT-B?exclude_markets=true".into(),
@@ -906,6 +914,7 @@ async fn connect_reads_each_event_and_series_once_per_pass() {
 
         for (n, id) in ids.iter().enumerate() {
             let instrument = definition(&mut events).await;
+
             let series = if n % 3 == 1 { "SERIES-B" } else { "SERIES-A" };
             assert_eq!(instrument.id, *id);
             assert_eq!(

@@ -54,8 +54,9 @@ use crate::{
     },
 };
 
-// Keeps the encoded URL under the 8 KB request line of the strictest Kalshi host
 const MAX_TICKERS_PER_REQUEST: usize = 100;
+// Leave room for the path and cursor in an 8 KB request line
+const MAX_TICKERS_BYTES: usize = 7 * 1024;
 const MAX_LIST_PAGES: u32 = 100;
 
 const STATUS_FILTERS: &[(MarketStatusFilter, &[MarketStatus])] = &[
@@ -346,11 +347,15 @@ impl KalshiInstrumentProvider {
         Ok((instruments, failures))
     }
 
-    async fn list_markets(&self, ids: &[InstrumentId]) -> anyhow::Result<HashMap<String, Market>> {
+    async fn list_markets(
+        &self,
+        mut ids: &[InstrumentId],
+    ) -> anyhow::Result<HashMap<String, Market>> {
         let mut markets = HashMap::with_capacity(ids.len());
 
-        for chunk in ids.chunks(MAX_TICKERS_PER_REQUEST) {
-            let tickers: Vec<_> = chunk.iter().map(|id| id.symbol.as_str()).collect();
+        while !ids.is_empty() {
+            let tickers = ticker_batch(ids);
+            ids = &ids[tickers.len()..];
 
             let query = MarketsQuery {
                 tickers: Some(tickers.join(",")),
@@ -363,7 +368,7 @@ impl KalshiInstrumentProvider {
                 Err(e @ KalshiHttpError::Decode { .. }) => {
                     log::warn!(
                         "Kalshi market list is unreadable, reading {} markets directly: {e}",
-                        chunk.len(),
+                        tickers.len(),
                     );
                     continue;
                 }
@@ -511,6 +516,29 @@ pub(crate) fn validate_selection(
         "definition does not satisfy request filters"
     );
     Ok(())
+}
+
+fn ticker_batch(ids: &[InstrumentId]) -> Vec<&str> {
+    let mut tickers = Vec::new();
+    let mut bytes = 0;
+
+    for id in ids.iter().take(MAX_TICKERS_PER_REQUEST) {
+        let ticker = id.symbol.as_str();
+
+        // Validated tickers need no escaping. Each comma becomes %2C.
+        if !tickers.is_empty() {
+            bytes += 3;
+
+            if bytes + ticker.len() > MAX_TICKERS_BYTES {
+                break;
+            }
+        }
+
+        bytes += ticker.len();
+        tickers.push(ticker);
+    }
+
+    tickers
 }
 
 fn not_found(error: &KalshiHttpError) -> bool {
@@ -883,6 +911,7 @@ mod tests {
                     _ => Err(KalshiHttpError::Status(status)),
                 }
             };
+
             let outcome = read_once(&mut cache, "event", "EVENT-A", read).await;
 
             assert_eq!(outcome.as_ref().is_err_and(stops_loading), stops);

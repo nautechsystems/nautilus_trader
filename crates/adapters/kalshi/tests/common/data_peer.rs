@@ -66,6 +66,7 @@ impl Catalog {
     fn market(&self, fixture: &Value, ticker: &str) -> Value {
         let mut market = fixture.clone();
         market["ticker"] = ticker.into();
+
         if let Some(event) = self.events.get(ticker) {
             market["event_ticker"] = event.as_str().into();
         }
