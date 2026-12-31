@@ -1041,6 +1041,11 @@ Coinbase publishes the following limits for the Advanced Trade APIs:
 | Authenticated WebSocket JWT    | 120 s; a fresh JWT must be generated for every authenticated subscribe message      | Advanced Trade WebSocket Overview    |
 | REST per-key quota             | 10,000 requests per hour per API key (Coinbase App general policy)                  | Coinbase App Rate Limiting           |
 
+Within a process, market data and user clients share one budget for all direct WebSocket connections
+and one for each proxy host and port. Each budget spaces initial connection and reconnection attempts
+at least 125 ms apart. If multiple processes or routes share an outbound IP address, coordinate their
+attempts to stay within Coinbase's WebSocket connection limit.
+
 When the REST limit is exceeded, Coinbase returns HTTP `429` with this body:
 
 ```json
