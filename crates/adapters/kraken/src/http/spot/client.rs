@@ -1639,38 +1639,20 @@ impl KrakenSpotHttpClient {
 
     /// Caches an instrument for symbol lookup.
     pub fn cache_instrument(&self, instrument: InstrumentAny) {
-        let symbol = instrument.symbol().inner();
-
-        if let InstrumentAny::TokenizedAsset(current) = &instrument
-            && let Some(InstrumentAny::TokenizedAsset(previous)) =
-                self.instruments_cache.get_cloned(&symbol)
-            && previous.id == current.id
-            && previous.base_currency == current.base_currency
-            && previous.quote_currency == current.quote_currency
-            && previous.raw_symbol != current.raw_symbol
-        {
-            self.pair_aliases
-                .insert(previous.raw_symbol.inner(), current.raw_symbol.inner());
-        }
-
-        self.record_instrument_aliases(std::slice::from_ref(&instrument));
-
-        if let Some(tiers) = instrument
-            .info()
-            .and_then(|info| info.get(KRAKEN_LEVERAGE_TIERS_KEY))
-            .and_then(|value| serde::Deserialize::deserialize(value).ok())
-        {
-            self.leverage_tiers_cache
-                .insert(instrument.raw_symbol().inner(), tiers);
-        }
-
-        self.instruments_cache.insert(symbol, instrument);
+        self.record_instrument_metadata(std::slice::from_ref(&instrument));
+        self.instruments_cache
+            .insert(instrument.symbol().inner(), instrument);
         self.cache_initialized.store(true, Ordering::Release);
     }
 
     /// Caches multiple instruments for symbol lookup.
     pub fn cache_instruments(&self, instruments: &[InstrumentAny]) {
-        self.record_instrument_aliases(instruments);
+        if instruments.is_empty() {
+            self.cache_initialized.store(true, Ordering::Release);
+            return;
+        }
+
+        self.record_instrument_metadata(instruments);
         self.instruments_cache.rcu(|m| {
             for instrument in instruments {
                 m.insert(instrument.symbol().inner(), instrument.clone());
@@ -1680,26 +1662,64 @@ impl KrakenSpotHttpClient {
         self.cache_initialized.store(true, Ordering::Release);
     }
 
-    /// Records the altname each instrument carries, so a client fed through the cache APIs can
-    /// resolve altname-spelled rows without the `AssetPairs` response.
-    fn record_instrument_aliases(&self, instruments: &[InstrumentAny]) {
-        let aliases: Vec<(Ustr, Ustr)> = instruments
-            .iter()
-            .filter_map(|instrument| {
-                let altname = instrument.info()?.get_str(KRAKEN_ALTNAME_KEY)?;
-                Some((Ustr::from(altname), instrument.raw_symbol().inner()))
-            })
-            .collect();
+    /// Records tokenized pair renames, altname aliases, and leverage tiers in batched updates so
+    /// single and batch cache paths preserve identical HTTP lookup metadata.
+    fn record_instrument_metadata(&self, instruments: &[InstrumentAny]) {
+        let existing = self.instruments_cache.load();
+        let mut seen_tokenized: AHashMap<Ustr, InstrumentAny> = AHashMap::new();
+        let mut aliases: Vec<(Ustr, Ustr)> = Vec::new();
+        let mut tiers: Vec<(Ustr, LeverageTiers)> = Vec::new();
 
-        if aliases.is_empty() {
-            return;
+        for instrument in instruments {
+            let symbol = instrument.symbol().inner();
+
+            if let InstrumentAny::TokenizedAsset(current) = instrument {
+                let previous = seen_tokenized
+                    .get(&symbol)
+                    .or_else(|| existing.get(&symbol));
+
+                if let Some(InstrumentAny::TokenizedAsset(previous)) = previous
+                    && previous.id == current.id
+                    && previous.base_currency == current.base_currency
+                    && previous.quote_currency == current.quote_currency
+                    && previous.raw_symbol != current.raw_symbol
+                {
+                    aliases.push((previous.raw_symbol.inner(), current.raw_symbol.inner()));
+                }
+                seen_tokenized.insert(symbol, instrument.clone());
+            }
+
+            if let Some(altname) = instrument
+                .info()
+                .and_then(|info| info.get_str(KRAKEN_ALTNAME_KEY))
+            {
+                aliases.push((Ustr::from(altname), instrument.raw_symbol().inner()));
+            }
+
+            if let Some(instrument_tiers) = instrument
+                .info()
+                .and_then(|info| info.get(KRAKEN_LEVERAGE_TIERS_KEY))
+                .and_then(|value| serde::Deserialize::deserialize(value).ok())
+            {
+                tiers.push((instrument.raw_symbol().inner(), instrument_tiers));
+            }
         }
 
-        self.pair_aliases.rcu(|m| {
-            for (altname, pair_name) in &aliases {
-                m.insert(*altname, *pair_name);
-            }
-        });
+        if !aliases.is_empty() {
+            self.pair_aliases.rcu(|m| {
+                for (alias, pair_name) in &aliases {
+                    m.insert(*alias, *pair_name);
+                }
+            });
+        }
+
+        if !tiers.is_empty() {
+            self.leverage_tiers_cache.rcu(|m| {
+                for (symbol, instrument_tiers) in &tiers {
+                    m.insert(*symbol, instrument_tiers.clone());
+                }
+            });
+        }
     }
 
     /// Gets an instrument from the cache by symbol.
@@ -3736,8 +3756,11 @@ fn collect_spot_statuses(
         .collect()
 }
 
+/// Buy and sell leverage tiers for a Kraken Spot pair.
+type LeverageTiers = (Vec<i32>, Vec<i32>);
+
 /// Maps raw symbol (altname, e.g. "XBTUSD") to leverage tiers.
-type LeverageTiersCache = Arc<AtomicMap<Ustr, (Vec<i32>, Vec<i32>)>>;
+type LeverageTiersCache = Arc<AtomicMap<Ustr, LeverageTiers>>;
 
 /// Accumulates `OpenPositions` lots for one pair.
 ///
@@ -3925,6 +3948,73 @@ mod tests {
         assert_eq!(resolved.id(), InstrumentId::from("AAPLx/USD.KRAKEN"));
         assert_eq!(resolved.raw_symbol().as_str(), "AAPLxUSD");
         assert_eq!(resolved.ts_init(), UnixNanos::from(2));
+    }
+
+    #[rstest]
+    fn test_cache_instruments_preserves_aliases_and_leverage_tiers() {
+        let tokenized_fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../test_data/http_asset_pairs_tokenized.json"
+        ))
+        .unwrap();
+        let tokenized_def: AssetPairInfo =
+            serde_json::from_value(tokenized_fixture["result"]["AAPLxUSD"].clone()).unwrap();
+        let legacy = parse_tokenized_instrument(
+            "AAPLSPVUSD",
+            &tokenized_def,
+            UnixNanos::from(1),
+            UnixNanos::from(1),
+        )
+        .unwrap();
+        let current = parse_tokenized_instrument(
+            "AAPLxUSD",
+            &tokenized_def,
+            UnixNanos::from(2),
+            UnixNanos::from(2),
+        )
+        .unwrap();
+
+        let spot_fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../../test_data/http_asset_pairs.json")).unwrap();
+        let spot_def: AssetPairInfo =
+            serde_json::from_value(spot_fixture["result"]["XBTUSDT"].clone()).unwrap();
+        let spot_info: Params = serde_json::from_value(serde_json::json!({
+            KRAKEN_ALTNAME_KEY: "XBTUSDT",
+            KRAKEN_LEVERAGE_TIERS_KEY: [[2, 3], [2, 3]],
+        }))
+        .unwrap();
+        let pair = InstrumentAny::CurrencyPair(
+            CurrencyPair::builder()
+                .instrument_id(InstrumentId::from("BTC/USDT.KRAKEN"))
+                .raw_symbol(Symbol::new("XXBTZUSDT"))
+                .base_currency(Currency::BTC())
+                .quote_currency(Currency::USDT())
+                .price_precision(spot_def.pair_decimals)
+                .size_precision(spot_def.lot_decimals)
+                .price_increment(Price::from("0.1"))
+                .size_increment(Quantity::from("0.00000001"))
+                .ts_event(UnixNanos::from(2))
+                .ts_init(UnixNanos::from(2))
+                .info(spot_info)
+                .build()
+                .unwrap(),
+        );
+
+        let client = KrakenSpotHttpClient::default();
+        client.cache_instruments(&[legacy]);
+        client.cache_instruments(&[current, pair]);
+
+        let resolved_tokenized = client.get_instrument_by_raw_symbol("AAPLSPVUSD").unwrap();
+        assert_eq!(resolved_tokenized.raw_symbol().as_str(), "AAPLxUSD");
+
+        let resolved_alias = client.get_instrument_by_raw_symbol("XBTUSDT").unwrap();
+        assert_eq!(resolved_alias.raw_symbol().as_str(), "XXBTZUSDT");
+
+        assert_eq!(
+            client
+                .leverage_tiers_cache
+                .get_cloned(&Ustr::from("XXBTZUSDT")),
+            Some((vec![2, 3], vec![2, 3]))
+        );
     }
 
     #[tokio::test]
