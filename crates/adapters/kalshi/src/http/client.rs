@@ -607,35 +607,32 @@ impl KalshiHttpClient {
         &self,
         request: &CreateOrderRequest,
     ) -> Result<CreateOrderResponse, KalshiHttpError> {
-        self.create_order_with_operation(request, Operation::Write)
-            .await
+        decode_response(self.send_create_order(request, Operation::Write).await?)
     }
 
     pub(crate) async fn submit_order(
         &self,
         request: &CreateOrderRequest,
-    ) -> Result<CreateOrderResponse, KalshiHttpError> {
-        self.create_order_with_operation(request, Operation::SubmitOrder)
+    ) -> Result<HttpResponse, KalshiHttpError> {
+        self.send_create_order(request, Operation::SubmitOrder)
             .await
     }
 
-    async fn create_order_with_operation(
+    async fn send_create_order(
         &self,
         request: &CreateOrderRequest,
         operation: Operation,
-    ) -> Result<CreateOrderResponse, KalshiHttpError> {
+    ) -> Result<HttpResponse, KalshiHttpError> {
         validate_create(request)?;
-        let response = self
-            .send_raw(
-                Method::POST,
-                &["portfolio", "events", "orders"],
-                &(),
-                Some(request),
-                true,
-                operation,
-            )
-            .await?;
-        decode_response(response)
+        self.send_raw(
+            Method::POST,
+            &["portfolio", "events", "orders"],
+            &(),
+            Some(request),
+            true,
+            operation,
+        )
+        .await
     }
 
     /// Sends independent V2 order requests once in one batch.

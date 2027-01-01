@@ -31,7 +31,7 @@ use std::{
     num::NonZeroU64,
     rc::Rc,
     sync::{
-        Arc, Mutex, RwLock,
+        Arc, Mutex, PoisonError, RwLock,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -73,6 +73,7 @@ use nautilus_model::{
 };
 use nautilus_network::dst::time::Instant;
 use rust_decimal::Decimal;
+use tokio_util::sync::CancellationToken;
 
 pub use self::{
     context::{OrderPlan, PrivateState},
@@ -593,6 +594,12 @@ impl KalshiExecutionClient {
 
     fn restore_cache(&self) -> anyhow::Result<()> {
         let cache = self.core.cache();
+        let mut private = self
+            .private
+            .lock()
+            .expect("private state lock is not poisoned");
+        self.ready.store(false, Ordering::Release);
+
         if let Some(account) = cache.account_owned(&self.core.account_id) {
             anyhow::ensure!(
                 matches!(account, AccountAny::Cash(ref account) if !account.base.calculate_account_state && !account.allow_borrowing),
@@ -600,11 +607,7 @@ impl KalshiExecutionClient {
             );
         }
 
-        let mut private = self
-            .private
-            .lock()
-            .expect("private state lock is not poisoned");
-        private.invalidate();
+        private.invalidate_coverage();
 
         let orders: Vec<_> = cache
             .orders(Some(&KALSHI_VENUE), None, None, None, None)
@@ -710,28 +713,47 @@ impl KalshiExecutionClient {
         }
     }
 
+    fn recovery_guard(&self, token: CancellationToken) -> TaskGroupGuard<impl FnOnce() + use<>> {
+        let private = Arc::clone(&self.private);
+        let ready = Arc::clone(&self.ready);
+
+        TaskGroupGuard::new(&[&self.session_tasks, &self.command_tasks], move || {
+            private
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .retire_recovery(Some(&token), &ready);
+        })
+    }
+
     fn stop_session(&mut self) {
         self.core.set_stopped();
         self.core.clear_session_established();
         self.ready.store(false, Ordering::Release);
 
-        {
-            let mut state = self
-                .private
-                .lock()
-                .expect("private state lock is not poisoned");
-            state.startup_cash = None;
-            state.invalidate();
-        }
+        self.session_tasks.begin_shutdown();
+        self.private
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retire_recovery(None, &self.ready);
 
         if let Some(mut timer) = self.settlement_timer.take() {
             timer.cancel();
         }
 
-        self.session_tasks.begin_shutdown();
         self.command_tasks.begin_shutdown();
         self.refresh.take();
         self.ws_client = None;
+    }
+}
+
+impl Drop for KalshiExecutionClient {
+    fn drop(&mut self) {
+        self.session_tasks.abort();
+        self.command_tasks.abort();
+        self.private
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retire_recovery(None, &self.ready);
     }
 }
 
@@ -926,10 +948,12 @@ impl ExecutionClient for KalshiExecutionClient {
 
         let (requests, pending) = tokio::sync::mpsc::unbounded_channel();
         let (startup, initialized) = tokio::sync::oneshot::channel();
-        let ready = Arc::clone(&self.ready);
-        let guard = TaskGroupGuard::new(&[&self.session_tasks, &self.command_tasks], move || {
-            ready.store(false, Ordering::Release);
-        });
+        let token = self.session_tasks.cancellation_token();
+        let guard = self.recovery_guard(token.clone());
+        self.private
+            .lock()
+            .expect("private state lock is not poisoned")
+            .activate_recovery(token.clone(), Some(StartupCash::new(started_at)))?;
 
         let stream = PrivateStream {
             config: self.config.clone(),
@@ -949,18 +973,8 @@ impl ExecutionClient for KalshiExecutionClient {
             ws_client: ws_client.clone(),
         };
 
-        let cash = StartupCash::new(started_at);
-        self.private
-            .lock()
-            .expect("private state lock is not poisoned")
-            .startup_cash = Some(cash);
-
-        self.session_tasks.spawn(stream.run(
-            receiver,
-            pending,
-            self.session_tasks.cancellation_token(),
-            startup,
-        ))?;
+        self.session_tasks
+            .spawn(stream.run(receiver, pending, token, startup))?;
         self.refresh = Some(requests);
         self.ws_client = Some(ws_client.clone());
         let result = async {
@@ -1300,7 +1314,6 @@ impl ExecutionClient for KalshiExecutionClient {
             .is_empty();
 
         if !pending {
-            self.ready.store(false, Ordering::Release);
             self.restore_cache()?;
         }
 

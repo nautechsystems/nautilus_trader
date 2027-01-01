@@ -905,7 +905,9 @@ managing an uncertain modification or cancellation again.
   reconnects, or after readiness returns for a reduce-only session change.
 - **Uncertain outcomes**: Timeouts, cancellation after transmission, malformed success responses,
   and other uncertain outcomes retain order identity, command context, and funds for recovery. They
-  do not create a rejection. Reconcile venue evidence before retrying.
+  do not create a rejection. A missing REST order or a `404` response alone never establishes
+  rejection. Reconcile venue evidence before retrying. For single post-only limit orders, see
+  [Post-only crosses](#post-only-crosses).
 - **Unresolved commands**: An unresolved outcome has no automatic expiry or operator override.
   Expiry alone never releases an ambiguous hold. The outcome can block writes after an explicit
   reconnect and keep `is_connected()` false, preventing a `LiveNode` restart.
@@ -1070,11 +1072,6 @@ explains the rounding mechanics; it does not establish `fee_cost` semantics.
 - **Incomplete passes**: Each pass applies the order, fill, and position evidence that REST reports,
   even when some notices still await coverage. Readiness returns only after a pass covers every
   notice. Conflicting order terms remain pending across retries until REST covers them.
-- **Post-only crosses**: When Create Order confirms a post-only cross, the adapter emits one
-  `OrderRejected` with `due_post_only=true` and releases the order's hold. The rejection covers a
-  matching `PostOnlyCrossCancel` notice even if it arrived first and REST omits the order. The
-  notice alone cannot reject the create. All other order, fill, and position evidence still
-  requires normal coverage.
 - **Continuous order flow**: When a pass covers every notice received before it started its REST
   reads, it clears those notices and advances its history window. Later notices that still lack
   coverage wait for the next pass. The window stays bounded while a strategy submits and cancels
@@ -1089,6 +1086,34 @@ explains the rounding mechanics; it does not establish `fee_cost` semantics.
   cancellation is held, each pass fails and retries until REST shows those fills.
 - **Position-only fills**: A fill that only a position notice reports does not hold a cancellation.
   `OrderCanceled` can then come before that fill, which applies to the canceled order.
+
+#### Post-only crosses
+
+When Create Order confirms a post-only cross, the adapter emits one `OrderRejected` with
+`due_post_only=true` and releases the reservation unless venue evidence already establishes the
+order. The rejection covers a matching `PostOnlyCrossCancel` notice even if the notice arrives
+first and REST omits the order.
+
+For a single post-only limit order with an unknown submission outcome, recovery can emit the
+same rejection and release the reservation only when all of the following conditions hold.
+
+- **Create Order**: The request must no longer be pending. A retained HTTP `2xx` reply blocks
+  notice-based rejection even if the body is malformed. Order IDs in the reply can also rule
+  out rejection of other submissions. A `duplicate_client_order_id` response requires ordinary
+  reconciliation.
+- **Private notice**: The `PostOnlyCrossCancel` notice must identify both the client and venue
+  order IDs, match the account scope and submitted terms, and show a canceled order with
+  nothing filled or remaining.
+- **Recovery checks**: The pass must start its REST reads after the notice and stay on one
+  connection. Recovery must cover all other notices and pass the usual consistency checks.
+  The adapter reconciles any REST order matching either ID normally, even a canceled order
+  with no fills. A linked fill, conflicting identity, or unapplied report also blocks rejection.
+  Order or fill evidence from an earlier failed pass can still block rejection.
+
+A rejection can reach the strategy before recovery finishes. If publication then stops, the
+adapter keeps the reservation released but does not restore readiness. If both the Create Order
+reply and the private notice are lost, the order can remain `Submitted` indefinitely with its
+reservation held.
 
 #### Recovered orders
 
