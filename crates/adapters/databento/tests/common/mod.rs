@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -13,34 +13,87 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
+pub(crate) mod mock_historical;
+
+#[cfg(feature = "live")]
 pub(crate) mod mock_server;
 
-use std::{ffi::c_char, sync::Arc};
+#[cfg(feature = "live")]
+use std::sync::Arc;
+use std::{
+    ffi::c_char,
+    path::{Path, PathBuf},
+};
 
 use databento::dbn::{
     self, ASSET_CSTR_LEN, ErrorMsg, FlagSet, ImbalanceMsg, InstrumentDefMsg, MboMsg, Mbp1Msg,
     Mbp10Msg, OhlcvMsg, SYMBOL_CSTR_LEN, StatMsg, StatusMsg, SymbolMappingMsg, SystemMsg, TradeMsg,
+    encode::{DbnEncodable, EncodeRecord},
     enums::rtype,
     record::{BidAskPair, RecordHeader},
 };
+#[cfg(feature = "live")]
 use indexmap::IndexMap;
+#[cfg(feature = "live")]
 use nautilus_core::AtomicMap;
+#[cfg(feature = "live")]
 use nautilus_databento::{
     common::Credential,
     live::{DatabentoFeedHandler, DatabentoMessage, HandlerCommand},
 };
+#[cfg(feature = "live")]
 use nautilus_model::identifiers::{Symbol, Venue, futures::FuturesYearDigits};
 
 pub(crate) const TEST_KEY: &str = "32-character-with-lots-of-filler";
 pub(crate) const TEST_DATASET: &str = "GLBX.MDP3";
 pub(crate) const PUBLISHER_ID: u16 = 1;
 
+pub(crate) fn publishers_path() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("publishers.json")
+}
+
+pub(crate) fn test_data_path() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("test_data")
+}
+
+pub(crate) fn encode_dbn_records<T: DbnEncodable>(
+    metadata: &dbn::Metadata,
+    records: &[T],
+) -> Vec<u8> {
+    let mut body = Vec::new();
+
+    {
+        let mut encoder = dbn::encode::dbn::Encoder::with_zstd(&mut body, metadata).unwrap();
+        encoder.encode_records(records).unwrap();
+        encoder.flush().unwrap();
+    }
+
+    body
+}
+
+pub(crate) fn write_dbn_records<T: DbnEncodable>(
+    metadata: &dbn::Metadata,
+    records: &[T],
+) -> tempfile::NamedTempFile {
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+
+    {
+        let mut encoder = dbn::encode::dbn::Encoder::with_zstd(&mut file, metadata).unwrap();
+        encoder.encode_records(records).unwrap();
+        encoder.flush().unwrap();
+    }
+
+    file
+}
+
+#[cfg(feature = "live")]
 pub(crate) fn publisher_venue_map() -> IndexMap<u16, Venue> {
     let mut map = IndexMap::new();
     map.insert(PUBLISHER_ID, Venue::from("GLBX"));
     map
 }
 
+#[cfg(feature = "live")]
 #[derive(Default)]
 pub(crate) struct TestHandlerConfig {
     pub use_exchange_as_venue: bool,
@@ -49,6 +102,7 @@ pub(crate) struct TestHandlerConfig {
     pub symbol_venue_map: Arc<AtomicMap<Symbol, Venue>>,
 }
 
+#[cfg(feature = "live")]
 pub(crate) fn create_test_handler(
     addr: &str,
     dataset: &str,
@@ -60,6 +114,7 @@ pub(crate) fn create_test_handler(
     create_test_handler_with_config(addr, dataset, &TestHandlerConfig::default())
 }
 
+#[cfg(feature = "live")]
 pub(crate) fn create_test_handler_with_config(
     addr: &str,
     dataset: &str,

@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -94,6 +94,10 @@ pub struct ActionContext {
 ///
 /// `module_data_hash` must be `keccak256(module_data.to_abi_encoded())` from
 /// the per-module encoder; see [`crate::signing::modules`].
+///
+/// # Panics
+///
+/// Panics if `ctx.signature_expiry_sec` is negative.
 #[must_use]
 pub fn compute_action_hash(
     ctx: &ActionContext,
@@ -119,12 +123,12 @@ pub fn compute_action_hash(
 /// `0x19 0x01 || domain_separator || action_hash`, then keccak256.
 #[must_use]
 pub fn compute_typed_data_hash(domain_separator: B256, action_hash: B256) -> B256 {
-    let mut buf = Vec::with_capacity(2 + 32 + 32);
-    buf.push(0x19);
-    buf.push(0x01);
-    buf.extend_from_slice(domain_separator.as_slice());
-    buf.extend_from_slice(action_hash.as_slice());
-    keccak256(&buf)
+    let mut buf = [0_u8; 66];
+    buf[0] = 0x19;
+    buf[1] = 0x01;
+    buf[2..34].copy_from_slice(domain_separator.as_slice());
+    buf[34..66].copy_from_slice(action_hash.as_slice());
+    keccak256(buf)
 }
 
 /// A self-custodial action ready to be sent to the venue once signed.
@@ -189,8 +193,7 @@ impl<'a, M: ModuleData> SignedAction<'a, M> {
 
     /// Signs the action using the supplied secp256k1 session-key signer.
     ///
-    /// Validates `signature_expiry_sec` against [`MIN_SIGNATURE_TTL`] before
-    /// hashing; the adapter conservatively requires five minutes in the future.
+    /// Validates `signature_expiry_sec` against [`MIN_SIGNATURE_TTL`] before hashing.
     ///
     /// # Errors
     ///
@@ -232,7 +235,7 @@ impl<'a, M: ModuleData> SignedAction<'a, M> {
     #[must_use]
     pub fn signature_hex(&self) -> String {
         let bytes = self.signature.expect("signature_hex called before sign");
-        format!("0x{}", alloy_primitives::hex::encode(bytes))
+        alloy_primitives::hex::encode_prefixed(bytes)
     }
 
     /// Returns the signed action's subaccount id.

@@ -1,5 +1,5 @@
 # -------------------------------------------------------------------------------------------------
-#  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+#  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 #  https://nautechsystems.io
 #
 #  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -156,6 +156,28 @@ def test_stub_generator_command_uses_selected_profile(
         "--features",
         "nautilus-pyo3/arrow,nautilus-pyo3/mimalloc,nautilus-pyo3/interactive-brokers-gateway",
     ]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Creating a symlink needs privileges")
+def test_format_stub_files_applies_per_file_ignores_through_a_symlink(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    Test per-file ignores apply to stubs formatted below a symlinked directory.
+    """
+    monkeypatch.setenv("PATH", str(tmp_path))
+    (tmp_path / "real").mkdir()
+    (tmp_path / "link").symlink_to(tmp_path / "real", target_is_directory=True)
+    root = tmp_path / "link" / "nautilus_trader"
+    root.mkdir()
+    stub = root / "sample.pyi"
+    source = "import typing\n\ndef load(value: typing.Any) -> None: ...\n"
+    stub.write_text(source, encoding="utf-8")
+
+    generate_stubs.format_stub_files(root)
+
+    assert stub.read_text(encoding="utf-8") == source
 
 
 def test_assemble_package_exports_preserves_config_alias(tmp_path: Path) -> None:
@@ -607,12 +629,22 @@ ADAPTER_CONFIG_CONSTRUCTOR_ONLY_FIELDS = {
     (
         "nautilus_trader.adapters.kalshi",
         "KalshiDataClientConfig",
+        "base_url_http_read",
+    ),
+    (
+        "nautilus_trader.adapters.kalshi",
+        "KalshiDataClientConfig",
         "base_url_ws",
     ),
     (
         "nautilus_trader.adapters.kalshi",
         "KalshiExecutionClientConfig",
         "base_url_http",
+    ),
+    (
+        "nautilus_trader.adapters.kalshi",
+        "KalshiExecutionClientConfig",
+        "base_url_http_read",
     ),
     (
         "nautilus_trader.adapters.kalshi",

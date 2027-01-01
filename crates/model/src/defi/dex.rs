@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -200,13 +200,6 @@ impl Dex {
         burn_event: &str,
         collect_event: &str,
     ) -> Self {
-        let encoded_pool_created_event =
-            hex::encode_prefixed(keccak256(pool_created_event.as_bytes()));
-        let encoded_swap_event = hex::encode_prefixed(keccak256(swap_event.as_bytes()));
-        let encoded_mint_event = hex::encode_prefixed(keccak256(mint_event.as_bytes()));
-        let encoded_burn_event = hex::encode_prefixed(keccak256(burn_event.as_bytes()));
-        let encoded_collect_event = hex::encode_prefixed(keccak256(collect_event.as_bytes()));
-
         let factory_address = match validate_address(factory) {
             Ok(address) => address,
             Err(e) => panic!(
@@ -219,12 +212,12 @@ impl Dex {
             name,
             factory: factory_address,
             factory_creation_block,
-            pool_created_event: encoded_pool_created_event.into(),
+            pool_created_event: encode_event_signature(pool_created_event),
             initialize_event: None,
-            swap_created_event: encoded_swap_event.into(),
-            mint_created_event: encoded_mint_event.into(),
-            burn_created_event: encoded_burn_event.into(),
-            collect_created_event: encoded_collect_event.into(),
+            swap_created_event: encode_event_signature(swap_event),
+            mint_created_event: encode_event_signature(mint_event),
+            burn_created_event: encode_event_signature(burn_event),
+            collect_created_event: encode_event_signature(collect_event),
             flash_created_event: None,
             fee_protocol_update_event: None,
             fee_protocol_collect_event: None,
@@ -241,25 +234,27 @@ impl Dex {
 
     /// Sets the pool initialization event signature by hashing and encoding the provided event string.
     pub fn set_initialize_event(&mut self, event: &str) {
-        self.initialize_event = Some(hex::encode_prefixed(keccak256(event.as_bytes())).into());
+        self.initialize_event = Some(encode_event_signature(event));
     }
 
     /// Sets the flash loan event signature by hashing and encoding the provided event string.
     pub fn set_flash_event(&mut self, event: &str) {
-        self.flash_created_event = Some(hex::encode_prefixed(keccak256(event.as_bytes())).into());
+        self.flash_created_event = Some(encode_event_signature(event));
     }
 
     /// Sets the protocol-fee change event signature by hashing and encoding the provided event string.
     pub fn set_fee_protocol_update_event(&mut self, event: &str) {
-        self.fee_protocol_update_event =
-            Some(hex::encode_prefixed(keccak256(event.as_bytes())).into());
+        self.fee_protocol_update_event = Some(encode_event_signature(event));
     }
 
     /// Sets the protocol-fee withdrawal event signature by hashing and encoding the provided event string.
     pub fn set_fee_protocol_collect_event(&mut self, event: &str) {
-        self.fee_protocol_collect_event =
-            Some(hex::encode_prefixed(keccak256(event.as_bytes())).into());
+        self.fee_protocol_collect_event = Some(encode_event_signature(event));
     }
+}
+
+fn encode_event_signature(event: &str) -> Cow<'static, str> {
+    hex::encode_prefixed(keccak256(event.as_bytes())).into()
 }
 
 impl Display for Dex {
@@ -322,7 +317,10 @@ mod tests {
 
     use super::{CurrencyPair, DexType};
     use crate::{
-        defi::{Pool, SharedPool, stubs::rain_pool},
+        defi::{
+            Pool, SharedPool,
+            stubs::{rain_pool, uniswap_v3},
+        },
         enums::CurrencyType,
         types::{Price, Quantity, currency::Currency, fixed::FIXED_PRECISION},
     };
@@ -593,6 +591,30 @@ mod tests {
             CorrectnessError::EmptyString {
                 param: "name".to_string(),
             }
+        );
+    }
+
+    #[rstest]
+    fn test_optional_event_setters_store_their_own_signature() {
+        let mut dex = (*uniswap_v3()).clone();
+        dex.set_initialize_event("Initialize(uint160,int24)");
+        dex.set_flash_event("Flash(address,address,uint256,uint256,uint256,uint256)");
+        dex.set_fee_protocol_update_event("SetFeeProtocol(uint8,uint8,uint8,uint8)");
+        dex.set_fee_protocol_collect_event("CollectProtocol(address,address,uint128,uint128)");
+
+        assert_eq!(
+            [
+                dex.initialize_event.as_deref(),
+                dex.flash_created_event.as_deref(),
+                dex.fee_protocol_update_event.as_deref(),
+                dex.fee_protocol_collect_event.as_deref(),
+            ],
+            [
+                Some("0x98636036cb66a9c19a37435efc1e90142190214e8abeb821bdba3f2990dd4c95"),
+                Some("0xbdbdb71d7860376ba52b25a5028beea23581364a40522f6bcfb86bb1f2dca633"),
+                Some("0x973d8d92bb299f4af6ce49b52a8adb85ae46b9f214c4c4fc06ac77401237b133"),
+                Some("0x596b573906218d3411850b26a6b437d6c4522fdb43d2d2386263f86d50b8b151"),
+            ]
         );
     }
 }

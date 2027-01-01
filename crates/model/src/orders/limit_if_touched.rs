@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -507,30 +507,18 @@ impl Order for LimitIfTouchedOrder {
     }
 
     fn apply(&mut self, event: OrderEventAny) -> Result<(), OrderError> {
-        let updates_slippage = matches!(
-            event,
-            OrderEventAny::Filled(_) | OrderEventAny::FillVoided(_),
-        );
-        let is_order_triggered = matches!(event, OrderEventAny::Triggered(_));
-        let ts_event = if is_order_triggered {
-            Some(event.ts_event())
-        } else {
-            None
-        };
-
         self.core.apply(event.clone())?;
 
-        if let OrderEventAny::Updated(ref event) = event {
-            self.update(event);
-        }
-
-        if is_order_triggered {
-            self.is_triggered = true;
-            self.ts_triggered = ts_event;
-        }
-
-        if updates_slippage {
-            self.core.set_slippage(self.price);
+        match &event {
+            OrderEventAny::Updated(event) => self.update(event),
+            OrderEventAny::Triggered(event) => {
+                self.is_triggered = true;
+                self.ts_triggered = Some(event.ts_event);
+            }
+            OrderEventAny::Filled(_) | OrderEventAny::FillVoided(_) => {
+                self.core.set_slippage(self.price);
+            }
+            _ => {}
         }
 
         Ok(())
@@ -670,7 +658,9 @@ mod tests {
     use super::*;
     use crate::{
         enums::{TimeInForce, TriggerType},
-        events::order::spec::{OrderFilledSpec, OrderInitializedSpec},
+        events::order::spec::{
+            OrderAcceptedSpec, OrderFilledSpec, OrderInitializedSpec, OrderTriggeredSpec,
+        },
         identifiers::InstrumentId,
         instruments::{CurrencyPair, stubs::*},
         orders::{builder::OrderTestBuilder, stubs::TestOrderStubs},
@@ -876,5 +866,29 @@ mod tests {
 
         // The fill triggers the slippage calculation: 98.50 - 95.0 for a buy order
         assert_eq!(accepted_order.slippage(), Some(dec!(3.50)));
+    }
+
+    #[rstest]
+    fn test_limit_if_touched_order_apply_triggered_sets_trigger_state() {
+        let mut order: LimitIfTouchedOrder = OrderInitializedSpec::builder()
+            .order_type(OrderType::LimitIfTouched)
+            .order_side(OrderSide::Buy)
+            .price(Price::from("100.00"))
+            .trigger_price(Price::from("95.00"))
+            .trigger_type(TriggerType::Default)
+            .build()
+            .try_into()
+            .unwrap();
+        let accepted = OrderAcceptedSpec::builder().build();
+        let triggered = OrderTriggeredSpec::builder()
+            .ts_event(UnixNanos::from(7))
+            .ts_init(UnixNanos::from(9))
+            .build();
+
+        order.apply(OrderEventAny::Accepted(accepted)).unwrap();
+        order.apply(OrderEventAny::Triggered(triggered)).unwrap();
+
+        assert_eq!(order.is_triggered(), Some(true));
+        assert_eq!(order.ts_triggered, Some(UnixNanos::from(7)));
     }
 }

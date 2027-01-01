@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -439,7 +439,7 @@ pub(crate) fn parse_trade_tick_at(
     let price = parse_price(&trade.price, price_precision)?;
     let size = parse_quantity(&trade.size, size_precision)?;
     let aggressor_side = coinbase_side_to_aggressor(&trade.side);
-    let trade_id = TradeId::new_checked(&trade.trade_id)?;
+    let trade_id = TradeId::new_checked(&trade.trade_id).context("failed to parse trade_id")?;
 
     TradeTick::new_checked(
         instrument_id,
@@ -740,8 +740,8 @@ pub fn parse_liquidity_side(indicator: &CoinbaseLiquidityIndicator) -> Liquidity
 
 /// Converts a Coinbase order type to the Nautilus [`OrderType`].
 ///
-/// Coinbase uses `BRACKET` on history endpoints for multi-leg orders. Nautilus
-/// has no bracket order type, so the parser falls back to [`OrderType::Limit`].
+/// Maps `BRACKET` and `TAKE_PROFIT_STOP_LOSS` to [`OrderType::Limit`] because Nautilus has no
+/// bracket order type.
 pub fn parse_order_type(order_type: CoinbaseOrderType) -> OrderType {
     match order_type {
         CoinbaseOrderType::Market => OrderType::Market,
@@ -750,6 +750,7 @@ pub fn parse_order_type(order_type: CoinbaseOrderType) -> OrderType {
         CoinbaseOrderType::StopLimit => OrderType::StopLimit,
         CoinbaseOrderType::Liquidation => OrderType::Market,
         CoinbaseOrderType::Bracket
+        | CoinbaseOrderType::TakeProfitStopLoss
         | CoinbaseOrderType::Twap
         | CoinbaseOrderType::RollOpen
         | CoinbaseOrderType::RollClose
@@ -767,9 +768,13 @@ pub fn parse_order_type(order_type: CoinbaseOrderType) -> OrderType {
 /// in `edit_history`, falling back to `ts_accepted`. Ignores edit times at the Unix
 /// epoch or before a known creation time.
 ///
+/// Omits an invalid client order ID and, unless it is empty, logs a warning with the venue order ID.
+///
 /// # Errors
 ///
-/// Returns an error if any numeric field cannot be parsed against the instrument precision.
+/// Returns an error if:
+/// - The order ID is invalid.
+/// - Any numeric field cannot be parsed against the instrument precision.
 pub fn parse_order_status_report(
     order: &Order,
     instrument: &InstrumentAny,
@@ -796,12 +801,9 @@ pub(crate) fn parse_order_status_report_with_times(
     let time_in_force = parse_time_in_force(order.time_in_force);
     let mut order_status = parse_order_status(order.status);
 
-    let venue_order_id = VenueOrderId::new(&order.order_id);
-    let client_order_id = if order.client_order_id.is_empty() {
-        None
-    } else {
-        Some(ClientOrderId::new(&order.client_order_id))
-    };
+    let venue_order_id =
+        VenueOrderId::new_checked(&order.order_id).context("failed to parse order_id")?;
+    let client_order_id = parse_client_order_id(&order.client_order_id, venue_order_id);
 
     let filled_qty = if order.filled_size.is_empty() {
         Quantity::zero(size_precision)
@@ -889,6 +891,26 @@ pub(crate) fn parse_order_status_report_with_times(
     Ok((report, ts_fill.unwrap_or(ts_accepted), ts_edit.is_some()))
 }
 
+// The client that places an order chooses this ID, so another tool can set one Nautilus rejects
+pub(crate) fn parse_client_order_id(
+    client_order_id: &str,
+    venue_order_id: VenueOrderId,
+) -> Option<ClientOrderId> {
+    if client_order_id.is_empty() {
+        return None;
+    }
+
+    let parsed = ClientOrderId::new_checked(client_order_id).ok();
+    if parsed.is_none() {
+        log::warn!(
+            "Reporting order {:?} without its invalid client order ID {client_order_id:?}",
+            venue_order_id.as_str(),
+        );
+    }
+
+    parsed
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error("failed to build commission Money")]
 pub(crate) struct CoinbaseFillCommissionError(#[source] CorrectnessError);
@@ -901,8 +923,10 @@ pub(crate) struct CoinbaseFillCommissionError(#[source] CorrectnessError);
 ///
 /// # Errors
 ///
-/// Returns an error if the order side or trade time is invalid, if the price, size, or commission
-/// cannot be parsed or converted, or if a quote-sized fill has a non-positive price.
+/// Returns an error if:
+/// - The order ID, trade ID, order side, or trade time is invalid.
+/// - The price, size, or commission cannot be parsed or converted.
+/// - A quote-sized fill has a non-positive price.
 pub fn parse_fill_report(
     fill: &Fill,
     instrument: &InstrumentAny,
@@ -913,8 +937,7 @@ pub fn parse_fill_report(
     let price_precision = instrument.price_precision();
     let size_precision = instrument.size_precision();
 
-    let venue_order_id = VenueOrderId::new(&fill.order_id);
-    let trade_id = TradeId::new(&fill.trade_id);
+    let (venue_order_id, trade_id) = parse_fill_ids(fill)?;
     let order_side = parse_order_side(&fill.side)?;
     let last_px = parse_price(&fill.price, price_precision)?;
     let last_qty = if fill.size_in_quote {
@@ -952,6 +975,13 @@ pub fn parse_fill_report(
         ts_init,
         None,
     ))
+}
+
+pub(crate) fn parse_fill_ids(fill: &Fill) -> anyhow::Result<(VenueOrderId, TradeId)> {
+    let venue_order_id =
+        VenueOrderId::new_checked(&fill.order_id).context("failed to parse order_id")?;
+    let trade_id = TradeId::new_checked(&fill.trade_id).context("failed to parse trade_id")?;
+    Ok((venue_order_id, trade_id))
 }
 
 /// Parses a list of Coinbase [`Account`] entries into a Nautilus [`AccountState`].
@@ -2264,6 +2294,7 @@ mod tests {
     #[case(CoinbaseOrderType::Stop, OrderType::StopMarket)]
     #[case(CoinbaseOrderType::StopLimit, OrderType::StopLimit)]
     #[case(CoinbaseOrderType::Bracket, OrderType::Limit)]
+    #[case(CoinbaseOrderType::TakeProfitStopLoss, OrderType::Limit)]
     #[case(CoinbaseOrderType::Twap, OrderType::Limit)]
     #[case(CoinbaseOrderType::RollOpen, OrderType::Limit)]
     #[case(CoinbaseOrderType::RollClose, OrderType::Limit)]
@@ -2517,6 +2548,50 @@ mod tests {
         );
     }
 
+    #[rstest]
+    #[case::empty("")]
+    #[case::whitespace(" ")]
+    #[case::non_ascii("venue-é")]
+    fn test_parse_order_status_report_rejects_invalid_order_id(
+        #[case] order_id: &str,
+        #[values(btc_usd_instrument(), btc_perp_instrument())] instrument: InstrumentAny,
+    ) {
+        let mut order = make_limit_gtc_order("3", "50000.00", "1", CoinbaseOrderStatus::Open);
+        order.order_id = order_id.to_string();
+
+        let error = parse_order_status_report(
+            &order,
+            &instrument,
+            AccountId::new("COINBASE-001"),
+            UnixNanos::from(1),
+        )
+        .unwrap_err();
+
+        assert_eq!(error.to_string(), "failed to parse order_id");
+    }
+
+    #[rstest]
+    #[case::whitespace(" ")]
+    #[case::non_ascii("client-é")]
+    fn test_parse_order_status_report_omits_invalid_client_order_id(
+        #[case] client_order_id: &str,
+        #[values(btc_usd_instrument(), btc_perp_instrument())] instrument: InstrumentAny,
+    ) {
+        let account_id = AccountId::new("COINBASE-001");
+        let ts_init = UnixNanos::from(1);
+        let mut order = make_limit_gtc_order("3", "50000.00", "1", CoinbaseOrderStatus::Open);
+        let mut expected =
+            parse_order_status_report(&order, &instrument, account_id, ts_init).unwrap();
+        assert!(expected.client_order_id.is_some());
+        order.client_order_id = client_order_id.to_string();
+
+        let report = parse_order_status_report(&order, &instrument, account_id, ts_init).unwrap();
+
+        expected.client_order_id = None;
+        expected.report_id = report.report_id;
+        assert_eq!(report, expected);
+    }
+
     fn make_fill(commission: &str, price: &str, size: &str, trade_time: &str) -> Fill {
         Fill {
             entry_id: "entry-1".to_string(),
@@ -2565,6 +2640,39 @@ mod tests {
             parse_rfc3339_timestamp(&fill.trade_time).unwrap()
         );
         assert_eq!(report.ts_init, ts_init);
+    }
+
+    #[rstest]
+    #[case::order_id_empty("", "trade-1", "failed to parse order_id")]
+    #[case::order_id_whitespace(" ", "trade-1", "failed to parse order_id")]
+    #[case::order_id_non_ascii("venue-é", "trade-1", "failed to parse order_id")]
+    #[case::trade_id_empty("venue-1", "", "failed to parse trade_id")]
+    #[case::trade_id_whitespace("venue-1", " ", "failed to parse trade_id")]
+    #[case::trade_id_non_ascii("venue-1", "trade-é", "failed to parse trade_id")]
+    #[case::trade_id_overlong(
+        "venue-1",
+        "1111111111111111111111111111111111111",
+        "failed to parse trade_id"
+    )]
+    fn test_parse_fill_report_rejects_invalid_id(
+        #[case] order_id: &str,
+        #[case] trade_id: &str,
+        #[case] expected: &str,
+        #[values(btc_usd_instrument(), btc_perp_instrument())] instrument: InstrumentAny,
+    ) {
+        let mut fill = make_fill("1.14", "45125", "3", "2024-01-15T10:30:00Z");
+        fill.order_id = order_id.to_string();
+        fill.trade_id = trade_id.to_string();
+
+        let error = parse_fill_report(
+            &fill,
+            &instrument,
+            AccountId::new("COINBASE-001"),
+            UnixNanos::from(2),
+        )
+        .unwrap_err();
+
+        assert_eq!(error.to_string(), expected);
     }
 
     #[rstest]

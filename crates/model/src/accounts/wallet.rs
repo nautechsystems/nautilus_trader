@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -338,11 +338,7 @@ impl WalletAccount {
     fn validate_price(price: Price) -> CorrectnessResult<()> {
         check_predicate_true(price.is_positive(), "price was not positive")?;
         Price::from_raw_checked(price.raw(), price.precision)?;
-        check_fixed_raw_i128(i128::from(price.raw()), price.precision).map_err(|e| {
-            CorrectnessError::PredicateViolation {
-                message: e.to_string(),
-            }
-        })
+        Self::validate_raw(i128::from(price.raw()), price.precision)
     }
 
     #[allow(
@@ -702,11 +698,12 @@ mod tests {
         orders::{builder::OrderTestBuilder, stubs::TestOrderEventStubs},
         types::{
             AccountBalance, Currency, MarginBalance, Money, Price, Quantity,
+            fixed::FIXED_PRECISION,
             money::{MONEY_RAW_MAX, MoneyRaw},
         },
     };
     #[cfg(feature = "defi")]
-    use crate::{enums::CurrencyType, identifiers::Symbol, types::fixed::FIXED_PRECISION};
+    use crate::{enums::CurrencyType, identifiers::Symbol};
 
     #[rstest]
     fn test_display(wallet_account: WalletAccount) {
@@ -1558,6 +1555,35 @@ mod tests {
             .unwrap();
 
         assert_eq!(balance_locked, Money::from("0.01 USD"));
+    }
+
+    #[rstest]
+    fn test_calculate_balance_locked_buy_rejects_non_canonical_price(audusd_sim: CurrencyPair) {
+        let wallet_account = wallet_with_total(Currency::USD(), Money::from("1 USD").raw());
+        let scale = 10_u128.pow(u32::from(FIXED_PRECISION));
+
+        let error = wallet_account
+            .calculate_balance_locked(
+                &audusd_sim.into_any(),
+                OrderSide::Buy,
+                Quantity::from("1"),
+                Price {
+                    raw: 3,
+                    precision: 0,
+                },
+                None,
+            )
+            .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Invalid fixed-point raw value 3 for precision 0: \
+                 remainder 3 when divided by scale {scale}. \
+                 Raw value should be a multiple of {scale}. \
+                 This indicates data corruption or incorrect precision/scaling upstream"
+            )
+        );
     }
 
     #[rstest]

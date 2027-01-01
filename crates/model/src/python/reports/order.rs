@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -17,12 +17,7 @@ use nautilus_core::{
     UUID4,
     python::{IntoPyObjectNautilusExt, serialization::from_dict_pyo3},
 };
-use pyo3::{
-    Py,
-    basic::CompareOp,
-    prelude::*,
-    types::{PyDict, PyList},
-};
+use pyo3::{Py, basic::CompareOp, prelude::*, types::PyDict};
 use rust_decimal::Decimal;
 
 use crate::{
@@ -111,7 +106,7 @@ impl OrderStatusReport {
         cancel_reason: Option<String>,
         ts_triggered: Option<u64>,
     ) -> Self {
-        let mut report = Self::new(
+        let report = Self::new(
             account_id,
             instrument_id,
             client_order_id,
@@ -128,83 +123,28 @@ impl OrderStatusReport {
             report_id,
         );
 
-        if let Some(order_list_id) = order_list_id {
-            report = report.with_order_list_id(order_list_id);
+        Self {
+            order_list_id,
+            venue_position_id,
+            linked_order_ids,
+            parent_order_id,
+            contingency_type,
+            expire_time: expire_time.map(Into::into),
+            price,
+            activation_price,
+            trigger_price,
+            trigger_type,
+            limit_offset,
+            trailing_offset,
+            trailing_offset_type,
+            avg_px,
+            display_qty,
+            post_only,
+            reduce_only,
+            cancel_reason,
+            ts_triggered: ts_triggered.map(Into::into),
+            ..report
         }
-
-        if let Some(venue_position_id) = venue_position_id {
-            report = report.with_venue_position_id(venue_position_id);
-        }
-
-        if let Some(linked_order_ids) = linked_order_ids {
-            report = report.with_linked_order_ids(linked_order_ids);
-        }
-
-        if let Some(parent_order_id) = parent_order_id {
-            report = report.with_parent_order_id(parent_order_id);
-        }
-
-        if let Some(contingency_type) = contingency_type {
-            report = report.with_contingency_type(contingency_type);
-        }
-
-        if let Some(expire_time) = expire_time {
-            report = report.with_expire_time(expire_time.into());
-        }
-
-        if let Some(price) = price {
-            report = report.with_price(price);
-        }
-
-        if let Some(activation_price) = activation_price {
-            report = report.with_activation_price(activation_price);
-        }
-
-        if let Some(trigger_price) = trigger_price {
-            report = report.with_trigger_price(trigger_price);
-        }
-
-        if let Some(trigger_type) = trigger_type {
-            report = report.with_trigger_type(trigger_type);
-        }
-
-        if let Some(limit_offset) = limit_offset {
-            report = report.with_limit_offset(limit_offset);
-        }
-
-        if let Some(trailing_offset) = trailing_offset {
-            report = report.with_trailing_offset(trailing_offset);
-        }
-
-        if let Some(trailing_offset_type) = trailing_offset_type {
-            report = report.with_trailing_offset_type(trailing_offset_type);
-        }
-
-        if let Some(avg_px) = avg_px {
-            report.avg_px = Some(avg_px);
-        }
-
-        if let Some(display_qty) = display_qty {
-            report = report.with_display_qty(display_qty);
-        }
-
-        if post_only {
-            report = report.with_post_only(post_only);
-        }
-
-        if reduce_only {
-            report = report.with_reduce_only(reduce_only);
-        }
-
-        if let Some(cancel_reason) = cancel_reason {
-            report = report.with_cancel_reason(cancel_reason);
-        }
-
-        if let Some(ts_triggered) = ts_triggered {
-            report = report.with_ts_triggered(ts_triggered.into());
-        }
-
-        report
     }
 
     fn __richcmp__(&self, other: &Self, op: CompareOp, py: Python<'_>) -> Py<PyAny> {
@@ -424,14 +364,7 @@ impl OrderStatusReport {
     #[getter]
     #[pyo3(name = "is_open")]
     fn py_is_open(&self) -> bool {
-        matches!(
-            self.order_status,
-            OrderStatus::Accepted
-                | OrderStatus::Triggered
-                | OrderStatus::PendingCancel
-                | OrderStatus::PendingUpdate
-                | OrderStatus::PartiallyFilled
-        )
+        self.order_status.is_open()
     }
 
     /// Creates an `OrderStatusReport` from a Python dictionary.
@@ -486,89 +419,42 @@ impl OrderStatusReport {
         )?;
         dict.set_item("post_only", self.post_only)?;
         dict.set_item("reduce_only", self.reduce_only)?;
-        match &self.client_order_id {
-            Some(id) => dict.set_item("client_order_id", id.to_string())?,
-            None => dict.set_item("client_order_id", py.None())?,
-        }
-
-        match &self.order_list_id {
-            Some(id) => dict.set_item("order_list_id", id.to_string())?,
-            None => dict.set_item("order_list_id", py.None())?,
-        }
-
-        match &self.venue_position_id {
-            Some(id) => dict.set_item("venue_position_id", id.to_string())?,
-            None => dict.set_item("venue_position_id", py.None())?,
-        }
-
-        match &self.linked_order_ids {
-            Some(ids) => {
-                let py_list = PyList::new(py, ids.iter().map(ToString::to_string))?;
-                dict.set_item("linked_order_ids", py_list)?;
-            }
-            None => dict.set_item("linked_order_ids", py.None())?,
-        }
-
-        match &self.parent_order_id {
-            Some(id) => dict.set_item("parent_order_id", id.to_string())?,
-            None => dict.set_item("parent_order_id", py.None())?,
-        }
-
-        match &self.expire_time {
-            Some(t) => dict.set_item("expire_time", t.as_u64())?,
-            None => dict.set_item("expire_time", py.None())?,
-        }
-
-        match &self.price {
-            Some(p) => dict.set_item("price", p.to_string())?,
-            None => dict.set_item("price", py.None())?,
-        }
-
-        match &self.activation_price {
-            Some(p) => dict.set_item("activation_price", p.to_string())?,
-            None => dict.set_item("activation_price", py.None())?,
-        }
-
-        match &self.trigger_price {
-            Some(p) => dict.set_item("trigger_price", p.to_string())?,
-            None => dict.set_item("trigger_price", py.None())?,
-        }
-
-        match &self.trigger_type {
-            Some(t) => dict.set_item("trigger_type", t.to_string())?,
-            None => dict.set_item("trigger_type", py.None())?,
-        }
-
-        match &self.limit_offset {
-            Some(o) => dict.set_item("limit_offset", o.to_string())?,
-            None => dict.set_item("limit_offset", py.None())?,
-        }
-
-        match &self.trailing_offset {
-            Some(o) => dict.set_item("trailing_offset", o.to_string())?,
-            None => dict.set_item("trailing_offset", py.None())?,
-        }
-
-        match &self.avg_px {
-            Some(p) => dict.set_item("avg_px", p.to_string())?,
-            None => dict.set_item("avg_px", py.None())?,
-        }
-
-        match &self.display_qty {
-            Some(q) => dict.set_item("display_qty", q.to_string())?,
-            None => dict.set_item("display_qty", py.None())?,
-        }
-
-        match &self.cancel_reason {
-            Some(r) => dict.set_item("cancel_reason", r)?,
-            None => dict.set_item("cancel_reason", py.None())?,
-        }
-
-        match &self.ts_triggered {
-            Some(t) => dict.set_item("ts_triggered", t.as_u64())?,
-            None => dict.set_item("ts_triggered", py.None())?,
-        }
-
+        dict.set_item(
+            "client_order_id",
+            self.client_order_id.map(|x| x.to_string()),
+        )?;
+        dict.set_item("order_list_id", self.order_list_id.map(|x| x.to_string()))?;
+        dict.set_item(
+            "venue_position_id",
+            self.venue_position_id.map(|x| x.to_string()),
+        )?;
+        dict.set_item(
+            "linked_order_ids",
+            self.linked_order_ids
+                .as_ref()
+                .map(|x| x.iter().map(ToString::to_string).collect::<Vec<String>>()),
+        )?;
+        dict.set_item(
+            "parent_order_id",
+            self.parent_order_id.map(|x| x.to_string()),
+        )?;
+        dict.set_item("expire_time", self.expire_time.map(|x| x.as_u64()))?;
+        dict.set_item("price", self.price.map(|x| x.to_string()))?;
+        dict.set_item(
+            "activation_price",
+            self.activation_price.map(|x| x.to_string()),
+        )?;
+        dict.set_item("trigger_price", self.trigger_price.map(|x| x.to_string()))?;
+        dict.set_item("trigger_type", self.trigger_type.map(|x| x.to_string()))?;
+        dict.set_item("limit_offset", self.limit_offset.map(|x| x.to_string()))?;
+        dict.set_item(
+            "trailing_offset",
+            self.trailing_offset.map(|x| x.to_string()),
+        )?;
+        dict.set_item("avg_px", self.avg_px.map(|x| x.to_string()))?;
+        dict.set_item("display_qty", self.display_qty.map(|x| x.to_string()))?;
+        dict.set_item("cancel_reason", self.cancel_reason.as_deref())?;
+        dict.set_item("ts_triggered", self.ts_triggered.map(|x| x.as_u64()))?;
         Ok(dict.into())
     }
 }

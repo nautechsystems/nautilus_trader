@@ -176,24 +176,26 @@ positions use the delivery account and instrument.
 #### Exercise at the futures settlement price
 
 By default, the simulator uses the last trade to decide whether to exercise a physical option on a
-`FuturesContract`. If the contract uses the official futures settlement, set
-`use_futures_settlement_for_exercise=True` on the **option** venue in `BacktestEngine.add_venue` or
-`BacktestVenueConfig`. The setting leaves cash settlement and other underlying types unchanged.
+`FuturesContract`. Pass a set of **option** IDs as `futures_settlement_option_ids` to
+`BacktestEngine.add_venue` or `BacktestVenueConfig` on the option venue. Only those contracts use
+the underlying future's official settlement. The set defaults to empty.
+
+For example, two calls on the same future trade on the same venue. Set
+`futures_settlement_option_ids={call_150.id}` and leave `call_155.id` out of the set. If the last
+trade was 140 and the future settles at 160, the 155 call expires unexercised. The 150 call
+exercises when the settlement arrives and delivers the future at 150.
 
 Supply a `SETTLEMENT` [InstrumentClose](data/instrument_close.md) for the underlying future.
 Set `ts_event` to the option expiry and `ts_init` to the time the price became available.
 An early `CONTRACT_EXPIRED` close on the option moves the required event time to that earlier expiry.
 The simulator keeps the option pending until it receives the matching settlement. The settlement
-and the expiry notice can arrive in either order. The simulator uses the price only when both
-the expiry and the price are known. A late report can close an unexercised option after the future
-expires. An in-the-money option still requires a future available for delivery.
+and the expiry notice can arrive in either order. The backtest engine processes all market data
+at the same replay timestamp before retrying exercise. If the future expires at that timestamp,
+the simulator blocks physical delivery even when the settlement arrives first. A late report
+can still close an unexercised option after the future expires.
 An end-of-session close or a settlement from another session cannot resolve exercise.
 Send one final price per future and expiry. A conflicting price for a retained settlement stops
 the backtest.
-
-For example, a call with a strike of 150 exercises when the future settles at 160 even if its last
-trade was 140. The option closes at zero and the future opens at 150. A settlement of 150 leaves
-the call unexercised.
 
 ## Simulated spread execution
 
@@ -353,11 +355,20 @@ The `DataEngine` creates an `OptionChainManager` for each actor's subscription. 
 same series can set independent ranges, snapshot intervals, leg price sources, and ATM references.
 The engine routes market data, runs snapshot timers, and owns each subscription's feeds.
 
+For a local subscription, build a [derived series ID](#series-references) from an unexpired
+`CryptoOption` in the cache, here called `option`. To use a separate price feed, pass
+[`atm_reference`](#leg-prices-and-atm-reference) to `subscribe_option_chain`.
+
 ```python
 from nautilus_trader.model import OptionSeriesId
 from nautilus_trader.model import StrikeRange
 
-series_id = OptionSeriesId(...)  # venue, underlying, settlement currency, expiry
+series_id = OptionSeriesId(
+    option.id.venue.value,
+    option.underlying.code,
+    option.settlement_currency.code,
+    option.expiration_ns,
+)
 
 # Subscribe to 5 strikes above and below ATM, snapshot every 1000ms
 strike_range = StrikeRange.atm_relative(strikes_above=5, strikes_below=5)

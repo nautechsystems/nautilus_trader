@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -453,6 +453,10 @@ async fn handle_get_instrument(
     let parsed: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     state.get_instrument_calls.lock().await.push(parsed.clone());
     let response = state.get_instrument_response.lock().await.clone();
+    if response.get("error").is_some() {
+        return (StatusCode::OK, Json(response)).into_response();
+    }
+
     let mut result = if response.is_null() {
         sample_instrument_json()
     } else {
@@ -17127,6 +17131,97 @@ async fn test_submit_spot_reduce_only_lazy_resolution_is_rejected() {
 
     // The order must never reach the venue.
     assert!(ws_state.submitted_orders.lock().await.is_empty());
+
+    tc.client.disconnect().await.expect("disconnect");
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_submit_order_lazy_instrument_fetch_failure_rejects_and_clears_tracking() {
+    let rest_state = RestState::default();
+    let ws_state = WsState::default();
+    *rest_state.get_instrument_response.lock().await = json!({
+        "id": 1,
+        "error": {"code": 11000, "message": "instrument not found"},
+    });
+    let mut tc = build_client(rest_state.clone(), ws_state.clone()).await;
+    tc.client.connect().await.expect("connect");
+
+    let _ = drain_until(
+        &mut tc.rx,
+        |e| matches!(e, ExecutionEvent::Account(_)),
+        "initial AccountState",
+    )
+    .await;
+
+    let instrument_id = InstrumentId::from("SOL-PERP.DERIVE");
+    let client_order_id = ClientOrderId::from("STRAT-LAZY-FETCH-FAIL");
+    let order = OrderTestBuilder::new(OrderType::Limit)
+        .trader_id(TraderId::from("TRADER-001"))
+        .strategy_id(StrategyId::from("S-1"))
+        .instrument_id(instrument_id)
+        .client_order_id(client_order_id)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("1.0"))
+        .price(Price::from("150.0"))
+        .build();
+    tc.cache
+        .borrow_mut()
+        .add_order(order.clone(), None, None, false)
+        .expect("cache insert");
+    tc.client
+        .submit_order(submit_cmd(&order))
+        .expect("submit Ok");
+
+    let event = drain_until(
+        &mut tc.rx,
+        |e| matches!(e, ExecutionEvent::Order(OrderEventAny::Rejected(_))),
+        "OrderRejected for failed lazy instrument resolution",
+    )
+    .await;
+
+    if let ExecutionEvent::Order(OrderEventAny::Rejected(rejected)) = event {
+        assert_eq!(rejected.client_order_id, client_order_id);
+        assert!(
+            rejected.reason.contains("instrument resolution failed:"),
+            "unexpected reject reason: {}",
+            rejected.reason,
+        );
+    } else {
+        unreachable!();
+    }
+
+    assert!(ws_state.submitted_orders.lock().await.is_empty());
+
+    // Restore instrument resolution and verify a follow-up submit succeeds.
+    *rest_state.get_instrument_response.lock().await = Value::Null;
+    let retry_cid = ClientOrderId::from("STRAT-LAZY-FETCH-RETRY");
+    let retry_order = OrderTestBuilder::new(OrderType::Limit)
+        .trader_id(TraderId::from("TRADER-001"))
+        .strategy_id(StrategyId::from("S-1"))
+        .instrument_id(instrument_id)
+        .client_order_id(retry_cid)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("1.0"))
+        .price(Price::from("150.0"))
+        .build();
+    tc.cache
+        .borrow_mut()
+        .add_order(retry_order.clone(), None, None, false)
+        .expect("cache insert");
+    tc.client
+        .submit_order(submit_cmd(&retry_order))
+        .expect("retry submit Ok");
+
+    wait_until_async(
+        || async { ws_state.submitted_orders.lock().await.len() == 1 },
+        Duration::from_secs(5),
+    )
+    .await;
+    assert_eq!(
+        ws_state.submitted_orders.lock().await[0]["label"],
+        json!(retry_cid.as_str())
+    );
 
     tc.client.disconnect().await.expect("disconnect");
 }

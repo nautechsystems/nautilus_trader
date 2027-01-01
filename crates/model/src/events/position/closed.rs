@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -79,7 +79,7 @@ pub struct PositionClosed {
     pub realized_return: f64,
     /// The realized PnL for the position (including commissions).
     pub realized_pnl: Option<Money>,
-    /// The unrealized PnL for the position (including commissions).
+    /// The unrealized PnL for the position, set to zero on close.
     pub unrealized_pnl: Money,
     /// The total open duration (nanoseconds).
     pub duration: DurationNanos,
@@ -103,34 +103,15 @@ impl PositionClosed {
         event_id: UUID4,
         ts_init: UnixNanos,
     ) -> Self {
-        Self {
-            trader_id: position.trader_id,
-            strategy_id: position.strategy_id,
-            instrument_id: position.instrument_id,
-            position_id: position.id,
-            account_id: position.account_id,
-            opening_order_id: position.opening_order_id,
-            closing_order_id: position.closing_order_id,
-            entry: position.entry,
-            side: position.side,
-            signed_qty: position.signed_qty,
-            quantity: position.quantity,
-            peak_quantity: position.peak_qty,
-            last_qty: fill.last_qty,
-            last_px: fill.last_px,
-            currency: position.quote_currency,
-            avg_px_open: position.avg_px_open,
-            avg_px_close: position.avg_px_close,
-            realized_return: position.realized_return,
-            realized_pnl: position.realized_pnl,
-            unrealized_pnl: Money::zero(position.quote_currency),
-            duration: position.duration_ns,
+        Self::from_position(
+            position,
+            position.closing_order_id,
+            fill.last_qty,
+            fill.last_px,
             event_id,
-            ts_opened: position.ts_opened,
-            ts_closed: position.ts_closed,
-            ts_event: fill.ts_event,
+            fill.ts_event,
             ts_init,
-        }
+        )
     }
 
     #[must_use]
@@ -141,6 +122,26 @@ impl PositionClosed {
         event_id: UUID4,
         ts_init: UnixNanos,
     ) -> Self {
+        Self::from_position(
+            position,
+            None,
+            last_qty,
+            close.close_price,
+            event_id,
+            close.ts_event,
+            ts_init,
+        )
+    }
+
+    fn from_position(
+        position: &Position,
+        closing_order_id: Option<ClientOrderId>,
+        last_qty: Quantity,
+        last_px: Price,
+        event_id: UUID4,
+        ts_event: UnixNanos,
+        ts_init: UnixNanos,
+    ) -> Self {
         Self {
             trader_id: position.trader_id,
             strategy_id: position.strategy_id,
@@ -148,14 +149,14 @@ impl PositionClosed {
             position_id: position.id,
             account_id: position.account_id,
             opening_order_id: position.opening_order_id,
-            closing_order_id: None,
+            closing_order_id,
             entry: position.entry,
             side: position.side,
             signed_qty: position.signed_qty,
             quantity: position.quantity,
             peak_quantity: position.peak_qty,
             last_qty,
-            last_px: close.close_price,
+            last_px,
             currency: position.quote_currency,
             avg_px_open: position.avg_px_open,
             avg_px_close: position.avg_px_close,
@@ -166,7 +167,7 @@ impl PositionClosed {
             event_id,
             ts_opened: position.ts_opened,
             ts_closed: position.ts_closed,
-            ts_event: close.ts_event,
+            ts_event,
             ts_init,
         }
     }
@@ -180,7 +181,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        enums::{OrderSide, PositionSide},
+        enums::{InstrumentCloseType, OrderSide, PositionSide},
         events::{OrderFilled, order::spec::OrderFilledSpec},
         identifiers::{
             AccountId, ClientOrderId, InstrumentId, PositionId, StrategyId, TradeId, TraderId,
@@ -292,6 +293,92 @@ mod tests {
         assert_eq!(position_closed.ts_closed, position.ts_closed);
         assert_eq!(position_closed.ts_event, closing_fill.ts_event);
         assert_eq!(position_closed.ts_init, ts_init);
+    }
+
+    #[rstest]
+    fn test_position_closed_create_from_instrument_close() {
+        let instrument = audusd_sim();
+        let opening_fill = OrderFilledSpec::builder()
+            .strategy_id(StrategyId::from("EMA-CROSS"))
+            .instrument_id(instrument.id)
+            .client_order_id(ClientOrderId::from("O-19700101-000000-001-001-1"))
+            .trade_id(TradeId::from("T-001"))
+            .last_qty(Quantity::from("100"))
+            .last_px(Price::from("0.80000"))
+            .ts_event(UnixNanos::from(1_000_000_000))
+            .ts_init(UnixNanos::from(2_000_000_000))
+            .position_id(PositionId::from("P-001"))
+            .commission(Money::new(2.0, Currency::USD()))
+            .build();
+        let closing_fill = OrderFilledSpec::builder()
+            .strategy_id(StrategyId::from("EMA-CROSS"))
+            .instrument_id(instrument.id)
+            .client_order_id(ClientOrderId::from("O-19700101-000000-001-001-2"))
+            .trade_id(TradeId::from("T-002"))
+            .order_side(OrderSide::Sell)
+            .last_qty(Quantity::from("100"))
+            .last_px(Price::from("0.90000"))
+            .ts_event(UnixNanos::from(4_000_000_000))
+            .ts_init(UnixNanos::from(5_000_000_000))
+            .position_id(PositionId::from("P-001"))
+            .commission(Money::new(2.5, Currency::USD()))
+            .build();
+        let mut position = Position::new(&InstrumentAny::CurrencyPair(instrument), opening_fill);
+        position.apply(&closing_fill);
+
+        let close = InstrumentClose::new(
+            position.instrument_id,
+            Price::from("0.95000"),
+            InstrumentCloseType::ContractExpired,
+            UnixNanos::from(6_000_000_000),
+            UnixNanos::from(7_000_000_000),
+        );
+
+        let event_id = UUID4::default();
+
+        let position_closed = PositionClosed::create_from_instrument_close(
+            &position,
+            &close,
+            Quantity::from("70"),
+            event_id,
+            UnixNanos::from(8_000_000_000),
+        );
+
+        assert_eq!(
+            position.closing_order_id,
+            Some(ClientOrderId::from("O-19700101-000000-001-001-2"))
+        );
+        assert_eq!(
+            position_closed,
+            PositionClosed {
+                trader_id: position.trader_id,
+                strategy_id: StrategyId::from("EMA-CROSS"),
+                instrument_id: InstrumentId::from("AUD/USD.SIM"),
+                position_id: PositionId::from("P-001"),
+                account_id: position.account_id,
+                opening_order_id: ClientOrderId::from("O-19700101-000000-001-001-1"),
+                closing_order_id: None,
+                entry: OrderSide::Buy,
+                side: PositionSide::Flat,
+                signed_qty: dec!(0),
+                quantity: Quantity::from("0"),
+                peak_quantity: Quantity::from("100"),
+                last_qty: Quantity::from("70"),
+                last_px: Price::from("0.95000"),
+                currency: Currency::USD(),
+                avg_px_open: dec!(0.8),
+                avg_px_close: Some(dec!(0.9)),
+                realized_return: position.realized_return,
+                realized_pnl: Some(Money::from("5.50 USD")),
+                unrealized_pnl: Money::zero(Currency::USD()),
+                duration: DurationNanos::from_secs(3),
+                event_id,
+                ts_opened: UnixNanos::from(1_000_000_000),
+                ts_closed: Some(UnixNanos::from(4_000_000_000)),
+                ts_event: UnixNanos::from(6_000_000_000),
+                ts_init: UnixNanos::from(8_000_000_000),
+            }
+        );
     }
 
     #[rstest]

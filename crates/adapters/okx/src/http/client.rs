@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -135,8 +135,8 @@ use crate::{
         enums::{
             OKXAdvanceOrderType, OKXAlgoOrderStatus, OKXAlgoOrderType, OKXEnvironment,
             OKXInstrumentStatus, OKXInstrumentType, OKXMarginMode, OKXOrderStatus, OKXOrderType,
-            OKXPositionMode, OKXPositionSide, OKXSide, OKXTradeMode, OKXTriggerType,
-            conditional_order_to_algo_type,
+            OKXPositionMode, OKXPositionSide, OKXSide, OKXSpreadTradeState, OKXTradeMode,
+            OKXTriggerType, conditional_order_to_algo_type,
         },
         models::OKXInstrument,
         parse::{
@@ -5274,6 +5274,18 @@ impl OKXHttpClient {
                 reconciliation_history_page_limit(max_history_pages),
             )
             .await?;
+        self.parse_fill_reports(account_id, sweep, start, end, scope)
+            .await
+    }
+
+    async fn parse_fill_reports(
+        &self,
+        account_id: AccountId,
+        sweep: PageSweep<OKXTransactionDetailWithFillTime>,
+        start: Option<Timestamp>,
+        end: Option<Timestamp>,
+        scope: Option<ReportInstrumentScope<'_>>,
+    ) -> anyhow::Result<ReportSweep<FillReport>> {
         let mut complete = sweep.complete;
 
         // Prepare time range filter
@@ -5303,10 +5315,21 @@ impl OKXHttpClient {
                 continue;
             }
 
-            let inst = match self
+            let resolution = self
                 .resolve_report_instrument(detail.inst_id, detail.inst_type, false, false, scope)
-                .await?
-            {
+                .await?;
+
+            if detail.ord_id.is_empty() && !matches!(resolution, InstrumentResolution::Skip) {
+                log::warn!(
+                    "Skipping fill without an order ID: instrument={}, trade_id={}",
+                    detail.inst_id,
+                    detail.trade_id,
+                );
+                complete = false;
+                continue;
+            }
+
+            let inst = match resolution {
                 InstrumentResolution::Found(inst) => inst,
                 InstrumentResolution::Skip => continue,
                 InstrumentResolution::Incomplete => {
@@ -5416,7 +5439,7 @@ impl OKXHttpClient {
         let mut reports = Vec::with_capacity(sweep.items.len());
 
         for detail in sweep.items {
-            if detail.fill_sz.is_empty() {
+            if detail.state == OKXSpreadTradeState::Rejected || detail.fill_sz.is_empty() {
                 continue;
             }
 
@@ -5465,18 +5488,6 @@ impl OKXHttpClient {
                     detail.sprd_id
                 )
             })?;
-
-            if let Some(start_ns) = start_ns
-                && report.ts_event < start_ns
-            {
-                continue;
-            }
-
-            if let Some(end_ns) = end_ns
-                && report.ts_event > end_ns
-            {
-                continue;
-            }
 
             reports.push(report);
         }

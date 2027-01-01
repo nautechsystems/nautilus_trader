@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -30,27 +30,28 @@
 //! - `DERIVE_SESSION_PRIVATE_KEY` / `DERIVE_TESTNET_SESSION_PRIVATE_KEY`
 //! - `DERIVE_SUBACCOUNT_ID` / `DERIVE_TESTNET_SUBACCOUNT_ID`
 
-use std::{env, str::FromStr, time::Duration};
+use std::{env, time::Duration};
 
 use alloy::{
-    primitives::{Address, U256},
+    primitives::{Address, B256, U256},
     signers::local::PrivateKeySigner,
 };
 use nautilus_derive::{
     common::{
         consts::{
-            ACTION_TYPEHASH, DERIVE_NAUTILUS_REFERRAL_CODE, REST_URL_MAINNET, REST_URL_TESTNET,
-            domain_separator_for, trade_module_address_for,
+            ACTION_TYPEHASH, DERIVE_NAUTILUS_REFERRAL_CODE, domain_separator_for,
+            trade_module_address_for,
         },
-        credential::credential_env_vars,
+        credential::DeriveCredential,
         enums::{
             DeriveEnvironment, DeriveInstrumentType, DeriveOrderSide, DeriveOrderType,
             DeriveTimeInForce,
         },
+        urls::rest_url,
     },
     http::{
         client::{DeriveCredentials, DeriveHttpClient},
-        models::{DerivePosition, DeriveTickerSnapshot},
+        models::{DeriveInstrument, DerivePosition, DeriveTickerSnapshot},
         query::{
             DeriveCancelAllParams, DeriveGetOpenOrdersParams, DeriveGetPositionsParams,
             DeriveOrderParams, DeriveSignedEnvelope,
@@ -58,17 +59,202 @@ use nautilus_derive::{
     },
     signing::{
         eip712::{ActionContext, SignedAction},
+        encoding::{parse_address_const, parse_b256_const},
         modules::trade::TradeModuleData,
         nonce::NonceManager,
     },
 };
 use rust_decimal::Decimal;
+use rust_decimal_macros::dec;
 
 const CLOSE_SLIPPAGE_BPS: u32 = 50;
-const MAX_FEE_PER_CONTRACT: &str = "1000";
+const MAX_FEE_PER_CONTRACT: Decimal = dec!(1000);
 const SIGNATURE_EXPIRY_SECS: i64 = 600;
 const POST_CANCEL_DELAY: Duration = Duration::from_secs(1);
 const POST_CLOSE_DELAY: Duration = Duration::from_secs(2);
+
+struct FlattenSession {
+    client: DeriveHttpClient,
+    subaccount_id: u64,
+    wallet_address: String,
+    owner: Address,
+    signer: PrivateKeySigner,
+    module_address: Address,
+    domain_separator: B256,
+    action_typehash: B256,
+}
+
+impl FlattenSession {
+    fn from_env(environment: DeriveEnvironment) -> anyhow::Result<Self> {
+        let credential = DeriveCredential::resolve(None, None, None, environment)?;
+        let credentials = DeriveCredentials::new(
+            credential.wallet_address().to_owned(),
+            credential.session_key(),
+        )
+        .map_err(|e| anyhow::anyhow!("failed to build credentials: {e}"))?;
+        let signer = credentials.signer.clone();
+        let client = DeriveHttpClient::with_credentials(
+            rest_url(environment),
+            credentials,
+            None,
+            None,
+            None,
+        )
+        .map_err(|e| anyhow::anyhow!("failed to build http client: {e}"))?;
+        let owner: Address = credential
+            .wallet_address()
+            .parse()
+            .map_err(|e| anyhow::anyhow!("failed to parse wallet_address: {e}"))?;
+        let module_address = parse_address_const(
+            trade_module_address_for(environment),
+            "trade_module_address",
+        )?;
+        let domain_separator =
+            parse_b256_const(domain_separator_for(environment), "domain_separator")?;
+        let action_typehash = parse_b256_const(ACTION_TYPEHASH, "ACTION_TYPEHASH")?;
+
+        Ok(Self {
+            client,
+            subaccount_id: credential.subaccount_id(),
+            wallet_address: credential.wallet_address().to_owned(),
+            owner,
+            signer,
+            module_address,
+            domain_separator,
+            action_typehash,
+        })
+    }
+
+    async fn close_position(&self, position: &DerivePosition) -> anyhow::Result<()> {
+        let instrument_name = position.instrument_name.as_str();
+        let is_long = position.amount.is_sign_positive();
+        let close_qty = position.amount.abs();
+
+        let ticker = self
+            .client
+            .get_ticker(instrument_name)
+            .await
+            .map_err(|e| anyhow::anyhow!("get_ticker for {instrument_name} failed: {e}"))?;
+        let instrument = self
+            .client
+            .get_instrument(instrument_name)
+            .await
+            .map_err(|e| anyhow::anyhow!("get_instrument for {instrument_name} failed: {e}"))?;
+
+        let close_side = if is_long {
+            DeriveOrderSide::Sell
+        } else {
+            DeriveOrderSide::Buy
+        };
+
+        let limit_price =
+            close_limit_price(&ticker, close_side, instrument.tick_size).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "ticker for {instrument_name} has no top-of-book on the {} side",
+                    if is_long { "bid" } else { "ask" },
+                )
+            })?;
+
+        let payload =
+            self.build_signed_close_order(&instrument, close_side, limit_price, close_qty)?;
+
+        log::info!(
+            "{instrument_name}: closing {close_qty} {} @ IOC limit {limit_price} (reduce_only)",
+            if matches!(close_side, DeriveOrderSide::Buy) {
+                "BUY"
+            } else {
+                "SELL"
+            },
+        );
+
+        let response = self
+            .client
+            .submit_order(&payload)
+            .await
+            .map_err(|e| anyhow::anyhow!("close {instrument_name} rejected by venue: {e}"))?;
+        log::debug!(
+            "Close response for {instrument_name}: {}",
+            response.order_id
+        );
+        Ok(())
+    }
+
+    fn build_signed_close_order(
+        &self,
+        instrument: &DeriveInstrument,
+        close_side: DeriveOrderSide,
+        limit_price: Decimal,
+        close_qty: Decimal,
+    ) -> anyhow::Result<DeriveOrderParams> {
+        let instrument_name = instrument.instrument_name.as_str();
+
+        let asset_address: Address = instrument.base_asset_address.parse().map_err(|e| {
+            anyhow::anyhow!(
+                "failed to parse base_asset_address `{}`: {e}",
+                instrument.base_asset_address
+            )
+        })?;
+
+        let sub_id =
+            U256::from_str_radix(instrument.base_asset_sub_id.as_str(), 10).map_err(|e| {
+                anyhow::anyhow!(
+                    "base_asset_sub_id `{}` is not a U256: {e}",
+                    instrument.base_asset_sub_id,
+                )
+            })?;
+
+        let trade = TradeModuleData {
+            asset_address,
+            sub_id,
+            limit_price,
+            amount: close_qty,
+            max_fee: MAX_FEE_PER_CONTRACT,
+            recipient_id: self.subaccount_id,
+            is_bid: matches!(close_side, DeriveOrderSide::Buy),
+        };
+
+        let nonce = NonceManager
+            .next_nonce(&self.wallet_address, self.subaccount_id)
+            .map_err(|e| anyhow::anyhow!("nonce allocation failed: {e}"))?;
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| anyhow::anyhow!("system clock before UNIX epoch: {e}"))?
+            .as_secs() as i64;
+
+        let ctx = ActionContext {
+            subaccount_id: self.subaccount_id,
+            nonce,
+            module_address: self.module_address,
+            signature_expiry_sec: now_secs + SIGNATURE_EXPIRY_SECS,
+            owner: self.owner,
+            signer: self.signer.address(),
+        };
+
+        let mut action =
+            SignedAction::new(ctx, &trade, self.domain_separator, self.action_typehash);
+        action.sign(&self.signer).map_err(|e| {
+            anyhow::anyhow!("failed to sign close action for {instrument_name}: {e}")
+        })?;
+
+        Ok(DeriveOrderParams {
+            envelope: DeriveSignedEnvelope::from_signed_action(&action),
+            instrument_name: instrument.instrument_name,
+            direction: close_side,
+            order_type: DeriveOrderType::Limit,
+            time_in_force: DeriveTimeInForce::Ioc,
+            limit_price,
+            amount: close_qty,
+            max_fee: MAX_FEE_PER_CONTRACT,
+            label: format!("flatten-{nonce}"),
+            referral_code: DERIVE_NAUTILUS_REFERRAL_CODE.to_string(),
+            reduce_only: Some(true),
+            mmp: None,
+            trigger_price: None,
+            trigger_price_type: None,
+            trigger_type: None,
+        })
+    }
+}
 
 fn parse_environment() -> anyhow::Result<DeriveEnvironment> {
     parse_environment_from(env::args().skip(1))
@@ -95,70 +281,28 @@ async fn main() -> anyhow::Result<()> {
     let environment = parse_environment()?;
     log::warn!("Derive flatten starting against {environment:?}");
 
-    let (wallet_var, session_var, subaccount_var) = credential_env_vars(environment);
-    let wallet_address =
-        env::var(wallet_var).map_err(|_| anyhow::anyhow!("missing env var {wallet_var}"))?;
-    let session_private_key =
-        env::var(session_var).map_err(|_| anyhow::anyhow!("missing env var {session_var}"))?;
-    let subaccount_id: u64 = env::var(subaccount_var)
-        .map_err(|_| anyhow::anyhow!("missing env var {subaccount_var}"))?
-        .parse()
-        .map_err(|e| anyhow::anyhow!("{subaccount_var} is not a u64: {e}"))?;
+    let session = FlattenSession::from_env(environment)?;
 
-    let credentials = DeriveCredentials::new(wallet_address.clone(), &session_private_key)
-        .map_err(|e| anyhow::anyhow!("failed to build credentials: {e}"))?;
+    cancel_all_orders(&session.client, session.subaccount_id).await?;
+    verify_no_open_orders(&session.client, session.subaccount_id).await?;
 
-    let base_url = match environment {
-        DeriveEnvironment::Mainnet => REST_URL_MAINNET,
-        DeriveEnvironment::Testnet => REST_URL_TESTNET,
-    };
-
-    let client = DeriveHttpClient::with_credentials(base_url, credentials, None, None, None)
-        .map_err(|e| anyhow::anyhow!("failed to build http client: {e}"))?;
-
-    let signer: PrivateKeySigner = session_private_key
-        .parse()
-        .map_err(|e| anyhow::anyhow!("failed to parse session private key: {e}"))?;
-    let owner_addr = parse_address(&wallet_address, "wallet_address")?;
-    let signer_addr = signer.address();
-    let module_addr = parse_address(
-        trade_module_address_for(environment),
-        "trade_module_address",
-    )?;
-    let domain_separator = parse_b256(domain_separator_for(environment), "domain_separator")?;
-    let action_typehash_bytes = parse_b256(ACTION_TYPEHASH, "ACTION_TYPEHASH")?;
-    let nonce_manager = NonceManager;
-
-    cancel_all_orders(&client, subaccount_id).await?;
-    verify_no_open_orders(&client, subaccount_id).await?;
-
-    let positions = fetch_non_zero_positions(&client, subaccount_id).await?;
+    let positions = fetch_non_zero_positions(&session.client, session.subaccount_id).await?;
     if positions.is_empty() {
-        log::info!("Flatten complete: no non-zero positions on subaccount {subaccount_id}");
+        log::info!(
+            "Flatten complete: no non-zero positions on subaccount {}",
+            session.subaccount_id
+        );
         return Ok(());
     }
 
     log::info!("Closing {} position(s)", positions.len());
 
     for position in &positions {
-        close_position(
-            &client,
-            subaccount_id,
-            position,
-            owner_addr,
-            signer_addr,
-            module_addr,
-            domain_separator,
-            action_typehash_bytes,
-            &nonce_manager,
-            &signer,
-            &wallet_address,
-        )
-        .await?;
+        session.close_position(position).await?;
     }
 
     tokio::time::sleep(POST_CLOSE_DELAY).await;
-    verify_flat(&client, subaccount_id).await
+    verify_flat(&session.client, session.subaccount_id).await
 }
 
 async fn cancel_all_orders(client: &DeriveHttpClient, subaccount_id: u64) -> anyhow::Result<()> {
@@ -210,130 +354,6 @@ async fn fetch_non_zero_positions(
 // into a different quote rather than close a derivative exposure.
 fn is_flattenable_position(position: &DerivePosition) -> bool {
     !position.amount.is_zero() && position.instrument_type != DeriveInstrumentType::Erc20
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn close_position(
-    client: &DeriveHttpClient,
-    subaccount_id: u64,
-    position: &DerivePosition,
-    owner: Address,
-    signer_address: Address,
-    module_address: Address,
-    domain_separator: alloy::primitives::B256,
-    action_typehash_bytes: alloy::primitives::B256,
-    nonce_manager: &NonceManager,
-    signer: &PrivateKeySigner,
-    wallet_address: &str,
-) -> anyhow::Result<()> {
-    let instrument_name = position.instrument_name.as_str();
-    let is_long = position.amount.is_sign_positive();
-    let close_qty = position.amount.abs();
-
-    let ticker = client
-        .get_ticker(instrument_name)
-        .await
-        .map_err(|e| anyhow::anyhow!("get_ticker for {instrument_name} failed: {e}"))?;
-    let instrument = client
-        .get_instrument(instrument_name)
-        .await
-        .map_err(|e| anyhow::anyhow!("get_instrument for {instrument_name} failed: {e}"))?;
-
-    let close_side = if is_long {
-        DeriveOrderSide::Sell
-    } else {
-        DeriveOrderSide::Buy
-    };
-
-    let limit_price =
-        close_limit_price(&ticker, close_side, instrument.tick_size).ok_or_else(|| {
-            anyhow::anyhow!(
-                "ticker for {instrument_name} has no top-of-book on the {} side",
-                if is_long { "bid" } else { "ask" },
-            )
-        })?;
-
-    let asset_address =
-        parse_address(instrument.base_asset_address.as_str(), "base_asset_address")?;
-
-    let sub_id = U256::from_str_radix(instrument.base_asset_sub_id.as_str(), 10).map_err(|e| {
-        anyhow::anyhow!(
-            "base_asset_sub_id `{}` is not a U256: {e}",
-            instrument.base_asset_sub_id,
-        )
-    })?;
-
-    let max_fee = Decimal::from_str(MAX_FEE_PER_CONTRACT).expect("constant decimal");
-
-    let trade = TradeModuleData {
-        asset_address,
-        sub_id,
-        limit_price,
-        amount: close_qty,
-        max_fee,
-        recipient_id: subaccount_id,
-        is_bid: matches!(close_side, DeriveOrderSide::Buy),
-    };
-
-    let nonce = nonce_manager
-        .next_nonce(wallet_address, subaccount_id)
-        .map_err(|e| anyhow::anyhow!("nonce allocation failed: {e}"))?;
-    let now_secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|e| anyhow::anyhow!("system clock before UNIX epoch: {e}"))?
-        .as_secs() as i64;
-    let expiry = now_secs + SIGNATURE_EXPIRY_SECS;
-
-    let ctx = ActionContext {
-        subaccount_id,
-        nonce,
-        module_address,
-        signature_expiry_sec: expiry,
-        owner,
-        signer: signer_address,
-    };
-
-    let mut action = SignedAction::new(ctx, &trade, domain_separator, action_typehash_bytes);
-    action
-        .sign(signer)
-        .map_err(|e| anyhow::anyhow!("failed to sign close action for {instrument_name}: {e}"))?;
-
-    let payload = DeriveOrderParams {
-        envelope: DeriveSignedEnvelope::from_signed_action(&action),
-        instrument_name: instrument_name.into(),
-        direction: close_side,
-        order_type: DeriveOrderType::Limit,
-        time_in_force: DeriveTimeInForce::Ioc,
-        limit_price,
-        amount: close_qty,
-        max_fee,
-        label: format!("flatten-{nonce}"),
-        referral_code: DERIVE_NAUTILUS_REFERRAL_CODE.to_string(),
-        reduce_only: Some(true),
-        mmp: None,
-        trigger_price: None,
-        trigger_price_type: None,
-        trigger_type: None,
-    };
-
-    log::info!(
-        "{instrument_name}: closing {close_qty} {} @ IOC limit {limit_price} (reduce_only)",
-        if matches!(close_side, DeriveOrderSide::Buy) {
-            "BUY"
-        } else {
-            "SELL"
-        },
-    );
-
-    let response = client
-        .submit_order(&payload)
-        .await
-        .map_err(|e| anyhow::anyhow!("close {instrument_name} rejected by venue: {e}"))?;
-    log::debug!(
-        "Close response for {instrument_name}: {}",
-        response.order_id
-    );
-    Ok(())
 }
 
 // Computes the worst-acceptable close limit rounded to the instrument's
@@ -394,16 +414,6 @@ fn round_up_to_tick(value: Decimal, tick: Decimal) -> Decimal {
     }
 
     (value / tick).ceil() * tick
-}
-
-fn parse_address(s: &str, field: &str) -> anyhow::Result<Address> {
-    s.parse()
-        .map_err(|e| anyhow::anyhow!("failed to parse {field} `{s}`: {e}"))
-}
-
-fn parse_b256(s: &str, field: &str) -> anyhow::Result<alloy::primitives::B256> {
-    s.parse()
-        .map_err(|e| anyhow::anyhow!("failed to parse {field} `{s}`: {e}"))
 }
 
 async fn verify_flat(client: &DeriveHttpClient, subaccount_id: u64) -> anyhow::Result<()> {

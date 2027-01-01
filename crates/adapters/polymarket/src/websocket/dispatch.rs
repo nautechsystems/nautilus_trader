@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -603,9 +603,12 @@ impl WsDispatchState {
     }
 }
 
-#[expect(
-    clippy::large_enum_variant,
-    reason = "Copy enum stored in small in-flight command map"
+#[cfg_attr(
+    feature = "high-precision",
+    expect(
+        clippy::large_enum_variant,
+        reason = "Copy enum stored in small in-flight command map"
+    )
 )]
 #[derive(Clone, Copy, Debug)]
 enum PendingCommand {

@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -14,8 +14,512 @@
 // -------------------------------------------------------------------------------------------------
 
 use indexmap::IndexMap;
+use nautilus_core::datetime::NANOSECONDS_IN_DAY;
+use nautilus_model::{
+    data::greeks::GreeksData,
+    instruments::{
+        FixedTickScheme, TickScheme, TieredTickScheme,
+        stubs::{equity_aapl, option_contract_appl, option_spread},
+        tick_scheme::register_tick_scheme,
+    },
+};
 
 use super::*;
+
+#[rstest]
+#[case::tiered_negative(Some("TEST_SPREAD_ENGINE_NEGATIVE"), ("10.00", "10.10"), Some(("-10.25", "-9.90")))]
+#[case::tiered_positive(Some("TEST_SPREAD_ENGINE_POSITIVE"), ("30.00", "30.10"), Some(("9.90", "10.25")))]
+#[case::fixed(None, ("10.00", "10.10"), Some(("-10.25", "-9.75")))]
+#[case::unregistered(Some("TEST_SPREAD_ENGINE_UNKNOWN"), ("10.00", "10.10"), Some(("-10.25", "-9.75")))]
+#[case::unroundable(Some("TEST_SPREAD_ENGINE_BOUNDED"), ("40.00", "40.10"), None)]
+fn test_engine_spread_tick_grid(
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+    client_id: ClientId,
+    venue: Venue,
+    #[case] scheme_name: Option<&str>,
+    #[case] leg_a_prices: (&str, &str),
+    #[case] expected: Option<(&str, &str)>,
+) {
+    let engine = create_snapshot_test_engine(Rc::clone(&clock), Rc::clone(&cache));
+    let mut engine = engine.borrow_mut();
+    let recorder = Rc::new(RefCell::new(Vec::new()));
+    register_mock_client(
+        clock,
+        Rc::clone(&cache),
+        client_id,
+        venue,
+        None,
+        &recorder,
+        &mut engine,
+    );
+
+    let mut spread = generic_futures_spread();
+    spread.price_increment = Price::from("0.25");
+
+    if let Some(name) = scheme_name {
+        if name != "TEST_SPREAD_ENGINE_UNKNOWN" {
+            let scheme =
+                TieredTickScheme::new(&[(0.05, 10.0, 0.05), (10.0, 15.0, 0.25)], 2, 1_000).unwrap();
+            register_tick_scheme(name, TickScheme::Tiered(scheme)).unwrap();
+        }
+        spread.tick_scheme = Some(Ustr::from(name));
+    }
+    let spread_id = spread.id();
+    engine.process(&InstrumentAny::FuturesSpread(spread) as &dyn Any);
+    let (leg_a, leg_b) = generic_futures_spread_legs();
+    let (handler, saver) = get_typed_message_saving_handler::<QuoteTick>(None);
+    msgbus::subscribe_quotes(
+        switchboard::get_quotes_topic(spread_id).into(),
+        handler,
+        None,
+    );
+    engine.execute(DataCommand::Subscribe(SubscribeCommand::Quotes(
+        SubscribeQuotes::new(
+            spread_id,
+            Some(client_id),
+            Some(venue),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            Some(spread_quote_zero_interval_params()),
+        ),
+    )));
+
+    for (id, bid, ask, bid_size, ask_size, ts) in [
+        (leg_a, leg_a_prices.0, leg_a_prices.1, 5, 6, 1),
+        (leg_b, "20.00", "20.10", 7, 8, 2),
+    ] {
+        engine.process_data(Data::Quote(QuoteTick::new(
+            id,
+            Price::from(bid),
+            Price::from(ask),
+            Quantity::from(bid_size),
+            Quantity::from(ask_size),
+            UnixNanos::from(ts),
+            UnixNanos::from(ts),
+        )));
+    }
+    let expected = expected.map(|(bid, ask)| {
+        QuoteTick::new(
+            spread_id,
+            Price::from(bid),
+            Price::from(ask),
+            Quantity::from(5),
+            Quantity::from(6),
+            UnixNanos::from(2),
+            UnixNanos::from(2),
+        )
+    });
+    assert_eq!(
+        saver.get_messages(),
+        expected.into_iter().collect::<Vec<_>>()
+    );
+    assert_eq!(cache.borrow().quote(&spread_id).copied(), expected);
+}
+
+// Ticks of 0.05 from 0.05 to 10.00, then of 0.25
+const TIERED_GRID: &str = "TEST_SPREAD_ENGINE_GRID_TIERED";
+const SIGNED_GRID: &str = "TEST_SPREAD_ENGINE_GRID_SIGNED";
+
+fn register_grid_schemes() {
+    let tiered =
+        TieredTickScheme::new(&[(0.05, 10.0, 0.05), (10.0, 15.0, 0.25)], 2, 1_000).unwrap();
+    let signed =
+        TieredTickScheme::from_ticks(vec![Price::from("-0.25"), Price::from("0.50")], 2).unwrap();
+
+    // Cases share the process-wide registry, so a repeat registration is expected
+    let _ = register_tick_scheme(TIERED_GRID, TickScheme::Tiered(tiered));
+    let _ = register_tick_scheme(SIGNED_GRID, TickScheme::Tiered(signed));
+}
+
+struct SpreadGrid {
+    increment: &'static str,
+    scheme: Option<&'static str>,
+    min_price: Option<&'static str>,
+    max_price: Option<&'static str>,
+}
+
+impl SpreadGrid {
+    fn instrument(&self) -> InstrumentAny {
+        let mut spread = generic_futures_spread();
+        spread.price_increment = Price::from(self.increment);
+        spread.price_precision = spread.price_increment.precision;
+        spread.tick_scheme = self.scheme.map(Ustr::from);
+        spread.min_price = self.min_price.map(Price::from);
+        spread.max_price = self.max_price.map(Price::from);
+        InstrumentAny::FuturesSpread(spread)
+    }
+}
+
+const fn grid(increment: &'static str) -> SpreadGrid {
+    SpreadGrid {
+        increment,
+        scheme: None,
+        min_price: None,
+        max_price: None,
+    }
+}
+
+const fn scheme_grid(increment: &'static str, scheme: &'static str) -> SpreadGrid {
+    SpreadGrid {
+        increment,
+        scheme: Some(scheme),
+        min_price: None,
+        max_price: None,
+    }
+}
+
+fn sparse_grid(name: &'static str, scheme: TickScheme) -> SpreadGrid {
+    register_tick_scheme(name, scheme).unwrap();
+    scheme_grid("1", name)
+}
+
+const fn bounded_grid(
+    increment: &'static str,
+    scheme: Option<&'static str>,
+    min_price: Option<&'static str>,
+    max_price: Option<&'static str>,
+) -> SpreadGrid {
+    SpreadGrid {
+        increment,
+        scheme,
+        min_price,
+        max_price,
+    }
+}
+
+fn subscribe_grid_spread(
+    engine: &mut DataEngine,
+    client_id: ClientId,
+    venue: Venue,
+    instrument: &InstrumentAny,
+) -> impl Fn() -> Vec<(Price, Price)> + use<> {
+    let spread_id = instrument.id();
+    engine.process(instrument as &dyn Any);
+    let (handler, saver) = get_typed_message_saving_handler::<QuoteTick>(None);
+    msgbus::subscribe_quotes(
+        switchboard::get_quotes_topic(spread_id).into(),
+        handler,
+        None,
+    );
+    engine.execute(DataCommand::Subscribe(SubscribeCommand::Quotes(
+        SubscribeQuotes::new(
+            spread_id,
+            Some(client_id),
+            Some(venue),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            Some(spread_quote_zero_interval_params()),
+        ),
+    )));
+
+    move || {
+        saver
+            .get_messages()
+            .iter()
+            .map(|quote| (quote.bid_price, quote.ask_price))
+            .collect()
+    }
+}
+
+fn process_leg(engine: &mut DataEngine, id: InstrumentId, bid: &str, ask: &str, ts: u64) {
+    engine.process_data(Data::Quote(QuoteTick::new(
+        id,
+        Price::from(bid),
+        Price::from(ask),
+        Quantity::from(5),
+        Quantity::from(5),
+        UnixNanos::from(ts),
+        UnixNanos::from(ts),
+    )));
+}
+
+fn prices(expected: Option<(&str, &str)>) -> Vec<(Price, Price)> {
+    expected
+        .map(|(bid, ask)| (Price::from(bid), Price::from(ask)))
+        .into_iter()
+        .collect()
+}
+
+// The spread is leg A minus leg B, so its bid is A's bid less B's ask
+#[rstest]
+#[case::across_zero_from_above(scheme_grid("0.25", TIERED_GRID), [("20.01", "20.02"), ("20.00", "20.00")], Some(("-0.05", "0.05")))]
+#[case::across_zero_from_below(scheme_grid("0.25", TIERED_GRID), [("19.98", "19.99"), ("20.00", "20.00")], Some(("-0.05", "0.05")))]
+#[case::own_negative_ticks(scheme_grid("0.25", SIGNED_GRID), [("19.80", "19.90"), ("20.00", "20.00")], Some(("-0.25", "0.50")))]
+#[case::below_own_negative_ticks(scheme_grid("0.25", SIGNED_GRID), [("19.70", "19.90"), ("20.00", "20.00")], None)]
+#[case::unrepresentable_bid_tick(scheme_grid("1", "TOPIX100"), [("1020.7", "1020.8"), ("20.0", "20.0")], Some(("1000", "1001")))]
+#[case::unrepresentable_ask_tick(scheme_grid("1", "TOPIX100"), [("1020.2", "1020.3"), ("20.0", "20.0")], Some(("1000", "1001")))]
+#[case::unrepresentable_negative_tick(scheme_grid("1", "TOPIX100"), [("20.0", "20.0"), ("1020.2", "1020.7")], Some(("-1001", "-1000")))]
+#[case::unrepresentable_across_zero(scheme_grid("1", "TOPIX100"), [("20.7", "20.8"), ("20.0", "20.0")], Some(("-1", "1")))]
+#[case::sparse_fixed(
+    sparse_grid(
+        "TEST_SPREAD_SPARSE_FIXED",
+        TickScheme::Fixed(FixedTickScheme::new(Price::from("0.100001")).unwrap()),
+    ),
+    [("2", "3"), ("2", "2")],
+    Some(("0", "100001"))
+)]
+#[case::sparse_tiered(
+    sparse_grid(
+        "TEST_SPREAD_SPARSE_TIERED",
+        TickScheme::Tiered(TieredTickScheme::new(
+            &[(1.0, 2.0, 0.5), (2.5, 100_002.0, 1.0), (100_002.0, 100_004.0, 1.0)],
+            1,
+            100_000,
+        ).unwrap()),
+    ),
+    [("100002.5", "100004.0"), ("2", "2")],
+    Some(("1", "100002"))
+)]
+#[case::significant_figures(scheme_grid("0.001", "SIGNIFICANT_FIGURES_5"), [("143.451", "143.459"), ("20.000", "20.000")], Some(("123.450", "123.460")))]
+#[case::betfair(scheme_grid("0.01", "BETFAIR"), [("22.01", "22.01"), ("20.00", "20.00")], Some(("2.00", "2.02")))]
+#[case::finer_fixed_scheme(scheme_grid("0.01", "FIXED_PRECISION_3"), [("19.80", "19.90"), ("20.00", "20.00")], Some(("-0.20", "-0.10")))]
+#[case::above_max_price(bounded_grid("0.25", Some(TIERED_GRID), None, Some("10.10")), [("30.00", "30.10"), ("20.00", "20.10")], None)]
+#[case::at_max_price(bounded_grid("0.25", Some(TIERED_GRID), None, Some("10.25")), [("30.00", "30.10"), ("20.00", "20.10")], Some(("9.90", "10.25")))]
+#[case::below_min_price(bounded_grid("0.25", Some(TIERED_GRID), Some("10.00"), None), [("30.00", "30.10"), ("20.00", "20.10")], None)]
+#[case::at_min_price(bounded_grid("0.25", Some(TIERED_GRID), Some("9.90"), None), [("30.00", "30.10"), ("20.00", "20.10")], Some(("9.90", "10.25")))]
+#[case::increment_above_max_price(bounded_grid("0.25", None, None, Some("-9.80")), [("10.00", "10.10"), ("20.00", "20.10")], None)]
+#[case::increment_below_min_price(bounded_grid("0.25", None, Some("-10.20"), None), [("10.00", "10.10"), ("20.00", "20.10")], None)]
+fn test_engine_spread_grid_edges(
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+    client_id: ClientId,
+    venue: Venue,
+    #[case] grid: SpreadGrid,
+    #[case] leg_prices: [(&str, &str); 2],
+    #[case] expected: Option<(&str, &str)>,
+) {
+    register_grid_schemes();
+    let engine = create_snapshot_test_engine(Rc::clone(&clock), Rc::clone(&cache));
+    let mut engine = engine.borrow_mut();
+    let recorder = Rc::new(RefCell::new(Vec::new()));
+    register_mock_client(clock, cache, client_id, venue, None, &recorder, &mut engine);
+    let published = subscribe_grid_spread(&mut engine, client_id, venue, &grid.instrument());
+    let (leg_a, leg_b) = generic_futures_spread_legs();
+
+    for (id, (bid, ask), ts) in [(leg_a, leg_prices[0], 1), (leg_b, leg_prices[1], 2)] {
+        process_leg(&mut engine, id, bid, ask, ts);
+    }
+
+    assert_eq!(published(), prices(expected));
+}
+
+#[cfg(feature = "defi")]
+#[rstest]
+fn test_engine_spread_suppresses_unsupported_grid_until_replaced(
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+    client_id: ClientId,
+    venue: Venue,
+    #[values(true, false)] initially_unsupported: bool,
+) {
+    let engine = create_snapshot_test_engine(Rc::clone(&clock), Rc::clone(&cache));
+    let mut engine = engine.borrow_mut();
+    let recorder = Rc::new(RefCell::new(Vec::new()));
+    register_mock_client(clock, cache, client_id, venue, None, &recorder, &mut engine);
+    let mut spread = generic_futures_spread();
+    spread.price_precision = 18;
+    spread.price_increment = Price::from_raw(1, 18);
+    spread.max_price = Some(Price::from("3"));
+    let unsupported = InstrumentAny::FuturesSpread(spread);
+    let supported = grid("1").instrument();
+    let initial = if initially_unsupported {
+        &unsupported
+    } else {
+        &supported
+    };
+    let published = subscribe_grid_spread(&mut engine, client_id, venue, initial);
+    let (leg_a, leg_b) = generic_futures_spread_legs();
+    process_leg(&mut engine, leg_a, "5", "5", 1);
+    process_leg(&mut engine, leg_b, "2", "2", 2);
+
+    if !initially_unsupported {
+        engine.process(&unsupported as &dyn Any);
+    }
+    process_leg(&mut engine, leg_a, "6", "6", 3);
+
+    engine.process(&grid("0.05").instrument() as &dyn Any);
+    process_leg(&mut engine, leg_a, "7.02", "7.02", 4);
+
+    let mut expected = Vec::new();
+    if !initially_unsupported {
+        expected.push((Price::from("3"), Price::from("3")));
+    }
+    expected.push((Price::from("5.00"), Price::from("5.05")));
+    assert_eq!(published(), expected);
+}
+
+#[rstest]
+#[case::increment(grid("0.05"), grid("0.02"), [Some(("1.00", "1.05")), Some(("1.02", "1.02"))])]
+#[case::scheme(grid("0.05"), scheme_grid("0.05", "CRYPTO_0_01"), [Some(("1.00", "1.05")), Some(("1.02", "1.02"))])]
+#[case::precision(grid("0.05"), grid("0.1"), [Some(("1.00", "1.05")), Some(("1.0", "1.1"))])]
+#[case::added_max_price(grid("0.05"), bounded_grid("0.05", None, None, Some("1.04")), [Some(("1.00", "1.05")), None])]
+#[case::removed_max_price(bounded_grid("0.05", None, None, Some("1.04")), grid("0.05"), [None, Some(("1.00", "1.05"))])]
+fn test_engine_spread_follows_instrument_update(
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+    client_id: ClientId,
+    venue: Venue,
+    #[case] before: SpreadGrid,
+    #[case] after: SpreadGrid,
+    #[case] expected: [Option<(&str, &str)>; 2],
+) {
+    let engine = create_snapshot_test_engine(Rc::clone(&clock), Rc::clone(&cache));
+    let mut engine = engine.borrow_mut();
+    let recorder = Rc::new(RefCell::new(Vec::new()));
+    register_mock_client(clock, cache, client_id, venue, None, &recorder, &mut engine);
+    let published = subscribe_grid_spread(&mut engine, client_id, venue, &before.instrument());
+    let (leg_a, leg_b) = generic_futures_spread_legs();
+    process_leg(&mut engine, leg_a, "21.02", "21.02", 1);
+    process_leg(&mut engine, leg_b, "20.00", "20.00", 2);
+
+    engine.process(&after.instrument() as &dyn Any);
+    // Only leg A quotes again, so the spread needs the leg B quote from before the update
+    process_leg(&mut engine, leg_a, "21.02", "21.02", 3);
+
+    assert_eq!(published(), expected.map(prices).concat());
+}
+
+#[rstest]
+#[case::vega((Some(0.15), Some(0.12)), false, ("10.20", "11.20"), ("-1.03", "-0.97"), None)]
+#[case::disabled((Some(0.15), Some(0.12)), true, ("10.20", "11.20"), ("-1.20", "-0.80"), None)]
+#[case::missing((None, None), false, ("10.20", "11.20"), ("-1.20", "-0.80"), None)]
+#[case::invalid((Some(f64::NAN), Some(f64::NAN)), false, ("10.20", "11.20"), ("-1.20", "-0.80"), None)]
+#[case::zero_net_vega((Some(0.15), Some(0.15)), false, ("12.00", "13.00"), ("-1.00", "-0.99"), None)]
+#[case::zero_net_vega_disabled((Some(0.15), Some(0.15)), true, ("12.00", "13.00"), ("-3.00", "1.00"), None)]
+// Without cached Greeks for every leg, each leg takes calculated vega
+#[case::calculated((None, None), false, ("10.20", "11.20"), ("-1.01", "-0.99"), Some("150.00"))]
+#[case::call_cached((Some(0.15), None), false, ("10.20", "11.20"), ("-1.01", "-0.99"), Some("150.00"))]
+#[case::put_cached((None, Some(0.15)), false, ("10.20", "11.20"), ("-1.01", "-0.99"), Some("150.00"))]
+fn test_engine_spread_cached_vega(
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+    #[case] vegas: (Option<f64>, Option<f64>),
+    #[case] disable: bool,
+    #[case] leg_asks: (&str, &str),
+    #[case] expected: (&str, &str),
+    #[case] underlying_price: Option<&str>,
+) {
+    let venue = Venue::from("GLBX");
+    let client_id = client_id();
+    let engine = create_snapshot_test_engine(Rc::clone(&clock), Rc::clone(&cache));
+    let mut engine = engine.borrow_mut();
+    let recorder = Rc::new(RefCell::new(Vec::new()));
+    register_mock_client(
+        clock,
+        Rc::clone(&cache),
+        client_id,
+        venue,
+        None,
+        &recorder,
+        &mut engine,
+    );
+
+    let mut call = option_contract_appl();
+    call.id = InstrumentId::from("AAPL211217C00150000.GLBX");
+    call.activation_ns = UnixNanos::default();
+    call.expiration_ns = UnixNanos::from(30 * NANOSECONDS_IN_DAY);
+    call.strike_price = Price::from("150.00");
+    let mut put = call.clone();
+    put.id = InstrumentId::from("AAPL211217P00150000.GLBX");
+    put.raw_symbol = put.id.symbol;
+    put.option_kind = OptionKind::Put;
+    let expiration = call.expiration_ns;
+    let call_id = call.id();
+    let put_id = put.id();
+    for (option, vega) in [(call, vegas.0), (put, vegas.1)] {
+        let is_call = option.option_kind == OptionKind::Call;
+        let delta = if is_call { 0.5 } else { -0.5 };
+        let mut greeks = GreeksData::from_delta(option.id(), delta, 1.0, UnixNanos::default());
+        greeks.is_call = is_call;
+        greeks.price = 10.5;
+        greeks.underlying_price = 150.0;
+        greeks.strike = option.strike_price.as_f64();
+        greeks.vol = 0.2;
+        greeks.expiry_in_years = 1.0;
+        engine.process(&InstrumentAny::OptionContract(option) as &dyn Any);
+
+        if let Some(vega) = vega {
+            greeks.greeks.vega = vega;
+            cache.borrow_mut().add_greeks(greeks).unwrap();
+        }
+    }
+    let mut spread = option_spread();
+    spread.id = InstrumentId::from("(1)AAPL211217C00150000___((1))AAPL211217P00150000.GLBX");
+    spread.raw_symbol = spread.id.symbol;
+    spread.activation_ns = UnixNanos::default();
+    spread.expiration_ns = expiration;
+    spread.underlying = Ustr::from("AAPL");
+    spread.asset_class = AssetClass::Equity;
+    let spread_id = spread.id();
+    engine.process(&InstrumentAny::OptionSpread(spread) as &dyn Any);
+    let (handler, saver) = get_typed_message_saving_handler::<QuoteTick>(None);
+    msgbus::subscribe_quotes(
+        switchboard::get_quotes_topic(spread_id).into(),
+        handler,
+        None,
+    );
+    let mut params = IndexMap::clone(&spread_quote_zero_interval_params());
+    if disable {
+        params.insert("disable_vega_pricing".to_string(), json!(true));
+    }
+    let params = Params::new(params);
+    engine.execute(DataCommand::Subscribe(SubscribeCommand::Quotes(
+        SubscribeQuotes::new(
+            spread_id,
+            Some(client_id),
+            Some(venue),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            Some(params),
+        ),
+    )));
+
+    if let Some(price) = underlying_price {
+        let mut underlying = equity_aapl();
+        underlying.id = InstrumentId::from("AAPL.GLBX");
+        let underlying_id = underlying.id;
+        engine.process(&InstrumentAny::Equity(underlying) as &dyn Any);
+        engine.process_data(Data::Quote(QuoteTick::new(
+            underlying_id,
+            Price::from(price),
+            Price::from(price),
+            Quantity::from(1),
+            Quantity::from(1),
+            UnixNanos::default(),
+            UnixNanos::default(),
+        )));
+    }
+
+    for (id, bid, ask, bid_size, ask_size, ts) in [
+        (call_id, "10.00", leg_asks.0, 5, 6, 1),
+        (put_id, "11.00", leg_asks.1, 7, 8, 2),
+    ] {
+        engine.process_data(Data::Quote(QuoteTick::new(
+            id,
+            Price::from(bid),
+            Price::from(ask),
+            Quantity::from(bid_size),
+            Quantity::from(ask_size),
+            UnixNanos::from(ts),
+            UnixNanos::from(ts),
+        )));
+    }
+    let quote = QuoteTick::new(
+        spread_id,
+        Price::from(expected.0),
+        Price::from(expected.1),
+        Quantity::from(5),
+        Quantity::from(6),
+        UnixNanos::from(2),
+        UnixNanos::from(2),
+    );
+    assert_eq!(saver.get_messages(), vec![quote]);
+    assert_eq!(cache.borrow().quote(&spread_id), Some(&quote));
+}
 
 #[rstest]
 fn test_subscribe_spread_quotes_default_interval_publishes_on_timer(

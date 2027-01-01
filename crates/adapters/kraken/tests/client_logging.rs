@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -125,6 +125,58 @@ async fn test_spot_connection_logging(#[case] backend: TransportBackend) {
                 && message.contains(&server.origin)
                 && message.contains("Connecting"))
     );
+}
+
+// Kraken's rate limit refusal names no request, so the log is the only trace of a lost subscribe.
+#[tokio::test]
+async fn test_unnamed_refusals_log_a_warning() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let _capture = capture_logs().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+        for refusal in [
+            r#"{"error":"Rate limit exceeded","method":"","success":false}"#,
+            r#"{"error":"Refused without a method","success":false}"#,
+        ] {
+            socket.send(Message::text(refusal)).await.unwrap();
+        }
+
+        while socket.next().await.is_some() {}
+    });
+
+    let mut client = KrakenSpotWebSocketClient::new(
+        KrakenDataClientConfig {
+            ws_public_url: Some(url),
+            ..Default::default()
+        },
+        CancellationToken::new(),
+        None,
+    )
+    .unwrap();
+
+    client.connect().await.unwrap();
+
+    let warned = tokio::time::timeout(Duration::from_secs(5), async {
+        for refusal in ["Rate limit exceeded", "Refused without a method"] {
+            while !messages()
+                .iter()
+                .any(|(level, message)| *level == log::Level::Warn && message.contains(refusal))
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    })
+    .await;
+
+    client.disconnect().await.unwrap();
+    server.abort();
+    assert!(warned.is_ok(), "logs: {:?}", messages());
 }
 
 #[tokio::test]

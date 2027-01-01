@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -44,6 +44,7 @@ impl KalshiDataClientConfig {
         transport_backend = None,
         book_snapshot_timeout_secs = None,
         instrument_ids = None,
+        base_url_http_read = None,
     ))]
     #[expect(
         clippy::too_many_arguments,
@@ -62,6 +63,7 @@ impl KalshiDataClientConfig {
         transport_backend: Option<TransportBackend>,
         book_snapshot_timeout_secs: Option<u64>,
         instrument_ids: Option<Vec<InstrumentId>>,
+        base_url_http_read: Option<String>,
     ) -> PyResult<Self> {
         let defaults = Self::default();
 
@@ -70,6 +72,7 @@ impl KalshiDataClientConfig {
             private_key: private_key.map(SecretString::from),
             environment: environment.unwrap_or(defaults.environment),
             base_url_http: base_url_http.map(SecretString::from),
+            base_url_http_read: base_url_http_read.map(SecretString::from),
             base_url_ws: base_url_ws.map(SecretString::from),
             proxy_url: proxy_url.map(SecretString::from),
             http_timeout_secs: http_timeout_secs.unwrap_or(defaults.http_timeout_secs),
@@ -111,7 +114,7 @@ impl KalshiDataClientConfig {
 impl KalshiExecutionClientConfig {
     /// Configuration for the Kalshi execution client.
     #[new]
-    #[pyo3(signature = (account_id = None, api_key_id = None, private_key = None, environment = None, base_url_http = None, base_url_ws = None, proxy_url = None, http_timeout_secs = None, ws_timeout_secs = None, exchange_index = None, transport_backend = None, subaccount = None, quota_tier_override = None))]
+    #[pyo3(signature = (account_id = None, api_key_id = None, private_key = None, environment = None, base_url_http = None, base_url_ws = None, proxy_url = None, http_timeout_secs = None, ws_timeout_secs = None, exchange_index = None, transport_backend = None, subaccount = None, quota_tier_override = None, base_url_http_read = None))]
     #[expect(
         clippy::too_many_arguments,
         reason = "thin projection of the Rust config fields"
@@ -130,6 +133,7 @@ impl KalshiExecutionClientConfig {
         transport_backend: Option<TransportBackend>,
         subaccount: Option<u32>,
         quota_tier_override: Option<&str>,
+        base_url_http_read: Option<String>,
     ) -> PyResult<Self> {
         let defaults = Self::default();
 
@@ -141,6 +145,7 @@ impl KalshiExecutionClientConfig {
             private_key: private_key.map(SecretString::from),
             environment: environment.unwrap_or(defaults.environment),
             base_url_http: base_url_http.map(SecretString::from),
+            base_url_http_read: base_url_http_read.map(SecretString::from),
             base_url_ws: base_url_ws.map(SecretString::from),
             proxy_url: proxy_url.map(SecretString::from),
             http_timeout_secs: http_timeout_secs.unwrap_or(defaults.http_timeout_secs),
@@ -240,6 +245,9 @@ mod tests {
                 .set_item("base_url_http", "http://secret-host/path")
                 .unwrap();
             kwargs
+                .set_item("base_url_http_read", "http://secret-read/path")
+                .unwrap();
+            kwargs
                 .set_item("base_url_ws", "ws://secret-ws/path")
                 .unwrap();
             kwargs
@@ -279,6 +287,7 @@ mod tests {
                     private_key: Some("python-distinct-private".into()),
                     environment: KalshiEnvironment::Demo,
                     base_url_http: Some("http://secret-host/path".into()),
+                    base_url_http_read: Some("http://secret-read/path".into()),
                     base_url_ws: Some("ws://secret-ws/path".into()),
                     proxy_url: Some("http://user:python-proxy@localhost:12000".into()),
                     http_timeout_secs: 17,
@@ -290,10 +299,23 @@ mod tests {
                 };
 
                 assert_eq!(actual, expected);
-                assert_eq!(
-                    default.extract::<KalshiDataClientConfig>().unwrap(),
-                    KalshiDataClientConfig::default()
-                );
+                let default = default.extract::<KalshiDataClientConfig>().unwrap();
+                assert_eq!(default, KalshiDataClientConfig::default());
+                assert!(default.base_url_http_read.is_none());
+
+                let positional = class
+                    .call1((
+                        py.None(),
+                        py.None(),
+                        py.None(),
+                        py.None(),
+                        "ws://localhost/positional",
+                    ))
+                    .unwrap()
+                    .extract::<KalshiDataClientConfig>()
+                    .unwrap();
+                assert_eq!(positional.ws_url(), "ws://localhost/positional");
+                assert!(positional.base_url_http_read.is_none());
             } else {
                 let actual = config.extract::<KalshiExecutionClientConfig>().unwrap();
 
@@ -303,6 +325,7 @@ mod tests {
                     private_key: Some("python-distinct-private".into()),
                     environment: KalshiEnvironment::Demo,
                     base_url_http: Some("http://secret-host/path".into()),
+                    base_url_http_read: Some("http://secret-read/path".into()),
                     base_url_ws: Some("ws://secret-ws/path".into()),
                     proxy_url: Some("http://user:python-proxy@localhost:12000".into()),
                     http_timeout_secs: 17,
@@ -314,10 +337,24 @@ mod tests {
                 };
 
                 assert_eq!(actual, expected);
-                assert_eq!(
-                    default.extract::<KalshiExecutionClientConfig>().unwrap(),
-                    KalshiExecutionClientConfig::default()
-                );
+                let default = default.extract::<KalshiExecutionClientConfig>().unwrap();
+                assert_eq!(default, KalshiExecutionClientConfig::default());
+                assert!(default.base_url_http_read.is_none());
+
+                let positional = class
+                    .call1((
+                        py.None(),
+                        py.None(),
+                        py.None(),
+                        py.None(),
+                        py.None(),
+                        "ws://localhost/positional",
+                    ))
+                    .unwrap()
+                    .extract::<KalshiExecutionClientConfig>()
+                    .unwrap();
+                assert_eq!(positional.ws_url(), "ws://localhost/positional");
+                assert!(positional.base_url_http_read.is_none());
             }
 
             assert_eq!(
@@ -385,12 +422,13 @@ mod tests {
                 config.repr().unwrap().to_string(),
                 config.str().unwrap().to_string(),
             ] {
-                assert_eq!(output.matches("<redacted>").count(), 5);
+                assert_eq!(output.matches("<redacted>").count(), 6);
 
                 for secret in [
                     "python-distinct-key",
                     "python-distinct-private",
                     "secret-host",
+                    "secret-read",
                     "secret-ws",
                     "python-proxy",
                 ] {
@@ -403,6 +441,7 @@ mod tests {
                 "private_key",
                 "proxy_url",
                 "base_url_http",
+                "base_url_http_read",
                 "base_url_ws",
             ] {
                 assert!(!config.hasattr(field).unwrap());
@@ -419,6 +458,19 @@ mod tests {
                     .contains("Kalshi requires the Sockudo WebSocket backend")
             );
             kwargs.set_item("transport_backend", backend).unwrap();
+
+            kwargs
+                .set_item("base_url_http_read", "bad-read-url")
+                .unwrap();
+            let error = class.call((), Some(&kwargs)).unwrap_err();
+            assert!(error.is_instance_of::<pyo3::exceptions::PyValueError>(py));
+            assert_eq!(
+                error.value(py).str().unwrap().to_string(),
+                "invalid base_url_http_read: expected an absolute transport URL"
+            );
+            kwargs
+                .set_item("base_url_http_read", "http://secret-read/path")
+                .unwrap();
 
             kwargs.set_item("unknown_field", true).unwrap();
             assert!(

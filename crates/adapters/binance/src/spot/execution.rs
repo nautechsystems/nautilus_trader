@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -91,7 +91,7 @@ use crate::{
             BINANCE_SPOT_SBE_WS_API_DEMO_URL, BINANCE_SPOT_SBE_WS_API_TESTNET_URL,
             BINANCE_SPOT_SBE_WS_API_URL, BINANCE_VENUE, BINANCE_WS_HEARTBEAT_SECS,
         },
-        credential::resolve_credentials,
+        credential::resolve_execution_credentials,
         dispatch::{
             DEDUP_CAPACITY, DeferredReplaceCancel, OrderIdentity, OrderListIdentity,
             PendingOperation, PendingRequest, WsDispatchState, ensure_accepted_emitted,
@@ -183,7 +183,7 @@ impl BinanceSpotExecutionClient {
     /// Returns an error if:
     /// - The configuration is invalid.
     /// - The configured product differs from [`BinanceProductType::Spot`].
-    /// - Credentials are missing.
+    /// - Credentials are missing or blank.
     /// - The HTTP client fails to initialize.
     pub fn new(
         core: ExecutionClientCore,
@@ -196,18 +196,7 @@ impl BinanceSpotExecutionClient {
             "BinanceSpotExecutionClient requires Spot product type, was {product_type:?}"
         );
 
-        let (api_key, api_secret) = resolve_credentials(
-            config
-                .api_key
-                .as_ref()
-                .map(|value| value.expose_secret().to_owned()),
-            config
-                .api_secret
-                .as_ref()
-                .map(|value| value.expose_secret().to_owned()),
-            config.environment,
-            config.product_type,
-        )?;
+        let (api_key, api_secret) = resolve_execution_credentials(&config)?;
 
         let clock = get_atomic_clock_realtime();
         let socket_factory = SocketControlFactory::new(core.client_id, Some(*BINANCE_VENUE));

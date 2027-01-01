@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -83,7 +83,7 @@ use crate::{
         },
         parse::{
             parse_account_state, parse_cfm_account_state, parse_cfm_margin_balances,
-            parse_cfm_position_status_report, parse_fill_report, parse_instrument,
+            parse_cfm_position_status_report, parse_fill_ids, parse_fill_report, parse_instrument,
             parse_order_status_report, parse_order_status_report_with_times,
         },
         query::{
@@ -99,6 +99,8 @@ use crate::{
 pub static COINBASE_REST_QUOTA: LazyLock<Quota> = LazyLock::new(|| {
     Quota::per_second(NonZeroU32::new(30).expect("non-zero")).expect("valid constant")
 });
+
+const FILL_DISCOVERY_PAGE_SIZE: NonZeroU32 = NonZeroU32::new(500).expect("non-zero");
 
 /// Returns the default retry configuration for the Coinbase HTTP client.
 #[must_use]
@@ -726,8 +728,16 @@ impl CoinbaseRawHttpClient {
 
     /// Fetches every fill matching the query, following cursor pagination.
     pub async fn fetch_all_fills(&self, query: &FillListQuery) -> Result<Vec<Fill>> {
+        self.fetch_all_fills_with_page_size(query, None).await
+    }
+
+    async fn fetch_all_fills_with_page_size(
+        &self,
+        query: &FillListQuery,
+        unbounded_page_size: Option<NonZeroU32>,
+    ) -> Result<Vec<Fill>> {
         let mut fills = Vec::new();
-        self.collect_fill_pages(query, None, false, &mut fills)
+        self.collect_fill_pages(query, None, unbounded_page_size, false, &mut fills)
             .await
             .map_err(Error::from)?;
         Ok(fills)
@@ -737,6 +747,7 @@ impl CoinbaseRawHttpClient {
         &self,
         query: &FillListQuery,
         product_type: Option<CoinbaseProductType>,
+        unbounded_page_size: Option<NonZeroU32>,
         require_complete: bool,
         collected: &mut Vec<Fill>,
     ) -> std::result::Result<(), FillPageError> {
@@ -749,7 +760,10 @@ impl CoinbaseRawHttpClient {
         let end = query
             .end
             .map(|ts| ts.display_with_offset(Offset::UTC).to_string());
-        let limit = query.limit.map(|limit| limit.to_string());
+        let limit = query
+            .limit
+            .or(unbounded_page_size.map(NonZeroU32::get))
+            .map(|limit| limit.to_string());
 
         // List Fills rejects combined selectors, so use `order_ids` and filter the product locally
         let selector = match order_id {
@@ -1409,7 +1423,9 @@ impl CoinbaseHttpClient {
             };
 
             match parse_order_status_report_with_times(order, &instrument, account_id, ts_init) {
-                Ok((_, ts_fill, _)) if fills_since.is_some_and(|start| ts_fill < start) => {}
+                Ok((report, ts_fill, _))
+                    if report.filled_qty.is_positive()
+                        && fills_since.is_some_and(|start| ts_fill < start) => {}
                 Ok((report, _, _)) => reports.push(report),
                 Err(e) => log::warn!("Failed to parse order {}: {e}", order.order_id),
             }
@@ -1530,19 +1546,34 @@ impl CoinbaseHttpClient {
             ..Default::default()
         };
 
-        let fills = self.inner.fetch_all_fills(&query).await?;
-        Ok(fills
-            .into_iter()
-            .map(|fill| {
-                let venue_order_id = VenueOrderId::new(fill.order_id);
+        let fills = self
+            .inner
+            .fetch_all_fills_with_page_size(&query, Some(FILL_DISCOVERY_PAGE_SIZE))
+            .await?;
+        let mut ids = Vec::with_capacity(fills.len());
 
-                let instrument_id = InstrumentId::new(
-                    Symbol::new(fill.product_id),
-                    *crate::common::consts::COINBASE_VENUE,
-                );
-                (venue_order_id, instrument_id, TradeId::new(fill.trade_id))
-            })
-            .collect())
+        for fill in &fills {
+            let (venue_order_id, trade_id) = match parse_fill_ids(fill) {
+                Ok(ids) => ids,
+                Err(e) => {
+                    log::warn!(
+                        "Fill {:?} of order {:?} cannot be recovered: {e}",
+                        fill.trade_id,
+                        fill.order_id,
+                    );
+                    continue;
+                }
+            };
+
+            let instrument_id = InstrumentId::new(
+                Symbol::new(fill.product_id),
+                *crate::common::consts::COINBASE_VENUE,
+            );
+
+            ids.push((venue_order_id, instrument_id, trade_id));
+        }
+
+        Ok(ids)
     }
 
     // Returns the cached instrument for a product ID, fetching it on miss.

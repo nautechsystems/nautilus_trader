@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -7421,7 +7421,11 @@ mod tests {
         .unwrap();
         let msg = &mut child["data"][0];
 
-        let filled_qty = if quote_quantity { "0.00500" } else { "0.12345" };
+        let (target, size, filled_qty) = if quote_quantity {
+            ("quote_ccy", "12.34500", "0.00500")
+        } else {
+            ("base_ccy", "0.12345", "0.12345")
+        };
 
         for (key, value) in [
             ("algoId", "7003"),
@@ -7429,22 +7433,8 @@ mod tests {
             ("ordId", "7004"),
             ("ordType", "market"),
             ("tdMode", "cash"),
-            (
-                "tgtCcy",
-                if quote_quantity {
-                    "quote_ccy"
-                } else {
-                    "base_ccy"
-                },
-            ),
-            (
-                "sz",
-                if quote_quantity {
-                    "12.34500"
-                } else {
-                    "0.12345"
-                },
-            ),
+            ("tgtCcy", target),
+            ("sz", size),
             ("accFillSz", filled_qty),
             ("fillSz", filled_qty),
             ("avgPx", "2469.00"),
@@ -7484,7 +7474,18 @@ mod tests {
             );
         }
 
-        let events: Vec<_> = std::iter::from_fn(|| event_rx.try_recv().ok()).collect();
+        let mut events: Vec<_> = std::iter::from_fn(|| event_rx.try_recv().ok()).collect();
+        let mut applied = order.clone();
+        let mut quote_flags = Vec::new();
+
+        for event in &events {
+            if let ExecutionEvent::Order(event) = event {
+                applied.apply(event.clone()).unwrap();
+                quote_flags.push(applied.is_quote_quantity());
+            }
+        }
+
+        let conversion = quote_quantity.then(|| events.remove(4));
 
         let [
             ExecutionEvent::Order(OrderEventAny::Submitted(submitted)),
@@ -7499,15 +7500,6 @@ mod tests {
                 "Expected submitted, accepted, amended, bound, filled, and optional status, was {events:?}"
             );
         };
-
-        let mut applied = order.clone();
-
-        for event in &events {
-            if let ExecutionEvent::Order(event) = event {
-                applied.apply(event.clone()).unwrap();
-                assert_eq!(applied.is_quote_quantity(), quote_quantity);
-            }
-        }
 
         assert_eq!(submitted.client_order_id, client_order_id);
         assert_eq!(accepted.client_order_id, client_order_id);
@@ -7528,8 +7520,22 @@ mod tests {
         assert_eq!(filled.venue_order_id, VenueOrderId::from("7004"));
         assert_eq!(filled.last_qty, Quantity::from(filled_qty));
         assert_eq!(filled.last_px, Price::from("2469.00"));
+        assert_eq!(applied.status(), OrderStatus::Filled);
+        assert_eq!(applied.quantity(), Quantity::from(filled_qty));
 
         if quote_quantity {
+            let Some(ExecutionEvent::Order(OrderEventAny::Updated(converted))) = conversion else {
+                panic!("Expected base quantity before fill, was {conversion:?}");
+            };
+
+            assert_eq!(converted.client_order_id, client_order_id);
+            assert_eq!(converted.venue_order_id, Some(VenueOrderId::from("7004")));
+            assert_eq!(converted.quantity, Quantity::from(filled_qty));
+            assert_eq!(converted.price, None);
+            assert_eq!(converted.trigger_price, Some(Price::from("2456.78")));
+            assert!(!converted.is_quote_quantity);
+            assert_eq!(quote_flags, [true, true, true, true, false, false]);
+
             let [ExecutionEvent::Report(CommonExecutionReport::Order(report))] = reports else {
                 panic!("Expected one terminal quote-sized status report, was {reports:?}");
             };
@@ -7540,8 +7546,8 @@ mod tests {
             assert_eq!(report.quantity, Quantity::from(filled_qty));
             assert_eq!(report.filled_qty, Quantity::from(filled_qty));
         } else {
+            assert_eq!(quote_flags, [false; 5]);
             assert!(reports.is_empty(), "{reports:?}");
-            assert_eq!(applied.status(), OrderStatus::Filled);
         }
 
         assert_eq!(

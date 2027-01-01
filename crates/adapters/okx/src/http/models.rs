@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -84,8 +84,8 @@ use crate::common::{
         OKXAccountLevel, OKXAdvanceOrderType, OKXAlgoOrderStatus, OKXAlgoOrderType,
         OKXApiKeyPermission, OKXExecType, OKXFeeType, OKXInstrumentType, OKXMarginMode,
         OKXOrderCategory, OKXOrderStatus, OKXOrderType, OKXPositionMode, OKXPositionSide, OKXSide,
-        OKXSpreadState, OKXSpreadType, OKXTargetCurrency, OKXTradeMode, OKXTriggerType,
-        OKXVipLevel,
+        OKXSpreadState, OKXSpreadTradeState, OKXSpreadType, OKXTargetCurrency, OKXTradeMode,
+        OKXTriggerType, OKXVipLevel,
     },
     parse::deserialize_string_to_u64,
 };
@@ -335,6 +335,9 @@ pub struct OKXSpreadTrade {
     pub fill_px: String,
     /// Last filled quantity.
     pub fill_sz: String,
+    /// Trade settlement state.
+    #[serde(default)]
+    pub state: OKXSpreadTradeState,
     /// Trade side.
     pub side: OKXSide,
     /// Execution type.
@@ -349,6 +352,37 @@ pub struct OKXSpreadTrade {
     /// Timestamp in milliseconds.
     #[serde(deserialize_with = "deserialize_string_to_u64")]
     pub ts: u64,
+    /// Executed legs with venue-reported fees. Legacy trade records omit this field.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_spread_trade_legs",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub legs: Option<Vec<OKXSpreadTradeLeg>>,
+}
+
+/// Represents the commission fields of a leg in a private OKX spread trade.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OKXSpreadTradeLeg {
+    /// Leg instrument ID.
+    #[serde(default)]
+    pub inst_id: Ustr,
+    /// Fee amount.
+    #[serde(default, deserialize_with = "deserialize_empty_string_as_none")]
+    pub fee: Option<String>,
+    /// Fee currency.
+    #[serde(default)]
+    pub fee_ccy: String,
+}
+
+fn deserialize_spread_trade_legs<'de, D>(
+    deserializer: D,
+) -> Result<Option<Vec<OKXSpreadTradeLeg>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Vec::deserialize(deserializer).map(Some)
 }
 
 /// Settlement configuration for an OKX event contract series.
@@ -1914,6 +1948,18 @@ mod tests {
 
     use super::*;
     use crate::common::enums::OKXChaseType;
+
+    #[rstest]
+    fn test_spread_trade_rejects_null_legs() {
+        let mut response: serde_json::Value =
+            serde_json::from_str(include_str!("../../test_data/http_get_spread_trades.json"))
+                .unwrap();
+        response["data"][0]["legs"] = serde_json::Value::Null;
+
+        let error =
+            serde_json::from_value::<OKXSpreadTrade>(response["data"][0].take()).unwrap_err();
+        assert!(error.to_string().contains("invalid type: null"));
+    }
 
     #[rstest]
     fn test_order_book_snapshot_without_sequence() {

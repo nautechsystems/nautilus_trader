@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -72,7 +72,8 @@ pub struct BinanceInstrumentProviderConfig {
     /// this flag applies to explicitly selected symbols and unexpected failures.
     #[builder(default = true)]
     pub log_warnings: bool,
-    /// Whether to query account-specific commission rates for every loaded symbol.
+    /// Whether Binance US bulk loads log a notice that instruments omit commission rates.
+    /// No product queries account rates during instrument loading.
     #[builder(default)]
     pub query_commission_rates: bool,
 }
@@ -213,12 +214,12 @@ pub struct BinanceDataClientConfig {
     /// Product type to subscribe to.
     #[builder(default = BinanceProductType::Spot)]
     pub product_type: BinanceProductType,
-    /// Environment (live, testnet, or demo).
+    /// Binance environment. Defaults to `Live` independently of the node environment.
     #[builder(default = BinanceEnvironment::Live)]
     pub environment: BinanceEnvironment,
-    /// API key (Ed25519).
+    /// API key. Set both credentials or omit both. Spot SBE streams require Ed25519.
     pub api_key: Option<SecretString>,
-    /// API secret (Ed25519 base64-encoded or PEM).
+    /// API secret. Spot SBE streams require an Ed25519 PKCS#8 private key.
     pub api_secret: Option<SecretString>,
     /// Optional base URL override for HTTP API.
     pub base_url_http: Option<String>,
@@ -243,7 +244,7 @@ pub struct BinanceDataClientConfig {
     /// USD-M market stream documentation. Supported for USD-M Futures clients only.
     #[builder(default)]
     pub use_usdm_raw_trades: bool,
-    /// Instrument loading and fee configuration.
+    /// Instrument selection, filters, and logging settings.
     #[builder(default)]
     pub instrument_provider: BinanceInstrumentProviderConfig,
     /// Interval (minutes) between full instrument refreshes.
@@ -276,7 +277,7 @@ pub struct BinanceDataClientConfig {
     /// Whether to route this Spot client to Binance US.
     #[builder(default)]
     pub us: bool,
-    /// WebSocket transport backend (defaults to `Tungstenite`).
+    /// WebSocket transport backend (defaults to `Sockudo`).
     #[builder(default)]
     pub transport_backend: TransportBackend,
 }
@@ -381,30 +382,32 @@ pub struct BinanceExecutionClientConfig {
     /// Product type to trade.
     #[builder(default = BinanceProductType::Spot)]
     pub product_type: BinanceProductType,
-    /// Environment (live, testnet, or demo).
+    /// Binance environment. Defaults to `Live` independently of the node environment.
     #[builder(default = BinanceEnvironment::Live)]
     pub environment: BinanceEnvironment,
     /// API key (uses an environment variable if not provided).
     pub api_key: Option<SecretString>,
-    /// API secret (Ed25519 for Global or HMAC for Binance US).
+    /// API secret. Global Spot requires Ed25519 for session logon.
+    /// The HTTP and USD-M order signers support Ed25519 and HMAC-SHA256.
     pub api_secret: Option<SecretString>,
     /// Optional base URL override for HTTP API.
     pub base_url_http: Option<String>,
-    /// Optional base URL override for WebSocket user data stream.
+    /// Optional WebSocket user stream override for Binance US and Futures.
     ///
     /// Live USD-M Futures stream overrides are normalized onto the `/private/ws` route.
     pub base_url_ws: Option<String>,
-    /// Optional base URL override for WebSocket trading API (Spot and USD-M Futures).
+    /// Optional WebSocket API override for Global Spot and regular USD-M orders.
+    /// Global Spot also uses this endpoint for private events even when `use_ws_trading` is false.
     pub base_url_ws_trading: Option<String>,
     /// Optional proxy URL for HTTP and WebSocket transports.
     pub proxy_url: Option<SecretString>,
-    /// Whether to use the WebSocket trading API for order operations (Spot and USD-M Futures).
+    /// Whether to use WebSocket order entry for Global Spot and regular USD-M orders.
     #[builder(default = true)]
     pub use_ws_trading: bool,
     /// Timeout in milliseconds for each Binance Spot WS trading setup response.
     #[builder(default = 10_000)]
     pub ws_trading_setup_timeout_ms: u64,
-    /// Instrument loading and fee configuration.
+    /// Instrument selection, filters, and logging settings.
     #[builder(default)]
     pub instrument_provider: BinanceInstrumentProviderConfig,
     /// Interval (minutes) between execution instrument cache refreshes.
@@ -431,11 +434,9 @@ pub struct BinanceExecutionClientConfig {
     /// Set to `Hedging` when the account uses dual-side position mode. When
     /// `None`, Binance Futures clients use `Netting`. Ignored for Spot clients.
     pub oms_type: Option<OmsType>,
-    /// Default taker fee rate for commission estimation.
+    /// Taker fee rate for exchange-generated USD-M fills (liquidation, ADL, settlement).
     ///
-    /// Used as a fallback when the venue omits commission fields in
-    /// exchange-generated fills (liquidation, ADL, settlement).
-    /// Standard Binance Futures taker fee is 0.0004 (0.04%).
+    /// Defaults to 0.0004 (0.04%). Applies only when both commission amount and asset are absent.
     #[builder(default = Decimal::new(4, 4))]
     pub default_taker_fee: Decimal,
     /// Receive window in milliseconds for signed HTTP requests.
@@ -466,12 +467,14 @@ pub struct BinanceExecutionClientConfig {
     /// and time-in-force combination.
     #[builder(default = false)]
     pub treat_expired_as_canceled: bool,
-    /// If true, drive fills from the lower-latency `TRADE_LITE` user data event
-    /// and dedup the matching fill portion of `ORDER_TRADE_UPDATE`. If false,
-    /// `TRADE_LITE` events are ignored and fills come from `ORDER_TRADE_UPDATE`.
+    /// Whether to use the lower-latency `TRADE_LITE` event for tracked USD-M Futures orders.
+    ///
+    /// When `true`, the USD-M client skips fills for tracked orders in `ORDER_TRADE_UPDATE`.
+    /// When `false` (default), Futures clients ignore `TRADE_LITE` and use `ORDER_TRADE_UPDATE`
+    /// for fills. COIN-M Futures clients reject `true`. Spot clients ignore this setting.
     #[builder(default = false)]
     pub use_trade_lite: bool,
-    /// WebSocket transport backend (defaults to `Tungstenite`).
+    /// WebSocket transport backend (defaults to `Sockudo`).
     #[builder(default)]
     pub transport_backend: TransportBackend,
 }
@@ -516,8 +519,12 @@ impl BinanceExecutionClientConfig {
     ///
     /// # Errors
     ///
-    /// Returns an error if the receive-window, WS trading setup timeout, provider, or Binance US
-    /// settings are invalid.
+    /// Returns an error if the receive window, retry delays, WS trading setup timeout, provider,
+    /// or Binance US settings are invalid. For Futures, `futures_leverages` rejects zero
+    /// leverage and `futures_margin_types` rejects [`BinanceMarginType::Unknown`].
+    /// Both maps reject blank symbol keys.
+    ///
+    /// COIN-M Futures clients reject `use_trade_lite = true`.
     pub fn validate(&self) -> anyhow::Result<()> {
         validate_recv_window(self.recv_window_ms)?;
         validate_retry_config(&self.retry_config())?;
@@ -539,6 +546,31 @@ impl BinanceExecutionClientConfig {
             );
         }
 
+        if self.product_type.is_futures() {
+            for (symbol, &leverage) in self.futures_leverages.iter().flatten() {
+                validate_futures_symbol("futures_leverages", symbol)?;
+                anyhow::ensure!(
+                    leverage > 0,
+                    "futures_leverages[{symbol:?}] must be greater than 0"
+                );
+            }
+
+            for (symbol, &margin_type) in self.futures_margin_types.iter().flatten() {
+                validate_futures_symbol("futures_margin_types", symbol)?;
+                anyhow::ensure!(
+                    margin_type != BinanceMarginType::Unknown,
+                    "futures_margin_types[{symbol:?}] must specify cross or isolated margin"
+                );
+            }
+        }
+
+        if self.product_type == BinanceProductType::CoinM {
+            anyhow::ensure!(
+                !self.use_trade_lite,
+                "use_trade_lite is not supported for COIN-M Futures clients"
+            );
+        }
+
         Ok(())
     }
 
@@ -550,6 +582,14 @@ impl BinanceExecutionClientConfig {
             ..crate::common::http::retry_config()
         }
     }
+}
+
+fn validate_futures_symbol(setting: &str, symbol: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !symbol.trim().is_empty(),
+        "{setting}[{symbol:?}] symbol must not be blank"
+    );
+    Ok(())
 }
 
 fn validate_retry_config(config: &RetryConfig) -> anyhow::Result<()> {
@@ -744,6 +784,134 @@ oms_type = "Hedging"
             toml::from_str("ws_trading_setup_timeout_ms = 250").unwrap();
 
         assert_eq!(config.ws_trading_setup_timeout_ms, 250);
+    }
+
+    #[rstest]
+    fn test_exec_config_rejects_coinm_trade_lite() {
+        let config: BinanceExecutionClientConfig = toml::from_str(
+            r#"
+product_type = "COIN_M"
+use_trade_lite = true
+"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            config.validate().unwrap_err().to_string(),
+            "use_trade_lite is not supported for COIN-M Futures clients"
+        );
+    }
+
+    #[rstest]
+    #[case("COIN_M", "", false)]
+    #[case("COIN_M", "use_trade_lite = false", false)]
+    #[case("USD_M", "", false)]
+    #[case("USD_M", "use_trade_lite = false", false)]
+    #[case("USD_M", "use_trade_lite = true", true)]
+    #[case("SPOT", "use_trade_lite = true", true)]
+    #[case("MARGIN", "use_trade_lite = true", true)]
+    #[case("OPTIONS", "use_trade_lite = true", true)]
+    fn test_exec_config_toml_trade_lite(
+        #[case] product: &str,
+        #[case] setting: &str,
+        #[case] expected: bool,
+    ) {
+        let input = format!("product_type = \"{product}\"\n{setting}");
+        let config: BinanceExecutionClientConfig = toml::from_str(&input).unwrap();
+
+        config.validate().unwrap();
+        assert_eq!(config.product_type.as_str(), product);
+        assert_eq!(config.use_trade_lite, expected);
+    }
+
+    #[rstest]
+    fn test_exec_config_rejects_unknown_toml_margin_type() {
+        let config: BinanceExecutionClientConfig = toml::from_str(
+            r#"
+product_type = "USD_M"
+futures_leverages = { BTCUSDT = 17 }
+futures_margin_types = { BTCUSDT = "ISOLTAED" }
+"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            config.validate().unwrap_err().to_string(),
+            r#"futures_margin_types["BTCUSDT"] must specify cross or isolated margin"#
+        );
+    }
+
+    #[rstest]
+    #[case("", 17, r#"futures_leverages[""] symbol must not be blank"#)]
+    #[case("  ", 17, r#"futures_leverages["  "] symbol must not be blank"#)]
+    #[case("BTCUSDT", 0, r#"futures_leverages["BTCUSDT"] must be greater than 0"#)]
+    fn test_exec_config_rejects_invalid_leverage(
+        #[values(BinanceProductType::UsdM, BinanceProductType::CoinM)]
+        product_type: BinanceProductType,
+        #[case] symbol: &str,
+        #[case] leverage: u32,
+        #[case] expected: &str,
+    ) {
+        let config = BinanceExecutionClientConfig {
+            product_type,
+            futures_leverages: Some(HashMap::from([
+                ("ETHUSDT".to_string(), 8),
+                (symbol.to_string(), leverage),
+            ])),
+            ..Default::default()
+        };
+
+        assert_eq!(config.validate().unwrap_err().to_string(), expected);
+    }
+
+    #[rstest]
+    #[case("", r#"futures_margin_types[""] symbol must not be blank"#)]
+    #[case(" \t", r#"futures_margin_types[" \t"] symbol must not be blank"#)]
+    fn test_exec_config_rejects_blank_margin_type_symbol(
+        #[values(BinanceProductType::UsdM, BinanceProductType::CoinM)]
+        product_type: BinanceProductType,
+        #[case] symbol: &str,
+        #[case] expected: &str,
+    ) {
+        let config = BinanceExecutionClientConfig {
+            product_type,
+            futures_margin_types: Some(HashMap::from([
+                ("ETHUSDT".to_string(), BinanceMarginType::Cross),
+                (symbol.to_string(), BinanceMarginType::Isolated),
+            ])),
+            ..Default::default()
+        };
+
+        assert_eq!(config.validate().unwrap_err().to_string(), expected);
+    }
+
+    #[rstest]
+    fn test_exec_config_accepts_futures_settings() {
+        let config: BinanceExecutionClientConfig = toml::from_str(
+            r#"
+product_type = "COIN_M"
+futures_leverages = { BTCUSD_PERP = 1, ETHUSD_PERP = 150 }
+futures_margin_types = { BTCUSD_PERP = "CROSSED", ETHUSD_PERP = "isolated" }
+"#,
+        )
+        .unwrap();
+
+        config.validate().unwrap();
+    }
+
+    #[rstest]
+    fn test_exec_config_ignores_futures_settings_for_spot() {
+        let config = BinanceExecutionClientConfig {
+            product_type: BinanceProductType::Spot,
+            futures_leverages: Some(HashMap::from([(String::new(), 0)])),
+            futures_margin_types: Some(HashMap::from([(
+                String::new(),
+                BinanceMarginType::Unknown,
+            )])),
+            ..Default::default()
+        };
+
+        config.validate().unwrap();
     }
 
     #[rstest]

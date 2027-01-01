@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -228,7 +228,7 @@ impl CanonicalBacktestResult {
     /// Returns the first field-level or record-level difference.
     #[must_use]
     pub fn first_divergence(&self, actual: &Self) -> Option<CanonicalResultDivergence> {
-        first_divergence(&self.document, &actual.document, String::new())
+        first_divergence(Some(&self.document), Some(&actual.document), String::new())
     }
 
     pub(crate) fn from_state(mut state: CanonicalBacktestState) -> anyhow::Result<Self> {
@@ -1003,64 +1003,35 @@ fn stringify_numbers(value: &mut Value) -> anyhow::Result<()> {
 }
 
 fn first_divergence(
-    expected: &Value,
-    actual: &Value,
+    expected: Option<&Value>,
+    actual: Option<&Value>,
     path: String,
 ) -> Option<CanonicalResultDivergence> {
     match (expected, actual) {
-        (Value::Object(expected), Value::Object(actual)) => {
+        (Some(Value::Object(expected)), Some(Value::Object(actual))) => {
             let keys = expected
                 .keys()
                 .chain(actual.keys())
-                .cloned()
                 .collect::<BTreeSet<_>>();
 
-            for key in keys {
-                let next_path = format!("{path}/{}", escape_pointer_token(&key));
-                match (expected.get(&key), actual.get(&key)) {
-                    (Some(expected), Some(actual)) => {
-                        if let Some(divergence) = first_divergence(expected, actual, next_path) {
-                            return Some(divergence);
-                        }
-                    }
-                    (expected, actual) => {
-                        return Some(CanonicalResultDivergence {
-                            path: next_path,
-                            expected: expected.cloned(),
-                            actual: actual.cloned(),
-                        });
-                    }
-                }
-            }
-            None
+            keys.into_iter().find_map(|key| {
+                let path = format!("{path}/{}", escape_pointer_token(key));
+                first_divergence(expected.get(key), actual.get(key), path)
+            })
         }
-        (Value::Array(expected), Value::Array(actual)) => {
+        (Some(Value::Array(expected)), Some(Value::Array(actual))) => {
             let len = expected.len().max(actual.len());
-            for index in 0..len {
-                let next_path = format!("{path}/{index}");
 
-                match (expected.get(index), actual.get(index)) {
-                    (Some(expected), Some(actual)) => {
-                        if let Some(divergence) = first_divergence(expected, actual, next_path) {
-                            return Some(divergence);
-                        }
-                    }
-                    (expected, actual) => {
-                        return Some(CanonicalResultDivergence {
-                            path: next_path,
-                            expected: expected.cloned(),
-                            actual: actual.cloned(),
-                        });
-                    }
-                }
-            }
-            None
+            (0..len).find_map(|index| {
+                let path = format!("{path}/{index}");
+                first_divergence(expected.get(index), actual.get(index), path)
+            })
         }
         _ if expected == actual => None,
         _ => Some(CanonicalResultDivergence {
             path,
-            expected: Some(expected.clone()),
-            actual: Some(actual.clone()),
+            expected: expected.cloned(),
+            actual: actual.cloned(),
         }),
     }
 }
@@ -1070,8 +1041,11 @@ fn escape_pointer_token(token: &str) -> String {
 }
 
 #[cfg(test)]
+#[path = "../tests/common/result.rs"]
+mod fixtures;
+
+#[cfg(test)]
 mod tests {
-    use ahash::AHashMap;
     use nautilus_model::{
         accounts::{
             MarginAccount, WalletAccount,
@@ -1087,67 +1061,7 @@ mod tests {
     use rust_decimal::Decimal;
     use serde_json::json;
 
-    use super::*;
-
-    #[rstest]
-    fn test_backtest_result_serializes_to_json() {
-        let instance_id = UUID4::from("11111111-1111-4111-8111-111111111111");
-        let run_id = UUID4::from("22222222-2222-4222-8222-222222222222");
-        let mut summary = AHashMap::new();
-        summary.insert("PnL (total)".to_string(), "10.00 USD".to_string());
-        let mut usd_pnls = AHashMap::new();
-        usd_pnls.insert("Returns Volatility (252 days)".to_string(), 1.25);
-        let mut stats_pnls = AHashMap::new();
-        stats_pnls.insert("USD".to_string(), usd_pnls);
-        let mut stats_returns = AHashMap::new();
-        stats_returns.insert("Sharpe Ratio (252 days)".to_string(), 0.75);
-        let mut stats_general = AHashMap::new();
-        stats_general.insert("Long Ratio".to_string(), 1.0);
-
-        let result = BacktestResult {
-            trader_id: "TRADER-001".to_string(),
-            machine_id: "machine-1".to_string(),
-            instance_id,
-            run_config_id: Some("config-1".to_string()),
-            run_id: Some(run_id),
-            run_started: Some(UnixNanos::new(1)),
-            run_finished: Some(UnixNanos::new(2)),
-            backtest_start: Some(UnixNanos::new(3)),
-            backtest_end: Some(UnixNanos::new(4)),
-            elapsed_time_secs: 1.5,
-            iterations: 10,
-            total_events: 20,
-            total_orders: 2,
-            total_positions: 1,
-            summary,
-            stats_pnls,
-            stats_returns,
-            stats_general,
-            returns_series: BTreeMap::from([(UnixNanos::new(3), 0.25)]),
-        };
-
-        let value = serde_json::to_value(&result).unwrap();
-
-        assert_eq!(value["trader_id"], json!("TRADER-001"));
-        assert_eq!(value["machine_id"], json!("machine-1"));
-        assert_eq!(value["instance_id"], json!(instance_id.to_string()));
-        assert_eq!(value["run_id"], json!(run_id.to_string()));
-        assert_eq!(value["run_started"], json!(1));
-        assert_eq!(value["backtest_end"], json!(4));
-        assert_eq!(value["elapsed_time_secs"], json!(1.5));
-        assert_eq!(value["iterations"], json!(10));
-        assert_eq!(value["summary"]["PnL (total)"], json!("10.00 USD"));
-        assert_eq!(
-            value["stats_pnls"]["USD"]["Returns Volatility (252 days)"],
-            json!(1.25)
-        );
-        assert_eq!(
-            value["stats_returns"]["Sharpe Ratio (252 days)"],
-            json!(0.75)
-        );
-        assert_eq!(value["stats_general"]["Long Ratio"], json!(1.0));
-        assert_eq!(value["returns_series"]["3"], json!(0.25));
-    }
+    use super::{fixtures::test_document, *};
 
     #[rstest]
     fn test_canonical_account_wallet_includes_transient_locks() {
@@ -1388,135 +1302,6 @@ mod tests {
     }
 
     #[rstest]
-    fn test_canonical_result_reports_first_divergence_with_escaped_pointer() {
-        let mut expected_document = test_document();
-        expected_document["summary"] = json!({"order/price~open": "1.00000"});
-        let mut actual_document = expected_document.clone();
-        actual_document["summary"]["order/price~open"] = json!("1.00001");
-        let expected = CanonicalBacktestResult {
-            document: expected_document,
-        };
-        let actual = CanonicalBacktestResult {
-            document: actual_document,
-        };
-
-        let divergence = expected.first_divergence(&actual).unwrap();
-
-        assert_eq!(divergence.path, "/summary/order~1price~0open");
-        assert_eq!(divergence.expected, Some(json!("1.00000")));
-        assert_eq!(divergence.actual, Some(json!("1.00001")));
-    }
-
-    #[rstest]
-    fn test_canonical_result_reports_missing_record() {
-        let mut expected_document = test_document();
-        expected_document["fills"] = json!([{"trade_id": "T-001"}]);
-        let expected = CanonicalBacktestResult {
-            document: expected_document,
-        };
-        let actual = CanonicalBacktestResult {
-            document: test_document(),
-        };
-
-        let divergence = expected.first_divergence(&actual).unwrap();
-
-        assert_eq!(divergence.path, "/fills/0");
-        assert_eq!(divergence.expected, Some(json!({"trade_id": "T-001"})));
-        assert_eq!(divergence.actual, None);
-    }
-
-    #[rstest]
-    fn test_canonical_result_rejects_non_canonical_bytes() {
-        let document = test_document();
-        let canonical = serde_json::to_vec(&document).unwrap();
-        let pretty = serde_json::to_vec_pretty(&document).unwrap();
-
-        let result = CanonicalBacktestResult::from_slice(&canonical).unwrap();
-        let error = CanonicalBacktestResult::from_slice(&pretty).unwrap_err();
-
-        assert_eq!(result.as_value(), &document);
-        assert_eq!(
-            error.to_string(),
-            "canonical backtest result bytes do not use the canonical encoding"
-        );
-    }
-
-    #[rstest]
-    fn test_canonical_result_rejects_wrong_schema() {
-        let mut document = test_document();
-        document["schema"] = json!("nautilus-backtest-result/v2");
-
-        let error = CanonicalBacktestResult::from_slice(&serde_json::to_vec(&document).unwrap())
-            .unwrap_err();
-
-        assert_eq!(
-            error.to_string(),
-            "unsupported canonical backtest result schema"
-        );
-    }
-
-    #[rstest]
-    fn test_canonical_result_rejects_non_v1_fields() {
-        let mut document = test_document();
-        document["unexpected"] = Value::Null;
-
-        let error = CanonicalBacktestResult::from_slice(&serde_json::to_vec(&document).unwrap())
-            .unwrap_err();
-
-        assert_eq!(
-            error.to_string(),
-            "canonical result fields do not match the version 1 schema"
-        );
-    }
-
-    #[rstest]
-    fn test_canonical_result_rejects_non_v1_numeric_encoding() {
-        let mut document = test_document();
-        document["run"]["iterations"] = json!(1);
-
-        let error = CanonicalBacktestResult::from_slice(&serde_json::to_vec(&document).unwrap())
-            .unwrap_err();
-
-        assert_eq!(
-            error.to_string(),
-            "canonical run field 'iterations' must be a decimal string"
-        );
-    }
-
-    #[rstest]
-    fn test_canonical_result_rejects_non_v1_collection_order() {
-        let mut document = test_document();
-        document["components"]["actor_ids"] = json!(["ACTOR-002", "ACTOR-001"]);
-
-        let error = CanonicalBacktestResult::from_slice(&serde_json::to_vec(&document).unwrap())
-            .unwrap_err();
-
-        assert_eq!(
-            error.to_string(),
-            "canonical backtest result violates the version 1 encoding rules"
-        );
-    }
-
-    #[rstest]
-    fn test_canonical_result_digest_covers_exact_bytes() {
-        let first = CanonicalBacktestResult {
-            document: test_document(),
-        };
-        let mut changed_document = test_document();
-        changed_document["run"]["iterations"] = json!("2");
-        let changed = CanonicalBacktestResult {
-            document: changed_document,
-        };
-
-        let digest = first.digest().unwrap();
-        let changed_digest = changed.digest().unwrap();
-
-        assert_eq!(digest.len(), "blake3:".len() + 64);
-        assert!(digest.starts_with("blake3:"));
-        assert_ne!(digest, changed_digest);
-    }
-
-    #[rstest]
     fn test_stringify_numbers_rejects_unencoded_float() {
         let mut value = json!({"value": 1.25});
 
@@ -1526,43 +1311,6 @@ mod tests {
             error.to_string(),
             "canonical projection contains an unencoded floating-point value"
         );
-    }
-
-    fn test_document() -> Value {
-        json!({
-            "accounts": [],
-            "components": {
-                "actor_ids": [],
-                "exec_algorithm_ids": [],
-                "strategy_ids": [],
-                "trader_state": "STOPPED",
-            },
-            "diagnostics": [],
-            "fills": [],
-            "orders": [],
-            "portfolio_snapshots": [],
-            "position_snapshots": [],
-            "positions": [],
-            "run": {
-                "backtest_end_ns": "2",
-                "backtest_start_ns": "1",
-                "iterations": "1",
-                "outcome": "completed",
-                "run_config_id": null,
-                "total_events": "0",
-                "total_orders": "0",
-                "total_positions": "0",
-                "trader_id": "TRADER-001",
-            },
-            "schema": CANONICAL_SCHEMA,
-            "statistics": {
-                "general": {},
-                "pnls": {},
-                "returns": {},
-                "returns_series": [],
-            },
-            "summary": {},
-        })
     }
 
     fn replace_test_identity(value: &mut Value) {

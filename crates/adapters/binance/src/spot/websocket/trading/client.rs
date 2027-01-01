@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -18,7 +18,7 @@
 //! ## Connection Details
 //!
 //! - Endpoint: `ws-api.binance.com:443/ws-api/v3`
-//! - Authentication: Ed25519 signature per request
+//! - Request signing: Ed25519 or HMAC-SHA256. Binance requires Ed25519 for `session.logon`.
 //! - SBE responses: Enabled via `responseFormat=sbe` query parameter
 //! - Connection validity: 24 hours
 //! - Ping/pong: Every 20 seconds

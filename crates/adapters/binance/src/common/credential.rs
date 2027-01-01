@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -15,9 +15,9 @@
 
 //! Binance API credential handling and request signing.
 //!
-//! This module provides two types of credentials:
-//! - [`Credential`]: HMAC SHA256 signing for REST API and standard WebSocket
-//! - [`Ed25519Credential`]: Ed25519 signing for WebSocket API and SBE streams
+//! [`SigningCredential`] selects [`Credential`] (HMAC-SHA256) or [`Ed25519Credential`]
+//! for signed REST and WebSocket API requests. Global Spot execution requires Ed25519
+//! for session logon, even when orders use REST.
 
 #![allow(unused_assignments)] // Fields are used in methods; false positive on some toolchains
 
@@ -32,6 +32,7 @@ use ed25519_dalek::{
     pkcs8::{KeypairBytes, PrivateKeyInfoRef},
 };
 use nautilus_core::{
+    env::get_or_env_var_opt,
     hex,
     string::secret::{REDACTED, SecretString},
 };
@@ -39,10 +40,12 @@ use serde_json::Value;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use super::enums::{BinanceEnvironment, BinanceProductType};
+use crate::config::{BinanceDataClientConfig, BinanceExecutionClientConfig};
 
 /// Resolves API credentials from config or environment variables.
 ///
-/// Checks standard environment variables:
+/// Each config value takes precedence, even if blank. For each omitted field, the function
+/// reads the corresponding environment variable:
 /// - Live: `BINANCE_API_KEY` / `BINANCE_API_SECRET`
 /// - Testnet (Spot, Margin, and Options): `BINANCE_TESTNET_API_KEY` / `BINANCE_TESTNET_API_SECRET`
 /// - Testnet (Futures): `BINANCE_FUTURES_TESTNET_API_KEY` / `BINANCE_FUTURES_TESTNET_API_SECRET`
@@ -50,14 +53,84 @@ use super::enums::{BinanceEnvironment, BinanceProductType};
 ///
 /// # Errors
 ///
-/// Returns an error if credentials cannot be resolved from config or environment.
+/// Returns an error if either field is unavailable or its value is empty or whitespace-only.
 pub fn resolve_credentials(
     config_api_key: Option<String>,
     config_api_secret: Option<String>,
     environment: BinanceEnvironment,
     product_type: BinanceProductType,
 ) -> anyhow::Result<(String, String)> {
-    let (key_var, secret_var) = match environment {
+    let (key_var, secret_var) = credential_env_vars(environment, product_type);
+    let (api_key, api_secret) =
+        select_credentials(config_api_key, config_api_secret, key_var, secret_var)?;
+    let api_key =
+        api_key.ok_or_else(|| anyhow::anyhow!("{key_var} not found in config or environment"))?;
+    let api_secret = api_secret
+        .ok_or_else(|| anyhow::anyhow!("{secret_var} not found in config or environment"))?;
+
+    Ok((api_key.into_inner(), api_secret.into_inner()))
+}
+
+pub(crate) fn resolve_data_credentials(
+    config: &BinanceDataClientConfig,
+) -> anyhow::Result<(Option<String>, Option<String>)> {
+    validate_credentials(config.api_key.as_ref(), config.api_secret.as_ref())?;
+    Ok((
+        config.api_key.clone().map(SecretString::into_inner),
+        config.api_secret.clone().map(SecretString::into_inner),
+    ))
+}
+
+pub(crate) fn resolve_execution_credentials(
+    config: &BinanceExecutionClientConfig,
+) -> anyhow::Result<(String, String)> {
+    let api_key = config.api_key.clone().map(SecretString::into_inner);
+    let api_secret = config.api_secret.clone().map(SecretString::into_inner);
+    resolve_credentials(api_key, api_secret, config.environment, config.product_type)
+}
+
+pub(crate) fn resolve_spot_sbe_credentials(
+    config: &BinanceDataClientConfig,
+) -> anyhow::Result<Option<(SecretString, SecretString)>> {
+    if config.api_key.is_some() || config.api_secret.is_some() {
+        return Ok(config.api_key.clone().zip(config.api_secret.clone()));
+    }
+
+    let (key_var, secret_var) = credential_env_vars(config.environment, BinanceProductType::Spot);
+    let (api_key, api_secret) = select_credentials(None, None, key_var, secret_var)?;
+    Ok(api_key.zip(api_secret))
+}
+
+fn select_credentials(
+    config_api_key: Option<String>,
+    config_api_secret: Option<String>,
+    key_var: &str,
+    secret_var: &str,
+) -> anyhow::Result<(Option<SecretString>, Option<SecretString>)> {
+    let api_key = get_or_env_var_opt(config_api_key, key_var).map(SecretString::from);
+    let api_secret = get_or_env_var_opt(config_api_secret, secret_var).map(SecretString::from);
+    validate_credentials(api_key.as_ref(), api_secret.as_ref())?;
+    Ok((api_key, api_secret))
+}
+
+fn validate_credentials(
+    api_key: Option<&SecretString>,
+    api_secret: Option<&SecretString>,
+) -> anyhow::Result<()> {
+    for (field, value) in [("api_key", api_key), ("api_secret", api_secret)] {
+        if value.is_some_and(|value| value.expose_secret().trim().is_empty()) {
+            anyhow::bail!("`{field}` must not be blank");
+        }
+    }
+
+    Ok(())
+}
+
+fn credential_env_vars(
+    environment: BinanceEnvironment,
+    product_type: BinanceProductType,
+) -> (&'static str, &'static str) {
+    match environment {
         BinanceEnvironment::Testnet => match product_type {
             BinanceProductType::Spot | BinanceProductType::Margin | BinanceProductType::Options => {
                 ("BINANCE_TESTNET_API_KEY", "BINANCE_TESTNET_API_SECRET")
@@ -69,17 +142,7 @@ pub fn resolve_credentials(
         },
         BinanceEnvironment::Demo => ("BINANCE_DEMO_API_KEY", "BINANCE_DEMO_API_SECRET"),
         BinanceEnvironment::Live => ("BINANCE_API_KEY", "BINANCE_API_SECRET"),
-    };
-
-    let api_key = config_api_key
-        .or_else(|| std::env::var(key_var).ok())
-        .ok_or_else(|| anyhow::anyhow!("{key_var} not found in config or environment"))?;
-
-    let api_secret = config_api_secret
-        .or_else(|| std::env::var(secret_var).ok())
-        .ok_or_else(|| anyhow::anyhow!("{secret_var} not found in config or environment"))?;
-
-    Ok((api_key, api_secret))
+    }
 }
 
 /// Binance API credentials for signing requests (HMAC SHA256).
@@ -93,8 +156,8 @@ pub struct Credential {
 
 /// Binance Ed25519 credentials for WebSocket API authentication.
 ///
-/// Ed25519 is required for WebSocket API authentication (`session.logon`).
-/// This is the only key type supported for execution clients.
+/// Global Spot requires Ed25519 for WebSocket API authentication (`session.logon`)
+/// and SBE market data streams.
 #[derive(ZeroizeOnDrop)]
 pub struct Ed25519Credential {
     api_key: Box<str>,
@@ -245,13 +308,8 @@ impl std::error::Error for Ed25519CredentialError {}
 
 /// Unified signing credential that auto-detects Ed25519 vs HMAC key type.
 ///
-/// Binance supports two signing methods:
-/// - HMAC SHA256 (hex-encoded signature) for REST API and standard WebSocket
-/// - Ed25519 (base64-encoded signature) for WebSocket API and SBE streams
-///
-/// The key type is detected from the secret format: if the secret decodes as
-/// a valid Ed25519 PKCS#8 private key, Ed25519 is used.
-/// Otherwise HMAC is used.
+/// A valid Ed25519 PKCS#8 private key selects Ed25519. Any other secret
+/// selects HMAC-SHA256. The selected endpoint must accept the key type.
 #[derive(Clone)]
 pub enum SigningCredential {
     /// HMAC SHA256 signing.
@@ -390,6 +448,109 @@ mod tests {
     const BINANCE_TEST_SECRET: &str =
         "NhqPtmdSJYdKjVHjA7PZj4Mge3R5YNiP1e3UZjInClVN65XAbvqqM6A7H5fATj0j";
     const PKCS8_PEM_LABEL: &str = "PRIVATE KEY";
+
+    #[rstest]
+    #[case("", "test-secret", "api_key")]
+    #[case(" \t\n", "test-secret", "api_key")]
+    #[case("test-key", "", "api_secret")]
+    #[case("test-key", "\u{2003}", "api_secret")]
+    fn test_resolve_credentials_rejects_blank_fields(
+        #[case] api_key: &str,
+        #[case] api_secret: &str,
+        #[case] field: &str,
+    ) {
+        let error = resolve_credentials(
+            Some(api_key.to_string()),
+            Some(api_secret.to_string()),
+            BinanceEnvironment::Live,
+            BinanceProductType::Spot,
+        )
+        .unwrap_err();
+
+        assert_eq!(error.to_string(), format!("`{field}` must not be blank"));
+    }
+
+    #[rstest]
+    fn test_resolve_credentials_preserves_selected_bytes() {
+        const CHILD_VAR: &str = "NAUTILUS_BINANCE_SELECTED_CREDENTIAL_TEST_CHILD";
+        let encoded = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            ED25519_PKCS8_TEST_VECTOR,
+        );
+        let pem = format!(
+            "-----BEGIN {PKCS8_PEM_LABEL}-----\r\n{encoded}\r\n-----END {PKCS8_PEM_LABEL}-----\r\n"
+        );
+
+        if env::var_os(CHILD_VAR).is_none() {
+            let output = Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "common::credential::tests::test_resolve_credentials_preserves_selected_bytes",
+                ])
+                .env(CHILD_VAR, "1")
+                .env("BINANCE_API_KEY", " env-key ")
+                .env("BINANCE_API_SECRET", &pem)
+                .env("BINANCE_FUTURES_TESTNET_API_KEY", " ")
+                .env("BINANCE_FUTURES_TESTNET_API_SECRET", "")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}"
+            );
+            return;
+        }
+
+        let resolve = |key, secret| {
+            resolve_credentials(
+                key,
+                secret,
+                BinanceEnvironment::Live,
+                BinanceProductType::Spot,
+            )
+        };
+
+        let pair = resolve(Some(" config-key ".into()), None).unwrap();
+        let other = resolve(None, Some(" config-secret ".into())).unwrap();
+        let blank = resolve(Some(String::new()), None).unwrap_err();
+
+        let futures = |key| {
+            resolve_credentials(
+                key,
+                None,
+                BinanceEnvironment::Testnet,
+                BinanceProductType::CoinM,
+            )
+        };
+
+        let (key, secret) = resolve_spot_sbe_credentials(&BinanceDataClientConfig {
+            environment: BinanceEnvironment::Live,
+            ..Default::default()
+        })
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(key.expose_secret(), " env-key ");
+        assert_eq!(secret.expose_secret(), pem);
+        assert_eq!(pair, (" config-key ".to_string(), pem));
+        assert_eq!(
+            other,
+            (" env-key ".to_string(), " config-secret ".to_string())
+        );
+        assert_eq!(blank.to_string(), "`api_key` must not be blank");
+        assert_eq!(
+            futures(None).unwrap_err().to_string(),
+            "`api_key` must not be blank"
+        );
+        assert_eq!(
+            futures(Some("explicit-key".into()))
+                .unwrap_err()
+                .to_string(),
+            "`api_secret` must not be blank"
+        );
+        assert!(Ed25519Credential::new(pair.0.into(), pair.1.into()).is_ok());
+    }
 
     #[rstest]
     fn test_futures_credentials_ignore_legacy_environment_variables() {

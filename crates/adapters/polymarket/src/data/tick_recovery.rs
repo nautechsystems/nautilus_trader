@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -293,7 +293,14 @@ impl TickRecovery {
             }
         };
 
-        if state.is_stale_tick(&token, ts_event) {
+        if state.is_stale_tick(&token, ts_event)
+            || self
+                .ctx
+                .subscriptions
+                .last_snapshot_ticks
+                .get(&id)
+                .is_some_and(|last| last.is_stale(ts_event))
+        {
             return;
         }
 
@@ -579,9 +586,24 @@ mod tests {
     }
 
     #[rstest]
+    #[case::retire(None)]
+    #[case::corrected(Some(("0.001", "1")))]
+    #[case::invalid_size(Some(("0.001", "bad size")))]
+    #[case::same_tick(Some(("0.01", "1")))]
     #[tokio::test]
-    async fn gamma_recovery_retires_pending_disagreement() {
-        let (client, mut rx) = gamma_recovery_client(&[0.01, 0.001], Router::new()).await;
+    async fn gamma_recovery_retires_pending_disagreement(#[case] snapshot: Option<(&str, &str)>) {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let count = hits.clone();
+        let router = Router::new().route(
+            "/book",
+            get(move || {
+                count.fetch_add(1, Ordering::SeqCst);
+                async {
+                    Json(serde_json::json!({"tick_size": "0.001", "timestamp": "1699999999999"}))
+                }
+            }),
+        );
+        let (client, mut rx) = gamma_recovery_client(&[0.01, 0.001, 0.001], router).await;
         let id = fixture_yes_instrument_id();
         let token = Ustr::from(TEST_TOKEN_ID_YES);
         let coarse = Price::from("0.01");
@@ -595,16 +617,48 @@ mod tests {
                 .contains_key(&token)
         );
 
-        client.subscriptions.retire_instrument(id).await;
+        if let Some((tick, size)) = snapshot {
+            let MarketWsMessage::Book(mut book) =
+                make_snapshot(TEST_CONDITION_ID, TEST_TOKEN_ID_YES, &[("0.5", size)])
+            else {
+                unreachable!()
+            };
 
-        assert!(
-            !client
+            book.tick_size = Some(tick.to_string());
+            client.subscriptions.active_trade_subs.insert(id);
+            handle_market_message(MarketWsMessage::Book(book), &make_client_ws_ctx(&client));
+        } else {
+            client.subscriptions.retire_instrument(id).await;
+        }
+
+        let same_tick = snapshot == Some(("0.01", "1"));
+        if same_tick {
+            client
+                .clock
+                .increment_time(DurationNanos::from_secs(601))
+                .unwrap();
+            assert_eq!(request_fixture_tick(&client, &mut rx).await, coarse);
+            assert!(
+                !client
+                    .instrument_update_state
+                    .lock()
+                    .contains_live_tick(&token)
+            );
+        }
+
+        assert_eq!(hits.load(Ordering::SeqCst), usize::from(same_tick));
+        assert_eq!(
+            client
                 .instrument_update_state
                 .lock()
                 .disagreements
-                .contains_key(&token)
+                .contains_key(&token),
+            same_tick || snapshot == Some(("0.001", "bad size"))
         );
-        assert!(client.instruments.get_cloned(&id).is_none());
+        assert_eq!(
+            client.instruments.get_cloned(&id).is_some(),
+            snapshot.is_some()
+        );
     }
 
     #[rstest]

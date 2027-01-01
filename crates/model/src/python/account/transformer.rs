@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -34,21 +34,10 @@ pub fn cash_account_from_account_events(
     calculate_account_state: bool,
     allow_borrowing: bool,
 ) -> PyResult<CashAccount> {
-    let account_events = events
-        .into_iter()
-        .map(|obj| AccountState::py_from_dict(&obj))
-        .collect::<PyResult<Vec<AccountState>>>()?;
-
-    if account_events.is_empty() {
-        return Err(to_pyvalue_err("No account events"));
-    }
-
-    let init_event = account_events[0].clone();
+    let (init_event, remaining_events) = split_account_events(events)?;
     let mut cash_account = CashAccount::new(init_event, calculate_account_state, allow_borrowing);
-    for event in account_events.iter().skip(1) {
-        cash_account
-            .apply(event.clone())
-            .map_err(to_pyruntime_err)?;
+    for event in remaining_events {
+        cash_account.apply(event).map_err(to_pyruntime_err)?;
     }
 
     Ok(cash_account)
@@ -65,21 +54,10 @@ pub fn betting_account_from_account_events(
     events: Vec<Bound<'_, PyDict>>,
     calculate_account_state: bool,
 ) -> PyResult<BettingAccount> {
-    let account_events = events
-        .into_iter()
-        .map(|obj| AccountState::py_from_dict(&obj))
-        .collect::<PyResult<Vec<AccountState>>>()?;
-
-    if account_events.is_empty() {
-        return Err(to_pyvalue_err("No account events"));
-    }
-
-    let init_event = account_events[0].clone();
+    let (init_event, remaining_events) = split_account_events(events)?;
     let mut betting_account = BettingAccount::new(init_event, calculate_account_state);
-    for event in account_events.iter().skip(1) {
-        betting_account
-            .apply(event.clone())
-            .map_err(to_pyruntime_err)?;
+    for event in remaining_events {
+        betting_account.apply(event).map_err(to_pyruntime_err)?;
     }
 
     Ok(betting_account)
@@ -97,23 +75,12 @@ pub fn wallet_account_from_account_events(
     events: Vec<Bound<'_, PyDict>>,
     calculate_account_state: bool,
 ) -> PyResult<WalletAccount> {
-    let account_events = events
-        .into_iter()
-        .map(|obj| AccountState::py_from_dict(&obj))
-        .collect::<PyResult<Vec<AccountState>>>()?;
-
-    let Some((init_event, remaining_events)) = account_events.split_first() else {
-        return Err(to_pyvalue_err("No account events"));
-    };
-
+    let (init_event, remaining_events) = split_account_events(events)?;
     let mut wallet_account =
-        WalletAccount::new_checked(init_event.clone(), calculate_account_state)
-            .map_err(to_pyvalue_err)?;
+        WalletAccount::new_checked(init_event, calculate_account_state).map_err(to_pyvalue_err)?;
 
     for event in remaining_events {
-        wallet_account
-            .apply(event.clone())
-            .map_err(to_pyruntime_err)?;
+        wallet_account.apply(event).map_err(to_pyruntime_err)?;
     }
 
     Ok(wallet_account)
@@ -130,22 +97,27 @@ pub fn margin_account_from_account_events(
     events: Vec<Bound<'_, PyDict>>,
     calculate_account_state: bool,
 ) -> PyResult<MarginAccount> {
-    let account_events = events
-        .into_iter()
-        .map(|obj| AccountState::py_from_dict(&obj))
-        .collect::<PyResult<Vec<AccountState>>>()?;
-
-    if account_events.is_empty() {
-        return Err(to_pyvalue_err("No account events"));
-    }
-
-    let init_event = account_events[0].clone();
+    let (init_event, remaining_events) = split_account_events(events)?;
     let mut margin_account = MarginAccount::new(init_event, calculate_account_state);
-    for event in account_events.iter().skip(1) {
-        margin_account
-            .apply(event.clone())
-            .map_err(to_pyruntime_err)?;
+    for event in remaining_events {
+        margin_account.apply(event).map_err(to_pyruntime_err)?;
     }
 
     Ok(margin_account)
+}
+
+fn split_account_events(
+    events: Vec<Bound<'_, PyDict>>,
+) -> PyResult<(AccountState, std::vec::IntoIter<AccountState>)> {
+    let mut account_events = events
+        .into_iter()
+        .map(|obj| AccountState::py_from_dict(&obj))
+        .collect::<PyResult<Vec<AccountState>>>()?
+        .into_iter();
+
+    let init_event = account_events
+        .next()
+        .ok_or_else(|| to_pyvalue_err("No account events"))?;
+
+    Ok((init_event, account_events))
 }

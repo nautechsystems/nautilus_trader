@@ -133,7 +133,7 @@ locked funds.
 
 An `AccountBalance` holds three values in the same currency:
 
-- `total`: the venue-reported total balance figure (wallet, net liquidation,
+- `total`: the venue-reported total balance figure (wallet, cash, net liquidation,
   or margin balance, depending on the venue).
 - `locked`: amount reserved against open orders and positions.
 - `free`: amount available for new orders (`total - locked`).

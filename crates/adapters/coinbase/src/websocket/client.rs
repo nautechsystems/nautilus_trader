@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -48,7 +48,7 @@ use nautilus_network::{
     ConnectionUrl, TransportError,
     http::create_standard_nautilus_headers,
     mode::ConnectionMode,
-    ratelimiter::quota::Quota,
+    ratelimiter::{RateLimiter, clock::MonotonicClock, quota::Quota},
     websocket::{
         SubscriptionState, TransportBackend, WebSocketClient, WebSocketConfig,
         channel_epoch_message_handler, channel_message_handler,
@@ -56,6 +56,7 @@ use nautilus_network::{
 };
 use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
+use url::Url;
 use ustr::Ustr;
 
 use crate::{
@@ -93,6 +94,12 @@ pub const COINBASE_RATE_LIMIT_KEY_SUBSCRIPTION: &str = "subscription";
 /// Pre-interned [`COINBASE_RATE_LIMIT_KEY_SUBSCRIPTION`] slice.
 pub static COINBASE_WS_SUBSCRIPTION_KEYS: LazyLock<[Ustr; 1]> =
     LazyLock::new(|| [Ustr::from(COINBASE_RATE_LIMIT_KEY_SUBSCRIPTION)]);
+
+static WS_CONNECTION_LIMITER: LazyLock<Arc<RateLimiter<Ustr, MonotonicClock>>> =
+    LazyLock::new(|| {
+        let quota = COINBASE_WS_CONNECTION_QUOTA.allow_burst(NonZeroU32::MIN);
+        Arc::new(RateLimiter::new_with_quota(Some(quota), Vec::new()))
+    });
 
 /// WebSocket client for Coinbase Advanced Trade market data and user streams.
 ///
@@ -420,6 +427,8 @@ impl CoinbaseWebSocketClient {
             COINBASE_RATE_LIMIT_KEY_SUBSCRIPTION.to_string(),
             *COINBASE_WS_SUBSCRIPTION_QUOTA,
         )];
+        let connection_key = connection_rate_key(config.proxy_url.as_deref());
+        let connection_rate_keys = Arc::from([connection_key]);
         let state_sink = self.socket_control.as_ref().map(SocketControl::sink);
 
         if self.route_market_data {
@@ -429,6 +438,8 @@ impl CoinbaseWebSocketClient {
                 .epoch_handler(handler)
                 .keyed_quotas(keyed_quotas)
                 .default_quota(*COINBASE_WS_CONNECTION_QUOTA)
+                .connection_rate_limiter(Arc::clone(&WS_CONNECTION_LIMITER))
+                .connection_rate_keys(connection_rate_keys)
                 .maybe_state_sink(state_sink)
                 .connect()
                 .await?;
@@ -440,6 +451,8 @@ impl CoinbaseWebSocketClient {
                 .message_handler(handler)
                 .keyed_quotas(keyed_quotas)
                 .default_quota(*COINBASE_WS_CONNECTION_QUOTA)
+                .connection_rate_limiter(Arc::clone(&WS_CONNECTION_LIMITER))
+                .connection_rate_keys(connection_rate_keys)
                 .maybe_state_sink(state_sink)
                 .connect()
                 .await?;
@@ -1138,6 +1151,25 @@ impl Drop for CoinbaseWebSocketClient {
 
 pub(super) type MarketDataTopic = (CoinbaseWsChannel, Ustr);
 
+fn connection_rate_key(proxy_url: Option<&str>) -> Ustr {
+    let Some(proxy_url) = proxy_url else {
+        return Ustr::from("direct");
+    };
+
+    let Ok(proxy) = Url::parse(proxy_url) else {
+        return Ustr::from("invalid proxy");
+    };
+
+    let key = match proxy.host_str().zip(proxy.port_or_known_default()) {
+        Some((host, port)) => Ustr::from(&format!("{}:{port}", host.trim_end_matches('.'))),
+        None => Ustr::from("invalid proxy"),
+    };
+
+    // URL parsing duplicates potentially credential-bearing input.
+    let _serialization = SecretString::from(String::from(proxy));
+    key
+}
+
 struct ProtectedSubscription {
     channel: CoinbaseWsChannel,
     product_ids: Vec<Ustr>,
@@ -1346,13 +1378,18 @@ fn replay_command(
 
 #[cfg(test)]
 mod tests {
+    use std::{io::ErrorKind, task::Poll};
+
     use futures_util::{SinkExt, StreamExt};
-    use nautilus_common::live::dst::time::Instant;
+    use nautilus_common::{
+        live::{dst::time::Instant, runner::set_system_event_sender},
+        messages::{SystemEvent, system::SocketState},
+    };
     use nautilus_core::UnixNanos;
     use nautilus_live::task::TaskGroup;
-    use nautilus_model::enums::BookAction;
-    use nautilus_network::websocket::SubscriptionState;
-    use nautilus_testkit::connection::race_command_with_publication;
+    use nautilus_model::{enums::BookAction, identifiers::ClientId};
+    use nautilus_network::{RECONNECTED, websocket::SubscriptionState};
+    use nautilus_testkit::{clock::with_clock_hold, connection::race_command_with_publication};
     use rstest::rstest;
     use tokio_tungstenite::tungstenite::Message;
 
@@ -1366,6 +1403,256 @@ mod tests {
         common::testing::load_test_fixture,
         http::{models::ProductsResponse, parse::parse_instrument},
     };
+
+    #[rstest]
+    #[case(false)]
+    #[case(true)]
+    #[tokio::test(start_paused = true)]
+    async fn connection_rate_limit_shares_initial_attempts(#[case] first_is_data: bool) {
+        let mut ws_client = test_transport_client("http://first.invalid", first_is_data);
+        let error = ws_client.connect().await.unwrap_err();
+        assert!(matches!(
+            error.downcast_ref(),
+            Some(TransportError::InvalidUrl(_))
+        ));
+        drop(ws_client);
+
+        let mut ws_client = test_transport_client("http://second.invalid", !first_is_data);
+
+        let connect = ws_client.connect();
+        tokio::pin!(connect);
+        assert!(futures_util::poll!(&mut connect).is_pending());
+        tokio::time::advance(Duration::from_millis(124)).await;
+        assert!(futures_util::poll!(&mut connect).is_pending());
+
+        tokio::time::advance(Duration::from_millis(2)).await;
+        let error = connect.await.unwrap_err();
+        assert!(matches!(
+            error.downcast_ref(),
+            Some(TransportError::InvalidUrl(_))
+        ));
+    }
+
+    #[rstest]
+    #[case("http://other-user:secret@PROXY.invalid.:80/other", true)]
+    #[case("http://proxy.invalid:8080", false)]
+    #[tokio::test(start_paused = true)]
+    async fn connection_rate_limit_scopes_proxy_by_address(
+        #[case] proxy: &str,
+        #[case] shares: bool,
+    ) {
+        let mut ws_client = CoinbaseWebSocketClient::new(
+            "http://first.invalid",
+            TransportBackend::Tungstenite,
+            Some("http://proxy.invalid".to_string()),
+        );
+
+        let error = ws_client.connect().await.unwrap_err();
+        assert!(matches!(
+            error.downcast_ref(),
+            Some(TransportError::InvalidUrl(_))
+        ));
+
+        let mut ws_client = CoinbaseWebSocketClient::new(
+            "http://second.invalid",
+            TransportBackend::Tungstenite,
+            Some(proxy.to_string()),
+        )
+        .with_market_data_routing();
+        let connect = ws_client.connect();
+        tokio::pin!(connect);
+        let result = futures_util::poll!(&mut connect);
+        assert_eq!(result.is_pending(), shares);
+    }
+
+    #[rstest]
+    #[case(false, false)]
+    #[case(true, false)]
+    #[case(false, true)]
+    #[case(true, true)]
+    #[tokio::test]
+    async fn connection_rate_limit_gates_reconnect_after_peer_loss(
+        #[case] market_data: bool,
+        #[case] disconnect: bool,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("ws://{addr}");
+        let (drop_peer, drop_peer_rx) = tokio::sync::oneshot::channel();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            drop_peer_rx.await.unwrap();
+            drop(socket);
+            listener
+        });
+
+        let (state_tx, mut states) = tokio::sync::mpsc::unbounded_channel();
+        set_system_event_sender(state_tx);
+        let control = SocketControl::new(ClientId::new("COINBASE"), None, "reconnect-test");
+        let ws_client = test_transport_client(&url, market_data).with_socket_control(control);
+        let config = test_transport_config(url, 1000);
+        let (transport, frames) = ws_client.connect_transport(config).await.unwrap();
+        let SystemEvent::SocketState(change) = states.try_recv().unwrap();
+        assert_eq!(change.state, SocketState::Connected);
+
+        tokio::time::pause();
+        with_clock_hold("peer loss and reconnect", async {
+            tokio::time::advance(Duration::from_millis(125)).await;
+            let direct = connection_rate_key(None);
+            assert_eq!(WS_CONNECTION_LIMITER.check_key(&direct), Ok(()));
+
+            drop_peer.send(()).unwrap();
+            let listener = server.await.unwrap();
+            let SystemEvent::SocketState(change) = states.recv().await.unwrap();
+            assert_eq!(change.state, SocketState::Disconnected);
+            assert!(transport.is_reconnecting());
+
+            tokio::time::advance(Duration::from_millis(124)).await;
+
+            {
+                let dial = listener.accept();
+                tokio::pin!(dial);
+                assert!(
+                    futures_util::poll!(&mut dial).is_pending(),
+                    "reconnect dial bypassed the connection quota"
+                );
+            }
+
+            if disconnect {
+                tokio::time::resume();
+                transport.disconnect().await;
+                assert!(transport.is_disconnected());
+                assert!(matches!(
+                    listener.into_std().unwrap().accept(),
+                    Err(accept_error) if accept_error.kind() == ErrorKind::WouldBlock
+                ));
+            } else {
+                tokio::time::advance(Duration::from_millis(2)).await;
+                let (stream, _) = listener.accept().await.unwrap();
+                let _socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+                assert!(WS_CONNECTION_LIMITER.check_key(&direct).is_err());
+                tokio::time::resume();
+                let frame = reconnect_frame(frames).await;
+                assert_eq!(
+                    frame,
+                    (market_data.then_some(1), Message::Text(RECONNECTED.into()))
+                );
+                assert!(transport.is_active());
+                transport.disconnect().await;
+            }
+        })
+        .await;
+    }
+
+    #[rstest]
+    #[case(false)]
+    #[case(true)]
+    #[tokio::test]
+    async fn connection_rate_limit_preserves_message_quotas(#[case] market_data: bool) {
+        let (url, _received_rx, server) = capture_subscription_commands().await;
+        let (transport, _frames) = connect_test_transport(url, market_data).await;
+        tokio::time::pause();
+
+        for key in [COINBASE_RATE_LIMIT_KEY_SUBSCRIPTION, "fallback"] {
+            let keys = [Ustr::from(key)];
+
+            for index in 0..8 {
+                let frame = index.to_string();
+                let send = transport.send_text(frame, Some(&keys));
+                tokio::pin!(send);
+                assert!(matches!(
+                    futures_util::poll!(&mut send),
+                    Poll::Ready(Ok(()))
+                ));
+            }
+
+            let send = transport.send_text("8".to_string(), Some(&keys));
+            tokio::pin!(send);
+            assert!(futures_util::poll!(&mut send).is_pending());
+        }
+
+        transport.disconnect().await;
+        server.await.unwrap();
+    }
+
+    #[rstest]
+    #[case(false)]
+    #[case(true)]
+    #[tokio::test(start_paused = true)]
+    async fn connection_rate_limit_preserves_dial_timeout(#[case] market_data: bool) {
+        let ws_client = test_transport_client("http://reserve.invalid", market_data);
+        let config = test_transport_config("http://reserve.invalid".to_string(), 500);
+        assert!(matches!(
+            ws_client.connect_transport(config).await,
+            Err(TransportError::InvalidUrl(_))
+        ));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("ws://{addr}");
+        let ws_client = test_transport_client(&url, market_data);
+        let config = test_transport_config(url, 50);
+        let connect = ws_client.connect_transport(config);
+        tokio::pin!(connect);
+        assert!(futures_util::poll!(&mut connect).is_pending());
+
+        tokio::time::advance(Duration::from_millis(51)).await;
+        assert!(futures_util::poll!(&mut connect).is_pending());
+
+        with_clock_hold("accepting the paced dial", async {
+            tokio::time::advance(Duration::from_millis(76)).await;
+            let _stream = tokio::select! {
+                biased;
+                result = &mut connect => panic!("dial ended before the peer accepted it: {result:?}"),
+                accept = listener.accept() => accept.unwrap().0,
+            };
+
+            tokio::time::advance(Duration::from_millis(51)).await;
+            assert!(
+                matches!(connect.await, Err(TransportError::Io(error)) if error.kind() == ErrorKind::TimedOut)
+            );
+        })
+        .await;
+    }
+
+    fn test_transport_client(url: &str, market_data: bool) -> CoinbaseWebSocketClient {
+        let ws_client = CoinbaseWebSocketClient::new(url, TransportBackend::Tungstenite, None);
+        if market_data {
+            ws_client.with_market_data_routing()
+        } else {
+            ws_client
+        }
+    }
+
+    fn test_transport_config(url: String, connect_timeout_ms: u64) -> WebSocketConfig {
+        WebSocketConfig::builder()
+            .url(url)
+            .backend(TransportBackend::Tungstenite)
+            .connect_timeout_ms(connect_timeout_ms)
+            .build()
+            .unwrap()
+    }
+
+    async fn connect_test_transport(
+        url: String,
+        market_data: bool,
+    ) -> (WebSocketClient, FeedFrames) {
+        let ws_client = test_transport_client(&url, market_data);
+        let config = test_transport_config(url, 1000);
+        ws_client.connect_transport(config).await.unwrap()
+    }
+
+    async fn reconnect_frame(frames: FeedFrames) -> (Option<u64>, Message) {
+        match frames {
+            FeedFrames::Direct(mut frames) => (None, frames.recv().await.unwrap()),
+            FeedFrames::Connection(mut frames) => {
+                let (epoch, message) = frames.recv().await.unwrap();
+                (Some(epoch), message)
+            }
+        }
+    }
 
     #[rstest]
     #[tokio::test]

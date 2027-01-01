@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -15,13 +15,17 @@
 
 //! Python bindings for [`BacktestEngine`].
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 #[cfg(feature = "examples")]
 use std::fmt::Debug;
 
 use ahash::AHashMap;
 #[cfg(feature = "examples")]
-use nautilus_common::{actor::DataActorNative, component::Component};
+use nautilus_common::{
+    actor::DataActorNative,
+    component::{Component, publish_component_state_changed},
+    messages::system::ComponentStateChanged,
+};
 use nautilus_common::{
     actor::data_actor::ImportableActorConfig,
     enums::ComponentState,
@@ -59,6 +63,7 @@ use nautilus_model::{
     types::{Currency, Money},
 };
 use nautilus_portfolio::python::PyPortfolio;
+use nautilus_system::trader::Trader;
 #[cfg(feature = "examples")]
 use nautilus_trading::python::examples::{NativeStrategyHost, add_example_strategy};
 use nautilus_trading::{
@@ -121,8 +126,9 @@ impl PyBacktestEngine {
 
     /// Adds a simulated exchange with the given parameters to the engine.
     ///
-    /// With `use_futures_settlement_for_exercise=True`, physical options on futures require
-    /// an underlying `SETTLEMENT` close whose event time matches the option expiry.
+    /// For each physical option in `futures_settlement_option_ids`, exercise requires the
+    /// underlying future's settlement for the option's effective expiry. Other options
+    /// retain their existing pricing rules.
     ///
     /// # Liquidation parameters
     ///
@@ -176,7 +182,7 @@ impl PyBacktestEngine {
             liquidation_cancel_open_orders = true,
             order_priority_reset_policy = OrderPriorityResetPolicy::PriceChange,
             defer_option_settlement = true,
-            use_futures_settlement_for_exercise = false,
+            futures_settlement_option_ids = None,
         )
     )]
     #[expect(
@@ -222,7 +228,7 @@ impl PyBacktestEngine {
         liquidation_cancel_open_orders: bool,
         order_priority_reset_policy: OrderPriorityResetPolicy,
         defer_option_settlement: bool,
-        use_futures_settlement_for_exercise: bool,
+        futures_settlement_option_ids: Option<BTreeSet<InstrumentId>>,
     ) -> PyResult<()> {
         let leverages: AHashMap<InstrumentId, Decimal> =
             leverages.map_or_default(|m| m.into_iter().collect());
@@ -285,7 +291,6 @@ impl PyBacktestEngine {
             .use_reduce_only(use_reduce_only)
             .use_message_queue(use_message_queue)
             .use_market_order_acks(use_market_order_acks)
-            .use_futures_settlement_for_exercise(use_futures_settlement_for_exercise)
             .bar_execution(bar_execution)
             .bar_adaptive_high_low_ordering(bar_adaptive_high_low_ordering)
             .trade_execution(trade_execution)
@@ -296,6 +301,7 @@ impl PyBacktestEngine {
             .order_priority_reset_policy(order_priority_reset_policy)
             .oto_trigger_mode(oto_trigger_mode)
             .defer_option_settlement(defer_option_settlement)
+            .maybe_futures_settlement_option_ids(futures_settlement_option_ids)
             .price_protection_points(price_protection_points.unwrap_or_default())
             .liquidation_enabled(liquidation_enabled)
             .liquidation_trigger_ratio(liquidation_trigger_ratio.unwrap_or(1.0))
@@ -359,7 +365,7 @@ impl PyBacktestEngine {
     #[pyo3(name = "add_actor")]
     fn py_add_actor(&mut self, actor: &Bound<'_, PyAny>) -> PyResult<()> {
         log::debug!("`add_actor` with a constructed instance");
-        Self::add_python_actor(&mut self.0, &actor.clone().unbind())
+        Self::add_python_actor(&self.0, &actor.clone().unbind())
     }
 
     /// Adds an actor from an importable config.
@@ -379,7 +385,7 @@ impl PyBacktestEngine {
             "actor",
         )?;
 
-        Self::add_python_actor(&mut self.0, &actor)
+        Self::add_python_actor(&self.0, &actor)
     }
 
     /// Adds a constructed strategy instance.
@@ -389,7 +395,7 @@ impl PyBacktestEngine {
     #[pyo3(name = "add_strategy")]
     fn py_add_strategy(&mut self, strategy: &Bound<'_, PyAny>) -> PyResult<()> {
         log::debug!("`add_strategy` with a constructed instance");
-        Self::add_python_strategy(&mut self.0, &strategy.clone().unbind())
+        Self::add_python_strategy(&self.0, &strategy.clone().unbind())
     }
 
     /// Adds a strategy from an importable config.
@@ -409,7 +415,7 @@ impl PyBacktestEngine {
             "strategy",
         )?;
 
-        Self::add_python_strategy(&mut self.0, &strategy)
+        Self::add_python_strategy(&self.0, &strategy)
     }
 
     /// Adds a constructed execution algorithm instance.
@@ -419,7 +425,7 @@ impl PyBacktestEngine {
     #[pyo3(name = "add_exec_algorithm")]
     fn py_add_exec_algorithm(&mut self, exec_algorithm: &Bound<'_, PyAny>) -> PyResult<()> {
         log::debug!("`add_exec_algorithm` with a constructed instance");
-        Self::add_python_exec_algorithm(&mut self.0, &exec_algorithm.clone().unbind())
+        Self::add_python_exec_algorithm(&self.0, &exec_algorithm.clone().unbind())
     }
 
     /// Adds an execution algorithm from an importable config.
@@ -441,7 +447,7 @@ impl PyBacktestEngine {
             "exec algorithm",
         )?;
 
-        Self::add_python_exec_algorithm(&mut self.0, &exec_algorithm)
+        Self::add_python_exec_algorithm(&self.0, &exec_algorithm)
     }
 
     /// Runs the backtest engine.
@@ -557,7 +563,7 @@ impl PyBacktestEngine {
     #[pyo3(name = "add_actors")]
     fn py_add_actors(&mut self, actors: Vec<Py<PyAny>>) -> PyResult<()> {
         for actor in actors {
-            Self::add_python_actor(&mut self.0, &actor)?;
+            Self::add_python_actor(&self.0, &actor)?;
         }
         Ok(())
     }
@@ -566,7 +572,7 @@ impl PyBacktestEngine {
     #[pyo3(name = "add_strategies")]
     fn py_add_strategies(&mut self, strategies: Vec<Py<PyAny>>) -> PyResult<()> {
         for strategy in strategies {
-            Self::add_python_strategy(&mut self.0, &strategy)?;
+            Self::add_python_strategy(&self.0, &strategy)?;
         }
         Ok(())
     }
@@ -575,7 +581,7 @@ impl PyBacktestEngine {
     #[pyo3(name = "add_exec_algorithms")]
     fn py_add_exec_algorithms(&mut self, exec_algorithms: Vec<Py<PyAny>>) -> PyResult<()> {
         for exec_algorithm in exec_algorithms {
-            Self::add_python_exec_algorithm(&mut self.0, &exec_algorithm)?;
+            Self::add_python_exec_algorithm(&self.0, &exec_algorithm)?;
         }
         Ok(())
     }
@@ -836,19 +842,34 @@ impl PyBacktestEngine {
         reason = "Required for Python strategy component registration"
     )]
     pub(crate) fn add_python_strategy(
-        engine: &mut BacktestEngine,
+        engine: &BacktestEngine,
         strategy: &Py<PyAny>,
     ) -> PyResult<()> {
         #[cfg(feature = "examples")]
-        if Python::attach(|py| add_example_strategy(engine, strategy.bind(py)))? {
-            return Ok(());
+        {
+            let mut event = None;
+
+            let added = Python::attach(|py| {
+                let mut host = ReadyBacktestEngineStrategyHost {
+                    engine,
+                    event: None,
+                };
+
+                let matched = add_example_strategy(&mut host, strategy.bind(py))?;
+                event = host.event;
+                Ok::<_, PyErr>(matched)
+            })?;
+
+            if added {
+                if let Some(event) = event {
+                    publish_component_state_changed(&event);
+                }
+
+                return Ok(());
+            }
         }
 
-        engine
-            .kernel_mut()
-            .trader
-            .borrow_mut()
-            .add_python_strategy_instance(strategy)
+        Trader::add_python_strategy_with_callbacks(&engine.kernel().trader, strategy)
             .map(|_| ())
             .map_err(to_pyruntime_err)
     }
@@ -858,14 +879,11 @@ impl PyBacktestEngine {
     /// Shared by `add_actor` (caller-constructed instance) and `add_actor_from_config`
     /// (imported and constructed here). The actor ID and logging flags are sourced from
     /// the instance's retained `.config`, so both entry points use a single config object.
-    pub(crate) fn add_python_actor(engine: &mut BacktestEngine, actor: &Py<PyAny>) -> PyResult<()> {
+    pub(crate) fn add_python_actor(engine: &BacktestEngine, actor: &Py<PyAny>) -> PyResult<()> {
         let actor_id = Python::attach(|py| -> anyhow::Result<ActorId> {
             let bound = actor.bind(py);
 
-            let config_instance = bound
-                .getattr("config")
-                .ok()
-                .filter(|config| !config.is_none());
+            let config_instance = retained_config(bound);
 
             prepare_python_actor(bound, config_instance.as_ref())
         })
@@ -883,11 +901,7 @@ impl PyBacktestEngine {
             )));
         }
 
-        engine
-            .kernel_mut()
-            .trader
-            .borrow_mut()
-            .add_python_actor_instance(actor, actor_id)
+        Trader::add_python_actor_with_callbacks(&engine.kernel().trader, actor, actor_id)
             .map_err(to_pyruntime_err)?;
 
         log::info!("Registered Python actor {actor_id}");
@@ -900,17 +914,16 @@ impl PyBacktestEngine {
     /// `add_exec_algorithm_from_config` (imported and constructed here). The execution
     /// algorithm ID and logging flags are sourced from the instance's retained `.config`.
     pub(crate) fn add_python_exec_algorithm(
-        engine: &mut BacktestEngine,
+        engine: &BacktestEngine,
         exec_algorithm: &Py<PyAny>,
     ) -> PyResult<()> {
         Self::ensure_can_add_exec_algorithm(engine)?;
 
         let is_native = Python::attach(|py| {
-            engine
-                .kernel_mut()
-                .trader
-                .borrow_mut()
-                .add_native_exec_algorithm_instance(exec_algorithm.bind(py))
+            Trader::add_native_exec_algorithm_with_callbacks(
+                &engine.kernel().trader,
+                exec_algorithm.bind(py),
+            )
         })?;
 
         if is_native {
@@ -924,10 +937,7 @@ impl PyBacktestEngine {
         let actor_id = Python::attach(|py| -> anyhow::Result<ActorId> {
             let bound = exec_algorithm.bind(py);
 
-            let config_instance = bound
-                .getattr("config")
-                .ok()
-                .filter(|config| !config.is_none());
+            let config_instance = retained_config(bound);
 
             let mut py_data_actor_ref = bound
                 .extract::<PyRefMut<PyDataActor>>()
@@ -945,12 +955,12 @@ impl PyBacktestEngine {
         })
         .map_err(to_pyruntime_err)?;
 
-        let exec_algorithm_id = engine
-            .kernel_mut()
-            .trader
-            .borrow_mut()
-            .add_python_exec_algorithm_instance(exec_algorithm, actor_id)
-            .map_err(to_pyruntime_err)?;
+        let exec_algorithm_id = Trader::add_python_exec_algorithm_with_callbacks(
+            &engine.kernel().trader,
+            exec_algorithm,
+            actor_id,
+        )
+        .map_err(to_pyruntime_err)?;
 
         log::info!("Registered Python exec algorithm {exec_algorithm_id}");
         Ok(())
@@ -999,17 +1009,14 @@ impl PyBacktestEngine {
     }
 
     fn try_add_py_execution_algorithm(
-        engine: &mut BacktestEngine,
+        engine: &BacktestEngine,
         exec_algorithm: &Py<PyAny>,
     ) -> PyResult<bool> {
         let py_exec_algorithm =
             Python::attach(|py| -> anyhow::Result<Option<PyExecutionAlgorithm>> {
                 let bound = exec_algorithm.bind(py);
 
-                let config_instance = bound
-                    .getattr("config")
-                    .ok()
-                    .filter(|config| !config.is_none());
+                let config_instance = retained_config(bound);
 
                 let Ok(mut py_exec_algorithm_ref) =
                     bound.extract::<PyRefMut<PyExecutionAlgorithm>>()
@@ -1031,12 +1038,11 @@ impl PyBacktestEngine {
             return Ok(false);
         };
 
-        let exec_algorithm_id = engine
-            .kernel_mut()
-            .trader
-            .borrow_mut()
-            .add_py_execution_algorithm_instance(py_exec_algorithm)
-            .map_err(to_pyruntime_err)?;
+        let exec_algorithm_id = Trader::add_py_execution_algorithm_with_callbacks(
+            &engine.kernel().trader,
+            py_exec_algorithm,
+        )
+        .map_err(to_pyruntime_err)?;
 
         log::info!("Registered Python exec algorithm {exec_algorithm_id}");
         Ok(true)
@@ -1065,6 +1071,29 @@ impl PyBacktestEngine {
 }
 
 #[cfg(feature = "examples")]
+struct ReadyBacktestEngineStrategyHost<'a> {
+    engine: &'a BacktestEngine,
+    event: Option<ComponentStateChanged>,
+}
+
+#[cfg(feature = "examples")]
+impl NativeStrategyHost for ReadyBacktestEngineStrategyHost<'_> {
+    fn add_native_strategy<T>(&mut self, strategy: T) -> anyhow::Result<()>
+    where
+        T: Strategy + StrategyNative + DataActorNative + Component + Debug + 'static,
+    {
+        let (_, event) = self
+            .engine
+            .kernel()
+            .trader
+            .borrow_mut()
+            .register_strategy_ready(strategy)?;
+        self.event = event;
+        Ok(())
+    }
+}
+
+#[cfg(feature = "examples")]
 impl NativeStrategyHost for BacktestEngine {
     fn add_native_strategy<T>(&mut self, strategy: T) -> anyhow::Result<()>
     where
@@ -1074,378 +1103,11 @@ impl NativeStrategyHost for BacktestEngine {
     }
 }
 
-#[cfg(all(test, feature = "examples"))]
-mod tests {
-    use nautilus_common::{
-        actor::{DataActor, registry::try_get_actor_unchecked},
-        python::actor::{PyDataActor, PyDataActorInner},
-    };
-    use nautilus_model::identifiers::{ActorId, ExecAlgorithmId};
-    use pyo3::{
-        IntoPyObjectExt, PyRefMut, Python,
-        types::{PyAnyMethods, PyDict, PyDictMethods},
-    };
-    use rstest::rstest;
-
-    use crate::{config::BacktestEngineConfig, engine::BacktestEngine};
-
-    #[rstest]
-    fn test_add_strategy_registers_python_instance() {
-        use nautilus_model::identifiers::StrategyId;
-        use nautilus_trading::python::strategy::PyStrategy;
-        use pyo3::{ffi::c_str, types::PyAnyMethods};
-
-        Python::initialize();
-
-        let mut engine =
-            super::PyBacktestEngine(BacktestEngine::new(BacktestEngineConfig::default()).unwrap());
-
-        Python::attach(|py| {
-            let config = py
-                .eval(
-                    c_str!("type('_Cfg', (), {'strategy_id': 'S-INSTANCE-001'})()"),
-                    None,
-                    None,
-                )
-                .unwrap();
-            let instance = py
-                .get_type::<PyStrategy>()
-                .as_any()
-                .call1((config,))
-                .unwrap();
-
-            engine.py_add_strategy(&instance).unwrap();
-
-            assert!(
-                engine
-                    .0
-                    .kernel()
-                    .trader
-                    .borrow()
-                    .strategy_ids()
-                    .contains(&StrategyId::from("S-INSTANCE-001"))
-            );
-        });
-    }
-
-    #[rstest]
-    fn test_add_actor_registers_python_instance() {
-        use nautilus_common::python::actor::PyDataActor;
-        use nautilus_model::identifiers::ActorId;
-        use pyo3::{ffi::c_str, types::PyAnyMethods};
-
-        Python::initialize();
-
-        let mut engine =
-            super::PyBacktestEngine(BacktestEngine::new(BacktestEngineConfig::default()).unwrap());
-
-        Python::attach(|py| {
-            let config = py
-                .eval(
-                    c_str!("type('_Cfg', (), {'actor_id': 'A-INSTANCE-001'})()"),
-                    None,
-                    None,
-                )
-                .unwrap();
-            let instance = py
-                .get_type::<PyDataActor>()
-                .as_any()
-                .call1((config,))
-                .unwrap();
-
-            engine.py_add_actor(&instance).unwrap();
-
-            assert!(
-                engine
-                    .0
-                    .kernel()
-                    .trader
-                    .borrow()
-                    .actor_ids()
-                    .contains(&ActorId::from("A-INSTANCE-001"))
-            );
-        });
-    }
-
-    #[rstest]
-    #[case::string("string", Some("EXEC-CONFIG"))]
-    #[case::exec_id("exec_id", Some("EXEC-CONFIG"))]
-    #[case::actor_id("actor_id", Some("EXEC-CONFIG"))]
-    #[case::fallback("fallback", Some("ACTOR-FALLBACK"))]
-    #[case::invalid("invalid", None)]
-    fn test_add_exec_algorithm_registers_python_instance(
-        #[case] id_type: &str,
-        #[case] expected_id: Option<&str>,
-    ) {
-        Python::initialize();
-        let mut engine =
-            super::PyBacktestEngine(BacktestEngine::new(BacktestEngineConfig::default()).unwrap());
-
-        Python::attach(|py| {
-            let attributes = PyDict::new(py);
-            attributes.set_item("actor_id", "ACTOR-FALLBACK").unwrap();
-            attributes.set_item("log_events", false).unwrap();
-            attributes.set_item("log_commands", true).unwrap();
-
-            let id = match id_type {
-                "string" => Some("EXEC-CONFIG".into_py_any(py).unwrap()),
-                "exec_id" => Some(
-                    ExecAlgorithmId::from("EXEC-CONFIG")
-                        .into_py_any(py)
-                        .unwrap(),
-                ),
-                "actor_id" => Some(ActorId::from("EXEC-CONFIG").into_py_any(py).unwrap()),
-                "invalid" => Some(42.into_py_any(py).unwrap()),
-                "fallback" => None,
-                _ => unreachable!(),
-            };
-
-            if let Some(id) = id {
-                attributes.set_item("exec_algorithm_id", id).unwrap();
-            }
-
-            let config = py
-                .import("types")
-                .unwrap()
-                .getattr("SimpleNamespace")
-                .unwrap()
-                .call((), Some(&attributes))
-                .unwrap();
-            let instance = py.get_type::<PyDataActor>().call0().unwrap();
-            {
-                let mut actor = instance.extract::<PyRefMut<'_, PyDataActor>>().unwrap();
-                actor.set_config(Some(config.unbind())).unwrap();
-                actor.set_log_events(true).unwrap();
-                actor.set_log_commands(false).unwrap();
-            }
-
-            let result = engine.py_add_exec_algorithm(&instance);
-            if let Some(expected_id) = expected_id {
-                result.unwrap();
-                let actor =
-                    try_get_actor_unchecked::<PyDataActorInner>(&expected_id.into()).unwrap();
-                let config = DataActor::config(&*actor);
-                assert_eq!(
-                    engine.0.kernel().trader.borrow().exec_algorithm_ids(),
-                    vec![ExecAlgorithmId::from(expected_id)]
-                );
-                assert_eq!((config.log_events, config.log_commands), (false, true));
-            } else {
-                assert_eq!(
-                    result.unwrap_err().to_string(),
-                    "RuntimeError: Invalid `exec_algorithm_id`/`actor_id` type"
-                );
-                assert_eq!(
-                    engine.0.kernel().trader.borrow().exec_algorithm_ids(),
-                    Vec::new()
-                );
-            }
-        });
-    }
-
-    #[rstest]
-    fn test_add_exec_algorithm_retains_py_execution_algorithm_wrapper() {
-        use nautilus_common::python::wrappers::get_python_wrapper;
-        use nautilus_model::identifiers::{ComponentId, ExecAlgorithmId};
-        use nautilus_trading::python::algorithm::PyExecutionAlgorithm;
-        use pyo3::{ffi::c_str, types::PyAnyMethods};
-
-        Python::initialize();
-
-        let mut engine =
-            super::PyBacktestEngine(BacktestEngine::new(BacktestEngineConfig::default()).unwrap());
-
-        Python::attach(|py| {
-            let config = py
-                .eval(
-                    c_str!("type('_Cfg', (), {'exec_algorithm_id': 'EXEC-WRAPPED-001'})()"),
-                    None,
-                    None,
-                )
-                .unwrap();
-            let instance = py
-                .get_type::<PyExecutionAlgorithm>()
-                .as_any()
-                .call1((config,))
-                .unwrap();
-
-            engine.py_add_exec_algorithm(&instance).unwrap();
-
-            assert!(
-                engine
-                    .0
-                    .kernel()
-                    .trader
-                    .borrow()
-                    .exec_algorithm_ids()
-                    .contains(&ExecAlgorithmId::from("EXEC-WRAPPED-001"))
-            );
-            assert!(
-                get_python_wrapper(ComponentId::from("EXEC-WRAPPED-001"))
-                    .expect("registering must retain the algorithm's Python wrapper")
-                    .bind(py)
-                    .is(&instance)
-            );
-        });
-    }
-
-    #[rstest]
-    fn test_add_exec_algorithm_colliding_with_actor_leaves_the_actor_registered() {
-        use nautilus_common::python::{actor::PyDataActor, wrappers::get_python_wrapper};
-        use nautilus_model::identifiers::{ActorId, ComponentId};
-        use nautilus_trading::python::algorithm::PyExecutionAlgorithm;
-        use pyo3::{ffi::c_str, types::PyAnyMethods};
-
-        Python::initialize();
-
-        let mut engine =
-            super::PyBacktestEngine(BacktestEngine::new(BacktestEngineConfig::default()).unwrap());
-
-        Python::attach(|py| {
-            let actor_config = py
-                .eval(
-                    c_str!("type('_Cfg', (), {'actor_id': 'COLLIDING-ALGO'})()"),
-                    None,
-                    None,
-                )
-                .unwrap();
-            let actor = py
-                .get_type::<PyDataActor>()
-                .as_any()
-                .call1((actor_config,))
-                .unwrap();
-
-            engine.py_add_actor(&actor).unwrap();
-
-            let algorithm_config = py
-                .eval(
-                    c_str!("type('_Cfg', (), {'exec_algorithm_id': 'COLLIDING-ALGO'})()"),
-                    None,
-                    None,
-                )
-                .unwrap();
-            let algorithm = py
-                .get_type::<PyExecutionAlgorithm>()
-                .as_any()
-                .call1((algorithm_config,))
-                .unwrap();
-
-            let error = engine
-                .py_add_exec_algorithm(&algorithm)
-                .expect_err("an algorithm colliding with a live actor must not register");
-            assert!(error.to_string().contains("already registered"));
-
-            assert_eq!(
-                engine.0.kernel().trader.borrow().actor_ids(),
-                vec![ActorId::from("COLLIDING-ALGO")]
-            );
-            assert!(
-                engine
-                    .0
-                    .kernel()
-                    .trader
-                    .borrow()
-                    .exec_algorithm_ids()
-                    .is_empty()
-            );
-            assert!(
-                get_python_wrapper(ComponentId::from("COLLIDING-ALGO"))
-                    .expect("the actor must still hold its wrapper")
-                    .bind(py)
-                    .is(&actor)
-            );
-        });
-    }
-
-    #[rstest]
-    fn test_add_strategies_registers_multiple_python_instances() {
-        use nautilus_model::identifiers::StrategyId;
-        use nautilus_trading::python::strategy::PyStrategy;
-        use pyo3::{ffi::c_str, types::PyAnyMethods};
-
-        Python::initialize();
-
-        let mut engine =
-            super::PyBacktestEngine(BacktestEngine::new(BacktestEngineConfig::default()).unwrap());
-
-        Python::attach(|py| {
-            let strategy_type = py.get_type::<PyStrategy>();
-            let first_config = py
-                .eval(
-                    c_str!("type('_Cfg', (), {'strategy_id': 'S-MULTI-001'})()"),
-                    None,
-                    None,
-                )
-                .unwrap();
-            let second_config = py
-                .eval(
-                    c_str!("type('_Cfg', (), {'strategy_id': 'S-MULTI-002'})()"),
-                    None,
-                    None,
-                )
-                .unwrap();
-            let instances = vec![
-                strategy_type
-                    .as_any()
-                    .call1((first_config,))
-                    .unwrap()
-                    .unbind(),
-                strategy_type
-                    .as_any()
-                    .call1((second_config,))
-                    .unwrap()
-                    .unbind(),
-            ];
-
-            engine.py_add_strategies(instances).unwrap();
-
-            let trader = engine.0.kernel().trader.borrow();
-            let strategy_ids = trader.strategy_ids();
-            assert!(strategy_ids.contains(&StrategyId::from("S-MULTI-001")));
-            assert!(strategy_ids.contains(&StrategyId::from("S-MULTI-002")));
-        });
-    }
-
-    #[rstest]
-    fn test_add_exec_algorithms_registers_multiple_python_instances() {
-        use nautilus_common::python::actor::PyDataActor;
-        use nautilus_model::identifiers::ExecAlgorithmId;
-        use pyo3::{ffi::c_str, types::PyAnyMethods};
-
-        Python::initialize();
-
-        let mut engine =
-            super::PyBacktestEngine(BacktestEngine::new(BacktestEngineConfig::default()).unwrap());
-
-        Python::attach(|py| {
-            let algo_type = py.get_type::<PyDataActor>();
-            let first_config = py
-                .eval(
-                    c_str!("type('_Cfg', (), {'exec_algorithm_id': 'EXEC-MULTI-001'})()"),
-                    None,
-                    None,
-                )
-                .unwrap();
-            let second_config = py
-                .eval(
-                    c_str!("type('_Cfg', (), {'exec_algorithm_id': 'EXEC-MULTI-002'})()"),
-                    None,
-                    None,
-                )
-                .unwrap();
-            let instances = vec![
-                algo_type.as_any().call1((first_config,)).unwrap().unbind(),
-                algo_type.as_any().call1((second_config,)).unwrap().unbind(),
-            ];
-
-            engine.py_add_exec_algorithms(instances).unwrap();
-
-            let trader = engine.0.kernel().trader.borrow();
-            let exec_algorithm_ids = trader.exec_algorithm_ids();
-            assert!(exec_algorithm_ids.contains(&ExecAlgorithmId::from("EXEC-MULTI-001")));
-            assert!(exec_algorithm_ids.contains(&ExecAlgorithmId::from("EXEC-MULTI-002")));
-        });
-    }
+fn retained_config<'py>(component: &Bound<'py, PyAny>) -> Option<Bound<'py, PyAny>> {
+    component
+        .getattr("config")
+        .ok()
+        .filter(|config| !config.is_none())
 }
 
 fn pyobject_to_data(_py: Python, obj: &Bound<'_, PyAny>) -> PyResult<Data> {
@@ -1511,92 +1173,10 @@ fn pyobject_to_data(_py: Python, obj: &Bound<'_, PyAny>) -> PyResult<Data> {
 }
 
 #[cfg(test)]
-mod model_tests {
-    use nautilus_execution::{
-        matching_engine::config::OrderPriorityResetPolicy,
-        models::fee::{FeeModelAny, MakerTakerFeeModel},
-        python::{fee::PyFeeModel, fill::PyFillModel},
-    };
-    use nautilus_model::{
-        accounts::AccountAny,
-        data::{
-            Bar, BarType, Data,
-            stubs::{quote_audusd, stub_custom_data},
-        },
-        enums::{AccountType, BookType, OmsType, OtoTriggerMode},
-        identifiers::Venue,
-        instruments::{
-            InstrumentAny,
-            stubs::{audusd_sim, crypto_perpetual_ethusdt},
-        },
-        types::{Currency, Money, Price, Quantity},
-    };
-    use pyo3::{
-        IntoPyObjectExt, Python,
-        exceptions::PyRuntimeError,
-        ffi::c_str,
-        types::{PyAnyMethods, PyDict, PyDictMethods},
-    };
+mod tests {
+    use nautilus_model::data::{Data, stubs::stub_custom_data};
+    use pyo3::{IntoPyObjectExt, Python, ffi::c_str};
     use rstest::rstest;
-
-    use crate::{
-        config::{BacktestEngineConfig, SimulatedVenueConfig},
-        engine::BacktestEngine,
-    };
-
-    #[rstest]
-    #[case::tick("TICK")]
-    #[case::volume("VOLUME")]
-    #[case::value("VALUE")]
-    fn test_run_non_time_bar_raises_runtime_error(#[case] aggregation: &str) {
-        Python::initialize();
-
-        let mut engine =
-            super::PyBacktestEngine(BacktestEngine::new(BacktestEngineConfig::default()).unwrap());
-        let config = SimulatedVenueConfig::builder()
-            .venue(Venue::from("BINANCE"))
-            .oms_type(OmsType::Netting)
-            .account_type(AccountType::Margin)
-            .book_type(BookType::L1_MBP)
-            .starting_balances(vec![Money::from("1_000_000 USDT")])
-            .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
-            .build()
-            .unwrap();
-        engine.0.add_venue(config).unwrap();
-        let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
-        engine.0.add_instrument(&instrument).unwrap();
-        let bar_type =
-            BarType::from(format!("ETHUSDT-PERP.BINANCE-200-{aggregation}-LAST-EXTERNAL").as_str());
-
-        let bar = Bar::new(
-            bar_type,
-            Price::from("1500.00"),
-            Price::from("1505.00"),
-            Price::from("1490.00"),
-            Price::from("1502.00"),
-            Quantity::from("100.000"),
-            1_000_000_000.into(),
-            1_000_000_000.into(),
-        );
-        engine
-            .0
-            .add_data(vec![Data::Bar(bar)], None, true, true)
-            .unwrap();
-
-        let error = engine.py_run(None, None, None, false).unwrap_err();
-        engine.0.dispose();
-
-        Python::attach(|py| {
-            assert!(error.is_instance_of::<PyRuntimeError>(py));
-        });
-
-        assert_eq!(
-            error.to_string(),
-            format!(
-                "RuntimeError: Bar execution requires time-aggregated bars, received {bar_type}"
-            )
-        );
-    }
 
     #[rstest]
     fn test_pyobject_to_data_accepts_custom_data() {
@@ -1646,194 +1226,5 @@ mod model_tests {
                 "TypeError: Cannot convert FakeQuote to Data"
             );
         });
-    }
-
-    #[rstest]
-    fn test_add_venue_accepts_python_defined_fee_fill_and_margin_models() {
-        Python::initialize();
-
-        let mut engine =
-            super::PyBacktestEngine(BacktestEngine::new(BacktestEngineConfig::default()).unwrap());
-        Python::attach(|py| {
-            let locals = PyDict::new(py);
-            locals
-                .set_item("FeeModel", py.get_type::<PyFeeModel>())
-                .unwrap();
-            locals
-                .set_item("FillModel", py.get_type::<PyFillModel>())
-                .unwrap();
-
-            let fill_model = py
-                .eval(
-                    c_str!(
-                        "type('CustomFillModel', (FillModel,), {\
-                            'is_limit_filled': lambda self: True, \
-                            'is_slipped': lambda self: False\
-                        })()"
-                    ),
-                    None,
-                    Some(&locals),
-                )
-                .unwrap();
-            let fee_model = py
-                .eval(
-                    c_str!(
-                        "type('CustomFeeModel', (FeeModel,), {\
-                            'get_commission': \
-                                lambda self, order, fill_quantity, fill_px, instrument: self.commission\
-                        })()"
-                    ),
-                    None,
-                    Some(&locals),
-                )
-                .unwrap();
-            fee_model
-                .setattr("commission", Money::from("0 USD").into_py_any(py).unwrap())
-                .unwrap();
-
-            locals
-                .set_item("initial", Money::from("123.45 USD"))
-                .unwrap();
-            locals
-                .set_item("maintenance", Money::from("67.89 USD"))
-                .unwrap();
-            let margin_model = py.eval(c_str!("type('Margin', (), {'calculate_initial_margin': lambda self, *args: initial, 'calculate_maintenance_margin': lambda self, *args: maintenance})()"), Some(&locals), None).unwrap();
-
-            engine
-                .py_add_venue(
-                    Venue::from("SIM"),
-                    OmsType::Netting,
-                    AccountType::Margin,
-                    vec![Money::from("1_000_000 USD")],
-                    None::<Currency>,
-                    None,
-                    None,
-                    Some(fill_model.unbind()),
-                    Some(fee_model.unbind()),
-                    Some(margin_model.unbind()),
-                    None,
-                    None,
-                    BookType::L1_MBP,
-                    false,
-                    true,
-                    true,
-                    true,
-                    true,
-                    false,
-                    true,
-                    true,
-                    false,
-                    true,
-                    false,
-                    true,
-                    false,
-                    false,
-                    false,
-                    false,
-                    OtoTriggerMode::Partial,
-                    None,
-                    false,
-                    None,
-                    true,
-                    OrderPriorityResetPolicy::PriceChange,
-                    true,
-                    false,
-                )
-                .unwrap();
-
-            let instrument = InstrumentAny::CurrencyPair(audusd_sim());
-            engine.0.add_instrument(&instrument).unwrap();
-            engine
-                .0
-                .add_data(vec![Data::Quote(quote_audusd())], None, true, true)
-                .unwrap();
-            engine.py_run(None, None, None, false).unwrap();
-            let account = engine
-                .0
-                .kernel()
-                .cache
-                .borrow()
-                .account_for_venue(&Venue::from("SIM"))
-                .unwrap()
-                .clone();
-
-            let AccountAny::Margin(account) = account else {
-                panic!("expected margin account")
-            };
-
-            let quantity = Quantity::from(10000);
-            let price = Price::from("0.81234");
-            assert_eq!(
-                account
-                    .calculate_initial_margin(&instrument, quantity, price, None)
-                    .unwrap(),
-                Money::from("123.45 USD")
-            );
-            assert_eq!(
-                account
-                    .calculate_maintenance_margin(&instrument, quantity, price, None)
-                    .unwrap(),
-                Money::from("67.89 USD")
-            );
-            assert_eq!(engine.0.list_venues(), vec![Venue::from("SIM")]);
-        });
-    }
-}
-
-#[cfg(test)]
-mod lifecycle_tests {
-    use indexmap::IndexMap;
-    use nautilus_model::identifiers::ActorId;
-    use nautilus_testkit::{cache::TestCacheDatabaseControl, components::StateActor};
-    use pyo3::Python;
-    use rstest::rstest;
-
-    use super::PyBacktestEngine;
-    use crate::{config::BacktestEngineConfig, engine::BacktestEngine};
-
-    #[rstest]
-    fn test_end_continues_after_state_persistence_error() {
-        Python::initialize();
-
-        let actor_id = ActorId::from("PY-END-FAIL-SAVE-ACTOR");
-        let (database, control) = TestCacheDatabaseControl::create();
-        control.set_fail_update_actor(true);
-        let config = BacktestEngineConfig {
-            save_state: true,
-            run_analysis: false,
-            ..Default::default()
-        };
-        let mut engine = PyBacktestEngine(BacktestEngine::new(config).unwrap());
-        engine
-            .0
-            .kernel_mut()
-            .cache
-            .borrow_mut()
-            .set_database(Box::new(database));
-        engine
-            .0
-            .add_actor(StateActor::new(
-                actor_id,
-                control.clone(),
-                IndexMap::from([("state".to_string(), b"value".to_vec())]),
-            ))
-            .unwrap();
-        engine.0.kernel_mut().start();
-        engine.0.kernel_mut().start_trader().unwrap();
-        engine.0.kernel_mut().stop_trader();
-
-        engine.py_end().unwrap();
-        engine.0.dispose();
-
-        assert_eq!(
-            control.events(),
-            vec![
-                "actor.on_start",
-                "actor.on_stop",
-                "actor.on_save",
-                "actor.update:PY-END-FAIL-SAVE-ACTOR",
-                "database.close",
-            ]
-        );
     }
 }

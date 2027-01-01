@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -64,11 +64,13 @@ use super::{
 };
 use crate::{
     common::{
-        enums::{BybitExecType, BybitOrderStatus, BybitProductType},
+        enums::{
+            BybitExecType, BybitOrderStatus, BybitOrderType, BybitProductType, BybitStopOrderType,
+        },
         parse::{
             bybit_rejection_due_post_only, extract_raw_symbol, get_currency, is_price_unset,
             make_bybit_symbol, parse_instrument_price, parse_millis_timestamp,
-            parse_quantity_with_precision,
+            parse_quantity_with_precision, spot_cancel_after_trigger,
         },
     },
     http::{error::is_bybit_ambiguous_order_error_code, models::BybitFeeRate},
@@ -125,6 +127,24 @@ pub struct OrderStateSnapshot {
     pub ts_price: Option<UnixNanos>,
     pub ts_trigger_price: Option<UnixNanos>,
     pub ts_venue: Option<UnixNanos>,
+}
+
+impl OrderStateSnapshot {
+    fn new(
+        quantity: Quantity,
+        price: Option<Price>,
+        trigger_price: Option<Price>,
+        ts_venue: Option<UnixNanos>,
+    ) -> Self {
+        Self {
+            quantity,
+            price,
+            trigger_price,
+            ts_price: price.and(ts_venue),
+            ts_trigger_price: trigger_price.and(ts_venue),
+            ts_venue,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -274,13 +294,21 @@ impl WsDispatchState {
     pub(crate) fn seed_order_snapshot(&self, order: &OrderAny) {
         self.order_snapshots.insert(
             order.client_order_id(),
-            OrderStateSnapshot {
-                quantity: order.quantity(),
-                price: order.price(),
-                trigger_price: order.trigger_price(),
-                ..Default::default()
-            },
+            OrderStateSnapshot::new(order.quantity(), order.price(), order.trigger_price(), None),
         );
+    }
+
+    pub(crate) fn seed_restored_order_snapshot(&self, order: &OrderAny, ts_last: UnixNanos) {
+        self.order_snapshots
+            .entry(order.client_order_id())
+            .or_insert_with(|| {
+                OrderStateSnapshot::new(
+                    order.quantity(),
+                    order.price(),
+                    order.trigger_price(),
+                    Some(ts_last),
+                )
+            });
     }
 
     pub(crate) fn seed_report_snapshot(
@@ -288,17 +316,51 @@ impl WsDispatchState {
         client_order_id: ClientOrderId,
         report: &OrderStatusReport,
     ) {
-        let ts_venue = Some(report.ts_last);
         self.order_snapshots
             .entry(client_order_id)
-            .or_insert_with(|| OrderStateSnapshot {
-                quantity: report.quantity,
-                price: report.price,
-                trigger_price: report.trigger_price,
-                ts_price: report.price.and(ts_venue),
-                ts_trigger_price: report.trigger_price.and(ts_venue),
-                ts_venue,
+            .or_insert_with(|| {
+                OrderStateSnapshot::new(
+                    report.quantity,
+                    report.price,
+                    report.trigger_price,
+                    Some(report.ts_last),
+                )
             });
+    }
+
+    pub(crate) fn observe_reconciled_spot_stop(&self, event: &OrderEventAny) {
+        let cid = event.client_order_id();
+        let _guard = self.lock_order_lifecycle();
+
+        let Some(identity) = self.order_identities.get(&cid) else {
+            return;
+        };
+
+        if identity.instrument_id != event.instrument_id()
+            || identity.strategy_id != event.strategy_id()
+            || !TRIGGERABLE_ORDER_TYPES.contains(&identity.order_type)
+        {
+            return;
+        }
+
+        match event {
+            OrderEventAny::Accepted(_) => self.insert_accepted(cid),
+            OrderEventAny::Triggered(_) | OrderEventAny::Filled(_) => {
+                self.insert_accepted(cid);
+                self.insert_triggered(cid);
+            }
+            OrderEventAny::Updated(updated) => {
+                let mut snapshot = OrderStateSnapshot::new(
+                    updated.quantity,
+                    updated.price,
+                    updated.trigger_price,
+                    Some(updated.ts_event),
+                );
+
+                record_order_snapshot(&mut snapshot, cid, false, self);
+            }
+            _ => {}
+        }
     }
 
     pub(crate) fn track_quote_market_order(&self, order: &OrderAny, product: BybitProductType) {
@@ -402,9 +464,13 @@ impl WsDispatchState {
         self.execution_ids.remove(trade_id);
     }
 
-    fn insert_triggered(&self, cid: ClientOrderId) {
+    pub(crate) fn insert_triggered(&self, cid: ClientOrderId) -> bool {
+        if self.triggered_orders.contains(&cid) {
+            return false;
+        }
+
         self.evict_if_full(&self.triggered_orders);
-        self.triggered_orders.insert(cid);
+        self.triggered_orders.insert(cid)
     }
 
     pub(crate) fn set_repay_sender(&self, tx: tokio::sync::mpsc::UnboundedSender<RepayRequest>) {
@@ -604,6 +670,30 @@ fn parse_execution_fee_rate(fee_rate: &BybitFeeRate) -> anyhow::Result<MakerTake
     Ok(MakerTakerFeeRates::new(maker, taker))
 }
 
+fn is_spot_limit_or_stop(order: &BybitWsAccountOrder) -> bool {
+    order.category.is_spot()
+        && (order.order_type == BybitOrderType::Limit
+            || order.stop_order_type == BybitStopOrderType::Stop)
+}
+
+fn is_spot_terminal_replay(
+    order: &BybitWsAccountOrder,
+    client_order_id: Option<ClientOrderId>,
+    state: &WsDispatchState,
+) -> bool {
+    is_spot_limit_or_stop(order)
+        && client_order_id.is_some_and(|cid| state.order_was_terminal(cid))
+        && matches!(
+            order.order_status,
+            BybitOrderStatus::New
+                | BybitOrderStatus::Triggered
+                | BybitOrderStatus::Rejected
+                | BybitOrderStatus::Canceled
+                | BybitOrderStatus::PartiallyFilledCanceled
+                | BybitOrderStatus::Deactivated
+        )
+}
+
 /// Dispatches a single order status update.
 ///
 /// Tracked orders produce lifecycle events (`OrderAccepted`, `OrderTriggered`,
@@ -622,6 +712,10 @@ fn dispatch_order_update(
     } else {
         Some(ClientOrderId::new(order.order_link_id))
     };
+
+    if is_spot_terminal_replay(order, client_order_id, state) {
+        return;
+    }
 
     let identity = client_order_id
         .as_ref()
@@ -686,33 +780,19 @@ fn dispatch_order_update(
                 return;
             }
 
-            if triggerable && !state.filled_orders.contains(&client_order_id) {
-                ensure_accepted_emitted(
+            if (triggerable || order.category.is_spot())
+                && !state.filled_orders.contains(&client_order_id)
+            {
+                ensure_order_events(
                     client_order_id,
                     account_id,
                     venue_order_id,
                     &identity,
+                    true,
                     ts_init,
                     state,
                     emitter,
                 );
-                state.insert_triggered(client_order_id);
-
-                let triggered = OrderTriggered::new(
-                    emitter.trader_id(),
-                    identity.strategy_id,
-                    identity.instrument_id,
-                    client_order_id,
-                    UUID4::new(),
-                    ts_init,
-                    ts_init,
-                    false,
-                    Some(venue_order_id),
-                    Some(account_id),
-                    None,
-                );
-
-                emitter.send_order_event(OrderEventAny::Triggered(triggered));
             }
 
             emit_order_updated_if_changed(
@@ -727,26 +807,15 @@ fn dispatch_order_update(
                 emitter,
             );
         }
-        BybitOrderStatus::Rejected => {
-            dispatch_order_rejected(
-                order,
-                instrument,
-                client_order_id,
-                &identity,
-                account_id,
-                ts_init,
-                state,
-                emitter,
-            );
-        }
         BybitOrderStatus::PartiallyFilled => {
             // Fills arrive on the execution channel; no event needed here.
             // Ensure accepted was emitted so the fill has a valid prior state.
-            ensure_accepted_emitted(
+            ensure_order_events(
                 client_order_id,
                 account_id,
                 venue_order_id,
                 &identity,
+                order.category.is_spot(),
                 ts_init,
                 state,
                 emitter,
@@ -779,10 +848,11 @@ fn dispatch_order_update(
                 emitter,
             );
         }
-        BybitOrderStatus::Canceled
+        BybitOrderStatus::Rejected
+        | BybitOrderStatus::Canceled
         | BybitOrderStatus::PartiallyFilledCanceled
         | BybitOrderStatus::Deactivated => {
-            dispatch_order_canceled(
+            dispatch_order_canceled_or_rejected(
                 order,
                 instrument,
                 client_order_id,
@@ -814,12 +884,17 @@ fn dispatch_order_created(
         && !state.filled_orders.contains(&client_order_id)
         && !state.triggered_orders.contains(&client_order_id);
 
-    if first_accept {
-        ensure_accepted_emitted(
+    let triggered = order.category.is_spot()
+        && order.order_status == BybitOrderStatus::New
+        && TRIGGERABLE_ORDER_TYPES.contains(&identity.order_type);
+
+    if first_accept || triggered {
+        ensure_order_events(
             client_order_id,
             account_id,
             VenueOrderId::new(order.order_id),
             identity,
+            triggered,
             ts_init,
             state,
             emitter,
@@ -843,78 +918,6 @@ fn dispatch_order_created(
     clippy::too_many_arguments,
     reason = "status handling shares the dispatcher's order context"
 )]
-fn dispatch_order_rejected(
-    order: &BybitWsAccountOrder,
-    instrument: &InstrumentAny,
-    client_order_id: ClientOrderId,
-    identity: &OrderIdentity,
-    account_id: AccountId,
-    ts_init: UnixNanos,
-    state: &WsDispatchState,
-    emitter: &ExecutionEventEmitter,
-) {
-    release_canceled_quote_market_fills(client_order_id, state, emitter);
-    let filled_qty = parse_quantity_with_precision(
-        &order.cum_exec_qty,
-        instrument.size_precision(),
-        "order.cumExecQty",
-    )
-    .unwrap_or_default();
-    let venue_order_id = VenueOrderId::new(order.order_id);
-
-    if filled_qty.is_positive() {
-        // Partially filled then rejected - treat as canceled
-        ensure_accepted_emitted(
-            client_order_id,
-            account_id,
-            venue_order_id,
-            identity,
-            ts_init,
-            state,
-            emitter,
-        );
-
-        let canceled = OrderCanceled::new(
-            emitter.trader_id(),
-            identity.strategy_id,
-            identity.instrument_id,
-            client_order_id,
-            UUID4::new(),
-            ts_init,
-            ts_init,
-            false,
-            Some(venue_order_id),
-            Some(account_id),
-            None,
-            None,
-        );
-        cleanup_terminal_when_ready(client_order_id, filled_qty, state);
-        emitter.send_order_event(OrderEventAny::Canceled(canceled));
-    } else {
-        let reason = if order.reject_reason.is_empty() {
-            Ustr::from("Order rejected by venue")
-        } else {
-            order.reject_reason
-        };
-
-        cleanup_terminal_when_ready(client_order_id, filled_qty, state);
-
-        emitter.emit_order_rejected_event(
-            identity.strategy_id,
-            identity.instrument_id,
-            client_order_id,
-            reason.as_str(),
-            ts_init,
-            bybit_rejection_due_post_only(reason.as_str()),
-            None,
-        );
-    }
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "status handling shares the dispatcher's order context"
-)]
 fn dispatch_order_filled(
     order: &BybitWsAccountOrder,
     instrument: &InstrumentAny,
@@ -928,11 +931,12 @@ fn dispatch_order_filled(
     // Fills arrive on the execution channel; no event needed here.
     // Ensure accepted was emitted so the fill has a valid prior state.
     let venue_order_id = VenueOrderId::new(order.order_id);
-    ensure_accepted_emitted(
+    ensure_order_events(
         client_order_id,
         account_id,
         venue_order_id,
         identity,
+        order.category.is_spot(),
         ts_init,
         state,
         emitter,
@@ -983,7 +987,7 @@ fn dispatch_order_filled(
     clippy::too_many_arguments,
     reason = "status handling shares the dispatcher's order context"
 )]
-fn dispatch_order_canceled(
+fn dispatch_order_canceled_or_rejected(
     order: &BybitWsAccountOrder,
     instrument: &InstrumentAny,
     client_order_id: ClientOrderId,
@@ -993,6 +997,15 @@ fn dispatch_order_canceled(
     state: &WsDispatchState,
     emitter: &ExecutionEventEmitter,
 ) {
+    // HTTP may have confirmed cancellation while fast fills still need the venue ID.
+    if is_spot_limit_or_stop(order)
+        && state
+            .terminal_order_quantities
+            .contains_key(&client_order_id)
+    {
+        return;
+    }
+
     release_canceled_quote_market_fills(client_order_id, state, emitter);
     let filled_qty = parse_quantity_with_precision(
         &order.cum_exec_qty,
@@ -1004,29 +1017,45 @@ fn dispatch_order_canceled(
     // Bybit reports a post-only order that would take liquidity as
     // Cancelled with rejectReason=EC_PostOnlyWillTakeLiquidity,
     // not Rejected. Surface it as OrderRejected carrying due_post_only.
-    if filled_qty.is_zero() && bybit_rejection_due_post_only(order.reject_reason.as_str()) {
+    let due_post_only = bybit_rejection_due_post_only(order.reject_reason.as_str());
+    let rejected =
+        filled_qty.is_zero() && (order.order_status == BybitOrderStatus::Rejected || due_post_only);
+    let triggered = order.category.is_spot()
+        && TRIGGERABLE_ORDER_TYPES.contains(&identity.order_type)
+        && spot_cancel_after_trigger(order.order_status, filled_qty);
+    let venue_order_id = VenueOrderId::new(order.order_id);
+
+    if !rejected || triggered {
+        ensure_order_events(
+            client_order_id,
+            account_id,
+            venue_order_id,
+            identity,
+            triggered,
+            ts_init,
+            state,
+            emitter,
+        );
+    }
+
+    if rejected {
+        let reason = if order.reject_reason.is_empty() {
+            "Order rejected by venue"
+        } else {
+            order.reject_reason.as_str()
+        };
+
         cleanup_terminal_when_ready(client_order_id, filled_qty, state);
         emitter.emit_order_rejected_event(
             identity.strategy_id,
             identity.instrument_id,
             client_order_id,
-            order.reject_reason.as_str(),
+            reason,
             ts_init,
-            true,
+            due_post_only,
             None,
         );
     } else {
-        let venue_order_id = VenueOrderId::new(order.order_id);
-        ensure_accepted_emitted(
-            client_order_id,
-            account_id,
-            venue_order_id,
-            identity,
-            ts_init,
-            state,
-            emitter,
-        );
-
         let canceled = OrderCanceled::new(
             emitter.trader_id(),
             identity.strategy_id,
@@ -1237,11 +1266,12 @@ fn dispatch_execution_fill<'a>(
         }
     };
 
-    ensure_accepted_emitted(
+    ensure_order_events(
         client_order_id,
         account_id,
         filled.venue_order_id,
         &identity,
+        spot,
         ts_init,
         state,
         emitter,
@@ -1374,13 +1404,30 @@ fn dispatch_execution_fill_fast(
         venue_position_id,
         ts_init,
     ) {
-        Ok(report) => dispatch_fast_fill_report(
-            report,
-            client_order_id.filter(|_| identity.is_some()),
-            instrument,
-            state,
-            emitter,
-        ),
+        Ok(report) => {
+            if exec.category.is_spot()
+                && let (Some(client_order_id), Some(identity)) =
+                    (client_order_id, identity.as_ref())
+            {
+                emit_triggered(
+                    client_order_id,
+                    account_id,
+                    venue_order_id,
+                    identity,
+                    ts_init,
+                    state,
+                    emitter,
+                );
+            }
+
+            dispatch_fast_fill_report(
+                report,
+                client_order_id.filter(|_| identity.is_some()),
+                instrument,
+                state,
+                emitter,
+            );
+        }
         Err(e) => {
             state.remove_execution(trade_id);
             log::error!("Failed to parse fast fill report for {trade_id}: {e:#}");
@@ -2219,14 +2266,12 @@ fn parse_order_snapshot(
     let trigger_price = parse_price(&order.trigger_price, "order.triggerPrice")?;
 
     let ts_venue = parse_millis_timestamp(&order.updated_time, "order.updatedTime").ok();
-    Some(OrderStateSnapshot {
+    Some(OrderStateSnapshot::new(
         quantity,
         price,
         trigger_price,
-        ts_price: price.and(ts_venue),
-        ts_trigger_price: trigger_price.and(ts_venue),
         ts_venue,
-    })
+    ))
 }
 
 fn is_snapshot_updated(snapshot: &OrderStateSnapshot, previous: &OrderStateSnapshot) -> bool {
@@ -2361,6 +2406,78 @@ pub(crate) fn record_venue_order_id(
         .insert(venue_order_id, client_order_id);
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "acceptance and trigger events share the tracked order context"
+)]
+pub(crate) fn ensure_order_events(
+    client_order_id: ClientOrderId,
+    account_id: AccountId,
+    venue_order_id: VenueOrderId,
+    identity: &OrderIdentity,
+    triggered: bool,
+    ts_init: UnixNanos,
+    state: &WsDispatchState,
+    emitter: &ExecutionEventEmitter,
+) {
+    ensure_accepted_emitted(
+        client_order_id,
+        account_id,
+        venue_order_id,
+        identity,
+        ts_init,
+        state,
+        emitter,
+    );
+
+    if triggered {
+        emit_triggered(
+            client_order_id,
+            account_id,
+            venue_order_id,
+            identity,
+            ts_init,
+            state,
+            emitter,
+        );
+    }
+}
+
+fn emit_triggered(
+    client_order_id: ClientOrderId,
+    account_id: AccountId,
+    venue_order_id: VenueOrderId,
+    identity: &OrderIdentity,
+    ts_init: UnixNanos,
+    state: &WsDispatchState,
+    emitter: &ExecutionEventEmitter,
+) {
+    if !TRIGGERABLE_ORDER_TYPES.contains(&identity.order_type)
+        || state.filled_orders.contains(&client_order_id)
+        || (!state.insert_triggered(client_order_id)
+            && BybitProductType::from_suffix(identity.instrument_id.symbol.as_str())
+                == Some(BybitProductType::Spot))
+    {
+        return;
+    }
+
+    let triggered = OrderTriggered::new(
+        emitter.trader_id(),
+        identity.strategy_id,
+        identity.instrument_id,
+        client_order_id,
+        UUID4::new(),
+        ts_init,
+        ts_init,
+        false,
+        Some(venue_order_id),
+        Some(account_id),
+        None,
+    );
+
+    emitter.send_order_event(OrderEventAny::Triggered(triggered));
+}
+
 /// Synthesizes and emits `OrderAccepted` if one has not yet been emitted for
 /// this order. Handles fast-filling orders that skip the `New` state on Bybit.
 fn ensure_accepted_emitted(
@@ -2375,6 +2492,17 @@ fn ensure_accepted_emitted(
     record_venue_order_id(client_order_id, venue_order_id, state);
     if state.emitted_accepted.contains(&client_order_id) {
         return;
+    }
+
+    // A private acceptance won the race, so the REST timestamp cannot suppress earlier amendments
+    if TRIGGERABLE_ORDER_TYPES.contains(&identity.order_type)
+        && BybitProductType::from_suffix(identity.instrument_id.symbol.as_str())
+            == Some(BybitProductType::Spot)
+        && let Some(mut snapshot) = state.order_snapshots.get_mut(&client_order_id)
+    {
+        snapshot.ts_venue = None;
+        snapshot.ts_price = None;
+        snapshot.ts_trigger_price = None;
     }
 
     state.insert_accepted(client_order_id);
@@ -2563,6 +2691,7 @@ mod tests {
         common::{
             enums::{
                 BybitExecType, BybitMarketUnit, BybitOrderSide, BybitOrderType, BybitProductType,
+                BybitStopOrderType,
             },
             parse::{
                 parse_inverse_instrument, parse_linear_instrument, parse_option_instrument,
@@ -2834,6 +2963,206 @@ mod tests {
         exec["execFee"] = "0.0000015".into();
         exec["feeCurrency"] = "BTC".into();
         serde_json::from_value(value).unwrap()
+    }
+
+    fn spot_stop_message(status: &str, filled_qty: &str) -> BybitWsMessage {
+        let mut msg = order_msg("spot-stop", status, filled_qty);
+        let order = &mut msg.data[0];
+        order.category = BybitProductType::Spot;
+        order.stop_order_type = BybitStopOrderType::Stop;
+        order.trigger_price = "51000.1".to_string();
+        order.last_price_on_created = Ustr::from("49000.2");
+        BybitWsMessage::AccountOrder(msg)
+    }
+
+    #[rstest]
+    #[case::triggered("Triggered", "0")]
+    #[case::post_only("Cancelled", "0")]
+    #[case::active("New", "0")]
+    #[case::partial("PartiallyFilled", "0.1")]
+    #[case::filled("Filled", "0.5")]
+    #[case::partial_cancel("PartiallyFilledCanceled", "0.1")]
+    #[case::partial_reject("Rejected", "0.1")]
+    fn test_spot_stop_trigger_on_first_active_update(
+        #[case] status: &str,
+        #[case] filled_qty: &str,
+    ) {
+        let instrument = spot_instrument();
+        let instruments = build_instruments(std::slice::from_ref(&instrument));
+        let (emitter, mut rx) = create_emitter();
+        let state = WsDispatchState::default();
+        let cid = ClientOrderId::from("spot-stop");
+        let vid = VenueOrderId::from("ord-1");
+        state.order_identities.insert(
+            cid,
+            OrderIdentity {
+                instrument_id: instrument.id(),
+                order_type: OrderType::StopLimit,
+                ..default_identity()
+            },
+        );
+
+        let dispatch = |message: &BybitWsMessage| {
+            dispatch_ws_message(
+                message,
+                test_account_id(),
+                &instruments,
+                get_atomic_clock_realtime(),
+                &state,
+                &emitter,
+            );
+        };
+
+        dispatch(&spot_stop_message("Untriggered", "0"));
+
+        let ExecutionEvent::Order(OrderEventAny::Accepted(accepted)) = rx.try_recv().unwrap()
+        else {
+            panic!("expected acceptance");
+        };
+
+        assert_eq!(accepted.client_order_id, cid);
+        assert_eq!(accepted.venue_order_id, vid);
+        assert!(rx.try_recv().is_err());
+
+        let mut update = spot_stop_message(status, filled_qty);
+
+        if status == "Cancelled"
+            && let BybitWsMessage::AccountOrder(msg) = &mut update
+        {
+            msg.data[0].reject_reason = Ustr::from("EC_PostOnlyWillTakeLiquidity");
+        }
+
+        dispatch(&update);
+
+        let ExecutionEvent::Order(OrderEventAny::Triggered(triggered)) = rx.try_recv().unwrap()
+        else {
+            panic!("expected trigger");
+        };
+
+        assert_eq!(triggered.client_order_id, cid);
+        assert_eq!(triggered.venue_order_id, Some(vid));
+        assert_eq!(triggered.account_id, Some(test_account_id()));
+        assert_eq!(triggered.instrument_id, instrument.id());
+        assert_eq!(triggered.strategy_id, StrategyId::from("S-001"));
+
+        if matches!(status, "Rejected" | "PartiallyFilledCanceled") {
+            let ExecutionEvent::Order(OrderEventAny::Canceled(canceled)) = rx.try_recv().unwrap()
+            else {
+                panic!("expected cancellation");
+            };
+
+            assert_eq!(canceled.client_order_id, cid);
+            assert_eq!(canceled.venue_order_id, Some(vid));
+            assert!(state.order_was_terminal(cid));
+        } else if status == "Cancelled" {
+            let ExecutionEvent::Order(OrderEventAny::Rejected(rejected)) = rx.try_recv().unwrap()
+            else {
+                panic!("expected post-only rejection");
+            };
+
+            assert!(rejected.due_post_only);
+            assert_eq!(rejected.client_order_id, cid);
+            assert_eq!(rejected.reason, "EC_PostOnlyWillTakeLiquidity");
+        }
+
+        dispatch(&spot_stop_message("Triggered", "0"));
+        dispatch(&spot_stop_message("New", "0"));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[rstest]
+    #[case::stop_limit(OrderType::StopLimit, true)]
+    #[case::limit_if_touched(OrderType::LimitIfTouched, true)]
+    #[case::stop_market(OrderType::StopMarket, false)]
+    #[case::market_if_touched(OrderType::MarketIfTouched, false)]
+    fn test_spot_stop_fill_before_status(
+        #[case] order_type: OrderType,
+        #[case] triggerable: bool,
+        #[values(false, true)] fast: bool,
+    ) {
+        let instrument = spot_instrument();
+        let instruments = build_instruments(std::slice::from_ref(&instrument));
+        let (emitter, mut rx) = create_emitter();
+        let state = WsDispatchState::new(fast);
+        cache_fee_rates(&state, &instrument);
+        let cid = ClientOrderId::from("spot-stop");
+        let vid = VenueOrderId::from("ord-1");
+        state.order_identities.insert(
+            cid,
+            OrderIdentity {
+                instrument_id: instrument.id(),
+                order_type,
+                ..default_identity()
+            },
+        );
+
+        let message = if fast {
+            let mut msg = fast_execution_msg(false, cid.as_str());
+            msg.data[0].category = BybitProductType::Spot;
+            BybitWsMessage::AccountExecutionFast(msg)
+        } else {
+            let mut msg =
+                spot_execution_msg(cid.as_str(), vid.as_str(), "fill-1", "Buy", "0.5", "0");
+
+            if triggerable {
+                msg.data[0].order_type = BybitOrderType::Limit;
+            }
+
+            BybitWsMessage::AccountExecution(msg)
+        };
+
+        for _ in 0..2 {
+            dispatch_ws_message(
+                &message,
+                test_account_id(),
+                &instruments,
+                get_atomic_clock_realtime(),
+                &state,
+                &emitter,
+            );
+        }
+
+        let ExecutionEvent::Order(OrderEventAny::Accepted(accepted)) = rx.try_recv().unwrap()
+        else {
+            panic!("expected acceptance");
+        };
+
+        assert_eq!(accepted.client_order_id, cid);
+        assert_eq!(accepted.venue_order_id, vid);
+
+        if triggerable {
+            let ExecutionEvent::Order(OrderEventAny::Triggered(triggered)) = rx.try_recv().unwrap()
+            else {
+                panic!("expected trigger");
+            };
+
+            assert_eq!(triggered.client_order_id, cid);
+            assert_eq!(triggered.venue_order_id, Some(vid));
+        }
+
+        let event = rx.try_recv().unwrap();
+        if fast {
+            let ExecutionEvent::Report(ExecutionReport::Fill(report)) = event else {
+                panic!("expected fast fill report");
+            };
+
+            assert_eq!(report.client_order_id, Some(cid));
+            assert_eq!(report.venue_order_id, vid);
+            assert_eq!(report.trade_id, TradeId::from("fast-1"));
+            assert_eq!(report.last_qty, Quantity::from("0.5"));
+        } else {
+            let ExecutionEvent::Order(OrderEventAny::Filled(filled)) = event else {
+                panic!("expected fill event");
+            };
+
+            assert_eq!(filled.client_order_id, cid);
+            assert_eq!(filled.venue_order_id, vid);
+            assert_eq!(filled.order_type, order_type);
+            assert_eq!(filled.trade_id, TradeId::from("fill-1"));
+            assert_eq!(filled.last_qty, Quantity::from("0.5"));
+        }
+
+        assert!(rx.try_recv().is_err());
     }
 
     #[rstest]

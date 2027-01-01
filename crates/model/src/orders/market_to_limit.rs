@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -461,19 +461,16 @@ impl Order for MarketToLimitOrder {
     }
 
     fn apply(&mut self, event: OrderEventAny) -> Result<(), OrderError> {
-        let updates_slippage = matches!(
-            event,
-            OrderEventAny::Filled(_) | OrderEventAny::FillVoided(_),
-        );
-
         self.core.apply(event.clone())?;
 
-        if let OrderEventAny::Updated(ref event) = event {
-            self.update(event);
-        }
-
-        if updates_slippage && let Some(price) = self.price {
-            self.core.set_slippage(price);
+        match &event {
+            OrderEventAny::Updated(event) => self.update(event),
+            OrderEventAny::Filled(_) | OrderEventAny::FillVoided(_) => {
+                if let Some(price) = self.price {
+                    self.core.set_slippage(price);
+                }
+            }
+            _ => {}
         }
 
         Ok(())

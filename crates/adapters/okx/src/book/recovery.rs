@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -43,7 +43,7 @@ pub(crate) type BookRecovery = Recovery<OKXWsError>;
 /// whose armed snapshot deadline expires on this socket's channels.
 pub(crate) fn spawn_recovery_monitor(
     book_sync: BookSyncTracker,
-    recovery_ws: Option<OKXWebSocketClient>,
+    ws_client: OKXWebSocketClient,
     book_channels: Arc<AtomicMap<InstrumentId, OKXBookChannel>>,
     scope: BookChannelScope,
     snapshot_timeout: Duration,
@@ -57,57 +57,29 @@ pub(crate) fn spawn_recovery_monitor(
             biased;
             () = task_cancel.cancelled() => {}
             () = time::sleep(snapshot_timeout) => {
-                let expired = book_sync.take_expired_snapshots(
+                let expired = book_sync.claim_expired_snapshot_recoveries(
                     &book_channels,
                     scope,
                     Instant::now(),
                 );
 
-                for signal in expired {
+                for (signal, channel, claimed) in expired {
                     signal.log();
-                    start_recovery(
-                        signal.instrument_id,
-                        &book_channels,
-                        &book_sync,
-                        recovery_ws.as_ref(),
-                        snapshot_timeout,
-                        &spawner,
-                    );
+
+                    if let Some(recovery) = claimed {
+                        spawn_recovery_task(
+                            signal.instrument_id,
+                            channel,
+                            recovery,
+                            ws_client.clone(),
+                            snapshot_timeout,
+                            &spawner,
+                        );
+                    }
                 }
             }
         }
     });
-}
-
-pub(crate) fn start_recovery(
-    instrument_id: InstrumentId,
-    book_channels: &Arc<AtomicMap<InstrumentId, OKXBookChannel>>,
-    book_sync: &BookSyncTracker,
-    recovery_ws: Option<&OKXWebSocketClient>,
-    snapshot_timeout: Duration,
-    tasks: &TaskSpawner,
-) {
-    let Some(channel) = book_channels.get_cloned(&instrument_id) else {
-        return;
-    };
-
-    let Some(ws) = recovery_ws.cloned() else {
-        log::error!("No websocket available to recover book for {instrument_id}");
-        return;
-    };
-
-    let Some(recovery) = book_sync.claim_recovery(instrument_id) else {
-        return;
-    };
-
-    spawn_recovery_task(
-        instrument_id,
-        channel,
-        recovery,
-        ws,
-        snapshot_timeout,
-        tasks,
-    );
 }
 
 pub(crate) fn spawn_recovery_task(

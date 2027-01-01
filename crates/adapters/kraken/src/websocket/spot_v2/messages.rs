@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -30,16 +30,20 @@ use super::enums::{
 };
 use crate::{
     common::{
-        enums::{KrakenOrderSide, KrakenOrderType, KrakenSpotTrigger, KrakenTimeInForce},
+        enums::{
+            KrakenAssetClass, KrakenOrderSide, KrakenOrderType, KrakenSpotTrigger,
+            KrakenTimeInForce,
+        },
         serialization::{decimal, optional_decimal},
     },
     websocket::spot_v2::level_3::messages::{KrakenL3Snapshot, KrakenL3UpdateData},
 };
 
-/// Output message types from the Kraken Spot v2 WebSocket handler.
+/// Messages from the Kraken Spot v2 and Unified WebSocket feeds.
 #[derive(Clone, Debug)]
 pub enum KrakenSpotWsMessage {
     Ticker(Vec<KrakenWsTickerData>),
+    DerivativesTicker(Vec<KrakenWsDerivativesTickerData>),
     Trade(Vec<KrakenWsTradeData>),
     Book {
         data: Vec<KrakenWsBookData>,
@@ -96,6 +100,9 @@ pub enum KrakenWsParams {
 pub struct KrakenWsChannelParams {
     /// Channel to subscribe or unsubscribe.
     pub channel: KrakenWsChannel,
+    /// Market of the symbols (Unified WebSocket only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asset_class: Option<KrakenAssetClass>,
     /// Symbols to subscribe for (market data channels).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub symbol: Option<Vec<Ustr>>,
@@ -478,6 +485,22 @@ pub(crate) struct KrakenWsRawMessage {
     pub data: Vec<Box<RawValue>>,
 }
 
+/// Ticker fields read for a derivatives contract on the Unified WebSocket.
+///
+/// Kraken leaves out a field the contract has no value for, such as the funding fields of a
+/// fixed-maturity contract.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct KrakenWsDerivativesTickerData {
+    pub symbol: Ustr,
+    pub timestamp: Timestamp,
+    #[serde(default, with = "optional_decimal")]
+    pub mark: Option<Decimal>,
+    #[serde(default, with = "optional_decimal")]
+    pub relative_funding_rate: Option<Decimal>,
+    #[serde(default)]
+    pub next_funding_rate_time: Option<Timestamp>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct KrakenWsTickerData {
     pub symbol: Ustr,
@@ -721,6 +744,7 @@ mod tests {
     fn test_private_request_debug_redacts_tokens() {
         let channel = KrakenWsChannelParams {
             channel: KrakenWsChannel::Executions,
+            asset_class: None,
             symbol: None,
             snapshot: None,
             depth: None,

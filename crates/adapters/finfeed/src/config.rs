@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -13,14 +13,17 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-//! Configuration for prediction-market requests and polling subscriptions.
+//! Configuration for prediction-market requests, WebSocket streaming, and polling subscriptions.
 
 use nautilus_core::string::secret::SecretString;
 use serde::{Deserialize, Serialize};
 
-use crate::{http::client::FinFeedHttpConfig, instruments::FinFeedInstrumentSelection};
+use crate::{
+    http::client::FinFeedHttpConfig, instruments::FinFeedInstrumentSelection,
+    websocket::client::FinFeedWsConfig,
+};
 
-/// Explicit startup selections and bounded REST, bootstrap, and polling controls.
+/// Explicit startup selections and bounded REST, WebSocket, bootstrap, and polling controls.
 ///
 /// # Bootstrap
 ///
@@ -29,13 +32,15 @@ use crate::{http::client::FinFeedHttpConfig, instruments::FinFeedInstrumentSelec
 ///
 /// # Python Configuration
 ///
-/// Python exposes nested Rust HTTP controls as flat constructor keywords:
+/// Python exposes nested Rust HTTP and WebSocket controls as flat constructor keywords:
 ///
 /// - `http`: `base_url_http`, `proxy_url`, `http_timeout_secs`, `max_concurrent_requests`,
 ///   `attempt_budget`, `min_request_interval_ms`, and `kalshi_metadata_url`.
 /// - `http.retry`: `max_retries`, `retry_delay_initial_ms`, `retry_delay_max_ms`,
 ///   `retry_backoff_factor`, `retry_jitter_ms`, `retry_operation_timeout_ms`,
 ///   `retry_immediate_first`, and `retry_max_elapsed_ms`.
+/// - `ws`: `kalshi_ws_url`, `polymarket_ws_url`, `ws_timeout_secs`, and
+///   `ws_heartbeat_timeout_secs`.
 ///
 /// Omitted or `None` options use Rust defaults. Configuration construction rejects unknown
 /// keywords and wrong types. API keys and proxy URLs expose presence indicators instead of
@@ -61,14 +66,16 @@ pub struct FinFeedDataClientConfig {
     /// REST transport, pacing, retry, and local attempt controls for each connection generation.
     #[builder(default = FinFeedHttpConfig::default())]
     pub http: FinFeedHttpConfig,
+    /// Per-venue WebSocket endpoint and timeout controls for live quotes and trades.
+    #[builder(default = FinFeedWsConfig::default())]
+    pub ws: FinFeedWsConfig,
     /// Exact Polymarket or Kalshi Yes/No outcomes loaded and published before readiness.
     #[builder(default = Vec::new())]
     pub instruments: Vec<FinFeedInstrumentSelection>,
-    /// Delay after each instrument's poll on the same endpoint completes, in milliseconds, in `[100, 86400000]`.
+    /// Delay after each instrument's book or bar poll on the same endpoint completes, in milliseconds, in `[100, 86400000]`.
     #[builder(default = FinFeedDataClientConfig::default().poll_interval_ms)]
     pub poll_interval_ms: u64,
-    /// Maximum latest trades and quotes per poll, independently, in `[1, 10000]`.
-    /// OHLCV requests add one record slot for a running period, within the endpoint limit.
+    /// Base row limit for OHLCV polls in `[1, 10000]`; each request asks for `poll_limit + 1` rows to allow a running period.
     #[builder(default = FinFeedDataClientConfig::default().poll_limit)]
     pub poll_limit: u32,
     /// Whole bootstrap deadline in seconds, including request admission.
@@ -81,6 +88,7 @@ impl Default for FinFeedDataClientConfig {
         Self {
             api_key: None,
             http: FinFeedHttpConfig::default(),
+            ws: FinFeedWsConfig::default(),
             instruments: Vec::new(),
             poll_interval_ms: 10_000,
             poll_limit: 100,
@@ -158,6 +166,7 @@ mod tests {
     #[case(serde_json::json!({"unknown": 1}))]
     #[case(serde_json::json!({"http": {"unknown": 2}}))]
     #[case(serde_json::json!({"http": {"retry": {"unknown": 3}}}))]
+    #[case(serde_json::json!({"ws": {"unknown": 5}}))]
     #[case(serde_json::json!({"instruments": [{"exchange_id": "POLYMARKET", "market_ids": ["a_YES"], "unknown": 4}]}))]
     fn rejects_unknown_fields(#[case] value: serde_json::Value) {
         let error = serde_json::from_value::<FinFeedDataClientConfig>(value).unwrap_err();

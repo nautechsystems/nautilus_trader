@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -44,16 +44,16 @@ pub mod custom;
 use nautilus_core::python::{to_pyruntime_err, to_pytype_err, to_pyvalue_err};
 use pyo3::prelude::*;
 
-use self::custom::conflicts_with_rust_class;
+use self::custom::{conflicts_with_rust_class, data_class_type_name};
 #[cfg(feature = "arrow")]
 use crate::arrow::{ensure_arrow_registered, get_arrow_schema, validate_custom_arrow_schema};
 use crate::{
     data::{
-        self, Bar, CustomData, Data, FundingRateUpdate, IndexPriceUpdate, InstrumentStatus,
-        MarkPriceUpdate, NautilusDataType, NautilusRecordType, OptionGreeks, OrderBookDelta,
-        QuoteTick, TradeTick, close::InstrumentClose, ensure_json_deserializer_registered,
-        ensure_py_extractor_registered, get_rust_extractor, is_monotonically_increasing_by_init,
-        register_python_data_class,
+        self, Bar, CustomData, Data, FundingRateUpdate, HasTsInit, IndexPriceUpdate,
+        InstrumentStatus, MarkPriceUpdate, NautilusDataType, NautilusRecordType, OptionGreeks,
+        OrderBookDelta, QuoteTick, TradeTick, close::InstrumentClose,
+        ensure_json_deserializer_registered, ensure_py_extractor_registered, get_rust_extractor,
+        is_monotonically_increasing_by_init, register_python_data_class,
     },
     python::instruments::instrument_any_to_pyobject,
 };
@@ -268,17 +268,7 @@ pub fn data_to_pyobject(py: Python<'_>, data: Data) -> PyResult<Py<PyAny>> {
 ///
 /// Returns an error if element conversion fails or the data is not monotonically increasing.
 pub fn pyobjects_to_book_deltas(data: Vec<Bound<'_, PyAny>>) -> PyResult<Vec<OrderBookDelta>> {
-    let deltas: Vec<OrderBookDelta> = data
-        .into_iter()
-        .map(|obj| obj.extract::<OrderBookDelta>().map_err(PyErr::from))
-        .collect::<PyResult<Vec<OrderBookDelta>>>()?;
-
-    // Validate monotonically increasing
-    if !is_monotonically_increasing_by_init(&deltas) {
-        return Err(to_pyvalue_err(ERROR_MONOTONICITY));
-    }
-
-    Ok(deltas)
+    extract_monotonic::<OrderBookDelta>(data)
 }
 
 /// Transforms the given Python objects into a vector of [`QuoteTick`] objects.
@@ -287,17 +277,7 @@ pub fn pyobjects_to_book_deltas(data: Vec<Bound<'_, PyAny>>) -> PyResult<Vec<Ord
 ///
 /// Returns an error if element conversion fails or the data is not monotonically increasing.
 pub fn pyobjects_to_quotes(data: Vec<Bound<'_, PyAny>>) -> PyResult<Vec<QuoteTick>> {
-    let quotes: Vec<QuoteTick> = data
-        .into_iter()
-        .map(|obj| obj.extract::<QuoteTick>().map_err(PyErr::from))
-        .collect::<PyResult<Vec<QuoteTick>>>()?;
-
-    // Validate monotonically increasing
-    if !is_monotonically_increasing_by_init(&quotes) {
-        return Err(to_pyvalue_err(ERROR_MONOTONICITY));
-    }
-
-    Ok(quotes)
+    extract_monotonic::<QuoteTick>(data)
 }
 
 /// Transforms the given Python objects into a vector of [`TradeTick`] objects.
@@ -306,17 +286,7 @@ pub fn pyobjects_to_quotes(data: Vec<Bound<'_, PyAny>>) -> PyResult<Vec<QuoteTic
 ///
 /// Returns an error if element conversion fails or the data is not monotonically increasing.
 pub fn pyobjects_to_trades(data: Vec<Bound<'_, PyAny>>) -> PyResult<Vec<TradeTick>> {
-    let trades: Vec<TradeTick> = data
-        .into_iter()
-        .map(|obj| obj.extract::<TradeTick>().map_err(PyErr::from))
-        .collect::<PyResult<Vec<TradeTick>>>()?;
-
-    // Validate monotonically increasing
-    if !is_monotonically_increasing_by_init(&trades) {
-        return Err(to_pyvalue_err(ERROR_MONOTONICITY));
-    }
-
-    Ok(trades)
+    extract_monotonic::<TradeTick>(data)
 }
 
 /// Transforms the given Python objects into a vector of [`Bar`] objects.
@@ -325,17 +295,7 @@ pub fn pyobjects_to_trades(data: Vec<Bound<'_, PyAny>>) -> PyResult<Vec<TradeTic
 ///
 /// Returns an error if element conversion fails or the data is not monotonically increasing.
 pub fn pyobjects_to_bars(data: Vec<Bound<'_, PyAny>>) -> PyResult<Vec<Bar>> {
-    let bars: Vec<Bar> = data
-        .into_iter()
-        .map(|obj| obj.extract::<Bar>().map_err(PyErr::from))
-        .collect::<PyResult<Vec<Bar>>>()?;
-
-    // Validate monotonically increasing
-    if !is_monotonically_increasing_by_init(&bars) {
-        return Err(to_pyvalue_err(ERROR_MONOTONICITY));
-    }
-
-    Ok(bars)
+    extract_monotonic::<Bar>(data)
 }
 
 /// Transforms the given Python objects into a vector of [`MarkPriceUpdate`] objects.
@@ -344,17 +304,7 @@ pub fn pyobjects_to_bars(data: Vec<Bound<'_, PyAny>>) -> PyResult<Vec<Bar>> {
 ///
 /// Returns an error if element conversion fails or the data is not monotonically increasing.
 pub fn pyobjects_to_mark_prices(data: Vec<Bound<'_, PyAny>>) -> PyResult<Vec<MarkPriceUpdate>> {
-    let mark_prices: Vec<MarkPriceUpdate> = data
-        .into_iter()
-        .map(|obj| obj.extract::<MarkPriceUpdate>().map_err(PyErr::from))
-        .collect::<PyResult<Vec<MarkPriceUpdate>>>()?;
-
-    // Validate monotonically increasing
-    if !is_monotonically_increasing_by_init(&mark_prices) {
-        return Err(to_pyvalue_err(ERROR_MONOTONICITY));
-    }
-
-    Ok(mark_prices)
+    extract_monotonic::<MarkPriceUpdate>(data)
 }
 
 /// Transforms the given Python objects into a vector of [`IndexPriceUpdate`] objects.
@@ -363,17 +313,7 @@ pub fn pyobjects_to_mark_prices(data: Vec<Bound<'_, PyAny>>) -> PyResult<Vec<Mar
 ///
 /// Returns an error if element conversion fails or the data is not monotonically increasing.
 pub fn pyobjects_to_index_prices(data: Vec<Bound<'_, PyAny>>) -> PyResult<Vec<IndexPriceUpdate>> {
-    let index_prices: Vec<IndexPriceUpdate> = data
-        .into_iter()
-        .map(|obj| obj.extract::<IndexPriceUpdate>().map_err(PyErr::from))
-        .collect::<PyResult<Vec<IndexPriceUpdate>>>()?;
-
-    // Validate monotonically increasing
-    if !is_monotonically_increasing_by_init(&index_prices) {
-        return Err(to_pyvalue_err(ERROR_MONOTONICITY));
-    }
-
-    Ok(index_prices)
+    extract_monotonic::<IndexPriceUpdate>(data)
 }
 
 /// Transforms the given Python objects into a vector of [`InstrumentStatus`] objects.
@@ -384,16 +324,7 @@ pub fn pyobjects_to_index_prices(data: Vec<Bound<'_, PyAny>>) -> PyResult<Vec<In
 pub fn pyobjects_to_instrument_statuses(
     data: Vec<Bound<'_, PyAny>>,
 ) -> PyResult<Vec<InstrumentStatus>> {
-    let statuses: Vec<InstrumentStatus> = data
-        .into_iter()
-        .map(|obj| obj.extract::<InstrumentStatus>().map_err(PyErr::from))
-        .collect::<PyResult<Vec<InstrumentStatus>>>()?;
-
-    if !is_monotonically_increasing_by_init(&statuses) {
-        return Err(to_pyvalue_err(ERROR_MONOTONICITY));
-    }
-
-    Ok(statuses)
+    extract_monotonic::<InstrumentStatus>(data)
 }
 
 /// Transforms the given Python objects into a vector of [`OptionGreeks`] objects.
@@ -402,16 +333,7 @@ pub fn pyobjects_to_instrument_statuses(
 ///
 /// Returns an error if element conversion fails or the data is not monotonically increasing.
 pub fn pyobjects_to_option_greeks(data: Vec<Bound<'_, PyAny>>) -> PyResult<Vec<OptionGreeks>> {
-    let greeks: Vec<OptionGreeks> = data
-        .into_iter()
-        .map(|obj| obj.extract::<OptionGreeks>().map_err(PyErr::from))
-        .collect::<PyResult<Vec<OptionGreeks>>>()?;
-
-    if !is_monotonically_increasing_by_init(&greeks) {
-        return Err(to_pyvalue_err(ERROR_MONOTONICITY));
-    }
-
-    Ok(greeks)
+    extract_monotonic::<OptionGreeks>(data)
 }
 
 /// Transforms the given Python objects into a vector of [`InstrumentClose`] objects.
@@ -422,17 +344,7 @@ pub fn pyobjects_to_option_greeks(data: Vec<Bound<'_, PyAny>>) -> PyResult<Vec<O
 pub fn pyobjects_to_instrument_closes(
     data: Vec<Bound<'_, PyAny>>,
 ) -> PyResult<Vec<InstrumentClose>> {
-    let closes: Vec<InstrumentClose> = data
-        .into_iter()
-        .map(|obj| obj.extract::<InstrumentClose>().map_err(PyErr::from))
-        .collect::<PyResult<Vec<InstrumentClose>>>()?;
-
-    // Validate monotonically increasing
-    if !is_monotonically_increasing_by_init(&closes) {
-        return Err(to_pyvalue_err(ERROR_MONOTONICITY));
-    }
-
-    Ok(closes)
+    extract_monotonic::<InstrumentClose>(data)
 }
 
 /// Deserializes custom data from JSON bytes into a PyO3 `CustomData` wrapper.
@@ -657,13 +569,7 @@ fn py_decode_record_batch_to_custom_data(
 #[pyo3_stub_gen::derive::gen_stub_pyfunction(module = "nautilus_trader.model")]
 #[pyfunction]
 pub fn register_custom_data_class(data_class: &Bound<'_, PyAny>) -> PyResult<()> {
-    let _py = data_class.py();
-    let type_name: String = if data_class.hasattr("type_name_static")? {
-        data_class.call_method0("type_name_static")?.extract()?
-    } else {
-        data_class.getattr("__name__")?.extract()?
-    };
-
+    let type_name = data_class_type_name(data_class)?;
     if conflicts_with_rust_class(&type_name, data_class) {
         return Err(to_pyvalue_err(format!(
             "Custom data type \"{type_name}\" is already registered for a different Rust class"
@@ -689,12 +595,9 @@ pub fn register_custom_data_class(data_class: &Bound<'_, PyAny>) -> PyResult<()>
     }
 
     let data_class_for_json = data_class.clone().unbind();
-
     let json_deserializer = Box::new(
         move |value: serde_json::Value| -> Result<Arc<dyn crate::data::CustomDataTrait>, anyhow::Error> {
-            pyo3::Python::attach(|py| {
-                py_json_deserialize_custom_data(&data_class_for_json.clone_ref(py), &value)
-            })
+            py_json_deserialize_custom_data(&data_class_for_json, &value)
         },
     );
 
@@ -739,13 +642,7 @@ pub fn register_custom_data_class(data_class: &Bound<'_, PyAny>) -> PyResult<()>
             move |metadata: &std::collections::HashMap<String, String>,
                   batch: arrow::record_batch::RecordBatch|
                   -> Result<Vec<crate::data::Data>, anyhow::Error> {
-                pyo3::Python::attach(|py| {
-                    py_decode_record_batch_to_custom_data(
-                        &data_class_for_decode.clone_ref(py),
-                        metadata,
-                        batch,
-                    )
-                })
+                py_decode_record_batch_to_custom_data(&data_class_for_decode, metadata, batch)
             },
         );
 
@@ -765,23 +662,31 @@ pub fn register_custom_data_class(data_class: &Bound<'_, PyAny>) -> PyResult<()>
 ///
 /// Returns an error if element conversion fails or the data is not monotonically increasing.
 pub fn pyobjects_to_funding_rates(data: Vec<Bound<'_, PyAny>>) -> PyResult<Vec<FundingRateUpdate>> {
-    let funding_rates: Vec<FundingRateUpdate> = data
-        .into_iter()
-        .map(|obj| obj.extract::<FundingRateUpdate>().map_err(PyErr::from))
-        .collect::<PyResult<Vec<FundingRateUpdate>>>()?;
+    extract_monotonic::<FundingRateUpdate>(data)
+}
 
-    // Validate monotonically increasing
-    if !is_monotonically_increasing_by_init(&funding_rates) {
+fn extract_monotonic<T>(data: Vec<Bound<'_, PyAny>>) -> PyResult<Vec<T>>
+where
+    T: HasTsInit + for<'a, 'py> FromPyObject<'a, 'py>,
+    for<'a, 'py> PyErr: From<<T as FromPyObject<'a, 'py>>::Error>,
+{
+    let items = data
+        .into_iter()
+        .map(|obj| obj.extract::<T>().map_err(PyErr::from))
+        .collect::<PyResult<Vec<T>>>()?;
+
+    if !is_monotonically_increasing_by_init(&items) {
         return Err(to_pyvalue_err(ERROR_MONOTONICITY));
     }
 
-    Ok(funding_rates)
+    Ok(items)
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::Once;
 
+    use nautilus_core::UnixNanos;
     use rstest::rstest;
 
     use super::*;
@@ -852,7 +757,6 @@ mod tests {
     #[cfg(feature = "defi")]
     #[rstest]
     fn data_to_pyobject_rejects_defi_variant() {
-        use nautilus_core::UnixNanos;
         use ustr::Ustr;
 
         use crate::defi::{Blockchain, data::Block};
@@ -878,6 +782,35 @@ mod tests {
             .unwrap_err();
 
             assert_eq!(e.to_string(), "TypeError: Unsupported DeFi data variant");
+        });
+    }
+
+    #[rstest]
+    fn pyobjects_to_quotes_requires_monotonic_ts_init() {
+        ensure_python_initialized();
+
+        let first = quote_audusd();
+
+        let second = QuoteTick {
+            ts_init: UnixNanos::from(2),
+            ..first
+        };
+
+        Python::attach(|py| {
+            let convert = |quotes: [QuoteTick; 2]| {
+                pyobjects_to_quotes(
+                    quotes
+                        .into_iter()
+                        .map(|quote| Bound::new(py, quote).unwrap().into_any())
+                        .collect(),
+                )
+            };
+
+            assert_eq!(convert([first, second]).unwrap(), vec![first, second]);
+            assert_eq!(
+                convert([second, first]).unwrap_err().to_string(),
+                "ValueError: `data` was not monotonically increasing by the `ts_init` field"
+            );
         });
     }
 }

@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -29,8 +29,8 @@
 //!
 //! For book-delta output, both modes enforce the retained timestamp mark.
 //! A recovery snapshot can cover a withheld update by matching its non-empty hash.
-//! Recovery cycles retain the mark. A reconnect or disconnect keeps the published timestamp
-//! while a tick change awaits a replacement snapshot.
+//! Recovery cycles retain the mark. A reconnect or disconnect keeps the published timestamp while
+//! a tick change awaits a replacement snapshot, and retains any accepted snapshot tick's timestamp.
 //! Snapshots with a non-empty hash and complete inputs can be verified.
 //! With `compute_effective_deltas` enabled, snapshots emit only the net diff against published
 //! state; an empty diff emits nothing. A reseed requires a full snapshot. In effective mode,
@@ -52,7 +52,7 @@
 
 use std::{cell::RefCell, sync::Arc};
 
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use dashmap::DashMap;
 use nautilus_common::{
     live::{
@@ -70,38 +70,44 @@ use nautilus_model::{
     instruments::{Instrument, InstrumentAny},
     orderbook::OrderBook,
 };
-use parking_lot::Mutex;
+use parking_lot::{Mutex, MutexGuard};
 use tokio_util::sync::CancellationToken;
 use ustr::Ustr;
 
 use super::{
     book_changes::{
         comparison_book, emit_quote_if_changed, handle_best_bid_ask, handle_price_changes,
-        publish_book_deltas,
+        is_crossed, publish_book_deltas,
     },
     effective_deltas::apply_snapshot_and_diff,
-    instruments::{InstrumentUpdateState, TokenMeta, apply_live_instrument_locked},
+    instruments::{
+        InstrumentUpdateState, TokenMeta, apply_live_instrument_locked, cache_instrument_unchecked,
+    },
     new_market::handle_new_market,
     resolution::handle_market_resolution,
 };
 use crate::{
     book::{
         BookSequenceOutcome,
-        integrity::{BookIntegrity, BookPosition, SnapshotRejection},
+        integrity::{
+            BookIntegrity, BookPosition, SnapshotRejection, invalid_book_price, prices_off_grid,
+        },
     },
+    common::parse::parse_decimal_exact,
     filters::InstrumentFilter,
     http::{gamma::PolymarketGammaHttpClient, parse::rebuild_instrument_with_tick_size},
     polybolt::PolymarketPolyBoltFeed,
+    providers::extract_condition_id,
     resolve::{PendingResolution, ResolveContext, ResolveWatchlist, StrictResolvedMarket},
     websocket::{
         error::PolymarketWsError,
         messages::{
-            MarketWsMessage, PolymarketBookSnapshot, PolymarketTickSizeChange, PolymarketTrade,
-            PolymarketWsMessage,
+            MarketWsMessage, PolymarketBookLevel, PolymarketBookSnapshot, PolymarketTickSizeChange,
+            PolymarketTrade, PolymarketWsMessage,
         },
         parse::{
-            parse_book_snapshot, parse_quote_from_snapshot, parse_timestamp_ms, parse_trade,
-            verify_book_snapshot_hash,
+            parse_book_snapshot, parse_quantity, parse_quote_from_snapshot, parse_timestamp_ms,
+            parse_trade, verify_book_snapshot_hash,
         },
     },
 };
@@ -327,10 +333,16 @@ fn handle_book_snapshot(snap: &PolymarketBookSnapshot, ctx: &WsMessageContext) {
     };
 
     let instrument_id = meta.instrument_id;
+    let snapshot_tick = SnapshotTick::prepare(snap, ctx, instrument_id);
     let mut integrity = ctx.subscriptions.book_integrity.lock();
     if integrity
         .get(&instrument_id)
         .is_some_and(|state| state.is_retired_epoch(snap.epoch))
+        || ctx
+            .subscriptions
+            .last_snapshot_ticks
+            .get(&instrument_id)
+            .is_some_and(|last| last.is_retired_epoch(snap.epoch))
     {
         return;
     }
@@ -389,22 +401,31 @@ fn handle_book_snapshot(snap: &PolymarketBookSnapshot, ctx: &WsMessageContext) {
 
     let verify = || verify_book_snapshot_hash(snap, meta.min_order_size.as_deref(), meta.neg_risk);
     let mut verification = None;
-
-    let rejection = state.as_deref().and_then(|state| {
-        state.snapshot_rejection(
-            snap,
-            ts_event,
-            position,
-            || matches!(verification.insert(verify()), Ok(true)),
-            || {
-                ctx.subscriptions.book_sync.book_gated(instrument_id)
-                    || !ctx
-                        .subscriptions
-                        .book_sync
-                        .has_accepted_snapshot(instrument_id)
-            },
-        )
-    });
+    let book_gated = || {
+        ctx.subscriptions.book_sync.book_gated(instrument_id)
+            || !ctx
+                .subscriptions
+                .book_sync
+                .has_accepted_snapshot(instrument_id)
+    };
+    let rejection = state
+        .as_deref()
+        .and_then(|state| {
+            state.snapshot_rejection(
+                snap,
+                ts_event,
+                position,
+                || matches!(verification.insert(verify()), Ok(true)),
+                book_gated,
+            )
+        })
+        .or_else(|| {
+            snapshot_tick
+                .is_none()
+                .then(|| ctx.subscriptions.last_snapshot_ticks.get(&instrument_id))
+                .flatten()?
+                .snapshot_rejection(snap, ts_event, position, || false, book_gated)
+        });
 
     match rejection.filter(|_| !matches!(verification, Some(Err(_)))) {
         Some(SnapshotRejection::Stale) => {
@@ -417,12 +438,12 @@ fn handle_book_snapshot(snap: &PolymarketBookSnapshot, ctx: &WsMessageContext) {
             return;
         }
         Some(SnapshotRejection::Recover(reason)) => {
-            drop(integrity);
+            drop((integrity, snapshot_tick));
             reject_book_snapshot(
                 ctx,
                 instrument_id,
                 PolymarketWsError::InvalidSnapshot(reason.into()),
-                "after rejected tick-recovery snapshot",
+                "after rejected snapshot",
             );
             return;
         }
@@ -439,7 +460,7 @@ fn handle_book_snapshot(snap: &PolymarketBookSnapshot, ctx: &WsMessageContext) {
                 ctx.subscriptions.order_books.remove(&instrument_id);
             }
 
-            drop(integrity);
+            drop((integrity, snapshot_tick));
             reject_book_snapshot(
                 ctx,
                 instrument_id,
@@ -451,7 +472,32 @@ fn handle_book_snapshot(snap: &PolymarketBookSnapshot, ctx: &WsMessageContext) {
     };
 
     let ts_init = ctx.clock.get_time_ns();
-    if ctx.subscriptions.active_delta_subs.contains(&instrument_id) {
+    let corrected = snapshot_tick
+        .as_ref()
+        .and_then(|tick| tick.instrument.as_ref());
+    let reseed = corrected.is_some();
+    let meta = corrected.map_or(meta, TokenMeta::from_instrument);
+
+    let tickless_position = position.filter(|_| snap.tick_size.is_none());
+
+    if position.is_some()
+        && snapshot_tick.is_none()
+        && match snap.tick_size.as_deref() {
+            Some(size) => validated_snapshot_tick(snap, size).is_none(),
+            None => !valid_snapshot_levels(snap, meta),
+        }
+    {
+        drop((integrity, snapshot_tick));
+        reject_book_snapshot(
+            ctx,
+            instrument_id,
+            PolymarketWsError::InvalidSnapshot("Invalid snapshot levels".to_string()),
+            "after invalid snapshot levels",
+        );
+        return;
+    }
+
+    let committed = if ctx.subscriptions.active_delta_subs.contains(&instrument_id) {
         // Only a usable snapshot may complete recovery: parse and apply
         // first, then record. Recording an unusable snapshot would let
         // every replay mint a fresh episode and resubscribe forever.
@@ -459,20 +505,167 @@ fn handle_book_snapshot(snap: &PolymarketBookSnapshot, ctx: &WsMessageContext) {
         // committing it: the local book must not move until the
         // tracker accepts, or a rejected snapshot would desynchronize
         // later diffs from the consumer.
-        let staged = stage_book_snapshot(snap, ctx, instrument_id, meta, ts_init);
+        let staged = stage_book_snapshot(snap, ctx, instrument_id, meta, reseed, ts_init);
         publish_snapshot_deltas(
             ctx,
             instrument_id,
             staged,
+            snapshot_tick,
             ts_event,
             verified,
             position,
             state,
-        );
+        )
+    } else if (ctx.subscriptions.active_quote_subs.contains(&instrument_id)
+        || ctx.subscriptions.active_trade_subs.contains(&instrument_id))
+        && !(snap.epoch.is_some() && snap.seq.is_none())
+        && (tickless_position.is_some()
+            || snapshot_tick.is_some() && valid_snapshot_levels(snap, meta))
+    {
+        if let Some(snapshot_tick) = snapshot_tick {
+            snapshot_tick.commit(ctx, instrument_id);
+        } else if let Some(position) = tickless_position {
+            ctx.subscriptions
+                .last_snapshot_ticks
+                .entry(instrument_id)
+                .or_default()
+                .record_snapshot_position(ts_event, position);
+        }
+
+        true
+    } else {
+        false
+    };
+
+    if ctx.subscriptions.active_quote_subs.contains(&instrument_id) && (!reseed || committed) {
+        publish_snapshot_quote(snap, ctx, instrument_id, meta, ts_init);
+    }
+}
+
+fn validated_snapshot_tick(
+    snap: &PolymarketBookSnapshot,
+    size: &str,
+) -> Option<rust_decimal::Decimal> {
+    let tick = parse_decimal_exact(size).ok()?;
+    let prices = snap
+        .bids
+        .iter()
+        .chain(&snap.asks)
+        .map(|level| level.price.as_str());
+    (!prices_off_grid(tick, prices) && crate::http::parse::tick_relative_price_bounds(tick).is_ok())
+        .then_some(tick)
+}
+
+fn valid_snapshot_levels(snap: &PolymarketBookSnapshot, meta: TokenMeta) -> bool {
+    let increment = rust_decimal::Decimal::new(1, u32::from(meta.price_precision));
+
+    let price = |level: &PolymarketBookLevel| {
+        let size = parse_quantity(&level.size, meta.size_precision).ok()?;
+        parse_decimal_exact(&level.price)
+            .ok()
+            .filter(|price| size.is_positive() && !invalid_book_price(*price, increment))
+    };
+
+    let mut best_bid = None;
+
+    for bid in &snap.bids {
+        let Some(bid) = price(bid) else {
+            return false;
+        };
+
+        best_bid = best_bid.max(Some(bid));
     }
 
-    if ctx.subscriptions.active_quote_subs.contains(&instrument_id) {
-        publish_snapshot_quote(snap, ctx, instrument_id, meta, ts_init);
+    snap.asks
+        .iter()
+        .all(|ask| price(ask).is_some_and(|ask| best_bid.is_none_or(|bid| bid <= ask)))
+}
+
+// Holds the instrument update locks, which must be acquired before `book_integrity`.
+struct SnapshotTick<'a> {
+    _terminal: Option<MutexGuard<'a, AHashSet<String>>>,
+    update_state: MutexGuard<'a, InstrumentUpdateState>,
+    instrument: Option<InstrumentAny>,
+    tick: rust_decimal::Decimal,
+    ts_event: UnixNanos,
+    position: Option<BookPosition>,
+}
+
+impl<'a> SnapshotTick<'a> {
+    fn prepare(
+        snap: &PolymarketBookSnapshot,
+        ctx: &'a WsMessageContext,
+        instrument_id: InstrumentId,
+    ) -> Option<Self> {
+        let tick_size = snap.tick_size.as_deref()?;
+        let tick = validated_snapshot_tick(snap, tick_size)?;
+        let ts_event = parse_timestamp_ms(&snap.timestamp).ok()?;
+        let position = snap.epoch.zip(snap.seq);
+
+        let update_state = ctx.instrument_update_state.lock();
+        if update_state.retired || update_state.contains_live_tick(&snap.asset_id) {
+            return None;
+        }
+
+        let instruments = ctx.instruments.load();
+        let current = instruments.get(&instrument_id)?;
+
+        if ctx
+            .subscriptions
+            .last_snapshot_ticks
+            .get(&instrument_id)
+            .is_some_and(|last| last.rejects_snapshot_tick(tick, ts_event, snap.epoch, position))
+        {
+            return None;
+        }
+
+        let terminal = ctx.subscriptions.lock_closed_conditions();
+        if extract_condition_id(&instrument_id).is_ok_and(|id| terminal.contains(&id)) {
+            return None;
+        }
+
+        let instrument = (current.price_increment().as_decimal() != tick)
+            .then(|| {
+                rebuild_instrument_with_tick_size(
+                    current,
+                    tick_size,
+                    ts_event,
+                    ctx.clock.get_time_ns(),
+                )
+            })
+            .transpose()
+            .ok()?;
+
+        Some(Self {
+            update_state,
+            _terminal: instrument.is_some().then_some(terminal),
+            instrument,
+            tick,
+            ts_event,
+            position,
+        })
+    }
+
+    fn commit(mut self, ctx: &WsMessageContext, instrument_id: InstrumentId) {
+        ctx.subscriptions
+            .last_snapshot_ticks
+            .entry(instrument_id)
+            .or_default()
+            .record_snapshot_tick(self.tick, self.ts_event, self.position);
+
+        let Some(instrument) = self.instrument else {
+            return;
+        };
+
+        // A pending CLOB check would reset the book that this snapshot reseeds
+        self.update_state
+            .disagreements
+            .remove(&instrument.raw_symbol().inner());
+        cache_instrument_unchecked(&ctx.instruments, &ctx.subscriptions.token_meta, &instrument);
+
+        if let Err(e) = ctx.data_sender.send(DataEvent::Data(instrument.into())) {
+            log::error!("Failed to emit instrument {instrument_id} with snapshot tick: {e}");
+        }
     }
 }
 
@@ -513,6 +706,7 @@ fn stage_book_snapshot(
     ctx: &WsMessageContext,
     instrument_id: InstrumentId,
     meta: TokenMeta,
+    reseed: bool,
     ts_init: UnixNanos,
 ) -> Option<(Option<OrderBookDeltas>, OrderBook)> {
     if snap.epoch.is_some() && snap.seq.is_none() {
@@ -535,7 +729,7 @@ fn stage_book_snapshot(
     };
 
     let staged = if let Some(book) =
-        comparison_book(ctx, instrument_id).filter(|book| book.update_count > 0)
+        comparison_book(ctx, instrument_id).filter(|book| !reseed && book.update_count > 0)
     {
         let mut scratch = book.clone();
         drop(book);
@@ -555,16 +749,19 @@ fn stage_book_snapshot(
     }
 }
 
+#[expect(clippy::too_many_arguments)]
 fn publish_snapshot_deltas(
     ctx: &WsMessageContext,
     instrument_id: InstrumentId,
     staged: Option<(Option<OrderBookDeltas>, OrderBook)>,
+    snapshot_tick: Option<SnapshotTick>,
     ts_event: UnixNanos,
     verified: bool,
     position: Option<BookPosition>,
     mut state: Option<&mut BookIntegrity>,
-) {
-    let Some((emit, baseline)) = staged else {
+) -> bool {
+    let Some((emit, baseline)) = staged.filter(|(_, book)| !is_crossed(book)) else {
+        drop(snapshot_tick);
         // An unusable snapshot leaves the book gated inside the current episode
         reject_book_snapshot(
             ctx,
@@ -572,17 +769,21 @@ fn publish_snapshot_deltas(
             PolymarketWsError::InvalidSnapshot("Book snapshot could not be applied".to_string()),
             "after snapshot application failure",
         );
-        return;
+        return false;
     };
 
     // An obsolete snapshot cannot seed the book or emit deltas while a send is in flight.
-    // Quotes use an independent subscription and are handled by the caller.
+    // Non-reseed quotes use an independent subscription and are handled by the caller.
     if !ctx.subscriptions.book_sync.record_snapshot_if_subscribed(
         &ctx.subscriptions.active_delta_subs,
         instrument_id,
         Instant::now(),
     ) {
-        return;
+        return false;
+    }
+
+    if let Some(snapshot_tick) = snapshot_tick {
+        snapshot_tick.commit(ctx, instrument_id);
     }
 
     ctx.subscriptions
@@ -591,11 +792,25 @@ fn publish_snapshot_deltas(
 
     if let Some(state) = state.as_mut() {
         state.accept_snapshot(ts_event, verified, position);
+
+        if let Some(mut last) = ctx
+            .subscriptions
+            .last_snapshot_ticks
+            .get_mut(&instrument_id)
+        {
+            last.preserve_publishers(state);
+
+            if let Some(position) = position {
+                last.record_snapshot_position(ts_event, position);
+            }
+        }
     }
 
     if let Some(deltas) = emit {
         publish_book_deltas(&ctx.data_sender, deltas, state);
     }
+
+    true
 }
 
 fn publish_snapshot_quote(
@@ -696,7 +911,20 @@ fn handle_tick_size_change(change: &PolymarketTickSizeChange, ctx: &WsMessageCon
     }
 
     let mut update_state = ctx.instrument_update_state.lock();
-    if update_state.is_stale_tick(&token_id, ts_event) {
+    let meta = ctx
+        .subscriptions
+        .token_meta
+        .get(&token_id)
+        .map(|meta| *meta);
+
+    if update_state.is_stale_tick(&token_id, ts_event)
+        || meta.is_some_and(|meta| {
+            ctx.subscriptions
+                .last_snapshot_ticks
+                .get(&meta.instrument_id)
+                .is_some_and(|last| last.is_stale(ts_event))
+        })
+    {
         log::debug!(
             "Ignoring stale tick size change for {} at {}",
             change.asset_id,
@@ -704,12 +932,6 @@ fn handle_tick_size_change(change: &PolymarketTickSizeChange, ctx: &WsMessageCon
         );
         return;
     }
-
-    let meta = ctx
-        .subscriptions
-        .token_meta
-        .get(&token_id)
-        .map(|meta| *meta);
 
     if meta.is_some_and(|meta| is_terminal_condition(ctx, meta.instrument_id)) {
         return;
@@ -1823,6 +2045,638 @@ mod tests {
     }
 
     #[rstest]
+    fn snapshot_corrects_stale_tick(#[values(false, true)] effective: bool) {
+        let (mut ctx, mut rx, id, mut snapshot) = integrity_context(effective);
+        ctx.subscriptions.active_quote_subs.insert(id);
+        ctx.book_snapshot_timeout = Duration::ZERO;
+        let tick_of = || ctx.instruments.load()[&id].price_increment();
+        let send_book = |snap| handle_market_message(MarketWsMessage::Book(snap), &ctx);
+
+        let MarketWsMessage::PriceChange(mut delayed) =
+            integrity_change(&snapshot, "0.505", "20", "")
+        else {
+            unreachable!()
+        };
+
+        delayed.price_changes[0].best_bid = Some("0.505".to_string());
+        delayed.price_changes[0].best_ask = Some("0.7".to_string());
+        assert_eq!(collect_delta_batches(&mut rx).len(), 1);
+
+        for timestamp in ["1699999999999", "1700000000000"] {
+            delayed.timestamp = timestamp.to_string();
+            handle_market_message(MarketWsMessage::PriceChange(delayed.clone()), &ctx);
+        }
+
+        assert!(rx.try_recv().is_err());
+
+        // Gamma is late, then early
+        for (tick, bid, price, millis, delayed_events) in [
+            ("0.001", "0.505", "0.504", 10, 2),
+            ("0.01", "0.5", "0.51", 20, 0),
+        ] {
+            snapshot.tick_size = Some(tick.to_string());
+            snapshot.bids[1].price = bid.to_string();
+            snapshot.timestamp = format!("17000000000{millis}");
+            hash_snapshot(&mut snapshot);
+            send_book(snapshot.clone());
+
+            let DataEvent::Data(NautilusData::Instrument(corrected)) = rx.try_recv().unwrap()
+            else {
+                panic!("expected instrument before book");
+            };
+
+            assert_eq!(corrected.price_increment(), Price::from(tick));
+            assert_eq!(
+                corrected.ts_event(),
+                parse_timestamp_ms(&snapshot.timestamp).unwrap()
+            );
+            assert!(ctx.instruments.load()[&id].same_definition(&corrected));
+
+            let batches = collect_delta_batches(&mut rx);
+            assert_eq!((batches.len(), batches[0].deltas.len()), (1, 5));
+            let top = ctx
+                .subscriptions
+                .order_books
+                .get(&id)
+                .unwrap()
+                .best_bid_price()
+                .unwrap();
+            let quote = ctx.subscriptions.last_quotes.get(&id).unwrap().bid_price;
+            assert_eq!((top, top.precision), (Price::from(bid), 4));
+            assert_eq!((quote, quote.precision), (Price::from(bid), 4));
+
+            delayed.timestamp.clone_from(&snapshot.timestamp);
+            handle_market_message(MarketWsMessage::PriceChange(delayed.clone()), &ctx);
+            assert_eq!(
+                std::iter::from_fn(|| rx.try_recv().ok()).count(),
+                delayed_events
+            );
+
+            if tick == "0.01" {
+                // Same-timestamp off-grid or conflicting snapshots must not publish
+                let mut off_grid = snapshot.clone();
+                off_grid.hash = None;
+                off_grid.bids[1].price = "0.505".to_string();
+
+                for reported in [None, Some("0.01"), Some("0.001")] {
+                    off_grid.tick_size = reported.map(str::to_string);
+                    send_book(off_grid.clone());
+                    assert!(rx.try_recv().is_err());
+                    assert!(!ctx.subscriptions.book_sync.book_gated(id));
+                }
+            }
+
+            let change = serde_json::json!({
+                "event_type": "price_change",
+                "market": snapshot.market,
+                "timestamp": format!("17000000000{}", millis + 1),
+                "price_changes": [nex_change(&snapshot.asset_id, price, "20", "BUY", millis)],
+            });
+            dispatch_nex(&ctx, &change);
+            assert_eq!(collect_delta_batches(&mut rx).len(), 1);
+            assert!(!ctx.subscriptions.book_sync.book_gated(id));
+        }
+
+        // After reconnect clears book_integrity, last_snapshot_ticks still blocks stale snapshots and frames
+        snapshot.timestamp = "1700000000021".to_string();
+        snapshot.epoch = NEX_EPOCH.parse().ok();
+        snapshot.seq = Some(21);
+        snapshot.hash = None;
+        send_book(snapshot.clone());
+
+        while rx.try_recv().is_ok() {}
+
+        handle_book_reconnect(&ctx, None);
+        assert!(ctx.subscriptions.book_integrity.lock().is_empty());
+        let _recovery = ctx
+            .subscriptions
+            .book_sync
+            .claim_recovery_if_subscribed(&ctx.subscriptions.active_delta_subs, id)
+            .expect("pre-claim recovery");
+
+        let ts = parse_timestamp_ms(&snapshot.timestamp).unwrap().as_u64();
+        {
+            let last = ctx.subscriptions.last_snapshot_ticks.get(&id).unwrap();
+
+            for (offset, want) in [(-1_i64, true), (0, true), (1, false)] {
+                let target = UnixNanos::from(ts.strict_add_signed(offset));
+                assert_eq!(last.reseed_tick(target).is_some(), want);
+            }
+        }
+
+        let mut stale = snapshot.clone();
+        stale.tick_size = Some("0.001".to_string());
+        stale.bids[1].price = "0.505".to_string();
+
+        for (timestamp, seq) in [
+            ("1700000000021", Some(20)),
+            ("1700000000021", Some(21)),
+            ("1700000000021", None),
+            ("1700000000020", None),
+        ] {
+            stale.timestamp = timestamp.to_string();
+            stale.epoch = seq.and(NEX_EPOCH.parse().ok());
+            stale.seq = seq;
+            send_book(stale.clone());
+            assert!(rx.try_recv().is_err());
+            assert!(!ctx.subscriptions.order_books.contains_key(&id));
+            assert!(ctx.subscriptions.book_sync.book_gated(id));
+        }
+
+        ctx.subscriptions.last_quotes.remove(&id);
+
+        for timestamp in ["1700000000020", "1700000000021"] {
+            delayed.timestamp = timestamp.to_string();
+            handle_market_message(MarketWsMessage::PriceChange(delayed.clone()), &ctx);
+            assert!(rx.try_recv().is_err());
+        }
+
+        // An unsequenced reseed leaves book_integrity unsequenced, while last_snapshot_ticks keeps its floor
+        snapshot.epoch = None;
+        snapshot.seq = None;
+        send_book(snapshot.clone());
+        assert_eq!(collect_delta_batches(&mut rx).len(), 1);
+        stale.timestamp = snapshot.timestamp.clone();
+
+        for seq in [Some(20), Some(21), None] {
+            stale.epoch = seq.and(NEX_EPOCH.parse().ok());
+            stale.seq = seq;
+            send_book(stale.clone());
+            assert!(rx.try_recv().is_err());
+            assert_eq!(tick_of(), Price::from("0.01"));
+        }
+
+        // An older tick change is ignored; a newer one overrides the snapshot's grid
+        handle_market_message(
+            make_tick_change_at(
+                &snapshot.market,
+                &snapshot.asset_id,
+                "0.01",
+                "0.001",
+                "1700000000020",
+            ),
+            &ctx,
+        );
+        assert_eq!(tick_of(), Price::from("0.01"));
+        assert!(ctx.subscriptions.last_snapshot_ticks.contains_key(&id));
+        handle_market_message(
+            make_tick_change(&snapshot.market, &snapshot.asset_id, "0.01", "0.001"),
+            &ctx,
+        );
+        handle_market_message(MarketWsMessage::PriceChange(delayed), &ctx);
+        assert_eq!(emitted_quotes(&mut rx).len(), 1);
+    }
+
+    #[rstest]
+    #[case::tick(Some("0.001"), false)]
+    #[case::tickless(None, false)]
+    #[case::unsequenced_recovery(Some("0.001"), true)]
+    fn snapshot_rejects_retired_price_change_epoch_after_reconnect(
+        #[case] tick: Option<&str>,
+        #[case] recover_first: bool,
+    ) {
+        let (mut ctx, mut rx, id, mut snapshot) = integrity_context(false);
+        ctx.book_snapshot_timeout = Duration::ZERO;
+        let change = serde_json::json!({
+            "event_type": "price_change",
+            "market": snapshot.market,
+            "timestamp": "1700000000001",
+            "price_changes": [nex_change(&snapshot.asset_id, "0.50", "20", "BUY", 7)],
+        });
+        dispatch_nex(&ctx, &change);
+        assert_eq!(collect_delta_batches(&mut rx).len(), 2);
+
+        if recover_first {
+            snapshot.timestamp = "1700000000002".to_string();
+            hash_snapshot(&mut snapshot);
+            handle_market_message(MarketWsMessage::Book(snapshot.clone()), &ctx);
+            assert_eq!(collect_delta_batches(&mut rx).len(), 1);
+            handle_book_reconnect(&ctx, None);
+        }
+
+        snapshot.timestamp = "1700000000003".to_string();
+        snapshot.epoch = Some(NEX_NEXT_EPOCH.parse().unwrap());
+        snapshot.seq = Some(1);
+        snapshot.tick_size = tick.map(str::to_string);
+        hash_snapshot(&mut snapshot);
+        handle_market_message(MarketWsMessage::Book(snapshot.clone()), &ctx);
+        assert_eq!(collect_delta_batches(&mut rx).len(), 1);
+        let expected = Price::from(tick.unwrap_or("0.01"));
+        assert_eq!(ctx.instruments.load()[&id].price_increment(), expected);
+
+        handle_book_reconnect(&ctx, None);
+        snapshot.epoch = Some(NEX_EPOCH.parse().unwrap());
+        snapshot.seq = Some(8);
+
+        let stale = if tick.is_some() { "0.01" } else { "0.001" };
+        snapshot.tick_size = Some(stale.to_string());
+        hash_snapshot(&mut snapshot);
+        handle_market_message(MarketWsMessage::Book(snapshot), &ctx);
+
+        assert_eq!(ctx.instruments.load()[&id].price_increment(), expected);
+        assert!(ctx.subscriptions.book_sync.book_gated(id));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[rstest]
+    fn snapshot_after_last_unsubscribe_preserves_tick() {
+        let (ctx, mut rx, id, mut snapshot) = integrity_context(false);
+        assert_eq!(collect_delta_batches(&mut rx).len(), 1);
+        ctx.subscriptions.unsubscribe(id, SubscriptionKind::Deltas);
+        snapshot.timestamp = "1700000000010".to_string();
+        snapshot.tick_size = Some("0.001".to_string());
+        hash_snapshot(&mut snapshot);
+        handle_market_message(MarketWsMessage::Book(snapshot.clone()), &ctx);
+        assert_eq!(
+            ctx.instruments.load()[&id].price_increment(),
+            Price::from("0.01")
+        );
+        assert!(rx.try_recv().is_err());
+
+        ctx.subscriptions.active_trade_subs.insert(id);
+        snapshot.timestamp = "1700000000005".to_string();
+        hash_snapshot(&mut snapshot);
+        handle_market_message(MarketWsMessage::Book(snapshot), &ctx);
+        assert_eq!(
+            ctx.instruments.load()[&id].price_increment(),
+            Price::from("0.001")
+        );
+    }
+
+    #[rstest]
+    #[case::below_min("0", "0.8", false)]
+    #[case::above_max("0.4", "1.01", false)]
+    #[case::at_bounds("0.001", "0.999", true)]
+    #[case::crossed("0.75", "0.8", false)]
+    #[case::locked("0.7", "0.8", true)]
+    fn snapshot_tick_requires_prices_within_bounds(
+        #[case] bid: &str,
+        #[case] ask: &str,
+        #[case] accepted: bool,
+        #[values(false, true)] book: bool,
+    ) {
+        let (ctx, mut rx, id, mut snapshot) = integrity_context(false);
+        if !book {
+            ctx.subscriptions.unsubscribe(id, SubscriptionKind::Deltas);
+        }
+
+        ctx.subscriptions.active_quote_subs.insert(id);
+        assert_eq!(collect_delta_batches(&mut rx).len(), 1);
+        let previous = parse_timestamp_ms(&snapshot.timestamp).unwrap();
+        snapshot.timestamp = "1700000000010".to_string();
+        snapshot.tick_size = Some("0.001".to_string());
+
+        snapshot.bids[0].price = bid.to_string();
+        snapshot.asks[0].price = ask.to_string();
+        hash_snapshot(&mut snapshot);
+        handle_market_message(MarketWsMessage::Book(snapshot), &ctx);
+
+        let expected = if accepted { "0.001" } else { "0.01" };
+        let retained = ctx.subscriptions.last_snapshot_ticks.get(&id).unwrap();
+        let updates = std::iter::from_fn(|| rx.try_recv().ok())
+            .filter(|event| matches!(event, DataEvent::Data(NautilusData::Instrument(_))))
+            .count();
+
+        assert_eq!(
+            ctx.instruments.load()[&id].price_increment(),
+            Price::from(expected)
+        );
+        assert_eq!(retained.is_stale(previous), accepted);
+        assert_eq!(updates, usize::from(accepted));
+    }
+
+    #[rstest]
+    #[case::tickless(true, "0.01")]
+    #[case::unsequenced(false, "0.001")]
+    fn snapshot_tick_tracks_publisher_without_deltas(
+        #[case] tickless: bool,
+        #[case] expected: &str,
+        #[values(false, true)] quotes: bool,
+    ) {
+        let (ctx, mut rx, id, mut snapshot) = integrity_context(false);
+        ctx.subscriptions.unsubscribe(id, SubscriptionKind::Deltas);
+
+        if quotes {
+            ctx.subscriptions.active_quote_subs.insert(id);
+        } else {
+            ctx.subscriptions.active_trade_subs.insert(id);
+        }
+
+        let a = Some(NEX_EPOCH.parse().unwrap());
+        let b = Some(NEX_NEXT_EPOCH.parse().unwrap());
+        snapshot.timestamp = "1700000000001".to_string();
+        snapshot.epoch = a;
+        snapshot.seq = Some(7);
+        hash_snapshot(&mut snapshot);
+        handle_market_message(MarketWsMessage::Book(snapshot.clone()), &ctx);
+
+        snapshot.timestamp = "1700000000002".to_string();
+
+        if tickless {
+            snapshot.epoch = b;
+            snapshot.seq = Some(1);
+            snapshot.tick_size = None;
+        } else {
+            snapshot.epoch = None;
+            snapshot.seq = None;
+        }
+
+        hash_snapshot(&mut snapshot);
+        handle_market_message(MarketWsMessage::Book(snapshot.clone()), &ctx);
+
+        while rx.try_recv().is_ok() {}
+
+        snapshot.epoch = if tickless { a } else { b };
+        snapshot.seq = Some(8);
+        snapshot.tick_size = Some("0.001".to_string());
+        hash_snapshot(&mut snapshot);
+        handle_market_message(MarketWsMessage::Book(snapshot), &ctx);
+
+        assert_eq!(
+            ctx.instruments.load()[&id].price_increment(),
+            Price::from(expected)
+        );
+        assert_eq!(
+            matches!(
+                rx.try_recv(),
+                Ok(DataEvent::Data(NautilusData::Instrument(_)))
+            ),
+            !tickless
+        );
+    }
+
+    #[rstest]
+    #[case::retired(None, NEX_EPOCH, 11, "0.7", "0.01")]
+    #[case::lower(Some("0.01"), NEX_NEXT_EPOCH, 9, "0.7", "0.01")]
+    #[case::equal(Some("0.01"), NEX_NEXT_EPOCH, 10, "0.7", "0.01")]
+    #[case::invalid_ask(None, NEX_EPOCH, 11, "1.01", "0.001")]
+    fn tickless_snapshot_preserves_publisher_order(
+        #[case] initial: Option<&str>,
+        #[case] replay: &str,
+        #[case] seq: u64,
+        #[case] ask: &str,
+        #[case] expected: &str,
+        #[values(false, true)] quotes: bool,
+    ) {
+        let (ctx, mut rx) = make_ws_ctx();
+        let asset = "0xINTEGRITY";
+        let id = seed_instrument(&ctx, asset, Price::from("0.01"), Quantity::from("0.01")).id();
+        if quotes {
+            ctx.subscriptions.active_quote_subs.insert(id);
+        } else {
+            ctx.subscriptions.active_trade_subs.insert(id);
+        }
+
+        for (epoch, seq, tick, ask) in [
+            (NEX_EPOCH, 7, initial, "0.7"),
+            (NEX_NEXT_EPOCH, 10, None, ask),
+            (replay, seq, Some("0.001"), "0.7"),
+        ] {
+            let MarketWsMessage::Book(mut snap) =
+                make_snapshot("0xMARKET", asset, &[("0.4", "1"), (ask, "2")])
+            else {
+                unreachable!()
+            };
+
+            snap.epoch = Some(epoch.parse().unwrap());
+            snap.seq = Some(seq);
+            snap.tick_size = tick.map(str::to_string);
+            handle_market_message(MarketWsMessage::Book(snap), &ctx);
+        }
+
+        assert_eq!(
+            ctx.instruments.load()[&id].price_increment(),
+            Price::from(expected)
+        );
+        assert_eq!(emitted_quotes(&mut rx).len(), usize::from(quotes));
+    }
+
+    #[rstest]
+    #[case::crossed("0.75", "0.8", None)]
+    #[case::rounded_cross("0.70004", "0.70001", None)]
+    #[case::invalid_ask("0.5", "1.01", None)]
+    #[case::ticked_crossed("0.75", "0.8", Some("0.01"))]
+    #[case::ticked_invalid_ask("0.5", "1.01", Some("0.01"))]
+    #[case::corrected_crossed("0.75", "0.8", Some("0.001"))]
+    #[case::corrected_invalid_ask("0.5", "1.01", Some("0.001"))]
+    #[case::empty("", "", Some("0.6"))]
+    fn invalid_snapshot_cannot_retire_publisher(
+        #[case] bid: &str,
+        #[case] ask: &str,
+        #[case] tick: Option<&str>,
+    ) {
+        let (mut ctx, mut rx, id, mut snap) = integrity_context(false);
+        ctx.book_snapshot_timeout = Duration::ZERO;
+        snap.epoch = Some(NEX_EPOCH.parse().unwrap());
+        snap.seq = Some(7);
+        handle_market_message(MarketWsMessage::Book(snap.clone()), &ctx);
+        assert_eq!(collect_delta_batches(&mut rx).len(), 2);
+
+        snap.timestamp = "1700000000001".to_string();
+        let _recovery = ctx
+            .subscriptions
+            .book_sync
+            .claim_recovery_if_subscribed(&ctx.subscriptions.active_delta_subs, id)
+            .unwrap();
+        let mut invalid = snap.clone();
+        invalid.epoch = Some(NEX_NEXT_EPOCH.parse().unwrap());
+        invalid.seq = Some(1);
+        invalid.tick_size = tick.map(str::to_string);
+        invalid.hash = None;
+
+        if bid.is_empty() {
+            invalid.bids.clear();
+            invalid.asks.clear();
+        } else {
+            invalid.bids[1].price = bid.to_string();
+            invalid.asks[0].price = ask.to_string();
+        }
+
+        handle_market_message(MarketWsMessage::Book(invalid), &ctx);
+        assert!(ctx.subscriptions.book_sync.book_gated(id));
+        assert!(rx.try_recv().is_err());
+        handle_book_reconnect(&ctx, None);
+
+        snap.seq = Some(8);
+        snap.tick_size = Some("0.001".to_string());
+        hash_snapshot(&mut snap);
+        handle_market_message(MarketWsMessage::Book(snap), &ctx);
+        assert_eq!(
+            ctx.instruments.load()[&id].price_increment(),
+            Price::from("0.001")
+        );
+        assert_eq!(collect_delta_batches(&mut rx).len(), 1);
+    }
+
+    #[rstest]
+    fn quote_only_snapshot_corrects_stale_tick() {
+        let (ctx, mut rx, id, mut snapshot) = integrity_context(true);
+        ctx.subscriptions.unsubscribe(id, SubscriptionKind::Deltas);
+        ctx.subscriptions.active_quote_subs.insert(id);
+        snapshot.hash = None;
+
+        let e1 = NEX_EPOCH.parse().ok();
+        let e2 = NEX_NEXT_EPOCH.parse().ok();
+        let e3 = Some(uuid::Uuid::nil());
+
+        for (millis, epoch, seq, tick, bid, expected) in [
+            (-1, None, None, Some("0.001"), "0.51", "0.01"),
+            // Newer snapshots without a usable tick don't block an older one
+            (20, None, None, None, "0.5", "0.01"),
+            (20, None, None, Some("0"), "0.5", "0.01"),
+            (20, None, None, Some("0.00001"), "0.5", "0.01"),
+            (20, None, None, Some("0.03"), "0.5", "0.01"),
+            (10, None, None, Some("0.001"), "0.505", "0.001"),
+            (10, None, None, Some("0.01"), "0.5", "0.001"),
+            (10, e1, Some(1), Some("0.01"), "0.5", "0.001"),
+            (30, e1, Some(7), Some("0.01"), "0.5", "0.01"),
+            (30, None, None, None, "0.502", "0.01"),
+            (30, None, None, Some("0.01"), "0.503", "0.01"),
+            (30, None, None, Some("0.01"), "0.5", "0.01"),
+            (30, None, None, Some("0.001"), "0.505", "0.01"),
+            (30, e1, Some(6), Some("0.001"), "0.506", "0.01"),
+            (30, e1, Some(7), Some("0.001"), "0.506", "0.01"),
+            (30, e1, Some(8), Some("0.001"), "0.505", "0.001"),
+            (30, e2, Some(2), Some("0.01"), "0.5", "0.01"),
+            (30, None, None, Some("0.01"), "0.5", "0.01"),
+            (30, e2, Some(1), Some("0.001"), "0.505", "0.01"),
+            (30, e1, Some(9), Some("0.001"), "0.505", "0.01"),
+            (30, e2, Some(3), Some("0.001"), "0.505", "0.001"),
+            (30, e1, None, None, "0.506", "0.001"),
+            (30, e1, None, Some("0.001"), "0.506", "0.001"),
+            // Snapshots on the current tick count too, and keep superseded epochs retired
+            (40, None, None, Some("0.001"), "0.505", "0.001"),
+            (40, e1, Some(10), Some("0.01"), "0.5", "0.001"),
+            (41, e1, Some(11), Some("0.01"), "0.5", "0.001"),
+            (40, e3, Some(1), Some("0.001"), "0.505", "0.001"),
+            (40, e2, Some(4), Some("0.01"), "0.5", "0.001"),
+            (41, e2, Some(5), Some("0.01"), "0.5", "0.001"),
+            (35, None, None, Some("0.01"), "0.5", "0.001"),
+        ] {
+            snapshot.timestamp = (1_700_000_000_000_i64 + millis).to_string();
+            snapshot.epoch = epoch;
+            snapshot.seq = seq;
+            snapshot.tick_size = tick.map(str::to_string);
+            snapshot.bids[1].price = bid.to_string();
+            handle_market_message(MarketWsMessage::Book(snapshot.clone()), &ctx);
+            assert_eq!(
+                ctx.instruments.load()[&id].price_increment(),
+                Price::from(expected)
+            );
+        }
+
+        let bids: Vec<_> = emitted_quotes(&mut rx)
+            .into_iter()
+            .map(|quote| quote.bid_price)
+            .collect();
+        assert_eq!(bids, ["0.5", "0.505", "0.5", "0.505"].map(Price::from));
+
+        // A current-tick snapshot seeds once without reseeding on repeat; a stale one cannot seed
+        ctx.subscriptions.add_delta_subscription_intent(id, true);
+        let stale = snapshot.clone();
+        snapshot.timestamp = "1700000000040".to_string();
+        snapshot.tick_size = Some("0.001".to_string());
+        snapshot.bids[1].price = "0.505".to_string();
+
+        for batches in [1, 0] {
+            handle_market_message(MarketWsMessage::Book(snapshot.clone()), &ctx);
+            assert_eq!(collect_delta_batches(&mut rx).len(), batches);
+        }
+
+        ctx.subscriptions.unsubscribe(id, SubscriptionKind::Deltas);
+        ctx.subscriptions.add_delta_subscription_intent(id, true);
+        handle_market_message(MarketWsMessage::Book(stale), &ctx);
+        assert!(collect_delta_batches(&mut rx).is_empty());
+        assert_eq!(
+            ctx.subscriptions.order_books.get(&id).unwrap().update_count,
+            0
+        );
+        assert!(ctx.subscriptions.book_sync.book_gated(id));
+    }
+
+    #[rstest]
+    fn snapshot_preserves_tick(
+        #[values(false, true)] book: bool,
+        #[values(
+            "tick", "clob", "reset", "stale", "hash", "price", "size", "epoch", "bounds"
+        )]
+        reason: &str,
+    ) {
+        let (ctx, mut rx, id, mut snapshot) = integrity_context(false);
+        if !book {
+            ctx.subscriptions.unsubscribe(id, SubscriptionKind::Deltas);
+        }
+
+        ctx.subscriptions.active_quote_subs.insert(id);
+
+        while rx.try_recv().is_ok() {}
+
+        snapshot.tick_size = Some("0.001".to_string());
+        snapshot.timestamp = "1700000000010".to_string();
+        snapshot.hash = None;
+
+        match reason {
+            "tick" => handle_market_message(
+                make_tick_change(&snapshot.market, &snapshot.asset_id, "0.01", "0.01"),
+                &ctx,
+            ),
+            "clob" => ctx
+                .instrument_update_state
+                .lock()
+                .record_recovered_tick(snapshot.asset_id, UnixNanos::from(1)),
+            "reset" => ctx.instrument_update_state.lock().retire_generation(),
+            "stale" => snapshot.timestamp = "1699999999999".to_string(),
+            "hash" => snapshot.hash = Some("0xBAD".to_string()),
+            "price" => snapshot.bids[0].price = "0.4005".to_string(),
+            "size" => {
+                snapshot.bids[0].size = "0".to_string();
+                snapshot.bids[1].price = "0.505".to_string();
+            }
+            "epoch" => snapshot.epoch = NEX_EPOCH.parse().ok(),
+            "bounds" => {
+                snapshot.bids.clear();
+                snapshot.asks.clear();
+                snapshot.tick_size = Some("0.6".to_string());
+            }
+            _ => unreachable!(),
+        }
+
+        handle_market_message(MarketWsMessage::Book(snapshot), &ctx);
+
+        assert_eq!(
+            ctx.instruments.load()[&id].price_increment(),
+            Price::from("0.01")
+        );
+        let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert!(
+            events
+                .iter()
+                .all(|event| !matches!(event, DataEvent::Data(NautilusData::Instrument(_))))
+        );
+
+        if matches!(reason, "stale" | "hash" | "size" | "epoch") {
+            assert!(events.is_empty());
+        }
+    }
+
+    #[rstest]
+    fn snapshot_preserves_tick_of_closed_market() {
+        let (ctx, _rx, id) = resolution_context("0xTOKEN_CLOSED");
+        let MarketWsMessage::Book(mut snapshot) =
+            make_snapshot("0xCOND-BTC", "0xTOKEN_CLOSED", &[("0.5", "10")])
+        else {
+            unreachable!()
+        };
+        snapshot.tick_size = Some("0.001".to_string());
+
+        assert!(SnapshotTick::prepare(&snapshot, &ctx, id).is_some());
+        ctx.subscriptions
+            .lock_closed_conditions()
+            .insert("0xCOND-BTC".to_string());
+        assert!(SnapshotTick::prepare(&snapshot, &ctx, id).is_none());
+    }
+
+    #[rstest]
     fn tick_size_change_clears_book_and_marks_pending() {
         let asset_id_str = "0xTOKEN";
         let token_ustr = Ustr::from(asset_id_str);
@@ -1920,6 +2774,7 @@ mod tests {
         ctx.book_snapshot_timeout = Duration::ZERO;
         handle_book_reconnect(&ctx, None);
         snapshot.timestamp = "1794388079083".to_string();
+        snapshot.tick_size = Some("0.001".to_string());
         hash_snapshot(&mut snapshot);
 
         let MarketWsMessage::PriceChange(mut pc) =
@@ -1932,9 +2787,9 @@ mod tests {
         let mut rejected = snapshot.clone();
         rejected.timestamp = pc.timestamp.clone();
 
-        for message in [
-            MarketWsMessage::PriceChange(pc.clone()),
-            MarketWsMessage::Book(rejected),
+        for (before, message) in [
+            ("0.01", MarketWsMessage::PriceChange(pc.clone())),
+            ("0.001", MarketWsMessage::Book(rejected)),
         ] {
             let recovery = ctx
                 .subscriptions
@@ -1948,9 +2803,17 @@ mod tests {
             handle_market_message(MarketWsMessage::Book(snapshot.clone()), &ctx);
             assert!(!recovery.is_accepted());
             assert!(data_rx.try_recv().is_err());
+            assert_eq!(
+                ctx.instruments.load()[&instrument_id].price_increment(),
+                Price::from(before)
+            );
             recovery.gate.open();
             handle_market_message(MarketWsMessage::Book(snapshot.clone()), &ctx);
             assert!(recovery.is_accepted());
+            assert_eq!(
+                ctx.instruments.load()[&instrument_id].price_increment(),
+                Price::from("0.001")
+            );
             assert!(!ctx.subscriptions.book_sync.book_gated(instrument_id));
             let batches = collect_delta_batches(&mut data_rx);
             assert_eq!(batches.len(), 1);

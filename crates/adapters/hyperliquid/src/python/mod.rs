@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -208,6 +208,24 @@ fn extract_hyperliquid_exec_config(
     }
 }
 
+/// Registers Hyperliquid custom data codecs and Python extractors.
+///
+/// Safe to call multiple times (idempotent).
+///
+/// # Errors
+///
+/// Returns an error if registering any Python extractor fails.
+pub fn register_custom_data() -> PyResult<()> {
+    register_hyperliquid_custom_data();
+    ensure_rust_extractor_registered::<HyperliquidAllDexsAssetCtxs>().map_err(to_pyruntime_err)?;
+    ensure_rust_extractor_registered::<HyperliquidAllMids>().map_err(to_pyruntime_err)?;
+    ensure_rust_extractor_registered::<HyperliquidOpenInterest>().map_err(to_pyruntime_err)?;
+    ensure_rust_extractor_registered::<HyperliquidPublicTrade>().map_err(to_pyruntime_err)?;
+    ensure_rust_extractor_registered::<HyperliquidTwapHistory>().map_err(to_pyruntime_err)?;
+    ensure_rust_extractor_registered::<HyperliquidTwapSliceFill>().map_err(to_pyruntime_err)?;
+    Ok(())
+}
+
 /// Exposed through `nautilus_trader.adapters.hyperliquid`.
 #[pymodule]
 pub fn hyperliquid(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -249,13 +267,7 @@ pub fn hyperliquid(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<HyperliquidTwapHistory>()?;
     m.add_class::<HyperliquidTwapSliceFill>()?;
 
-    register_hyperliquid_custom_data();
-    let _result = ensure_rust_extractor_registered::<HyperliquidAllDexsAssetCtxs>();
-    let _result = ensure_rust_extractor_registered::<HyperliquidAllMids>();
-    let _result = ensure_rust_extractor_registered::<HyperliquidOpenInterest>();
-    let _result = ensure_rust_extractor_registered::<HyperliquidPublicTrade>();
-    let _result = ensure_rust_extractor_registered::<HyperliquidTwapHistory>();
-    let _result = ensure_rust_extractor_registered::<HyperliquidTwapSliceFill>();
+    register_custom_data()?;
 
     let registry = get_global_pyo3_registry();
 

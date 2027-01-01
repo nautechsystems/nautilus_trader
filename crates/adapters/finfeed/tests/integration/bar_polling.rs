@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -29,7 +29,8 @@ use nautilus_finfeed::{
     http::client::FinFeedHttpConfig, instruments::FinFeedInstrumentSelection,
 };
 use nautilus_model::{
-    data::{Bar, BarType, Data, QuoteTick},
+    data::{Bar, BarType, Data},
+    enums::BookType,
     identifiers::ClientId,
     types::{Price, Quantity},
 };
@@ -486,7 +487,7 @@ async fn canceling_catalog_resolution_keeps_the_quote_scope_active() {
         let _ = stream.flush().await;
         let (mut stream, _) = listener.accept().await.unwrap();
         requests.push(read_request(&mut stream).await);
-        let body = include_str!("../../test_data/poll-older.json");
+        let body = include_str!("../../test_data/poll-book.json");
         stream
             .write_all(
                 format!(
@@ -508,12 +509,15 @@ async fn canceling_catalog_resolution_keeps_the_quote_scope_active() {
         .unwrap()
         .unwrap();
     client
-        .subscribe_quotes(SubscribeQuotes::new(
+        .subscribe_book_deltas(SubscribeBookDeltas::new(
             bar_type().instrument_id(),
+            BookType::L2_MBP,
             Some(client.client_id()),
             None,
             UUID4::new(),
             UnixNanos::from(0),
+            None,
+            false,
             None,
             None,
         ))
@@ -525,22 +529,13 @@ async fn canceling_catalog_resolution_keeps_the_quote_scope_active() {
         .unwrap()
         .unwrap();
 
-    let DataEvent::Data(Data::Quote(actual)) = event else {
-        panic!("expected quote")
+    let DataEvent::Data(Data::BookDeltas(actual)) = event else {
+        panic!("expected book deltas")
     };
 
     client.disconnect().await.unwrap();
-    let expected = QuoteTick::new_checked(
-        bar_type().instrument_id(),
-        Price::from("0.2000"),
-        Price::from("0.3000"),
-        Quantity::from("5.000005"),
-        Quantity::from("6.000006"),
-        UnixNanos::from(1_791_676_800_000_000_000),
-        UnixNanos::from(1_791_676_801_000_000_000),
-    )
-    .unwrap();
-    assert_eq!(actual, expected);
+    assert_eq!(actual.instrument_id, bar_type().instrument_id());
+    assert_eq!(actual.deltas.len(), 6);
     let requests = peer.await.unwrap();
     assert_eq!(requests.len(), 4);
     assert_eq!(
@@ -549,7 +544,7 @@ async fn canceling_catalog_resolution_keeps_the_quote_scope_active() {
     );
     assert_eq!(
         requests[3].lines().next().unwrap(),
-        format!("GET /v1/activity/POLYMARKET/{MARKET_ID}/latest?limit=100 HTTP/1.1")
+        format!("GET /v1/orderbook/POLYMARKET/{MARKET_ID}/current HTTP/1.1")
     );
     assert!(receiver.try_recv().is_err());
 }

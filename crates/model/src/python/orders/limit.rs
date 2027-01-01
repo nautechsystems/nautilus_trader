@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -22,11 +22,7 @@ use nautilus_core::{
         to_pyruntime_err, to_pyvalue_err,
     },
 };
-use pyo3::{
-    basic::CompareOp,
-    prelude::*,
-    types::{PyDict, PyList},
-};
+use pyo3::{basic::CompareOp, prelude::*, types::PyDict};
 use rust_decimal::Decimal;
 use ustr::Ustr;
 
@@ -284,7 +280,7 @@ impl LimitOrder {
 
     #[getter]
     #[pyo3(name = "has_trigger_price")]
-    fn py_trigger_price(&self) -> bool {
+    fn py_has_trigger_price(&self) -> bool {
         false
     }
 
@@ -606,98 +602,45 @@ impl LimitOrder {
             "commissions",
             commissions_from_indexmap(py, self.commissions())?,
         )?;
-        self.venue_order_id.map_or_else(
-            || dict.set_item("venue_order_id", py.None()),
-            |x| dict.set_item("venue_order_id", x.to_string()),
+        dict.set_item("venue_order_id", self.venue_order_id.map(|x| x.to_string()))?;
+        dict.set_item("display_qty", self.display_qty.map(|x| x.to_string()))?;
+        dict.set_item(
+            "emulation_trigger",
+            self.emulation_trigger.map(|x| x.to_string()),
         )?;
-        self.display_qty.map_or_else(
-            || dict.set_item("display_qty", py.None()),
-            |x| dict.set_item("display_qty", x.to_string()),
+        dict.set_item(
+            "trigger_instrument_id",
+            self.trigger_instrument_id.map(|x| x.to_string()),
         )?;
-        self.emulation_trigger.map_or_else(
-            || dict.set_item("emulation_trigger", py.None()),
-            |x| dict.set_item("emulation_trigger", x.to_string()),
+        dict.set_item(
+            "contingency_type",
+            self.contingency_type.map(|x| x.to_string()),
         )?;
-        self.trigger_instrument_id.map_or_else(
-            || dict.set_item("trigger_instrument_id", py.None()),
-            |x| dict.set_item("trigger_instrument_id", x.to_string()),
+        dict.set_item("order_list_id", self.order_list_id.map(|x| x.to_string()))?;
+        dict.set_item(
+            "linked_order_ids",
+            self.linked_order_ids
+                .as_ref()
+                .map(|x| x.iter().map(ToString::to_string).collect::<Vec<String>>()),
         )?;
-        self.contingency_type.map_or_else(
-            || dict.set_item("contingency_type", py.None()),
-            |x| dict.set_item("contingency_type", x.to_string()),
+        dict.set_item(
+            "parent_order_id",
+            self.parent_order_id.map(|x| x.to_string()),
         )?;
-        self.order_list_id.map_or_else(
-            || dict.set_item("order_list_id", py.None()),
-            |x| dict.set_item("order_list_id", x.to_string()),
-        )?;
-        self.linked_order_ids.clone().map_or_else(
-            || dict.set_item("linked_order_ids", py.None()),
-            |linked_order_ids| {
-                let linked_order_ids_list =
-                    PyList::new(py, linked_order_ids.iter().map(ToString::to_string))?;
-                dict.set_item("linked_order_ids", linked_order_ids_list)
-            },
+        dict.set_item(
+            "exec_algorithm_id",
+            self.exec_algorithm_id.map(|x| x.to_string()),
         )?;
 
-        self.parent_order_id.map_or_else(
-            || dict.set_item("parent_order_id", py.None()),
-            |x| dict.set_item("parent_order_id", x.to_string()),
-        )?;
-        self.exec_algorithm_id.map_or_else(
-            || dict.set_item("exec_algorithm_id", py.None()),
-            |x| dict.set_item("exec_algorithm_id", x.to_string()),
-        )?;
-
-        match &self.exec_algorithm_params {
-            Some(exec_algorithm_params) => {
-                let py_exec_algorithm_params = PyDict::new(py);
-                for (key, value) in exec_algorithm_params {
-                    py_exec_algorithm_params.set_item(key.to_string(), value.to_string())?;
-                }
-
-                dict.set_item("exec_algorithm_params", py_exec_algorithm_params)?;
-            }
-            None => dict.set_item("exec_algorithm_params", py.None())?,
-        }
-
-        self.exec_spawn_id.map_or_else(
-            || dict.set_item("exec_spawn_id", py.None()),
-            |x| dict.set_item("exec_spawn_id", x.to_string()),
-        )?;
-        self.tags.clone().map_or_else(
-            || dict.set_item("tags", py.None()),
-            |x| {
-                dict.set_item(
-                    "tags",
-                    x.iter().map(ToString::to_string).collect::<Vec<String>>(),
-                )
-            },
-        )?;
-
-        self.account_id.map_or_else(
-            || dict.set_item("account_id", py.None()),
-            |x| dict.set_item("account_id", x.to_string()),
-        )?;
-        self.slippage.map_or_else(
-            || dict.set_item("slippage", py.None()),
-            |x| dict.set_item("slippage", x.to_string()),
-        )?;
-        self.position_id.map_or_else(
-            || dict.set_item("position_id", py.None()),
-            |x| dict.set_item("position_id", x.to_string()),
-        )?;
-        self.liquidity_side.map_or_else(
-            || dict.set_item("liquidity_side", py.None()),
-            |x| dict.set_item("liquidity_side", x.to_string()),
-        )?;
-        self.last_trade_id.map_or_else(
-            || dict.set_item("last_trade_id", py.None()),
-            |x| dict.set_item("last_trade_id", x.to_string()),
-        )?;
-        self.avg_px.map_or_else(
-            || dict.set_item("avg_px", py.None()),
-            |x| dict.set_item("avg_px", x.to_string()),
-        )?;
+        dict.set_item("exec_algorithm_params", self.py_exec_algorithm_params())?;
+        dict.set_item("exec_spawn_id", self.exec_spawn_id.map(|x| x.to_string()))?;
+        dict.set_item("tags", self.py_tags())?;
+        dict.set_item("account_id", self.account_id.map(|x| x.to_string()))?;
+        dict.set_item("slippage", self.slippage.map(|x| x.to_string()))?;
+        dict.set_item("position_id", self.position_id.map(|x| x.to_string()))?;
+        dict.set_item("liquidity_side", self.liquidity_side.map(|x| x.to_string()))?;
+        dict.set_item("last_trade_id", self.last_trade_id.map(|x| x.to_string()))?;
+        dict.set_item("avg_px", self.avg_px.map(|x| x.to_string()))?;
         Ok(dict.into())
     }
 }

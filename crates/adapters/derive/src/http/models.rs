@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -32,8 +32,6 @@
 
 use std::collections::HashMap;
 
-#[cfg(test)]
-use nautilus_core::string::secret::REDACTED;
 use nautilus_core::{
     Params,
     serialization::{
@@ -48,13 +46,16 @@ use serde::{Deserialize, Serialize, de};
 use serde_json::{Value, value::RawValue};
 use ustr::Ustr;
 
-use crate::common::{
-    enums::{
-        DeriveAssetType, DeriveInstrumentType, DeriveLiquidityRole, DeriveOptionKind,
-        DeriveOrderCancelReason, DeriveOrderSide, DeriveOrderStatus, DeriveOrderType,
-        DeriveTimeInForce, DeriveTriggerPriceType, DeriveTriggerType,
+use crate::{
+    common::{
+        enums::{
+            DeriveAssetType, DeriveInstrumentType, DeriveLiquidityRole, DeriveOptionKind,
+            DeriveOrderCancelReason, DeriveOrderSide, DeriveOrderStatus, DeriveOrderType,
+            DeriveTimeInForce, DeriveTriggerPriceType, DeriveTriggerType,
+        },
+        parse::{deserialize_decimal, deserialize_salvaged_vec, salvage_rows},
     },
-    parse::{deserialize_decimal, deserialize_salvaged_vec, salvage_rows},
+    signing::nonce::{deserialize_nonce, serialize_nonce},
 };
 
 /// Outbound JSON-RPC request frame. Used as-is by the WebSocket transport; the
@@ -532,8 +533,8 @@ pub struct DeriveOrder {
     pub mmp: bool,
     /// Order UNIX nanosecond nonce, encoded as a decimal string.
     #[serde(
-        serialize_with = "crate::signing::nonce::serialize_nonce",
-        deserialize_with = "crate::signing::nonce::deserialize_nonce"
+        serialize_with = "serialize_nonce",
+        deserialize_with = "deserialize_nonce"
     )]
     pub nonce: u64,
     /// Total fees paid against this order.
@@ -1121,7 +1122,7 @@ pub(crate) struct DeriveInstrumentsResult {
     pub(crate) pagination: DerivePaginationInfo,
 }
 
-/// Paginated `private/get_orders` result envelope.
+/// Paginated `private/get_order_history` result envelope.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DeriveOrdersResult {
     /// Orders on the current page. Deliberately strict: reconciliation infers
@@ -1271,12 +1272,16 @@ fn cancel_reason_empty() -> DeriveOrderCancelReason {
 mod tests {
     use std::path::PathBuf;
 
-    use nautilus_core::UnixNanos;
+    use nautilus_core::{UnixNanos, string::secret::REDACTED};
     use nautilus_model::identifiers::AccountId;
     use rstest::rstest;
     use serde_json::{Value, json};
 
     use super::*;
+    use crate::{
+        http::parse::{parse_derive_order_to_report, parse_derive_subaccount_to_balances},
+        websocket::{DeriveTradesSubscriptionData, WsSubscriptionPayload, parse_public_ws_data},
+    };
 
     fn data_path() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("test_data")
@@ -1695,8 +1700,8 @@ mod tests {
         );
         let mut modeled = subaccount.clone();
         modeled.open_orders[1].order_status = DeriveOrderStatus::Open;
-        let expected = crate::http::parse::parse_derive_subaccount_to_balances(&modeled).unwrap();
-        let actual = crate::http::parse::parse_derive_subaccount_to_balances(&subaccount).unwrap();
+        let expected = parse_derive_subaccount_to_balances(&modeled).unwrap();
+        let actual = parse_derive_subaccount_to_balances(&subaccount).unwrap();
 
         assert_eq!(actual, expected);
     }
@@ -1774,7 +1779,7 @@ mod tests {
         let result: DeriveOrdersResult = serde_json::from_value(body).unwrap();
         assert_eq!(result.orders.len(), 2);
         assert_eq!(result.orders[0].order_status, DeriveOrderStatus::Unknown);
-        let error = crate::http::parse::parse_derive_order_to_report(
+        let error = parse_derive_order_to_report(
             &result.orders[0],
             AccountId::from("DERIVE-001"),
             UnixNanos::from(17),
@@ -1889,7 +1894,7 @@ mod tests {
         .unwrap();
         let page = format!("{},\"trades\":[{row}]}}", page.trim_end_matches('}'));
         let page: DeriveTradesResult = serde_json::from_str(&page).unwrap();
-        let subscription: crate::websocket::DeriveTradesSubscriptionData =
+        let subscription: DeriveTradesSubscriptionData =
             serde_json::from_str(&format!("[{row}]")).unwrap();
 
         assert_eq!(page.trades.len(), 1);
@@ -1949,7 +1954,7 @@ mod tests {
                 "subaccount_id": 42,
             }))
             .unwrap();
-            let subscription: crate::websocket::DeriveTradesSubscriptionData =
+            let subscription: DeriveTradesSubscriptionData =
                 serde_json::from_value(json!([row])).unwrap();
             assert_eq!(result.trades.len(), 1);
             assert_eq!(subscription.trades.len(), 1);
@@ -2001,7 +2006,7 @@ mod tests {
         let rest = serde_json::from_value::<DeriveTradesResult>(json!({
             "trades": [row.clone()], "pagination": {"count": 1, "num_pages": 1}, "subaccount_id": 42,
         }));
-        let ws: crate::websocket::DeriveTradesSubscriptionData =
+        let ws: DeriveTradesSubscriptionData =
             serde_json::from_value(json!([row.clone()])).unwrap();
         let mut order = load_json("spot/http_submit_order_response_mainnet.json")["result"].clone();
         order["trades"] = json!([row.clone()]);
@@ -2017,10 +2022,7 @@ mod tests {
 
         assert_eq!(ws.trades.len(), 0);
         assert_eq!(order_result.trades.len(), 0);
-        assert!(
-            serde_json::from_value::<crate::websocket::DeriveTradesSubscriptionData>(row.clone())
-                .is_err()
-        );
+        assert!(serde_json::from_value::<DeriveTradesSubscriptionData>(row.clone()).is_err());
 
         if field != "trade_fee" {
             assert!(serde_json::from_value::<DerivePublicTrade>(row.clone()).is_err());
@@ -2032,11 +2034,11 @@ mod tests {
                 }))
                 .is_err()
             );
-            let payload: crate::websocket::WsSubscriptionPayload = serde_json::from_str(
+            let payload: WsSubscriptionPayload = serde_json::from_str(
                 &json!({"channel": "trades.perp.ETH", "data": [valid, row]}).to_string(),
             )
             .unwrap();
-            assert!(crate::websocket::parse_public_ws_data(&payload).is_err());
+            assert!(parse_public_ws_data(&payload).is_err());
         }
     }
 

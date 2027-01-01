@@ -46,8 +46,8 @@ params = {
             "transition_time_ns": 1773671460000000000,  # when ESH26 rolls to ESM26
             "pre_instrument_id": "ESH26.XCME",
             "post_instrument_id": "ESM26.XCME",
-            "pre_price": "6001.00",  # last ESH26 price pre-roll
-            "post_price": "5995.50",  # first ESM26 price post-roll
+            "pre_price": "6001.00",  # ESH26 price at the transition time
+            "post_price": "5995.50",  # ESM26 price at the transition time
         },
         # ... more transitions ...
     ],
@@ -162,14 +162,27 @@ alert for the next transition fires.
 A **segment** is a contiguous time slice owned by one real contract. Transitions separate
 segments. Given `transitions[0..N)`:
 
-- Segment 0: `(-inf, transitions[0].time)` on `transitions[0].pre_instrument_id`.
-- Segment k, with k in `[1, N)`: `[transitions[k-1].time, transitions[k].time)` on
+- Segment 0: `(-inf, transitions[0].time]` on `transitions[0].pre_instrument_id`.
+- Segment k, with k in `[1, N)`: `(transitions[k-1].time, transitions[k].time]` on
   `transitions[k].pre_instrument_id`.
-- Segment N: `[transitions[N-1].time, +inf)` on `transitions[N-1].post_instrument_id`.
+- Segment N: `(transitions[N-1].time, +inf)` on `transitions[N-1].post_instrument_id`.
+
+The pre contract owns data stamped at the transition time. A bar stamped at its close covers the
+interval before that time, and `pre_price` and `post_price` are the contracts' prices at that time.
 
 The request path clips each segment to the requested time range and dispatches the segments in
-order. The subscription path uses the engine clock to select the active segment and schedules the
-next remaining transition.
+order. A subscription uses the engine clock to select the active segment. In a backtest, the engine
+switches contracts after it processes all rows at the transition time and before it replays any
+later rows. In live trading, the engine schedules the switch one nanosecond after the transition.
+If the transition falls at the last representable timestamp, the pre contract stays active.
+
+A catalog applies the segment bounds to `ts_init`. A recorded live bar can close at the transition
+time and carry a later `ts_init`, which leaves it outside the pre contract's segment.
+
+Live subscriptions use the active source when the engine processes each update. Until the roll
+callback runs, the engine uses the pre contract even if an update carries a later timestamp.
+After the switch, it drops late pre-contract data and uses the post contract even for updates
+stamped at the transition. Choose a time when the market is closed to avoid updates around the roll.
 
 ## Request flow
 

@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -77,6 +77,7 @@ pub fn common(_: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<crate::python::response::PyDataResponse>()?;
     m.add_class::<crate::signal::Signal>()?;
     m.add_class::<crate::runner::SystemChannel>()?;
+    m.add_class::<crate::messages::system::ComponentStateChanged>()?;
     m.add_class::<crate::messages::system::QueueCondition>()?;
     m.add_class::<crate::messages::system::QueueState>()?;
     m.add_class::<crate::messages::system::QueueStateChanged>()?;

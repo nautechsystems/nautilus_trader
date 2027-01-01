@@ -1,5 +1,5 @@
 # -------------------------------------------------------------------------------------------------
-#  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+#  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 #  https://nautechsystems.io
 #
 #  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -92,6 +92,10 @@ def test_config_defaults(values: dict) -> None:
         "has_api_key": False,
         "has_proxy_url": False,
         "kalshi_metadata_url": None,
+        "kalshi_ws_url": "wss://ws-kalshi.prediction-markets.finfeedapi.com/",
+        "polymarket_ws_url": "wss://ws-polymarket.prediction-markets.finfeedapi.com/",
+        "ws_timeout_secs": 30,
+        "ws_heartbeat_timeout_secs": 15,
     }
 
     assert {name: getattr(config, name) for name in expected} == expected
@@ -119,6 +123,10 @@ def test_config_distinct_values_and_secret_redaction() -> None:
         "poll_limit": 23,
         "connect_timeout_secs": 43,
         "kalshi_metadata_url": "http://localhost:8125/trade-api/v2",
+        "kalshi_ws_url": "wss://localhost:8126/ws-kalshi/",
+        "polymarket_ws_url": "wss://localhost:8127/ws-polymarket/",
+        "ws_timeout_secs": 11,
+        "ws_heartbeat_timeout_secs": 17,
     }
 
     config = FinFeedDataClientConfig(
@@ -198,6 +206,10 @@ def test_polling_capacity_reaches_client_construction(limit: int) -> None:
         ({"base_url_http": "http://example.com/"}, "base URL must be HTTPS"),
         ({"proxy_url": "bad proxy"}, "invalid proxy URL"),
         ({"kalshi_metadata_url": "bad endpoint"}, "invalid public Kalshi metadata"),
+        ({"kalshi_ws_url": "ws://example.com/"}, "WebSocket URL must use WSS"),
+        ({"polymarket_ws_url": "https://example.com/"}, "WebSocket URL must use WSS"),
+        ({"ws_timeout_secs": 0}, "invalid FinFeed WebSocket controls"),
+        ({"ws_heartbeat_timeout_secs": 0}, "invalid FinFeed WebSocket controls"),
     ],
 )
 def test_invalid_values_fail_at_client_construction(values: dict, message: str) -> None:

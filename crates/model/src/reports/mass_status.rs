@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -16,9 +16,9 @@
 use std::fmt::{Debug, Display};
 
 use indexmap::IndexMap;
-use nautilus_core::{UUID4, UnixNanos};
+use nautilus_core::{UUID4, UnixNanos, serialization::default_true};
 use rust_decimal::Decimal;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 
 use crate::{
     data::InstrumentClose,
@@ -62,9 +62,10 @@ pub struct ExecutionMassStatus {
     #[serde(default)]
     lookback_start: Option<UnixNanos>,
     /// Whether every report source required for this mass status completed.
+    // Null reads as false because such a row holds no evidence of completeness
     #[serde(
         default = "default_true",
-        deserialize_with = "deserialize_null_as_default"
+        deserialize_with = "crate::reports::deserialize_null_as_default"
     )]
     reports_complete: bool,
     /// The order status reports.
@@ -76,13 +77,13 @@ pub struct ExecutionMassStatus {
     /// Authoritative option deliveries for this account.
     #[serde(
         default,
-        deserialize_with = "deserialize_null_as_default",
+        deserialize_with = "crate::reports::deserialize_null_as_default",
         skip_serializing_if = "Vec::is_empty"
     )]
     option_deliveries: Vec<OptionDelivery>,
     #[serde(
         default,
-        deserialize_with = "deserialize_null_as_default",
+        deserialize_with = "crate::reports::deserialize_null_as_default",
         skip_serializing_if = "Vec::is_empty"
     )]
     position_settlements: Vec<FillReport>,
@@ -204,20 +205,6 @@ impl ExecutionMassStatus {
                 .push(report);
         }
     }
-}
-
-const fn default_true() -> bool {
-    true
-}
-
-// Arrow decoding yields null for empty lists and for rows from files written before the field
-// existed. Null completeness is false because such a row holds no evidence of it.
-fn deserialize_null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
-where
-    D: Deserializer<'de>,
-    T: Default + Deserialize<'de>,
-{
-    Option::<T>::deserialize(deserializer).map(Option::unwrap_or_default)
 }
 
 impl Display for ExecutionMassStatus {

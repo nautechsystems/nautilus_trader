@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -25,7 +25,10 @@ use nautilus_common::{
         data::{RequestBookSnapshot, SubscribeQuotes, UnsubscribeQuotes},
     },
 };
-use nautilus_core::{UUID4, UnixNanos, consts::NAUTILUS_USER_AGENT, string::secret::SecretString};
+use nautilus_core::{
+    UUID4, UnixNanos, consts::NAUTILUS_USER_AGENT, string::secret::SecretString,
+    time::get_atomic_clock_realtime,
+};
 use nautilus_finfeed::{
     common::symbol::to_instrument_id,
     config::FinFeedDataClientConfig,
@@ -33,6 +36,7 @@ use nautilus_finfeed::{
     http::{client::FinFeedHttpClient, error::Error},
     instruments::{FinFeedInstrumentProvider, FinFeedInstrumentSelection},
     loaders::FinFeedDataLoader,
+    websocket::client::FinFeedWsConfig,
 };
 use nautilus_model::{
     data::Data,
@@ -53,6 +57,7 @@ use super::{
     data::response,
     dst::start_peer,
     polling::{capture_diagnostics, timed_peer},
+    websocket::WsPeerServer,
 };
 
 const MARKET: &str = include_str!("../../test_data/kalshi-market.json");
@@ -568,21 +573,21 @@ async fn mixed_venue_reconnect_keeps_books_and_quotes_on_finfeed() {
             ),
             (200, "", MARKET),
             (200, "", include_str!("../../test_data/kalshi-book.json")),
-            (
-                200,
-                "",
-                include_str!("../../test_data/kalshi-activity.json"),
-            ),
         ]);
     }
 
     let (peer, mut http) = start_peer(replies).await;
     http.kalshi_metadata_url = Some(native_http.base_url);
+    let mut kalshi_ws = WsPeerServer::start().await;
     let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
 
     let config = FinFeedDataClientConfig {
         api_key: Some("test-api-key".into()),
         http,
+        ws: FinFeedWsConfig {
+            kalshi_url: kalshi_ws.url.clone().into(),
+            ..Default::default()
+        },
         instruments: vec![
             FinFeedInstrumentSelection {
                 exchange_id: "POLYMARKET".into(),
@@ -660,6 +665,23 @@ async fn mixed_venue_reconnect_keeps_books_and_quotes_on_finfeed() {
             ))
             .unwrap();
 
+        let mut conn = kalshi_ws.accept().await;
+        let hello = conn.recv_hello().await;
+        conn.ack_hello(&hello).await;
+        let before_quote = get_atomic_clock_realtime().get_time_ns();
+        conn.send_json(&json!({
+            "type": "quote",
+            "exchange_id": "KALSHI",
+            "market_id": "TEST-KALSHI-30_YES",
+            "bid": 0.27,
+            "ask": 0.39,
+            "bid_size": 17.25,
+            "ask_size": 23.75,
+            "timestamp": "2026-10-01T02:03:04.0000003Z",
+            "time_received": "2026-10-01T02:03:04.0000004Z"
+        }))
+        .await;
+
         let DataEvent::Data(Data::Quote(quote)) =
             time::timeout(Duration::from_secs(3), receiver.recv())
                 .await
@@ -669,13 +691,15 @@ async fn mixed_venue_reconnect_keeps_books_and_quotes_on_finfeed() {
             panic!("expected FinFeed quote")
         };
 
+        let after_quote = get_atomic_clock_realtime().get_time_ns();
+
         assert_eq!(quote.instrument_id, id);
         assert_eq!(quote.bid_price.precision, 6);
         assert_eq!(quote.ask_price.precision, 6);
         assert_eq!(quote.bid_size.precision, 2);
         assert_eq!(quote.ask_size.precision, 2);
         assert_eq!(quote.ts_event, UnixNanos::from(1_790_820_184_000_000_300));
-        assert_eq!(quote.ts_init, UnixNanos::from(1_790_820_184_000_000_400));
+        assert!(quote.ts_init >= before_quote && quote.ts_init <= after_quote);
         assert_eq!(
             quote.bid_price.as_decimal(),
             "0.27".parse::<Decimal>().unwrap()
@@ -703,27 +727,20 @@ async fn mixed_venue_reconnect_keeps_books_and_quotes_on_finfeed() {
                 None,
             ))
             .unwrap();
+        conn.wait_closed().await;
         client.disconnect().await.unwrap();
         assert!(client.is_disconnected());
         assert!(receiver.try_recv().is_err());
     }
 
     let requests = peer.await.unwrap();
-    assert_eq!(requests.len(), 10);
+    assert_eq!(requests.len(), 8);
     assert_eq!(native_peer.await.unwrap().len(), 4);
 
-    for index in [3, 8] {
+    for index in [3, 7] {
         assert!(
             requests[index]
                 .starts_with("GET /v1/orderbook/KALSHI/TEST-KALSHI-30_YES/current HTTP/1.1")
-        );
-    }
-
-    for index in [4, 9] {
-        assert!(
-            requests[index].starts_with(
-                "GET /v1/activity/KALSHI/TEST-KALSHI-30_YES/latest?limit=100 HTTP/1.1"
-            )
         );
     }
 }

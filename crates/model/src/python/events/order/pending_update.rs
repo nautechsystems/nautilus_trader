@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -165,30 +165,14 @@ impl OrderPendingUpdate {
         dict.set_item("strategy_id", self.strategy_id.to_string())?;
         dict.set_item("instrument_id", self.instrument_id.to_string())?;
         dict.set_item("client_order_id", self.client_order_id.to_string())?;
-        match self.account_id {
-            Some(account_id) => dict.set_item("account_id", account_id.to_string())?,
-            None => dict.set_item("account_id", py.None())?,
-        }
-
+        dict.set_item("account_id", self.account_id.map(|x| x.to_string()))?;
         dict.set_item("event_id", self.event_id.to_string())?;
         dict.set_item("ts_event", self.ts_event.as_u64())?;
         dict.set_item("ts_init", self.ts_init.as_u64())?;
         dict.set_item("reconciliation", self.reconciliation)?;
-        match self.venue_order_id {
-            Some(venue_order_id) => dict.set_item("venue_order_id", venue_order_id.to_string())?,
-            None => dict.set_item("venue_order_id", py.None())?,
-        }
-
-        match self.causation_id {
-            Some(causation_id) => dict.set_item("causation_id", causation_id.to_string())?,
-            None => dict.set_item("causation_id", py.None())?,
-        }
-
-        match self.quantity {
-            Some(quantity) => dict.set_item("quantity", quantity.to_string())?,
-            None => dict.set_item("quantity", py.None())?,
-        }
-
+        dict.set_item("venue_order_id", self.venue_order_id.map(|x| x.to_string()))?;
+        dict.set_item("causation_id", self.causation_id.map(|x| x.to_string()))?;
+        dict.set_item("quantity", self.quantity.map(|x| x.to_string()))?;
         Ok(dict.into())
     }
 }

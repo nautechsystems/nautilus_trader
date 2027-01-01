@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -63,6 +63,7 @@ use serde_json::{Value, json};
 use ustr::Ustr;
 
 const PUBLIC_ENDPOINT: &str = "okx-public-data-streams";
+const BUSINESS_ENDPOINT: &str = "okx-business-data-streams";
 
 #[derive(Default)]
 struct BookWire {
@@ -520,7 +521,7 @@ async fn spread_recovery_retries_missing_snapshot_on_business_socket() {
     session.business.drop_snapshots.store(2, Ordering::SeqCst);
     let handle = session
         .registry
-        .handle(*OKX_CLIENT_ID, Ustr::from("okx-business-data-streams"))
+        .handle(*OKX_CLIENT_ID, Ustr::from(BUSINESS_ENDPOINT))
         .unwrap();
     assert_eq!(
         handle.request_reconnect(),
@@ -548,6 +549,96 @@ async fn spread_recovery_retries_missing_snapshot_on_business_socket() {
             .map(|n| (Decimal::from(8_900 + n), Decimal::ONE))
             .collect::<Vec<_>>()
     );
+    session.stop().await;
+}
+
+#[rstest]
+#[case::public(false)]
+#[case::business(true)]
+#[tokio::test]
+async fn reconnect_deadline_recovers_only_missing_snapshot(
+    #[case] spread: bool,
+    #[values(0, 1)] missing: usize,
+) {
+    let mut session = BookClient::connect(1).await;
+
+    let (id, wire, endpoint) = if spread {
+        (
+            InstrumentId::from("BTC-USDT_BTC-USDT-SWAP.OKX"),
+            Arc::clone(&session.business),
+            BUSINESS_ENDPOINT,
+        )
+    } else {
+        (
+            InstrumentId::from("BTC-USD.OKX"),
+            Arc::clone(&session.wire),
+            PUBLIC_ENDPOINT,
+        )
+    };
+
+    session.subscribe(id);
+    session.snapshots(&[id], 1).await;
+    wire.drop_snapshots.store(missing, Ordering::SeqCst);
+
+    session.reconnect(endpoint);
+    session.snapshots(&[id], 2).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1200), session.events.recv())
+            .await
+            .is_err()
+    );
+
+    assert_eq!(wire.connections.load(Ordering::SeqCst), 2);
+    assert_eq!(wire.dropped.load(Ordering::SeqCst), missing);
+    assert_eq!(wire.subscriptions.load(Ordering::SeqCst), 2 + missing);
+    assert_eq!(wire.unsubscriptions.load(Ordering::SeqCst), missing);
+    assert_eq!(session.snapshots[&id], 2);
+    session.stop().await;
+}
+
+#[rstest]
+#[case::public(false, 1)]
+#[case::business(true, 0)]
+#[tokio::test]
+async fn reconnect_with_unrepresentable_timeout_restores_book(
+    #[case] spread: bool,
+    #[case] recoveries: usize,
+) {
+    let mut session = BookClient::connect(u64::MAX).await;
+
+    let (id, wire, endpoint) = if spread {
+        (
+            InstrumentId::from("BTC-USDT_BTC-USDT-SWAP.OKX"),
+            Arc::clone(&session.business),
+            BUSINESS_ENDPOINT,
+        )
+    } else {
+        (
+            InstrumentId::from("BTC-USD.OKX"),
+            Arc::clone(&session.wire),
+            PUBLIC_ENDPOINT,
+        )
+    };
+
+    session.subscribe(id);
+    session.snapshots(&[id], 1).await;
+    session.reconnect(endpoint);
+    session.snapshots(&[id], 2).await;
+    wire.drop_snapshots.store(1, Ordering::SeqCst);
+    session.reconnect(endpoint);
+    wait_until_async(
+        || async { wire.dropped.load(Ordering::SeqCst) == 1 },
+        Duration::from_secs(5),
+    )
+    .await;
+
+    // The next incremental update asks for recovery; a spread update is itself a snapshot
+    wire.push.notify_one();
+    session.snapshots(&[id], 3).await;
+
+    assert_eq!(wire.connections.load(Ordering::SeqCst), 3);
+    assert_eq!(wire.subscriptions.load(Ordering::SeqCst), 3 + recoveries);
+    assert_eq!(wire.unsubscriptions.load(Ordering::SeqCst), recoveries);
     session.stop().await;
 }
 
@@ -646,7 +737,7 @@ async fn book_resubscribe_preserves_wire_order_and_replay(
         (
             InstrumentId::from("BTC-USDT_BTC-USDT-SWAP.OKX"),
             Arc::clone(&session.business),
-            "okx-business-data-streams",
+            BUSINESS_ENDPOINT,
         )
     } else {
         (

@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -33,7 +33,8 @@ use ahash::AHashMap;
 use nautilus_model::{
     data::{BarType, DataType, data_type::IDENTIFIER_TOPIC_SUFFIX},
     identifiers::{
-        ClientId, ClientOrderId, InstrumentId, OptionSeriesId, PositionId, StrategyId, Venue,
+        ClientId, ClientOrderId, ComponentId, InstrumentId, OptionSeriesId, PositionId, StrategyId,
+        Venue,
     },
 };
 
@@ -240,6 +241,29 @@ macro_rules! define_switchboard {
             #[must_use]
             pub fn portfolio_update_order() -> MStr<Endpoint> {
                 *PORTFOLIO_ORDER_ENDPOINT.get_or_init(|| "Portfolio.update_order".into())
+            }
+
+            /// Pub/sub topic carrying component state changes for one component.
+            #[must_use]
+            pub fn component_state_changed_topic(component_id: ComponentId) -> MStr<Topic> {
+                Self::component_state_changed_pattern(Some(component_id))
+                    .as_ref()
+                    .into()
+            }
+
+            /// Subscription pattern for component state changes.
+            ///
+            /// `None` matches every component. Supplied IDs match literally; topic components
+            /// percent-encode bytes other than ASCII letters, digits, `-`, and `_`.
+            #[must_use]
+            pub fn component_state_changed_pattern(
+                component_id: Option<ComponentId>,
+            ) -> MStr<Pattern> {
+                let component_id = component_id.map_or_else(
+                    || "*".to_string(),
+                    |value| state_topic_component(value.as_str()),
+                );
+                format!("events.system.ComponentStateChanged.{component_id}").into()
             }
 
             /// Pub/sub topic carrying queue state changes for one runner channel.
@@ -1192,6 +1216,44 @@ mod tests {
             client_filter.map(ClientId::from),
             endpoint_filter,
         );
+        assert_eq!(is_matching_backtracking(topic, pattern), expected);
+    }
+
+    #[rstest]
+    #[case("MyStrategy-001", "events.system.ComponentStateChanged.MyStrategy-001")]
+    #[case(
+        "My.Strategy*?",
+        "events.system.ComponentStateChanged.My%2EStrategy%2A%3F"
+    )]
+    #[case(
+        "Strategy%2E-001",
+        "events.system.ComponentStateChanged.Strategy%252E-001"
+    )]
+    fn test_component_state_topic_encodes_literal_components(
+        #[case] component_id: &str,
+        #[case] expected: &str,
+    ) {
+        let topic =
+            MessagingSwitchboard::component_state_changed_topic(ComponentId::from(component_id));
+        assert_eq!(topic.as_ref(), expected);
+    }
+
+    #[rstest]
+    #[case(None, "MyStrategy-001", true)]
+    #[case(Some("MyStrategy-001"), "MyStrategy-001", true)]
+    #[case(Some("MyStrategy-001"), "MyStrategy-002", false)]
+    #[case(Some("Strategy*"), "Strategy1", false)]
+    #[case(Some("Strategy?"), "Strategy1", false)]
+    #[case(Some("My.Strategy-001"), "My.Strategy-001", true)]
+    fn test_component_state_pattern_matches_literal_fields(
+        #[case] filter: Option<&str>,
+        #[case] component_id: &str,
+        #[case] expected: bool,
+    ) {
+        let topic =
+            MessagingSwitchboard::component_state_changed_topic(ComponentId::from(component_id));
+        let pattern =
+            MessagingSwitchboard::component_state_changed_pattern(filter.map(ComponentId::from));
         assert_eq!(is_matching_backtracking(topic, pattern), expected);
     }
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -------------------------------------------------------------------------------------------------
-#  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+#  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 #  https://nautechsystems.io
 #
 #  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -73,7 +73,7 @@ NETWORK_PACKAGE_FEATURES = {
     "nautilus-deribit": frozenset({"transport-sockudo"}),
     "nautilus-derive": frozenset({"transport-sockudo"}),
     "nautilus-dydx": frozenset({"transport-sockudo"}),
-    "nautilus-finfeed": frozenset(),
+    "nautilus-finfeed": frozenset({"transport-sockudo"}),
     "nautilus-gridnews": frozenset({"transport-sockudo"}),
     "nautilus-hyperliquid": frozenset({"transport-sockudo"}),
     "nautilus-interactive-brokers": frozenset(),

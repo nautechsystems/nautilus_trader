@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -510,30 +510,16 @@ impl Order for TrailingStopMarketOrder {
     }
 
     fn apply(&mut self, event: OrderEventAny) -> Result<(), OrderError> {
-        let updates_slippage = matches!(
-            event,
-            OrderEventAny::Filled(_) | OrderEventAny::FillVoided(_),
-        );
-        let is_order_triggered = matches!(event, OrderEventAny::Triggered(_));
-        let ts_event = if is_order_triggered {
-            Some(event.ts_event())
-        } else {
-            None
-        };
-
         self.core.apply(event.clone())?;
 
-        if let OrderEventAny::Updated(ref event) = event {
-            self.update(event);
-        }
-
-        if is_order_triggered {
-            self.is_triggered = true;
-            self.ts_triggered = ts_event;
-        }
-
-        if updates_slippage && let Some(trigger_price) = self.trigger_price {
-            self.core.set_slippage(trigger_price);
+        match &event {
+            OrderEventAny::Updated(event) => self.update(event),
+            OrderEventAny::Filled(_) | OrderEventAny::FillVoided(_) => {
+                if let Some(trigger_price) = self.trigger_price {
+                    self.core.set_slippage(trigger_price);
+                }
+            }
+            _ => {}
         }
 
         Ok(())

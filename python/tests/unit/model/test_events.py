@@ -1,5 +1,5 @@
 # -------------------------------------------------------------------------------------------------
-#  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+#  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 #  https://nautechsystems.io
 #
 #  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -182,7 +182,101 @@ def test_account_state_to_dict_and_from_dict_roundtrip(account_id: AccountId, uu
     d = state.to_dict()
     restored = AccountState.from_dict(d)
 
+    assert d["base_currency"] == "USD"
     assert restored == state
+    assert restored.base_currency == Currency.from_str("USD")
+
+
+def test_account_state_to_dict_and_from_dict_without_base_currency(
+    account_id: AccountId,
+    uuid: UUID4,
+) -> None:
+    """
+    Test account state writes None for a missing base currency and round-trips.
+    """
+    balance = AccountBalance(
+        total=Money.from_str("1_000_000 USD"),
+        locked=Money.from_str("0 USD"),
+        free=Money.from_str("1_000_000 USD"),
+    )
+
+    state = AccountState(
+        account_id=account_id,
+        account_type=AccountType.CASH,
+        balances=[balance],
+        margins=[],
+        is_reported=True,
+        event_id=uuid,
+        ts_event=0,
+        ts_init=0,
+        base_currency=None,
+    )
+
+    d = state.to_dict()
+    restored = AccountState.from_dict(d)
+
+    assert d["base_currency"] is None
+    assert restored == state
+    assert restored.base_currency is None
+
+
+def test_account_state_from_dict_accepts_legacy_none_base_currency(
+    account_id: AccountId,
+    uuid: UUID4,
+) -> None:
+    """
+    Test account state still accepts legacy 'None' string for base_currency.
+    """
+    balance = AccountBalance(
+        total=Money.from_str("1_000_000 USD"),
+        locked=Money.from_str("0 USD"),
+        free=Money.from_str("1_000_000 USD"),
+    )
+
+    state = AccountState(
+        account_id=account_id,
+        account_type=AccountType.CASH,
+        balances=[balance],
+        margins=[],
+        is_reported=True,
+        event_id=uuid,
+        ts_event=0,
+        ts_init=0,
+        base_currency=None,
+    )
+
+    d = state.to_dict()
+    d["base_currency"] = "None"
+    restored = AccountState.from_dict(d)
+
+    assert restored == state
+    assert restored.base_currency is None
+
+
+def test_account_state_from_dict_rejects_invalid_base_currency(
+    account_id: AccountId,
+    uuid: UUID4,
+) -> None:
+    """
+    Test account state rejects an invalid base_currency string with ValueError.
+    """
+    state = AccountState(
+        account_id=account_id,
+        account_type=AccountType.CASH,
+        balances=[],
+        margins=[],
+        is_reported=True,
+        event_id=uuid,
+        ts_event=0,
+        ts_init=0,
+        base_currency=None,
+    )
+
+    d = state.to_dict()
+    d["base_currency"] = "INVALID_CURRENCY"
+
+    with pytest.raises(ValueError, match="Failed to parse 'base_currency'"):
+        AccountState.from_dict(d)
 
 
 def test_account_state_info_roundtrip(account_id: AccountId, uuid: UUID4) -> None:
@@ -868,6 +962,52 @@ def test_order_triggered_to_dict_roundtrip(
     assert restored == event
 
 
+@pytest.mark.parametrize(
+    ("include_venue_order_id", "include_account_id"),
+    [
+        (False, True),
+        (True, False),
+        (False, False),
+    ],
+)
+def test_order_triggered_to_dict_roundtrip_missing_optional_ids(
+    trader_id: TraderId,
+    strategy_id: StrategyId,
+    audusd_id: InstrumentId,
+    account_id: AccountId,
+    client_order_id: ClientOrderId,
+    venue_order_id: VenueOrderId,
+    uuid: UUID4,
+    include_venue_order_id: bool,
+    include_account_id: bool,
+) -> None:
+    """
+    Test order triggered writes None for missing optional IDs and round-trips.
+    """
+    expected_venue_order_id = venue_order_id if include_venue_order_id else None
+    expected_account_id = account_id if include_account_id else None
+
+    event = OrderTriggered(
+        trader_id=trader_id,
+        strategy_id=strategy_id,
+        instrument_id=audusd_id,
+        client_order_id=client_order_id,
+        event_id=uuid,
+        ts_event=0,
+        ts_init=0,
+        reconciliation=False,
+        venue_order_id=expected_venue_order_id,
+        account_id=expected_account_id,
+    )
+
+    d = event.to_dict()
+    restored = OrderTriggered.from_dict(d)
+
+    assert d["venue_order_id"] == (str(venue_order_id) if include_venue_order_id else None)
+    assert d["account_id"] == (str(account_id) if include_account_id else None)
+    assert restored == event
+
+
 def test_order_emulated(
     trader_id: TraderId,
     strategy_id: StrategyId,
@@ -1279,6 +1419,53 @@ def test_order_modify_rejected_to_dict_roundtrip(
 
     restored = OrderModifyRejected.from_dict(event.to_dict())
 
+    assert restored == event
+
+
+@pytest.mark.parametrize(
+    ("include_venue_order_id", "include_account_id"),
+    [
+        (False, True),
+        (True, False),
+        (False, False),
+    ],
+)
+def test_order_modify_rejected_to_dict_roundtrip_missing_optional_ids(
+    trader_id: TraderId,
+    strategy_id: StrategyId,
+    audusd_id: InstrumentId,
+    account_id: AccountId,
+    client_order_id: ClientOrderId,
+    venue_order_id: VenueOrderId,
+    uuid: UUID4,
+    include_venue_order_id: bool,
+    include_account_id: bool,
+) -> None:
+    """
+    Test order modify rejected writes None for missing optional IDs and round-trips.
+    """
+    expected_venue_order_id = venue_order_id if include_venue_order_id else None
+    expected_account_id = account_id if include_account_id else None
+
+    event = OrderModifyRejected(
+        trader_id=trader_id,
+        strategy_id=strategy_id,
+        instrument_id=audusd_id,
+        client_order_id=client_order_id,
+        reason="ORDER_DOES_NOT_EXIST",
+        event_id=uuid,
+        ts_event=0,
+        ts_init=0,
+        reconciliation=False,
+        venue_order_id=expected_venue_order_id,
+        account_id=expected_account_id,
+    )
+
+    d = event.to_dict()
+    restored = OrderModifyRejected.from_dict(d)
+
+    assert d["venue_order_id"] == (str(venue_order_id) if include_venue_order_id else None)
+    assert d["account_id"] == (str(account_id) if include_account_id else None)
     assert restored == event
 
 

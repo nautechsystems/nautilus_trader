@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -34,6 +34,8 @@
 //!   strategy, risk, execution client, exchange, matching engine, cache, and portfolio path.
 //! - `accumulating_market_orders`: the same full-stack path with one growing netting position, so
 //!   order cost is measured against increasing account and position histories.
+//! - `accumulating_market_orders_liquidation`: the same growing netting position with liquidation
+//!   checks enabled on each timestamp, measuring the end-to-end overhead of liquidation checks.
 //! - `passive_limit_orders`: quote-driven strategy accumulating resting limit orders so
 //!   `OrderMatchingCore` maintains passive order state while quote and trade ticks iterate.
 //! - `gtd_limit_expiry`: quote-driven strategy submitting passive GTD limit orders which expire
@@ -265,22 +267,32 @@ fn bench_position_history(c: &mut Criterion) {
         let data = generate_market_data(instrument_id, order_count);
         let data_count = data.len();
         group.throughput(Throughput::Elements(order_count as u64));
-        record_position_workload(
-            &format!("accumulating_market_orders_{order_count}"),
-            build_accumulating_market_orders(data.clone(), order_count),
-        );
 
-        group.bench_with_input(
-            BenchmarkId::new("accumulating_market_orders", order_count),
-            &data,
-            |b, data| {
-                b.iter_custom(|iters| {
-                    run_position_history_iterations(iters, data_count, order_count, || {
-                        build_accumulating_market_orders(data.clone(), order_count)
-                    })
-                });
-            },
-        );
+        for (case_name, liquidation_enabled) in [
+            ("accumulating_market_orders", false),
+            ("accumulating_market_orders_liquidation", true),
+        ] {
+            record_position_workload(
+                &format!("{case_name}_{order_count}"),
+                build_accumulating_market_orders(data.clone(), order_count, liquidation_enabled),
+            );
+
+            group.bench_with_input(
+                BenchmarkId::new(case_name, order_count),
+                &data,
+                |b, data| {
+                    b.iter_custom(|iters| {
+                        run_position_history_iterations(iters, data_count, order_count, || {
+                            build_accumulating_market_orders(
+                                data.clone(),
+                                order_count,
+                                liquidation_enabled,
+                            )
+                        })
+                    });
+                },
+            );
+        }
     }
 
     group.finish();
@@ -592,7 +604,11 @@ fn build_alternating_market_orders(data: Vec<Data>, quote_count: usize) -> Backt
     )
 }
 
-fn build_accumulating_market_orders(data: Vec<Data>, order_count: usize) -> BacktestEngine {
+fn build_accumulating_market_orders(
+    data: Vec<Data>,
+    order_count: usize,
+    liquidation_enabled: bool,
+) -> BacktestEngine {
     let instrument_id = crypto_perpetual_ethusdt().id();
     build_engine_with_config(
         data,
@@ -602,6 +618,7 @@ fn build_accumulating_market_orders(data: Vec<Data>, order_count: usize) -> Back
         ))),
         EngineBuildConfig {
             max_order_submit: Some(RateLimit::new(1_000_000, DurationNanos::from_secs(1))),
+            liquidation_enabled,
             ..Default::default()
         },
     )
@@ -636,6 +653,7 @@ struct EngineBuildConfig {
     book_type: BookType,
     instrument_count: usize,
     reject_stop_orders: bool,
+    liquidation_enabled: bool,
     max_order_submit: Option<RateLimit>,
 }
 
@@ -645,6 +663,7 @@ impl Default for EngineBuildConfig {
             book_type: BookType::L1_MBP,
             instrument_count: 1,
             reject_stop_orders: true,
+            liquidation_enabled: false,
             max_order_submit: None,
         }
     }
@@ -686,6 +705,7 @@ fn build_engine_with_data_streams(
                 .book_type(build_config.book_type)
                 .starting_balances(vec![Money::from("1_000_000 USDT")])
                 .reject_stop_orders(build_config.reject_stop_orders)
+                .liquidation_enabled(build_config.liquidation_enabled)
                 .queue_position(true)
                 .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
                 .build()

@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -19,10 +19,11 @@ use indexmap::IndexMap;
 use rust_decimal::Decimal;
 use tabled::{builder::Builder, settings::Style};
 
-use super::{BookPrice, level::BookLevel, own::OwnBookLevel};
+use super::BookPrice;
 use crate::{
     enums::OrderSide,
     orderbook::{OrderBook, own::OwnOrderBook},
+    types::Quantity,
 };
 
 struct BookLevelDisplay {
@@ -33,7 +34,6 @@ struct BookLevelDisplay {
 
 /// Return a [`String`] representation of the order book in a human-readable table format.
 #[must_use]
-#[expect(clippy::needless_collect)] // Collect needed for .rev() and .chain()
 pub(crate) fn pprint_book(
     order_book: &OrderBook,
     num_levels: usize,
@@ -49,52 +49,14 @@ pub(crate) fn pprint_book(
             group_size.scale() as usize,
         )
     } else {
-        let ask_levels: Vec<(&BookPrice, &BookLevel)> = order_book
+        order_book
             .asks
             .levels
-            .iter()
+            .values()
             .take(num_levels)
             .rev()
-            .collect();
-        let bid_levels: Vec<(&BookPrice, &BookLevel)> =
-            order_book.bids.levels.iter().take(num_levels).collect();
-        let levels: Vec<(&BookPrice, &BookLevel)> =
-            ask_levels.into_iter().chain(bid_levels).collect();
-
-        levels
-            .iter()
-            .map(|(book_price, level)| {
-                let is_bid_level = book_price.side == OrderSide::Buy;
-                let is_ask_level = book_price.side == OrderSide::Sell;
-
-                let bid_sizes: Vec<String> = level
-                    .orders
-                    .iter()
-                    .filter(|_| is_bid_level)
-                    .map(|order| format!("{}", order.1.size))
-                    .collect();
-
-                let ask_sizes: Vec<String> = level
-                    .orders
-                    .iter()
-                    .filter(|_| is_ask_level)
-                    .map(|order| format!("{}", order.1.size))
-                    .collect();
-
-                BookLevelDisplay {
-                    bids: if bid_sizes.is_empty() {
-                        String::new()
-                    } else {
-                        format!("[{}]", bid_sizes.join(", "))
-                    },
-                    price: format!("{}", level.price),
-                    asks: if ask_sizes.is_empty() {
-                        String::new()
-                    } else {
-                        format!("[{}]", ask_sizes.join(", "))
-                    },
-                }
-            })
+            .chain(order_book.bids.levels.values().take(num_levels))
+            .map(|level| ungrouped_level(level.price, level.iter().map(|order| order.size)))
             .collect()
     };
 
@@ -114,7 +76,6 @@ pub(crate) fn pprint_book(
 
 /// Return a [`String`] representation of the own order book in a human-readable table format.
 #[must_use]
-#[expect(clippy::needless_collect)] // Collect needed for .rev() and .chain()
 pub(crate) fn pprint_own_book(
     own_order_book: &OwnOrderBook,
     num_levels: usize,
@@ -133,52 +94,14 @@ pub(crate) fn pprint_own_book(
             group_size.scale() as usize,
         )
     } else {
-        let ask_levels: Vec<(&BookPrice, &OwnBookLevel)> = own_order_book
+        own_order_book
             .asks
             .levels
-            .iter()
+            .values()
             .take(num_levels)
             .rev()
-            .collect();
-        let bid_levels: Vec<(&BookPrice, &OwnBookLevel)> =
-            own_order_book.bids.levels.iter().take(num_levels).collect();
-        let levels: Vec<(&BookPrice, &OwnBookLevel)> =
-            ask_levels.into_iter().chain(bid_levels).collect();
-
-        levels
-            .iter()
-            .map(|(book_price, level)| {
-                let is_bid_level = book_price.side == OrderSide::Buy;
-                let is_ask_level = book_price.side == OrderSide::Sell;
-
-                let bid_sizes: Vec<String> = level
-                    .orders
-                    .iter()
-                    .filter(|_| is_bid_level)
-                    .map(|order| format!("{}", order.1.size))
-                    .collect();
-
-                let ask_sizes: Vec<String> = level
-                    .orders
-                    .iter()
-                    .filter(|_| is_ask_level)
-                    .map(|order| format!("{}", order.1.size))
-                    .collect();
-
-                BookLevelDisplay {
-                    bids: if bid_sizes.is_empty() {
-                        String::new()
-                    } else {
-                        format!("[{}]", bid_sizes.join(", "))
-                    },
-                    price: format!("{}", level.price),
-                    asks: if ask_sizes.is_empty() {
-                        String::new()
-                    } else {
-                        format!("[{}]", ask_sizes.join(", "))
-                    },
-                }
-            })
+            .chain(own_order_book.bids.levels.values().take(num_levels))
+            .map(|level| ungrouped_level(level.price, level.iter().map(|order| order.size)))
             .collect()
     };
 
@@ -193,6 +116,26 @@ pub(crate) fn pprint_own_book(
     );
 
     format!("{header}\n{table}")
+}
+
+fn ungrouped_level(price: BookPrice, sizes: impl Iterator<Item = Quantity>) -> BookLevelDisplay {
+    let sizes: Vec<String> = sizes.map(|size| size.to_string()).collect();
+    let sizes = if sizes.is_empty() {
+        String::new()
+    } else {
+        format!("[{}]", sizes.join(", "))
+    };
+
+    let (bids, asks) = match price.side {
+        OrderSide::Buy => (sizes, String::new()),
+        OrderSide::Sell => (String::new(), sizes),
+    };
+
+    BookLevelDisplay {
+        bids,
+        price: price.to_string(),
+        asks,
+    }
 }
 
 fn grouped_levels(

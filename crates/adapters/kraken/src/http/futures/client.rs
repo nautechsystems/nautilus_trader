@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -317,6 +317,19 @@ impl KrakenFuturesRawHttpClient {
         url: String,
         authenticate: bool,
     ) -> anyhow::Result<T, KrakenHttpError> {
+        self.send_request_within(method, endpoint, url, authenticate, None)
+            .await
+    }
+
+    // Sends a request whose every attempt ends `timeout_secs` after the rate limit admits it.
+    async fn send_request_within<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        endpoint: &str,
+        url: String,
+        authenticate: bool,
+        timeout_secs: Option<u64>,
+    ) -> anyhow::Result<T, KrakenHttpError> {
         // Serialize authenticated requests to ensure nonces arrive at Kraken in order.
         // Without this, concurrent requests can race through the network and arrive
         // out-of-order, causing "Invalid nonce" errors.
@@ -373,7 +386,7 @@ impl KrakenFuturesRawHttpClient {
                         None,
                         Some(headers),
                         None,
-                        None,
+                        timeout_secs,
                         Some(rate_limit_keys),
                     )
                     .await
@@ -701,10 +714,18 @@ impl KrakenFuturesRawHttpClient {
 
     /// Requests ticker information for all futures instruments.
     pub async fn get_tickers(&self) -> anyhow::Result<FuturesTickersResponse, KrakenHttpError> {
+        self.get_tickers_within(None).await
+    }
+
+    pub(crate) async fn get_tickers_within(
+        &self,
+        timeout_secs: Option<u64>,
+    ) -> anyhow::Result<FuturesTickersResponse, KrakenHttpError> {
         let endpoint = "/derivatives/api/v3/tickers";
         let url = format!("{}{endpoint}", self.base_url.expose());
 
-        self.send_request(Method::GET, endpoint, url, false).await
+        self.send_request_within(Method::GET, endpoint, url, false, timeout_secs)
+            .await
     }
 
     /// Requests order book depth for a futures symbol.
@@ -757,6 +778,25 @@ impl KrakenFuturesRawHttpClient {
         }
 
         self.send_request(Method::GET, &endpoint, url, false).await
+    }
+
+    // Gets up to 100 trades of a futures symbol with their live feed identifiers: the most recent
+    // ones, or the ones just before `last_time`.
+    pub(crate) async fn get_trade_history(
+        &self,
+        symbol: &str,
+        last_time: Option<UnixNanos>,
+        timeout_secs: Option<u64>,
+    ) -> anyhow::Result<FuturesTradeHistoryResponse, KrakenHttpError> {
+        let mut endpoint = format!("/derivatives/api/v3/history?symbol={symbol}");
+        if let Some(last_time) = last_time {
+            endpoint.push_str(&format!("&lastTime={}", last_time.to_datetime_utc()));
+        }
+
+        let url = format!("{}{endpoint}", self.base_url.expose());
+
+        self.send_request_within(Method::GET, &endpoint, url, false, timeout_secs)
+            .await
     }
 
     /// Gets public execution events (trades) for a futures symbol.

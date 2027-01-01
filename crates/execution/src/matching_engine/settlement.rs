@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -59,26 +59,21 @@ impl OrderMatchingEngine {
             .min()
     }
 
-    /// Returns the deliverable future whose settlement determines this option's exercise.
+    /// Returns the underlying future and effective option expiry for settlement-based exercise.
     #[must_use]
-    pub fn futures_exercise_underlying(&self) -> Option<InstrumentId> {
+    pub fn futures_exercise_key(&self) -> Option<(InstrumentId, UnixNanos)> {
         if !self.config.use_futures_settlement_for_exercise {
             return None;
         }
-
         let (Some(id), Some(SettlementType::Physical)) = self.option_terms() else {
             return None;
         };
 
-        matches!(
-            self.cache.borrow().instrument(&id),
-            Some(InstrumentAny::FuturesContract(_))
-        )
-        .then_some(id)
+        Some((id, self.option_expiry_time()?))
     }
 
     pub(super) fn invalid_exercise_close(&self, close: InstrumentClose) -> bool {
-        self.futures_exercise_underlying().is_some()
+        self.config.use_futures_settlement_for_exercise
             && (close.ts_event.is_zero()
                 || close.ts_event > close.ts_init
                 || self
@@ -94,26 +89,6 @@ impl OrderMatchingEngine {
         settlement: InstrumentClose,
     ) {
         self.check_instrument_expiration(timestamp_ns, false, &[], Some(settlement));
-    }
-
-    /// Retries pending physical exercise on receipt of the underlying settlement.
-    /// A late report can refer to an expiry older than the latest cached close.
-    pub fn retry_option_exercise(&mut self, close: InstrumentClose) {
-        if self.pending_resolution.is_none()
-            || close.close_type != InstrumentCloseType::Settlement
-            || self.option_expiry_time() != Some(close.ts_event)
-            || self.futures_exercise_underlying() != Some(close.instrument_id)
-        {
-            return;
-        }
-
-        let now = self.clock.borrow().timestamp_ns().max(close.ts_init);
-        self.check_instrument_expiration(
-            now,
-            self.config.defer_option_settlement,
-            &[],
-            Some(close),
-        );
     }
 
     pub(super) fn process_option_expiry(
@@ -189,14 +164,20 @@ impl OrderMatchingEngine {
             "Underlying {underlying_id} is priced in {underlying_currency}, option {instrument_id} has a {strike_currency} strike"
         );
 
-        let use_settlement = self.futures_exercise_underlying().is_some();
+        let use_settlement = self.config.use_futures_settlement_for_exercise;
         let underlying_price = {
             let cache = self.cache.borrow();
 
             if use_settlement {
+                anyhow::ensure!(
+                    matches!(underlying_instrument, InstrumentAny::FuturesContract(_)),
+                    "Expected a futures contract for option {instrument_id}, was {underlying_id}"
+                );
+
+                // Only the exchange can release an exercise price after same-timestamp data.
+                // Reading the latest cached close here would let a quote trigger early delivery.
                 settlement
                     .as_ref()
-                    .or_else(|| cache.instrument_close(&underlying_id))
                     .filter(|close| {
                         close.instrument_id == underlying_id
                             && close.close_type == InstrumentCloseType::Settlement
@@ -466,7 +447,7 @@ impl OrderMatchingEngine {
         let underlying_id = underlying_instrument.id();
         let futures_style =
             underlying_instrument.premium_style() == Some(OptionPremiumStyle::FuturesStyle);
-        let futures_exercise = self.futures_exercise_underlying().is_some();
+        let futures_exercise = self.config.use_futures_settlement_for_exercise;
 
         let account_type = {
             let cache = self.cache.borrow();

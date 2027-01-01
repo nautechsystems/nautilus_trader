@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -160,6 +160,22 @@ fn extract_bybit_exec_config(py: Python<'_>, config: Py<PyAny>) -> PyResult<Box<
     }
 }
 
+/// Registers Bybit custom data codecs and Python extractors.
+///
+/// Safe to call multiple times (idempotent).
+///
+/// # Errors
+///
+/// Returns an error if registering any Python extractor fails.
+pub fn register_custom_data() -> PyResult<()> {
+    register_bybit_custom_data();
+    ensure_rust_extractor_registered::<BybitLiquidation>().map_err(to_pyruntime_err)?;
+    ensure_rust_extractor_registered::<BybitMarginBorrowResult>().map_err(to_pyruntime_err)?;
+    ensure_rust_extractor_registered::<BybitMarginRepayResult>().map_err(to_pyruntime_err)?;
+    ensure_rust_extractor_registered::<BybitMarginStatusResult>().map_err(to_pyruntime_err)?;
+    Ok(())
+}
+
 /// Exposed through `nautilus_trader.adapters.bybit`.
 ///
 /// # Errors
@@ -254,11 +270,7 @@ pub fn bybit(_: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
         )));
     }
 
-    register_bybit_custom_data();
-    let _ = ensure_rust_extractor_registered::<BybitLiquidation>();
-    let _ = ensure_rust_extractor_registered::<BybitMarginBorrowResult>();
-    let _ = ensure_rust_extractor_registered::<BybitMarginRepayResult>();
-    let _ = ensure_rust_extractor_registered::<BybitMarginStatusResult>();
+    register_custom_data()?;
 
     Ok(())
 }

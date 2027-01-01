@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -202,9 +202,7 @@ impl Pool {
     /// - Higher priority number = base token
     #[must_use]
     pub fn get_base_token(&self) -> &Token {
-        let priority0 = self.token0.get_token_priority();
-        let priority1 = self.token1.get_token_priority();
-        if priority0 < priority1 {
+        if self.is_base_quote_inverted() {
             &self.token1
         } else {
             &self.token0
@@ -218,9 +216,7 @@ impl Pool {
     /// - Lower priority number (1=stablecoin, 2=native, 3=other) = quote token
     #[must_use]
     pub fn get_quote_token(&self) -> &Token {
-        let priority0 = self.token0.get_token_priority();
-        let priority1 = self.token1.get_token_priority();
-        if priority0 < priority1 {
+        if self.is_base_quote_inverted() {
             &self.token0
         } else {
             &self.token1

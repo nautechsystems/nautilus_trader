@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -16,7 +16,7 @@
 use std::{any::Any, fmt::Debug, sync::Arc};
 
 use dashmap::{DashMap, mapref::entry::Entry};
-use nautilus_core::{Params, UnixNanos};
+use nautilus_core::UnixNanos;
 #[cfg(feature = "python")]
 use pyo3::prelude::*;
 use serde::{Serialize, Serializer};
@@ -173,19 +173,6 @@ impl HasTsInit for CustomData {
     }
 }
 
-pub(crate) fn parse_custom_data_from_json_bytes(
-    bytes: &[u8],
-) -> Result<CustomData, serde_json::Error> {
-    let data: Data = serde_json::from_slice(bytes)?;
-    match data {
-        Data::Custom(custom) => Ok(custom),
-        _ => Err(serde_json::Error::io(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "JSON does not represent CustomData",
-        ))),
-    }
-}
-
 impl CustomData {
     /// Deserializes `CustomData` from JSON bytes (full `CustomData` format with type and `data_type`).
     ///
@@ -193,30 +180,25 @@ impl CustomData {
     ///
     /// Returns an error if the bytes are not valid JSON or do not represent `CustomData`.
     pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, serde_json::Error> {
-        parse_custom_data_from_json_bytes(bytes)
+        let data: Data = serde_json::from_slice(bytes)?;
+        match data {
+            Data::Custom(custom) => Ok(custom),
+            _ => Err(serde_json::Error::io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "JSON does not represent CustomData",
+            ))),
+        }
     }
 }
 
 /// Canonical JSON envelope for `CustomData`. All serialized `CustomData` uses this shape so
 /// deserialization can extract the payload without depending on user payload field names.
+#[derive(Serialize)]
 struct CustomDataEnvelope {
+    #[serde(rename = "type")]
     type_name: String,
     data_type: serde_json::Value,
     payload: serde_json::Value,
-}
-
-impl Serialize for CustomDataEnvelope {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        use serde::ser::SerializeStruct;
-        let mut state = serializer.serialize_struct("CustomDataEnvelope", 3)?;
-        state.serialize_field("type", &self.type_name)?;
-        state.serialize_field("data_type", &self.data_type)?;
-        state.serialize_field("payload", &self.payload)?;
-        state.end()
-    }
 }
 
 impl CustomData {
@@ -327,20 +309,7 @@ fn parse_data_type_from_value(value: &serde_json::Value) -> anyhow::Result<Optio
         return Ok(None);
     };
 
-    let metadata = obj.get("metadata").and_then(|m| {
-        if m.is_null() {
-            None
-        } else {
-            let p: Params = serde_json::from_value(m.clone()).ok()?;
-            if p.is_empty() { None } else { Some(p) }
-        }
-    });
-
-    let identifier = obj
-        .get("identifier")
-        .and_then(|v| v.as_str())
-        .map(String::from);
-    DataType::try_new(type_name, metadata, identifier).map(Some)
+    DataType::from_json_fields(type_name, obj).map(Some)
 }
 
 /// Parses the canonical `CustomData` JSON envelope `{ type, data_type, payload }` and returns
@@ -388,6 +357,7 @@ mod tests {
         sync::atomic::{AtomicBool, Ordering},
     };
 
+    use nautilus_core::Params;
     use rstest::rstest;
     use serde::Deserialize;
     use serde_json::json;
@@ -869,5 +839,40 @@ mod tests {
             err_msg.contains("already registered"),
             "expected 'already registered' in error, found: {err_msg}"
         );
+    }
+
+    #[rstest]
+    #[case::metadata_only(None, "META.SIM")]
+    #[case::identifier_first(Some("IDENT.SIM"), "IDENT.SIM")]
+    fn test_custom_data_instrument_id_source(
+        #[case] identifier: Option<&str>,
+        #[case] expected: &str,
+    ) {
+        let metadata = serde_json::from_value(json!({"instrument_id": "META.SIM"})).unwrap();
+
+        let data = TestCustomData {
+            ts_init: UnixNanos::from(100),
+            instrument_id: InstrumentId::from("TEST.SIM"),
+            payload: json!({}),
+        };
+
+        let data_type = DataType::new(
+            "TestCustomData",
+            Some(metadata),
+            identifier.map(String::from),
+        );
+
+        let custom = Data::Custom(CustomData::new(Arc::new(data), data_type));
+
+        assert_eq!(custom.instrument_id(), InstrumentId::from(expected));
+    }
+
+    #[rstest]
+    fn test_from_json_bytes_rejects_built_in_data() {
+        let bytes = serde_json::to_vec(&Data::Quote(crate::data::QuoteTick::default())).unwrap();
+
+        let error = CustomData::from_json_bytes(&bytes).unwrap_err();
+
+        assert_eq!(error.to_string(), "JSON does not represent CustomData");
     }
 }

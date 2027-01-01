@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -40,7 +40,9 @@ use ustr::Ustr;
 #[cfg(test)]
 use super::registry::get_actor;
 use super::{Actor, callbacks_queued};
-use crate::component::ComponentAccessError;
+use crate::component::{
+    ActiveComponentGuard, ComponentAccessError, is_active_component, is_publishing_component_state,
+};
 
 thread_local! {
     static BORROWED: Rc<RefCell<BorrowedAllocations>> = Rc::default();
@@ -55,6 +57,10 @@ struct BorrowedAllocations {
 impl BorrowedAllocations {
     fn is_empty(&self) -> bool {
         self.first.is_none() && self.others.is_empty()
+    }
+
+    fn contains(&self, address: *const ()) -> bool {
+        self.first == Some(address) || self.others.contains(&address)
     }
 
     fn insert(&mut self, address: *const ()) -> bool {
@@ -83,6 +89,55 @@ pub(super) fn is_active() -> bool {
     BORROWED
         .try_with(|borrowed| !borrowed.borrow().is_empty())
         .unwrap_or(true)
+}
+
+pub(crate) fn is_allocation_borrowed(address: *const ()) -> bool {
+    BORROWED
+        .try_with(|borrowed| borrowed.borrow().contains(address))
+        .unwrap_or(true)
+}
+
+pub(crate) fn is_component_busy_sync(address: *const ()) -> bool {
+    is_publishing_component_state()
+        && (is_allocation_borrowed(address) || is_active_component(address))
+}
+
+/// Marks an already-borrowed allocation address in `BORROWED` for the duration of a synchronous
+/// publication so checked and guarded access paths reject aliasing reentry.
+pub(crate) struct BorrowAddressGuard {
+    address: *const (),
+    inserted: bool,
+    borrowed: Option<Rc<RefCell<BorrowedAllocations>>>,
+}
+
+impl BorrowAddressGuard {
+    pub(crate) fn enter(address: *const ()) -> Self {
+        match BORROWED.try_with(|borrowed| {
+            let inserted = borrowed.borrow_mut().insert(address);
+            (inserted, Rc::clone(borrowed))
+        }) {
+            Ok((inserted, borrowed)) => Self {
+                address,
+                inserted,
+                borrowed: Some(borrowed),
+            },
+            Err(_) => Self {
+                address,
+                inserted: false,
+                borrowed: None,
+            },
+        }
+    }
+}
+
+impl Drop for BorrowAddressGuard {
+    fn drop(&mut self) {
+        if self.inserted
+            && let Some(borrowed) = &self.borrowed
+        {
+            borrowed.borrow_mut().remove(self.address);
+        }
+    }
 }
 
 /// Owns an allocation and excludes other checked accesses to that allocation until it drops.
@@ -191,14 +246,16 @@ impl<T: Actor> DerefMut for ActorGuard<T> {
 /// Holds shared access to the state of a Python facade until it drops.
 ///
 /// Under queued delivery the access holds the allocation guard, which excludes other checked
-/// access to the allocation, including another facade access. Under synchronous delivery the
-/// access is unchecked, as a synchronous callback is, and callers must exclude overlapping
+/// access to the allocation, including another facade access. Under synchronous delivery it
+/// rejects access while the component is busy (for example during `ComponentStateChanged`
+/// callbacks) and records active-component reentry; callers must still exclude other overlapping
 /// access.
 #[doc(hidden)]
 #[derive(Debug)]
 pub struct FacadeRef<'a, T> {
     allocation: &'a UnsafeCell<T>,
     _guard: Option<AllocationGuard<T>>,
+    _active: Option<ActiveComponentGuard>,
 }
 
 impl<'a, T> FacadeRef<'a, T> {
@@ -206,14 +263,12 @@ impl<'a, T> FacadeRef<'a, T> {
     ///
     /// # Errors
     ///
-    /// Returns an error if the allocation is busy under queued delivery.
+    /// Returns an error if the allocation is busy under queued delivery or synchronous reentry.
     ///
     /// # Safety
     ///
-    /// Under synchronous delivery the access is unchecked. While it is live, the caller must
-    /// exclude every other access to `allocation` that conflicts with it. Under queued delivery
-    /// the caller must exclude overlapping access through paths that do not acquire the
-    /// allocation guard.
+    /// While this access is live, the caller must exclude overlapping access through paths that
+    /// do not check allocation or synchronous active-component guards.
     pub unsafe fn acquire(
         allocation: &'a Rc<UnsafeCell<T>>,
         resource: &'static str,
@@ -225,15 +280,22 @@ impl<'a, T> FacadeRef<'a, T> {
     }
 
     fn checked(allocation: &'a Rc<UnsafeCell<T>>) -> Option<Self> {
-        let guard = if callbacks_queued() {
-            Some(AllocationGuard::acquire(Rc::clone(allocation))?)
+        let address = Rc::as_ptr(allocation).cast::<()>();
+
+        let (guard, active) = if callbacks_queued() {
+            (Some(AllocationGuard::acquire(Rc::clone(allocation))?), None)
         } else {
-            None
+            if is_publishing_component_state() && is_allocation_borrowed(address) {
+                return None;
+            }
+
+            (None, Some(ActiveComponentGuard::enter(address)))
         };
 
         Some(Self {
             allocation,
             _guard: guard,
+            _active: active,
         })
     }
 }
@@ -260,14 +322,12 @@ impl<'a, T> FacadeMut<'a, T> {
     ///
     /// # Errors
     ///
-    /// Returns an error if the allocation is busy under queued delivery.
+    /// Returns an error if the allocation is busy under queued delivery or synchronous reentry.
     ///
     /// # Safety
     ///
-    /// Under synchronous delivery the access is unchecked. While it is live, the caller must
-    /// exclude every other access to `allocation` that conflicts with it. Under queued delivery
-    /// the caller must exclude overlapping access through paths that do not acquire the
-    /// allocation guard.
+    /// While this access is live, the caller must exclude overlapping access through paths that
+    /// do not check allocation or synchronous active-component guards.
     pub unsafe fn acquire(
         allocation: &'a Rc<UnsafeCell<T>>,
         resource: &'static str,
@@ -686,10 +746,14 @@ mod tests {
         drop(held);
 
         let mut access = acquire_mut().unwrap();
+        let active_under_write =
+            crate::component::is_active_component(Rc::as_ptr(&allocation).cast::<()>());
         *access += 1;
         let written = *access;
         let under_write = compete();
         drop(access);
+        let active_after_drop =
+            crate::component::is_active_component(Rc::as_ptr(&allocation).cast::<()>());
         let released = acquire_ref().map(|access| *access);
 
         drop(queued_delivery);
@@ -700,6 +764,8 @@ mod tests {
             (Ok(()), Ok(()), true)
         };
 
+        assert_eq!(active_under_write, !queued);
+        assert!(!active_after_drop);
         assert_eq!(under_read, expected);
         assert_eq!(under_write, expected);
         assert_eq!(written, 8);

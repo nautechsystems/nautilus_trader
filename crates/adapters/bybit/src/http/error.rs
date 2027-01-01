@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -20,9 +20,12 @@
 //! The types below mirror that structure and are reused across the entire
 //! crate.
 
+use nautilus_model::identifiers::VenueOrderId;
 use nautilus_network::http::HttpClientError;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+use crate::common::enums::BybitOrderStatus;
 
 /// Build error for query parameter validation.
 #[derive(Clone, Debug, Error)]
@@ -98,6 +101,22 @@ pub enum BybitHttpError {
 #[derive(Debug, Error)]
 #[error("Bybit Demo terminal order history is unavailable")]
 pub(crate) struct BybitDemoTerminalHistoryUnavailable;
+
+#[derive(Debug, Error)]
+#[error("Bybit order history returned nonmatching orders")]
+pub(crate) struct BybitNonmatchingOrderHistory;
+
+#[derive(Debug, Error)]
+#[error("Spot stop {venue_order_id} returned status {status:?}")]
+pub(crate) struct BybitSpotStopRejection {
+    pub(crate) venue_order_id: VenueOrderId,
+    pub(crate) status: BybitOrderStatus,
+}
+
+pub(crate) fn is_pending_cancel_confirmation(error: &anyhow::Error, spot: bool) -> bool {
+    error.is::<BybitDemoTerminalHistoryUnavailable>()
+        || (spot && error.is::<BybitNonmatchingOrderHistory>())
+}
 
 /// Error raised while submitting a Bybit order.
 #[derive(Debug, Error)]

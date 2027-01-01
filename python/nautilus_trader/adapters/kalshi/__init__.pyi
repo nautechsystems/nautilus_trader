@@ -56,6 +56,7 @@ class KalshiDataClientConfig:
         transport_backend: network.TransportBackend | None = None,
         book_snapshot_timeout_secs: int | None = None,
         instrument_ids: typing.Sequence[model.InstrumentId] | None = None,
+        base_url_http_read: str | None = None,
     ) -> KalshiDataClientConfig: ...
 
 @typing.final
@@ -100,6 +101,7 @@ class KalshiExecutionClientConfig:
         transport_backend: network.TransportBackend | None = None,
         subaccount: int | None = None,
         quota_tier_override: str | None = None,
+        base_url_http_read: str | None = None,
     ) -> KalshiExecutionClientConfig: ...
 
 @typing.final

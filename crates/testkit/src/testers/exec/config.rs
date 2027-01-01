@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -23,6 +23,8 @@ use nautilus_model::{
 use nautilus_trading::strategy::StrategyConfig;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
+
+use crate::testers::book::{resolve_book_depth, resolve_book_interval};
 
 /// Configuration for the execution tester strategy.
 #[derive(Clone, Debug, Serialize, Deserialize, bon::Builder)]
@@ -198,12 +200,12 @@ pub struct ExecTesterConfig {
     /// Test reduce-only rejection by setting `reduce_only` on open position order.
     #[builder(default = false)]
     pub test_reject_reduce_only: bool,
-    /// Programmatically attempt one strategy-wide modify against the next
-    /// accepted limit order (whichever side acks first) to exercise the
-    /// adapter's modify-rejection path (TC-E36). Independent of
-    /// `modify_orders_to_maintain_tob_offset`, which only fires on price drift.
-    /// Not honored when `batch_submit_limit_pair` is true; combine with
-    /// individual buy/sell maintenance instead.
+    /// Attempts one limit order modify per tester, without waiting for price
+    /// drift, to exercise the adapter's denial of an unsupported modify (TC-E36).
+    /// Each quote or book update checks the buy order before the sell order and
+    /// uses the first that it can modify and price from that update.
+    /// Independent of `modify_orders_to_maintain_tob_offset`. Has no effect when
+    /// `batch_submit_limit_pair` is true and both limit sides are enabled.
     #[builder(default = false)]
     pub test_modify_rejected: bool,
     /// Whether unsubscribe is supported on stop.
@@ -218,6 +220,9 @@ pub struct ExecTesterConfig {
     /// Take-profit order type (`LIMIT`, `MARKET_IF_TOUCHED`, or `LIMIT_IF_TOUCHED`).
     #[builder(default = OrderType::Limit)]
     pub bracket_tp_order_type: OrderType,
+    /// Mark bracket take-profit and stop-loss orders `reduce_only`.
+    #[builder(default = true)]
+    pub bracket_exit_reduce_only: bool,
 }
 
 impl<S: exec_tester_config_builder::IsComplete> ExecTesterConfigBuilder<S> {
@@ -243,17 +248,8 @@ impl ExecTesterConfig {
     pub fn validate(&self) -> ConfigResult<()> {
         let mut errors = ConfigErrorCollector::new();
 
-        errors.check(
-            self.book_interval_ms > 0,
-            ConfigError::range("book_interval_ms", "must be positive, was 0"),
-        );
-
-        if let Some(book_depth) = self.book_depth {
-            errors.check(
-                book_depth > 0,
-                ConfigError::range("book_depth", "must be positive, was 0"),
-            );
-        }
+        errors.collect(resolve_book_interval(self.book_interval_ms).map(drop));
+        errors.collect(resolve_book_depth(self.book_depth).map(drop));
 
         if self.trigger_limit_order_maintenance_once {
             let modify = self.modify_orders_to_maintain_tob_offset;
@@ -320,67 +316,12 @@ impl ExecTesterConfig {
         Self {
             base: StrategyConfig {
                 strategy_id: Some(strategy_id),
-                order_id_tag: None,
                 ..Default::default()
             },
             instrument_id,
             order_qty,
-            order_display_qty: None,
-            order_expire_time_delta_mins: None,
-            order_params: None,
             client_id: Some(client_id),
-            subscribe_quotes: true,
-            subscribe_trades: true,
-            subscribe_book: false,
-            book_type: BookType::L2_MBP,
-            book_depth: None,
-            book_interval_ms: 1000,
-            book_levels_to_print: 10,
-            open_position_on_start_qty: None,
-            open_position_on_first_quote: false,
-            open_position_time_in_force: TimeInForce::Gtc,
-            enable_limit_buys: true,
-            enable_limit_sells: true,
-            enable_stop_buys: false,
-            enable_stop_sells: false,
-            tob_offset_ticks: 500,
-            limit_time_in_force: None,
-            stop_order_type: OrderType::StopMarket,
-            stop_offset_ticks: 100,
-            stop_limit_offset_ticks: None,
-            stop_trigger_type: TriggerType::Default,
-            stop_time_in_force: None,
-            trailing_offset: None,
-            trailing_offset_type: TrailingOffsetType::BasisPoints,
-            enable_brackets: false,
-            batch_submit_limit_pair: false,
-            bracket_entry_order_type: OrderType::Limit,
-            bracket_offset_ticks: 500,
-            modify_orders_to_maintain_tob_offset: false,
-            modify_stop_orders_to_maintain_offset: false,
-            cancel_replace_orders_to_maintain_tob_offset: false,
-            cancel_replace_stop_orders_to_maintain_offset: false,
-            trigger_limit_order_maintenance_once: false,
-            use_post_only: false,
-            limit_aggressive: false,
-            use_quote_quantity: false,
-            emulation_trigger: None,
-            cancel_orders_on_stop: true,
-            close_positions_on_stop: true,
-            close_positions_qty_precision: None,
-            close_positions_time_in_force: None,
-            reduce_only_on_stop: true,
-            use_individual_cancels_on_stop: false,
-            use_batch_cancel_on_stop: false,
-            dry_run: false,
-            log_data: true,
-            test_reject_post_only: false,
-            test_reject_reduce_only: false,
-            test_modify_rejected: false,
-            can_unsubscribe: true,
-            clamp_to_instrument_price_range: false,
-            bracket_contingency_type: ContingencyType::Ouo,
-            bracket_tp_order_type: OrderType::Limit,
+            ..Default::default()
         }
     }
 }

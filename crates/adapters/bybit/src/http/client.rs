@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -69,16 +69,17 @@ use ustr::Ustr;
 use super::{
     error::{
         BybitCancelOrderError, BybitDemoTerminalHistoryUnavailable, BybitHttpError,
-        BybitModifyOrderError, BybitSubmitOrderError,
+        BybitModifyOrderError, BybitNonmatchingOrderHistory, BybitSpotStopRejection,
+        BybitSubmitOrderError, is_pending_cancel_confirmation,
     },
     models::{
         BybitAccountDetailsResponse, BybitAccountInfoResponse, BybitBorrowResponse,
-        BybitEscrowSubMembersResponse, BybitExecution, BybitFeeRate, BybitFeeRateResponse,
-        BybitFunding, BybitFundingResponse, BybitInstrumentInverse, BybitInstrumentInverseResponse,
-        BybitInstrumentLinear, BybitInstrumentLinearResponse, BybitInstrumentOption,
-        BybitInstrumentOptionResponse, BybitInstrumentSpot, BybitInstrumentSpotResponse,
-        BybitKline, BybitKlinesResponse, BybitNoConvertRepayResponse, BybitOpenOrdersResponse,
-        BybitOrder, BybitOrderHistoryResponse, BybitOrderbookResponse, BybitPlaceOrderResponse,
+        BybitCancelOrderResult, BybitEscrowSubMembersResponse, BybitExecution, BybitFeeRate,
+        BybitFeeRateResponse, BybitFunding, BybitFundingResponse, BybitInstrumentInverse,
+        BybitInstrumentInverseResponse, BybitInstrumentLinear, BybitInstrumentLinearResponse,
+        BybitInstrumentOption, BybitInstrumentOptionResponse, BybitInstrumentSpot,
+        BybitInstrumentSpotResponse, BybitKline, BybitKlinesResponse, BybitNoConvertRepayResponse,
+        BybitOpenOrdersResponse, BybitOrder, BybitOrderbookResponse, BybitPlaceOrderResponse,
         BybitPositionListResponse, BybitRepayResponse, BybitServerTimeResponse,
         BybitSetLeverageResponse, BybitSetMarginModeResponse, BybitSetTradingStopResponse,
         BybitSubApiKeyInfo, BybitSubApiKeysResponse, BybitSubMember, BybitSubMembersPagedResponse,
@@ -89,7 +90,7 @@ use super::{
         BybitWithdrawalRecord, BybitWithdrawalRecordsResponse,
     },
     query::{
-        BybitAmendOrderParamsBuilder, BybitBatchAmendOrderEntryBuilder,
+        BybitAmendOrderParamsBuilder, BybitBatchAmendOrderEntryBuilder, BybitBatchCancelOrderEntry,
         BybitBatchCancelOrderEntryBuilder, BybitBatchCancelOrderParamsBuilder,
         BybitBatchPlaceOrderEntryBuilder, BybitBorrowParamsBuilder,
         BybitCancelAllOrdersParamsBuilder, BybitCancelOrderParamsBuilder, BybitFeeRateParams,
@@ -114,26 +115,26 @@ use crate::common::{
     enums::{
         BybitAccountType, BybitBboSideType, BybitContractType, BybitEnvironment, BybitExecType,
         BybitKlineInterval, BybitMarginMode, BybitOpenOnly, BybitOrderFilter, BybitOrderSide,
-        BybitOrderSmpType, BybitOrderStatus, BybitOrderType, BybitPositionIdx, BybitPositionMode,
-        BybitProductType, BybitRepayStatus, BybitTpSlMode,
+        BybitOrderSmpType, BybitOrderStatus, BybitPositionIdx, BybitPositionMode, BybitProductType,
+        BybitRepayStatus, BybitStopOrderType, BybitTpSlMode,
     },
     instruments::{
         cash_order_price, economics_differ, option_definition_is_stale,
         validate_cached_option_price, validate_option_price_in_cache, validate_order_price,
     },
     models::{
-        BybitCursorList, BybitCursorListResponse, BybitErrorCheck, BybitResponse,
+        BybitCursorList, BybitCursorListResponse, BybitErrorCheck, BybitList, BybitResponse,
         BybitResponseCheck,
     },
     parse::{
         BybitFillCommissionError, bar_spec_to_bybit_interval, bybit_rejection_due_post_only,
-        ensure_supported_historical_bar_price_type, make_bybit_symbol, map_time_in_force,
-        parse_account_state, parse_decimal, parse_execution_commission, parse_fill_commission,
-        parse_fill_report, parse_funding_rate, parse_inverse_instrument,
-        parse_kline_bar_with_timestamps, parse_linear_instrument, parse_millis_timestamp,
-        parse_option_instrument, parse_order_status_report, parse_orderbook,
-        parse_position_status_report, parse_spot_instrument, parse_trade_tick, spot_leverage,
-        spot_market_unit, trigger_direction,
+        ensure_supported_historical_bar_price_type, make_bybit_symbol, map_order_type,
+        map_time_in_force, order_trigger_params, parse_account_state, parse_decimal,
+        parse_execution_commission, parse_fill_commission, parse_fill_report, parse_funding_rate,
+        parse_inverse_instrument, parse_kline_bar_with_timestamps, parse_linear_instrument,
+        parse_millis_timestamp, parse_option_instrument, parse_order_status_report,
+        parse_orderbook, parse_position_status_report, parse_spot_instrument, parse_trade_tick,
+        spot_leverage, spot_market_unit,
     },
     rate_limit::{
         BYBIT_RATE_LIMIT_HEADER, BYBIT_RATE_LIMIT_RESET_HEADER, BYBIT_RATE_LIMIT_STATUS_HEADER,
@@ -327,6 +328,29 @@ struct OptionReferenceTicker {
     symbol: Ustr,
     #[serde(default)]
     underlying_price: Value,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SpotOrderPageRow {
+    #[serde(flatten)]
+    order: BybitOrder,
+    #[serde(default)]
+    base_price: Value,
+}
+
+impl SpotOrderPageRow {
+    fn into_order(mut self) -> BybitOrder {
+        // Spot reports the creation price in basePrice alongside an empty lastPriceOnCreated
+        if self.order.stop_order_type == BybitStopOrderType::Stop
+            && self.order.last_price_on_created.is_empty()
+            && let Value::String(price) = self.base_price
+        {
+            self.order.last_price_on_created = price;
+        }
+
+        self.order
+    }
 }
 
 #[derive(Deserialize)]
@@ -1459,7 +1483,9 @@ impl BybitRawHttpClient {
         &self,
         params: &BybitOrderHistoryParams,
         terminal: bool,
-    ) -> anyhow::Result<BybitOrderHistoryResponse> {
+    ) -> anyhow::Result<BybitCursorList<BybitOrder>> {
+        let category = params.category;
+
         let response = if terminal {
             anyhow::ensure!(!self.demo, BybitDemoTerminalHistoryUnavailable);
 
@@ -1468,14 +1494,42 @@ impl BybitRawHttpClient {
                 order_status: BYBIT_ORDER_HISTORY_TERMINAL_STATUSES,
             };
 
-            self.send_request(Method::GET, BYBIT_ORDER_HISTORY, Some(&params), None, true)
+            self.get_order_page(BYBIT_ORDER_HISTORY, category, &params)
                 .await
         } else {
-            self.send_request(Method::GET, BYBIT_ORDER_HISTORY, Some(params), None, true)
+            self.get_order_page(BYBIT_ORDER_HISTORY, category, params)
                 .await
         }?;
 
         Ok(response)
+    }
+
+    async fn get_order_page<P: Serialize>(
+        &self,
+        endpoint: &str,
+        category: BybitProductType,
+        params: &P,
+    ) -> Result<BybitCursorList<BybitOrder>, BybitHttpError> {
+        if !category.is_spot() {
+            let response: BybitCursorListResponse<BybitOrder> = self
+                .send_request(Method::GET, endpoint, Some(params), None, true)
+                .await?;
+            return Ok(response.result);
+        }
+
+        let response: BybitCursorListResponse<SpotOrderPageRow> = self
+            .send_request(Method::GET, endpoint, Some(params), None, true)
+            .await?;
+        let page = response.result;
+        Ok(BybitCursorList {
+            list: page
+                .list
+                .into_iter()
+                .map(SpotOrderPageRow::into_order)
+                .collect(),
+            next_page_cursor: page.next_page_cursor,
+            category: page.category,
+        })
     }
 
     /// Places a new order (requires authentication).
@@ -3461,18 +3515,14 @@ impl BybitHttpClient {
         };
 
         // For stop/conditional orders, Bybit uses Market/Limit with trigger parameters
-        let (bybit_order_type, is_stop_order) = match order_type {
-            OrderType::Market => (BybitOrderType::Market, false),
-            OrderType::Limit => (BybitOrderType::Limit, false),
-            OrderType::StopMarket | OrderType::MarketIfTouched => (BybitOrderType::Market, true),
-            OrderType::StopLimit | OrderType::LimitIfTouched => (BybitOrderType::Limit, true),
-            _ => anyhow::bail!("Unsupported order type: {order_type:?}"),
-        };
+        let (bybit_order_type, is_stop_order) = map_order_type(order_type)
+            .map_err(|_| anyhow::anyhow!("Unsupported order type: {order_type:?}"))?;
 
         let bybit_tif = map_time_in_force(bybit_order_type, time_in_force, post_only)
             .map_err(|tif| anyhow::anyhow!("Unsupported time in force: {tif:?}"))?;
         let market_unit = spot_market_unit(product_type, bybit_order_type, is_quote_quantity);
-        let trigger_dir = trigger_direction(order_type, order_side, is_stop_order);
+        let (order_filter, trigger_dir) =
+            order_trigger_params(product_type, order_type, order_side, is_stop_order);
 
         let mut order_entry = BybitBatchPlaceOrderEntryBuilder::default();
         order_entry.symbol(bybit_symbol.raw_symbol().to_string());
@@ -3483,6 +3533,7 @@ impl BybitHttpClient {
         order_entry.order_link_id(client_order_id.to_string());
         order_entry.market_unit(market_unit);
         order_entry.trigger_direction(trigger_dir);
+        order_entry.order_filter(order_filter);
 
         if bbo_side_type.is_none()
             && let Some(price) = price
@@ -3585,25 +3636,16 @@ impl BybitHttpClient {
         let order = self
             .query_order_by_id(
                 product_type,
-                order_id.as_str(),
-                BYBIT_ORDER_REALTIME,
+                order_filter.map(|_| bybit_symbol.raw_symbol()),
+                order_id,
+                Some(client_order_id),
                 "after submission",
             )
             .await
             .map_err(|source| BybitSubmitOrderError::PostSubmitLookup { source })?;
 
-        // Only bail on rejection if there are no fills
-        // If the order has fills (cum_exec_qty > 0), let the parser remap Rejected -> Canceled.
-        // A post-only order that would take liquidity is reported as Cancelled with
-        // rejectReason=EC_PostOnlyWillTakeLiquidity (not Rejected), so treat that as a rejection too.
-        let is_rejection = order.order_status == crate::common::enums::BybitOrderStatus::Rejected
-            || (order.order_status == crate::common::enums::BybitOrderStatus::Canceled
-                && bybit_rejection_due_post_only(order.reject_reason.as_str()));
-        if is_rejection && (order.cum_exec_qty.as_str() == "0" || order.cum_exec_qty.is_empty()) {
-            return Err(BybitSubmitOrderError::Rejected {
-                reason: order.reject_reason.to_string(),
-            }
-            .into());
+        if let Some(e) = submit_rejection(&order, order_filter.is_some()) {
+            return Err(e);
         }
 
         let ts_init = self.generate_ts_init();
@@ -3653,6 +3695,25 @@ impl BybitHttpClient {
         client_order_id: Option<ClientOrderId>,
         venue_order_id: Option<VenueOrderId>,
     ) -> anyhow::Result<OrderStatusReport> {
+        self.cancel_order_with_status(
+            account_id,
+            product_type,
+            instrument_id,
+            client_order_id,
+            venue_order_id,
+        )
+        .await
+        .map(|report| report.0)
+    }
+
+    pub(crate) async fn cancel_order_with_status(
+        &self,
+        account_id: AccountId,
+        product_type: BybitProductType,
+        instrument_id: InstrumentId,
+        client_order_id: Option<ClientOrderId>,
+        venue_order_id: Option<VenueOrderId>,
+    ) -> anyhow::Result<(OrderStatusReport, BybitOrderStatus)> {
         self.instrument_from_cache(&instrument_id.symbol)?;
         let bybit_symbol = BybitSymbol::new(instrument_id.symbol.as_str())?;
 
@@ -3686,22 +3747,30 @@ impl BybitHttpClient {
             .order_id
             .ok_or(BybitCancelOrderError::MissingOrderId)?;
 
+        let acknowledged = client_order_id
+            .filter(|_| product_type.is_spot() && venue_order_id.is_none())
+            .map(|link| (order_id, link.inner()));
         let venue_order_id = VenueOrderId::from(order_id.as_str());
 
         let confirmation = async {
             loop {
                 match self
-                    .query_order(
+                    .query_order_with_status(
                         account_id,
                         product_type,
                         instrument_id,
                         client_order_id,
                         Some(venue_order_id),
+                        acknowledged,
                     )
                     .await
                 {
-                    Ok(Some(report)) if report.order_status.is_closed() => return Ok(report),
-                    Err(e) if !e.is::<BybitDemoTerminalHistoryUnavailable>() => return Err(e),
+                    Ok(Some((report, status))) if report.order_status.is_closed() => {
+                        return Ok((report, status));
+                    }
+                    Err(e) if !is_pending_cancel_confirmation(&e, product_type.is_spot()) => {
+                        return Err(e);
+                    }
                     _ => {}
                 }
 
@@ -3777,26 +3846,9 @@ impl BybitHttpClient {
             cancel_entries.push(cancel_entry.build().build_anyhow()?);
         }
 
-        let chunk_limit = batch_endpoint_limit(product_type).min(batch_send_limit(product_type));
-        for chunk in cancel_entries.chunks(chunk_limit) {
-            let mut params = BybitBatchCancelOrderParamsBuilder::default();
-            params.category(product_type);
-            params.request(chunk.to_vec());
-
-            let params = params.build().build_anyhow()?;
-            let body = serde_json::to_vec(&params)?;
-
-            let _response: BybitPlaceOrderResponse = self
-                .inner
-                .send_request::<_, ()>(
-                    Method::POST,
-                    "/v5/order/cancel-batch",
-                    None,
-                    Some(body),
-                    true,
-                )
-                .await?;
-        }
+        let acknowledged = self
+            .send_batch_cancel_requests(product_type, &cancel_entries)
+            .await?;
 
         // Query each order to get full details after cancellation
         let mut reports = Vec::new();
@@ -3825,7 +3877,15 @@ impl BybitHttpClient {
                 ..Default::default()
             };
 
-            if let Some(order) = self.query_order_history(query_params).await? {
+            let binding = client_order_id
+                .filter(|_| venue_order_id.is_none())
+                .and_then(|link| {
+                    acknowledged
+                        .get(&link.inner())
+                        .map(|id| (*id, link.inner()))
+                });
+
+            if let Some(order) = self.query_order_history(query_params, binding).await? {
                 let ts_init = self.generate_ts_init();
                 let report = parse_order_status_report(&order, &instrument, account_id, ts_init)?;
                 reports.push(report);
@@ -3835,26 +3895,101 @@ impl BybitHttpClient {
         Ok(reports)
     }
 
-    /// Cancel all orders for an instrument.
+    async fn send_batch_cancel_requests(
+        &self,
+        product_type: BybitProductType,
+        cancel_entries: &[BybitBatchCancelOrderEntry],
+    ) -> anyhow::Result<AHashMap<Ustr, Ustr>> {
+        let mut acknowledged = AHashMap::new();
+        let chunk_limit = batch_endpoint_limit(product_type).min(batch_send_limit(product_type));
+        for chunk in cancel_entries.chunks(chunk_limit) {
+            let mut params = BybitBatchCancelOrderParamsBuilder::default();
+            params.category(product_type);
+            params.request(chunk.to_vec());
+
+            let params = params.build().build_anyhow()?;
+            let body = serde_json::to_vec(&params)?;
+
+            if product_type.is_spot() {
+                let response: BybitResponse<BybitList<BybitCancelOrderResult>> = self
+                    .inner
+                    .send_request::<_, ()>(
+                        Method::POST,
+                        "/v5/order/cancel-batch",
+                        None,
+                        Some(body),
+                        true,
+                    )
+                    .await?;
+
+                for item in response.result.list {
+                    if let (Some(link), Some(id)) = (item.order_link_id, item.order_id)
+                        && !link.is_empty()
+                        && !id.is_empty()
+                    {
+                        acknowledged.insert(link, id);
+                    }
+                }
+            } else {
+                let _: BybitPlaceOrderResponse = self
+                    .inner
+                    .send_request::<_, ()>(
+                        Method::POST,
+                        "/v5/order/cancel-batch",
+                        None,
+                        Some(body),
+                        true,
+                    )
+                    .await?;
+            }
+        }
+
+        Ok(acknowledged)
+    }
+
+    /// Cancels all orders for an instrument.
     ///
-    /// Returns available order history after Bybit accepts the request. The reports may omit
-    /// recent cancellations. Use [`query_order`](Self::query_order) to confirm an order's status.
+    /// For Spot, the client requests cancellation of waiting stops first and active orders
+    /// second. Both requests and the history lookup share the HTTP timeout. The first request
+    /// can use up to half the remaining time.
+    ///
+    /// Returns available order history after Bybit accepts the cancel requests. The reports
+    /// may omit recent cancellations. Use [`query_order`](Self::query_order) to confirm an
+    /// order's status.
     ///
     /// # Errors
     ///
     /// Returns an error if:
-    /// - Credentials are missing.
-    /// - The request fails.
-    /// - The API returns an error.
+    /// - Credentials are missing, the instrument is not in the cache, or its symbol is invalid.
+    /// - A cancel request fails, even if the other Spot request succeeds.
+    /// - The shared Spot timeout expires.
+    /// - The history lookup or report parsing fails after Bybit accepts the cancel requests.
     pub async fn cancel_all_orders(
         &self,
         account_id: AccountId,
         product_type: BybitProductType,
         instrument_id: InstrumentId,
     ) -> anyhow::Result<Vec<OrderStatusReport>> {
-        self.cancel_all_orders_with_history(account_id, product_type, instrument_id, |_| {})
-            .await?
-            .into_reports()
+        let deadline = tokio::time::Instant::now()
+            .checked_add(Duration::from_secs(self.inner.timeout_secs))
+            .context("Bybit cancel-all deadline exceeds the clock range")?;
+        let cancellation = self.cancel_all_orders_with_history(
+            account_id,
+            product_type,
+            instrument_id,
+            deadline,
+            |_, _| {},
+        );
+
+        let read = if product_type.is_spot() {
+            tokio::time::timeout_at(deadline, cancellation)
+                .await
+                .context("timed out confirming Bybit cancel-all orders")??
+        } else {
+            cancellation.await?
+        };
+
+        read.into_reports()
     }
 
     pub(crate) async fn cancel_all_orders_with_history(
@@ -3862,22 +3997,21 @@ impl BybitHttpClient {
         account_id: AccountId,
         product_type: BybitProductType,
         instrument_id: InstrumentId,
-        mut on_report: impl FnMut(&OrderStatusReport),
+        deadline: tokio::time::Instant,
+        mut on_report: impl FnMut(&OrderStatusReport, BybitOrderStatus),
     ) -> anyhow::Result<ReportRead<OrderStatusReport>> {
         let instrument = self.instrument_from_cache(&instrument_id.symbol)?;
         let bybit_symbol = BybitSymbol::new(instrument_id.symbol.as_str())?;
 
-        let mut params = BybitCancelAllOrdersParamsBuilder::default();
-        params.category(product_type);
-        params.symbol(bybit_symbol.raw_symbol().to_string());
+        let cancel_result = self
+            .send_cancel_all_requests(product_type, bybit_symbol.raw_symbol(), deadline)
+            .await;
 
-        let params = params.build().build_anyhow()?;
-        let body = serde_json::to_vec(&params)?;
-
-        let _response: crate::common::models::BybitListResponse<serde_json::Value> = self
-            .inner
-            .send_request::<_, ()>(Method::POST, "/v5/order/cancel-all", None, Some(body), true)
-            .await?;
+        if !product_type.is_spot()
+            && let Err(e) = cancel_result
+        {
+            return Err(e);
+        }
 
         let params = BybitOrderHistoryParams {
             category: product_type,
@@ -3892,7 +4026,7 @@ impl BybitHttpClient {
 
         for terminal in [true, false] {
             let page = match self.inner.get_order_history(&params, terminal).await {
-                Ok(response) => response.result,
+                Ok(page) => page,
                 Err(e) if e.is::<BybitDemoTerminalHistoryUnavailable>() => continue,
                 Err(e) => {
                     read.record_historical_error(e);
@@ -3901,20 +4035,90 @@ impl BybitHttpClient {
             };
 
             for order in page.list {
-                if !seen.contains(&order.order_id) {
-                    match parse_order_status_report(&order, &instrument, account_id, ts_init) {
-                        Ok(report) => {
-                            on_report(&report);
-                            read.reports.push(report);
-                            seen.insert(order.order_id);
-                        }
-                        Err(e) => read.record_historical_error(e),
+                if seen.contains(&order.order_id) {
+                    continue;
+                }
+
+                match parse_order_status_report(&order, &instrument, account_id, ts_init) {
+                    Ok(report) => {
+                        on_report(&report, order.order_status);
+                        read.reports.push(report);
+                        seen.insert(order.order_id);
                     }
+                    Err(e) => read.record_historical_error(e),
                 }
             }
         }
 
+        cancel_result?;
         Ok(read)
+    }
+
+    async fn send_cancel_all_requests(
+        &self,
+        product_type: BybitProductType,
+        symbol: &str,
+        deadline: tokio::time::Instant,
+    ) -> anyhow::Result<()> {
+        let mut params = BybitCancelAllOrdersParamsBuilder::default()
+            .category(product_type)
+            .symbol(symbol)
+            .build()
+            .build_anyhow()?;
+        let token = self.inner.cancellation_token();
+        let mut failures = Vec::new();
+
+        // A Spot stop can become active between the two requests
+        let filters: &[_] = if product_type.is_spot() {
+            &[Some(BybitOrderFilter::StopOrder), None]
+        } else {
+            &[None]
+        };
+
+        for &filter in filters {
+            params.order_filter = filter;
+            let body = serde_json::to_vec(&params)?;
+            let request = self
+                .inner
+                .send_request_once::<crate::common::models::BybitListResponse<Value>, ()>(
+                    Method::POST,
+                    "/v5/order/cancel-all",
+                    None,
+                    Some(body),
+                    true,
+                );
+
+            if !product_type.is_spot() {
+                request.await?;
+                return Ok(());
+            }
+
+            let now = tokio::time::Instant::now();
+            anyhow::ensure!(now < deadline, "Bybit Spot cancel-all deadline expired");
+            anyhow::ensure!(!token.is_cancelled(), "Bybit Spot cancel-all interrupted");
+
+            let result = if filter.is_some() {
+                tokio::time::timeout_at(now + (deadline - now) / 2, request)
+                    .await
+                    .context("timed out canceling waiting Bybit Spot orders")
+                    .and_then(|result| result.map_err(Into::into))
+            } else {
+                request.await.map_err(Into::into)
+            };
+
+            if let Err(e) = result {
+                let scope = filter.unwrap_or_default();
+                log::warn!("Bybit Spot cancel-all {scope:?} for {symbol}: {e:#}");
+                failures.push(format!("{scope:?}: {e:#}"));
+            }
+        }
+
+        anyhow::ensure!(
+            failures.is_empty(),
+            "Bybit Spot cancel-all failed for {}",
+            failures.join(", ")
+        );
+        Ok(())
     }
 
     /// Modify an existing order.
@@ -3991,8 +4195,9 @@ impl BybitHttpClient {
         let order = self
             .query_order_by_id(
                 product_type,
-                order_id.as_str(),
-                BYBIT_ORDER_REALTIME,
+                product_type.is_spot().then_some(bybit_symbol.raw_symbol()),
+                order_id,
+                client_order_id.filter(|_| venue_order_id.is_none()),
                 "after amendment",
             )
             .await
@@ -4001,7 +4206,10 @@ impl BybitHttpClient {
         let ts_init = self.generate_ts_init();
 
         let report = parse_order_status_report(&order, &instrument, account_id, ts_init);
-        if product_type == BybitProductType::Option {
+        if matches!(
+            product_type,
+            BybitProductType::Spot | BybitProductType::Option
+        ) {
             return report
                 .map_err(|source| BybitModifyOrderError::PostModifyLookup { source }.into());
         }
@@ -4025,6 +4233,27 @@ impl BybitHttpClient {
         client_order_id: Option<ClientOrderId>,
         venue_order_id: Option<VenueOrderId>,
     ) -> anyhow::Result<Option<OrderStatusReport>> {
+        self.query_order_with_status(
+            account_id,
+            product_type,
+            instrument_id,
+            client_order_id,
+            venue_order_id,
+            None,
+        )
+        .await
+        .map(|report| report.map(|(report, _)| report))
+    }
+
+    pub(crate) async fn query_order_with_status(
+        &self,
+        account_id: AccountId,
+        product_type: BybitProductType,
+        instrument_id: InstrumentId,
+        client_order_id: Option<ClientOrderId>,
+        venue_order_id: Option<VenueOrderId>,
+        acknowledged: Option<(Ustr, Ustr)>,
+    ) -> anyhow::Result<Option<(OrderStatusReport, BybitOrderStatus)>> {
         log::debug!(
             "query_order: instrument_id={instrument_id}, client_order_id={client_order_id:?}, venue_order_id={venue_order_id:?}"
         );
@@ -4045,40 +4274,8 @@ impl BybitHttpClient {
         }
 
         let params = params.build().build_anyhow()?;
-        let mut response: BybitOpenOrdersResponse = self
-            .inner
-            .send_request(Method::GET, BYBIT_ORDER_REALTIME, Some(&params), None, true)
-            .await?;
-
-        // Options do not support the StopOrder filter
-        if response.result.list.is_empty() && product_type != BybitProductType::Option {
-            log::debug!("Order not found in open orders, trying with StopOrder filter");
-
-            let mut stop_params = BybitOpenOrdersParamsBuilder::default();
-            stop_params.category(product_type);
-            stop_params.symbol(bybit_symbol.raw_symbol().to_string());
-            stop_params.order_filter(BybitOrderFilter::StopOrder);
-
-            if let Some(venue_order_id) = venue_order_id {
-                stop_params.order_id(venue_order_id.to_string());
-            } else if let Some(client_order_id) = client_order_id {
-                stop_params.order_link_id(client_order_id.to_string());
-            }
-
-            let stop_params = stop_params.build().build_anyhow()?;
-            response = self
-                .inner
-                .send_request(
-                    Method::GET,
-                    BYBIT_ORDER_REALTIME,
-                    Some(&stop_params),
-                    None,
-                    true,
-                )
-                .await?;
-        }
-
-        let order = if let Some(order) = response.result.list.into_iter().next() {
+        let order = self.query_realtime_order(params, acknowledged).await?;
+        let order = if let Some(order) = order {
             order
         } else {
             let params = BybitOrderHistoryParams {
@@ -4091,7 +4288,7 @@ impl BybitHttpClient {
                 ..Default::default()
             };
 
-            let Some(order) = self.query_order_history(params).await? else {
+            let Some(order) = self.query_order_history(params, acknowledged).await? else {
                 return Ok(None);
             };
 
@@ -4138,12 +4335,42 @@ impl BybitHttpClient {
             order.order_link_id.as_str()
         );
 
-        Ok(Some(report))
+        Ok(Some((report, order.order_status)))
+    }
+
+    async fn query_realtime_order(
+        &self,
+        mut params: BybitOpenOrdersParams,
+        acknowledged: Option<(Ustr, Ustr)>,
+    ) -> anyhow::Result<Option<BybitOrder>> {
+        for &filter in order_filters(params.category) {
+            params.order_filter = filter;
+            let page = self
+                .inner
+                .get_order_page(BYBIT_ORDER_REALTIME, params.category, &params)
+                .await?;
+
+            if let Some(order) = page.list.into_iter().find(|order| {
+                !params.category.is_spot()
+                    || order_matches(
+                        order,
+                        params.symbol.as_deref(),
+                        params.order_id.as_deref(),
+                        params.order_link_id.as_deref(),
+                        acknowledged,
+                    )
+            }) {
+                return Ok(Some(order));
+            }
+        }
+
+        Ok(None)
     }
 
     async fn query_order_history(
         &self,
         mut params: BybitOrderHistoryParams,
+        acknowledged: Option<(Ustr, Ustr)>,
     ) -> anyhow::Result<Option<BybitOrder>> {
         let mut first_error = None;
 
@@ -4152,7 +4379,10 @@ impl BybitHttpClient {
                 params.order_filter = filter;
                 params.cursor = None;
 
-                match self.find_order_history(&mut params, terminal).await {
+                match self
+                    .find_order_history(&mut params, terminal, acknowledged)
+                    .await
+                {
                     Ok(Some(order)) => return Ok(Some(order)),
                     Ok(None) => {}
                     Err(e) => {
@@ -4169,27 +4399,23 @@ impl BybitHttpClient {
         &self,
         params: &mut BybitOrderHistoryParams,
         terminal: bool,
+        acknowledged: Option<(Ustr, Ustr)>,
     ) -> anyhow::Result<Option<BybitOrder>> {
         let mut walk = CursorWalk::default();
         let mut fetched = 0;
 
         loop {
-            let page = self.inner.get_order_history(params, terminal).await?.result;
+            let page = self.inner.get_order_history(params, terminal).await?;
             fetched += page.list.len();
 
             if let Some(order) = page.list.into_iter().find(|order| {
-                params
-                    .order_id
-                    .as_deref()
-                    .is_none_or(|id| order.order_id == id)
-                    && params
-                        .order_link_id
-                        .as_deref()
-                        .is_none_or(|id| order.order_link_id == id)
-                    && params
-                        .symbol
-                        .as_deref()
-                        .is_none_or(|symbol| order.symbol == symbol)
+                order_matches(
+                    order,
+                    params.symbol.as_deref(),
+                    params.order_id.as_deref(),
+                    params.order_link_id.as_deref(),
+                    acknowledged,
+                )
             }) {
                 return Ok(Some(order));
             }
@@ -4201,10 +4427,7 @@ impl BybitHttpClient {
             params.cursor = walk.advance(BYBIT_ORDER_HISTORY, page.next_page_cursor)?;
 
             if params.cursor.is_none() {
-                anyhow::ensure!(
-                    fetched == 0,
-                    "Bybit order history returned nonmatching orders"
-                );
+                anyhow::ensure!(fetched == 0, BybitNonmatchingOrderHistory);
                 return Ok(None);
             }
         }
@@ -5556,12 +5779,12 @@ impl BybitHttpClient {
             }
 
             params.limit = Some(remaining.min(50) as u32);
-            let response: BybitOpenOrdersResponse = self
+            let page = self
                 .inner
-                .send_request(Method::GET, BYBIT_ORDER_REALTIME, Some(&params), None, true)
+                .get_order_page(BYBIT_ORDER_REALTIME, params.category, &params)
                 .await?;
 
-            for order in response.result.list {
+            for order in page.list {
                 if seen_ids.insert(order.order_id) || retain_order_identities {
                     orders.push(order);
                 }
@@ -5571,7 +5794,7 @@ impl BybitHttpClient {
                 return Ok(());
             }
 
-            params.cursor = walk.advance(BYBIT_ORDER_REALTIME, response.result.next_page_cursor)?;
+            params.cursor = walk.advance(BYBIT_ORDER_REALTIME, page.next_page_cursor)?;
 
             if params.cursor.is_none() {
                 return Ok(());
@@ -5597,11 +5820,7 @@ impl BybitHttpClient {
             }
 
             params.limit = Some(remaining.min(50) as u32);
-            let page = self
-                .inner
-                .get_order_history(&params, terminal)
-                .await?
-                .result;
+            let page = self.inner.get_order_history(&params, terminal).await?;
 
             fetched += page.list.len();
 
@@ -6269,26 +6488,31 @@ impl BybitHttpClient {
     async fn query_order_by_id(
         &self,
         product_type: BybitProductType,
-        order_id: &str,
-        endpoint: &str,
+        spot_symbol: Option<&str>,
+        order_id: Ustr,
+        client_order_id: Option<ClientOrderId>,
         context: &str,
     ) -> anyhow::Result<BybitOrder> {
-        let mut query_params = BybitOpenOrdersParamsBuilder::default();
-        query_params.category(product_type);
-        query_params.order_id(order_id.to_string());
+        let params = BybitOpenOrdersParams {
+            category: product_type,
+            symbol: spot_symbol.map(str::to_string),
+            order_id: Some(order_id.to_string()),
+            ..Default::default()
+        };
 
-        let query_params = query_params.build().build_anyhow()?;
-        let order_response: BybitOpenOrdersResponse = self
-            .inner
-            .send_request(Method::GET, endpoint, Some(&query_params), None, true)
-            .await?;
+        let order = if spot_symbol.is_some() {
+            let acknowledged = client_order_id.map(|link| (order_id, link.inner()));
+            self.query_realtime_order(params, acknowledged).await?
+        } else {
+            self.inner
+                .get_order_page(BYBIT_ORDER_REALTIME, product_type, &params)
+                .await?
+                .list
+                .into_iter()
+                .next()
+        };
 
-        order_response
-            .result
-            .list
-            .into_iter()
-            .next()
-            .ok_or_else(|| anyhow::anyhow!("No order returned {context}"))
+        order.ok_or_else(|| anyhow::anyhow!("No order returned {context}"))
     }
 }
 
@@ -6427,6 +6651,50 @@ fn collect_kline_page(
 fn parse_history_millis(value: &str, field: &str) -> anyhow::Result<i64> {
     let ts = parse_millis_timestamp(value, field)?;
     Ok((ts.as_u64() / NANOSECONDS_IN_MILLISECOND) as i64)
+}
+
+fn submit_rejection(order: &BybitOrder, spot_stop: bool) -> Option<anyhow::Error> {
+    // With fills the report parser maps a rejection to a cancellation.
+    if !matches!(order.cum_exec_qty.as_str(), "0" | "") {
+        return None;
+    }
+
+    let status = order.order_status;
+    let rejected = status == BybitOrderStatus::Rejected
+        || (status == BybitOrderStatus::Canceled
+            && bybit_rejection_due_post_only(order.reject_reason.as_str()));
+
+    if !rejected {
+        return None;
+    }
+
+    let rejection = BybitSubmitOrderError::Rejected {
+        reason: order.reject_reason.to_string(),
+    };
+
+    Some(if spot_stop {
+        let source = BybitSpotStopRejection {
+            venue_order_id: VenueOrderId::new(order.order_id),
+            status,
+        };
+
+        anyhow::Error::new(source).context(rejection)
+    } else {
+        rejection.into()
+    })
+}
+
+fn order_matches(
+    order: &BybitOrder,
+    symbol: Option<&str>,
+    order_id: Option<&str>,
+    order_link_id: Option<&str>,
+    acknowledged: Option<(Ustr, Ustr)>,
+) -> bool {
+    acknowledged.is_none_or(|(id, link)| order.order_id == id && order.order_link_id == link)
+        && order_id.is_none_or(|id| order.order_id == id)
+        && order_link_id.is_none_or(|id| order.order_link_id == id)
+        && symbol.is_none_or(|symbol| order.symbol == symbol)
 }
 
 fn order_filters(product_type: BybitProductType) -> &'static [Option<BybitOrderFilter>] {
@@ -6587,6 +6855,30 @@ mod tests {
 
     use super::*;
     use crate::common::testing::{eth_option_definition, eth_option_instrument, load_test_json};
+
+    #[rstest]
+    fn test_submit_rejection_preserves_direct_http_error(#[values(false, true)] spot_stop: bool) {
+        let mut response: BybitOpenOrdersResponse =
+            serde_json::from_str(&load_test_json("http_get_orders_realtime.json")).unwrap();
+        let order = &mut response.result.list[0];
+        order.order_status = BybitOrderStatus::Canceled;
+        order.reject_reason = Ustr::from("EC_PostOnlyWillTakeLiquidity");
+
+        let error = submit_rejection(order, spot_stop).unwrap();
+        order.cum_exec_qty = "0.004".to_string();
+        let partial = submit_rejection(order, spot_stop);
+
+        assert_eq!(
+            error.to_string(),
+            "Order rejected: EC_PostOnlyWillTakeLiquidity"
+        );
+        assert!(matches!(
+            error.downcast_ref::<BybitSubmitOrderError>(),
+            Some(BybitSubmitOrderError::Rejected { reason }) if reason == "EC_PostOnlyWillTakeLiquidity"
+        ));
+        assert_eq!(error.is::<BybitSpotStopRejection>(), spot_stop);
+        assert!(partial.is_none());
+    }
 
     #[rstest]
     #[case::short(10, 60_000, 180_000, 120_000, 180_000)]

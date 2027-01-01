@@ -1,5 +1,5 @@
 # -------------------------------------------------------------------------------------------------
-#  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+#  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 #  https://nautechsystems.io
 #
 #  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -41,14 +41,6 @@ def runtime_exports() -> dict[str, dict[str, object]]:
     package = importlib.import_module("nautilus_trader")
     adapters = importlib.import_module("nautilus_trader.adapters")
     native_prefix = "nautilus_trader._libnautilus"
-    binding_ids = {
-        id(obj)
-        for name, native_module in sys.modules.copy().items()
-        if native_module is not None
-        and (name == native_prefix or name.startswith(native_prefix + "."))
-        for obj in vars(native_module).values()
-        if inspect.isclass(obj) or inspect.isbuiltin(obj)
-    }
 
     facades = [
         package,
@@ -59,6 +51,15 @@ def runtime_exports() -> dict[str, dict[str, object]]:
             if info.ispkg and not info.name.rsplit(".", 1)[-1].startswith("_")
         ),
     ]
+
+    binding_ids = {
+        id(obj)
+        for name, native_module in sys.modules.copy().items()
+        if native_module is not None
+        and (name == native_prefix or name.startswith(native_prefix + "."))
+        for obj in vars(native_module).values()
+        if inspect.isclass(obj) or inspect.isbuiltin(obj)
+    }
 
     exports = {}
 

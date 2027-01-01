@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -56,12 +56,6 @@ pub type StopDependencies = Rc<dyn Fn(Option<ActorId>) -> anyhow::Result<()>>;
 /// [`DataActor`](nautilus_common::actor::DataActor). It does not deref to
 /// [`DataActorCore`]; normal strategy logic should use facade methods on the
 /// strategy value.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PendingStrategyCommand {
-    Cancel,
-    Modify,
-}
-
 pub struct StrategyCore {
     pub(crate) actor: DataActorCore,
     /// The strategy configuration.
@@ -73,7 +67,6 @@ pub struct StrategyCore {
     pub(crate) portfolio: Option<Rc<RefCell<Portfolio>>>,
     pub(crate) gtd_timers: AHashMap<ClientOrderId, Ustr>,
     pub(crate) managed_time_event_last_id: Option<UUID4>,
-    pub(crate) pending_command_causation: Option<(PendingStrategyCommand, ClientOrderId, UUID4)>,
     pub(crate) is_exiting: bool,
     pub(crate) pending_stop: bool,
     pub(crate) market_exit_attempts: u64,
@@ -199,7 +192,6 @@ impl StrategyCore {
             portfolio: None,
             gtd_timers: AHashMap::new(),
             managed_time_event_last_id: None,
-            pending_command_causation: None,
             is_exiting: false,
             pending_stop: false,
             market_exit_attempts: 0,
@@ -426,7 +418,6 @@ impl StrategyCore {
         }
 
         self.managed_time_event_last_id = None;
-        self.pending_command_causation = None;
         self.reset_market_exit_state();
 
         if let Some(manager) = &mut self.order_manager {

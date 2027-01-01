@@ -84,8 +84,6 @@ class DataTesterConfig:
     @property
     def log_data(self) -> bool: ...
     @property
-    def stats_interval_secs(self) -> int: ...
-    @property
     def request_start(self) -> datetime.datetime | None: ...
     @property
     def request_end(self) -> datetime.datetime | None: ...
@@ -129,7 +127,6 @@ class DataTesterConfig:
         book_levels_to_print: int | None = None,
         manage_book: bool | None = None,
         log_data: bool | None = None,
-        stats_interval_secs: int | None = None,
         log_events: bool | None = None,
         log_commands: bool | None = None,
         request_start: datetime.datetime | None = None,
@@ -224,6 +221,8 @@ class ExecTesterConfig:
     def bracket_contingency_type(self) -> model.ContingencyType: ...
     @property
     def bracket_tp_order_type(self) -> model.OrderType: ...
+    @property
+    def bracket_exit_reduce_only(self) -> bool: ...
     @property
     def bracket_offset_ticks(self) -> int: ...
     @property
@@ -343,6 +342,7 @@ class ExecTesterConfig:
         log_commands: bool | None = None,
         bracket_contingency_type: model.ContingencyType | None = None,
         bracket_tp_order_type: model.OrderType | None = None,
+        bracket_exit_reduce_only: bool | None = None,
     ) -> ExecTesterConfig: ...
 
 def ensure_file_exists_or_download_http(

@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -212,6 +212,7 @@ pub struct DataEngine {
     continuous_future_child_requests: AHashMap<UUID4, (UUID4, ContinuousFutureSource)>,
     continuous_future_subscriptions: AHashMap<BarType, ContinuousFutureSubscriptionState>,
     continuous_future_roller: Option<Rc<ContinuousFutureRoller>>,
+    backtest_continuous_future_rolls: bool,
     spread_quote_states: AHashMap<InstrumentId, SpreadQuoteState>,
     option_chain_managers:
         AHashMap<OptionSeriesId, IndexMap<UUID4, Rc<RefCell<OptionChainManager>>>>,
@@ -297,6 +298,7 @@ impl DataEngine {
             continuous_future_child_requests: AHashMap::new(),
             continuous_future_subscriptions: AHashMap::new(),
             continuous_future_roller: None,
+            backtest_continuous_future_rolls: false,
             spread_quote_states: AHashMap::new(),
             option_chain_managers: AHashMap::new(),
             option_chain_instrument_index: AHashMap::new(),

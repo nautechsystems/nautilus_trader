@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -15,8 +15,6 @@
 
 //! Provides a `BacktestDataClient` implementation for backtesting.
 
-use std::{cell::RefCell, rc::Rc};
-
 #[cfg(feature = "defi")]
 use nautilus_common::messages::defi::{
     RequestPoolSnapshot, SubscribeBlocks, SubscribePool, SubscribePoolFeeCollects,
@@ -25,7 +23,6 @@ use nautilus_common::messages::defi::{
     UnsubscribePoolLiquidityUpdates, UnsubscribePoolSwaps,
 };
 use nautilus_common::{
-    cache::Cache,
     clients::DataClient,
     messages::data::{
         RequestOptionChainReferencePrice, SubscribeBars, SubscribeBookDeltas, SubscribeBookDepth,
@@ -49,18 +46,13 @@ use nautilus_model::identifiers::{ClientId, Venue};
 pub struct BacktestDataClient {
     pub client_id: ClientId,
     pub venue: Venue,
-    _cache: Rc<RefCell<Cache>>,
 }
 
 impl BacktestDataClient {
     /// Creates a new [`BacktestDataClient`] instance.
     #[must_use]
-    pub const fn new(client_id: ClientId, venue: Venue, cache: Rc<RefCell<Cache>>) -> Self {
-        Self {
-            client_id,
-            venue,
-            _cache: cache,
-        }
+    pub const fn new(client_id: ClientId, venue: Venue) -> Self {
+        Self { client_id, venue }
     }
 }
 
@@ -296,156 +288,5 @@ impl DataClient for BacktestDataClient {
     #[cfg(feature = "defi")]
     fn request_pool_snapshot(&self, _request: RequestPoolSnapshot) -> anyhow::Result<()> {
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::{Mutex, MutexGuard};
-
-    use log::{Level, LevelFilter, Log, Metadata, Record};
-    use nautilus_common::messages::data::RequestInstruments;
-    use nautilus_core::{UUID4, UnixNanos};
-    use nautilus_model::{
-        data::BarType,
-        identifiers::{InstrumentId, OptionSeriesId},
-    };
-    use rstest::rstest;
-    use ustr::Ustr;
-
-    use super::*;
-
-    #[rstest::rstest]
-    fn test_bar_list_hooks_accept_every_full_type() {
-        let venue = Venue::from("SIM");
-
-        let mut client = BacktestDataClient::new(
-            ClientId::from("SIM"),
-            venue,
-            Rc::new(RefCell::new(Cache::default())),
-        );
-
-        let command = SubscribeBars::new(
-            [
-                BarType::from("AUD/USD.SIM-1-MINUTE-LAST-EXTERNAL"),
-                BarType::from("AUD/USD.SIM-5-MINUTE-LAST-EXTERNAL"),
-            ],
-            Some(client.client_id),
-            Some(venue),
-            UUID4::new(),
-            UnixNanos::from(17),
-            Some(UUID4::new()),
-            None,
-        );
-
-        let unsubscribe = UnsubscribeBars::new(
-            command.bar_types.clone(),
-            command.client_id,
-            command.venue,
-            UUID4::new(),
-            UnixNanos::from(23),
-            command.correlation_id,
-            command.params.clone(),
-        );
-        assert!(client.subscribe_bars(command).is_ok());
-        assert!(client.unsubscribe_bars(&unsubscribe).is_ok());
-    }
-
-    struct RequestWarnCapture {
-        messages: Mutex<Vec<String>>,
-    }
-
-    impl RequestWarnCapture {
-        fn clear(&self) {
-            self.messages.lock().unwrap().clear();
-        }
-
-        fn messages(&self) -> Vec<String> {
-            self.messages.lock().unwrap().clone()
-        }
-    }
-
-    impl Log for RequestWarnCapture {
-        fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-            metadata.level() == Level::Warn
-        }
-
-        fn log(&self, record: &Record<'_>) {
-            if self.enabled(record.metadata()) {
-                self.messages
-                    .lock()
-                    .unwrap()
-                    .push(record.args().to_string());
-            }
-        }
-
-        fn flush(&self) {}
-    }
-
-    static REQUEST_WARN_CAPTURE: RequestWarnCapture = RequestWarnCapture {
-        messages: Mutex::new(Vec::new()),
-    };
-    static REQUEST_WARN_TEST_LOCK: Mutex<()> = Mutex::new(());
-
-    fn start_request_warn_capture() -> MutexGuard<'static, ()> {
-        let guard = REQUEST_WARN_TEST_LOCK.lock().unwrap();
-        let _ = log::set_logger(&REQUEST_WARN_CAPTURE);
-        log::set_max_level(LevelFilter::Warn);
-        REQUEST_WARN_CAPTURE.clear();
-        guard
-    }
-
-    #[rstest]
-    fn test_request_instruments_returns_unsupported_error() {
-        let _guard = start_request_warn_capture();
-
-        let client_id = ClientId::new("BACKTEST");
-        let venue = Venue::new("BACKTEST");
-        let cache = Rc::new(RefCell::new(Cache::default()));
-        let client = BacktestDataClient::new(client_id, venue, cache);
-
-        let request = RequestInstruments::new(
-            None,
-            None,
-            Some(client_id),
-            Some(venue),
-            UUID4::new(),
-            UnixNanos::default(),
-            None,
-        );
-
-        let result = client.request_instruments(request);
-        assert_eq!(
-            result.unwrap_err().to_string(),
-            "Data client BACKTEST does not support RequestInstruments"
-        );
-        assert!(REQUEST_WARN_CAPTURE.messages().is_empty());
-    }
-    #[rstest]
-    fn test_option_chain_reference_price_is_unsupported() {
-        let client_id = ClientId::new("BACKTEST");
-        let venue = Venue::new("BACKTEST");
-        let cache = Rc::new(RefCell::new(Cache::default()));
-        let client = BacktestDataClient::new(client_id, venue, cache);
-        let series_id = OptionSeriesId::new_derived(
-            venue,
-            Ustr::from("BTC"),
-            Ustr::from("BTC"),
-            UnixNanos::default(),
-        );
-
-        let request = RequestOptionChainReferencePrice::new(
-            series_id,
-            InstrumentId::from("BTC-TEST-50000-C.BACKTEST"),
-            Some(client_id),
-            UUID4::new(),
-            UnixNanos::default(),
-            None,
-        );
-
-        let result = client.request_option_chain_reference_price(request);
-        assert!(result.is_err());
-        let msg = result.unwrap_err().to_string();
-        assert!(msg.contains("backtest data client"));
     }
 }

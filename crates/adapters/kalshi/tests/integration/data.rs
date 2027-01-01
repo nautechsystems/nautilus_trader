@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -439,7 +439,7 @@ async fn lifecycle_streams_selected_types_and_shares_demand_across_reconnect() {
     client.connect().await.unwrap();
     assert!(client.is_connected());
     client.connect().await.unwrap();
-    assert_eq!(peer.requests.load(Ordering::SeqCst), 12);
+    assert_eq!(peer.requests.load(Ordering::SeqCst), 6);
 
     for id in &ids {
         assert_eq!(definition(&mut events).await.id, *id);
@@ -867,6 +867,277 @@ impl Wake for ConnectWake {
     }
 }
 
+#[rstest::rstest]
+#[case::ticker_count(3, 100)]
+#[case::encoded_length(73, 86)]
+#[tokio::test]
+async fn connect_reads_each_event_and_series_once_per_pass(
+    #[case] width: usize,
+    #[case] split: usize,
+) {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let peer = Peer::new().await;
+        let tickers: Vec<_> = (0..=100).map(|n| format!("MARKET-{n:0width$}")).collect();
+        let ids = market_ids(&tickers);
+
+        for (n, ticker) in tickers.iter().enumerate() {
+            peer.set_event(ticker, ["EVENT-A", "EVENT-B", "EVENT-C"][n % 3]);
+        }
+
+        peer.set_series("EVENT-A", "SERIES-A");
+        peer.set_series("EVENT-B", "SERIES-B");
+        peer.set_series("EVENT-C", "SERIES-A");
+        let (mut client, mut events) = startup_client(&peer, &ids);
+
+        client.connect().await.unwrap();
+
+        // Connect loads once before the WebSocket opens and once after the lifecycle subscription
+        let per_pass = vec![
+            format!(
+                "/trade-api/v2/markets?tickers={}",
+                tickers[..split].join("%2C")
+            ),
+            format!(
+                "/trade-api/v2/markets?tickers={}",
+                tickers[split..].join("%2C")
+            ),
+            "/trade-api/v2/events/EVENT-A?exclude_markets=true".into(),
+            "/trade-api/v2/series/SERIES-A".into(),
+            "/trade-api/v2/events/EVENT-B?exclude_markets=true".into(),
+            "/trade-api/v2/series/SERIES-B".into(),
+            "/trade-api/v2/events/EVENT-C?exclude_markets=true".into(),
+        ];
+        assert_eq!(
+            *peer.request_paths.lock().unwrap(),
+            [per_pass.clone(), per_pass].concat()
+        );
+
+        for (n, id) in ids.iter().enumerate() {
+            let instrument = definition(&mut events).await;
+
+            let series = if n % 3 == 1 { "SERIES-B" } else { "SERIES-A" };
+            assert_eq!(instrument.id, *id);
+            assert_eq!(
+                instrument.info.as_ref().unwrap()["series"]["ticker"],
+                series
+            );
+        }
+
+        assert!(events.try_recv().is_err());
+        client.disconnect().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn connect_fails_naming_every_unloadable_market() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let peer = Peer::new().await;
+        let ids = market_ids(&[
+            "MARKET-OK",
+            "NO-MARKET",
+            "NO-EVENT-1",
+            "NO-EVENT-2",
+            "BAD-EVENT",
+            "NO-SERIES",
+            "WRONG-MARKET",
+        ]);
+        let fixtures: Value =
+            serde_json::from_str(include_str!("../../test_data/instruments.json")).unwrap();
+        let another = serde_json::json!({"market": fixtures["definitions"]["live"]["market"]});
+
+        peer.set_reply("markets/NO-MARKET", 404, Value::Null);
+        peer.set_reply("historical/markets/NO-MARKET", 404, Value::Null);
+
+        peer.set_event("NO-EVENT-1", "EVENT-GONE");
+        peer.set_event("NO-EVENT-2", "EVENT-GONE");
+        peer.set_reply("events/EVENT-GONE", 404, Value::Null);
+
+        peer.set_event("BAD-EVENT", "EVENT-EMPTY");
+        peer.set_reply("events/EVENT-EMPTY", 200, serde_json::json!({}));
+
+        peer.set_event("NO-SERIES", "EVENT-OK");
+        peer.set_series("EVENT-OK", "SERIES-GONE");
+        peer.set_reply("series/SERIES-GONE", 404, Value::Null);
+
+        peer.set_reply("markets/WRONG-MARKET", 200, another);
+
+        let (mut client, mut events) = startup_client(&peer, &ids);
+
+        assert_eq!(
+            client.connect().await.unwrap_err().to_string(),
+            "failed to load Kalshi markets: NO-MARKET.KALSHI (market not found), \
+             NO-EVENT-1.KALSHI (event EVENT-GONE not found), \
+             NO-EVENT-2.KALSHI (event EVENT-GONE not found), \
+             BAD-EVENT.KALSHI (event EVENT-EMPTY read failed: response decoding failed, HTTP 200, line 1, column 2), \
+             NO-SERIES.KALSHI (series SERIES-GONE not found), \
+             WRONG-MARKET.KALSHI (requested market identity mismatch)"
+        );
+        assert!(events.try_recv().is_err());
+        assert!(client.is_disconnected());
+
+        let paths = peer.request_paths.lock().unwrap();
+        let shared_event_reads = paths.iter().filter(|path| path.contains("/events/EVENT-GONE"));
+        assert_eq!(shared_event_reads.count(), 1);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn connect_names_unreadable_and_rejected_markets_together() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let peer = Peer::new().await;
+        let ids = market_ids(&["MARKET-OK", "UNSETTLED", "NO-MARKET"]);
+        let fixtures: Value =
+            serde_json::from_str(include_str!("../../test_data/instruments.json")).unwrap();
+        let mut unsettled = fixtures["definitions"]["live"]["market"].clone();
+        unsettled["ticker"] = "UNSETTLED".into();
+        unsettled["status"] = "finalized".into();
+
+        peer.set_reply(
+            "markets/UNSETTLED",
+            200,
+            serde_json::json!({"market": unsettled}),
+        );
+        peer.set_reply("markets/NO-MARKET", 404, Value::Null);
+        peer.set_reply("historical/markets/NO-MARKET", 404, Value::Null);
+
+        let (mut client, mut events) = startup_client(&peer, &ids);
+
+        assert_eq!(
+            client.connect().await.unwrap_err().to_string(),
+            "failed to load Kalshi markets: NO-MARKET.KALSHI (market not found), \
+             UNSETTLED.KALSHI (finalized market has no settlement value)"
+        );
+        assert!(events.try_recv().is_err());
+        assert!(client.is_disconnected());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn connect_names_markets_that_fail_in_the_second_pass() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let mut peer = Peer::new().await;
+        peer.confirm.store(false, Ordering::SeqCst);
+        let ids = market_ids(&["MARKET-A", "MARKET-B"]);
+        let (mut client, mut events) = startup_client(&peer, &ids);
+
+        let error = {
+            let connect = client.connect();
+            tokio::pin!(connect);
+            let command = tokio::select! {
+                biased;
+                result = &mut connect => panic!("connect returned before subscription acknowledgment: {result:?}"),
+                command = peer.command() => command,
+            };
+            assert_eq!(command["params"]["channels"][0], "market_lifecycle_v2");
+            peer.revision.store(99, Ordering::SeqCst);
+            let acknowledgment = serde_json::json!({
+                "type": "subscribed",
+                "id": command["id"],
+                "msg": {"channel": "market_lifecycle_v2", "sid": 1},
+            });
+            peer.actions.send(("raw".into(), acknowledgment)).unwrap();
+            connect.await.unwrap_err()
+        };
+
+        assert_eq!(
+            error.to_string(),
+            "failed to load Kalshi markets: \
+             MARKET-A.KALSHI (unsupported market economics or family), \
+             MARKET-B.KALSHI (unsupported market economics or family)"
+        );
+
+        for id in &ids {
+            assert_eq!(definition(&mut events).await.id, *id);
+        }
+
+        assert!(events.try_recv().is_err());
+        assert!(client.is_disconnected());
+    })
+    .await
+    .unwrap();
+}
+
+#[rstest::rstest]
+#[case::archived(false)]
+#[case::undecodable_list(true)]
+#[tokio::test]
+async fn connect_loads_markets_missing_from_the_list_directly(#[case] undecodable: bool) {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let peer = Peer::new().await;
+        let ids = market_ids(&["MARKET-A", "MARKET-B"]);
+        let list = "/trade-api/v2/markets?tickers=MARKET-A%2CMARKET-B";
+        let event = "/trade-api/v2/events/KXBTC15M-26OCT162345?exclude_markets=true";
+        let series = "/trade-api/v2/series/KXBTC15M";
+        let market_a = "/trade-api/v2/markets/MARKET-A";
+        let market_b = "/trade-api/v2/markets/MARKET-B";
+        let archived_b = "/trade-api/v2/historical/markets/MARKET-B";
+
+        let per_pass = if undecodable {
+            peer.set_reply("markets", 200, serde_json::json!({}));
+            [list, market_a, event, series, market_b]
+        } else {
+            peer.set_reply("markets/MARKET-B", 404, Value::Null);
+            [list, event, series, market_b, archived_b]
+        };
+
+        let (mut client, mut events) = startup_client(&peer, &ids);
+
+        client.connect().await.unwrap();
+
+        assert_eq!(*peer.request_paths.lock().unwrap(), per_pass.repeat(2));
+
+        for id in &ids {
+            assert_eq!(definition(&mut events).await.id, *id);
+        }
+
+        assert!(events.try_recv().is_err());
+        client.disconnect().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[rstest::rstest]
+#[case::list("markets", "failed to list Kalshi markets: HTTP 403")]
+#[case::record(
+    "events/EVENT-B",
+    "stopped loading Kalshi markets: NO-MARKET.KALSHI (market not found), \
+     MARKET-B.KALSHI (event EVENT-B read failed: HTTP 403)"
+)]
+#[tokio::test]
+async fn connect_stops_on_a_failure_not_specific_to_one_record(
+    #[case] forbidden_route: &str,
+    #[case] expected: &str,
+) {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let peer = Peer::new().await;
+        let ids = market_ids(&["NO-MARKET", "MARKET-B", "MARKET-C"]);
+        peer.set_reply("markets/NO-MARKET", 404, Value::Null);
+        peer.set_reply("historical/markets/NO-MARKET", 404, Value::Null);
+        peer.set_event("MARKET-B", "EVENT-B");
+        peer.set_reply(forbidden_route, 403, Value::Null);
+        let (mut client, mut events) = startup_client(&peer, &ids);
+
+        assert_eq!(client.connect().await.unwrap_err().to_string(), expected);
+
+        let last_path = peer.request_paths.lock().unwrap().last().cloned().unwrap();
+        assert!(
+            last_path.starts_with(&format!("/trade-api/v2/{forbidden_route}?")),
+            "{last_path}"
+        );
+        assert!(events.try_recv().is_err());
+        assert!(client.is_disconnected());
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn blocked_command_is_canceled_without_emitting_a_response() {
     tokio::time::timeout(Duration::from_secs(15), async {
@@ -996,6 +1267,30 @@ fn ids() -> Vec<InstrumentId> {
         parse_instrument_id("KXBTC15M-26OCT162345-45").unwrap(),
         parse_instrument_id("MARKET-B").unwrap(),
     ]
+}
+
+fn market_ids<S: AsRef<str>>(tickers: &[S]) -> Vec<InstrumentId> {
+    tickers
+        .iter()
+        .map(|ticker| parse_instrument_id(ticker.as_ref()).unwrap())
+        .collect()
+}
+
+fn startup_client(
+    peer: &Peer,
+    ids: &[InstrumentId],
+) -> (
+    KalshiDataClient,
+    tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
+) {
+    let mut config = peer.config.clone();
+    // The second pass must finish within this limit at four reads a second
+    config.ws_timeout_secs = 5;
+    let (sender, events) = tokio::sync::mpsc::unbounded_channel();
+
+    let client =
+        KalshiDataClient::new(*KALSHI_CLIENT_ID, config, ids.to_vec(), sender.into()).unwrap();
+    (client, events)
 }
 
 fn quotes(id: InstrumentId) -> SubscribeQuotes {
@@ -2128,23 +2423,27 @@ async fn reconnect_fails_explicitly_when_fresh_metadata_is_unavailable() {
         market["updated_time"] = "2026-10-17T03:45:02Z".into();
         *peer.market.lock().unwrap() = Some(market.clone());
         let id = parse_instrument_id("KXBTC15M-26OCT170345-45").unwrap();
+        let other = parse_instrument_id("MARKET-B").unwrap();
         let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
         let mut client = KalshiDataClient::new(
             *KALSHI_CLIENT_ID,
             peer.config.clone(),
-            vec![id],
+            vec![id, other],
             sender.into(),
         )
         .unwrap();
         client.connect().await.unwrap();
         client.disconnect().await.unwrap();
         assert_eq!(definition(&mut events).await.id, id);
+        assert_eq!(definition(&mut events).await.id, other);
         assert!(events.try_recv().is_err());
         market["updated_time"] = "2026-10-17T03:45:01Z".into();
         *peer.market.lock().unwrap() = Some(market);
         assert_eq!(
             client.connect().await.unwrap_err().to_string(),
-            "fresh instrument metadata is unavailable during recovery"
+            "failed to load Kalshi markets: \
+             KXBTC15M-26OCT170345-45.KALSHI (fresh instrument metadata is unavailable during recovery), \
+             MARKET-B.KALSHI (fresh instrument metadata is unavailable during recovery)"
         );
         assert!(client.is_disconnected());
         client
@@ -2162,6 +2461,60 @@ async fn reconnect_fails_explicitly_when_fresh_metadata_is_unavailable() {
             events.try_recv().is_err(),
             "failed recovery must not retain metadata for immediate status publication"
         );
+        client.disconnect().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn reconnect_with_one_stale_market_publishes_nothing() {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let peer = Peer::new().await;
+        let fixtures: Value =
+            serde_json::from_str(include_str!("../../test_data/instruments.json")).unwrap();
+        let mut market = fixtures["definitions"]["live"]["market"].clone();
+        market["updated_time"] = "2026-10-17T03:45:02Z".into();
+        *peer.market.lock().unwrap() = Some(market.clone());
+        let mut current = market.clone();
+        current["ticker"] = "MARKET-A".into();
+        peer.set_reply(
+            "markets/MARKET-A",
+            200,
+            serde_json::json!({"market": current}),
+        );
+        let ids = market_ids(&["MARKET-A", "MARKET-B"]);
+        let (mut client, mut events) = startup_client(&peer, &ids);
+        client.connect().await.unwrap();
+        client.disconnect().await.unwrap();
+
+        for id in &ids {
+            assert_eq!(definition(&mut events).await.id, *id);
+        }
+
+        assert!(events.try_recv().is_err());
+        market["updated_time"] = "2026-10-17T03:45:01Z".into();
+        *peer.market.lock().unwrap() = Some(market);
+
+        assert_eq!(
+            client.connect().await.unwrap_err().to_string(),
+            "failed to load Kalshi markets: \
+             MARKET-B.KALSHI (fresh instrument metadata is unavailable during recovery)"
+        );
+        assert!(events.try_recv().is_err());
+        assert!(client.is_disconnected());
+        client
+            .subscribe_instrument_status(SubscribeInstrumentStatus::new(
+                ids[0],
+                Some(*KALSHI_CLIENT_ID),
+                None,
+                UUID4::new(),
+                UnixNanos::from(2),
+                None,
+                None,
+            ))
+            .unwrap();
+        assert!(events.try_recv().is_err());
         client.disconnect().await.unwrap();
     })
     .await

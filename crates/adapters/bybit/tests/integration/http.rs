@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -4447,6 +4447,7 @@ async fn test_submit_order_stop_market_with_trigger_price() {
     assert_eq!(orders.len(), 1, "Should have captured one order");
 
     let order = &orders[0];
+    assert!(order.raw_body.get("orderFilter").is_none());
     assert_eq!(order.category, "linear");
     assert_eq!(order.symbol, "BTCUSDT");
     assert_eq!(order.side, "Buy");
@@ -5086,6 +5087,7 @@ async fn test_submit_order_spot_market_base_quantity() {
     assert_eq!(orders.len(), 1);
 
     let order = &orders[0];
+    assert!(order.raw_body.get("orderFilter").is_none());
     assert_eq!(order.category, "spot");
     assert_eq!(order.order_type, "Market");
     assert_eq!(

@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -13,19 +13,42 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use std::{collections::HashMap, fmt::Display};
+use std::{fmt::Display, hash::Hash};
 
+use ahash::AHashMap;
 use nautilus_core::{Params, UUID4, UnixNanos};
 use serde::{Deserialize, Serialize, Serializer, ser::SerializeStruct};
 
 use crate::{
     enums::AccountType,
-    identifiers::{AccountId, InstrumentId},
+    identifiers::AccountId,
     types::{AccountBalance, Currency, MarginBalance, balance::WalletAccountBalances},
 };
 
 /// The `AccountState.info` key which marks a complete balance snapshot.
 pub const BALANCES_SNAPSHOT_COMPLETE_INFO_KEY: &str = "balances_snapshot_complete";
+
+/// The `AccountState.info` key which marks each balance total as the cash held in that currency.
+///
+/// Set it to `true` when the totals exclude the market value of holdings paid for with cash, such
+/// as stocks and options, and include the unsettled variation of open futures. Portfolio equity for
+/// a reported margin account then adds the value of those holdings from the open positions, and
+/// nothing for the futures.
+pub const BALANCES_ARE_CASH_INFO_KEY: &str = "balances_are_cash";
+
+/// The `AccountState.info` key which marks each balance total as the account's equity.
+///
+/// Set it to `true` when the totals already hold the value of every holding, the open profit or
+/// loss, and the accrued amounts, such as a net liquidation value. Portfolio equity and snapshots
+/// then return the totals and add nothing. It excludes [`BALANCES_ARE_CASH_INFO_KEY`].
+pub const BALANCES_ARE_EQUITY_INFO_KEY: &str = "balances_are_equity";
+
+/// The `AccountState.info` key for amounts accrued in each currency, such as interest and dividends.
+///
+/// The value maps a currency code to a decimal string. The amounts are in no balance and are not
+/// free to use. With [`BALANCES_ARE_CASH_INFO_KEY`] set, portfolio equity for a reported margin
+/// account adds them.
+pub const BALANCES_ACCRUED_INFO_KEY: &str = "balances_accrued";
 
 /// Represents an event which includes information on the state of the account.
 ///
@@ -64,7 +87,7 @@ pub struct AccountState {
     /// UNIX timestamp (nanoseconds) when the event was initialized.
     pub ts_init: UnixNanos,
     /// Additional implementation-specific account information, if any.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub info: Option<Params>,
 }
 
@@ -155,65 +178,26 @@ impl AccountState {
     /// the actual balance and margin values.
     #[must_use]
     pub fn has_same_balances_and_margins(&self, other: &Self) -> bool {
-        // Quick check - if lengths differ, they can't be equal
         if self.balances.len() != other.balances.len() || self.margins.len() != other.margins.len()
         {
             return false;
         }
 
-        // Compare balances by currency
-        let self_balances: HashMap<Currency, &AccountBalance> = self
-            .balances
-            .iter()
-            .map(|balance| (balance.currency, balance))
-            .collect();
-
-        let other_balances: HashMap<Currency, &AccountBalance> = other
-            .balances
-            .iter()
-            .map(|balance| (balance.currency, balance))
-            .collect();
-
-        // Check if all balances are equal
-        for (currency, self_balance) in &self_balances {
-            match other_balances.get(currency) {
-                Some(other_balance) => {
-                    if self_balance != other_balance {
-                        return false;
-                    }
-                }
-                None => return false, // Currency missing in other
-            }
-        }
-
-        // Compare margins by (instrument_id, currency) so that account-wide
-        // entries (instrument_id = None) for different collateral currencies
-        // do not collide.
-        let self_margins: HashMap<(Option<InstrumentId>, Currency), &MarginBalance> = self
-            .margins
-            .iter()
-            .map(|margin| ((margin.instrument_id, margin.currency), margin))
-            .collect();
-
-        let other_margins: HashMap<(Option<InstrumentId>, Currency), &MarginBalance> = other
-            .margins
-            .iter()
-            .map(|margin| ((margin.instrument_id, margin.currency), margin))
-            .collect();
-
-        // Check if all margins are equal
-        for (key, self_margin) in &self_margins {
-            match other_margins.get(key) {
-                Some(other_margin) => {
-                    if self_margin != other_margin {
-                        return false;
-                    }
-                }
-                None => return false, // Entry missing in other
-            }
-        }
-
-        true
+        have_same_multiset(&self.balances, &other.balances, |balance| {
+            (
+                balance.currency,
+                balance.total,
+                balance.locked,
+                balance.free,
+            )
+        }) && have_same_multiset(&self.margins, &other.margins, |margin| {
+            (
+                margin.instrument_id,
+                margin.currency,
+                margin.initial,
+                margin.maintenance,
+            )
+        })
     }
 }
 
@@ -251,6 +235,43 @@ impl PartialEq for AccountState {
             && self.account_type == other.account_type
             && self.event_id == other.event_id
     }
+}
+
+fn have_same_multiset<T, K, F>(lhs: &[T], rhs: &[T], key_fn: F) -> bool
+where
+    K: Eq + Hash,
+    F: Fn(&T) -> K,
+{
+    if lhs.len() != rhs.len() {
+        return false;
+    }
+
+    if lhs.is_empty() {
+        return true;
+    }
+
+    if lhs.len() == 1 {
+        return key_fn(&lhs[0]) == key_fn(&rhs[0]);
+    }
+
+    let mut counts: AHashMap<K, usize> = AHashMap::with_capacity(lhs.len());
+    for item in lhs {
+        *counts.entry(key_fn(item)).or_insert(0) += 1;
+    }
+
+    for item in rhs {
+        let Some(count) = counts.get_mut(&key_fn(item)) else {
+            return false;
+        };
+
+        if *count == 0 {
+            return false;
+        }
+
+        *count -= 1;
+    }
+
+    true
 }
 
 #[cfg(test)]
@@ -512,6 +533,141 @@ mod tests {
         );
 
         assert!(state1.has_same_balances_and_margins(&state2));
+    }
+
+    #[rstest]
+    fn test_has_same_balances_and_margins_with_duplicate_balance_currencies() {
+        let account_id = AccountId::new("TEST-001");
+        let usd = Currency::USD();
+        let eur = Currency::EUR();
+
+        let usd_100 = AccountBalance::new(
+            Money::from("100.00 USD"),
+            Money::zero(usd),
+            Money::from("100.00 USD"),
+        );
+
+        let usd_200 = AccountBalance::new(
+            Money::from("200.00 USD"),
+            Money::zero(usd),
+            Money::from("200.00 USD"),
+        );
+
+        let usd_300 = AccountBalance::new(
+            Money::from("300.00 USD"),
+            Money::zero(usd),
+            Money::from("300.00 USD"),
+        );
+
+        let eur_50 = AccountBalance::new(
+            Money::from("50.00 EUR"),
+            Money::zero(eur),
+            Money::from("50.00 EUR"),
+        );
+
+        let make_state = |balances: Vec<AccountBalance>| {
+            AccountState::new(
+                account_id,
+                AccountType::Cash,
+                balances,
+                vec![],
+                true,
+                UUID4::new(),
+                UnixNanos::from(1),
+                UnixNanos::from(2),
+                None,
+            )
+        };
+
+        let state_a = make_state(vec![usd_100, usd_200]);
+        let state_b = make_state(vec![usd_300, usd_200]);
+        assert!(!state_a.has_same_balances_and_margins(&state_b));
+
+        let state_dup = make_state(vec![usd_100, usd_100]);
+        let state_distinct = make_state(vec![usd_100, eur_50]);
+        assert!(!state_dup.has_same_balances_and_margins(&state_distinct));
+        assert!(!state_distinct.has_same_balances_and_margins(&state_dup));
+
+        let state_mult_a = make_state(vec![usd_100, usd_100, usd_200]);
+        let state_mult_b = make_state(vec![usd_100, usd_200, usd_200]);
+        assert!(!state_mult_a.has_same_balances_and_margins(&state_mult_b));
+
+        let state_reordered = make_state(vec![usd_200, usd_100]);
+        assert!(state_a.has_same_balances_and_margins(&state_reordered));
+    }
+
+    #[rstest]
+    fn test_has_same_balances_and_margins_with_duplicate_margin_keys() {
+        let account_id = AccountId::new("TEST-001");
+        let usd = Currency::USD();
+        let btc = InstrumentId::from("BTCUSDT.COINBASE");
+        let eth = InstrumentId::from("ETHUSDT.BINANCE");
+
+        let btc_100 = MarginBalance::new(
+            Money::from("100.00 USD"),
+            Money::from("50.00 USD"),
+            Some(btc),
+        );
+
+        let btc_200 = MarginBalance::new(
+            Money::from("200.00 USD"),
+            Money::from("100.00 USD"),
+            Some(btc),
+        );
+
+        let btc_300 = MarginBalance::new(
+            Money::from("300.00 USD"),
+            Money::from("150.00 USD"),
+            Some(btc),
+        );
+
+        let eth_100 = MarginBalance::new(
+            Money::from("100.00 USD"),
+            Money::from("50.00 USD"),
+            Some(eth),
+        );
+
+        let make_state = |margins: Vec<MarginBalance>| {
+            AccountState::new(
+                account_id,
+                AccountType::Margin,
+                vec![],
+                margins,
+                true,
+                UUID4::new(),
+                UnixNanos::from(1),
+                UnixNanos::from(2),
+                Some(usd),
+            )
+        };
+
+        let state_a = make_state(vec![btc_100, btc_200]);
+        let state_b = make_state(vec![btc_300, btc_200]);
+        assert!(!state_a.has_same_balances_and_margins(&state_b));
+
+        let state_dup = make_state(vec![btc_100, btc_100]);
+        let state_distinct = make_state(vec![btc_100, eth_100]);
+        assert!(!state_dup.has_same_balances_and_margins(&state_distinct));
+        assert!(!state_distinct.has_same_balances_and_margins(&state_dup));
+
+        let state_mult_a = make_state(vec![btc_100, btc_100, btc_200]);
+        let state_mult_b = make_state(vec![btc_100, btc_200, btc_200]);
+        assert!(!state_mult_a.has_same_balances_and_margins(&state_mult_b));
+
+        let state_reordered = make_state(vec![btc_200, btc_100]);
+        assert!(state_a.has_same_balances_and_margins(&state_reordered));
+
+        let acct_100 =
+            MarginBalance::new(Money::from("100.00 USD"), Money::from("50.00 USD"), None);
+        let acct_200 =
+            MarginBalance::new(Money::from("200.00 USD"), Money::from("100.00 USD"), None);
+        let acct_300 =
+            MarginBalance::new(Money::from("300.00 USD"), Money::from("150.00 USD"), None);
+        let state_acct_a = make_state(vec![acct_100, acct_200]);
+        let state_acct_b = make_state(vec![acct_300, acct_200]);
+        let state_acct_reordered = make_state(vec![acct_200, acct_100]);
+        assert!(!state_acct_a.has_same_balances_and_margins(&state_acct_b));
+        assert!(state_acct_a.has_same_balances_and_margins(&state_acct_reordered));
     }
 
     fn account_state_with_info() -> AccountState {

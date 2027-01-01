@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -84,30 +84,149 @@ pub(crate) struct ReplaceCompletion {
 pub struct WsDispatchState {
     subaccount_id: u64,
     delivery: ReentrantMutex<()>,
-    order_identities: Mutex<AHashMap<ClientOrderId, OrderIdentity>>,
     binding_updates: tokio::sync::Notify,
-    instrument_precisions: Mutex<AHashMap<InstrumentId, (u8, u8)>>,
-    emitted_accepted: Mutex<AHashSet<ClientOrderId>>,
-    triggers_active: Mutex<AHashSet<ClientOrderId>>,
-    terminal_orders: Mutex<FifoCacheMap<ClientOrderId, OrderBinding, ORDER_DEDUP_CAPACITY>>,
-    terminal_revision: Mutex<Arc<()>>,
-    order_shapes: Mutex<AHashMap<ClientOrderId, OrderShape>>,
-    emitted_canceled: Mutex<FifoCache<ClientOrderId, ORDER_DEDUP_CAPACITY>>,
-    filled_orders: Mutex<FifoCache<ClientOrderId, ORDER_DEDUP_CAPACITY>>,
-    emitted_trades: Mutex<FifoCache<TradeId, TRADE_DEDUP_CAPACITY>>,
-    bound_venue_order_ids: Mutex<AHashMap<ClientOrderId, VenueOrderId>>,
-    submit_nonces: Mutex<AHashMap<ClientOrderId, Option<u64>>>,
-    pending_modifies: Mutex<AHashMap<ClientOrderId, VenueOrderId>>,
-    modify_nonces: Mutex<AHashMap<ClientOrderId, u64>>,
-    deferred_trades: Mutex<AHashMap<ClientOrderId, Vec<DeriveTrade>>>,
-    undelivered_trades: Mutex<AHashMap<(String, String), DeriveTrade>>,
-    replace_completions: Mutex<AHashMap<ClientOrderId, ReplaceCompletion>>,
-    venue_order_legs: Mutex<AHashMap<ClientOrderId, AHashSet<VenueOrderId>>>,
-    modify_targets: Mutex<AHashMap<ClientOrderId, PendingModifyTarget>>,
-    unresolved_bindings: Mutex<AHashMap<ClientOrderId, AHashSet<VenueOrderId>>>,
+    inner: Mutex<DispatchInner>,
 }
 
-type PendingModifyTarget = (Quantity, Option<Price>, Option<UUID4>);
+#[derive(Debug, Default)]
+struct DispatchInner {
+    order_identities: AHashMap<ClientOrderId, OrderIdentity>,
+    instrument_precisions: AHashMap<InstrumentId, (u8, u8)>,
+    emitted_accepted: AHashSet<ClientOrderId>,
+    triggers_active: AHashSet<ClientOrderId>,
+    terminal_orders: FifoCacheMap<ClientOrderId, OrderBinding, ORDER_DEDUP_CAPACITY>,
+    terminal_revision: Arc<()>,
+    order_shapes: AHashMap<ClientOrderId, OrderShape>,
+    emitted_canceled: FifoCache<ClientOrderId, ORDER_DEDUP_CAPACITY>,
+    filled_orders: FifoCache<ClientOrderId, ORDER_DEDUP_CAPACITY>,
+    emitted_trades: FifoCache<TradeId, TRADE_DEDUP_CAPACITY>,
+    bound_venue_order_ids: AHashMap<ClientOrderId, VenueOrderId>,
+    submit_nonces: AHashMap<ClientOrderId, Option<u64>>,
+    pending_modifies: AHashMap<ClientOrderId, VenueOrderId>,
+    modify_nonces: AHashMap<ClientOrderId, u64>,
+    deferred_trades: AHashMap<ClientOrderId, Vec<DeriveTrade>>,
+    undelivered_trades: AHashMap<(String, String), DeriveTrade>,
+    replace_completions: AHashMap<ClientOrderId, ReplaceCompletion>,
+    venue_order_legs: AHashMap<ClientOrderId, AHashSet<VenueOrderId>>,
+    modify_targets: AHashMap<ClientOrderId, PendingModifyTarget>,
+    unresolved_bindings: AHashMap<ClientOrderId, AHashSet<VenueOrderId>>,
+}
+
+pub(crate) type PendingModifyTarget = (Quantity, Option<Price>, Option<UUID4>);
+
+impl DispatchInner {
+    fn register_identity(&mut self, client_order_id: ClientOrderId, identity: OrderIdentity) {
+        self.terminal_orders.remove(&client_order_id);
+        self.order_identities.insert(client_order_id, identity);
+    }
+
+    fn record_venue_leg(&mut self, client_order_id: ClientOrderId, venue_order_id: VenueOrderId) {
+        self.venue_order_legs
+            .entry(client_order_id)
+            .or_default()
+            .insert(venue_order_id);
+    }
+
+    fn knows_venue_leg(
+        &self,
+        client_order_id: &ClientOrderId,
+        venue_order_id: VenueOrderId,
+    ) -> bool {
+        self.venue_order_legs
+            .get(client_order_id)
+            .is_some_and(|legs| legs.contains(&venue_order_id))
+    }
+
+    fn binding_unresolved(&self, client_order_id: &ClientOrderId) -> bool {
+        self.unresolved_bindings
+            .get(client_order_id)
+            .is_some_and(|legs| {
+                legs.iter()
+                    .any(|venue_order_id| !self.knows_venue_leg(client_order_id, *venue_order_id))
+            })
+    }
+
+    fn order_binding(&self, client_order_id: &ClientOrderId) -> Option<OrderBinding> {
+        self.order_identities
+            .get(client_order_id)
+            .copied()
+            .map(|identity| {
+                let mut venue_order_legs: Vec<_> = self
+                    .venue_order_legs
+                    .get(client_order_id)
+                    .map_or_default(|legs| legs.iter().copied().collect());
+                venue_order_legs.sort_unstable();
+
+                OrderBinding {
+                    identity,
+                    venue_order_id: self.bound_venue_order_ids.get(client_order_id).copied(),
+                    venue_order_legs,
+                }
+            })
+            .or_else(|| self.terminal_orders.get(client_order_id).cloned())
+    }
+
+    fn is_terminal(&self, client_order_id: &ClientOrderId, instrument_id: InstrumentId) -> bool {
+        self.terminal_orders
+            .get(client_order_id)
+            .is_some_and(|binding| binding.identity.instrument_id == instrument_id)
+    }
+
+    fn restore_order_events(&mut self, order: &OrderAny, client_order_id: ClientOrderId) -> bool {
+        let mut current_filled = false;
+
+        for event in order.events() {
+            match event {
+                OrderEventAny::Accepted(accepted) => {
+                    self.emitted_accepted.insert(client_order_id);
+                    self.record_venue_leg(client_order_id, accepted.venue_order_id);
+                }
+                OrderEventAny::Updated(updated) => {
+                    if let Some(venue_order_id) = updated.venue_order_id {
+                        self.record_venue_leg(client_order_id, venue_order_id);
+                    }
+                }
+                OrderEventAny::Filled(fill) => {
+                    self.record_venue_leg(client_order_id, fill.venue_order_id);
+                    self.emitted_accepted.insert(client_order_id);
+
+                    if !self.emitted_trades.contains(&fill.trade_id) {
+                        self.emitted_trades.add(fill.trade_id);
+                    }
+
+                    current_filled |= order.venue_order_id() == Some(fill.venue_order_id);
+                }
+                _ => {}
+            }
+        }
+
+        current_filled
+    }
+
+    fn forget(&mut self, client_order_id: &ClientOrderId) {
+        if let Some(binding) = self.order_binding(client_order_id) {
+            if self.terminal_orders.len() == self.terminal_orders.capacity()
+                && !self.terminal_orders.contains_key(client_order_id)
+            {
+                self.terminal_revision = Arc::new(());
+            }
+
+            self.terminal_orders.insert(*client_order_id, binding);
+        }
+
+        self.order_identities.remove(client_order_id);
+        self.order_shapes.remove(client_order_id);
+        self.emitted_accepted.remove(client_order_id);
+        self.triggers_active.remove(client_order_id);
+        self.bound_venue_order_ids.remove(client_order_id);
+        self.submit_nonces.remove(client_order_id);
+        self.venue_order_legs.remove(client_order_id);
+        self.pending_modifies.remove(client_order_id);
+        self.modify_nonces.remove(client_order_id);
+        self.modify_targets.remove(client_order_id);
+        self.unresolved_bindings.remove(client_order_id);
+    }
+}
 
 impl WsDispatchState {
     /// Creates dispatch state scoped to one native Derive subaccount.
@@ -116,27 +235,8 @@ impl WsDispatchState {
         Self {
             subaccount_id,
             delivery: ReentrantMutex::default(),
-            order_identities: Mutex::default(),
             binding_updates: tokio::sync::Notify::new(),
-            instrument_precisions: Mutex::default(),
-            emitted_accepted: Mutex::default(),
-            triggers_active: Mutex::default(),
-            terminal_orders: Mutex::default(),
-            terminal_revision: Mutex::default(),
-            order_shapes: Mutex::default(),
-            emitted_canceled: Mutex::default(),
-            filled_orders: Mutex::default(),
-            emitted_trades: Mutex::default(),
-            bound_venue_order_ids: Mutex::default(),
-            submit_nonces: Mutex::default(),
-            pending_modifies: Mutex::default(),
-            modify_nonces: Mutex::default(),
-            deferred_trades: Mutex::default(),
-            undelivered_trades: Mutex::default(),
-            replace_completions: Mutex::default(),
-            venue_order_legs: Mutex::default(),
-            modify_targets: Mutex::default(),
-            unresolved_bindings: Mutex::default(),
+            inner: Mutex::default(),
         }
     }
 
@@ -163,16 +263,18 @@ impl WsDispatchState {
         price_precision: u8,
         size_precision: u8,
     ) {
-        self.instrument_precisions
+        self.inner
             .lock()
+            .instrument_precisions
             .insert(instrument_id, (price_precision, size_precision));
     }
 
     /// Returns price and size precision for an instrument, when registered.
     #[must_use]
     pub(crate) fn instrument_precision(&self, instrument_id: &InstrumentId) -> Option<(u8, u8)> {
-        self.instrument_precisions
+        self.inner
             .lock()
+            .instrument_precisions
             .get(instrument_id)
             .copied()
     }
@@ -180,47 +282,58 @@ impl WsDispatchState {
     /// Registers an order identity captured at submission so subsequent WS
     /// frames for the same `client_order_id` resolve to the tracked path.
     pub fn register_identity(&self, client_order_id: ClientOrderId, identity: OrderIdentity) {
-        self.terminal_orders.lock().remove(&client_order_id);
-        self.order_identities
+        self.inner
             .lock()
-            .insert(client_order_id, identity);
+            .register_identity(client_order_id, identity);
     }
 
     /// Returns the registered identity for a client order, when one was
     /// captured at submission time.
     #[must_use]
     pub fn identity(&self, client_order_id: &ClientOrderId) -> Option<OrderIdentity> {
-        self.order_identities.lock().get(client_order_id).copied()
+        self.inner
+            .lock()
+            .order_identities
+            .get(client_order_id)
+            .copied()
     }
 
     pub(crate) fn register_submit(&self, client_order_id: ClientOrderId, identity: OrderIdentity) {
         let _delivery = self.delivery_guard();
-        self.submit_nonces.lock().insert(client_order_id, None);
-        self.register_identity(client_order_id, identity);
+        let mut inner = self.inner.lock();
+        inner.submit_nonces.insert(client_order_id, None);
+        inner.register_identity(client_order_id, identity);
     }
 
     pub(crate) fn record_submit_nonce(&self, client_order_id: ClientOrderId, nonce: u64) {
         let _delivery = self.delivery_guard();
 
-        if let Some(pending) = self.submit_nonces.lock().get_mut(&client_order_id) {
+        if let Some(pending) = self.inner.lock().submit_nonces.get_mut(&client_order_id) {
             *pending = Some(nonce);
         }
     }
 
     pub(crate) fn submit_nonce_matches(&self, client_order_id: &ClientOrderId, nonce: u64) -> bool {
-        self.submit_nonces
+        self.inner
             .lock()
+            .submit_nonces
             .get(client_order_id)
             .is_none_or(|pending| *pending == Some(nonce))
     }
 
     pub(crate) fn submit_binding_unproved(&self, client_order_id: &ClientOrderId) -> bool {
-        self.submit_nonces.lock().contains_key(client_order_id)
+        self.inner
+            .lock()
+            .submit_nonces
+            .contains_key(client_order_id)
     }
 
     pub(crate) fn has_unproved_submit(&self, instrument_id: Option<InstrumentId>) -> bool {
-        self.submit_nonces.lock().keys().any(|client_order_id| {
-            self.identity(client_order_id)
+        let inner = self.inner.lock();
+        inner.submit_nonces.keys().any(|client_order_id| {
+            inner
+                .order_identities
+                .get(client_order_id)
                 .is_some_and(|identity| instrument_id.is_none_or(|id| id == identity.instrument_id))
         })
     }
@@ -231,10 +344,12 @@ impl WsDispatchState {
         venue_order_id: VenueOrderId,
     ) -> bool {
         let _delivery = self.delivery_guard();
+        let mut inner = self.inner.lock();
 
-        let confirmed = !self.binding_unresolved(client_order_id)
-            && self.bound_venue_order_id(client_order_id) == Some(venue_order_id)
-            && self.submit_nonces.lock().remove(client_order_id).is_some();
+        let confirmed = !inner.binding_unresolved(client_order_id)
+            && inner.bound_venue_order_ids.get(client_order_id).copied() == Some(venue_order_id)
+            && inner.submit_nonces.remove(client_order_id).is_some();
+        drop(inner);
 
         if confirmed {
             self.binding_updates.notify_waiters();
@@ -246,13 +361,14 @@ impl WsDispatchState {
     pub(crate) fn restore_order(&self, order: &OrderAny, recover_pending_modify: bool) {
         let _delivery = self.delivery_guard();
         let client_order_id = order.client_order_id();
-        if self.identity(&client_order_id).is_some()
-            || self.is_terminal(&client_order_id, order.instrument_id())
+        let mut inner = self.inner.lock();
+        if inner.order_identities.contains_key(&client_order_id)
+            || inner.is_terminal(&client_order_id, order.instrument_id())
         {
             return;
         }
 
-        self.register_identity(
+        inner.register_identity(
             client_order_id,
             OrderIdentity {
                 instrument_id: order.instrument_id(),
@@ -263,7 +379,7 @@ impl WsDispatchState {
         );
 
         let quantity = order.filled_qty() + order.leaves_qty();
-        self.order_shapes.lock().insert(
+        inner.order_shapes.insert(
             client_order_id,
             OrderShape {
                 quantity,
@@ -273,97 +389,79 @@ impl WsDispatchState {
             },
         );
 
-        if let Some(venue_order_id) = order.venue_order_id() {
-            self.record_venue_order_id(client_order_id, venue_order_id);
+        let notify_binding = if let Some(venue_order_id) = order.venue_order_id() {
+            inner.record_venue_leg(client_order_id, venue_order_id);
+            inner
+                .bound_venue_order_ids
+                .insert(client_order_id, venue_order_id);
+
             if recover_pending_modify && order.status() == OrderStatus::PendingUpdate {
-                self.mark_pending_modify(client_order_id, venue_order_id);
+                inner
+                    .pending_modifies
+                    .entry(client_order_id)
+                    .or_insert(venue_order_id);
             }
-        }
 
-        let mut current_filled = false;
+            true
+        } else {
+            false
+        };
 
-        for event in order.events() {
-            match event {
-                OrderEventAny::Accepted(accepted) => {
-                    self.mark_accepted(client_order_id);
-                    self.record_venue_leg(client_order_id, accepted.venue_order_id);
-                }
-                OrderEventAny::Updated(updated) => {
-                    if let Some(venue_order_id) = updated.venue_order_id {
-                        self.record_venue_leg(client_order_id, venue_order_id);
-                    }
-                }
-                OrderEventAny::Filled(fill) => {
-                    self.record_venue_leg(client_order_id, fill.venue_order_id);
-                    self.mark_accepted(client_order_id);
-                    self.check_and_insert_trade(fill.trade_id);
-                    current_filled |= order.venue_order_id() == Some(fill.venue_order_id);
-                }
-                _ => {}
-            }
-        }
-
+        let current_filled = inner.restore_order_events(order, client_order_id);
         if order.is_triggered() == Some(true) || (order.is_triggered().is_some() && current_filled)
         {
-            self.mark_trigger_active(client_order_id);
+            inner.triggers_active.insert(client_order_id);
+        }
+
+        drop(inner);
+
+        if notify_binding {
+            self.binding_updates.notify_waiters();
         }
     }
 
     /// Retires active ownership and preserves bounded terminal replay state.
     pub fn forget(&self, client_order_id: &ClientOrderId) {
         let _delivery = self.delivery_guard();
-
-        if let Some(binding) = self.order_binding(client_order_id) {
-            let mut terminal = self.terminal_orders.lock();
-            if terminal.len() == terminal.capacity() && !terminal.contains_key(client_order_id) {
-                *self.terminal_revision.lock() = Arc::new(());
-            }
-
-            terminal.insert(*client_order_id, binding);
-        }
-
-        self.order_identities.lock().remove(client_order_id);
-        self.order_shapes.lock().remove(client_order_id);
-        self.emitted_accepted.lock().remove(client_order_id);
-        self.triggers_active.lock().remove(client_order_id);
-        self.bound_venue_order_ids.lock().remove(client_order_id);
-        self.submit_nonces.lock().remove(client_order_id);
-        self.venue_order_legs.lock().remove(client_order_id);
-        self.pending_modifies.lock().remove(client_order_id);
-        self.modify_nonces.lock().remove(client_order_id);
-        self.modify_targets.lock().remove(client_order_id);
-        self.unresolved_bindings.lock().remove(client_order_id);
+        self.inner.lock().forget(client_order_id);
         self.binding_updates.notify_waiters();
     }
 
     pub(crate) fn mark_trigger_active(&self, client_order_id: ClientOrderId) {
-        self.triggers_active.lock().insert(client_order_id);
+        self.inner.lock().triggers_active.insert(client_order_id);
     }
 
     pub(crate) fn trigger_active(&self, client_order_id: &ClientOrderId) -> bool {
         let _delivery = self.delivery_guard();
-        self.triggers_active.lock().contains(client_order_id)
+        self.inner.lock().triggers_active.contains(client_order_id)
     }
 
     pub(crate) fn take_identity(&self, client_order_id: &ClientOrderId) -> Option<OrderIdentity> {
-        let identity = self.identity(client_order_id);
+        let _delivery = self.delivery_guard();
+        let mut inner = self.inner.lock();
+        let identity = inner.order_identities.get(client_order_id).copied();
         if identity.is_some() {
-            self.forget(client_order_id);
+            inner.forget(client_order_id);
+            drop(inner);
+            self.binding_updates.notify_waiters();
         }
 
         identity
     }
 
     pub(crate) fn terminal_revision(&self) -> Arc<()> {
-        Arc::clone(&self.terminal_revision.lock())
+        Arc::clone(&self.inner.lock().terminal_revision)
     }
 
     pub(crate) fn known_instrument(&self, client_order_id: &ClientOrderId) -> Option<InstrumentId> {
-        self.identity(client_order_id)
+        let inner = self.inner.lock();
+        inner
+            .order_identities
+            .get(client_order_id)
             .map(|identity| identity.instrument_id)
             .or_else(|| {
-                self.terminal_orders
-                    .lock()
+                inner
+                    .terminal_orders
                     .get(client_order_id)
                     .map(|binding| binding.identity.instrument_id)
             })
@@ -374,10 +472,9 @@ impl WsDispatchState {
         client_order_id: &ClientOrderId,
         instrument_id: InstrumentId,
     ) -> bool {
-        self.terminal_orders
+        self.inner
             .lock()
-            .get(client_order_id)
-            .is_some_and(|binding| binding.identity.instrument_id == instrument_id)
+            .is_terminal(client_order_id, instrument_id)
     }
 
     pub(crate) fn is_cancel_terminal(
@@ -385,9 +482,10 @@ impl WsDispatchState {
         client_order_id: &ClientOrderId,
         instrument_id: InstrumentId,
     ) -> bool {
-        self.is_terminal(client_order_id, instrument_id)
-            || self.contains_canceled(client_order_id)
-            || self.contains_filled(client_order_id)
+        let inner = self.inner.lock();
+        inner.is_terminal(client_order_id, instrument_id)
+            || inner.emitted_canceled.contains(client_order_id)
+            || inner.filled_orders.contains(client_order_id)
     }
 
     pub(crate) fn record_order_shape(
@@ -396,8 +494,9 @@ impl WsDispatchState {
         quantity: Quantity,
         price: Option<Price>,
     ) {
-        self.order_shapes
+        self.inner
             .lock()
+            .order_shapes
             .entry(client_order_id)
             .and_modify(|entry| {
                 entry.quantity = quantity;
@@ -416,18 +515,19 @@ impl WsDispatchState {
         &self,
         client_order_id: &ClientOrderId,
     ) -> Option<(Quantity, Option<Price>)> {
-        self.order_shapes
+        self.inner
             .lock()
+            .order_shapes
             .get(client_order_id)
             .map(|entry| (entry.quantity, entry.price))
     }
 
     pub(crate) fn record_fill(&self, client_order_id: ClientOrderId, quantity: Quantity) {
         let _delivery = self.delivery_guard();
+        let mut inner = self.inner.lock();
 
-        let complete = self
+        let complete = inner
             .order_shapes
-            .lock()
             .get_mut(&client_order_id)
             .is_some_and(|entry| {
                 entry.filled_qty += quantity.as_decimal();
@@ -435,10 +535,12 @@ impl WsDispatchState {
             });
 
         if complete
-            && self.pending_modify(&client_order_id).is_none()
-            && !self.binding_unresolved(&client_order_id)
+            && !inner.pending_modifies.contains_key(&client_order_id)
+            && !inner.binding_unresolved(&client_order_id)
         {
-            self.forget(&client_order_id);
+            inner.forget(&client_order_id);
+            drop(inner);
+            self.binding_updates.notify_waiters();
         }
     }
 
@@ -449,10 +551,10 @@ impl WsDispatchState {
         filled_qty: Quantity,
     ) {
         let _delivery = self.delivery_guard();
+        let mut inner = self.inner.lock();
 
-        let pending_fills = self
+        let pending_fills = inner
             .order_shapes
-            .lock()
             .get_mut(&client_order_id)
             .is_some_and(|entry| {
                 // Native amounts cover this leg; the logical quantity includes prior legs' fills
@@ -462,7 +564,9 @@ impl WsDispatchState {
             });
 
         if !pending_fills {
-            self.forget(&client_order_id);
+            inner.forget(&client_order_id);
+            drop(inner);
+            self.binding_updates.notify_waiters();
         }
     }
 
@@ -472,10 +576,12 @@ impl WsDispatchState {
         client_order_id: ClientOrderId,
         venue_order_id: VenueOrderId,
     ) {
-        self.record_venue_leg(client_order_id, venue_order_id);
-        self.bound_venue_order_ids
-            .lock()
+        let mut inner = self.inner.lock();
+        inner.record_venue_leg(client_order_id, venue_order_id);
+        inner
+            .bound_venue_order_ids
             .insert(client_order_id, venue_order_id);
+        drop(inner);
         self.binding_updates.notify_waiters();
     }
 
@@ -484,11 +590,9 @@ impl WsDispatchState {
         client_order_id: ClientOrderId,
         venue_order_id: VenueOrderId,
     ) {
-        self.venue_order_legs
+        self.inner
             .lock()
-            .entry(client_order_id)
-            .or_default()
-            .insert(venue_order_id);
+            .record_venue_leg(client_order_id, venue_order_id);
     }
 
     pub(crate) fn knows_venue_leg(
@@ -496,33 +600,22 @@ impl WsDispatchState {
         client_order_id: &ClientOrderId,
         venue_order_id: VenueOrderId,
     ) -> bool {
-        self.venue_order_legs
+        self.inner
             .lock()
-            .get(client_order_id)
-            .is_some_and(|legs| legs.contains(&venue_order_id))
+            .knows_venue_leg(client_order_id, venue_order_id)
     }
 
     pub(crate) fn venue_order_legs(&self, client_order_id: &ClientOrderId) -> Vec<VenueOrderId> {
-        self.venue_order_legs
+        self.inner
             .lock()
+            .venue_order_legs
             .get(client_order_id)
             .map_or_default(|legs| legs.iter().copied().collect())
     }
 
     pub(crate) fn order_binding(&self, client_order_id: &ClientOrderId) -> Option<OrderBinding> {
         let _delivery = self.delivery_guard();
-        self.identity(client_order_id)
-            .map(|identity| {
-                let mut venue_order_legs = self.venue_order_legs(client_order_id);
-                venue_order_legs.sort_unstable();
-
-                OrderBinding {
-                    identity,
-                    venue_order_id: self.bound_venue_order_id(client_order_id),
-                    venue_order_legs,
-                }
-            })
-            .or_else(|| self.terminal_orders.lock().get(client_order_id).cloned())
+        self.inner.lock().order_binding(client_order_id)
     }
 
     pub(crate) fn defer_binding(
@@ -530,21 +623,16 @@ impl WsDispatchState {
         client_order_id: ClientOrderId,
         venue_order_id: VenueOrderId,
     ) {
-        self.unresolved_bindings
+        self.inner
             .lock()
+            .unresolved_bindings
             .entry(client_order_id)
             .or_default()
             .insert(venue_order_id);
     }
 
     pub(crate) fn binding_unresolved(&self, client_order_id: &ClientOrderId) -> bool {
-        self.unresolved_bindings
-            .lock()
-            .get(client_order_id)
-            .is_some_and(|legs| {
-                legs.iter()
-                    .any(|venue_order_id| !self.knows_venue_leg(client_order_id, *venue_order_id))
-            })
+        self.inner.lock().binding_unresolved(client_order_id)
     }
 
     pub(crate) fn binding_deferred(
@@ -552,8 +640,9 @@ impl WsDispatchState {
         client_order_id: &ClientOrderId,
         venue_order_id: VenueOrderId,
     ) -> bool {
-        self.unresolved_bindings
+        self.inner
             .lock()
+            .unresolved_bindings
             .get(client_order_id)
             .is_some_and(|legs| legs.contains(&venue_order_id))
     }
@@ -563,30 +652,34 @@ impl WsDispatchState {
         instrument_id: Option<InstrumentId>,
         include_unproved_submits: bool,
     ) -> Option<ClientOrderId> {
-        let mut ids: Vec<_> = self.unresolved_bindings.lock().keys().copied().collect();
-        ids.extend(self.pending_modifies.lock().keys().copied());
+        let inner = self.inner.lock();
+        let mut ids: Vec<_> = inner.unresolved_bindings.keys().copied().collect();
+        ids.extend(inner.pending_modifies.keys().copied());
         ids.sort_unstable();
         ids.dedup();
         ids.into_iter().find(|client_order_id| {
             (include_unproved_submits
-                || !self.submit_binding_unproved(client_order_id)
-                || !self.venue_order_legs.lock().contains_key(client_order_id))
-                && self.identity(client_order_id).is_some_and(|identity| {
-                    instrument_id
-                        .is_none_or(|instrument_id| identity.instrument_id == instrument_id)
-                })
-                && (self.binding_unresolved(client_order_id)
-                    || self.pending_modify(client_order_id).is_some())
+                || !inner.submit_nonces.contains_key(client_order_id)
+                || !inner.venue_order_legs.contains_key(client_order_id))
+                && inner
+                    .order_identities
+                    .get(client_order_id)
+                    .is_some_and(|identity| {
+                        instrument_id
+                            .is_none_or(|instrument_id| identity.instrument_id == instrument_id)
+                    })
+                && (inner.binding_unresolved(client_order_id)
+                    || inner.pending_modifies.contains_key(client_order_id))
         })
     }
 
     pub(crate) fn has_active_orders(&self) -> bool {
-        !self.order_identities.lock().is_empty()
+        !self.inner.lock().order_identities.is_empty()
     }
 
     pub(crate) fn defer_trade(&self, client_order_id: ClientOrderId, trade: DeriveTrade) {
-        let mut deferred = self.deferred_trades.lock();
-        let trades = deferred.entry(client_order_id).or_default();
+        let mut inner = self.inner.lock();
+        let trades = inner.deferred_trades.entry(client_order_id).or_default();
         if !trades.iter().any(|existing| {
             existing.trade_id == trade.trade_id && existing.order_id == trade.order_id
         }) {
@@ -599,8 +692,9 @@ impl WsDispatchState {
         client_order_id: &ClientOrderId,
         venue_order_id: VenueOrderId,
     ) -> bool {
-        self.deferred_trades
+        self.inner
             .lock()
+            .deferred_trades
             .get(client_order_id)
             .is_some_and(|trades| {
                 trades
@@ -610,22 +704,25 @@ impl WsDispatchState {
     }
 
     pub(crate) fn take_deferred_trades(&self, client_order_id: &ClientOrderId) -> Vec<DeriveTrade> {
-        self.deferred_trades
+        self.inner
             .lock()
+            .deferred_trades
             .remove(client_order_id)
             .unwrap_or_default()
     }
 
     pub(crate) fn retain_trade(&self, trade: DeriveTrade) {
-        self.undelivered_trades
+        self.inner
             .lock()
+            .undelivered_trades
             .insert((trade.order_id.clone(), trade.trade_id.clone()), trade);
     }
 
     pub(crate) fn take_undelivered_trades(&self) -> Vec<DeriveTrade> {
         let mut trades: Vec<_> = self
-            .undelivered_trades
+            .inner
             .lock()
+            .undelivered_trades
             .drain()
             .map(|(_, trade)| trade)
             .collect();
@@ -641,15 +738,17 @@ impl WsDispatchState {
         client_order_id: ClientOrderId,
         completion: ReplaceCompletion,
     ) {
-        self.replace_completions
+        self.inner
             .lock()
+            .replace_completions
             .insert(client_order_id, completion);
     }
 
     pub(crate) fn replace_completions(&self) -> Vec<(ClientOrderId, ReplaceCompletion)> {
         let mut completions: Vec<_> = self
-            .replace_completions
+            .inner
             .lock()
+            .replace_completions
             .iter()
             .map(|(cid, completion)| (*cid, completion.clone()))
             .collect();
@@ -658,14 +757,18 @@ impl WsDispatchState {
     }
 
     pub(crate) fn clear_replace_completion(&self, client_order_id: &ClientOrderId) {
-        self.replace_completions.lock().remove(client_order_id);
+        self.inner
+            .lock()
+            .replace_completions
+            .remove(client_order_id);
     }
 
     /// Returns the venue order id currently bound to a tracked client order.
     #[must_use]
     pub fn bound_venue_order_id(&self, client_order_id: &ClientOrderId) -> Option<VenueOrderId> {
-        self.bound_venue_order_ids
+        self.inner
             .lock()
+            .bound_venue_order_ids
             .get(client_order_id)
             .copied()
     }
@@ -677,29 +780,40 @@ impl WsDispatchState {
         client_order_id: ClientOrderId,
         old_venue_order_id: VenueOrderId,
     ) -> bool {
-        let mut pending = self.pending_modifies.lock();
-        if pending.contains_key(&client_order_id) {
+        let mut inner = self.inner.lock();
+        if inner.pending_modifies.contains_key(&client_order_id) {
             return false;
         }
 
-        pending.insert(client_order_id, old_venue_order_id);
+        inner
+            .pending_modifies
+            .insert(client_order_id, old_venue_order_id);
         true
     }
 
     /// Clears the in-flight modify marker once the replace resolves.
     pub fn clear_pending_modify(&self, client_order_id: &ClientOrderId) {
-        self.pending_modifies.lock().remove(client_order_id);
-        self.modify_nonces.lock().remove(client_order_id);
-        self.modify_targets.lock().remove(client_order_id);
+        let mut inner = self.inner.lock();
+        inner.pending_modifies.remove(client_order_id);
+        inner.modify_nonces.remove(client_order_id);
+        inner.modify_targets.remove(client_order_id);
+        drop(inner);
         self.binding_updates.notify_waiters();
     }
 
     pub(crate) fn record_modify_nonce(&self, client_order_id: ClientOrderId, nonce: u64) {
-        self.modify_nonces.lock().insert(client_order_id, nonce);
+        self.inner
+            .lock()
+            .modify_nonces
+            .insert(client_order_id, nonce);
     }
 
     pub(crate) fn modify_nonce(&self, client_order_id: &ClientOrderId) -> Option<u64> {
-        self.modify_nonces.lock().get(client_order_id).copied()
+        self.inner
+            .lock()
+            .modify_nonces
+            .get(client_order_id)
+            .copied()
     }
 
     pub(crate) fn record_modify_target(
@@ -709,29 +823,38 @@ impl WsDispatchState {
         price: Option<Price>,
         command_id: Option<UUID4>,
     ) {
-        self.modify_targets
+        self.inner
             .lock()
+            .modify_targets
             .insert(client_order_id, (quantity, price, command_id));
     }
 
     pub(crate) fn modify_target(
         &self,
         client_order_id: &ClientOrderId,
-    ) -> Option<(Quantity, Option<Price>, Option<UUID4>)> {
-        self.modify_targets.lock().get(client_order_id).copied()
+    ) -> Option<PendingModifyTarget> {
+        self.inner
+            .lock()
+            .modify_targets
+            .get(client_order_id)
+            .copied()
     }
 
     pub(crate) fn take_modify_target(
         &self,
         client_order_id: &ClientOrderId,
-    ) -> Option<(Quantity, Option<Price>, Option<UUID4>)> {
-        self.modify_targets.lock().remove(client_order_id)
+    ) -> Option<PendingModifyTarget> {
+        self.inner.lock().modify_targets.remove(client_order_id)
     }
 
     /// Returns the old venue order id of an in-flight modify, when one is set.
     #[must_use]
     pub fn pending_modify(&self, client_order_id: &ClientOrderId) -> Option<VenueOrderId> {
-        self.pending_modifies.lock().get(client_order_id).copied()
+        self.inner
+            .lock()
+            .pending_modifies
+            .get(client_order_id)
+            .copied()
     }
 
     /// Rebinds an in-flight modify when a frame for its replacement arrives
@@ -742,9 +865,9 @@ impl WsDispatchState {
         venue_order_id: VenueOrderId,
         terminal: bool,
     ) -> bool {
-        let mut pending = self.pending_modifies.lock();
+        let mut inner = self.inner.lock();
 
-        let Some(old_venue_order_id) = pending.get(&client_order_id).copied() else {
+        let Some(old_venue_order_id) = inner.pending_modifies.get(&client_order_id).copied() else {
             return false;
         };
 
@@ -752,17 +875,21 @@ impl WsDispatchState {
             return false;
         }
 
-        let mut bound = self.bound_venue_order_ids.lock();
-        if bound
+        if inner
+            .bound_venue_order_ids
             .get(&client_order_id)
             .is_some_and(|current| *current != old_venue_order_id)
         {
             return false;
         }
 
-        bound.insert(client_order_id, venue_order_id);
+        inner
+            .bound_venue_order_ids
+            .insert(client_order_id, venue_order_id);
+
         if terminal {
-            pending.remove(&client_order_id);
+            inner.pending_modifies.remove(&client_order_id);
+            drop(inner);
             self.binding_updates.notify_waiters();
         }
 
@@ -778,20 +905,21 @@ impl WsDispatchState {
         old_venue_order_id: VenueOrderId,
         new_venue_order_id: Option<VenueOrderId>,
     ) -> bool {
-        let mut pending = self.pending_modifies.lock();
-        if pending.get(client_order_id) != Some(&old_venue_order_id) {
+        let mut inner = self.inner.lock();
+        if inner.pending_modifies.get(client_order_id) != Some(&old_venue_order_id) {
             return false;
         }
 
         if let Some(new_venue_order_id) = new_venue_order_id {
-            self.record_venue_leg(*client_order_id, new_venue_order_id);
-            self.bound_venue_order_ids
-                .lock()
+            inner.record_venue_leg(*client_order_id, new_venue_order_id);
+            inner
+                .bound_venue_order_ids
                 .insert(*client_order_id, new_venue_order_id);
         }
 
-        pending.remove(client_order_id);
-        self.modify_nonces.lock().remove(client_order_id);
+        inner.pending_modifies.remove(client_order_id);
+        inner.modify_nonces.remove(client_order_id);
+        drop(inner);
         self.binding_updates.notify_waiters();
         true
     }
@@ -800,28 +928,29 @@ impl WsDispatchState {
     /// this client order in the current process lifetime.
     #[must_use]
     pub fn contains_accepted(&self, client_order_id: &ClientOrderId) -> bool {
-        self.emitted_accepted.lock().contains(client_order_id)
+        self.inner.lock().emitted_accepted.contains(client_order_id)
     }
 
     /// Records that `OrderAccepted` has been emitted for this client order.
     /// Returns `true` when the marker was already present (duplicate).
     pub fn mark_accepted(&self, client_order_id: ClientOrderId) -> bool {
-        !self.emitted_accepted.lock().insert(client_order_id)
+        !self.inner.lock().emitted_accepted.insert(client_order_id)
     }
 
     pub(crate) fn contains_canceled(&self, client_order_id: &ClientOrderId) -> bool {
-        self.emitted_canceled.lock().contains(client_order_id)
+        self.inner.lock().emitted_canceled.contains(client_order_id)
     }
 
     /// Records that `OrderCanceled` has been emitted for this client order.
     /// Returns `true` when the marker was already present (duplicate).
     pub fn mark_canceled(&self, client_order_id: ClientOrderId) -> bool {
-        let mut cache = self.emitted_canceled.lock();
-        if cache.contains(&client_order_id) {
+        let mut inner = self.inner.lock();
+        if inner.emitted_canceled.contains(&client_order_id) {
             return true;
         }
 
-        cache.add(client_order_id);
+        inner.emitted_canceled.add(client_order_id);
+        drop(inner);
         self.binding_updates.notify_waiters();
         false
     }
@@ -830,14 +959,15 @@ impl WsDispatchState {
     /// state, used to suppress stale Accepted frames replayed on reconnect.
     #[must_use]
     pub fn contains_filled(&self, client_order_id: &ClientOrderId) -> bool {
-        self.filled_orders.lock().contains(client_order_id)
+        self.inner.lock().filled_orders.contains(client_order_id)
     }
 
     /// Marks the client order as terminally filled. Idempotent.
     pub fn mark_filled(&self, client_order_id: ClientOrderId) {
-        let mut cache = self.filled_orders.lock();
-        if !cache.contains(&client_order_id) {
-            cache.add(client_order_id);
+        let mut inner = self.inner.lock();
+        if !inner.filled_orders.contains(&client_order_id) {
+            inner.filled_orders.add(client_order_id);
+            drop(inner);
             self.binding_updates.notify_waiters();
         }
     }
@@ -845,12 +975,12 @@ impl WsDispatchState {
     /// Inserts the trade id atomically. Returns `true` when the id was
     /// already present (i.e., this fill should be skipped as a duplicate).
     pub fn check_and_insert_trade(&self, trade_id: TradeId) -> bool {
-        let mut cache = self.emitted_trades.lock();
-        if cache.contains(&trade_id) {
+        let mut inner = self.inner.lock();
+        if inner.emitted_trades.contains(&trade_id) {
             return true;
         }
 
-        cache.add(trade_id);
+        inner.emitted_trades.add(trade_id);
         false
     }
 
@@ -858,7 +988,7 @@ impl WsDispatchState {
     /// mutating state.
     #[must_use]
     pub fn contains_trade(&self, trade_id: &TradeId) -> bool {
-        self.emitted_trades.lock().contains(trade_id)
+        self.inner.lock().emitted_trades.contains(trade_id)
     }
 }
 
@@ -879,9 +1009,18 @@ pub(crate) struct OrderBinding {
 
 #[cfg(test)]
 mod tests {
+    use nautilus_core::{UUID4, UnixNanos};
     use nautilus_model::{
-        enums::{OrderSide, OrderType},
-        identifiers::{ClientOrderId, InstrumentId, StrategyId, TradeId, VenueOrderId},
+        enums::{LiquiditySide, OrderSide, OrderType, TriggerType},
+        events::{
+            OrderAccepted, OrderEventAny, OrderFilled, OrderPendingUpdate, OrderTriggered,
+            OrderUpdated,
+        },
+        identifiers::{
+            AccountId, ClientOrderId, InstrumentId, StrategyId, TradeId, TraderId, VenueOrderId,
+        },
+        orders::OrderTestBuilder,
+        types::Currency,
     };
     use rstest::rstest;
 
@@ -1157,5 +1296,207 @@ mod tests {
                 venue_order_legs: vec![VenueOrderId::from("voi-0"), VenueOrderId::from("voi-1")]
             })
         );
+    }
+
+    fn sample_stop_limit_order(
+        cid: ClientOrderId,
+        instrument_id: InstrumentId,
+        voi: VenueOrderId,
+    ) -> OrderAny {
+        let mut order = OrderTestBuilder::new(OrderType::StopLimit)
+            .trader_id(TraderId::from("TRADER-001"))
+            .strategy_id(StrategyId::from("S-1"))
+            .instrument_id(instrument_id)
+            .client_order_id(cid)
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("1.000"))
+            .price(Price::from("3500.00"))
+            .trigger_price(Price::from("3490.00"))
+            .trigger_type(TriggerType::MarkPrice)
+            .build();
+        order
+            .apply(OrderEventAny::Accepted(OrderAccepted::new(
+                order.trader_id(),
+                order.strategy_id(),
+                instrument_id,
+                cid,
+                voi,
+                AccountId::from("DERIVE-001"),
+                UUID4::new(),
+                UnixNanos::from(1),
+                UnixNanos::from(2),
+                false,
+                None,
+            )))
+            .unwrap();
+        order
+    }
+
+    #[rstest]
+    #[case::triggered_flag(true, false, false, true)]
+    #[case::current_leg_fill(false, true, false, true)]
+    #[case::prior_leg_fill_only(false, false, true, false)]
+    fn test_restore_order_trigger_activation(
+        #[case] triggered: bool,
+        #[case] current_leg_filled: bool,
+        #[case] prior_leg_filled: bool,
+        #[case] expected_active: bool,
+    ) {
+        let state = WsDispatchState::new(42);
+        let instrument_id = InstrumentId::from("ETH-PERP.DERIVE");
+        let cid = ClientOrderId::from("TRIGGER-RESTORE");
+        let leg0 = VenueOrderId::from("voi-0");
+        let leg1 = VenueOrderId::from("voi-1");
+        let mut order = sample_stop_limit_order(cid, instrument_id, leg0);
+        if triggered {
+            order
+                .apply(OrderEventAny::Triggered(OrderTriggered::new(
+                    order.trader_id(),
+                    order.strategy_id(),
+                    instrument_id,
+                    cid,
+                    UUID4::new(),
+                    UnixNanos::from(3),
+                    UnixNanos::from(4),
+                    false,
+                    Some(leg0),
+                    Some(AccountId::from("DERIVE-001")),
+                    None,
+                )))
+                .unwrap();
+        }
+
+        if prior_leg_filled {
+            order
+                .apply(OrderEventAny::Filled(OrderFilled::new(
+                    order.trader_id(),
+                    order.strategy_id(),
+                    instrument_id,
+                    cid,
+                    leg0,
+                    AccountId::from("DERIVE-001"),
+                    TradeId::from("trade-prior"),
+                    OrderSide::Buy,
+                    OrderType::StopLimit,
+                    Quantity::from("0.200"),
+                    Price::from("3500.00"),
+                    Currency::USDC(),
+                    LiquiditySide::Taker,
+                    UUID4::new(),
+                    UnixNanos::from(5),
+                    UnixNanos::from(6),
+                    false,
+                    None,
+                    None,
+                    None,
+                    None,
+                )))
+                .unwrap();
+            order
+                .apply(OrderEventAny::Updated(OrderUpdated::new(
+                    order.trader_id(),
+                    order.strategy_id(),
+                    instrument_id,
+                    cid,
+                    Quantity::from("1.000"),
+                    UUID4::new(),
+                    UnixNanos::from(7),
+                    UnixNanos::from(8),
+                    false,
+                    Some(leg1),
+                    Some(AccountId::from("DERIVE-001")),
+                    Some(Price::from("3505.00")),
+                    Some(Price::from("3495.00")),
+                    None,
+                    false,
+                    None,
+                )))
+                .unwrap();
+        }
+
+        if current_leg_filled {
+            let fill_voi = order.venue_order_id().unwrap();
+            order
+                .apply(OrderEventAny::Filled(OrderFilled::new(
+                    order.trader_id(),
+                    order.strategy_id(),
+                    instrument_id,
+                    cid,
+                    fill_voi,
+                    AccountId::from("DERIVE-001"),
+                    TradeId::from("trade-current"),
+                    OrderSide::Buy,
+                    OrderType::StopLimit,
+                    Quantity::from("0.200"),
+                    Price::from("3500.00"),
+                    Currency::USDC(),
+                    LiquiditySide::Taker,
+                    UUID4::new(),
+                    UnixNanos::from(9),
+                    UnixNanos::from(10),
+                    false,
+                    None,
+                    None,
+                    None,
+                    None,
+                )))
+                .unwrap();
+        }
+
+        state.restore_order(&order, false);
+        assert_eq!(state.trigger_active(&cid), expected_active);
+    }
+
+    #[rstest]
+    #[case::recover_enabled(true, true)]
+    #[case::recover_disabled(false, false)]
+    fn test_restore_order_respects_recover_pending_modify(
+        #[case] recover_pending_modify: bool,
+        #[case] expected_pending: bool,
+    ) {
+        let state = WsDispatchState::new(42);
+        let instrument_id = InstrumentId::from("ETH-PERP.DERIVE");
+        let cid = ClientOrderId::from("PENDING-MOD-RESTORE");
+        let voi = VenueOrderId::from("voi-pending");
+        let mut order = sample_stop_limit_order(cid, instrument_id, voi);
+        order
+            .apply(OrderEventAny::PendingUpdate(OrderPendingUpdate::new(
+                order.trader_id(),
+                order.strategy_id(),
+                instrument_id,
+                cid,
+                Some(AccountId::from("DERIVE-001")),
+                UUID4::new(),
+                UnixNanos::from(3),
+                UnixNanos::from(4),
+                false,
+                Some(voi),
+                None,
+                None,
+            )))
+            .unwrap();
+
+        state.restore_order(&order, recover_pending_modify);
+        assert_eq!(state.pending_modify(&cid), expected_pending.then_some(voi));
+    }
+
+    #[rstest]
+    fn test_restore_order_skips_same_instrument_terminal_but_allows_foreign() {
+        let state = WsDispatchState::new(42);
+        let cid = ClientOrderId::from("TERMINAL-RESTORE");
+        let eth = InstrumentId::from("ETH-PERP.DERIVE");
+        let btc = InstrumentId::from("BTC-PERP.DERIVE");
+        let eth_order = sample_stop_limit_order(cid, eth, VenueOrderId::from("voi-eth"));
+        let btc_order = sample_stop_limit_order(cid, btc, VenueOrderId::from("voi-btc"));
+
+        state.register_identity(cid, sample_identity());
+        state.forget(&cid);
+        assert!(state.is_terminal(&cid, eth));
+
+        state.restore_order(&eth_order, false);
+        assert_eq!(state.identity(&cid), None);
+
+        state.restore_order(&btc_order, false);
+        assert_eq!(state.identity(&cid).map(|id| id.instrument_id), Some(btc));
     }
 }

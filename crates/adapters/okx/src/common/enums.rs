@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -419,6 +419,18 @@ pub enum OKXSpreadState {
     Suspend,
     Expired,
     /// Unknown or future status.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Represents the settlement state of a spread trade on OKX.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OKXSpreadTradeState {
+    Filled,
+    Rejected,
+    /// Unknown or future state.
+    #[default]
     #[serde(other)]
     Unknown,
 }

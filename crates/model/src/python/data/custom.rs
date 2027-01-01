@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -25,9 +25,7 @@ use nautilus_core::{
 use parking_lot::RwLock;
 use pyo3::{IntoPyObjectExt, basic::CompareOp, prelude::*, types::PyAny};
 
-use crate::data::{
-    CustomData, CustomDataTrait, DataType, HasTsInit, custom::parse_custom_data_from_json_bytes,
-};
+use crate::data::{CustomData, CustomDataTrait, DataType, HasTsInit};
 
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pymethods]
@@ -116,7 +114,7 @@ impl CustomData {
         _cls: &pyo3::Bound<'_, pyo3::types::PyType>,
         #[gen_stub(override_type(type_repr = "bytes"))] bytes: &[u8],
     ) -> PyResult<Self> {
-        parse_custom_data_from_json_bytes(bytes).map_err(to_pyvalue_err)
+        Self::from_json_bytes(bytes).map_err(to_pyvalue_err)
     }
 }
 
@@ -133,6 +131,14 @@ pub fn custom_data_backend_kind(custom: &CustomData) -> &'static str {
         "python"
     } else {
         "native"
+    }
+}
+
+pub(crate) fn data_class_type_name(data_class: &Bound<'_, PyAny>) -> PyResult<String> {
+    if data_class.hasattr("type_name_static")? {
+        data_class.call_method0("type_name_static")?.extract()
+    } else {
+        data_class.getattr("__name__")?.extract()
     }
 }
 
@@ -171,8 +177,6 @@ pub struct PythonCustomDataWrapper {
     cached_ts_event: UnixNanos,
     /// Cached `ts_init` value (extracted once at construction).
     cached_ts_init: UnixNanos,
-    /// Cached type name (extracted once at construction).
-    cached_type_name: String,
     /// Leaked static string for `type_name()` return (required by trait signature).
     cached_type_name_static: &'static str,
 }
@@ -193,22 +197,15 @@ impl PythonCustomDataWrapper {
         let ts_init: u64 = py_object.getattr("ts_init")?.extract()?;
         let ts_init = UnixNanos::from(ts_init);
 
-        // Get type name from class
-        let data_class = py_object.get_type();
-        let type_name: String = if data_class.hasattr("type_name_static")? {
-            data_class.call_method0("type_name_static")?.extract()?
-        } else {
-            data_class.getattr("__name__")?.extract()?
-        };
+        let type_name = data_class_type_name(&py_object.get_type())?;
 
         // Intern so we only store one static copy per distinct type name
-        let type_name_static: &'static str = intern_type_name_static(type_name.clone());
+        let type_name_static: &'static str = intern_type_name_static(type_name);
 
         Ok(Self {
             py_object: py_object.clone().unbind(),
             cached_ts_event: ts_event,
             cached_ts_init: ts_init,
-            cached_type_name: type_name,
             cached_type_name_static: type_name_static,
         })
     }
@@ -222,7 +219,7 @@ impl PythonCustomDataWrapper {
     /// Returns the cached type name.
     #[must_use]
     pub fn get_type_name(&self) -> &str {
-        &self.cached_type_name
+        self.cached_type_name_static
     }
 }
 
@@ -232,7 +229,6 @@ impl Clone for PythonCustomDataWrapper {
             py_object: self.py_object.clone_ref(py),
             cached_ts_event: self.cached_ts_event,
             cached_ts_init: self.cached_ts_init,
-            cached_type_name: self.cached_type_name.clone(),
             cached_type_name_static: self.cached_type_name_static,
         })
     }
@@ -242,7 +238,7 @@ impl Debug for PythonCustomDataWrapper {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct(stringify!(PythonCustomDataWrapper))
             .field("py_object", &self.py_object)
-            .field("type_name", &self.cached_type_name)
+            .field("type_name", &self.cached_type_name_static)
             .field("type_name_static", &self.cached_type_name_static)
             .field("ts_event", &self.cached_ts_event)
             .field("ts_init", &self.cached_ts_init)
@@ -515,15 +511,7 @@ where
     let type_name = T::type_name_static();
     ensure_rust_class_registered::<T>(type_name);
 
-    let factory: RustExtractorFactory = Box::new(|| {
-        Box::new(|obj: &pyo3::Bound<'_, pyo3::PyAny>| {
-            obj.extract::<T>()
-                .ok()
-                .map(|x| Arc::new(x) as Arc<dyn CustomDataTrait>)
-        })
-    });
-
-    register_rust_extractor_factory(type_name, factory)
+    register_rust_extractor_factory(type_name, rust_extractor_factory::<T>())
 }
 
 /// Registers a Rust custom data type for Python extraction if not already registered.
@@ -547,15 +535,20 @@ where
     let type_name = T::type_name_static();
     ensure_rust_class_registered::<T>(type_name);
 
-    let factory: RustExtractorFactory = Box::new(|| {
+    ensure_rust_extractor_factory_registered(type_name, rust_extractor_factory::<T>())
+}
+
+fn rust_extractor_factory<T>() -> RustExtractorFactory
+where
+    T: CustomDataTrait + for<'a, 'py> pyo3::FromPyObject<'a, 'py> + 'static,
+{
+    Box::new(|| {
         Box::new(|obj: &pyo3::Bound<'_, pyo3::PyAny>| {
             obj.extract::<T>()
                 .ok()
                 .map(|x| Arc::new(x) as Arc<dyn CustomDataTrait>)
         })
-    });
-
-    ensure_rust_extractor_factory_registered(type_name, factory)
+    })
 }
 
 /// Calls the registered factory for the given type name and returns the extractor, if any.

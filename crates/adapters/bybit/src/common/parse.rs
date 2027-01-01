@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -235,7 +235,7 @@ use crate::{
     common::{
         enums::{
             BybitBboSideType, BybitContractType, BybitKlineInterval, BybitMarginAction,
-            BybitMarginTrading, BybitMarketUnit, BybitOptionType, BybitOrderSide,
+            BybitMarginTrading, BybitMarketUnit, BybitOptionType, BybitOrderFilter, BybitOrderSide,
             BybitOrderSmpType, BybitOrderStatus, BybitOrderType, BybitPositionIdx,
             BybitPositionMode, BybitPositionSide, BybitProductType, BybitStopOrderType,
             BybitSymbolType, BybitTimeInForce, BybitTpSlMode, BybitTriggerDirection,
@@ -1808,6 +1808,92 @@ pub fn parse_bybit_order_type(
     }
 }
 
+pub(crate) fn parse_order_report_trigger(
+    instrument: &InstrumentAny,
+    spot_stop: bool,
+    order_type: BybitOrderType,
+    side: BybitOrderSide,
+    direction: BybitTriggerDirection,
+    trigger_price: &str,
+    creation_price: &str,
+) -> anyhow::Result<(Option<Price>, BybitTriggerDirection)> {
+    if !spot_stop
+        || direction != BybitTriggerDirection::None
+        || order_type == BybitOrderType::Unknown
+        || side == BybitOrderSide::Unknown
+    {
+        let price = (!is_price_unset(trigger_price))
+            .then(|| parse_instrument_price(trigger_price, instrument, "order.triggerPrice"))
+            .transpose()?;
+        return Ok((price, direction));
+    }
+
+    let trigger = parse_exact_decimal(trigger_price).context("Invalid Spot trigger price")?;
+    let reference = parse_exact_decimal(creation_price).context("Invalid Spot creation price")?;
+    anyhow::ensure!(
+        trigger > Decimal::ZERO && reference > Decimal::ZERO && trigger != reference,
+        "Cannot determine Spot trigger direction from trigger price {trigger} and creation price {reference}"
+    );
+
+    let direction = if trigger > reference {
+        BybitTriggerDirection::RisesTo
+    } else {
+        BybitTriggerDirection::FallsTo
+    };
+
+    let price = Price::from_decimal_dp(trigger, instrument.price_precision())?;
+    Ok((Some(price), direction))
+}
+
+pub(crate) fn spot_cancel_after_trigger(status: BybitOrderStatus, filled_qty: Quantity) -> bool {
+    // Bybit reports a Spot stop canceled before its trigger as Deactivated.
+    status == BybitOrderStatus::Canceled || filled_qty.is_positive()
+}
+
+pub(crate) fn parse_order_report_status(
+    status: BybitOrderStatus,
+    order_type: OrderType,
+    spot_stop: bool,
+    filled_qty: Quantity,
+    reject_reason: &str,
+) -> OrderStatus {
+    match status {
+        BybitOrderStatus::New
+            if spot_stop
+                && matches!(order_type, OrderType::StopLimit | OrderType::LimitIfTouched) =>
+        {
+            OrderStatus::Triggered
+        }
+        BybitOrderStatus::Triggered
+            if spot_stop
+                && matches!(
+                    order_type,
+                    OrderType::StopMarket | OrderType::MarketIfTouched
+                ) =>
+        {
+            OrderStatus::Accepted
+        }
+        BybitOrderStatus::Created | BybitOrderStatus::New | BybitOrderStatus::Untriggered => {
+            OrderStatus::Accepted
+        }
+        // The order state machine disallows rejection after a partial fill
+        BybitOrderStatus::Rejected if filled_qty.is_positive() => OrderStatus::Canceled,
+        BybitOrderStatus::Rejected => OrderStatus::Rejected,
+        BybitOrderStatus::PartiallyFilled => OrderStatus::PartiallyFilled,
+        BybitOrderStatus::Filled => OrderStatus::Filled,
+        // Bybit reports a post-only order that would take liquidity as Cancelled
+        BybitOrderStatus::Canceled
+            if filled_qty.is_zero() && bybit_rejection_due_post_only(reject_reason) =>
+        {
+            OrderStatus::Rejected
+        }
+        BybitOrderStatus::Canceled
+        | BybitOrderStatus::PartiallyFilledCanceled
+        | BybitOrderStatus::Deactivated => OrderStatus::Canceled,
+        BybitOrderStatus::Triggered => OrderStatus::Triggered,
+    }
+}
+
 /// Parses a Bybit order into a Nautilus `OrderStatusReport`.
 ///
 /// Copies a venue `rejectReason` into `cancel_reason`, except `EC_NoError`. When the mapped
@@ -1824,10 +1910,22 @@ pub fn parse_order_status_report(
 
     let order_side: Option<OrderSide> = order.side.into();
 
+    let spot_stop = order.stop_order_type == BybitStopOrderType::Stop
+        && BybitProductType::from_suffix(instrument_id.symbol.as_str())
+            == Some(BybitProductType::Spot);
+    let (trigger_price, direction) = parse_order_report_trigger(
+        instrument,
+        spot_stop,
+        order.order_type,
+        order.side,
+        order.trigger_direction,
+        &order.trigger_price,
+        &order.last_price_on_created,
+    )?;
     let order_type = parse_bybit_order_type(
         order.order_type,
         order.stop_order_type,
-        order.trigger_direction,
+        direction,
         order.side,
     );
 
@@ -1851,39 +1949,13 @@ pub fn parse_order_status_report(
         filled_qty,
     )?;
 
-    // Map Bybit order status to Nautilus order status
-    // Special case: if Bybit reports "Rejected" but the order has fills, treat it as Canceled.
-    // This handles the case where the exchange partially fills an order then rejects the
-    // remaining quantity (e.g., due to margin, risk limits, or liquidity constraints).
-    // The state machine does not allow PARTIALLY_FILLED -> REJECTED transitions.
-    let order_status: OrderStatus = match order.order_status {
-        BybitOrderStatus::Created | BybitOrderStatus::New | BybitOrderStatus::Untriggered => {
-            OrderStatus::Accepted
-        }
-        BybitOrderStatus::Rejected => {
-            if filled_qty.is_positive() {
-                OrderStatus::Canceled
-            } else {
-                OrderStatus::Rejected
-            }
-        }
-        BybitOrderStatus::PartiallyFilled => OrderStatus::PartiallyFilled,
-        BybitOrderStatus::Filled => OrderStatus::Filled,
-        // A post-only order that would take liquidity is reported as Cancelled with
-        // rejectReason=EC_PostOnlyWillTakeLiquidity (not Rejected). Surface it as Rejected
-        // for consistency with the tracked-order event path.
-        BybitOrderStatus::Canceled
-            if filled_qty.is_zero()
-                && bybit_rejection_due_post_only(order.reject_reason.as_str()) =>
-        {
-            OrderStatus::Rejected
-        }
-        BybitOrderStatus::Canceled | BybitOrderStatus::PartiallyFilledCanceled => {
-            OrderStatus::Canceled
-        }
-        BybitOrderStatus::Triggered => OrderStatus::Triggered,
-        BybitOrderStatus::Deactivated => OrderStatus::Canceled,
-    };
+    let order_status = parse_order_report_status(
+        order.order_status,
+        order_type,
+        spot_stop,
+        filled_qty,
+        order.reject_reason.as_str(),
+    );
 
     let ts_accepted = parse_millis_timestamp(&order.created_time, "order.createdTime")?;
     let ts_last = parse_millis_timestamp(&order.updated_time, "order.updatedTime")?;
@@ -1923,9 +1995,7 @@ pub fn parse_order_status_report(
         report = report.with_avg_px(avg_px);
     }
 
-    if !is_price_unset(&order.trigger_price) {
-        let trigger_price =
-            parse_instrument_price(&order.trigger_price, instrument, "order.triggerPrice")?;
+    if let Some(trigger_price) = trigger_price {
         report = report.with_trigger_price(trigger_price);
 
         // Set trigger_type for conditional orders
@@ -2012,6 +2082,32 @@ pub fn spot_leverage(product_type: BybitProductType, is_leverage: bool) -> Optio
         Some(i32::from(is_leverage))
     } else {
         None
+    }
+}
+
+pub(crate) fn map_order_type(order_type: OrderType) -> anyhow::Result<(BybitOrderType, bool)> {
+    match order_type {
+        OrderType::Market => Ok((BybitOrderType::Market, false)),
+        OrderType::Limit => Ok((BybitOrderType::Limit, false)),
+        OrderType::StopMarket | OrderType::MarketIfTouched => Ok((BybitOrderType::Market, true)),
+        OrderType::StopLimit | OrderType::LimitIfTouched => Ok((BybitOrderType::Limit, true)),
+        _ => anyhow::bail!("unsupported order type for Bybit: {order_type}"),
+    }
+}
+
+pub(crate) fn order_trigger_params(
+    product_type: BybitProductType,
+    order_type: OrderType,
+    order_side: OrderSide,
+    is_stop_order: bool,
+) -> (Option<BybitOrderFilter>, Option<BybitTriggerDirection>) {
+    if product_type.is_spot() && is_stop_order {
+        (Some(BybitOrderFilter::StopOrder), None)
+    } else {
+        (
+            None,
+            trigger_direction(order_type, order_side, is_stop_order),
+        )
     }
 }
 

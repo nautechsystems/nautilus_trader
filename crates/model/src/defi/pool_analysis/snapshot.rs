@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -19,7 +19,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     defi::{
-        data::block::BlockPosition, pool_analysis::position::PoolPosition, tick_map::tick::PoolTick,
+        data::block::BlockPosition,
+        pool_analysis::position::PoolPosition,
+        tick_map::{full_math::FullMath, tick::PoolTick},
     },
     identifiers::InstrumentId,
 };
@@ -102,7 +104,7 @@ impl PoolSnapshot {
     feature = "python",
     pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.model")
 )]
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PoolState {
     /// Current tick position of the pool price.
     pub current_tick: i32,
@@ -133,16 +135,10 @@ impl PoolState {
     #[must_use]
     pub fn new(protocol_fees_token0: U256, protocol_fees_token1: U256, fee_protocol: u8) -> Self {
         Self {
-            current_tick: 0,
-            price_sqrt_ratio_x96: U160::ZERO,
-            liquidity: 0,
             protocol_fees_token0,
             protocol_fees_token1,
             fee_protocol,
-            fee_protocol0_basis_points: None,
-            fee_protocol1_basis_points: None,
-            fee_growth_global_0: U256::ZERO,
-            fee_growth_global_1: U256::ZERO,
+            ..Self::default()
         }
     }
 
@@ -166,6 +162,25 @@ impl PoolState {
         }
     }
 
+    pub(super) fn protocol_fee(
+        &self,
+        fee_amount: U256,
+        zero_for_one: bool,
+    ) -> anyhow::Result<U256> {
+        if let Some(basis_points) = self.fee_protocol_basis_points(zero_for_one) {
+            return FullMath::mul_div(
+                fee_amount,
+                U256::from(basis_points),
+                U256::from(PROTOCOL_FEE_BASIS_POINTS_DENOMINATOR),
+            );
+        }
+
+        match self.uniswap_v3_fee_protocol(zero_for_one) {
+            0 => Ok(U256::ZERO),
+            denominator => Ok(fee_amount / U256::from(denominator)),
+        }
+    }
+
     /// Sets the Uniswap V3 packed protocol-fee byte and clears the basis-point representation.
     pub fn set_uniswap_v3_fee_protocol(&mut self, fee_protocol: u8) {
         self.fee_protocol = fee_protocol;
@@ -181,23 +196,6 @@ impl PoolState {
     }
 }
 
-impl Default for PoolState {
-    fn default() -> Self {
-        Self {
-            current_tick: 0,
-            price_sqrt_ratio_x96: U160::ZERO,
-            liquidity: 0,
-            protocol_fees_token0: U256::ZERO,
-            protocol_fees_token1: U256::ZERO,
-            fee_protocol: 0,
-            fee_protocol0_basis_points: None,
-            fee_protocol1_basis_points: None,
-            fee_growth_global_0: U256::ZERO,
-            fee_growth_global_1: U256::ZERO,
-        }
-    }
-}
-
 /// Analytics counters and metrics for pool operations.
 ///
 /// It tracks cumulative statistics about pool activity, including
@@ -210,7 +208,7 @@ impl Default for PoolState {
     feature = "python",
     pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.model")
 )]
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PoolAnalytics {
     /// Total amount of token0 deposited through mints.
     pub total_amount0_deposited: U256,
@@ -232,21 +230,4 @@ pub struct PoolAnalytics {
     pub total_flashes: u64,
     /// Liquidity utilization rate (active liquidity / total liquidity)
     pub liquidity_utilization_rate: f64,
-}
-
-impl Default for PoolAnalytics {
-    fn default() -> Self {
-        Self {
-            total_amount0_deposited: U256::ZERO,
-            total_amount1_deposited: U256::ZERO,
-            total_amount0_collected: U256::ZERO,
-            total_amount1_collected: U256::ZERO,
-            total_swaps: 0,
-            total_mints: 0,
-            total_burns: 0,
-            total_fee_collects: 0,
-            total_flashes: 0,
-            liquidity_utilization_rate: 0.0,
-        }
-    }
 }

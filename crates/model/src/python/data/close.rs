@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -31,7 +31,7 @@ use nautilus_core::{
 };
 use pyo3::{IntoPyObjectExt, basic::CompareOp, prelude::*, types::PyDict};
 
-use super::ERROR_MONOTONICITY;
+pub use super::pyobjects_to_instrument_closes;
 use crate::{
     data::close::InstrumentClose, enums::InstrumentCloseType, identifiers::InstrumentId,
     python::common::PY_MODULE_MODEL, types::Price,
@@ -77,7 +77,7 @@ impl InstrumentClose {
     }
 
     fn __repr__(&self) -> String {
-        format!("{}({})", stringify!(InstrumentStatus), self)
+        format!("{}({})", stringify!(InstrumentClose), self)
     }
 
     fn __str__(&self) -> String {
@@ -192,25 +192,4 @@ impl InstrumentClose {
     ) -> PyResult<Self> {
         Self::from_msgpack_bytes(data).map_err(to_pyvalue_err)
     }
-}
-
-/// Transforms the given Python objects into a vector of [`InstrumentClose`] objects.
-///
-/// # Errors
-///
-/// Returns an error if any element conversion fails or the data is not monotonically increasing.
-pub fn pyobjects_to_instrument_closes(
-    data: Vec<Bound<'_, PyAny>>,
-) -> PyResult<Vec<InstrumentClose>> {
-    let closes = data
-        .into_iter()
-        .map(|obj| obj.extract::<InstrumentClose>().map_err(PyErr::from))
-        .collect::<PyResult<Vec<InstrumentClose>>>()?;
-
-    // Validate monotonically increasing by timestamp initialization
-    if !crate::data::is_monotonically_increasing_by_init(&closes) {
-        return Err(to_pyvalue_err(ERROR_MONOTONICITY));
-    }
-
-    Ok(closes)
 }

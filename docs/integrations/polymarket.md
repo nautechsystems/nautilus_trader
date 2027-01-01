@@ -1515,7 +1515,7 @@ adapter treats the change as a book epoch transition:
    prices must fit the new grid. If it reports a tick, that tick must match. Otherwise the
    snapshot must be no older than the tick change. When the adapter discards the baseline, including
    on reconnect or delta unsubscription, it checks the next snapshot against the same grid.
-   After reseeding, it still rejects off-grid frames at the replacement snapshot's venue timestamp
+   After reseeding, it still rejects off-grid frames that are no newer than the replacement snapshot
    until it publishes a newer book update.
 
 Trade ticks and the instrument update flow through unchanged. Quote handling follows
@@ -1529,15 +1529,31 @@ Gamma supplies the initial tick for a new instrument. Once the adapter caches th
 Gamma refreshes keep its current tick while other market metadata can change. A WebSocket
 `tick_size_change` updates the tick immediately. The adapter ignores older events by venue timestamp.
 
+Gamma can report a tick late or early. Until a token gets a `tick_size_change` or a confirmed CLOB
+check, the latest accepted `book` snapshot that reports a tick corrects the cached one if the
+snapshot's prices fit. This includes quote-only and trade-only subscriptions. The adapter publishes
+the updated instrument, then reseeds an active book in full from the same snapshot. It ignores
+older tick changes and CLOB checks, and rejects stale snapshots and off-grid frames that are no
+newer than that snapshot. At the same millisecond, a different snapshot tick requires a higher
+sequence in the same epoch or a new publisher epoch.
+
+After a `tick_size_change` (even one that matches the current tick) or a confirmed CLOB check,
+snapshots no longer change the tick, because an older one could undo the change. A token that then
+misses another change while disconnected or unsubscribed keeps its old tick, and its book and quotes
+can stay unavailable, until the CLOB check below succeeds. The check needs two Gamma refreshes that
+report the new tick, which takes one to two hours by default.
+
 A token can change grids before its first subscription or during a disconnect. If Gamma keeps
 reporting the same different tick for 10 minutes, the next live refresh checks the token against
 the CLOB `GET /book` endpoint. When the book reports the same tick as Gamma and is at least as
-recent as the last known tick change, the adapter publishes the recovered tick. It requests a fresh
-snapshot for an active book and also checks the first snapshot if the book subscribes later.
+recent as the last known tick change or accepted snapshot tick, the adapter publishes the recovered
+tick. It requests a fresh snapshot for an active book and also checks the first snapshot if the book
+subscribes later.
 The adapter ignores tick changes at or before the CLOB book's venue timestamp and rejects
 snapshots older than that timestamp. A different tick, stale reply, or failed lookup keeps the
 cached tick and starts another 10-minute wait.
-A WebSocket tick update or a Gamma refresh that reports the cached tick clears the pending check.
+A WebSocket tick update, snapshot tick correction, or Gamma refresh that reports the cached tick
+clears the pending check.
 Bulk requests can return the cached tick while a CLOB check is pending. Filters see the same tick
 that the adapter publishes.
 
@@ -2631,19 +2647,20 @@ batch. On the legacy feed, the adapter emits one [normalized delta batch](#price
 consecutive hash group. Quote processing remains in venue payload order.
 
 Both book output modes track the latest update's timestamp and the last published book's timestamp.
-Replacement snapshots must be at least as recent as the last publication and any CLOB tick
-confirmation. On the legacy feed, the newest withheld update advances the latest update mark. A
-replacement snapshot can precede that mark if it carries the withheld update's non-empty hash.
-The [sequenced feed](#market-feed-sequencing) has additional recovery rules.
+Replacement snapshots must be at least as recent as the last publication, any CLOB tick
+confirmation, and any retained snapshot tick. On the legacy feed, the newest withheld update
+advances the latest update mark. A replacement snapshot can precede that mark if it carries the
+withheld update's non-empty hash. The [sequenced feed](#market-feed-sequencing) has additional
+recovery rules.
 
 - Recovery subscription cycles retain the timestamps and withheld updates' recovery evidence.
 - WebSocket and CLOB tick changes retain sequenced books' cursors, timestamps, and withheld update
   evidence. A WebSocket tick change clears the timestamps for a legacy book. A CLOB-confirmed tick
   retains the last publication and establishes a minimum snapshot timestamp from the CLOB book.
 - Book-delta unsubscribe, reconnect, and disconnect clear the timestamps except for the publication
-  and tick timestamps retained for instruments with a recorded WebSocket or CLOB tick change.
-  A WebSocket tick change sets a minimum timestamp for snapshots without a tick field until the
-  book is first reseeded.
+  and tick timestamps retained for instruments with a recorded WebSocket or CLOB tick change. A
+  retained snapshot tick still keeps that snapshot's timestamp. A WebSocket tick change sets a
+  minimum timestamp for snapshots without a tick field until the book is first reseeded.
 - After a disconnect, a retained book can still reject snapshots older than its last update.
 
 Equal millisecond timestamps do not establish source order.
@@ -2798,12 +2815,14 @@ Mirrored outcomes share the market counter. The adapter tracks a separate cursor
   the adapter gates the book before publishing any part of that batch.
 - After a sequenced update is withheld, a snapshot can establish freshness with a newer timestamp,
   a sequence that covers the withheld position in its epoch, or a verified hash that matches the
-  withheld update. The last published book and any CLOB tick confirmation still bound the timestamp.
-  A snapshot in the withheld epoch must also meet its sequence floor.
+  withheld update. The last published book, any CLOB tick confirmation, and any retained snapshot
+  tick still bound the timestamp. A snapshot in the withheld epoch must also meet its sequence floor.
 - A withheld update without a complete position requires a snapshot timestamp strictly later than
   the update mark at the time of the loss. A replay leaves the recovery bounds in place.
 - An accepted replacement snapshot resumes publication and clears the withheld evidence.
-  Disconnect, book-delta unsubscribe, and reconnect clear the affected cursors.
+  Disconnect, book-delta unsubscribe, and reconnect clear the affected cursors, though a retained
+  snapshot tick still enforces its same-timestamp sequence floor and drops snapshots from
+  superseded publisher epochs.
 
 The adapter validates the complete sequenced group for an asset before applying its levels in wire
 order. This path uses the venue's reported changes without synthesizing crossed-book deletions.

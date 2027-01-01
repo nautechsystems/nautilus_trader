@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -1012,7 +1012,7 @@ impl Session {
                 RecoveryAction::Ignore => continue,
                 RecoveryAction::Recover => {
                     if startup.is_some() {
-                        self.refresh(&self.instruments, cancellation).await?;
+                        self.refresh(cancellation).await?;
                     } else {
                         scheduler.recover();
                     }
@@ -1068,8 +1068,19 @@ impl Session {
 
                 if starting {
                     self.observe_lifecycle(id, &data)?;
+
                     if !recovering {
-                        self.refresh(&[id], cancellation).await?;
+                        let (instrument, stamp) =
+                            read_instrument(&self.provider, id, &self.lifecycle, cancellation)
+                                .await?;
+                        apply_instrument(
+                            &self.lifecycle,
+                            id,
+                            instrument,
+                            stamp,
+                            &self.context,
+                            &self.sender,
+                        )?;
                     }
 
                     self.schedule_settlement(scheduler, id, &data);
@@ -1177,14 +1188,10 @@ impl Session {
         ReadOutcome { id, epoch, result }
     }
 
-    async fn refresh(
-        &self,
-        ids: &[InstrumentId],
-        cancellation: &CancellationToken,
-    ) -> anyhow::Result<()> {
+    async fn refresh(&self, cancellation: &CancellationToken) -> anyhow::Result<()> {
         refresh(
             &self.provider,
-            ids,
+            &self.instruments,
             &self.context,
             &self.lifecycle,
             &self.sender,
@@ -1732,14 +1739,7 @@ fn apply_instrument(
     sender: &EventSender<DataEvent>,
 ) -> anyhow::Result<()> {
     lifecycle.apply(instrument, stamp, context, sender)?;
-    anyhow::ensure!(
-        context
-            .lock()
-            .expect("context lock is not poisoned")
-            .contains_key(&id),
-        "fresh instrument metadata is unavailable during recovery"
-    );
-    Ok(())
+    self::lifecycle::ensure_fresh(context, id)
 }
 
 async fn refresh(
@@ -1750,12 +1750,24 @@ async fn refresh(
     sender: &EventSender<DataEvent>,
     cancellation: &CancellationToken,
 ) -> anyhow::Result<()> {
-    for id in ids {
-        let (instrument, stamp) = read_instrument(provider, *id, lifecycle, cancellation).await?;
-        apply_instrument(lifecycle, *id, instrument, stamp, context, sender)?;
-    }
+    let stamp = lifecycle.begin_read();
 
-    Ok(())
+    let loaded = tokio::select! {
+        biased;
+        () = cancellation.cancelled() => anyhow::bail!("metadata refresh canceled"),
+        result = provider.load_markets(ids) => result,
+    };
+
+    // The data engine drops connect error text, so the failed markets are logged here
+    loaded
+        .and_then(|(instruments, failures)| {
+            lifecycle.apply_batch(instruments, failures, stamp, context, sender)
+        })
+        .inspect_err(|e| {
+            if !sender.is_closed() {
+                log::error!("Kalshi startup aborted: {}", e.to_string().escape_debug());
+            }
+        })
 }
 
 #[cfg(test)]
@@ -2132,6 +2144,51 @@ mod tests {
                 DataEvent::Data(Data::Instrument(instrument)) if instrument.id() == second
             ));
             assert!(output.try_recv().is_err());
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn canceled_refresh_publishes_nothing() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let peer = peer::Peer::new().await;
+            peer.response_gate
+                .forget_permits(tokio::sync::Semaphore::MAX_PERMITS);
+            peer.response_gate.add_permits(1);
+
+            let ids = ["MARKET-A", "MARKET-B"].map(|ticker| parse_instrument_id(ticker).unwrap());
+            let lifecycle = LifecycleTracker::default();
+            let context = Mutex::new(HashMap::new());
+            let (sender, mut output) = tokio::sync::mpsc::unbounded_channel();
+            let sender: EventSender<DataEvent> = sender.into();
+            let cancellation = CancellationToken::new();
+
+            let provider = KalshiInstrumentProvider::new(
+                KalshiHttpClient::new(&peer.config).unwrap(),
+                get_atomic_clock_realtime(),
+                sender.clone(),
+            );
+
+            let (result, ()) = tokio::join!(
+                refresh(
+                    &provider,
+                    &ids,
+                    &context,
+                    &lifecycle,
+                    &sender,
+                    &cancellation,
+                ),
+                async {
+                    peer.wait_requests(2).await;
+                    cancellation.cancel();
+                }
+            );
+
+            assert_eq!(result.unwrap_err().to_string(), "metadata refresh canceled");
+            assert!(output.try_recv().is_err());
+            assert!(context.lock().unwrap().is_empty());
+            assert_eq!(peer.requests.load(Ordering::SeqCst), 2);
         })
         .await
         .unwrap();

@@ -16,6 +16,8 @@ fi
 
 # shellcheck source=.pre-commit-hooks/workspace_search.bash
 source "$(dirname "${BASH_SOURCE[0]}")/workspace_search.bash" || exit 1
+# shellcheck source=.pre-commit-hooks/rust_test_scope.bash
+source "$(dirname "${BASH_SOURCE[0]}")/rust_test_scope.bash" || exit 1
 
 # Color output
 RED='\033[0;31m'
@@ -169,19 +171,78 @@ done < <(rg_workspace -n "^[[:space:]]*use tokio::sync::" crates --type rust 2> 
 
 echo "Checking adapter crates use get_runtime().spawn()..."
 
+# A `tests.rs` file is test code when its parent module declares it under `cfg(test)`
+is_split_test_module() {
+  local file="$1"
+  [[ "$file" == */tests.rs ]] || return 1
+  local dir="${file%/tests.rs}"
+  local parent modules entry gated=false found=false
+
+  if [[ "$dir" == */src ]]; then
+    parent="$dir/lib.rs"
+  elif [[ -f "$dir.rs" ]]; then
+    parent="$dir.rs"
+  else
+    parent="$dir/mod.rs"
+  fi
+  [[ -f "$parent" ]] || return 1
+
+  # Keep each top-level module's cfg attributes with its possible source paths,
+  # a conditional path override leaves the default path reachable.
+  modules=$(awk -v sibling="${file#"${parent%/*}/"}" '
+    /^[[:space:]]*(\/\/.*)?$/ { next }
+    /^#\[/ || attribute != "" {
+      sub(/^[[:space:]]+/, "")
+      sub(/[[:space:]]+\/\/.*/, "")
+      attribute = attribute $0
+      if ($0 !~ /\][[:space:]]*$/) next
+      if (attribute ~ /^#\[cfg\(/) gates = gates attribute "\n"
+      if (attribute ~ /^#\[path[[:space:]]*=/) redirected = 1
+      if (attribute ~ /^#\[cfg_attr\(test,/) attribute = ""
+      while (match(attribute, /[\[(, ]path[[:space:]]*=[[:space:]]*r?#*"[^"]+"/)) {
+        path = substr(attribute, RSTART, RLENGTH - 1)
+        sub(/^[^"]*"/, "", path)
+        paths = paths path "\n"
+        attribute = substr(attribute, RSTART + RLENGTH)
+      }
+      attribute = ""
+      next
+    }
+    /^(pub(\([^)]*\))? )?mod [[:alnum:]_]+;/ {
+      if (!redirected && /mod tests;/) paths = paths sibling "\n"
+      if (paths != "") print gates paths
+    }
+    { gates = paths = ""; redirected = 0 }
+  ' "$parent") || return 1
+
+  while IFS= read -r entry; do
+    if [[ -z "$entry" ]]; then
+      gated=false
+    elif [[ "$entry" == "#[cfg("* ]]; then
+      is_in_test_module - 1 <<< "$entry" && gated=true
+    elif [[ "${parent%/*}/$entry" -ef "$file" ]]; then
+      [[ "$gated" == true ]] || return 1
+      found=true
+    fi
+  done <<< "$modules"
+  [[ "$found" == true ]]
+}
+
 # Find tokio::spawn in adapter source files (excluding tests)
 while IFS=: read -r file line_num line_content; do
   [[ -z "$file" ]] && continue
 
-  # Skip test files and directories
+  # Skip test directories and split test modules
+  file="${file//\\//}"
   [[ "$file" =~ /tests/ ]] && continue
+  is_split_test_module "$file" && continue
 
   # Skip if marked as allowed
   [[ "$line_content" =~ $ALLOW_MARKER ]] && continue
 
   # Skip if line is inside a test module (after #[cfg(test)])
   # Find the line number where #[cfg(test)] appears
-  test_module_line=$(rg -n "^#\[cfg\(test\)\]" "$file" 2> /dev/null | head -1 | cut -d: -f1)
+  test_module_line=$(rg -m 1 -n "^#\[cfg\(test\)\]" "$file" 2> /dev/null | cut -d: -f1 || true)
   if [[ -n "$test_module_line" ]] && [[ "$line_num" -gt "$test_module_line" ]]; then
     continue
   fi

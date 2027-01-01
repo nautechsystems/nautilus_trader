@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -17,7 +17,7 @@
 //!
 //! This module provides WebSocket clients for real-time market data streams:
 //!
-//! - [`spot_v2`]: Kraken Spot WebSocket v2 API
+//! - [`spot_v2`]: Kraken Spot WebSocket v2 API, and the Unified WebSocket for Futures market data
 //! - [`futures`]: Kraken Futures WebSocket v1 API
 
 pub mod dispatch;

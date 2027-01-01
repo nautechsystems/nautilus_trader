@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -478,26 +478,21 @@ impl Order for LimitOrder {
     }
 
     fn apply(&mut self, event: OrderEventAny) -> Result<(), OrderError> {
-        let updates_slippage = matches!(
-            event,
-            OrderEventAny::Filled(_) | OrderEventAny::FillVoided(_),
-        );
-
         self.core.apply(event.clone())?;
 
-        if let OrderEventAny::Updated(ref event) = event {
-            self.update(event);
-        }
-
-        if updates_slippage {
-            if self.tags.as_ref().is_some_and(|tags| {
-                tags.iter()
-                    .any(|tag| tag.as_str() == RECONCILIATION_PRICE_UNKNOWN_TAG)
-            }) {
-                self.core.slippage = None;
-            } else {
-                self.core.set_slippage(self.price);
+        match &event {
+            OrderEventAny::Updated(event) => self.update(event),
+            OrderEventAny::Filled(_) | OrderEventAny::FillVoided(_) => {
+                if self.tags.as_ref().is_some_and(|tags| {
+                    tags.iter()
+                        .any(|tag| tag.as_str() == RECONCILIATION_PRICE_UNKNOWN_TAG)
+                }) {
+                    self.core.slippage = None;
+                } else {
+                    self.core.set_slippage(self.price);
+                }
             }
+            _ => {}
         }
 
         Ok(())

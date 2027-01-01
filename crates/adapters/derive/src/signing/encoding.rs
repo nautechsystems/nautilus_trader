@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -18,6 +18,7 @@
 use std::time::UNIX_EPOCH;
 
 use alloy_primitives::{Address, B256, I256, U256};
+use nautilus_core::time::wall_clock_now;
 use rust_decimal::Decimal;
 use thiserror::Error;
 
@@ -52,7 +53,7 @@ pub enum HexConstError {
 ///
 /// Returns an error if the system clock is before the UNIX epoch.
 pub fn utc_now_ms() -> Result<u64, std::time::SystemTimeError> {
-    nautilus_core::time::wall_clock_now()
+    wall_clock_now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
 }

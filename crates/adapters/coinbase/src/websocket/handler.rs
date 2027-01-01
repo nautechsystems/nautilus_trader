@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -3094,6 +3094,106 @@ pub(crate) mod tests {
 
         // account_id is intentionally left unset; events should be dropped
         assert!(handler.handle_text(&json).is_none());
+        assert!(handler.buffer.is_empty());
+    }
+
+    #[rstest]
+    fn test_handle_user_event_ignores_unrecognized_trigger_status() {
+        let mut message: serde_json::Value =
+            serde_json::from_str(&load_test_fixture("ws_user.json")).unwrap();
+        let orders = message["events"][0]["orders"].as_array_mut().unwrap();
+        let mut unrecognized = orders[0].clone();
+        unrecognized["order_id"] = "unrecognized".into();
+        unrecognized["trigger_status"] = "NEW_VALUE".into();
+        orders.insert(0, unrecognized);
+        let mut handler = test_handler();
+        handler.set_account_id(AccountId::new("COINBASE-001"));
+        handler
+            .instruments
+            .insert(btc_usd_instrument().id(), btc_usd_instrument());
+
+        let first = handler.handle_text(&message.to_string());
+
+        let mut reports: Vec<_> = first
+            .into_iter()
+            .chain(handler.buffer.drain(..).rev())
+            .map(|msg| match msg {
+                NautilusWsMessage::UserOrder(carrier) => carrier.report,
+                other => panic!("expected UserOrder, was {other:?}"),
+            })
+            .collect();
+
+        assert_eq!(reports.len(), 2);
+        assert_eq!(reports[0].venue_order_id.as_str(), "unrecognized");
+        reports[0].venue_order_id = reports[1].venue_order_id;
+        reports[0].report_id = reports[1].report_id;
+        reports[0].ts_init = reports[1].ts_init;
+        assert_eq!(reports[0], reports[1]);
+    }
+
+    #[rstest]
+    fn test_handle_user_event_isolates_invalid_order_ids() {
+        let mut message: serde_json::Value =
+            serde_json::from_str(&load_test_fixture("ws_user.json")).unwrap();
+        let orders = message["events"][0]["orders"].as_array_mut().unwrap();
+        let mut external = orders[0].clone();
+        external["order_id"] = "external".into();
+        external["client_order_id"] = "client-é".into();
+        let mut invalid = orders[0].clone();
+        invalid["order_id"] = "".into();
+        orders.insert(0, external);
+        orders.insert(0, invalid);
+        let mut handler = test_handler();
+        handler.set_account_id(AccountId::new("COINBASE-001"));
+        handler
+            .instruments
+            .insert(btc_usd_instrument().id(), btc_usd_instrument());
+
+        let first = handler.handle_text(&message.to_string());
+
+        let ids: Vec<_> = first
+            .into_iter()
+            .chain(handler.buffer.drain(..).rev())
+            .map(|msg| match msg {
+                NautilusWsMessage::UserOrder(carrier) => (
+                    carrier.report.venue_order_id.to_string(),
+                    carrier.report.client_order_id.map(|id| id.to_string()),
+                ),
+                other => panic!("expected UserOrder, was {other:?}"),
+            })
+            .collect();
+
+        assert_eq!(
+            ids,
+            [
+                ("external".to_string(), None),
+                (
+                    "a1b2c3d4-e5f6-7890-abcd-ef1234567890".to_string(),
+                    Some("11111-000000-000001".to_string()),
+                ),
+            ]
+        );
+    }
+
+    #[rstest]
+    fn test_handle_market_trades_skips_invalid_trade_id() {
+        let mut message: serde_json::Value =
+            serde_json::from_str(&load_test_fixture("ws_market_trades.json")).unwrap();
+        message["events"][0]["trades"][0]["trade_id"] = "".into();
+        let mut handler = test_handler();
+        handler
+            .instruments
+            .insert(btc_usd_instrument().id(), btc_usd_instrument());
+
+        let first = handler.handle_text(&message.to_string());
+
+        let Some(NautilusWsMessage::Trade(trade)) = first else {
+            panic!("expected Trade, was {first:?}");
+        };
+
+        assert_eq!(trade.trade_id.as_str(), "995098701");
+        assert_eq!(trade.price, Price::from("68900.00"));
+        assert_eq!(trade.size, Quantity::from("0.05000000"));
         assert!(handler.buffer.is_empty());
     }
 

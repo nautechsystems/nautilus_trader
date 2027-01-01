@@ -1,5 +1,5 @@
 # -------------------------------------------------------------------------------------------------
-#  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+#  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 #  https://nautechsystems.io
 #
 #  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -521,6 +521,39 @@ def test_venue_config_accepts_enum_strings_and_defaults_book_type() -> None:
     assert config.account_type == AccountType.MARGIN
     assert config.book_type == BookType.L1_MBP
     assert config.oto_trigger_mode == OtoTriggerMode.FULL
+    assert config.futures_settlement_option_ids == set()
+
+
+def test_venue_config_futures_settlement_option_ids() -> None:
+    """
+    Test the venue retains each option ID selected for futures settlement.
+    """
+    option_ids = {InstrumentId.from_str("CALL.SIM"), InstrumentId.from_str("PUT.SIM")}
+
+    config = BacktestVenueConfig(
+        name="SIM",
+        oms_type=OmsType.NETTING,
+        account_type=AccountType.MARGIN,
+        book_type=BookType.L1_MBP,
+        starting_balances=["100000 USD"],
+        futures_settlement_option_ids=option_ids,
+    )
+
+    assert config.futures_settlement_option_ids == option_ids
+
+
+def test_venue_config_rejects_settlement_option_from_a_different_venue() -> None:
+    """
+    Test the option must belong to the configured venue.
+    """
+    with pytest.raises(ValueError, match="futures_settlement_option_ids"):
+        BacktestVenueConfig(
+            name="SIM",
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.MARGIN,
+            starting_balances=["100000 USD"],
+            futures_settlement_option_ids={InstrumentId.from_str("CALL.OTHER")},
+        )
 
 
 def test_venue_config_optional_params() -> None:
@@ -554,7 +587,6 @@ def test_venue_config_optional_params() -> None:
         bar_adaptive_high_low_ordering=True,
         trade_execution=False,
         use_market_order_acks=True,
-        use_futures_settlement_for_exercise=True,
         liquidity_consumption=False,
         allow_cash_borrowing=True,
         queue_position=True,
@@ -585,7 +617,6 @@ def test_venue_config_optional_params() -> None:
     assert config.bar_adaptive_high_low_ordering is True
     assert config.trade_execution is False
     assert config.use_market_order_acks is True
-    assert config.use_futures_settlement_for_exercise is True
     assert config.liquidity_consumption is False
     assert config.allow_cash_borrowing is True
     assert config.queue_position is True

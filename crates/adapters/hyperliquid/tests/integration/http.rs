@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -58,6 +58,7 @@ use nautilus_model::{
     accounts::{Account, MarginAccount},
     data::{Bar, BarType, FundingRateUpdate},
     enums::{OrderSide, OrderStatus, OrderType, PositionSide, TimeInForce},
+    events::account::state::BALANCES_ARE_EQUITY_INFO_KEY,
     identifiers::{AccountId, ClientOrderId, InstrumentId, VenueOrderId},
     instruments::{Instrument, InstrumentAny},
     reports::FillReport,
@@ -2091,23 +2092,9 @@ async fn test_request_account_state_preserves_parsed_margins() {
 // margin used across both dexes.
 async fn set_open_positions_account_state(state: &TestServerState, mode: &str) {
     *state.user_abstraction_response.lock().await = Some(json!(mode));
-    *state.clearinghouse_response.lock().await = Some(json!({
-        "marginSummary": {
-            "accountValue": "210.5",
-            "totalMarginUsed": "180.0",
-            "totalNtlPos": "900.0",
-            "totalRawUsd": "-689.5"
-        },
-        "crossMarginSummary": {
-            "accountValue": "210.5",
-            "totalMarginUsed": "180.0",
-            "totalNtlPos": "900.0",
-            "totalRawUsd": "-689.5"
-        },
-        "crossMaintenanceMarginUsed": "36.0",
-        "withdrawable": "30.5",
-        "assetPositions": []
-    }));
+    *state.clearinghouse_response.lock().await = Some(load_json(
+        "http_clearinghouse_state_unified_open_positions.json",
+    ));
     *state.spot_clearinghouse_response.lock().await = Some(json!({
         "balances": [
             {"coin": "USDC", "token": 0, "total": "512.25", "hold": "420.0", "entryNtl": "0.0"}
@@ -2130,6 +2117,13 @@ async fn test_request_account_state_spot_collateral_account_uses_spot_usdc(#[cas
         .await
         .expect("request_account_state should succeed");
 
+    assert_eq!(
+        account_state
+            .info
+            .as_ref()
+            .and_then(|info| info.get_bool(BALANCES_ARE_EQUITY_INFO_KEY)),
+        (mode == "unifiedAccount").then_some(true),
+    );
     assert_eq!(account_state.balances.len(), 1);
     let usdc = &account_state.balances[0];
     assert_eq!(usdc.currency.code, "USDC");
@@ -2428,6 +2422,7 @@ async fn test_request_account_state_other_modes_keep_perp_summary_usdc(#[case] m
         .await
         .expect("request_account_state should succeed");
 
+    assert_eq!(account_state.info, None);
     assert_eq!(account_state.balances.len(), 1);
     let usdc = &account_state.balances[0];
     assert_eq!(usdc.currency.code, "USDC");

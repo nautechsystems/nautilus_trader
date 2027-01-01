@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -140,7 +140,7 @@ fn is_retryable_status(status: u16) -> bool {
 /// Read retries cover backend unavailability and generic transient failures.
 /// Confirmation timeouts do not authorize replaying a state-changing command.
 #[must_use]
-pub(crate) fn is_retryable_jsonrpc_code(code: i64) -> bool {
+fn is_retryable_jsonrpc_code(code: i64) -> bool {
     matches!(code, -32603 | 9002) || (-32099..=-32000).contains(&code)
 }
 
@@ -159,7 +159,7 @@ pub(crate) fn is_retryable_jsonrpc_code(code: i64) -> bool {
 /// acceptance unresolved. The venue requires querying those orders before
 /// resubmission.
 #[must_use]
-pub(crate) fn is_write_outcome_ambiguous_jsonrpc(code: i64) -> bool {
+fn is_write_outcome_ambiguous_jsonrpc(code: i64) -> bool {
     matches!(code, -32603 | 9000 | 9001)
 }
 
