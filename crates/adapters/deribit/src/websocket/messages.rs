@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -700,6 +700,14 @@ pub struct DeribitOrderResponse {
     pub trades: Vec<DeribitUserTradeMsg>,
 }
 
+// Keeps the trades raw, so that an unreadable trade does not hide the order result
+#[derive(Debug, Deserialize)]
+pub(super) struct DeribitSubmitReply<'a> {
+    pub order: DeribitOrderMsg,
+    #[serde(borrow)]
+    pub trades: Option<&'a RawValue>,
+}
+
 /// Order message structure from Deribit.
 ///
 /// Received from order responses and user.orders subscription.
@@ -856,6 +864,46 @@ pub struct DeribitUserTradeMsg {
         deserialize_with = "deserialize_optional_decimal_token_borrowed"
     )]
     pub profit_loss: Option<Decimal>,
+}
+
+// HTTP history and edit replies decode the same trade with different field requirements
+#[derive(Debug, Deserialize)]
+#[serde(remote = "DeribitUserTradeMsg")]
+pub(super) struct DeribitUserTradeNotification {
+    trade_id: String,
+    order_id: String,
+    instrument_name: Ustr,
+    direction: String,
+    #[serde(deserialize_with = "deserialize_decimal_token_borrowed")]
+    price: Decimal,
+    #[serde(deserialize_with = "deserialize_decimal_token_borrowed")]
+    amount: Decimal,
+    #[serde(deserialize_with = "deserialize_decimal_token_borrowed")]
+    fee: Decimal,
+    fee_currency: String,
+    timestamp: u64,
+    trade_seq: u64,
+    #[serde(default)]
+    liquidity: String,
+    #[serde(default)]
+    order_type: String,
+    #[serde(deserialize_with = "deserialize_decimal_token_or_zero_borrowed")]
+    index_price: Decimal,
+    #[serde(deserialize_with = "deserialize_decimal_token_or_zero_borrowed")]
+    mark_price: Decimal,
+    tick_direction: i8,
+    state: String,
+    label: Option<String>,
+    #[serde(default)]
+    reduce_only: bool,
+    #[serde(default)]
+    post_only: bool,
+    liquidation: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_decimal_token_borrowed"
+    )]
+    profit_loss: Option<Decimal>,
 }
 
 /// Portfolio/margin message from user.portfolio subscription.
@@ -1079,6 +1127,40 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    #[rstest]
+    fn test_user_trade_notification_preserves_exact_trade_fields() {
+        let message = include_str!("../../test_data/ws_user_trades_exact.json");
+        let notification: DeribitSubscriptionNotification<Vec<Box<RawValue>>> =
+            serde_json::from_str(message).unwrap();
+
+        for row in notification.params.data {
+            let expected: DeribitUserTradeMsg = serde_json::from_str(row.get()).unwrap();
+            let trade = DeribitUserTradeNotification::deserialize(row.as_ref()).unwrap();
+
+            assert_eq!(trade.trade_id, expected.trade_id);
+            assert_eq!(trade.order_id, expected.order_id);
+            assert_eq!(trade.instrument_name, expected.instrument_name);
+            assert_eq!(trade.direction, expected.direction);
+            assert_eq!(trade.price, expected.price);
+            assert_eq!(trade.amount, expected.amount);
+            assert_eq!(trade.fee, expected.fee);
+            assert_eq!(trade.fee_currency, expected.fee_currency);
+            assert_eq!(trade.timestamp, expected.timestamp);
+            assert_eq!(trade.trade_seq, expected.trade_seq);
+            assert_eq!(trade.liquidity, expected.liquidity);
+            assert_eq!(trade.order_type, expected.order_type);
+            assert_eq!(trade.index_price, expected.index_price);
+            assert_eq!(trade.mark_price, expected.mark_price);
+            assert_eq!(trade.tick_direction, expected.tick_direction);
+            assert_eq!(trade.state, expected.state);
+            assert_eq!(trade.label, expected.label);
+            assert_eq!(trade.reduce_only, expected.reduce_only);
+            assert_eq!(trade.post_only, expected.post_only);
+            assert_eq!(trade.liquidation, expected.liquidation);
+            assert_eq!(trade.profit_loss, expected.profit_loss);
+        }
+    }
 
     #[rstest]
     #[case(f64::NAN)]

@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -66,7 +66,7 @@ pub fn parse_decimal(value: &str) -> anyhow::Result<Decimal> {
         .map_err(|e| anyhow::anyhow!("Failed to parse decimal '{value}': {e}"))
 }
 
-fn parse_rfc3339_timestamp(value: &str, field: &str) -> anyhow::Result<UnixNanos> {
+pub(crate) fn parse_rfc3339_timestamp(value: &str, field: &str) -> anyhow::Result<UnixNanos> {
     value
         .parse::<UnixNanos>()
         .map_err(|e| anyhow::anyhow!("Failed to parse {field}='{value}': {e}"))

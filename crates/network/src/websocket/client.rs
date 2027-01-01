@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -285,9 +285,9 @@ impl WebSocketClientInner {
     /// # Errors
     ///
     /// Returns an error if the exponential backoff configuration is invalid.
+    #[allow(clippy::unused_async_trait_impl, reason = "inherent method")]
     #[expect(
         clippy::unused_async,
-        clippy::unused_async_trait_impl,
         reason = "async signature for consistency with connect-based constructors"
     )]
     pub async fn new_with_writer(
@@ -857,9 +857,9 @@ impl WebSocketClientInner {
     /// Turmoil simulator variant: HTTP `CONNECT` tunneling is not supported
     /// under the simulator so any proxy URL is rejected up front.
     #[cfg(feature = "turmoil")]
+    #[allow(clippy::unused_async_trait_impl, reason = "inherent method")]
     #[expect(
         clippy::unused_async,
-        clippy::unused_async_trait_impl,
         reason = "signature mirrors the production variant; both are awaited in the dispatcher"
     )]
     async fn connect_tungstenite_via_proxy(
@@ -993,9 +993,9 @@ impl WebSocketClientInner {
     /// Turmoil simulator variant: HTTP `CONNECT` tunneling is not modeled under
     /// the simulator so any proxy URL is rejected up front.
     #[cfg(all(feature = "transport-sockudo", feature = "turmoil"))]
+    #[allow(clippy::unused_async_trait_impl, reason = "inherent method")]
     #[expect(
         clippy::unused_async,
-        clippy::unused_async_trait_impl,
         reason = "signature mirrors the production variant; both are awaited in the dispatcher"
     )]
     async fn connect_sockudo_via_proxy(
@@ -3740,9 +3740,9 @@ impl WebSocketClient {
     /// Returns an error if:
     /// - The payload exceeds 125 bytes, the RFC 6455 control-frame limit.
     /// - The writer channel is broken or its control allowance is full.
+    #[allow(clippy::unused_async_trait_impl, reason = "inherent method")]
     #[expect(
         clippy::unused_async,
-        clippy::unused_async_trait_impl,
         reason = "skipping instead of waiting removes the only await; the signature is public API shared with the other send methods"
     )]
     pub async fn send_pong(&self, data: Vec<u8>) -> Result<(), SendError> {
@@ -3768,9 +3768,9 @@ impl WebSocketClient {
     /// Returns an error if:
     /// - The payload exceeds 125 bytes, the RFC 6455 control-frame limit.
     /// - The writer channel is broken or its control allowance is full.
+    #[allow(clippy::unused_async_trait_impl, reason = "inherent method")]
     #[expect(
         clippy::unused_async,
-        clippy::unused_async_trait_impl,
         reason = "the public send API is async even though this method only enqueues"
     )]
     pub async fn send_pong_on_connection(

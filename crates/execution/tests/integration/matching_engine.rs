@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -263,6 +263,17 @@ impl CachingEngine {
     fn process_order(&mut self, order: &mut OrderAny, account_id: AccountId) {
         cache_order(&self.cache, order);
         self.engine.process_order(order, account_id);
+    }
+
+    fn process_order_with_causation(
+        &mut self,
+        order: &mut OrderAny,
+        account_id: AccountId,
+        causation_id: Option<UUID4>,
+    ) {
+        cache_order(&self.cache, order);
+        self.engine
+            .process_order_with_causation(order, account_id, causation_id);
     }
 }
 
@@ -857,6 +868,7 @@ fn test_process_modify_rejects_invalid_price(
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
     engine.process_modify(&modify, account_id);
 
@@ -1084,6 +1096,7 @@ fn test_process_modify_rejects_when_market_not_open_and_applies_after_reopen(
             UnixNanos::default(),
             None,
             None, // correlation_id
+            None, // causation_id
         )
     };
 
@@ -2749,6 +2762,7 @@ fn test_last_price_stop_style_order_waits_for_trade(
         UnixNanos::from(5),
         None,
         None,
+        None,
     );
     engine.process_modify(&modify, account_id);
 
@@ -3961,6 +3975,7 @@ fn test_process_cancel_command_valid(
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
 
     engine_l2
@@ -4008,6 +4023,7 @@ fn test_process_cancel_command_order_not_found(
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
 
     // Process cancel command for order which doesn't exists
@@ -4098,6 +4114,7 @@ fn test_process_cancel_pending_oto_child(
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
     engine.process_cancel(&cancel, child.account_id().unwrap());
 
@@ -4158,6 +4175,7 @@ fn test_process_cancel_rejects_order_awaiting_venue_receipt(instrument_eth_usdt:
         UUID4::new(),
         UnixNanos::default(),
         None, // correlation_id
+        None, // causation_id
     )));
 
     let cancel = CancelOrder::new(
@@ -4171,6 +4189,7 @@ fn test_process_cancel_rejects_order_awaiting_venue_receipt(instrument_eth_usdt:
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
     engine.process_cancel(&cancel, order.account_id().unwrap());
 
@@ -4245,6 +4264,7 @@ fn test_process_cancel_partially_filled_market_order(
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
     engine.process_cancel(&cancel, order.account_id().unwrap());
 
@@ -4349,6 +4369,7 @@ fn test_process_cancel_all_command(instrument_eth_usdt: InstrumentAny) {
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
     engine_l2.process_cancel_all(&cancel_all_command, account_id);
 
@@ -4449,6 +4470,7 @@ fn test_process_batch_cancel_command(
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
     let cancel_2 = CancelOrder::new(
         TraderId::test_default(),
@@ -4461,6 +4483,7 @@ fn test_process_batch_cancel_command(
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
     let batch_cancel_command = BatchCancelOrders::new(
         TraderId::test_default(),
@@ -4472,6 +4495,7 @@ fn test_process_batch_cancel_command(
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
 
     engine_l2.process_batch_cancel(&batch_cancel_command, account_id);
@@ -4571,6 +4595,7 @@ fn test_process_cancel_skips_already_canceled_order(
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
     assert!(
         engine_l2.order_exists(client_order_id),
@@ -4742,6 +4767,7 @@ fn test_process_cancel_all_skips_orders_closed_by_contingent_cascade(
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
     engine_l2.process_cancel_all(&cancel_all_command, account_id);
 
@@ -4871,6 +4897,7 @@ fn test_process_modify_order_rejected_not_found(
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
     engine_l2.process_modify(&modify_order_command, account_id);
 
@@ -4950,6 +4977,7 @@ fn test_rejected_post_only_modify_preserves_fifo_priority(
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
     engine_l2.process_modify(&modify_command, account_id);
 
@@ -5061,6 +5089,7 @@ fn test_rejected_post_only_modify_preserves_queue_position(
         UnixNanos::from(3_u64),
         None,
         None, // correlation_id
+        None, // causation_id
     );
     engine.process_modify(&modify_command, account_id);
     let after_modify = get_order_event_handler_messages(&handler);
@@ -5167,6 +5196,7 @@ fn test_rejected_stop_market_modify_preserves_fifo_priority(
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
     engine_l2.process_modify(&modify_command, account_id);
 
@@ -5246,6 +5276,7 @@ fn test_update_limit_order_post_only_matched(
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
     engine_l2.process_modify(&modify_order_command, account_id);
 
@@ -5330,6 +5361,7 @@ fn test_update_limit_order_valid(instrument_eth_usdt: InstrumentAny, account_id:
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
     engine_l2.process_modify(&modify_order_command, account_id);
 
@@ -5415,6 +5447,7 @@ fn test_update_stop_market_order_valid(
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
     engine_l2.process_modify(&modify_order_command, account_id);
 
@@ -5475,6 +5508,7 @@ fn test_update_stop_limit_order_valid_update_not_triggered(
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
     engine_l2.process_modify(&modify_order_command, account_id);
 
@@ -5586,6 +5620,7 @@ fn test_update_market_if_touched_order_valid(
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
     engine_l2.process_modify(&modify_order_command, account_id);
 
@@ -5728,6 +5763,7 @@ fn test_update_limit_if_touched_order_valid(
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
     engine_l2.process_modify(&modify_order_command, account_id);
 
@@ -6132,6 +6168,7 @@ fn test_modify_trailing_stop_validates_trigger_with_stop_semantics(
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
     engine_l2.process_modify(&modify_command, account_id);
 
@@ -6260,6 +6297,7 @@ fn test_ouo_resize_of_activated_trailing_stop_sibling(
                 UnixNanos::default(),
                 None,
                 None, // correlation_id
+                None, // causation_id
             );
             engine_l2.process_modify(&modify_command, account_id);
         }
@@ -6961,6 +6999,7 @@ fn test_ouo_quote_stop_resize_uses_base_quantity(
             UnixNanos::default(),
             None,
             None,
+            None,
         );
         engine.process_modify(&command, account_id);
     } else {
@@ -7139,6 +7178,7 @@ fn test_ouo_quote_stop_modify_preserves_quantity_units(
         None,
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     );
@@ -7423,6 +7463,7 @@ fn test_updating_of_contingent_orders(
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
     let pending = Rc::new(RefCell::new(Vec::new()));
     if deferred {
@@ -9627,6 +9668,7 @@ fn test_modify_partially_filled_order_quantity_below_filled_rejected(
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
     engine_l2.process_modify(&modify_order_command, account_id);
 
@@ -9915,6 +9957,7 @@ fn test_ouo_child_cancelled_after_parent_modify(
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
     let pending = Rc::new(RefCell::new(Vec::new()));
     if deferred {
@@ -10533,6 +10576,7 @@ fn test_modify_limit_order_price_persists_to_core(
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
 
     engine_l2.process_modify(&modify_command, account_id);
@@ -10606,6 +10650,7 @@ fn test_rejected_modify_does_not_change_book_priority(
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
 
     engine_l2.process_modify(&modify_command, account_id);
@@ -15252,6 +15297,7 @@ fn test_l1_queue_position_marketable_modify_fills_immediately(
         UnixNanos::from(1_u64),
         None,
         None, // correlation_id
+        None, // causation_id
     );
     engine.process_modify(&modify_command, account_id);
 
@@ -15574,6 +15620,7 @@ fn modify_price_as_strategy(
         UnixNanos::from(1_u64),
         None,
         None, // correlation_id
+        None, // causation_id
     );
     engine.process_modify(&modify_command, account_id);
 }
@@ -16549,15 +16596,78 @@ fn test_triggered_stop_limit_removed_from_core_after_fill(
     engine.process_trade_tick(&trade);
 
     let saved_messages = get_order_event_handler_messages(&order_event_handler);
-    assert!(
-        saved_messages
-            .iter()
-            .any(|event| matches!(event, OrderEventAny::Filled(_))),
-        "Stop limit order should have triggered and filled",
+
+    let fill = saved_messages
+        .iter()
+        .find_map(|event| match event {
+            OrderEventAny::Filled(fill) => Some(fill),
+            _ => None,
+        })
+        .expect("Stop limit order should have triggered and filled");
+
+    assert_eq!(
+        fill.causation_id, None,
+        "Market-data-triggered stop limit fill must remain uncorrelated",
     );
     assert!(
         !engine.order_exists(client_order_id),
         "Filled stop limit order should be removed from matching core",
+    );
+}
+
+#[rstest]
+fn test_process_stop_limit_immediate_trigger_and_fill_preserves_command_causation(
+    instrument_eth_usdt: InstrumentAny,
+    order_event_handler: TypedIntoMessageSavingHandler<OrderEventAny>,
+    account_id: AccountId,
+) {
+    let config = OrderMatchingEngineConfig {
+        reject_stop_orders: false,
+        ..Default::default()
+    };
+
+    let mut engine =
+        get_order_matching_engine_l2(instrument_eth_usdt.clone(), None, None, None, Some(config));
+
+    let ask = OrderBookDeltaTestBuilder::new(instrument_eth_usdt.id())
+        .book_action(BookAction::Add)
+        .book_order(BookOrder::new(
+            OrderSide::Sell,
+            Price::from("1500.00"),
+            Quantity::from("1.000"),
+            1,
+        ))
+        .build();
+    engine.process_order_book_delta(&ask).unwrap();
+
+    let client_order_id = ClientOrderId::from("O-19700101-000000-001-001-IMMEDIATE-SL");
+    let submit_command_id = UUID4::new();
+    let mut stop_limit = OrderTestBuilder::new(OrderType::StopLimit)
+        .instrument_id(instrument_eth_usdt.id())
+        .side(OrderSide::Buy)
+        .trigger_price(Price::from("1500.00"))
+        .price(Price::from("1505.00"))
+        .quantity(Quantity::from("1.000"))
+        .client_order_id(client_order_id)
+        .submit(true)
+        .build();
+
+    engine.process_order_with_causation(&mut stop_limit, account_id, Some(submit_command_id));
+
+    let saved_messages = get_order_event_handler_messages(&order_event_handler);
+
+    let fill = saved_messages
+        .iter()
+        .find_map(|event| match event {
+            OrderEventAny::Filled(fill) => Some(fill),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("Expected immediate stop-limit fill, was {saved_messages:?}"));
+
+    assert_eq!(
+        fill.causation_id,
+        Some(submit_command_id),
+        "Immediately crossed command-driven stop-limit fill must preserve submit command causation",
     );
 }
 
@@ -17254,6 +17364,7 @@ fn test_modify_then_iterate_fills_at_new_limit_price(
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
     let pending = Rc::new(RefCell::new(Vec::new()));
     if deferred {
@@ -22442,6 +22553,7 @@ fn test_triggered_taker_stop_limit_modified_below_trigger_fills_at_book_not_trig
         UnixNanos::from(5),
         None,
         None,
+        None,
     );
     engine_l2.process_modify(&modify, account_id);
     clear_order_event_handler_messages(&order_event_handler);
@@ -22529,6 +22641,7 @@ fn test_triggered_passive_stop_limit_modified_into_market_fills_as_taker(
         None,
         UUID4::new(),
         UnixNanos::from(5),
+        None,
         None,
         None,
     );
@@ -22947,6 +23060,7 @@ fn test_deferred_marketable_modify_partial_fills(
         UnixNanos::from(1),
         None,
         None,
+        None,
     );
     engine.process_modify(&command, account_id);
     assert_eq!(pending.borrow().len(), 2);
@@ -23077,6 +23191,7 @@ fn test_deferred_stop_limit_modify_preserves_prices_when_triggered(
             Some(Price::from("103.00")),
             UUID4::new(),
             UnixNanos::from(2),
+            None,
             None,
             None,
         ),
@@ -24174,6 +24289,7 @@ fn test_deferred_market_to_limit_remainder_keeps_fill_price(
             None,
             UUID4::new(),
             UnixNanos::from(1),
+            None,
             None,
             None,
         );
@@ -27115,6 +27231,7 @@ fn modify_order(
         UnixNanos::default(),
         None,
         None,
+        None,
     )
 }
 
@@ -27132,6 +27249,7 @@ fn cancel_bracket_order(instrument: &InstrumentAny, client_order_id: &str) -> Ca
         Some(VenueOrderId::from("V1")),
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     )
@@ -29593,6 +29711,7 @@ fn test_cancel_all_by_entry_side_keeps_exits_of_partially_filled_oto_entry(
         UnixNanos::default(),
         None,
         None,
+        None,
     );
 
     // Cancel-all selects orders by the account their submit recorded
@@ -29830,6 +29949,7 @@ fn test_deferred_exit_fill_and_close_before_entry_cancel_counts_exit_fill(
         UnixNanos::default(),
         None,
         None,
+        None,
     );
 
     run_with_dispatch(&mut engine, true, |engine| {
@@ -30014,6 +30134,7 @@ fn test_deferred_exit_cancel_then_entry_modify_leaves_exits_canceled(
         None,
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     );
@@ -31380,6 +31501,7 @@ fn test_mark_price_stop_uses_mark_and_fills_from_book(
             Some(Price::from(amended_trigger)),
             UUID4::new(),
             4.into(),
+            None,
             None,
             None,
         );

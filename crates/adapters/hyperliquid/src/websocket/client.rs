@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -24,7 +24,7 @@ use std::{
 
 use ahash::{AHashMap, AHashSet};
 use anyhow::Context;
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use dashmap::DashMap;
 #[cfg(test)]
 use nautilus_common::live::get_runtime;
@@ -55,10 +55,10 @@ use nautilus_model::{
 use nautilus_network::{
     ConnectionUrl, SocketStateSink,
     http::create_standard_nautilus_headers,
-    mode::ConnectionMode,
+    mode::{ConnectionMode, ReconnectRequestOutcome},
     websocket::{
         AuthTracker, EpochMessageHandler, SubscriptionState, TransportBackend, WebSocketClient,
-        WebSocketConfig, channel_epoch_message_handler,
+        WebSocketConfig, WebSocketReconnectHandle, channel_epoch_message_handler,
     },
 };
 use parking_lot::Mutex;
@@ -77,7 +77,7 @@ use crate::{
             extract_error_message, extract_inner_error, extract_inner_errors,
             normalize_or_validate_wire_price, order_to_hyperliquid_request_with_optional_decimals,
             parse_outcome_symbol, time_in_force_to_hyperliquid_tif, validate_derived_price,
-            validate_order_time_in_force,
+            validate_order_instructions, validate_order_type_instructions,
         },
     },
     config::HyperliquidBookFeed,
@@ -152,6 +152,7 @@ pub struct HyperliquidWebSocketClient {
     url: ConnectionUrl,
     connection_mode: Arc<ArcSwap<AtomicU8>>,
     connection_epoch: Arc<ArcSwap<AtomicU64>>,
+    reconnect_handle: Arc<ArcSwapOption<WebSocketReconnectHandle>>,
     signal: Arc<AtomicBool>,
     cmd_tx: Arc<tokio::sync::RwLock<tokio::sync::mpsc::UnboundedSender<HandlerCommand>>>,
     out_rx: Option<tokio::sync::mpsc::UnboundedReceiver<(NautilusWsMessage, Option<u64>)>>,
@@ -191,6 +192,7 @@ impl Clone for HyperliquidWebSocketClient {
             url: self.url.clone(),
             connection_mode: Arc::clone(&self.connection_mode),
             connection_epoch: Arc::clone(&self.connection_epoch),
+            reconnect_handle: Arc::clone(&self.reconnect_handle),
             signal: Arc::clone(&self.signal),
             cmd_tx: Arc::clone(&self.cmd_tx),
             out_rx: None,
@@ -271,6 +273,7 @@ impl HyperliquidWebSocketClient {
             url: url.into(),
             connection_mode,
             connection_epoch: Arc::new(ArcSwap::from_pointee(AtomicU64::new(0))),
+            reconnect_handle: Arc::new(ArcSwapOption::empty()),
             signal: Arc::new(AtomicBool::new(false)),
             auth_tracker: AuthTracker::new(),
             subscriptions: SubscriptionState::new(':'),
@@ -370,8 +373,10 @@ impl HyperliquidWebSocketClient {
             }
         };
 
+        let reconnect_handle = client.reconnect_handle();
+
         if let Some(control) = &self.socket_control {
-            let handle = client.reconnect_handle();
+            let handle = reconnect_handle.clone();
             control.register(move || handle.request_reconnect());
         }
 
@@ -599,7 +604,7 @@ impl HyperliquidWebSocketClient {
             anyhow::bail!("Failed to start Hyperliquid WebSocket handler task: {e}");
         }
 
-        self.wait_for_initialization(initialized_rx, connection_mode)
+        self.wait_for_initialization(initialized_rx, connection_mode, reconnect_handle)
             .await?;
 
         self.connection_epoch.store(connection_epoch);
@@ -747,6 +752,7 @@ impl HyperliquidWebSocketClient {
         &mut self,
         initialized: tokio::sync::oneshot::Receiver<()>,
         connection_mode: Arc<AtomicU8>,
+        reconnect_handle: WebSocketReconnectHandle,
     ) -> anyhow::Result<()> {
         let setup_guard = TaskGroupGuard::new(&[], || {
             self.task_handle.abort();
@@ -761,6 +767,8 @@ impl HyperliquidWebSocketClient {
             });
 
         if result.is_ok() {
+            self.reconnect_handle
+                .store(Some(Arc::new(reconnect_handle)));
             self.connection_mode.store(connection_mode);
             setup_guard.disarm();
             return Ok(());
@@ -809,6 +817,8 @@ impl HyperliquidWebSocketClient {
         if let Some(control) = &self.socket_control {
             control.deregister();
         }
+        self.reconnect_handle.store(None);
+        self.reconnect_handle = Arc::new(ArcSwapOption::empty());
         self.connection_mode
             .store(Arc::new(AtomicU8::new(ConnectionMode::Closed as u8)));
         self.clear_shutdown_signal();
@@ -827,6 +837,7 @@ impl HyperliquidWebSocketClient {
         if let Some(control) = &self.socket_control {
             control.deregister();
         }
+        self.reconnect_handle.store(None);
         self.signal.store(true, Ordering::Relaxed);
 
         if let Err(e) = self.cmd_tx.read().await.send(HandlerCommand::Disconnect) {
@@ -871,7 +882,10 @@ impl HyperliquidWebSocketClient {
     /// connection is not active (already reconnecting, disconnecting, or
     /// closed), leaving any in-flight transition untouched.
     pub fn request_reconnect(&self) -> bool {
-        ConnectionMode::request_reconnect(&self.connection_mode.load())
+        self.reconnect_handle
+            .load()
+            .as_deref()
+            .is_some_and(|handle| handle.request_reconnect() == ReconnectRequestOutcome::Accepted)
     }
 
     /// Send a typed exchange action through the Hyperliquid WebSocket post API.
@@ -952,11 +966,11 @@ impl HyperliquidWebSocketClient {
     /// order), or `None` when the venue deferred the order without an oid (for
     /// example a `waitingForFill` trigger child): the order stays `SUBMITTED`
     /// until the user-events stream delivers the first `OrderAccepted`.
-    /// An order whose time in force the venue cannot represent fails before posting.
     ///
     /// # Errors
     ///
-    /// Returns an error if the order is invalid, the request fails, or the venue rejects the order.
+    /// Returns an error if the order fails validation before posting, including an unsupported time in
+    /// force or post-only instruction. Request failures and venue rejections also return errors.
     #[allow(
         clippy::too_many_arguments,
         reason = "matches the Python and HTTP order submit surface"
@@ -1097,13 +1111,13 @@ impl HyperliquidWebSocketClient {
     /// order. Deferred trigger children of a `normalTpsl` bracket are absent
     /// from the result; they stay `SUBMITTED` until the user-events stream
     /// delivers an `OrderAccepted` with the real oid.
-    /// An order whose time in force the venue cannot represent prevents posting the batch.
     ///
     /// # Errors
     ///
-    /// Returns an error if any quantity is quote-denominated: this raw path has no cached market
-    /// data for a quote-to-base conversion, so such orders must be submitted through the execution
-    /// client instead.
+    /// Returns an error if any order cannot be validated or converted before posting, including
+    /// orders with a display quantity, a post-only trigger limit, or a quote-denominated quantity.
+    /// Only the execution client has the market data for quote-to-base conversion.
+    /// Request failures and venue rejections also return errors.
     pub async fn submit_orders(
         &self,
         signer: &HyperliquidHttpClient,
@@ -1121,12 +1135,8 @@ impl HyperliquidWebSocketClient {
                 )));
             }
 
-            validate_order_time_in_force(
-                order.order_type(),
-                order.time_in_force(),
-                order.is_post_only(),
-            )
-            .map_err(|e| HyperliquidError::bad_request(e.to_string()))?;
+            validate_order_instructions(order)
+                .map_err(|e| HyperliquidError::bad_request(e.to_string()))?;
             let instrument_id = order.instrument_id();
             let symbol = instrument_id.symbol.inner();
             let asset = signer.get_asset_index_for_symbol(symbol).ok_or_else(|| {
@@ -1466,7 +1476,9 @@ impl HyperliquidWebSocketClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if the venue cannot represent the replacement's time in force.
+    /// Returns an error if the modify target or replacement order fails validation before posting,
+    /// including an unsupported time in force or post-only instruction. Request failures and venue
+    /// rejections also return errors.
     #[allow(
         clippy::too_many_arguments,
         reason = "matches the Python and HTTP order modify surface"
@@ -3113,7 +3125,7 @@ fn hyperliquid_order_kind(
     normalize_prices_enabled: bool,
     price_precision: Option<u8>,
 ) -> HyperliquidResult<HyperliquidExchangeOrderKind> {
-    validate_order_time_in_force(order_type, time_in_force, post_only)
+    validate_order_type_instructions(order_type, time_in_force, post_only)
         .map_err(|e| HyperliquidError::bad_request(e.to_string()))?;
 
     match order_type {
@@ -3479,6 +3491,36 @@ pub(crate) mod tests {
         assert_eq!(report.trigger_price, expected);
     }
 
+    async fn test_reconnect_handle() -> WebSocketReconnectHandle {
+        get_runtime()
+            .spawn(async {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let accept = tokio::spawn(async move {
+                    let (socket, _) = listener.accept().await.unwrap();
+                    let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+                    let _ = ws.next().await;
+                });
+                let (handler, _rx) = channel_epoch_message_handler();
+                let config = WebSocketConfig::builder()
+                    .url(format!("ws://{addr}"))
+                    .build()
+                    .unwrap();
+                let transport = WebSocketClient::epoch_builder()
+                    .config(config)
+                    .epoch_handler(handler)
+                    .connect()
+                    .await
+                    .unwrap();
+                let handle = transport.reconnect_handle();
+                transport.disconnect().await;
+                accept.await.unwrap();
+                handle
+            })
+            .await
+            .unwrap()
+    }
+
     #[tokio::test]
     async fn initialization_waits_for_acknowledgement() {
         let mut ws_client = HyperliquidWebSocketClient::new(
@@ -3490,20 +3532,26 @@ pub(crate) mod tests {
         );
         let observer = ws_client.clone();
         let mode = Arc::new(AtomicU8::new(ConnectionMode::Active as u8));
+        let reconnect_handle = test_reconnect_handle().await;
         let (initialized_tx, initialized_rx) = tokio::sync::oneshot::channel();
-        let mut initialization =
-            Box::pin(ws_client.wait_for_initialization(initialized_rx, Arc::clone(&mode)));
+        let mut initialization = Box::pin(ws_client.wait_for_initialization(
+            initialized_rx,
+            Arc::clone(&mode),
+            reconnect_handle,
+        ));
 
         let polled =
             std::future::poll_fn(|cx| std::task::Poll::Ready(initialization.as_mut().poll(cx)))
                 .await;
         assert!(polled.is_pending());
         assert!(!observer.is_active());
+        assert!(observer.reconnect_handle.load().is_none());
 
         initialized_tx.send(()).unwrap();
         initialization.await.unwrap();
 
         assert!(observer.is_active());
+        assert!(observer.reconnect_handle.load().is_some());
         assert!(Arc::ptr_eq(&observer.connection_mode.load_full(), &mode));
     }
 
@@ -3518,6 +3566,8 @@ pub(crate) mod tests {
     #[case::timeout(true)]
     #[tokio::test(start_paused = true)]
     async fn initialization_failure_releases_runtime(#[case] timeout: bool) {
+        let reconnect_handle = test_reconnect_handle().await;
+
         let mut ws_client = HyperliquidWebSocketClient::new(
             None,
             HyperliquidEnvironment::Testnet,
@@ -3541,7 +3591,7 @@ pub(crate) mod tests {
         let started = tokio::time::Instant::now();
 
         let error = ws_client
-            .wait_for_initialization(initialized_rx, mode)
+            .wait_for_initialization(initialized_rx, mode, reconnect_handle)
             .await
             .unwrap_err();
         drop(initialized_tx);
@@ -3562,6 +3612,7 @@ pub(crate) mod tests {
             },
         );
         assert!(!ws_client.is_active());
+        assert!(ws_client.reconnect_handle.load().is_none());
         assert!(ws_client.out_rx.is_none());
         assert!(ws_client.task_handle.is_empty());
         assert!(ws_client.connection_permit.lock().is_none());
@@ -3602,9 +3653,10 @@ pub(crate) mod tests {
         started_rx.await.unwrap();
         let observer = ws_client.clone();
         let old_mode = Arc::new(AtomicU8::new(ConnectionMode::Active as u8));
+        let old_handle = test_reconnect_handle().await;
         let (old_tx, old_rx) = tokio::sync::oneshot::channel();
         let mut initialization =
-            Box::pin(ws_client.wait_for_initialization(old_rx, Arc::clone(&old_mode)));
+            Box::pin(ws_client.wait_for_initialization(old_rx, Arc::clone(&old_mode), old_handle));
         let polled =
             std::future::poll_fn(|cx| std::task::Poll::Ready(initialization.as_mut().poll(cx)))
                 .await;
@@ -3617,6 +3669,7 @@ pub(crate) mod tests {
                 .is_err(),
         );
         assert!(ws_client.connection_permit.lock().is_none());
+        assert!(observer.reconnect_handle.load().is_none());
         ws_client.disconnect_locked().await.unwrap();
 
         assert!(ws_client.task_handle.is_empty());
@@ -3626,9 +3679,10 @@ pub(crate) mod tests {
         );
 
         let new_mode = Arc::new(AtomicU8::new(ConnectionMode::Active as u8));
+        let new_handle = test_reconnect_handle().await;
         let (new_tx, new_rx) = tokio::sync::oneshot::channel();
         let mut initialization =
-            Box::pin(ws_client.wait_for_initialization(new_rx, Arc::clone(&new_mode)));
+            Box::pin(ws_client.wait_for_initialization(new_rx, Arc::clone(&new_mode), new_handle));
         let polled =
             std::future::poll_fn(|cx| std::task::Poll::Ready(initialization.as_mut().poll(cx)))
                 .await;
@@ -3636,10 +3690,12 @@ pub(crate) mod tests {
 
         assert_eq!(old_tx.send(()), Err(()));
         assert!(!observer.is_active());
+        assert!(observer.reconnect_handle.load().is_none());
         new_tx.send(()).unwrap();
         initialization.await.unwrap();
 
         assert!(observer.is_active());
+        assert!(observer.reconnect_handle.load().is_some());
         assert!(Arc::ptr_eq(
             &observer.connection_mode.load_full(),
             &new_mode
@@ -3669,6 +3725,10 @@ pub(crate) mod tests {
         ws_client.cache_instrument(instrument.clone());
 
         assert!(!Arc::ptr_eq(&ws_client.cache_tx, &old.cache_tx));
+        assert!(!Arc::ptr_eq(
+            &ws_client.reconnect_handle,
+            &old.reconnect_handle
+        ));
         assert!(ws_client.cache_tx.lock().is_closed());
         assert!(!old.cache_tx.lock().is_closed());
 

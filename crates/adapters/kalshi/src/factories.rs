@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -251,6 +251,7 @@ mod tests {
             private_key: Some("factory-data-private".into()),
             environment: KalshiEnvironment::Demo,
             base_url_http: Some("http://data-host/path".into()),
+            base_url_http_read: None,
             base_url_ws: Some("ws://data-ws/path".into()),
             proxy_url: Some("http://user:data-proxy@localhost:12000".into()),
             http_timeout_secs: 17,
@@ -269,6 +270,7 @@ mod tests {
             private_key: Some(keys::rsa_pkcs8().into()),
             environment: KalshiEnvironment::Demo,
             base_url_http: Some("http://exec-host/path".into()),
+            base_url_http_read: None,
             base_url_ws: Some("ws://exec-ws/path".into()),
             proxy_url: Some("http://user:exec-proxy@localhost:12001".into()),
             http_timeout_secs: 41,

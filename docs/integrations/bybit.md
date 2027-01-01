@@ -509,6 +509,12 @@ All the order types listed below can be used as *either* entries or exits.
 At submission, the adapter denies an unsupported order type locally with an `UNSUPPORTED_ORDER_TYPE` reason.
 It does not send the order to the venue.
 
+The adapter sets `orderFilter=StopOrder` for Spot stop and if-touched orders in both
+[single](https://bybit-exchange.github.io/docs/v5/order/create-order) and
+[batch](https://bybit-exchange.github.io/docs/v5/order/batch-place) requests.
+While these orders wait for the trigger, you can amend the trigger price or cancel the orders
+individually or in a batch.
+
 ### Execution instructions
 
 | Instruction   | Spot | Linear | Inverse | Option | Notes                                                             |
@@ -568,18 +574,23 @@ For venue-wide cancel-all (`strategy_only=False`) without an `order_side` filter
 cached orders only after the venue confirms cancellation. Fills use the execution stream and
 reconciliation.
 
-- After a successful cancel request, the adapter reads the first page of filtered terminal history
-  on Mainnet and Testnet, then reads the first page of ordinary history in every environment.
-  It applies confirmations as each page arrives, then checks unresolved orders individually,
-  including after a history read fails.
-- The cancel request, history reads, and individual checks share one `http_timeout_secs` deadline.
-  The adapter waits `retry_delay_initial_ms` between polling rounds.
-- If an individual check fails, the adapter continues checking the other orders. Unconfirmed orders
-  stay open locally until a later update or reconciliation confirms closure.
+- **Spot requests** cover waiting stops first and active orders second.
+  A stop can trigger or fill between requests. If the first request fails, the adapter still attempts
+  the second while time remains.
+- The **`http_timeout_secs` deadline** applies to all cancel requests, history reads, and individual checks.
+  The first Spot request can use up to half the remaining time.
+- **Confirmation checks** run after successful requests and even after a Spot request fails.
+  The adapter reads the first page of filtered terminal history on Mainnet and Testnet, then the
+  first page of ordinary history in every environment. It applies confirmations as each page arrives,
+  then checks unresolved orders individually, including after a history read fails.
+- **Unconfirmed orders** stay open locally until a later update or reconciliation confirms closure.
+  If an individual check fails, the adapter continues checking the other orders. It waits
+  `retry_delay_initial_ms` between polling rounds.
 
-Direct HTTP cancel-all returns a snapshot of order history after Bybit accepts the request. The
-snapshot may omit recent cancellations. Use order updates or query the order to confirm its status.
-The call can return a history error after Bybit accepts the cancel request.
+Direct HTTP cancel-all returns an order history snapshot after Bybit accepts the cancel requests.
+The call returns an error if either Spot request fails, even if the other succeeds. A history error
+can also occur after Bybit accepts the requests. The snapshot may omit recent cancellations.
+Use order updates or query the order to confirm its status.
 
 With an `order_side` filter, the adapter uses batch cancel for matching orders.
 See [Cancel-all routing](../concepts/execution/index.md#cancel-all-routing) for command routing.
@@ -592,6 +603,12 @@ them. The node accepts an order collection before finalization updates order ide
 thread. If an order collection expires or is canceled, Bybit retains the existing identities
 needed for pending cancel and amend rejections. Startup mass status and direct asynchronous order
 report methods collect and finalize in one call.
+
+Bulk Spot order reports deduplicate waiting stops by venue order ID and include the trigger price
+and `ACCEPTED` status. When Bybit reports a trigger direction of zero, the adapter uses the order
+side and compares the trigger price with the price at order creation to distinguish stops from
+if-touched orders. It cannot infer the direction if either price is missing or zero, or if the
+prices are equal.
 
 HTTP order reports keep a venue `rejectReason` on `cancel_reason`, except `EC_NoError`. When a
 rejected order has an empty `rejectReason`, the reason is `venue omitted rejectReason` rather than

@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -251,40 +251,28 @@ fn scan_ident(source: &str, position: usize) -> Option<Candidate> {
 
 fn scan_number(source: &str, position: usize) -> Option<Candidate> {
     let bytes = source.as_bytes();
-    let mut index = position;
-    let mut saw_digit = false;
+    let mut index = scan_digits(bytes, position);
+    let mut saw_digit = index > position;
 
-    while index < source.len() && bytes[index].is_ascii_digit() {
-        index += 1;
-        saw_digit = true;
-    }
-
-    if index < source.len() && bytes[index] == b'.' {
-        index += 1;
-        while index < source.len() && bytes[index].is_ascii_digit() {
-            index += 1;
-            saw_digit = true;
-        }
+    if bytes.get(index) == Some(&b'.') {
+        let fraction_start = index + 1;
+        index = scan_digits(bytes, fraction_start);
+        saw_digit |= index > fraction_start;
     }
 
     if !saw_digit {
         return None;
     }
 
-    if index < source.len() && matches!(bytes[index], b'e' | b'E') {
-        let exponent_start = index;
-        index += 1;
-        if index < source.len() && matches!(bytes[index], b'+' | b'-') {
-            index += 1;
+    if matches!(bytes.get(index), Some(b'e' | b'E')) {
+        let mut exponent_start = index + 1;
+        if matches!(bytes.get(exponent_start), Some(b'+' | b'-')) {
+            exponent_start += 1;
         }
 
-        let exponent_digits_start = index;
-        while index < source.len() && bytes[index].is_ascii_digit() {
-            index += 1;
-        }
-
-        if exponent_digits_start == index {
-            index = exponent_start;
+        let exponent_end = scan_digits(bytes, exponent_start);
+        if exponent_end > exponent_start {
+            index = exponent_end;
         }
     }
 
@@ -297,23 +285,20 @@ fn scan_number(source: &str, position: usize) -> Option<Candidate> {
     })
 }
 
+fn scan_digits(bytes: &[u8], start: usize) -> usize {
+    bytes[start..]
+        .iter()
+        .position(|byte| !byte.is_ascii_digit())
+        .map_or(bytes.len(), |offset| start + offset)
+}
+
 fn skip_whitespace_and_comments(source: &str, mut position: usize) -> Result<usize> {
     while position < source.len() {
         let remaining = &source[position..];
         if remaining.starts_with("//") {
-            position += 2;
-            while position < source.len() {
-                let ch = source[position..]
-                    .chars()
-                    .next()
-                    .ok_or(ExpressionError::EmptyExpression)?;
-                position += ch.len_utf8();
-
-                if ch == '\n' {
-                    break;
-                }
-            }
-
+            position = remaining
+                .find('\n')
+                .map_or(source.len(), |offset| position + offset + 1);
             continue;
         }
 
@@ -459,6 +444,43 @@ mod tests {
                 TokenKind::Number(0.0012),
                 TokenKind::Eof,
             ]
+        );
+    }
+
+    #[rstest]
+    #[case("1.", vec![TokenKind::Number(1.0), TokenKind::Eof])]
+    #[case(".5", vec![TokenKind::Number(0.5), TokenKind::Eof])]
+    #[case(
+        "1e",
+        vec![
+            TokenKind::Number(1.0),
+            TokenKind::Ident("e".to_string()),
+            TokenKind::Eof,
+        ]
+    )]
+    #[case(
+        "1e+",
+        vec![
+            TokenKind::Number(1.0),
+            TokenKind::Ident("e".to_string()),
+            TokenKind::Plus,
+            TokenKind::Eof,
+        ]
+    )]
+    fn test_tokenize_number_boundaries(#[case] source: &str, #[case] expected: Vec<TokenKind>) {
+        assert_eq!(tokenize_kinds(source, &Bindings::new()), expected);
+    }
+
+    #[rstest]
+    fn test_tokenize_rejects_lone_decimal_point() {
+        let error = tokenize(".", &Bindings::new()).unwrap_err();
+
+        assert_eq!(
+            error,
+            ExpressionError::UnexpectedCharacter {
+                found: '.',
+                position: 0,
+            }
         );
     }
 

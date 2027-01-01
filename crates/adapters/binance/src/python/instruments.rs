@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -19,7 +19,10 @@ use nautilus_model::python::instruments::instrument_any_to_pyobject;
 use pyo3::{prelude::*, types::PyList};
 
 use crate::{
-    common::{enums::BinanceProductType, urls::get_http_base_url_with_us},
+    common::{
+        credential::resolve_data_credentials, enums::BinanceProductType,
+        urls::get_http_base_url_with_us,
+    },
     config::BinanceDataClientConfig,
     futures::http::client::BinanceFuturesHttpClient,
     spot::http::client::BinanceSpotHttpClient,
@@ -46,14 +49,6 @@ pub(super) fn py_load_binance_instruments<'py>(
     let instruments = py
         .detach(|| {
             get_runtime().block_on(async move {
-                let api_key = config
-                    .api_key
-                    .as_ref()
-                    .map(|value| value.expose_secret().to_owned());
-                let api_secret = config
-                    .api_secret
-                    .as_ref()
-                    .map(|value| value.expose_secret().to_owned());
                 let proxy_url = config
                     .proxy_url
                     .as_ref()
@@ -71,15 +66,18 @@ pub(super) fn py_load_binance_instruments<'py>(
                                 .to_string()
                             })
                         });
+
+                        let (api_key, api_secret) = resolve_data_credentials(&config)
+                            .map_err(|e| e.to_string())?;
                         let client = BinanceSpotHttpClient::new_with_json_responses(
                             config.environment,
                             get_atomic_clock_realtime(),
-                            api_key.clone(),
-                            api_secret.clone(),
+                            api_key,
+                            api_secret,
                             base_url_http,
                             Some(config.recv_window_ms),
                             None,
-                            proxy_url.clone(),
+                            proxy_url,
                             config.us,
                         )
                         .map_err(|e| e.to_string())?;
@@ -93,6 +91,8 @@ pub(super) fn py_load_binance_instruments<'py>(
                             .map_err(|e| e.to_string())
                     }
                     BinanceProductType::UsdM | BinanceProductType::CoinM => {
+                        let (api_key, api_secret) = resolve_data_credentials(&config)
+                            .map_err(|e| e.to_string())?;
                         let client = BinanceFuturesHttpClient::new(
                             config.product_type,
                             config.environment,

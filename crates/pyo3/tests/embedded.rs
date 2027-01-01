@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -46,7 +46,10 @@ fn test_embedded_module_shares_host_types_and_selects_adapters() {
         assert!(class.is(py.get_type::<InstrumentId>()));
         assert_eq!(instrument_id, InstrumentId::from("ETHUSDT.BINANCE"));
 
-        for name in [
+        let sys_modules = py.import("sys").unwrap().getattr("modules").unwrap();
+        let module_dict = module.dict();
+
+        let adapters = [
             "aperiodic",
             "architect_ax",
             "betfair",
@@ -69,12 +72,36 @@ fn test_embedded_module_shares_host_types_and_selects_adapters() {
             "polymarket",
             "sandbox",
             "tardis",
-        ] {
+        ];
+
+        for name in adapters {
+            assert!(
+                !module_dict.contains(name).unwrap(),
+                "{name} should not be initialized eagerly"
+            );
+            assert!(
+                !sys_modules
+                    .contains(format!("nautilus_trader._libnautilus.{name}"))
+                    .unwrap(),
+                "{name} should not be in sys.modules eagerly"
+            );
+        }
+
+        for (index, name) in adapters.iter().enumerate() {
             assert_eq!(
-                module.hasattr(name).unwrap(),
+                module.hasattr(*name).unwrap(),
                 cfg!(feature = "adapters"),
                 "{name}"
             );
+
+            if cfg!(feature = "adapters") {
+                for remaining in &adapters[index + 1..] {
+                    assert!(
+                        !module_dict.contains(*remaining).unwrap(),
+                        "loading {name} should not initialize {remaining}"
+                    );
+                }
+            }
         }
     });
 }

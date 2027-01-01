@@ -54,9 +54,10 @@ flowchart TD
 Only canonical handlers queue, and only while the thread selects queued delivery. Raw Python
 callables and synchronous entries never queue.
 
-- **Checked access**: Under queued delivery, synchronous entries and the Python facade methods that
-  reach component state take checked access to the component. A call that finds its component busy
-  does not run. [Synchronous entries](#synchronous-entries) gives the outcome for each entry.
+- **Checked access**: Under queued delivery and during synchronous component-state publication,
+  synchronous entries and the Python facade methods that reach component state take checked access
+  to the component. A call that finds its component busy does not run.
+  [Synchronous entries](#synchronous-entries) gives the outcome for each entry.
 - **Queue-capable routes**: Dispatch calls the installed handler directly. Only the handlers listed
   under [private dispatch primitives](#private-dispatch-primitives) queue. A callback passed to the
   clock with a timer is not among them.
@@ -385,7 +386,7 @@ and releases, and the sequences that its tests must assert.
 | Backtest event settlement       | `drain_command_queues` after engine work and each timer handler                         | Enclosing engine and venue borrows end before settlement                             | Callback-generated commands settle before the next timer or time advance                                    |
 | Backtest normal stop            | Settles due work, stops trader, settles stop-generated commands, then stops engines     | Trader and engine borrows end before callback delivery                               | Exact stop-generated command and callback sequence                                                          |
 | Backtest failure and teardown   | Abort cleanup and guarded callback clearing                                             | Owned synchronous work releases before captures are cleared                          | Fatal-abort discard and rejection while external roots remain                                               |
-| Live startup                    | Settles before each mass status and after each step, then the first running-loop drain  | Connection and mass-status futures retain borrows until completion or cancellation   | Instruments precede execution connection. Native and Python callbacks run after enclosing borrows end       |
+| Live startup                    | Settles before each mass status, after each step, after trader start, then running-loop | Connection and mass-status futures retain borrows until completion or cancellation   | Instruments precede execution connection. Native and Python callbacks run after enclosing borrows end       |
 | Live event settlement           | Bounded running-loop passes with yield and stop checks                                  | Synchronous event-handler borrows end before the next drain                          | Exact callback sequence, batch continuation, stop eligibility, and no added yield for channel-only work     |
 | Live report requests            | Serializes report families. Commands use shared client access. Instrument updates defer | Shared client borrows span loop iterations and end before deferred instruments flush | Hold a report pending while exercising the real callback route. Prove access safety and subsequent progress |
 | Live normal stop                | Residual deadline and final buffered dispatch. Standalone runner retains channels       | Report futures drop before deferred-instrument flush and client disconnection        | Pending-report completion, timeout, and shutdown cancellation preserve ordering                             |
@@ -429,11 +430,13 @@ and terminate the process on a native panic.
 Preserve startup ordering: instrument events reach the cache before execution clients connect and
 before subscription commands are handled.
 
-After successful live startup, `run_with_mode` reaches its first running-loop drain after trader
-start, plug-in start, and startup system dispatch, before selecting another channel message. Use
-that boundary unless an identified producer and ordering requirement establish a need for
-an earlier drain. [Startup reconciliation](#startup-reconciliation) has that need: one mass status
-can publish more events than the [storage limits](#storage-limits) admit.
+After successful live startup, `run_with_mode` drains queued startup callbacks right after trader
+and controller start so observer failures or trader state transitions abort startup before entering
+`RUNNING`, and then runs the first running-loop drain after plug-in start and startup system
+dispatch, before selecting another channel message. Avoid adding other early drains unless an
+identified producer and ordering requirement establish a need for one.
+[Startup reconciliation](#startup-reconciliation) also drains early: one mass status can publish
+more events than the [storage limits](#storage-limits) admit.
 
 Connection futures hold mutable engine borrows across their awaits. The mass-status request during
 startup reconciliation holds a shared execution-client borrow across its await. Their completion alone
@@ -443,7 +446,7 @@ own ownership proof.
 No callback turn runs during client connection. Callbacks admitted there stay queued and count toward
 the [storage limits](#storage-limits). Startup reconciliation settles them before it reconciles a mass
 status. If reconciliation is disabled or no client returns a mass status, they stay queued until the
-first running-loop drain. [Live running loops](#live-running-loops) states where each other startup
+post-trader-start drain. [Live running loops](#live-running-loops) states where each other startup
 exit settles them.
 
 #### Startup reconciliation
@@ -498,8 +501,10 @@ On callback failure, the node stops startup before the trader starts:
 - **End of startup reconciliation**: The node checks the fatal latch before the trader starts. The
   check also runs when reconciliation is disabled or no client returns a mass status, so a failure
   latched during connection stops startup.
-- **After the check**: A failure that state loading or a start hook latches does not stop the trader
-  start. During a run, the first running-loop drain reports it and the node shuts down.
+- **After the check**: `start_trader_and_controllers` drains queued callbacks after trader and
+  controller start and verifies that the trader remains `RUNNING`. A failure latched by a start hook
+  or startup observer, or a callback that moves the trader out of `RUNNING`, aborts live startup and
+  stops active children before the node enters `RUNNING`.
 
 `run` and `run_with_mode` return the failure after the node aborts startup and disconnects the
 clients. Standalone `start` makes the same check. Its synchronous delivery queues no callback, so the
@@ -597,7 +602,7 @@ Boundary changes require exact sequence assertions for:
 Exercise queued routes through real native and Python components. Private dispatcher tests alone
 do not prove that runtime borrows end at the selected boundary.
 
-The [native](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/backtest/tests/integration/backtest_engine.rs) and
+The [native](https://github.com/nautechsystems/nautilus_trader/tree/develop/crates/backtest/tests/integration/backtest_engine) and
 [Python](https://github.com/nautechsystems/nautilus_trader/blob/develop/python/tests/unit/backtest/test_backtest_engine_custom_data.py) backtests
 check same-timestamp quotes followed by two timers. The first timer publishes enough signals to span
 two drain passes. The second sees the managed book that the last signal requested, before time advances.
@@ -1084,8 +1089,9 @@ Python hook runs after a step ends, so it can use the component.
   - **Allocation**: An entry keeps the allocation it found, so each step reaches the same component.
     `request_join` is the exception: each later step finds the actor by ID again.
   - **Native overrides**: A native strategy or execution algorithm runs its market-exit, stop, or
-    command entry in one step through its trait method, so an override of `market_exit`, `stop`, or
-    `execute` applies.
+    command entry in one step through its canonical runtime path, bypassing overrides of
+    `market_exit`, `stop`, and `execute` while still invoking eligible author callbacks
+    (`on_market_exit`, `on_order`, and `on_order_list`).
 - **Lifecycle**: A lifecycle operation applies its first transition, calls the hook, then applies the
   outcome of the hook. The component registry and the Python facades release their access to a
   Python component while its hook runs. The actor and strategy facades take the PyO3 receiver

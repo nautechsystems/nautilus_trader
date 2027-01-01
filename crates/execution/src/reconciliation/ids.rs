@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -209,8 +209,10 @@ pub fn inferred_reconciliation_trade_ids(order: &OrderAny) -> anyhow::Result<Vec
             continue;
         }
 
-        let external_position_id = PositionId::new(format!("{}-EXTERNAL", fill.instrument_id));
-        let position_ids = [fill.position_id, Some(external_position_id)];
+        let position_ids = [
+            fill.position_id,
+            Some(external_position_id(fill.instrument_id)),
+        ];
 
         let inferred = position_ids.into_iter().flatten().any(|position_id| {
             create_inferred_reconciliation_trade_id(
@@ -234,6 +236,10 @@ pub fn inferred_reconciliation_trade_ids(order: &OrderAny) -> anyhow::Result<Vec
     }
 
     Ok(inferred_trade_ids)
+}
+
+pub(super) fn external_position_id(instrument_id: InstrumentId) -> PositionId {
+    PositionId::new(format!("{instrument_id}-EXTERNAL"))
 }
 
 fn synthetic_fill_id_suffix(

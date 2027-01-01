@@ -228,7 +228,8 @@ You can combine it with `skip_catalog_data`. Use `"catalog_name"` to select a re
 Write-back requires a client that reports completion explicitly, such as Databento, OKX, or a Python adapter.
 OKX reports completion only for instrument requests whose fetches and parsing all succeeded, and for bar, trade, and
 funding rate windows it returned in full; see [OKX historical requests](../../integrations/okx.md#historical-requests).
-Other clients return data without updating the catalog and log why write-back is skipped.
+Other clients reply with data only. The engine returns that data without updating the catalog and logs a warning,
+unless the reply's `params` set `update_catalog` to `False`.
 
 Write-back applies these coverage rules:
 

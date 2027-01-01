@@ -1,5 +1,5 @@
 # -------------------------------------------------------------------------------------------------
-#  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+#  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 #  https://nautechsystems.io
 #
 #  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -17,6 +17,8 @@ FinFeed factory lifecycle through the Python live node and a local REST peer.
 """
 
 import asyncio
+import base64
+import hashlib
 import json
 import runpy
 import threading
@@ -102,9 +104,70 @@ class Consumer(DataActor):
         self.quote_received.set()
 
 
+async def _ws_read_frame(reader: asyncio.StreamReader) -> dict | None:
+    try:
+        header = await reader.readexactly(2)
+    except asyncio.IncompleteReadError:
+        return None
+    opcode = header[0] & 0x0F
+    if opcode == 0x8:
+        return None
+    assert opcode == 0x1
+    masked = (header[1] & 0x80) != 0
+    length = header[1] & 0x7F
+    if length == 126:
+        length = int.from_bytes(await reader.readexactly(2), "big")
+    elif length == 127:
+        length = int.from_bytes(await reader.readexactly(8), "big")
+    mask = await reader.readexactly(4) if masked else b"\x00\x00\x00\x00"
+    payload = await reader.readexactly(length)
+    decoded = bytes(value ^ mask[index % 4] for index, value in enumerate(payload))
+    return json.loads(decoded)
+
+
+async def _ws_send_json(writer: asyncio.StreamWriter, payload: dict) -> None:
+    body = json.dumps(payload).encode()
+    if len(body) < 126:
+        size = bytes([len(body)])
+    elif len(body) < 65_536:
+        size = b"\x7e" + len(body).to_bytes(2, "big")
+    else:
+        size = b"\x7f" + len(body).to_bytes(8, "big")
+    writer.write(b"\x81" + size + body)
+    await writer.drain()
+
+
+async def _ws_handshake(
+    reader: asyncio.StreamReader,
+    writer: asyncio.StreamWriter,
+    expected_auth: str,
+) -> dict[str, str]:
+    _, *lines = (await reader.readuntil(b"\r\n\r\n")).decode("ascii").splitlines()
+    headers = {
+        name.lower(): value
+        for name, value in (line.split(": ", maxsplit=1) for line in lines if line)
+    }
+    assert headers["authorization"] == expected_auth
+    assert headers["x-referrer"] == "nautilus"
+    key = headers["sec-websocket-key"]
+    digest = hashlib.sha1(
+        (key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode(),
+        usedforsecurity=False,
+    ).digest()
+    accept = base64.b64encode(digest).decode()
+    writer.write(
+        (
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+            f"Connection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+        ).encode(),
+    )
+    await writer.drain()
+    return headers
+
+
 def test_discovery_replay_subscriptions_and_fresh_node_restart() -> None:  # noqa: C901 - One selection crosses both node lifecycles
     """
-    Carry a discovered selection through replay, polling, shutdown, and a fresh node.
+    Carry a selection through replay, WebSocket streaming, shutdown, and restart.
     """
     requests = []
     discovery = runpy.run_path(str(TEST_DATA.parents[3] / "examples/live/finfeed/discovery.py"))
@@ -129,9 +192,6 @@ def test_discovery_replay_subscriptions_and_fresh_node_restart() -> None:  # noq
                 body = (TEST_DATA / "polymarket-market.json").read_bytes()
             elif self.path.startswith(f"/v1/orderbook/POLYMARKET/{MARKET_ID}/history?"):
                 body = (TEST_DATA / "book-replay.json").read_bytes()
-            elif "/latest" in self.path:
-                current = json.loads((TEST_DATA / "polymarket-current.json").read_bytes())
-                body = json.dumps({"quotes": [current["quote"]], "trades": []}).encode()
             else:
                 self.send_error(404)
                 return
@@ -149,9 +209,43 @@ def test_discovery_replay_subscriptions_and_fresh_node_restart() -> None:  # noq
     thread.start()
 
     async def exercise() -> tuple:
+        current = json.loads((TEST_DATA / "polymarket-current.json").read_bytes())["quote"]
+        ws_hellos = []
+
+        async def handle_ws(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            try:
+                await _ws_handshake(reader, writer, "node-test-key")
+                hello = await _ws_read_frame(reader)
+                assert hello is not None
+                ws_hellos.append(hello)
+                await _ws_send_json(writer, hello)
+                await _ws_send_json(
+                    writer,
+                    {
+                        "type": "quote",
+                        "exchange_id": "POLYMARKET",
+                        "market_id": MARKET_ID,
+                        "bid": current["bid"],
+                        "ask": current["ask"],
+                        "bid_size": current["bid_volume"],
+                        "ask_size": current["ask_volume"],
+                        "timestamp": current["entry_time"],
+                        "time_received": current["recv_time"],
+                    },
+                )
+                await reader.read()
+            finally:
+                writer.close()
+                with suppress(Exception):
+                    await writer.wait_closed()
+
+        ws_server = await asyncio.start_server(handle_ws, "127.0.0.1", 0)
+        ws_port = ws_server.sockets[0].getsockname()[1]
+
         controls = {
             "api_key": "node-test-key",
             "base_url_http": f"http://127.0.0.1:{server.server_port}/v1/",
+            "polymarket_ws_url": f"ws://127.0.0.1:{ws_port}/",
             "min_request_interval_ms": 1,
             "max_retries": 0,
         }
@@ -164,64 +258,65 @@ def test_discovery_replay_subscriptions_and_fresh_node_restart() -> None:  # noq
 
         results = []
 
-        for _ in range(2):
-            config = FinFeedDataClientConfig(
-                instruments=[
-                    FinFeedInstrumentSelection("POLYMARKET", [str(instrument.raw_symbol)]),
-                ],
-                poll_interval_ms=60_000,
-                poll_limit=3,
-                attempt_budget=5,
-                **controls,
-            )
-
-            node = (
-                LiveNode.builder("FINFEED-NODE", TraderId("TESTER-001"), Environment.LIVE)
-                .with_reconciliation(False)
-                .with_timeout_connection_secs(5)
-                .with_timeout_portfolio_secs(0)
-                .with_delay_post_stop_secs(0)
-                .add_data_client(None, FinFeedDataClientFactory(), config)
-                .build()
-            )
-            consumer = Consumer()
-            historical = actor_type()
-            node.add_actor(consumer)
-            node.add_actor(historical)
-            handle = node.handle()
-            cache = node.cache
-            task = asyncio.create_task(node.run_async())
-
-            try:
-                try:
-                    async with asyncio.timeout(10):
-                        await historical.received.wait()
-
-                        await consumer.quote_received.wait()
-                        quotes = cache.quotes(instrument.id)
-                finally:
-                    handle.stop()
-                    await asyncio.wait_for(task, timeout=10)
-
-                results.append(
-                    (
-                        handle.state,
-                        consumer,
-                        historical,
-                        quotes,
-                        cache.quotes(instrument.id),
-                    ),
+        async with ws_server:
+            for _ in range(2):
+                config = FinFeedDataClientConfig(
+                    instruments=[
+                        FinFeedInstrumentSelection("POLYMARKET", [str(instrument.raw_symbol)]),
+                    ],
+                    poll_interval_ms=60_000,
+                    poll_limit=3,
+                    attempt_budget=5,
+                    **controls,
                 )
-            finally:
-                node.dispose()
-                del node
 
-        return instrument, results
+                node = (
+                    LiveNode.builder("FINFEED-NODE", TraderId("TESTER-001"), Environment.LIVE)
+                    .with_reconciliation(False)
+                    .with_timeout_connection_secs(5)
+                    .with_timeout_portfolio_secs(0)
+                    .with_delay_post_stop_secs(0)
+                    .add_data_client(None, FinFeedDataClientFactory(), config)
+                    .build()
+                )
+                consumer = Consumer()
+                historical = actor_type()
+                node.add_actor(consumer)
+                node.add_actor(historical)
+                handle = node.handle()
+                cache = node.cache
+                task = asyncio.create_task(node.run_async())
+
+                try:
+                    try:
+                        async with asyncio.timeout(10):
+                            await historical.received.wait()
+                            await consumer.quote_received.wait()
+                            quotes = cache.quotes(instrument.id)
+                    finally:
+                        handle.stop()
+                        await asyncio.wait_for(task, timeout=10)
+
+                    results.append(
+                        (
+                            handle.state,
+                            consumer,
+                            historical,
+                            quotes,
+                            cache.quotes(instrument.id),
+                        ),
+                    )
+                finally:
+                    node.dispose()
+                    del node
+
+        return instrument, results, ws_hellos
 
     try:
-        instrument, results = asyncio.run(exercise())
+        instrument, results, ws_hellos = asyncio.run(exercise())
         assert instrument.id == INSTRUMENT_ID
         assert len(results) == 2
+        assert len(ws_hellos) == 2
 
         for stopped, consumer, historical, before, after in results:
             assert stopped == NodeState.STOPPED
@@ -242,7 +337,7 @@ def test_discovery_replay_subscriptions_and_fresh_node_restart() -> None:  # noq
             assert str(quote.bid_size) == "11.000000"
             assert str(quote.ask_size) == "21.000000"
             assert quote.ts_event == 1_791_763_260_000_000_100
-            assert quote.ts_init == 1_791_763_260_000_000_300
+            assert quote.ts_init > 0
 
         paths = [path for path, _, _ in requests]
         assert paths[:2] == [
@@ -257,18 +352,13 @@ def test_discovery_replay_subscriptions_and_fresh_node_restart() -> None:  # noq
             f"/v1/orderbook/POLYMARKET/{MARKET_ID}/history?"
             "time_start=2026-10-11T00%3A00%3A00.0000000Z"
             "&time_end=2026-10-11T01%3A00%3A00.0000000Z&limit=10000",
-            f"/v1/activity/POLYMARKET/{MARKET_ID}/latest?limit=3",
         ]
 
-        assert len(paths) == 12
+        assert len(paths) == 10
 
-        for generation_paths in (paths[2:7], paths[7:]):
+        for generation_paths in (paths[2:6], paths[6:]):
             assert generation_paths[:2] == expected_paths[:2]
             assert sorted(generation_paths[2:]) == sorted(expected_paths[2:])
-            assert generation_paths.index(expected_paths[-1]) > generation_paths.index(
-                expected_paths[2],
-                2,
-            )
 
         assert [(auth, referrer) for _, auth, referrer in requests] == [
             ("node-test-key", "nautilus"),
@@ -279,63 +369,156 @@ def test_discovery_replay_subscriptions_and_fresh_node_restart() -> None:  # noq
         thread.join(timeout=5)
 
 
-def test_builtin_data_tester_shares_activity_and_stops(polling_node) -> None:
+def test_builtin_data_tester_streams_quotes_and_trades_over_ws_and_stops() -> None:
     """
-    Run the built-in tester through exact shared quote/trade delivery and shutdown.
+    Run the built-in tester through WebSocket quote/trade delivery and shutdown.
     """
-    node, observed, requests = polling_node
-    node.add_actor(
-        DataTester(
-            DataTesterConfig(
-                actor_id=ActorId("Builtin-DataTester"),
-                client_id=FINFEED_CLIENT_ID,
-                instrument_ids=[INSTRUMENT_ID],
-                subscribe_quotes=True,
-                subscribe_trades=True,
-                stats_interval_secs=0,
-            ),
-        ),
-    )
-    handle = node.handle()
-    endpoint = f"/v1/activity/POLYMARKET/{MARKET_ID}/latest?limit=3"
-    body = (TEST_DATA / "poll-activity.json").read_bytes()
-    cache = node.cache
+    requests = []
 
-    async def exercise() -> bool:
-        task = asyncio.create_task(node.run_async())
-        try:
-            path, reply, _ = await asyncio.to_thread(observed.get, True, 5)
-            assert path == endpoint
-            reply.put(body)
-            await eventually(
-                lambda: (
-                    cache.quote_count(INSTRUMENT_ID) == 2 and cache.trade_count(INSTRUMENT_ID) == 2
-                ),
-                timeout_secs=POLL_TIMEOUT_SECS,
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            requests.append(
+                (self.path, self.headers.get("Authorization"), self.headers.get("X-Referrer")),
             )
-            path, reply, _ = await asyncio.to_thread(observed.get, True, 5)
-            assert path == endpoint
-        finally:
-            handle.stop()
-            await asyncio.wait_for(task, timeout=10)
-        stopped_ns = monotonic_ns()
-        reply.put(body)
+
+            if self.path == "/v1/exchanges":
+                body = (TEST_DATA / "exchanges.json").read_bytes()
+            elif self.path.startswith("/v1/markets/"):
+                body = (TEST_DATA / "polymarket-market.json").read_bytes()
+            else:
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args: object) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    activity = json.loads((TEST_DATA / "poll-activity.json").read_bytes())
+
+    async def exercise() -> tuple:
+        ws_closed = asyncio.Event()
+
+        async def handle_ws(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            try:
+                await _ws_handshake(reader, writer, "node-test-key")
+                hello = await _ws_read_frame(reader)
+                assert hello is not None
+                await _ws_send_json(writer, hello)
+                if len(hello["subscribe_data_type"]) == 1:
+                    hello = await _ws_read_frame(reader)
+                    assert hello is not None
+                    await _ws_send_json(writer, hello)
+                assert hello["subscribe_data_type"] == ["quote", "trade"]
+
+                for quote in activity["quotes"][:2]:
+                    await _ws_send_json(
+                        writer,
+                        {
+                            "type": "quote",
+                            "exchange_id": "POLYMARKET",
+                            "market_id": MARKET_ID,
+                            "bid": quote["bid"],
+                            "ask": quote["ask"],
+                            "bid_size": quote["bid_volume"],
+                            "ask_size": quote["ask_volume"],
+                            "timestamp": quote["entry_time"],
+                            "time_received": quote["recv_time"],
+                        },
+                    )
+
+                for trade in activity["trades"][:2]:
+                    await _ws_send_json(
+                        writer,
+                        {
+                            "type": "trade",
+                            "exchange_id": "POLYMARKET",
+                            "market_id": MARKET_ID,
+                            "id": trade["id"],
+                            "price": trade["price"],
+                            "quantity": trade["quantity"],
+                            "side": trade["side"],
+                            "timestamp": trade["timestamp"],
+                        },
+                    )
+                await reader.read()
+                ws_closed.set()
+            finally:
+                writer.close()
+                with suppress(Exception):
+                    await writer.wait_closed()
+
+        ws_server = await asyncio.start_server(handle_ws, "127.0.0.1", 0)
+        ws_port = ws_server.sockets[0].getsockname()[1]
+
+        config = FinFeedDataClientConfig(
+            api_key="node-test-key",
+            base_url_http=f"http://127.0.0.1:{server.server_port}/v1/",
+            polymarket_ws_url=f"ws://127.0.0.1:{ws_port}/",
+            instruments=[FinFeedInstrumentSelection("POLYMARKET", [MARKET_ID])],
+            min_request_interval_ms=1,
+            attempt_budget=4,
+            max_retries=0,
+        )
+
+        node = (
+            LiveNode.builder("FINFEED-WS", TraderId("TESTER-001"), Environment.LIVE)
+            .with_reconciliation(False)
+            .with_timeout_connection_secs(5)
+            .with_timeout_portfolio_secs(0)
+            .with_delay_post_stop_secs(0)
+            .add_data_client(None, FinFeedDataClientFactory(), config)
+            .build()
+        )
+        node.add_actor(
+            DataTester(
+                DataTesterConfig(
+                    actor_id=ActorId("Builtin-DataTester"),
+                    client_id=FINFEED_CLIENT_ID,
+                    instrument_ids=[INSTRUMENT_ID],
+                    subscribe_quotes=True,
+                    subscribe_trades=True,
+                ),
+            ),
+        )
+        handle = node.handle()
+        cache = node.cache
+
         try:
-            path, reply, received_ns = await asyncio.to_thread(observed.get, True, 0.35)
-        except Empty:
-            return False
-        assert path == endpoint
-        assert received_ns < stopped_ns
-        reply.put(body)
-        with pytest.raises(Empty):
-            await asyncio.to_thread(observed.get, True, 0.35)
-        return True
+            async with ws_server:
+                task = asyncio.create_task(node.run_async())
+                try:
+                    await eventually(
+                        lambda: (
+                            cache.quote_count(INSTRUMENT_ID) == 2
+                            and cache.trade_count(INSTRUMENT_ID) == 2
+                        ),
+                        timeout_secs=POLL_TIMEOUT_SECS,
+                    )
+                finally:
+                    handle.stop()
+                    await asyncio.wait_for(task, timeout=10)
+                await asyncio.wait_for(ws_closed.wait(), timeout=5)
+            return handle.state, cache.quotes(INSTRUMENT_ID), cache.trades(INSTRUMENT_ID)
+        finally:
+            node.dispose()
+            del node
 
-    poll_during_shutdown = asyncio.run(exercise())
-    quotes = cache.quotes(INSTRUMENT_ID)
-    trades = cache.trades(INSTRUMENT_ID)
+    try:
+        state, quotes, trades = asyncio.run(exercise())
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
 
-    assert handle.state == NodeState.STOPPED
+    assert state == NodeState.STOPPED
     assert [
         (
             quote.instrument_id,
@@ -344,7 +527,6 @@ def test_builtin_data_tester_shares_activity_and_stops(polling_node) -> None:
             str(quote.bid_size),
             str(quote.ask_size),
             quote.ts_event,
-            quote.ts_init,
         )
         for quote in quotes
     ] == [
@@ -355,7 +537,6 @@ def test_builtin_data_tester_shares_activity_and_stops(polling_node) -> None:
             "7.000007",
             "8.000008",
             1_791_676_801_000_000_000,
-            1_791_676_802_000_000_000,
         ),
         (
             INSTRUMENT_ID,
@@ -364,9 +545,10 @@ def test_builtin_data_tester_shares_activity_and_stops(polling_node) -> None:
             "3.000003",
             "4.000004",
             1_791_676_801_000_000_000,
-            1_791_676_802_000_000_000,
         ),
     ]
+    assert quotes[1].ts_init > 0
+    assert quotes[0].ts_init >= quotes[1].ts_init
     assert [
         (
             trade.instrument_id,
@@ -375,7 +557,6 @@ def test_builtin_data_tester_shares_activity_and_stops(polling_node) -> None:
             str(trade.size),
             trade.aggressor_side,
             trade.ts_event,
-            trade.ts_init,
         )
         for trade in trades
     ] == [
@@ -386,7 +567,6 @@ def test_builtin_data_tester_shares_activity_and_stops(polling_node) -> None:
             "4.000004",
             AggressorSide.NO_AGGRESSOR,
             1_791_676_802_000_000_000,
-            1_791_676_802_000_000_000,
         ),
         (
             INSTRUMENT_ID,
@@ -395,34 +575,27 @@ def test_builtin_data_tester_shares_activity_and_stops(polling_node) -> None:
             "2.000002",
             AggressorSide.NO_AGGRESSOR,
             1_791_676_802_000_000_000,
-            1_791_676_802_000_000_000,
         ),
     ]
+    assert trades[1].ts_init > 0
+    assert trades[0].ts_init >= trades[1].ts_init
     assert [path for path, _, _ in requests] == [
         "/v1/exchanges",
         f"/v1/markets/POLYMARKET/{MARKET_ID}",
-        endpoint,
-        endpoint,
-    ] + [endpoint] * poll_during_shutdown
+    ]
 
 
-@pytest.mark.parametrize("feed", ["quotes", "book"])
-def test_polling_actor_stop_releases_rest_demand(polling_node, feed: str) -> None:
+def test_polling_actor_stop_releases_rest_demand(polling_node) -> None:
     """
-    Publish exact quotes or interval books, then release REST demand on actor stop.
+    Publish interval books, then release REST demand on actor stop.
     """
     node, observed, requests = polling_node
     consumer = PollingConsumer(DataActorConfig(actor_id=ActorId("Stop-Consumer")))
-    consumer.feed = feed
+    consumer.feed = "book"
     node.add_actor(consumer)
     handle = node.handle()
-    endpoint = (
-        f"/v1/orderbook/POLYMARKET/{MARKET_ID}/current"
-        if feed == "book"
-        else f"/v1/activity/POLYMARKET/{MARKET_ID}/latest?limit=3"
-    )
-    fixture = "poll-book.json" if feed == "book" else "poll-activity.json"
-    body = (TEST_DATA / fixture).read_bytes()
+    endpoint = f"/v1/orderbook/POLYMARKET/{MARKET_ID}/current"
+    body = (TEST_DATA / "poll-book.json").read_bytes()
 
     async def exercise() -> None:
         task = asyncio.create_task(node.run_async())
@@ -444,58 +617,24 @@ def test_polling_actor_stop_releases_rest_demand(polling_node, feed: str) -> Non
 
     asyncio.run(exercise())
     assert handle.state == NodeState.STOPPED
-
-    if feed == "book":
-        assert consumer.events == [
-            (
-                INSTRUMENT_ID,
-                BookType.L2_MBP,
-                0,
-                6,
-                1_791_676_801_000_000_000,
-                [
-                    (Decimal("0.3"), Decimal("1.000001")),
-                    (Decimal("0.2"), Decimal("2.000002")),
-                    (Decimal("0.1"), Decimal("3.000003")),
-                ],
-                [
-                    (Decimal("0.4"), Decimal("4.000004")),
-                    (Decimal("0.5"), Decimal("5.000005")),
-                ],
-            ),
-        ] * len(consumer.events)
-    else:
-        assert [
-            (
-                quote.instrument_id,
-                str(quote.bid_price),
-                str(quote.ask_price),
-                str(quote.bid_size),
-                str(quote.ask_size),
-                quote.ts_event,
-                quote.ts_init,
-            )
-            for quote in consumer.events
-        ] == [
-            (
-                INSTRUMENT_ID,
-                "0.3000",
-                "0.4000",
-                "3.000003",
-                "4.000004",
-                1_791_676_801_000_000_000,
-                1_791_676_802_000_000_000,
-            ),
-            (
-                INSTRUMENT_ID,
-                "0.3100",
-                "0.4100",
-                "7.000007",
-                "8.000008",
-                1_791_676_801_000_000_000,
-                1_791_676_802_000_000_000,
-            ),
-        ]
+    assert consumer.events == [
+        (
+            INSTRUMENT_ID,
+            BookType.L2_MBP,
+            0,
+            6,
+            1_791_676_801_000_000_000,
+            [
+                (Decimal("0.3"), Decimal("1.000001")),
+                (Decimal("0.2"), Decimal("2.000002")),
+                (Decimal("0.1"), Decimal("3.000003")),
+            ],
+            [
+                (Decimal("0.4"), Decimal("4.000004")),
+                (Decimal("0.5"), Decimal("5.000005")),
+            ],
+        ),
+    ] * len(consumer.events)
     assert [path for path, _, _ in requests] == [
         "/v1/exchanges",
         f"/v1/markets/POLYMARKET/{MARKET_ID}",
@@ -504,64 +643,166 @@ def test_polling_actor_stop_releases_rest_demand(polling_node, feed: str) -> Non
     ]
 
 
-def test_retirement_preserves_shared_internal_bars_until_final_subscriber(polling_node) -> None:
+def test_retirement_preserves_shared_internal_bars_until_final_subscriber() -> None:
     """
-    Retire shared bar consumers while FinFeed trade polling is in flight.
+    Retire shared internal-bar consumers while FinFeed WebSocket trades stream.
     """
-    node, observed, requests = polling_node
-    first = PollingConsumer(DataActorConfig(actor_id=ActorId("Retired-Consumer")))
-    second = PollingConsumer(DataActorConfig(actor_id=ActorId("Remaining-Consumer")))
-    first.feed = "bars"
-    second.feed = "bars"
-    node.add_actor(first)
-    node.add_actor(second)
-    handle = node.handle()
-    activity = json.loads((TEST_DATA / "poll-activity.json").read_bytes())
-    endpoint = f"/v1/activity/POLYMARKET/{MARKET_ID}/latest?limit=3"
+    requests = []
+    PollingController.current = None
 
-    async def exercise() -> None:
-        task = asyncio.create_task(node.run_async())
-        try:
-            path, reply, _ = await asyncio.to_thread(observed.get, True, 5)
-            assert path == endpoint
-            reply.put(json.dumps(activity).encode())
-            await eventually(
-                lambda: len(first.events) == 2 and len(second.events) == 2,
-                timeout_secs=POLL_TIMEOUT_SECS,
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            requests.append(
+                (self.path, self.headers.get("Authorization"), self.headers.get("X-Referrer")),
             )
-            path, reply, _ = await asyncio.to_thread(observed.get, True, 5)
-            assert path == endpoint
-            PollingController.current.remove_actor(first.actor_id)
-            await eventually(first.is_disposed, timeout_secs=POLL_TIMEOUT_SECS)
 
-            for trade in activity["trades"]:
-                trade["id"] += "-next"
-                trade["timestamp"] = "2026-10-11T00:00:04Z"
-            reply.put(json.dumps(activity).encode())
-            await eventually(lambda: len(second.events) == 4, timeout_secs=POLL_TIMEOUT_SECS)
-            assert len(first.events) == 2
-            path, reply, _ = await asyncio.to_thread(observed.get, True, 5)
-            assert path == endpoint
-            PollingController.current.remove_actor(second.actor_id)
-            await eventually(second.is_disposed, timeout_secs=POLL_TIMEOUT_SECS)
+            if self.path == "/v1/exchanges":
+                body = (TEST_DATA / "exchanges.json").read_bytes()
+            elif self.path.startswith("/v1/markets/"):
+                body = (TEST_DATA / "polymarket-market.json").read_bytes()
+            else:
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
 
-            for trade in activity["trades"]:
-                trade["id"] += "-late"
-                trade["timestamp"] = "2026-10-11T00:00:06Z"
-            reply.put(json.dumps(activity).encode())
-            with pytest.raises(Empty):
-                await asyncio.to_thread(observed.get, True, 0.35)
+        def log_message(self, *_args: object) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    activity = json.loads((TEST_DATA / "poll-activity.json").read_bytes())
+
+    async def exercise() -> tuple:
+        next_batch = asyncio.Event()
+        ws_closed = asyncio.Event()
+
+        async def handle_ws(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            try:
+                await _ws_handshake(reader, writer, "node-test-key")
+                hello = await _ws_read_frame(reader)
+                assert hello is not None
+                await _ws_send_json(writer, hello)
+
+                for trade in activity["trades"][:2]:
+                    await _ws_send_json(
+                        writer,
+                        {
+                            "type": "trade",
+                            "exchange_id": "POLYMARKET",
+                            "market_id": MARKET_ID,
+                            "id": trade["id"],
+                            "price": trade["price"],
+                            "quantity": trade["quantity"],
+                            "side": trade["side"],
+                            "timestamp": trade["timestamp"],
+                        },
+                    )
+                await next_batch.wait()
+
+                for trade in activity["trades"][:2]:
+                    await _ws_send_json(
+                        writer,
+                        {
+                            "type": "trade",
+                            "exchange_id": "POLYMARKET",
+                            "market_id": MARKET_ID,
+                            "id": trade["id"] + "-next",
+                            "price": trade["price"],
+                            "quantity": trade["quantity"],
+                            "side": trade["side"],
+                            "timestamp": "2026-10-11T00:00:04Z",
+                        },
+                    )
+                await reader.read()
+                ws_closed.set()
+            finally:
+                writer.close()
+                with suppress(Exception):
+                    await writer.wait_closed()
+
+        ws_server = await asyncio.start_server(handle_ws, "127.0.0.1", 0)
+        ws_port = ws_server.sockets[0].getsockname()[1]
+
+        config = FinFeedDataClientConfig(
+            api_key="node-test-key",
+            base_url_http=f"http://127.0.0.1:{server.server_port}/v1/",
+            polymarket_ws_url=f"ws://127.0.0.1:{ws_port}/",
+            instruments=[FinFeedInstrumentSelection("POLYMARKET", [MARKET_ID])],
+            min_request_interval_ms=1,
+            attempt_budget=4,
+            max_retries=0,
+        )
+
+        node = (
+            LiveNode.builder("FINFEED-WS-BARS", TraderId("TESTER-001"), Environment.LIVE)
+            .with_reconciliation(False)
+            .with_timeout_connection_secs(5)
+            .with_timeout_portfolio_secs(0)
+            .with_delay_post_stop_secs(0)
+            .with_controller(
+                ImportableControllerConfig(
+                    controller_path=f"{__name__}:PollingController",
+                    config_path="nautilus_trader.config:DataActorConfig",
+                    config={},
+                ),
+            )
+            .add_data_client(None, FinFeedDataClientFactory(), config)
+            .build()
+        )
+        first = PollingConsumer(DataActorConfig(actor_id=ActorId("Retired-Consumer")))
+        second = PollingConsumer(DataActorConfig(actor_id=ActorId("Remaining-Consumer")))
+        first.feed = "bars"
+        second.feed = "bars"
+        node.add_actor(first)
+        node.add_actor(second)
+        handle = node.handle()
+
+        try:
+            async with ws_server:
+                task = asyncio.create_task(node.run_async())
+                try:
+                    await eventually(
+                        lambda: len(first.events) == 2 and len(second.events) == 2,
+                        timeout_secs=POLL_TIMEOUT_SECS,
+                    )
+                    PollingController.current.remove_actor(first.actor_id)
+                    await eventually(first.is_disposed, timeout_secs=POLL_TIMEOUT_SECS)
+                    next_batch.set()
+                    await eventually(
+                        lambda: len(second.events) == 4,
+                        timeout_secs=POLL_TIMEOUT_SECS,
+                    )
+                    assert len(first.events) == 2
+                    PollingController.current.remove_actor(second.actor_id)
+                    await eventually(second.is_disposed, timeout_secs=POLL_TIMEOUT_SECS)
+                    await asyncio.wait_for(ws_closed.wait(), timeout=5)
+                finally:
+                    handle.stop()
+                    await asyncio.wait_for(task, timeout=10)
+            return handle.state, first, second
         finally:
-            handle.stop()
-            await asyncio.wait_for(task, timeout=10)
+            node.dispose()
+            del node
+            PollingController.current = None
 
-    asyncio.run(exercise())
+    try:
+        state, first, second = asyncio.run(exercise())
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
 
     expected = [
-        ("0.3100", "2.000002", 1_791_676_802_000_000_000),
-        ("0.3200", "4.000004", 1_791_676_802_000_000_000),
-        ("0.3100", "2.000002", 1_791_676_804_000_000_000),
-        ("0.3200", "4.000004", 1_791_676_804_000_000_000),
+        ("0.3100", "2.000002"),
+        ("0.3200", "4.000004"),
+        ("0.3100", "2.000002"),
+        ("0.3200", "4.000004"),
     ]
 
     for consumer, values in [(first, expected[:2]), (second, expected)]:
@@ -573,19 +814,17 @@ def test_retirement_preserves_shared_internal_bars_until_final_subscriber(pollin
                 str(bar.low),
                 str(bar.close),
                 str(bar.volume),
-                bar.ts_event,
-                bar.ts_init,
             )
             for bar in consumer.events
-        ] == [(BAR_TYPE, price, price, price, price, qty, ts, ts) for price, qty, ts in values]
+        ] == [(BAR_TYPE, price, price, price, price, qty) for price, qty in values]
+        timestamps = [bar.ts_init for bar in consumer.events]
+        assert all(bar.ts_event == bar.ts_init > 0 for bar in consumer.events)
+        assert timestamps == sorted(timestamps)
         assert consumer.is_disposed()
-    assert handle.state == NodeState.STOPPED
+    assert state == NodeState.STOPPED
     assert [path for path, _, _ in requests] == [
         "/v1/exchanges",
         f"/v1/markets/POLYMARKET/{MARKET_ID}",
-        endpoint,
-        endpoint,
-        endpoint,
     ]
 
 

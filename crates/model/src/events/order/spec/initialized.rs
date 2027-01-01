@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -90,6 +90,7 @@ pub struct OrderInitializedSpec {
     pub exec_algorithm_params: Option<IndexMap<Ustr, Ustr>>,
     pub exec_spawn_id: Option<ClientOrderId>,
     pub tags: Option<Vec<Ustr>>,
+    pub causation_id: Option<UUID4>,
 }
 
 impl<S: order_initialized_spec_builder::IsComplete> OrderInitializedSpecBuilder<S> {
@@ -146,6 +147,7 @@ impl<S: order_initialized_spec_builder::IsComplete> OrderInitializedSpecBuilder<
             spec.exec_algorithm_params,
             spec.exec_spawn_id,
             spec.tags,
+            spec.causation_id,
         )
     }
 }

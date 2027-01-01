@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -198,7 +198,7 @@ impl BinaryOptionCloseBarrier {
             .map_or(0, |epoch| epoch.load(Ordering::Acquire))
     }
 
-    pub(crate) fn block(&mut self) {
+    fn block(&mut self) {
         self.blocked = true;
         self.receipts = None;
         self.connection_epoch = None;
@@ -343,7 +343,7 @@ impl BinaryOptionCloseBarrier {
     ///
     /// Returns an error if the barrier is blocked or if `close_price`
     /// contradicts an existing authorization or held close.
-    pub(crate) fn authorize_close(
+    fn authorize_close(
         &mut self,
         instrument_id: InstrumentId,
         close_price: Decimal,

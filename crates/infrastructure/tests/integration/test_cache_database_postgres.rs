@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -5344,6 +5344,7 @@ mod serial_tests {
                 None,
                 None,
                 None,
+                None,
             );
 
             let canceled = OrderEventAny::Canceled(canceled);
@@ -5507,6 +5508,7 @@ mod serial_tests {
             UUID4::new(),
             1.into(),
             1.into(),
+            None,
         );
 
         original.apply(OrderEventAny::Emulated(emulated)).unwrap();

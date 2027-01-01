@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -166,6 +166,7 @@ fn test_restore_activated_trailing_stop_without_trigger(
         UUID4::new(),
         0.into(),
         0.into(),
+        None,
     );
 
     let event = OrderEventAny::Emulated(emulated);

@@ -131,7 +131,10 @@ interactive-brokers-gateway = ["nautilus-interactive-brokers?/gateway"]
 mimalloc = ["dep:mimalloc"]
 postgres = ["nautilus-infrastructure/postgres"]
 redis = ["nautilus-infrastructure/redis"]
-tracing-bridge = ["nautilus-common/tracing-bridge"]
+tracing-bridge = [
+  "nautilus-common/tracing-bridge",
+  "nautilus-system/tracing-bridge",
+]
 
 [package.metadata.docs.rs]
 all-features = true

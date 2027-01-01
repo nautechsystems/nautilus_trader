@@ -629,6 +629,13 @@ printf '%s\n' \
   '' \
   'set -euo pipefail' \
   '' \
+  'if [[ -n "${EXPECT_GITHUB_TOKENS:-}" ]]; then' \
+  '  [[ "${GITHUB_TOKEN:-}" == explicit && "${GH_TOKEN:-}" == alternate ]] || exit 1' \
+  '  if [[ "$EXPECT_GITHUB_TOKENS" == overrides ]]; then' \
+  '    [[ " ${MAKEFLAGS:-} " == *" GITHUB_TOKEN=explicit "* ]] || exit 1' \
+  '    [[ " ${MAKEFLAGS:-} " == *" GH_TOKEN=alternate "* ]] || exit 1' \
+  '  fi' \
+  'fi' \
   'printf "%s\n" "$*" >> "${MAKE_LOG:?}"' \
   'if [ -n "${MAKE_FAIL_TARGET:-}" ] && [ "${2:-}" = "$MAKE_FAIL_TARGET" ]; then' \
   '  exit 17' \
@@ -645,6 +652,9 @@ if [ "$script" = '-B' ]; then
   script=${2:-}
 fi
 case "$script" in
+  scripts/ci/check-github-action-shas.sh)
+    printf '%s\n' "$script" >> "${MAKE_LOG:?}"
+    ;;
   .pre-commit-hooks/test_* | scripts/test-* | scripts/ci/test-* | scripts/ci/test_* | scripts/ci/check_test_network.py)
     if [ -n "$SCRIPT_TEST_RELEASE" ] && [ "$script" = .pre-commit-hooks/test_check_cargo_conventions.sh ]; then
       attempts=0
@@ -704,11 +714,21 @@ expected_dots=$(awk -v fail_script="$fail_script" '$0 == fail_script { exit } { 
 [[ "$script_test_output" == *"$script_test_heading"$'\n'"$expected_dots"$'\n'*"Mock script-test output: $fail_script"* ]] ||
   fail "Quiet script tests did not finish the progress line before displaying a failure"
 
+unset GITHUB_TOKEN GH_TOKEN MAKEFLAGS MFLAGS
+printf '%s\n' '#!/bin/sh' 'echo gh >> "${MAKE_LOG:?}"' > "$script_test_bin/gh"
+chmod +x "$script_test_bin/gh"
+
 run_pre_flight() {
+  local status=0
   : > "$MAKE_LOG"
-  MAKE_LOG="$MAKE_LOG" MAKE_FAIL_TARGET="${2:-}" \
+  PATH="$script_test_bin:$PATH" REAL_BASH="$real_bash" REAL_PYTHON="$real_python" \
+    MAKE_LOG="$MAKE_LOG" MAKE_FAIL_TARGET="${2:-}" \
     "$MAKE_BIN" -C "$REPO_ROOT" --no-print-directory MAKE="$MOCK_BIN/make" HOST_OS="$1" \
-    pre-flight-steps > /dev/null 2>&1
+    "${@:3}" pre-flight-steps > /dev/null 2>&1 || status=$?
+  if grep -Eq '^gh$|check-github-action-pins|check-github-action-shas\.sh' "$MAKE_LOG"; then
+    fail "Pre-flight called gh or checked GitHub Action pins"
+  fi
+  return "$status"
 }
 
 pre_flight_lint_steps() {
@@ -717,6 +737,7 @@ pre_flight_lint_steps() {
 }
 
 run_pre_flight Linux
+EXPECT_GITHUB_TOKENS=environment GITHUB_TOKEN=explicit GH_TOKEN=alternate run_pre_flight Linux
 grep -Fxq -- '--no-print-directory check-jiff-features' "$MAKE_LOG" ||
   fail "Pre-flight did not check the workspace's resolved Jiff features"
 expected_python_steps=$(
@@ -739,7 +760,7 @@ fi
 grep -Fxq -- '--no-print-directory check-all-targets CARGO_BUILD_TARGET=host-tuple EXTRA_FEATURES=hypersync,nautilus-common/sbe' "$MAKE_LOG" ||
   fail "Pre-flight did not check all host targets with HyperSync and SBE"
 
-run_pre_flight Darwin
+EXPECT_GITHUB_TOKENS=overrides run_pre_flight Darwin '' GITHUB_TOKEN=explicit GH_TOKEN=alternate
 [[ "$(pre_flight_lint_steps)" == $'check-all-targets\nruff\ncheck-code-sim' ]] ||
   fail "macOS pre-flight did not run a single native all-targets check before DST linting"
 

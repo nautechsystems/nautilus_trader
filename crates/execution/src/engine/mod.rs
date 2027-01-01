@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -55,8 +55,8 @@ use nautilus_common::{
         },
     },
     msgbus::{
-        self, MStr, MessagingSwitchboard, Pattern, TypedIntoHandler, get_message_bus, switchboard,
-        typed_handler::ShareableMessageHandler,
+        self, MStr, MessagingSwitchboard, Pattern, TypedHandler, TypedIntoHandler, get_message_bus,
+        switchboard, typed_handler::ShareableMessageHandler,
     },
     runner::{
         TradingCommandMessage, capture_trading_cmd, trading_cmd_is_dispatching,
@@ -75,9 +75,9 @@ use nautilus_model::{
         AccountType, ContingencyType, OmsType, OrderStatus, OrderType, PositionSide, TimeInForce,
     },
     events::{
-        OrderCancelDenied, OrderDenied, OrderDeniedReason, OrderEvent, OrderEventAny,
-        OrderFillVoided, OrderFilled, OrderInitialized, OrderModifyDenied, PositionChanged,
-        PositionClosed, PositionEvent, PositionOpened,
+        OrderAccepted, OrderCancelDenied, OrderDenied, OrderDeniedReason, OrderEvent,
+        OrderEventAny, OrderFillVoided, OrderFilled, OrderInitialized, OrderModifyDenied,
+        PositionChanged, PositionClosed, PositionEvent, PositionOpened,
     },
     identifiers::{
         AccountId, ClientId, ClientOrderId, ExecAlgorithmId, InstrumentId, PositionId, StrategyId,
@@ -109,6 +109,7 @@ const TIMER_SNAPSHOT_POSITIONS: &str = "ExecEngine_SNAPSHOT_POSITIONS";
 const TIMER_PURGE_CLOSED_ORDERS: &str = "ExecEngine_PURGE_CLOSED_ORDERS";
 const TIMER_PURGE_CLOSED_POSITIONS: &str = "ExecEngine_PURGE_CLOSED_POSITIONS";
 const TIMER_PURGE_ACCOUNT_EVENTS: &str = "ExecEngine_PURGE_ACCOUNT_EVENTS";
+const EXEC_PROCESS_ORDER_ACKNOWLEDGEMENT: &str = "ExecEngine.process_order_acknowledgement";
 
 /// Central execution engine responsible for orchestrating order routing and execution.
 ///
@@ -231,7 +232,7 @@ impl ExecutionEngine {
             }),
         );
 
-        let weak3 = weak;
+        let weak3 = weak.clone();
         msgbus::register_execution_report_endpoint(
             MessagingSwitchboard::exec_engine_reconcile_execution_report(),
             TypedIntoHandler::from(move |report: ExecutionReport| {
@@ -240,6 +241,26 @@ impl ExecutionEngine {
                 }
             }),
         );
+
+        get_message_bus()
+            .borrow_mut()
+            .endpoint_map::<OrderAccepted>()
+            .register(
+                EXEC_PROCESS_ORDER_ACKNOWLEDGEMENT.into(),
+                TypedHandler::from(move |event: &OrderAccepted| {
+                    let Some(engine) = weak.upgrade() else {
+                        return;
+                    };
+
+                    let accepted = engine.borrow().resolve_order_acknowledgement(*event);
+                    if let Some(accepted) = accepted {
+                        msgbus::send_order_event(
+                            MessagingSwitchboard::exec_engine_process(),
+                            OrderEventAny::Accepted(accepted),
+                        );
+                    }
+                }),
+            );
     }
 
     /// Returns the total count of trading commands received by the engine.
@@ -1126,6 +1147,7 @@ impl ExecutionEngine {
             None, // exec_algorithm_params
             None, // exec_spawn_id
             None, // tags
+            Some(report.report_id),
         ) {
             Ok(initialized) => initialized,
             Err(e) => {
@@ -1202,6 +1224,7 @@ impl ExecutionEngine {
             None, // exec_algorithm_params
             None, // exec_spawn_id
             tags, // tags
+            Some(report.report_id),
         );
 
         self.materialize_external_order(
@@ -1579,6 +1602,88 @@ impl ExecutionEngine {
         self.handle_event(event);
     }
 
+    /// Dispatches a first acknowledgement through the execution engine on this thread.
+    pub fn dispatch_order_acknowledgement(event: &OrderAccepted) {
+        let handler = get_message_bus()
+            .borrow_mut()
+            .endpoint_map::<OrderAccepted>()
+            .get(EXEC_PROCESS_ORDER_ACKNOWLEDGEMENT.into())
+            .cloned();
+
+        let Some(handler) = handler else {
+            log::error!(
+                "Cannot dispatch order acknowledgement: no execution engine registered for {event}"
+            );
+            return;
+        };
+
+        handler.handle(event);
+    }
+
+    /// Returns the first valid acceptance with the cached client order ID.
+    ///
+    /// A prior acceptance, trigger, or fill makes the acknowledgement redundant,
+    /// even during a pending cancel or update. A venue update that confirms
+    /// submission also protects a pending command from a late acknowledgement.
+    #[must_use]
+    pub fn resolve_order_acknowledgement(&self, mut event: OrderAccepted) -> Option<OrderAccepted> {
+        let cache = self.cache.borrow();
+        let mapped_id = cache.client_order_id(&event.venue_order_id);
+        let order = cache
+            .order_ref(&event.client_order_id)
+            .or_else(|| mapped_id.and_then(|id| cache.order_ref(id)));
+
+        let Some(order) = order else {
+            log::error!(
+                "Cannot apply event to any order: {} and {} not found in the cache",
+                event.client_order_id,
+                event.venue_order_id,
+            );
+            return None;
+        };
+
+        if order.ts_accepted().is_some() || order.is_triggered() == Some(true) {
+            return None;
+        }
+
+        if order.venue_order_id().is_some()
+            && (order.is_pending_cancel() || order.is_pending_update())
+        {
+            return None;
+        }
+
+        let client_order_id = order.client_order_id();
+
+        let account_id = order.account_id().or_else(|| {
+            cache
+                .client_id(&client_order_id)
+                .and_then(|id| cache.account_id_for_client(id))
+                .copied()
+        });
+
+        if mapped_id.is_some_and(|id| *id != client_order_id)
+            || cache
+                .venue_order_id(&client_order_id)
+                .is_some_and(|id| *id != event.venue_order_id)
+            || event.trader_id != order.trader_id()
+            || event.strategy_id != order.strategy_id()
+            || event.instrument_id != order.instrument_id()
+            || account_id.is_some_and(|id| id != event.account_id)
+        {
+            log::error!(
+                "Order acknowledgement conflicts with cached order {client_order_id}: {event}"
+            );
+            return None;
+        }
+
+        event.client_order_id = client_order_id;
+        order
+            .status()
+            .transition(&OrderEventAny::Accepted(event))
+            .ok()?;
+        Some(event)
+    }
+
     /// Projects a reconciled fill onto its order without applying position or portfolio economics.
     pub fn project_reconciliation_fill(&mut self, fill: &OrderFilled) {
         self.handle_event_with_position_application(
@@ -1798,7 +1903,7 @@ impl ExecutionEngine {
             TradingCommand::SubmitOrder(cmd) => {
                 let order = self.cache.borrow().order_owned(&cmd.client_order_id);
                 if let Some(order) = order {
-                    self.deny_order(&order, &reason);
+                    self.deny_order(&order, &reason, Some(cmd.command_id));
                 }
             }
             TradingCommand::SubmitOrderList(cmd) => {
@@ -1807,7 +1912,7 @@ impl ExecutionEngine {
                     .borrow()
                     .orders_for_ids(&cmd.order_list.client_order_ids, &cmd);
 
-                self.deny_orders(&orders, &reason);
+                self.deny_orders(&orders, &reason, Some(cmd.command_id));
             }
             TradingCommand::ModifyOrder(cmd) => self.deny_modify_command(&cmd, &reason),
             TradingCommand::ModifyOrders(cmd) => {
@@ -1946,7 +2051,7 @@ impl ExecutionEngine {
 
         let reason = reason.to_string();
         for order in eligible_orders {
-            self.deny_order(order, &reason);
+            self.deny_order(order, &reason, Some(cmd.command_id));
         }
     }
 
@@ -2049,6 +2154,8 @@ impl ExecutionEngine {
             self.create_order_state_snapshot(&order);
         }
 
+        let command_id = cmd.command_id;
+
         if let Some(reason) = Self::check_client_order_venue(client, order.instrument_id().venue)
             .or_else(|| {
                 self.check_position_id_against_oms(
@@ -2060,7 +2167,7 @@ impl ExecutionEngine {
             })
         {
             let reason = reason.to_string();
-            self.deny_order(&order, &reason);
+            self.deny_order(&order, &reason, Some(command_id));
             return;
         }
 
@@ -2092,7 +2199,7 @@ impl ExecutionEngine {
             }
             .to_string();
 
-            self.deny_order(&order, &reason);
+            self.deny_order(&order, &reason, Some(command_id));
             return;
         }
 
@@ -2108,7 +2215,7 @@ impl ExecutionEngine {
             }
             .to_string();
 
-            self.deny_order(&order, &reason);
+            self.deny_order(&order, &reason, Some(command_id));
             return;
         }
 
@@ -2118,12 +2225,13 @@ impl ExecutionEngine {
     }
 
     fn handle_submit_order_list(&self, client: &dyn ExecutionClient, cmd: SubmitOrderList) {
+        let command_id = cmd.command_id;
         let (orders, added_client_order_ids) = self.load_order_list_orders(&cmd);
         self.snapshot_order_list_orders(&orders, &added_client_order_ids, true);
 
         if let Some(reason) = self.validate_order_list_submission(client, &cmd, &orders) {
             let reason = reason.to_string();
-            self.deny_orders(&orders, &reason);
+            self.deny_orders(&orders, &reason, Some(command_id));
             return;
         }
 
@@ -2154,7 +2262,7 @@ impl ExecutionEngine {
             }
             .to_string();
 
-            self.deny_orders(&orders, &reason);
+            self.deny_orders(&orders, &reason, Some(command_id));
             return;
         }
 
@@ -2177,7 +2285,7 @@ impl ExecutionEngine {
             }
             .to_string();
 
-            self.deny_orders(&orders, &reason);
+            self.deny_orders(&orders, &reason, Some(command_id));
             return;
         }
 
@@ -2405,11 +2513,18 @@ impl ExecutionEngine {
         );
 
         for (exec_algorithm_id, algorithm_command) in algorithm_commands {
+            let algorithm_command_id = algorithm_command.command_id;
+            self.cache
+                .borrow_mut()
+                .mark_cancel_all_derived_command(algorithm_command_id);
             let endpoint = format!("{exec_algorithm_id}.execute");
             msgbus::send_any(
                 endpoint.into(),
                 &TradingCommand::CancelOrder(algorithm_command),
             );
+            self.cache
+                .borrow_mut()
+                .take_cancel_all_derived_command(&algorithm_command_id);
         }
     }
 
@@ -2439,7 +2554,7 @@ impl ExecutionEngine {
                 continue;
             }
 
-            let mut child = CancelOrder::new(
+            let child = CancelOrder::new(
                 command.trader_id,
                 Some(client_id),
                 order.strategy_id(),
@@ -2450,9 +2565,9 @@ impl ExecutionEngine {
                 command.ts_init,
                 command.params.clone(),
                 correlation_id,
+                Some(command.command_id),
             );
 
-            child.causation_id = Some(command.command_id);
             algorithm_commands.push((exec_algorithm_id, child));
         }
 
@@ -2513,7 +2628,7 @@ impl ExecutionEngine {
     }
 
     fn create_cancel_all_child(command: &CancelAllOrders, client_id: ClientId) -> CancelAllOrders {
-        let mut child = CancelAllOrders::new(
+        CancelAllOrders::new(
             command.trader_id,
             Some(client_id),
             command.strategy_id,
@@ -2523,9 +2638,8 @@ impl ExecutionEngine {
             command.ts_init,
             command.params.clone(),
             command.correlation_id.or(Some(command.command_id)),
-        );
-        child.causation_id = Some(command.command_id);
-        child
+            Some(command.command_id),
+        )
     }
 
     fn handle_batch_cancel_orders(&self, client: &dyn ExecutionClient, cmd: BatchCancelOrders) {
@@ -4744,13 +4858,13 @@ impl ExecutionEngine {
         }
     }
 
-    fn deny_orders(&self, orders: &[OrderAny], reason: &str) {
+    fn deny_orders(&self, orders: &[OrderAny], reason: &str, causation_id: Option<UUID4>) {
         for order in orders {
-            self.deny_order(order, reason);
+            self.deny_order(order, reason, causation_id);
         }
     }
 
-    fn deny_order(&self, order: &OrderAny, reason: &str) {
+    fn deny_order(&self, order: &OrderAny, reason: &str, causation_id: Option<UUID4>) {
         let denied = OrderDenied::new(
             order.trader_id(),
             order.strategy_id(),
@@ -4760,6 +4874,7 @@ impl ExecutionEngine {
             UUID4::new(),
             self.clock.borrow().timestamp_ns(),
             self.clock.borrow().timestamp_ns(),
+            causation_id,
         );
 
         let event = OrderEventAny::Denied(denied);
@@ -4801,7 +4916,7 @@ impl ExecutionEngine {
             command.venue_order_id,
         );
 
-        let mut event = OrderModifyDenied::new(
+        let event = OrderModifyDenied::new(
             denial.trader_id,
             denial.strategy_id,
             denial.instrument_id,
@@ -4812,8 +4927,9 @@ impl ExecutionEngine {
             denial.ts_now,
             denial.venue_order_id,
             denial.account_id,
+            Some(command.command_id),
         );
-        event.causation_id = Some(command.command_id);
+
         self.publish_command_denied(&OrderEventAny::ModifyDenied(event));
     }
 
@@ -4826,7 +4942,7 @@ impl ExecutionEngine {
             command.venue_order_id,
         );
 
-        let mut event = OrderCancelDenied::new(
+        let event = OrderCancelDenied::new(
             denial.trader_id,
             denial.strategy_id,
             denial.instrument_id,
@@ -4837,8 +4953,9 @@ impl ExecutionEngine {
             denial.ts_now,
             denial.venue_order_id,
             denial.account_id,
+            Some(command.command_id),
         );
-        event.causation_id = Some(command.command_id);
+
         self.publish_command_denied(&OrderEventAny::CancelDenied(event));
     }
 
@@ -5368,6 +5485,7 @@ mod tests {
             None,
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         )

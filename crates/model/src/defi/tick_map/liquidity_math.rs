@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -25,20 +25,12 @@ use crate::defi::{pool_analysis::error::LiquidityMathError, tick_map::tick::Pool
 pub fn try_liquidity_math_add(x: u128, y: i128) -> Result<u128, LiquidityMathError> {
     if y < 0 {
         let delta = y.unsigned_abs();
-        let z = x.wrapping_sub(delta);
-        if z >= x {
-            return Err(LiquidityMathError::Underflow { current: x, delta });
-        }
-
-        Ok(z)
+        x.checked_sub(delta)
+            .ok_or(LiquidityMathError::Underflow { current: x, delta })
     } else {
         let delta = y as u128;
-        let z = x.wrapping_add(delta);
-        if z < x {
-            return Err(LiquidityMathError::Overflow { current: x, delta });
-        }
-
-        Ok(z)
+        x.checked_add(delta)
+            .ok_or(LiquidityMathError::Overflow { current: x, delta })
     }
 }
 
@@ -81,8 +73,8 @@ pub fn tick_spacing_to_max_liquidity_per_tick(tick_spacing: i32) -> u128 {
     assert!(tick_spacing != 0, "Tick spacing must be non-zero");
 
     // Calculate min and max tick aligned to tick spacing
-    let min_tick = (PoolTick::MIN_TICK / tick_spacing) * tick_spacing;
-    let max_tick = (PoolTick::MAX_TICK / tick_spacing) * tick_spacing;
+    let min_tick = PoolTick::get_min_tick(tick_spacing);
+    let max_tick = PoolTick::get_max_tick(tick_spacing);
 
     // Calculate total number of ticks, cast to i64 to avoid potential overflow in subtraction
     let num_ticks = ((i64::from(max_tick) - i64::from(min_tick)) / i64::from(tick_spacing)) + 1;

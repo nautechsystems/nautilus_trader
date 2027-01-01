@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -27,9 +27,9 @@ use nautilus_model::{
 };
 use nautilus_serialization::arrow::{
     ArrowSchemaProvider, DecodeDataFromRecordBatch, EncodeToRecordBatch, EncodingError,
-    decode_decimal_price, decode_decimal_quantity, decode_timestamp, enum_dictionary_array,
-    enum_dictionary_data_type, extract_column, fixed_decimal_data_type, price_decimal_array,
-    quantity_decimal_array, timestamp_array, timestamp_data_type,
+    KEY_TYPE_NAME, decode_decimal_price, decode_decimal_quantity, decode_timestamp,
+    enum_dictionary_array, enum_dictionary_data_type, extract_column, fixed_decimal_data_type,
+    price_decimal_array, quantity_decimal_array, timestamp_array, timestamp_data_type,
 };
 
 use super::{EnumColumn, parse_metadata};
@@ -124,7 +124,7 @@ impl EncodeToRecordBatch for DatabentoImbalance {
             self.ref_price.precision,
             self.paired_qty.precision,
         );
-        metadata.insert("type_name".to_string(), "DatabentoImbalance".to_string());
+        metadata.insert(KEY_TYPE_NAME.to_string(), "DatabentoImbalance".to_string());
         metadata
     }
 }
@@ -308,51 +308,11 @@ mod tests {
         assert_eq!(schema.field(0).data_type(), &fixed_decimal_data_type());
         assert_eq!(schema.field(5).data_type(), &enum_dictionary_data_type());
         assert_eq!(schema.field(8).data_type(), &timestamp_data_type());
-    }
 
-    #[rstest]
-    fn test_encode_batch() {
-        let instrument_id = InstrumentId::from("AAPL.XNAS");
         let metadata = test_metadata();
-        let data = vec![test_imbalance(instrument_id)];
-        let batch = DatabentoImbalance::encode_batch(&metadata, &data).unwrap();
-
-        assert_eq!(batch.num_rows(), 1);
-        assert_eq!(batch.num_columns(), 10);
-    }
-
-    #[rstest]
-    fn test_encode_decode_round_trip() {
-        let instrument_id = InstrumentId::from("AAPL.XNAS");
-        let metadata = test_metadata();
-        let original = vec![test_imbalance(instrument_id)];
-        let batch = DatabentoImbalance::encode_batch(&metadata, &original).unwrap();
-        let decoded = decode_imbalance_batch(&metadata, &batch).unwrap();
-
-        assert_eq!(decoded.len(), 1);
-        assert_eq!(decoded[0].instrument_id, instrument_id);
-        assert_eq!(decoded[0].ref_price, original[0].ref_price);
-        assert_eq!(
-            decoded[0].cont_book_clr_price,
-            original[0].cont_book_clr_price
-        );
-        assert_eq!(
-            decoded[0].auct_interest_clr_price,
-            original[0].auct_interest_clr_price
-        );
-        assert_eq!(decoded[0].paired_qty, original[0].paired_qty);
-        assert_eq!(
-            decoded[0].total_imbalance_qty,
-            original[0].total_imbalance_qty
-        );
-        assert_eq!(decoded[0].side, original[0].side);
-        assert_eq!(
-            decoded[0].significant_imbalance,
-            original[0].significant_imbalance
-        );
-        assert_eq!(decoded[0].ts_event, original[0].ts_event);
-        assert_eq!(decoded[0].ts_recv, original[0].ts_recv);
-        assert_eq!(decoded[0].ts_init, original[0].ts_init);
+        let schema_with_metadata = DatabentoImbalance::get_schema(Some(metadata.clone()));
+        assert_eq!(schema_with_metadata.metadata(), &metadata);
+        assert_eq!(schema_with_metadata.fields().len(), 10);
     }
 
     #[rstest]
@@ -416,37 +376,10 @@ mod tests {
 
         let batch = DatabentoImbalance::encode_batch(&metadata, &original).unwrap();
         assert_eq!(batch.num_rows(), 3);
+        assert_eq!(batch.num_columns(), 10);
 
         let decoded = decode_imbalance_batch(&metadata, &batch).unwrap();
-        assert_eq!(decoded.len(), 3);
-        for (orig, dec) in original.iter().zip(decoded.iter()) {
-            assert_eq!(dec.instrument_id, orig.instrument_id);
-            assert_eq!(dec.ref_price, orig.ref_price);
-            assert_eq!(dec.side, orig.side);
-            assert_eq!(dec.significant_imbalance, orig.significant_imbalance);
-            assert_eq!(dec.ts_event, orig.ts_event);
-        }
-    }
-
-    #[rstest]
-    fn test_imbalance_to_arrow_record_batch_round_trip() {
-        let instrument_id = InstrumentId::from("AAPL.XNAS");
-        let original = vec![test_imbalance(instrument_id)];
-        let batch = imbalance_to_arrow_record_batch(&original).unwrap();
-        let metadata = batch.schema_ref().metadata().into();
-        let decoded = decode_imbalance_batch(&metadata, &batch).unwrap();
-
-        assert_eq!(decoded.len(), 1);
-        assert_eq!(decoded[0].ref_price, original[0].ref_price);
-        assert_eq!(decoded[0].paired_qty, original[0].paired_qty);
-    }
-
-    #[rstest]
-    fn test_get_schema_with_metadata() {
-        let metadata = test_metadata();
-        let schema = DatabentoImbalance::get_schema(Some(metadata.clone()));
-        assert_eq!(schema.metadata(), &metadata);
-        assert_eq!(schema.fields().len(), 10);
+        assert_eq!(decoded, original);
     }
 
     #[rstest]
@@ -468,34 +401,6 @@ mod tests {
     }
 
     #[rstest]
-    fn test_decode_data_batch_produces_custom_data() {
-        let instrument_id = InstrumentId::from("AAPL.XNAS");
-        let metadata = test_metadata();
-        let original = vec![test_imbalance(instrument_id)];
-        let batch = DatabentoImbalance::encode_batch(&metadata, &original).unwrap();
-        let data_vec = DatabentoImbalance::decode_data_batch(&metadata, batch).unwrap();
-
-        assert_eq!(data_vec.len(), 1);
-        match &data_vec[0] {
-            Data::Custom(custom) => {
-                assert_eq!(custom.data.type_name(), "DatabentoImbalance");
-                let imbalance = custom
-                    .data
-                    .as_any()
-                    .downcast_ref::<DatabentoImbalance>()
-                    .unwrap();
-                assert_eq!(imbalance.instrument_id, instrument_id);
-                assert_eq!(imbalance.ref_price, original[0].ref_price);
-                assert_eq!(imbalance.paired_qty, original[0].paired_qty);
-                assert_eq!(imbalance.side, original[0].side);
-                assert_eq!(imbalance.ts_event, original[0].ts_event);
-                assert_eq!(imbalance.ts_init, original[0].ts_init);
-            }
-            other => panic!("Expected Data::Custom, was {other:?}"),
-        }
-    }
-
-    #[rstest]
     fn test_decode_data_batch_multiple_rows() {
         let instrument_id = InstrumentId::from("AAPL.XNAS");
         let metadata = test_metadata();
@@ -510,14 +415,13 @@ mod tests {
         for (i, data) in data_vec.iter().enumerate() {
             match data {
                 Data::Custom(custom) => {
+                    assert_eq!(custom.data.type_name(), "DatabentoImbalance");
                     let imbalance = custom
                         .data
                         .as_any()
                         .downcast_ref::<DatabentoImbalance>()
                         .unwrap();
-                    assert_eq!(imbalance.instrument_id, original[i].instrument_id);
-                    assert_eq!(imbalance.side, original[i].side);
-                    assert_eq!(imbalance.ts_event, original[i].ts_event);
+                    assert_eq!(imbalance, &original[i]);
                 }
                 other => panic!("Expected Data::Custom, was {other:?}"),
             }

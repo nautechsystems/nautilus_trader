@@ -1,5 +1,5 @@
 # -------------------------------------------------------------------------------------------------
-#  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+#  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 #  https://nautechsystems.io
 #
 #  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -28,7 +28,8 @@ async def load_binance_instruments(config: BinanceDataClientConfig) -> list[obje
 
     This is the Python v2 replacement for constructing a cached low-level HTTP client
     and a product-specific v1 instrument provider. The embedded ``instrument_provider``
-    config controls selection, filters, parser warnings, and commission queries.
+    config controls selection, filters, and parser warnings. Loading instruments
+    does not query account commission rates.
 
     """
     return await asyncio.to_thread(_load_binance_instruments, config)

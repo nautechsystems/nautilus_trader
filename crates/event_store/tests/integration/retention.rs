@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -13,15 +13,18 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
+#[cfg(unix)]
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
 use indexmap::IndexMap;
 use nautilus_core::UnixNanos;
 use nautilus_event_store::{
-    AppendEntry, EventStore, EventStoreEntry, Headers, RedbBackend, RegisteredComponents,
-    RetentionMode, RetentionRun, RunManifest, RunStatus, SnapshotAnchor, SnapshotAnchorStatus,
-    Topic, compute_entry_hash, plan_redb_retention, plan_retention,
+    AppendEntry, EventStore, EventStoreEntry, EventStoreError, Headers, RedbBackend,
+    RegisteredComponents, RetentionMode, RetentionRun, RunManifest, RunStatus, SnapshotAnchor,
+    SnapshotAnchorStatus, Topic, codec, compute_entry_hash, list_redb_sealed_runs,
+    plan_redb_retention, plan_retention,
 };
 use rstest::rstest;
 use tempfile::TempDir;
@@ -333,4 +336,197 @@ fn overwrite_snapshot_anchor(path: &Path) {
 
 fn run_ids(runs: &[RetentionRun]) -> Vec<&str> {
     runs.iter().map(RetentionRun::run_id).collect()
+}
+
+fn write_redb_run_for_instance(
+    base_dir: &Path,
+    instance_id: &str,
+    run_id: &str,
+    start_ts_init: u64,
+    status: RunStatus,
+    record_anchor: bool,
+) -> PathBuf {
+    let mut run_manifest = manifest(run_id, start_ts_init, RunStatus::Running);
+    run_manifest.instance_id = instance_id.to_string();
+    let mut backend = RedbBackend::new(base_dir);
+    backend.open_run(run_manifest).expect("open run");
+    backend
+        .append_batch(&[append_with(1, start_ts_init)])
+        .expect("append");
+
+    if record_anchor {
+        backend
+            .record_snapshot_anchor(SnapshotAnchor::new(1, "cache://snapshots/1", "blake3:abc"))
+            .expect("record anchor");
+    }
+
+    let path = backend.current_path().expect("path").to_path_buf();
+    backend.seal(status).expect("seal");
+    path
+}
+
+fn overwrite_manifest_row(path: &Path, updated: &RunManifest) {
+    let manifest_table: redb::TableDefinition<&str, &[u8]> = redb::TableDefinition::new("manifest");
+    let encoded = codec::encode_to_vec(updated).expect("encode manifest");
+    let db = redb::Database::create(path).expect("open redb");
+    let txn = db.begin_write().expect("begin write");
+
+    {
+        let mut table = txn.open_table(manifest_table).expect("open table");
+        table
+            .insert("current", encoded.as_slice())
+            .expect("overwrite manifest");
+    }
+
+    txn.commit().expect("commit overwrite");
+}
+
+#[rstest]
+fn redb_retention_blocks_traversal_and_absolute_manifest_run_ids() {
+    let tmp = TempDir::new().expect("tempdir");
+
+    // Older sealed run in another instance directory that an attacker tries to pull into
+    // `reclaim_candidates` via a tampered `manifest.run_id`.
+    let victim_path = write_redb_run_for_instance(
+        tmp.path(),
+        "other-instance",
+        "victim",
+        1,
+        RunStatus::Ended,
+        true,
+    );
+    let victim_abs_run_id = victim_path
+        .with_extension("")
+        .to_string_lossy()
+        .into_owned();
+
+    // Healthy newer run in INSTANCE_ID with a valid snapshot anchor so older runs would be
+    // selected for reclamation if they were admitted.
+    let good_path = write_redb_run(tmp.path(), "run-good", 100, RunStatus::Ended, true);
+
+    let tampered_rel_path = write_redb_run(tmp.path(), "tampered-rel", 2, RunStatus::Ended, true);
+    let rel_manifest = manifest("../other-instance/victim", 2, RunStatus::Ended);
+    overwrite_manifest_row(&tampered_rel_path, &rel_manifest);
+
+    let tampered_abs_path = write_redb_run(tmp.path(), "tampered-abs", 3, RunStatus::Ended, true);
+    let abs_manifest = manifest(&victim_abs_run_id, 3, RunStatus::Ended);
+    overwrite_manifest_row(&tampered_abs_path, &abs_manifest);
+
+    let tampered_stem_path = write_redb_run(tmp.path(), "tampered-stem", 4, RunStatus::Ended, true);
+    let stem_manifest = manifest("run-good", 4, RunStatus::Ended);
+    overwrite_manifest_row(&tampered_stem_path, &stem_manifest);
+
+    let canonical_instance_dir =
+        std::fs::canonicalize(tmp.path().join(INSTANCE_ID)).expect("canonical instance dir");
+    let canonical_good = std::fs::canonicalize(&good_path).expect("canonical good path");
+
+    for mode in [
+        RetentionMode::Bounded { keep_last: 1 },
+        RetentionMode::SnapshotAnchored,
+    ] {
+        let plan = plan_redb_retention(tmp.path(), INSTANCE_ID, mode).expect("plan retention");
+
+        assert_eq!(run_ids(&plan.sealed_runs), vec!["run-good"]);
+        assert_eq!(plan.sealed_runs[0].path, canonical_good);
+        assert!(
+            plan.sealed_runs[0]
+                .path
+                .starts_with(&canonical_instance_dir)
+        );
+        assert!(
+            plan.reclaim_candidates.is_empty(),
+            "out-of-scope runs must never enter reclaim_candidates, was {:?}",
+            plan.reclaim_candidates,
+        );
+    }
+}
+
+#[rstest]
+#[case::parent_traversal("../other-instance")]
+#[case::empty("")]
+#[case::dot_dot("..")]
+fn redb_retention_rejects_invalid_instance_id(#[case] instance_id: &str) {
+    let tmp = TempDir::new().expect("tempdir");
+    write_redb_run_for_instance(
+        tmp.path(),
+        "other-instance",
+        "victim",
+        1,
+        RunStatus::Ended,
+        true,
+    );
+
+    match list_redb_sealed_runs(tmp.path(), instance_id) {
+        Err(EventStoreError::Backend(msg)) => {
+            assert!(msg.contains("single safe path segment"), "msg was: {msg}");
+        }
+        other => panic!("expected invalid-segment Backend error, was {other:?}"),
+    }
+
+    match plan_redb_retention(tmp.path(), instance_id, RetentionMode::SnapshotAnchored) {
+        Err(EventStoreError::Backend(msg)) => {
+            assert!(msg.contains("single safe path segment"), "msg was: {msg}");
+        }
+        other => panic!("expected invalid-segment Backend error, was {other:?}"),
+    }
+}
+
+#[cfg(unix)]
+#[rstest]
+fn redb_retention_works_with_symlinked_base_dir() {
+    let tmp = TempDir::new().expect("tempdir");
+    let real_base = tmp.path().join("real-base");
+    std::fs::create_dir_all(&real_base).expect("create real base");
+    let linked_base = tmp.path().join("linked-base");
+    symlink(&real_base, &linked_base).expect("symlink base_dir");
+
+    let old_path = write_redb_run(&linked_base, "run-1", 1, RunStatus::Ended, true);
+    let _ = write_redb_run(&linked_base, "run-2", 2, RunStatus::Ended, true);
+
+    let plan = plan_redb_retention(
+        &linked_base,
+        INSTANCE_ID,
+        RetentionMode::Bounded { keep_last: 1 },
+    )
+    .expect("plan retention through symlinked base_dir");
+
+    assert_eq!(run_ids(&plan.sealed_runs), vec!["run-1", "run-2"]);
+    assert_eq!(run_ids(&plan.reclaim_candidates), vec!["run-1"]);
+    assert_eq!(
+        plan.reclaim_candidates[0].path,
+        std::fs::canonicalize(&old_path).expect("canonical old path"),
+    );
+}
+
+#[cfg(unix)]
+#[rstest]
+fn redb_retention_excludes_symlink_run_files_and_rejects_symlink_instance_dir() {
+    let tmp = TempDir::new().expect("tempdir");
+    let base = tmp.path().join("base");
+    let outside = tmp.path().join("outside");
+    std::fs::create_dir_all(&base).expect("create base");
+
+    // Outside sealed run carrying INSTANCE_ID and stem-matching run_id so only symlink
+    // containment prevents it from being opened and marked for reclamation.
+    let outside_victim =
+        write_redb_run_for_instance(&outside, INSTANCE_ID, "victim", 1, RunStatus::Ended, true);
+
+    let good_path = write_redb_run(&base, "run-good", 100, RunStatus::Ended, true);
+    let canonical_good = std::fs::canonicalize(&good_path).expect("canonical good path");
+    symlink(&outside_victim, base.join(INSTANCE_ID).join("victim.redb"))
+        .expect("symlink outside run");
+
+    let plan = plan_redb_retention(&base, INSTANCE_ID, RetentionMode::SnapshotAnchored)
+        .expect("plan retention");
+    assert_eq!(run_ids(&plan.sealed_runs), vec!["run-good"]);
+    assert_eq!(plan.sealed_runs[0].path, canonical_good);
+    assert!(plan.reclaim_candidates.is_empty());
+
+    // Symlinked instance directory escaping base_dir must be rejected outright
+    symlink(outside.join(INSTANCE_ID), base.join("escaped-instance"))
+        .expect("symlink instance dir");
+    assert!(list_redb_sealed_runs(&base, "escaped-instance").is_err());
+    assert!(
+        plan_redb_retention(&base, "escaped-instance", RetentionMode::SnapshotAnchored).is_err()
+    );
 }

@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -16,8 +16,6 @@
 //! HTTP response parsing utilities for the Derive execution client.
 
 use anyhow::Context;
-#[cfg(test)]
-use nautilus_core::string::secret::SecretString;
 use nautilus_core::{Params, UUID4, UnixNanos, datetime::NANOSECONDS_IN_MILLISECOND};
 use nautilus_model::{
     enums::{AvgPxReconciliation, LiquiditySide, OrderType, PositionSide},
@@ -109,11 +107,7 @@ pub(crate) fn parse_derive_order_to_report_with_precision(
     }
 
     if order_type_has_limit_price(order_type) {
-        anyhow::ensure!(
-            order.limit_price > Decimal::ZERO,
-            "Derive limit_price must be positive"
-        );
-        report = report.with_price(price_from_decimal(
+        report = report.with_price(positive_price_from_decimal(
             order.limit_price,
             price_precision,
             "limit_price",
@@ -121,11 +115,7 @@ pub(crate) fn parse_derive_order_to_report_with_precision(
     }
 
     if let Some(trigger_price) = order.trigger_price {
-        anyhow::ensure!(
-            trigger_price > Decimal::ZERO,
-            "Derive trigger_price must be positive"
-        );
-        report = report.with_trigger_price(price_from_decimal(
+        report = report.with_trigger_price(positive_price_from_decimal(
             trigger_price,
             price_precision,
             "trigger_price",
@@ -142,29 +132,43 @@ pub(crate) fn parse_derive_order_to_report_with_precision(
     }
 
     report.post_only = post_only;
+    report.cancel_reason = resolve_order_cancel_reason(order);
+
+    Ok(report)
+}
+
+fn positive_price_from_decimal(
+    value: Decimal,
+    precision: Option<u8>,
+    field: &str,
+) -> anyhow::Result<Price> {
+    anyhow::ensure!(value > Decimal::ZERO, "Derive {field} must be positive");
+    price_from_decimal(value, precision, field)
+}
+
+fn resolve_order_cancel_reason(order: &DeriveOrder) -> Option<String> {
     let trigger_reject_message = order
         .trigger_reject_message
         .as_deref()
         .filter(|message| !message.is_empty());
-    let cancel_reason =
-        trigger_reject_message.map_or_else(|| order.cancel_reason.to_string(), str::to_owned);
-    if order.order_status == DeriveOrderStatus::Cancelled
-        || (order.order_status == DeriveOrderStatus::Rejected
-            && (trigger_reject_message.is_some()
-                || derive_rejection_due_post_only(None, &cancel_reason)))
-    {
-        report.cancel_reason = Some(if order.order_status == DeriveOrderStatus::Rejected {
-            log::debug!(
-                "Derive native rejection for {}: {cancel_reason}",
-                order.order_id
-            );
-            strategy_rejection_reason(&cancel_reason)
-        } else {
-            cancel_reason
-        });
-    }
 
-    Ok(report)
+    match order.order_status {
+        DeriveOrderStatus::Cancelled => Some(
+            trigger_reject_message.map_or_else(|| order.cancel_reason.to_string(), str::to_owned),
+        ),
+        DeriveOrderStatus::Rejected => {
+            let reason = trigger_reject_message
+                .map_or_else(|| order.cancel_reason.to_string(), str::to_owned);
+
+            if trigger_reject_message.is_none() && !derive_rejection_due_post_only(None, &reason) {
+                return None;
+            }
+
+            log::debug!("Derive native rejection for {}: {reason}", order.order_id);
+            Some(strategy_rejection_reason(&reason))
+        }
+        _ => None,
+    }
 }
 
 fn order_type_has_limit_price(order_type: OrderType) -> bool {
@@ -552,13 +556,14 @@ pub(crate) struct CommissionError {
 }
 
 pub(crate) fn ms_to_nanos(value: i64) -> UnixNanos {
-    let clamped = u64::try_from(value.max(0)).unwrap_or(0);
+    let clamped = u64::try_from(value).unwrap_or(0);
     UnixNanos::from(clamped.saturating_mul(NANOSECONDS_IN_MILLISECOND))
 }
 
 #[cfg(test)]
 mod tests {
     use indexmap::IndexMap;
+    use nautilus_core::string::secret::SecretString;
     use nautilus_model::enums::{OrderSide, OrderStatus, OrderType, TimeInForce, TriggerType};
     use rstest::rstest;
     use rust_decimal_macros::dec;
@@ -576,7 +581,7 @@ mod tests {
                 time_in_force_to_derive,
             },
         },
-        http::models::DeriveCollateral,
+        http::models::{DeriveCollateral, DeriveVaultDepositHold},
     };
 
     fn sample_order() -> DeriveOrder {
@@ -947,6 +952,78 @@ mod tests {
 
         assert_eq!(report.order_status, OrderStatus::Rejected);
         assert_eq!(report.cancel_reason.as_deref(), Some(expected));
+    }
+
+    #[rstest]
+    #[case::zero_limit(dec!(0), None, "limit_price")]
+    #[case::negative_limit(dec!(-1), None, "limit_price")]
+    #[case::zero_trigger(dec!(3500), Some(dec!(0)), "trigger_price")]
+    #[case::negative_trigger(dec!(3500), Some(dec!(-1)), "trigger_price")]
+    fn test_parse_order_rejects_non_positive_prices(
+        #[case] limit_price: Decimal,
+        #[case] trigger_price: Option<Decimal>,
+        #[case] field: &str,
+    ) {
+        let mut order = sample_order();
+        order.limit_price = limit_price;
+        order.trigger_price = trigger_price;
+        let account_id = AccountId::new("DERIVE-001");
+
+        let err = parse_derive_order_to_report(&order, account_id, UnixNanos::from(1))
+            .expect_err("non-positive price must be rejected");
+        assert!(
+            err.to_string()
+                .contains(&format!("Derive {field} must be positive")),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[rstest]
+    #[case::rejected_empty_trigger_msg(
+        DeriveOrderStatus::Rejected,
+        DeriveOrderCancelReason::InsufficientMargin,
+        Some(""),
+        None
+    )]
+    #[case::rejected_non_post_only_without_trigger_msg(
+        DeriveOrderStatus::Rejected,
+        DeriveOrderCancelReason::InsufficientMargin,
+        None,
+        None
+    )]
+    #[case::cancelled_empty_trigger_msg_falls_back(
+        DeriveOrderStatus::Cancelled,
+        DeriveOrderCancelReason::UserRequest,
+        Some(""),
+        Some("user_request")
+    )]
+    #[case::cancelled_with_trigger_msg(
+        DeriveOrderStatus::Cancelled,
+        DeriveOrderCancelReason::TriggerFailed,
+        Some("trigger failed"),
+        Some("trigger failed")
+    )]
+    fn test_resolve_order_cancel_reason_matrix(
+        #[case] status: DeriveOrderStatus,
+        #[case] cancel_reason: DeriveOrderCancelReason,
+        #[case] trigger_reject_message: Option<&str>,
+        #[case] expected: Option<&str>,
+    ) {
+        let mut order = sample_order();
+        order.order_status = status;
+        order.cancel_reason = cancel_reason;
+        order.trigger_reject_message = trigger_reject_message.map(str::to_owned);
+        let account_id = AccountId::new("DERIVE-001");
+
+        let report = parse_derive_order_to_report(&order, account_id, UnixNanos::from(1)).unwrap();
+        assert_eq!(report.cancel_reason.as_deref(), expected);
+    }
+
+    #[rstest]
+    #[case(-1_i64)]
+    #[case(i64::MIN)]
+    fn test_ms_to_nanos_clamps_negative_values(#[case] value: i64) {
+        assert_eq!(ms_to_nanos(value), UnixNanos::from(0));
     }
 
     #[rstest]
@@ -1676,7 +1753,7 @@ mod tests {
         position.initial_margin = dec!(400.123);
         position.maintenance_margin = dec!(300.234);
         subaccount.positions = vec![position];
-        subaccount.vault_deposit_holds = vec![crate::http::models::DeriveVaultDepositHold {
+        subaccount.vault_deposit_holds = vec![DeriveVaultDepositHold {
             amount: dec!(0.000000000123456789),
             asset_name: "ETH".into(),
             currency: "ETH".into(),

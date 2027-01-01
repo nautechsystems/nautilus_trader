@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -35,7 +35,7 @@ use nautilus_network::{
 };
 use serde::{Serialize, de::DeserializeOwned};
 use tokio_util::sync::CancellationToken;
-use url::Url;
+use url::{Host, Origin, Url};
 
 use super::{
     error::KalshiHttpError,
@@ -67,6 +67,7 @@ static QUOTAS: LazyLock<Mutex<QuotaOwners>> = LazyLock::new(|| Mutex::new(HashMa
 pub struct KalshiHttpClient {
     client: HttpClient,
     base_url: SecretString,
+    base_url_read: SecretString,
     credential: Option<Arc<KalshiCredential>>,
     cancellation: CancellationToken,
     dispatch_check: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
@@ -1278,7 +1279,12 @@ impl KalshiHttpClient {
             ));
         }
 
-        let mut url = Url::parse(self.base_url.expose_secret())
+        let base_url = if method == Method::GET {
+            &self.base_url_read
+        } else {
+            &self.base_url
+        };
+        let mut url = Url::parse(base_url.expose_secret())
             .map_err(|_| KalshiHttpError::Validation("invalid base URL"))?;
         url.path_segments_mut()
             .map_err(|()| KalshiHttpError::Validation("invalid base URL"))?
@@ -1493,10 +1499,20 @@ impl KalshiHttpClient {
         .as_ref()
         .to_vec();
         let mut client = Self::build(config)?;
-        let origin = Url::parse(config.http_url())?
-            .origin()
-            .ascii_serialization();
-        let key = (origin, fingerprint);
+        let mut origin = Url::parse(config.http_url())?.origin();
+        // The dedicated read and trading hosts draw from the same account limits
+        if let Origin::Tuple(_, Host::Domain(host), _) = &mut origin {
+            match host.strip_suffix('.').unwrap_or(host) {
+                "external-api.kalshi.com" | "external-api-read.kalshi.com" => {
+                    *host = "external-api.kalshi.com".to_owned();
+                }
+                "external-api.demo.kalshi.co" | "external-api-read.demo.kalshi.co" => {
+                    *host = "external-api.demo.kalshi.co".to_owned();
+                }
+                _ => {}
+            }
+        }
+        let key = (origin.ascii_serialization(), fingerprint);
         let mut owners = QUOTAS.lock().expect("quota registry lock is not poisoned");
         if let (Some(existing), Some(requested)) = (owners.get(&key), quota.as_ref()) {
             anyhow::ensure!(
@@ -1523,6 +1539,7 @@ impl KalshiHttpClient {
     fn build(config: &KalshiDataClientConfig) -> anyhow::Result<Self> {
         config.validate()?;
         let base_url = SecretString::from(config.http_url().trim_end_matches('/'));
+        let base_url_read = SecretString::from(config.http_read_url().trim_end_matches('/'));
         let client = HttpClient::builder()
             .headers(create_standard_nautilus_headers().into_iter().collect())
             .timeout_secs(config.http_timeout_secs)
@@ -1541,6 +1558,7 @@ impl KalshiHttpClient {
         Ok(Self {
             client,
             base_url,
+            base_url_read,
             credential: None,
             cancellation: CancellationToken::new(),
             dispatch_check: None,
@@ -1744,6 +1762,7 @@ impl Debug for KalshiHttpClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct(stringify!(KalshiHttpClient))
             .field("base_url", &self.base_url)
+            .field("base_url_read", &self.base_url_read)
             .finish_non_exhaustive()
     }
 }

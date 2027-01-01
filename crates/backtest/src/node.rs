@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -482,7 +482,9 @@ fn load_catalog_instruments(
         .iter()
         .map(ToString::to_string)
         .collect();
-    let query = CatalogInstrumentQuery::new().with_instrument_ids((!ids.is_empty()).then_some(ids));
+    let query = CatalogInstrumentQuery::new()
+        .with_instrument_ids((!ids.is_empty()).then_some(ids))
+        .with_instrument_type(config.instrument_type());
     let instruments = catalog.instruments(&query)?;
 
     if let Some(ids) = query.instrument_ids
@@ -522,13 +524,6 @@ fn validate_data_configs(config: &BacktestRunConfig) -> anyhow::Result<()> {
         .collect();
 
     for data_config in config.data() {
-        if let (Some(start), Some(end)) = (data_config.start_time(), data_config.end_time()) {
-            anyhow::ensure!(
-                start <= end,
-                "Data config start_time ({start}) must be <= end_time ({end})"
-            );
-        }
-
         for instrument_id in data_config.get_instrument_ids()? {
             let venue = instrument_id.venue.to_string();
             anyhow::ensure!(
@@ -874,6 +869,36 @@ enum QueryMode {
     Replay,
 }
 
+fn build_catalog_query(
+    config: &BacktestDataConfig,
+    start: Option<UnixNanos>,
+    end: Option<UnixNanos>,
+    mode: QueryMode,
+) -> CatalogQuery {
+    let mut query = CatalogQuery::new(config.data_type().clone())
+        .with_identifiers(config.query_identifiers())
+        .with_instrument_type(config.instrument_type())
+        .with_range(
+            config.start_time().max(start),
+            config.end_time().into_iter().chain(end).min(),
+        )
+        .with_where_clause(config.filter_expr().map(str::to_string));
+
+    let mut params = config.params().map_or_default(|params| (**params).clone());
+    params.insert(
+        "optimize_file_loading".to_string(),
+        config.optimize_file_loading().into(),
+    );
+
+    if matches!(mode, QueryMode::Replay) && *config.data_type() == NautilusDataType::Instrument {
+        // Instrument queries can otherwise return a definition from before the range
+        params.insert("only_last".to_string(), false.into());
+    }
+
+    query.params = Some(Params::new(params));
+    query
+}
+
 fn dispatch_batch_query(
     catalog: &mut DataCatalog,
     config: &BacktestDataConfig,
@@ -882,25 +907,7 @@ fn dispatch_batch_query(
     mode: QueryMode,
 ) -> anyhow::Result<impl Iterator<Item = anyhow::Result<DataBatch>> + use<>> {
     catalog.reset_session();
-    let mut query = CatalogQuery::new(config.data_type().clone())
-        .with_identifiers(config.query_identifiers())
-        .with_range(
-            max_opt(config.start_time(), start),
-            min_opt(config.end_time(), end),
-        )
-        .with_where_clause(config.filter_expr().map(str::to_string));
-
-    let mut params = IndexMap::from([(
-        "optimize_file_loading".to_string(),
-        config.optimize_file_loading().into(),
-    )]);
-
-    if matches!(mode, QueryMode::Replay) && *config.data_type() == NautilusDataType::Instrument {
-        // Instrument queries can otherwise return a definition from before the range
-        params.insert("only_last".to_string(), false.into());
-    }
-
-    query.params = Some(Params::new(params));
+    let query = build_catalog_query(config, start, end, mode);
     let mut session = catalog.query_batch_session(&query, None)?;
     let mut failed = false;
     Ok(std::iter::from_fn(move || {
@@ -923,24 +930,6 @@ fn dispatch_batch_query(
 
 fn batches_book_deltas(config: &BacktestDataConfig) -> bool {
     config.batch_deltas() && *config.data_type() == NautilusDataType::OrderBookDelta
-}
-
-fn max_opt(a: Option<UnixNanos>, b: Option<UnixNanos>) -> Option<UnixNanos> {
-    match (a, b) {
-        (Some(a), Some(b)) => Some(a.max(b)),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
-    }
-}
-
-fn min_opt(a: Option<UnixNanos>, b: Option<UnixNanos>) -> Option<UnixNanos> {
-    match (a, b) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
-    }
 }
 
 // Regroups flat catalog deltas into `OrderBookDeltas` closed by `F_LAST`, so the engine applies
@@ -1043,27 +1032,19 @@ mod tests {
         data::{BookOrder, QuoteTick, TradeTick},
         enums::{AccountType, AggressorSide, BookAction, OmsType, OrderSide},
         identifiers::{InstrumentId, TradeId, Venue},
+        instruments::NautilusInstrumentType,
         types::{Money, Price, Quantity},
     };
-    #[cfg(feature = "python")]
-    use pyo3::{ffi::c_str, prelude::*, types::PyDict};
+    use nautilus_persistence::config::DataCatalogConfig;
     use rstest::rstest;
 
     use super::*;
     use crate::{
-        config::{
-            BacktestEngineConfig, BacktestVenueConfig, MAX_BACKTEST_CHUNK_SIZE,
-            SimulatedVenueConfig,
-        },
+        config::{BacktestEngineConfig, MAX_BACKTEST_CHUNK_SIZE, SimulatedVenueConfig},
         modules::{
             AccountAdjustmentOutcome, ExchangeContext, SimulationModule, SimulationModuleHandle,
             SimulationModuleResult,
         },
-    };
-    #[cfg(feature = "python")]
-    use crate::{
-        modules::SimulationModuleAny,
-        python::modules::{PySimulationModule, PythonSimulationModule},
     };
 
     fn quote(ts_init: u64) -> Data {
@@ -1694,79 +1675,50 @@ mod tests {
         assert!(engine.get_result().run_finished.is_some());
     }
 
-    #[cfg(feature = "python")]
     #[rstest]
-    fn build_engine_accepts_python_module_from_node_config() {
-        Python::initialize();
+    fn test_build_catalog_query_forwards_instrument_type_and_params() {
+        let mut custom_params = IndexMap::new();
+        custom_params.insert("backend_hint".to_string(), "fast".into());
 
-        Python::attach(|py| {
-            let locals = PyDict::new(py);
-            locals
-                .set_item("SimulationModule", py.get_type::<PySimulationModule>())
-                .unwrap();
-            let module = py
-                .eval(
-                    c_str!(
-                        "type('NodeSimulationModule', (SimulationModule,), {\
-                            'process': lambda self, ts_now, context: \
-                                (setattr(self, 'calls', self.calls + 1), [])[1]\
-                        })()"
-                    ),
-                    None,
-                    Some(&locals),
-                )
-                .unwrap();
-            module.setattr("calls", 0).unwrap();
-
-            let venue = BacktestVenueConfig::builder()
-                .name("SIM")
-                .oms_type(OmsType::Netting)
-                .account_type(AccountType::Margin)
-                .book_type(BookType::L1_MBP)
-                .starting_balances(vec!["1000 USD".to_string()])
-                .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()))
-                .modules(vec![SimulationModuleAny::Python(
-                    PythonSimulationModule::new(module.clone().unbind()),
-                )])
-                .build()
-                .unwrap();
-            let config = BacktestRunConfig::builder()
-                .venues(vec![venue])
-                .data(Vec::new())
-                .build()
-                .unwrap();
-            let mut engine = build_engine(&config, &default_catalog_factories())
-                .unwrap()
-                .engine;
-
-            engine.run(None, None, None, false).unwrap();
-
-            assert_eq!(
-                module.getattr("calls").unwrap().extract::<u32>().unwrap(),
-                1
-            );
-        });
-    }
-
-    #[rstest]
-    fn test_build_engine_rejects_venue_without_fee_model() {
-        let venue = BacktestVenueConfig::builder()
-            .name("SIM")
-            .oms_type(OmsType::Netting)
-            .account_type(AccountType::Margin)
-            .book_type(BookType::L1_MBP)
-            .starting_balances(vec!["1_000_000 USD".to_string()])
+        let config = BacktestDataConfig::builder()
+            .data_type(NautilusDataType::Instrument)
+            .catalog(DataCatalogConfig::new(
+                "/tmp/catalog".to_string(),
+                None,
+                None,
+            ))
+            .instrument_id(InstrumentId::from("AAPL.XNAS"))
+            .instrument_type(NautilusInstrumentType::Equity)
+            .params(Params::new(custom_params))
+            .optimize_file_loading(true)
             .build()
             .unwrap();
-        let config = BacktestRunConfig::builder()
-            .venues(vec![venue])
-            .data(Vec::new())
-            .build()
-            .unwrap();
-        let err = build_engine(&config, &default_catalog_factories()).unwrap_err();
-        assert!(
-            err.to_string().contains("explicit fee_model"),
-            "unexpected error: {err}"
+
+        let standalone = build_catalog_query(&config, None, None, QueryMode::Standalone);
+        assert_eq!(
+            standalone.instrument_type,
+            Some(NautilusInstrumentType::Equity)
+        );
+        let standalone_params = standalone.params.as_ref().unwrap();
+        assert_eq!(
+            standalone_params.get("backend_hint"),
+            Some(&serde_json::json!("fast"))
+        );
+        assert_eq!(
+            standalone_params.get("optimize_file_loading"),
+            Some(&serde_json::json!(true))
+        );
+        assert_eq!(standalone_params.get("only_last"), None);
+
+        let replay = build_catalog_query(&config, None, None, QueryMode::Replay);
+        let replay_params = replay.params.as_ref().unwrap();
+        assert_eq!(
+            replay_params.get("backend_hint"),
+            Some(&serde_json::json!("fast"))
+        );
+        assert_eq!(
+            replay_params.get("only_last"),
+            Some(&serde_json::json!(false))
         );
     }
 }

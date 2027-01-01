@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -355,21 +355,16 @@ impl DataType {
             "`identifier` is reserved for DataType catalog identity",
         );
 
-        let base_topic = if let Some(ref meta) = metadata {
-            if meta.is_empty() {
-                type_name.to_string()
-            } else {
-                format!("{type_name}.{}", params_to_topic_suffix(meta))
-            }
-        } else {
-            type_name.to_string()
-        };
+        let mut topic = type_name.to_string();
+        if let Some(metadata) = metadata.as_ref().filter(|metadata| !metadata.is_empty()) {
+            topic.push('.');
+            topic.push_str(&params_to_topic_suffix(metadata));
+        }
 
-        let topic = identifier
-            .as_ref()
-            .map_or(base_topic.clone(), |identifier| {
-                format!("{base_topic}{IDENTIFIER_TOPIC_SUFFIX}{identifier}")
-            });
+        if let Some(identifier) = &identifier {
+            topic.push_str(IDENTIFIER_TOPIC_SUFFIX);
+            topic.push_str(identifier);
+        }
 
         let hash = calculate_hash(&topic);
 
@@ -425,10 +420,17 @@ impl DataType {
         let type_name = obj
             .get("type_name")
             .and_then(|v| v.as_str())
-            .ok_or_else(|| anyhow::anyhow!("data_type must have type_name"))?
-            .to_string();
+            .ok_or_else(|| anyhow::anyhow!("data_type must have type_name"))?;
 
-        let metadata = obj.get("metadata").and_then(|m| {
+        Self::from_json_fields(type_name, obj)
+    }
+
+    // Treats metadata that is null, empty, or not a valid parameter map as absent
+    pub(crate) fn from_json_fields(
+        type_name: &str,
+        fields: &serde_json::Map<String, JsonValue>,
+    ) -> anyhow::Result<Self> {
+        let metadata = fields.get("metadata").and_then(|m| {
             if m.is_null() {
                 None
             } else {
@@ -437,11 +439,11 @@ impl DataType {
             }
         });
 
-        let identifier = obj
+        let identifier = fields
             .get("identifier")
             .and_then(|v| v.as_str())
             .map(String::from);
-        Self::try_new(&type_name, metadata, identifier)
+        Self::try_new(type_name, metadata, identifier)
     }
 
     /// Returns the type name for the data type.
@@ -1301,5 +1303,12 @@ mod tests {
         assert_eq!(data_type.identifier(), Some("id"));
         let data_type_no_id = DataType::new("T", None, None);
         assert_eq!(data_type_no_id.identifier(), None);
+    }
+
+    #[rstest]
+    fn test_from_persistence_json_rejects_missing_type_name() {
+        let error = DataType::from_persistence_json(r#"{"identifier":"id"}"#).unwrap_err();
+
+        assert_eq!(error.to_string(), "data_type must have type_name");
     }
 }

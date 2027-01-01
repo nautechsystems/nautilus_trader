@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -25,8 +25,6 @@ use std::{
     str::FromStr,
 };
 
-#[cfg(test)]
-use nautilus_core::string::secret::REDACTED;
 use nautilus_core::{serialization::deserialize_decimal_token, string::secret::SecretString};
 use nautilus_model::identifiers::InstrumentId;
 use rust_decimal::Decimal;
@@ -263,25 +261,19 @@ impl Display for DeriveWsChannel {
             Self::TickerSlim {
                 instrument_name,
                 interval,
-            } => f.write_str(&ticker_channel(instrument_name.as_str(), interval.as_ref())),
+            } => write!(f, "ticker_slim.{instrument_name}.{interval}"),
             Self::Orderbook {
                 instrument_name,
                 group,
                 depth,
-            } => f.write_str(&orderbook_channel(
-                instrument_name.as_str(),
-                group.as_ref(),
-                depth.as_ref(),
-            )),
+            } => write!(f, "orderbook.{instrument_name}.{group}.{depth}"),
             Self::Trades {
                 instrument_type,
                 currency,
-            } => f.write_str(&trades_channel(instrument_type.as_ref(), currency.as_str())),
-            Self::Orders { subaccount_id } => f.write_str(&orders_channel(*subaccount_id)),
-            Self::PrivateTrades { subaccount_id } => {
-                f.write_str(&private_trades_channel(*subaccount_id))
-            }
-            Self::Balances { subaccount_id } => f.write_str(&balances_channel(*subaccount_id)),
+            } => write!(f, "trades.{instrument_type}.{currency}"),
+            Self::Orders { subaccount_id } => write!(f, "{subaccount_id}.orders"),
+            Self::PrivateTrades { subaccount_id } => write!(f, "{subaccount_id}.trades"),
+            Self::Balances { subaccount_id } => write!(f, "{subaccount_id}.balances"),
             Self::Raw(topic) => f.write_str(topic),
         }
     }
@@ -998,6 +990,7 @@ pub mod methods {
 
 #[cfg(test)]
 mod tests {
+    use nautilus_core::string::secret::REDACTED;
     use rstest::rstest;
     use serde_json::json;
 

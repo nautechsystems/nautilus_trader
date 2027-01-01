@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -1697,6 +1697,7 @@ async fn modify_and_cancel_keep_venue_id_and_advance_nonce() {
             Some(accepted.venue_order_id),
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         ))

@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -91,7 +91,7 @@ fn test_continuous_future_request_serves_segments_from_catalog(
         "continuous_future_adjustment_mode": "BACKWARD_SPREAD",
         "continuous_future_transitions": [
             {
-                "transition_time_ns": minute(2),
+                "transition_time_ns": minute(1),
                 "pre_instrument_id": esh.to_string(),
                 "post_instrument_id": esm.to_string(),
                 "pre_price": "100.00",

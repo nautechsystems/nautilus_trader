@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -112,13 +112,11 @@ impl SwapQuote {
     }
 
     fn check_if_trade_info_initialized(&self) -> anyhow::Result<&SwapTradeInfo> {
-        if self.trade_info.is_none() {
-            anyhow::bail!(
+        self.trade_info.as_ref().ok_or_else(|| {
+            anyhow::anyhow!(
                 "Trade info is not initialized. Please call calculate_trade_info() first."
-            );
-        }
-
-        Ok(self.trade_info.as_ref().unwrap())
+            )
+        })
     }
 
     /// Calculates and populates the `trade_info` field with market-oriented trade data.
@@ -170,11 +168,9 @@ impl SwapQuote {
             return 0;
         }
 
-        let total_fees = self.lp_fee + self.protocol_fee;
-
-        // fee_bps = (total_fees / input_amount) × 10000
-        let fee_bps =
-            FullMath::mul_div(total_fees, U256::from(10_000), input_amount).unwrap_or(U256::ZERO);
+        // fee_bps = (total_fee / input_amount) × 10000
+        let fee_bps = FullMath::mul_div(self.total_fee(), U256::from(10_000), input_amount)
+            .unwrap_or(U256::ZERO);
 
         fee_bps.to::<u32>()
     }
@@ -208,7 +204,7 @@ impl SwapQuote {
         }
     }
 
-    /// Calculates price impact in basis points (requires token references for decimal adjustment).
+    /// Calculates price impact in basis points.
     ///
     /// Price impact measures the market movement caused by the swap size,
     /// excluding fees. This is the percentage change in spot price from
@@ -226,7 +222,7 @@ impl SwapQuote {
         }
     }
 
-    /// Calculates slippage in basis points (requires token references for decimal adjustment).
+    /// Calculates slippage in basis points.
     ///
     /// Slippage includes both price impact and fees, representing the total
     /// deviation from the spot price before the swap. This measures the total
@@ -369,6 +365,36 @@ mod tests {
     }
 
     #[rstest]
+    fn test_metric_errors_when_trade_info_is_not_initialized(rain_pool: SharedPool) {
+        let mut swap_quote = SwapQuote::new(
+            rain_pool.instrument_id,
+            I256::from_str("2").unwrap(),
+            I256::from_str("-1").unwrap(),
+            U160::from(3),
+            U160::from(4),
+            -5,
+            -4,
+            6,
+            U256::from(7),
+            U256::from(8),
+            U256::from(9),
+            vec![],
+        );
+
+        let price_impact_error = swap_quote.get_price_impact_bps().unwrap_err();
+        let slippage_error = swap_quote.get_slippage_bps().unwrap_err();
+
+        assert_eq!(
+            price_impact_error.to_string(),
+            "Failed to calculate price impact: Trade info is not initialized. Please call calculate_trade_info() first."
+        );
+        assert_eq!(
+            slippage_error.to_string(),
+            "Failed to calculate slippage: Trade info is not initialized. Please call calculate_trade_info() first."
+        );
+    }
+
+    #[rstest]
     fn test_swap_quote_sell(rain_pool: SharedPool) {
         // https://arbiscan.io/tx/0x3d03debc9f4becac1817c462b80ceae3705887a57b2b07b0d3ae4979d7aed519
         let sqrt_x96_price_before = U160::from_str("76951769738874829996307631").unwrap();
@@ -470,5 +496,25 @@ mod tests {
         } else {
             panic!("Trade info is None");
         }
+    }
+
+    #[rstest]
+    fn test_get_effective_fee_bps_divides_total_fee_by_input(rain_pool: SharedPool) {
+        let quote = SwapQuote::new(
+            rain_pool.instrument_id,
+            I256::from_str("1000000").unwrap(),
+            I256::ZERO,
+            U160::from(4),
+            U160::from(3),
+            -4,
+            -5,
+            6,
+            U256::from(7),
+            U256::from(2_500),
+            U256::from(500),
+            vec![],
+        );
+
+        assert_eq!(quote.get_effective_fee_bps(), 30);
     }
 }

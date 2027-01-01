@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -15,19 +15,18 @@
 
 //! Serial polling with endpoint-scoped schedules and publication gates.
 
-use std::{collections::HashMap, fmt::Debug, hash::Hash, sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use jiff::Timestamp;
 use nautilus_common::{
-    cache::fifo::FifoCache,
     live::{dst::time, sender::EventSender},
     messages::DataEvent,
 };
 use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_model::{
-    data::{BarType, BookOrder, Data, OrderBookDelta, OrderBookDeltas, OrderBookDepth, QuoteTick},
+    data::{BarType, BookOrder, Data, OrderBookDelta, OrderBookDeltas, OrderBookDepth},
     enums::{BookAction, OrderSide, RecordFlag},
-    identifiers::{InstrumentId, TradeId},
+    identifiers::InstrumentId,
     instruments::BinaryOption,
     types::{Price, Quantity},
 };
@@ -40,14 +39,12 @@ use crate::{
     http::{
         client::FinFeedHttpClient,
         error::Error,
-        models::{ActivityBatch, Book, Ohlcv, OhlcvPeriod},
-        query::{ActivityQuery, OHLCV_LIMIT_MAX, OhlcvQuery, PAGE_LIMIT_MAX},
+        models::{Book, Ohlcv, OhlcvPeriod},
+        query::{OHLCV_LIMIT_MAX, OhlcvQuery, PAGE_LIMIT_MAX},
     },
 };
 
 const SUBSCRIPTIONS_MAX: usize = 128;
-const IDENTITIES_MIN: usize = 2048;
-const IDENTITIES_MAX: usize = 2 * PAGE_LIMIT_MAX as usize;
 const _: () = assert!(PAGE_LIMIT_MAX < OHLCV_LIMIT_MAX);
 
 pub(super) async fn run(
@@ -96,8 +93,6 @@ pub(super) async fn run(
             }
         };
 
-        let query = ActivityQuery { limit };
-
         let Some(result) = request(
             &state,
             &http,
@@ -105,7 +100,7 @@ pub(super) async fn run(
             &cancellation,
             (id, feed, revision),
             (&exchange, &market),
-            &query,
+            limit,
         )
         .await
         else {
@@ -143,79 +138,6 @@ pub(super) struct Polling {
 }
 
 impl Polling {
-    pub(super) fn subscribe(
-        &mut self,
-        id: InstrumentId,
-        quotes: bool,
-        limit: u32,
-    ) -> anyhow::Result<bool> {
-        let revision = self.revision.wrapping_add(1);
-        let scope = self.subscription(id)?;
-        let activity = scope.activity.get_or_insert_with(ActivityScope::default);
-        if !activity.schedule.suspended
-            && if quotes {
-                activity.quote_ids.is_some()
-            } else {
-                activity.trade_ids.is_some()
-            }
-        {
-            return Ok(false);
-        }
-
-        if quotes {
-            activity
-                .quote_ids
-                .get_or_insert_with(|| Identities::new(limit));
-        } else {
-            activity
-                .trade_ids
-                .get_or_insert_with(|| Identities::new(limit));
-        }
-
-        activity.schedule.suspended = false;
-        activity.schedule.due = time::Instant::now();
-        activity.schedule.revision = revision;
-        self.revision = revision;
-        Ok(true)
-    }
-
-    pub(super) fn unsubscribe(&mut self, id: InstrumentId, quotes: bool) -> bool {
-        let Some(scope) = self.subscriptions.get_mut(&id) else {
-            return false;
-        };
-
-        let Some(activity) = &mut scope.activity else {
-            return false;
-        };
-
-        if !(if quotes {
-            activity.quote_ids.is_some()
-        } else {
-            activity.trade_ids.is_some()
-        }) {
-            return false;
-        }
-
-        self.revision = self.revision.wrapping_add(1);
-        activity.schedule.revision = self.revision;
-        activity.schedule.due = time::Instant::now();
-        if quotes {
-            activity.quote_ids = None;
-        } else {
-            activity.trade_ids = None;
-        }
-
-        if activity.quote_ids.is_none() && activity.trade_ids.is_none() {
-            scope.activity = None;
-        }
-
-        if scope.is_empty() {
-            self.subscriptions.remove(&id);
-        }
-
-        true
-    }
-
     pub(super) fn instrument_ids(&self) -> Vec<InstrumentId> {
         let mut ids: Vec<_> = self.subscriptions.keys().copied().collect();
         ids.sort_unstable();
@@ -236,10 +158,9 @@ impl Polling {
         self.revision = self.revision.wrapping_add(1);
         let revision = self.revision;
         let schedules = scope
-            .activity
+            .book
             .iter_mut()
-            .map(|activity| &mut activity.schedule)
-            .chain(scope.book.iter_mut().map(|book| &mut book.schedule))
+            .map(|book| &mut book.schedule)
             .chain(scope.bars.values_mut().map(|bars| &mut bars.schedule));
 
         for schedule in schedules {
@@ -252,13 +173,6 @@ impl Polling {
         self.revision = self.revision.wrapping_add(1);
 
         for scope in self.subscriptions.values_mut() {
-            if let Some(activity) = &mut scope.activity {
-                activity.schedule = Schedule {
-                    revision: self.revision,
-                    ..Default::default()
-                };
-            }
-
             if let Some(book) = &mut scope.book {
                 book.schedule = Schedule {
                     revision: self.revision,
@@ -422,7 +336,6 @@ impl Polling {
     fn schedule(&self, id: InstrumentId, feed: Feed) -> Option<&Schedule> {
         let scope = self.subscriptions.get(&id)?;
         match feed {
-            Feed::Activity => scope.activity.as_ref().map(|activity| &activity.schedule),
             Feed::Book => scope.book.as_ref().map(|book| &book.schedule),
             Feed::Bars(bar_type) => scope.bars.get(&bar_type).map(|bars| &bars.schedule),
         }
@@ -432,25 +345,18 @@ impl Polling {
         self.subscriptions
             .iter()
             .flat_map(|(id, scope)| {
-                [
-                    (
-                        Feed::Activity,
-                        scope.activity.as_ref().map(|activity| &activity.schedule),
-                    ),
-                    (Feed::Book, scope.book.as_ref().map(|book| &book.schedule)),
-                ]
-                .into_iter()
-                .chain(
-                    scope
-                        .bars
-                        .iter()
-                        .map(|(bar_type, bars)| (Feed::Bars(*bar_type), Some(&bars.schedule))),
-                )
-                .filter_map(move |(feed, schedule)| {
-                    schedule
-                        .filter(|schedule| !schedule.suspended)
-                        .map(|schedule| (*id, feed, schedule.due))
-                })
+                std::iter::once((Feed::Book, scope.book.as_ref().map(|book| &book.schedule)))
+                    .chain(
+                        scope
+                            .bars
+                            .iter()
+                            .map(|(bar_type, bars)| (Feed::Bars(*bar_type), Some(&bars.schedule))),
+                    )
+                    .filter_map(move |(feed, schedule)| {
+                        schedule
+                            .filter(|schedule| !schedule.suspended)
+                            .map(|schedule| (*id, feed, schedule.due))
+                    })
             })
             .min_by_key(|(id, feed, due)| (*due, *id, *feed))
     }
@@ -458,13 +364,11 @@ impl Polling {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Feed {
-    Activity,
     Book,
     Bars(BarType),
 }
 
 enum Batch {
-    Activity(ActivityBatch),
     Book(Book),
     Bars(BarType, OhlcvPeriod, Timestamp, Vec<Ohlcv>),
 }
@@ -501,69 +405,13 @@ impl Schedule {
 
 #[derive(Debug, Default)]
 struct Scope {
-    activity: Option<ActivityScope>,
     book: Option<BookScope>,
     bars: HashMap<BarType, BarScope>,
 }
 
-#[derive(Debug, Default)]
-struct ActivityScope {
-    schedule: Schedule,
-    quote_ids: Option<Identities<QuoteTick>>,
-    trade_ids: Option<Identities<TradeId>>,
-}
-
-impl ActivityScope {
-    fn log_saturation(&mut self, id: InstrumentId, batch: &ActivityBatch, limit: u32) {
-        let quotes = batch.quotes.as_ref().map_or(0, Vec::len);
-        let trades = batch.trades.as_ref().map_or(0, Vec::len);
-        let quotes_saturated = self.quote_ids.is_some() && quotes == limit as usize;
-        let trades_saturated = self.trade_ids.is_some() && trades == limit as usize;
-        let level = self
-            .schedule
-            .saturation_level(quotes_saturated || trades_saturated);
-        log::log!(
-            level,
-            "FinFeed activity received for {id}, quotes={quotes}, trades={trades}, per-list limit={limit}, quotes_saturated={quotes_saturated}, trades_saturated={trades_saturated}"
-        );
-    }
-}
-
-#[derive(Debug)]
-enum Identities<T: Clone + Debug + Eq + Hash> {
-    Small(FifoCache<T, IDENTITIES_MIN>),
-    Large(FifoCache<T, IDENTITIES_MAX>),
-}
-
-impl<T: Clone + Debug + Eq + Hash> Identities<T> {
-    fn new(limit: u32) -> Self {
-        if 2 * limit as usize <= IDENTITIES_MIN {
-            let ids = FifoCache::new();
-            Self::Small(ids)
-        } else {
-            let ids = FifoCache::new();
-            Self::Large(ids)
-        }
-    }
-
-    fn contains(&self, id: &T) -> bool {
-        match self {
-            Self::Small(ids) => ids.contains(id),
-            Self::Large(ids) => ids.contains(id),
-        }
-    }
-
-    fn add(&mut self, id: T) {
-        match self {
-            Self::Small(ids) => ids.add(id),
-            Self::Large(ids) => ids.add(id),
-        }
-    }
-}
-
 impl Scope {
     fn is_empty(&self) -> bool {
-        self.activity.is_none() && self.book.is_none() && self.bars.is_empty()
+        self.book.is_none() && self.bars.is_empty()
     }
 
     fn complete(
@@ -576,13 +424,6 @@ impl Scope {
         limit: u32,
     ) -> anyhow::Result<()> {
         let schedule = match feed {
-            Feed::Activity => {
-                let Some(activity) = &mut self.activity else {
-                    return Ok(());
-                };
-
-                &mut activity.schedule
-            }
             Feed::Book => {
                 let Some(book) = &mut self.book else {
                     return Ok(());
@@ -612,14 +453,6 @@ impl Scope {
         };
 
         match batch {
-            Batch::Activity(batch) => {
-                let Some(activity) = &mut self.activity else {
-                    return Ok(());
-                };
-
-                activity.log_saturation(instrument.id, &batch, limit);
-                publish(activity, instrument, batch, sender)
-            }
             Batch::Book(source) => {
                 let Some(book) = &mut self.book else {
                     return Ok(());
@@ -663,7 +496,7 @@ async fn request(
     cancellation: &CancellationToken,
     scope: (InstrumentId, Feed, u64),
     path: (&str, &str),
-    query: &ActivityQuery,
+    limit: u32,
 ) -> Option<Result<Batch, Error>> {
     let (id, feed, revision) = scope;
     let (exchange, market) = path;
@@ -682,10 +515,6 @@ async fn request(
         }
 
         match feed {
-            Feed::Activity => http
-                .get_latest(exchange, market, query)
-                .await
-                .map(Batch::Activity),
             Feed::Book => http.get_book(exchange, market).await.map(Batch::Book),
             Feed::Bars(bar_type) => {
                 let cached = state
@@ -731,7 +560,7 @@ async fn request(
                         .ok_or(Error::Response("OHLCV period ID is missing"))?,
                     time_start: None,
                     time_end: None,
-                    limit: query.limit + 1,
+                    limit: limit + 1,
                 };
 
                 let cutoff = get_atomic_clock_realtime().get_time_ns().to_datetime_utc();
@@ -764,52 +593,6 @@ async fn wait(deadline: Option<time::Instant>) {
     } else {
         std::future::pending::<()>().await;
     }
-}
-
-fn publish(
-    scope: &mut ActivityScope,
-    instrument: &BinaryOption,
-    mut batch: ActivityBatch,
-    sender: &EventSender<DataEvent>,
-) -> anyhow::Result<()> {
-    if let Some(ids) = &mut scope.quote_ids {
-        let records = batch.quotes.get_or_insert_with(Vec::new);
-        records.sort_by_key(|quote| quote.recv_time);
-        for record in records {
-            match parse::quote(record, instrument) {
-                Ok(tick) if !ids.contains(&tick) => {
-                    send(sender, DataEvent::Data(Data::Quote(tick)))?;
-                    ids.add(tick);
-                }
-                Ok(_) => {}
-                Err(e) => {
-                    log::warn!(
-                        "Invalid FinFeed poll quote omitted for {}: {e}",
-                        instrument.id
-                    );
-                }
-            }
-        }
-    }
-
-    if let Some(ids) = &mut scope.trade_ids {
-        let records = batch.trades.get_or_insert_with(Vec::new);
-        records.sort_by_key(parse::trade_processing_time);
-        for record in records {
-            match parse::trade(record, instrument) {
-                Ok(tick) if !ids.contains(&tick.trade_id) => {
-                    send(sender, DataEvent::Data(Data::Trade(tick)))?;
-                    ids.add(tick.trade_id);
-                }
-                Ok(_) => {}
-                Err(e) => {
-                    log::warn!("Invalid FinFeed poll trade omitted: {e}");
-                }
-            }
-        }
-    }
-
-    Ok(())
 }
 
 fn permanent(e: &Error) -> bool {
@@ -1024,12 +807,12 @@ mod tests {
 
     use nautilus_common::{
         clients::DataClient,
-        messages::data::{UnsubscribeBookDeltas, UnsubscribeQuotes},
+        messages::data::{SubscribeBars, UnsubscribeBars, UnsubscribeBookDeltas},
     };
     use nautilus_core::{UUID4, UnixNanos, string::secret::SecretString};
     use nautilus_model::{
-        data::{Bar, BarSpecification, TradeTick},
-        enums::{AggregationSource, AggressorSide, BarAggregation, BookType, PriceType},
+        data::{Bar, BarSpecification},
+        enums::{AggregationSource, BarAggregation, BookType, PriceType},
     };
     use rstest::rstest;
     use rust_decimal::Decimal;
@@ -1038,19 +821,15 @@ mod tests {
     use crate::http::{client::FinFeedHttpConfig, models::Market, parse::parse_instrument};
 
     #[rstest]
-    #[case::book_unsubscribed(Feed::Book, true, false)]
-    #[case::book_subscribed(Feed::Book, false, false)]
-    #[case::book_churn(Feed::Book, false, true)]
-    #[case::activity_unsubscribed(Feed::Activity, true, false)]
-    #[case::activity_subscribed(Feed::Activity, false, false)]
-    #[case::activity_churn(Feed::Activity, false, true)]
+    #[case::book_unsubscribed(true, false)]
+    #[case::book_subscribed(false, false)]
+    #[case::book_churn(false, true)]
     #[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
     #[cfg_attr(
         not(all(feature = "simulation", madsim)),
         tokio::test(start_paused = true)
     )]
     async fn unsubscribe_cancels_admission_wait_before_any_poll_is_sent(
-        #[case] feed: Feed,
         #[case] unsubscribe: bool,
         #[case] churn: bool,
     ) {
@@ -1083,34 +862,29 @@ mod tests {
         assert_eq!(http.attempts_remaining(), 2);
 
         let id = InstrumentId::from("first_NO.FINFEED_POLYMARKET");
-
-        match feed {
-            Feed::Book => client
-                .subscribe_book(id, BookType::L2_MBP, true, None)
-                .unwrap(),
-            Feed::Activity => client.subscribe_activity(id, true).unwrap(),
-            Feed::Bars(_) => unreachable!(),
-        }
+        let bar_type = BarType::from(format!("{id}-1-MINUTE-LAST-EXTERNAL").as_str());
+        client
+            .subscribe_book(id, BookType::L2_MBP, true, None)
+            .unwrap();
 
         let publication = Arc::clone(&client.publication);
         let changed = Arc::clone(&client.poll_changed);
         let revision = publication
             .lock()
             .polling
-            .schedule(id, feed)
+            .schedule(id, Feed::Book)
             .unwrap()
             .revision;
         let cancellation = CancellationToken::new();
-        let query = ActivityQuery { limit: 1 };
         // Drive admission on the test clock, outside the global polling runtime
         let mut pending = Box::pin(request(
             &publication,
             &http,
             &changed,
             &cancellation,
-            (id, feed, revision),
+            (id, Feed::Book, revision),
             ("POLYMARKET", "first_NO"),
-            &query,
+            1,
         ));
         poll_fn(|cx| {
             assert!(pending.as_mut().poll(cx).is_pending());
@@ -1125,13 +899,11 @@ mod tests {
         let ts_init = UnixNanos::from(0);
 
         if churn {
-            match feed {
-                Feed::Book => client.subscribe_activity(id, true).unwrap(),
-                Feed::Activity => client
-                    .subscribe_book(id, BookType::L2_MBP, true, None)
-                    .unwrap(),
-                Feed::Bars(_) => unreachable!(),
-            }
+            client
+                .subscribe_bars(SubscribeBars::new(
+                    bar_type, client_id, None, command_id, ts_init, None, None,
+                ))
+                .unwrap();
 
             poll_fn(|cx| {
                 assert!(pending.as_mut().poll(cx).is_pending());
@@ -1139,19 +911,11 @@ mod tests {
             })
             .await;
 
-            match feed {
-                Feed::Book => client
-                    .unsubscribe_quotes(&UnsubscribeQuotes::new(
-                        id, client_id, None, command_id, ts_init, None, None,
-                    ))
-                    .unwrap(),
-                Feed::Activity => client
-                    .unsubscribe_book_deltas(&UnsubscribeBookDeltas::new(
-                        id, client_id, None, command_id, ts_init, None, None,
-                    ))
-                    .unwrap(),
-                Feed::Bars(_) => unreachable!(),
-            }
+            client
+                .unsubscribe_bars(&UnsubscribeBars::new(
+                    bar_type, client_id, None, command_id, ts_init, None, None,
+                ))
+                .unwrap();
 
             poll_fn(|cx| {
                 assert!(pending.as_mut().poll(cx).is_pending());
@@ -1161,19 +925,11 @@ mod tests {
         }
 
         if unsubscribe {
-            match feed {
-                Feed::Book => client
-                    .unsubscribe_book_deltas(&UnsubscribeBookDeltas::new(
-                        id, client_id, None, command_id, ts_init, None, None,
-                    ))
-                    .unwrap(),
-                Feed::Activity => client
-                    .unsubscribe_quotes(&UnsubscribeQuotes::new(
-                        id, client_id, None, command_id, ts_init, None, None,
-                    ))
-                    .unwrap(),
-                Feed::Bars(_) => unreachable!(),
-            }
+            client
+                .unsubscribe_book_deltas(&UnsubscribeBookDeltas::new(
+                    id, client_id, None, command_id, ts_init, None, None,
+                ))
+                .unwrap();
 
             assert!(pending.as_mut().await.is_none());
         }
@@ -1205,10 +961,10 @@ mod tests {
             ..Default::default()
         };
 
-        publication.polling.subscribe(id, true, 100).unwrap();
+        publication.polling.subscribe_book(id, true, None).unwrap();
         let revision = publication
             .polling
-            .schedule(id, Feed::Activity)
+            .schedule(id, Feed::Book)
             .unwrap()
             .revision;
 
@@ -1238,9 +994,9 @@ mod tests {
                 &http,
                 &changed,
                 &cancellation,
-                (id, Feed::Activity, revision),
+                (id, Feed::Book, revision),
                 ("POLYMARKET", "contract_NO"),
-                &ActivityQuery { limit: 1 },
+                1,
             ),
         ))
         .await
@@ -1259,56 +1015,14 @@ mod tests {
 
         for index in 0..SUBSCRIPTIONS_MAX {
             let id = InstrumentId::from(format!("contract{index}_NO.FINFEED_POLYMARKET").as_str());
-            assert!(polling.subscribe(id, true, 100).unwrap());
-        }
-
-        let existing = InstrumentId::from("contract0_NO.FINFEED_POLYMARKET");
-        let next = InstrumentId::from("contract128_NO.FINFEED_POLYMARKET");
-        let revision = polling.subscriptions[&existing]
-            .activity
-            .as_ref()
-            .unwrap()
-            .schedule
-            .revision;
-        assert!(!polling.subscribe(existing, true, 100).unwrap());
-        assert_eq!(
-            polling.subscriptions[&existing]
-                .activity
-                .as_ref()
-                .unwrap()
-                .schedule
-                .revision,
-            revision
-        );
-        assert!(polling.subscribe(existing, false, 100).unwrap());
-        assert!(polling.subscribe(next, true, 100).is_err());
-        assert_eq!(polling.subscriptions.len(), SUBSCRIPTIONS_MAX);
-        assert!(polling.unsubscribe(existing, true));
-        assert!(
-            polling.subscriptions[&existing]
-                .activity
-                .as_ref()
-                .unwrap()
-                .trade_ids
-                .is_some()
-        );
-        assert!(polling.unsubscribe(existing, false));
-        assert!(polling.subscribe(next, true, 100).unwrap());
-        assert_eq!(polling.subscriptions.len(), SUBSCRIPTIONS_MAX);
-    }
-
-    #[rstest]
-    fn book_and_activity_feeds_share_the_instrument_limit() {
-        let mut polling = Polling::default();
-
-        for index in 0..SUBSCRIPTIONS_MAX {
-            let id = InstrumentId::from(format!("contract{index}_NO.FINFEED_POLYMARKET").as_str());
             assert!(polling.subscribe_book(id, true, None).unwrap());
         }
 
         let existing = InstrumentId::from("contract0_NO.FINFEED_POLYMARKET");
         let next = InstrumentId::from("contract128_NO.FINFEED_POLYMARKET");
-        assert!(polling.subscribe(existing, true, 100).unwrap());
+        let bar = BarType::from(format!("{existing}-1-MINUTE-LAST-EXTERNAL").as_str());
+        let next_bar = BarType::from(format!("{next}-1-MINUTE-LAST-EXTERNAL").as_str());
+        assert!(polling.subscribe_bars(bar, Timestamp::UNIX_EPOCH).unwrap());
         assert!(polling.subscribe_book(existing, false, Some(1)).unwrap());
         assert_eq!(
             polling
@@ -1318,7 +1032,10 @@ mod tests {
             "FinFeed subscription limit exceeded"
         );
         assert_eq!(
-            polling.subscribe(next, true, 100).unwrap_err().to_string(),
+            polling
+                .subscribe_bars(next_bar, Timestamp::UNIX_EPOCH)
+                .unwrap_err()
+                .to_string(),
             "FinFeed subscription limit exceeded"
         );
         assert!(polling.unsubscribe_book(existing, true));
@@ -1330,325 +1047,9 @@ mod tests {
                 .to_string(),
             "FinFeed subscription limit exceeded"
         );
-        assert!(polling.unsubscribe(existing, true));
+        assert!(polling.unsubscribe_bars(bar));
         assert!(polling.subscribe_book(next, false, Some(1)).unwrap());
         assert_eq!(polling.instrument_ids().len(), SUBSCRIPTIONS_MAX);
-    }
-
-    #[rstest]
-    fn quote_identity_includes_each_field_and_retention_is_bounded() {
-        let instrument = instrument();
-
-        let mut scope = ActivityScope {
-            quote_ids: Some(Identities::new(PAGE_LIMIT_MAX)),
-            trade_ids: Some(Identities::new(PAGE_LIMIT_MAX)),
-            ..Default::default()
-        };
-
-        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
-        let sender = sender.into();
-        let mut batch: ActivityBatch =
-            serde_json::from_str(include_str!("../../test_data/poll-activity.json")).unwrap();
-        let original = batch.quotes.as_ref().unwrap()[0].clone();
-        batch.quotes = Some(vec![original.clone()]);
-        batch.trades = None;
-        publish(&mut scope, &instrument, batch.clone(), &sender).unwrap();
-        let mut variants = Vec::new();
-
-        for field in 0..6 {
-            let mut quote = original.clone();
-            match field {
-                0 => quote.bid += rust_decimal::Decimal::new(1, 4),
-                1 => quote.ask += rust_decimal::Decimal::new(1, 4),
-                2 => quote.bid_volume += rust_decimal::Decimal::new(1, 6),
-                3 => quote.ask_volume += rust_decimal::Decimal::new(1, 6),
-                4 => {
-                    quote.entry_time =
-                        jiff::Timestamp::from_nanosecond(quote.entry_time.as_nanosecond() + 1)
-                            .unwrap();
-                }
-                5 => {
-                    quote.recv_time =
-                        jiff::Timestamp::from_nanosecond(quote.recv_time.as_nanosecond() + 1)
-                            .unwrap();
-                }
-                _ => unreachable!(),
-            }
-
-            variants.push(quote);
-        }
-
-        batch.quotes = Some(variants);
-        publish(&mut scope, &instrument, batch.clone(), &sender).unwrap();
-        publish(&mut scope, &instrument, batch, &sender).unwrap();
-        assert_eq!(receiver.len(), 7);
-
-        while receiver.try_recv().is_ok() {}
-
-        for index in 0..=IDENTITIES_MAX {
-            let mut quote = original.clone();
-            quote.recv_time = jiff::Timestamp::from_nanosecond(
-                quote.recv_time.as_nanosecond() + 10 + index as i128,
-            )
-            .unwrap();
-            publish(
-                &mut scope,
-                &instrument,
-                ActivityBatch {
-                    quotes: Some(vec![quote]),
-                    trades: None,
-                },
-                &sender,
-            )
-            .unwrap();
-        }
-
-        assert_eq!(identities_len(&scope.quote_ids), IDENTITIES_MAX);
-        assert!(
-            !scope
-                .quote_ids
-                .as_ref()
-                .unwrap()
-                .contains(&parse::quote(&original, &instrument).unwrap())
-        );
-        assert_eq!(receiver.len(), IDENTITIES_MAX + 1);
-    }
-
-    #[rstest]
-    fn activity_identity_retention_covers_a_full_batch_and_fifo_eviction() {
-        let instrument = instrument();
-        let limit = u64::from(PAGE_LIMIT_MAX);
-        let mut polling = Polling::default();
-        polling
-            .subscribe(instrument.id, true, PAGE_LIMIT_MAX)
-            .unwrap();
-        polling
-            .subscribe(instrument.id, false, PAGE_LIMIT_MAX)
-            .unwrap();
-        let activity = polling
-            .subscriptions
-            .get_mut(&instrument.id)
-            .unwrap()
-            .activity
-            .as_mut()
-            .unwrap();
-        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
-        let sender = sender.into();
-
-        for range in [0..limit, limit..2 * limit] {
-            let (batch, expected) = activity_batch(range);
-            publish(activity, &instrument, batch.clone(), &sender).unwrap();
-            assert_eq!(drain_activity(&mut receiver), expected);
-            publish(activity, &instrument, batch, &sender).unwrap();
-            assert!(receiver.try_recv().is_err());
-        }
-
-        assert_eq!(identities_len(&activity.quote_ids), IDENTITIES_MAX);
-        assert_eq!(identities_len(&activity.trade_ids), IDENTITIES_MAX);
-        let (next, expected) = activity_batch(2 * limit..2 * limit + 1);
-        publish(activity, &instrument, next, &sender).unwrap();
-        assert_eq!(drain_activity(&mut receiver), expected);
-        let (oldest, expected) = activity_batch(0..1);
-        let oldest_quote = parse::quote(&oldest.quotes.as_ref().unwrap()[0], &instrument).unwrap();
-        assert!(!activity.quote_ids.as_ref().unwrap().contains(&oldest_quote));
-        assert!(
-            !activity
-                .trade_ids
-                .as_ref()
-                .unwrap()
-                .contains(&TradeId::from("retention-0"))
-        );
-        assert!(
-            activity
-                .trade_ids
-                .as_ref()
-                .unwrap()
-                .contains(&TradeId::from("retention-1"))
-        );
-        publish(activity, &instrument, oldest, &sender).unwrap();
-        assert_eq!(drain_activity(&mut receiver), expected);
-        assert_eq!(identities_len(&activity.quote_ids), IDENTITIES_MAX);
-        assert_eq!(identities_len(&activity.trade_ids), IDENTITIES_MAX);
-        assert!(polling.unsubscribe(instrument.id, true));
-        let activity = polling.subscriptions[&instrument.id]
-            .activity
-            .as_ref()
-            .unwrap();
-        assert!(activity.quote_ids.is_none());
-        assert_eq!(identities_len(&activity.trade_ids), IDENTITIES_MAX);
-        assert!(polling.unsubscribe(instrument.id, false));
-        assert_eq!(polling.subscriptions.len(), 0);
-    }
-
-    #[rstest]
-    #[case(1_000, 1)]
-    #[case(10_000, 1)]
-    #[case(1_024, 1_023)]
-    #[case(10_000, 9_999)]
-    fn sliding_activity_window_keeps_late_record_identity(
-        #[case] limit: u32,
-        #[case] advance: u64,
-    ) {
-        let instrument = instrument();
-        let mut polling = Polling::default();
-        polling.subscribe(instrument.id, true, limit).unwrap();
-        polling.subscribe(instrument.id, false, limit).unwrap();
-        let activity = polling
-            .subscriptions
-            .get_mut(&instrument.id)
-            .unwrap()
-            .activity
-            .as_mut()
-            .unwrap();
-        let limit = u64::from(limit);
-        let (mut batch, expected) = activity_batch(0..limit);
-        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
-        let sender = sender.into();
-        publish(activity, &instrument, batch.clone(), &sender).unwrap();
-        assert_eq!(drain_activity(&mut receiver), expected);
-        batch.quotes.as_mut().unwrap().drain(1..=advance as usize);
-        batch.trades.as_mut().unwrap().drain(1..=advance as usize);
-        let (next, expected) = activity_batch(limit..limit + advance);
-        batch.quotes.as_mut().unwrap().extend(next.quotes.unwrap());
-        batch.trades.as_mut().unwrap().extend(next.trades.unwrap());
-        publish(activity, &instrument, batch.clone(), &sender).unwrap();
-        assert_eq!(drain_activity(&mut receiver), expected);
-        publish(activity, &instrument, batch, &sender).unwrap();
-        assert!(
-            receiver.try_recv().is_err(),
-            "unchanged sliding window must not replay its late record"
-        );
-    }
-
-    #[rstest]
-    #[case(100, IDENTITIES_MIN)]
-    #[case(1_000, IDENTITIES_MIN)]
-    #[case(1_001, IDENTITIES_MIN)]
-    #[case(1_024, IDENTITIES_MIN)]
-    #[case(1_025, IDENTITIES_MAX)]
-    #[case(10_000, IDENTITIES_MAX)]
-    fn identity_capacity_tracks_limit_and_only_subscribed_lists_allocate(
-        #[case] limit: u32,
-        #[case] capacity: usize,
-    ) {
-        let id = instrument().id;
-        let mut polling = Polling::default();
-        polling.subscribe(id, true, limit).unwrap();
-        let activity = polling.subscriptions[&id].activity.as_ref().unwrap();
-        assert_eq!(identities_capacity(&activity.quote_ids), capacity);
-        assert!(activity.trade_ids.is_none());
-        polling.subscribe(id, false, limit).unwrap();
-        let activity = polling.subscriptions[&id].activity.as_ref().unwrap();
-        assert_eq!(identities_capacity(&activity.quote_ids), capacity);
-        assert_eq!(identities_capacity(&activity.trade_ids), capacity);
-        polling.unsubscribe(id, true);
-        let activity = polling.subscriptions[&id].activity.as_ref().unwrap();
-        assert!(activity.quote_ids.is_none());
-        assert_eq!(identities_capacity(&activity.trade_ids), capacity);
-    }
-
-    fn identities_capacity<T: Clone + Debug + Eq + Hash>(ids: &Option<Identities<T>>) -> usize {
-        match ids {
-            Some(Identities::Small(ids)) => ids.capacity(),
-            Some(Identities::Large(ids)) => ids.capacity(),
-            None => 0,
-        }
-    }
-
-    fn activity_batch(range: std::ops::Range<u64>) -> (ActivityBatch, Vec<Data>) {
-        let instrument = instrument();
-        let template: ActivityBatch =
-            serde_json::from_str(include_str!("../../test_data/poll-activity.json")).unwrap();
-
-        let mut batch = ActivityBatch {
-            quotes: Some(Vec::new()),
-            trades: Some(Vec::new()),
-        };
-
-        let mut quotes = Vec::new();
-        let mut trades = Vec::new();
-
-        for index in range {
-            let ts_event = UnixNanos::from(1_791_676_800_000_000_000 + (index + 1) * 1_000_000_000);
-            let ts_init = UnixNanos::from(1_791_676_800_000_000_000 + (index + 2) * 1_000_000_000);
-            let mut quote = template.quotes.as_ref().unwrap()[0].clone();
-            quote.entry_time = book_timestamp(index + 1);
-            quote.recv_time = book_timestamp(index + 2);
-            batch.quotes.as_mut().unwrap().push(quote);
-            quotes.push(Data::Quote(
-                QuoteTick::new_checked(
-                    instrument.id,
-                    Price::from("0.3000"),
-                    Price::from("0.4000"),
-                    Quantity::from("3.000003"),
-                    Quantity::from("4.000004"),
-                    ts_event,
-                    ts_init,
-                )
-                .unwrap(),
-            ));
-            let mut trade = template.trades.as_ref().unwrap()[0].clone();
-            trade.id = Some(format!("retention-{index}"));
-            trade.timestamp = book_timestamp(index + 2);
-            batch.trades.as_mut().unwrap().push(trade);
-            trades.push(Data::Trade(
-                TradeTick::new_checked(
-                    instrument.id,
-                    Price::from("0.3100"),
-                    Quantity::from("2.000002"),
-                    AggressorSide::NoAggressor,
-                    TradeId::from(format!("retention-{index}")),
-                    ts_init,
-                    ts_init,
-                )
-                .unwrap(),
-            ));
-        }
-
-        (batch, quotes.into_iter().chain(trades).collect())
-    }
-
-    fn drain_activity(receiver: &mut tokio::sync::mpsc::UnboundedReceiver<DataEvent>) -> Vec<Data> {
-        std::iter::from_fn(|| receiver.try_recv().ok())
-            .map(|event| match event {
-                DataEvent::Data(data) => data,
-                _ => panic!("expected activity"),
-            })
-            .collect()
-    }
-
-    #[rstest]
-    #[case(true)]
-    #[case(false)]
-    fn closed_receiver_does_not_consume_dedup_identity(#[case] quotes: bool) {
-        let instrument = instrument();
-
-        let mut scope = ActivityScope {
-            quote_ids: quotes.then(|| Identities::new(100)),
-            trade_ids: (!quotes).then(|| Identities::new(100)),
-            ..Default::default()
-        };
-
-        let batch: ActivityBatch =
-            serde_json::from_str(include_str!("../../test_data/poll-activity.json")).unwrap();
-        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
-        drop(receiver);
-        assert_eq!(
-            publish(&mut scope, &instrument, batch, &sender.into())
-                .unwrap_err()
-                .to_string(),
-            "FinFeed data receiver is closed"
-        );
-        assert_eq!(identities_len(&scope.quote_ids), 0);
-        assert_eq!(identities_len(&scope.trade_ids), 0);
-    }
-
-    fn identities_len<T: Clone + Debug + Eq + Hash>(ids: &Option<Identities<T>>) -> usize {
-        match ids {
-            Some(Identities::Small(ids)) => ids.len(),
-            Some(Identities::Large(ids)) => ids.len(),
-            None => 0,
-        }
     }
 
     #[rstest]
@@ -1796,20 +1197,21 @@ mod tests {
     }
 
     #[rstest]
-    #[case("quotes")]
-    #[case("trades")]
-    #[case("activity")]
     #[case("deltas")]
     #[case("depth")]
     #[case("book")]
     fn unsubscribing_an_inactive_feed_keeps_the_active_schedule(#[case] inactive: &str) {
-        let id = instrument().id;
+        let instrument = instrument();
+        let id = instrument.id;
+        let bar = bar_type(&instrument);
         let mut polling = Polling::default();
         let (subscribed, feed) = match inactive {
-            "quotes" => (polling.subscribe(id, false, 100), Feed::Activity),
-            "trades" | "book" => (polling.subscribe(id, true, 100), Feed::Activity),
             "deltas" => (polling.subscribe_book(id, false, Some(5)), Feed::Book),
-            "depth" | "activity" => (polling.subscribe_book(id, true, None), Feed::Book),
+            "depth" => (polling.subscribe_book(id, true, None), Feed::Book),
+            "book" => (
+                polling.subscribe_bars(bar, Timestamp::UNIX_EPOCH),
+                Feed::Bars(bar),
+            ),
             _ => unreachable!(),
         };
         assert!(subscribed.unwrap());
@@ -1821,8 +1223,6 @@ mod tests {
         );
 
         let changed = match inactive {
-            "quotes" => polling.unsubscribe(id, true),
-            "trades" | "activity" => polling.unsubscribe(id, false),
             "deltas" | "book" => polling.unsubscribe_book(id, true),
             "depth" => polling.unsubscribe_book(id, false),
             _ => unreachable!(),
@@ -2338,7 +1738,6 @@ mod tests {
                 .subscribe_bars(bar_type, Timestamp::from_second(200).unwrap())
                 .unwrap()
         );
-        assert!(polling.subscribe(instrument.id, true, 100).unwrap());
         assert!(polling.subscribe_book(instrument.id, true, None).unwrap());
         polling
             .subscriptions
@@ -2353,7 +1752,6 @@ mod tests {
         assert_eq!(scope.watermark, start);
         assert!(scope.period.is_none());
         assert!(!scope.schedule.suspended);
-        assert!(polling.unsubscribe(instrument.id, true));
         assert!(polling.unsubscribe_book(instrument.id, true));
         assert_eq!(polling.instrument_ids(), vec![instrument.id]);
         assert!(polling.unsubscribe_bars(bar_type));
@@ -2521,10 +1919,8 @@ mod tests {
         polling
             .subscribe_bars(bar_type, Timestamp::from_second(0).unwrap())
             .unwrap();
-        polling.subscribe(instrument.id, true, 100).unwrap();
         polling.subscribe_book(instrument.id, true, None).unwrap();
         let scope = polling.subscriptions.get_mut(&instrument.id).unwrap();
-        let activity_revision = scope.activity.as_ref().unwrap().schedule.revision;
         let book_revision = scope.book.as_ref().unwrap().schedule.revision;
 
         let failure = if status == 0 {
@@ -2552,11 +1948,6 @@ mod tests {
             scope.bars[&bar_type].watermark,
             Timestamp::from_second(0).unwrap()
         );
-        assert_eq!(
-            scope.activity.as_ref().unwrap().schedule.revision,
-            activity_revision
-        );
-        assert!(!scope.activity.as_ref().unwrap().schedule.suspended);
         assert_eq!(
             scope.book.as_ref().unwrap().schedule.revision,
             book_revision

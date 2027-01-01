@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -257,10 +257,7 @@ impl Scalar {
     /// Poseidon2 digest.
     #[must_use]
     pub fn from_fp5(e: Fp5) -> Self {
-        let mut bytes = [0_u8; SCALAR_BYTES];
-        let encoded = e.to_le_bytes();
-        bytes.copy_from_slice(&encoded);
-        Self::from_le_bytes_reduce(bytes)
+        Self::from_le_bytes_reduce(e.to_le_bytes())
     }
 
     /// Split the canonical scalar value into 80 little-endian 4-bit nibbles.

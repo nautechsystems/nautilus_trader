@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -------------------------------------------------------------------------------------------------
-#  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+#  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 #  https://nautechsystems.io
 #
 #  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -62,7 +62,7 @@ def run_command(
         result = subprocess.run(
             cmd,
             cwd=cwd,
-            text=True,
+            encoding="utf-8",
             check=False,
             env=env,
         )
@@ -71,7 +71,7 @@ def run_command(
             cmd,
             cwd=cwd,
             capture_output=True,
-            text=True,
+            encoding="utf-8",
             check=False,
             env=env,
         )
@@ -504,18 +504,22 @@ def format_stub_files(root: Path) -> None:
     """
     Run ruff lint fixes and formatting on generated stub files.
     """
+    # Ruff matches per-file ignores against its resolved working directory, so the file paths
+    # must not go through a symlink such as the macOS default `TMPDIR`
+    root = root.resolve()
     stub_files = sorted(root.rglob("*.pyi"))
     if not stub_files:
         return
 
     file_args = [str(f) for f in stub_files]
     config = str(Path(__file__).resolve().with_name("pyproject.toml"))
+    ruff = [sys.executable, "-m", "ruff"]
     run_command(
-        ["ruff", "check", "--config", config, "--fix", *file_args],
+        [*ruff, "check", "--config", config, "--fix", *file_args],
         cwd=root.parent,
         stream_output=True,
     )
-    run_command(["ruff", "format", "--config", config, *file_args], cwd=root.parent)
+    run_command([*ruff, "format", "--config", config, *file_args], cwd=root.parent)
 
 
 def main() -> int:

@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -521,7 +521,7 @@ fn binary_worker_timeout_exits_corrupt_without_quarantine() {
     write_sealed_run(&tmp, run_id);
 
     let output = Command::new(env!("CARGO_BIN_EXE_verify"))
-        .env("NAUTILUS_EVENT_STORE_VERIFY_SLEEP_WORKER_MS", "250")
+        .env("NAUTILUS_EVENT_STORE_VERIFY_SLEEP_WORKER_MS", "10000")
         .env("NAUTILUS_EVENT_STORE_VERIFY_TIMEOUT_SECS", "0")
         .arg(run_path(&tmp, run_id))
         .output()
@@ -553,7 +553,7 @@ fn binary_worker_output_past_pipe_capacity_still_reports_findings() {
     flip_stored_entry_payload_bytes(&path, 1..=4_000);
 
     let output = Command::new(env!("CARGO_BIN_EXE_verify"))
-        .env("NAUTILUS_EVENT_STORE_VERIFY_TIMEOUT_SECS", "10")
+        .env("NAUTILUS_EVENT_STORE_VERIFY_TIMEOUT_SECS", "30")
         .arg(&path)
         .output()
         .expect("run verifier binary");

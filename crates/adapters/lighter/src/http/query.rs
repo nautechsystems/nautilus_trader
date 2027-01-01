@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -549,7 +549,7 @@ where
         .map_err(serde::de::Error::custom)
 }
 
-pub(crate) fn validate_client_order_indexes(values: &[i64]) -> Result<(), String> {
+pub(super) fn validate_client_order_indexes(values: &[i64]) -> Result<(), String> {
     if (1..=20).contains(&values.len()) {
         Ok(())
     } else {

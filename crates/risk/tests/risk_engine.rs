@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -177,6 +177,7 @@ fn test_deny_order_on_price_precision_exceeded(
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
         None, // correlation_id
+        None, // causation_id
     );
 
     risk_engine.execute(TradingCommand::SubmitOrder(submit_order));
@@ -255,6 +256,7 @@ fn test_deny_order_exceeding_max_notional(
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
         None, // correlation_id
+        None, // causation_id
     );
 
     risk_engine.execute(TradingCommand::SubmitOrder(submit_order));
@@ -352,6 +354,7 @@ fn get_stub_submit_order(
         UUID4::new(),
         UnixNanos::from(10),
         None, // correlation_id
+        None, // causation_id
     );
     (order, submit_order)
 }
@@ -657,6 +660,7 @@ fn test_deferred_risk_command_is_checked_before_execution(
             UUID4::new(),
             risk_engine.borrow().clock().borrow().timestamp_ns(),
             None,
+            None,
         );
 
         msgbus::send_trading_command(
@@ -742,6 +746,7 @@ fn test_deferred_risk_denial_does_not_reenter_engine(
             UUID4::new(),
             risk_engine.borrow().clock().borrow().timestamp_ns(),
             None,
+            None,
         );
 
         msgbus::send_trading_command(
@@ -809,6 +814,7 @@ fn test_deferred_risk_approval_preserves_command_order(
             None,
             UUID4::new(),
             UnixNanos::from(11),
+            None,
             None,
             None,
         );
@@ -1133,6 +1139,7 @@ fn test_given_random_command_then_logs_and_continues(
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
         None, // correlation_id
+        None, // causation_id
     );
 
     let random_command = TradingCommand::SubmitOrder(submit_order);
@@ -1194,6 +1201,7 @@ fn test_submit_order_with_default_settings_then_sends_to_client(
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
         None, // correlation_id
+        None, // causation_id
     );
 
     risk_engine.execute(TradingCommand::SubmitOrder(submit_order));
@@ -1251,6 +1259,7 @@ fn test_submit_order_when_risk_bypassed_ignores_trading_state(
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
         Some(UUID4::new()),
+        None,
     );
 
     let command = TradingCommand::SubmitOrder(submit_order);
@@ -1458,6 +1467,7 @@ fn test_submit_order_reduce_only_order_with_custom_position_id_not_open_then_den
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
         None, // correlation_id
+        None, // causation_id
     );
 
     risk_engine.execute(TradingCommand::SubmitOrder(submit_order));
@@ -1522,6 +1532,7 @@ fn test_submit_order_when_instrument_not_in_cache_then_denies(
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
         None, // correlation_id
+        None, // causation_id
     );
 
     risk_engine.execute(TradingCommand::SubmitOrder(submit_order));
@@ -1590,6 +1601,7 @@ fn test_submit_order_when_invalid_price_precision_then_denies(
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
         None, // correlation_id
+        None, // causation_id
     );
 
     risk_engine.execute(TradingCommand::SubmitOrder(submit_order));
@@ -1666,6 +1678,7 @@ fn test_submit_order_when_invalid_negative_price_and_not_option_then_denies(
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
         None, // correlation_id
+        None, // causation_id
     );
 
     risk_engine.execute(TradingCommand::SubmitOrder(submit_order));
@@ -1733,6 +1746,7 @@ fn test_submit_order_when_negative_price_for_futures_spread_then_allows(
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
         None, // correlation_id
+        None, // causation_id
     );
 
     risk_engine.execute(TradingCommand::SubmitOrder(submit_order));
@@ -1795,6 +1809,7 @@ fn test_submit_order_when_negative_price_for_option_spread_then_allows(
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
         None, // correlation_id
+        None, // causation_id
     );
 
     risk_engine.execute(TradingCommand::SubmitOrder(submit_order));
@@ -1859,6 +1874,7 @@ fn test_submit_order_when_negative_trigger_price_for_futures_then_allows(
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
         None, // correlation_id
+        None, // causation_id
     );
 
     risk_engine.execute(TradingCommand::SubmitOrder(submit_order));
@@ -1921,6 +1937,7 @@ fn test_submit_order_when_negative_price_for_inverse_crypto_future_then_denies(
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
         None, // correlation_id
+        None, // causation_id
     );
 
     risk_engine.execute(TradingCommand::SubmitOrder(submit_order));
@@ -1991,6 +2008,7 @@ fn test_submit_order_when_negative_price_over_max_notional_then_denies(
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
         None, // correlation_id
+        None, // causation_id
     );
 
     risk_engine.execute(TradingCommand::SubmitOrder(submit_order));
@@ -2058,6 +2076,7 @@ fn test_submit_order_when_negative_price_for_commodity_then_allows(
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
         None, // correlation_id
+        None, // causation_id
     );
 
     risk_engine.execute(TradingCommand::SubmitOrder(submit_order));
@@ -2120,6 +2139,7 @@ fn test_submit_order_when_zero_price_for_commodity_then_allows(
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
         None, // correlation_id
+        None, // causation_id
     );
 
     risk_engine.execute(TradingCommand::SubmitOrder(submit_order));
@@ -2184,6 +2204,7 @@ fn test_submit_order_when_invalid_trigger_price_then_denies(
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
         None, // correlation_id
+        None, // causation_id
     );
 
     risk_engine.execute(TradingCommand::SubmitOrder(submit_order));
@@ -2259,6 +2280,7 @@ fn test_submit_order_when_invalid_quantity_precision_then_denies(
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
         None, // correlation_id
+        None, // causation_id
     );
 
     risk_engine.execute(TradingCommand::SubmitOrder(submit_order));
@@ -2328,6 +2350,7 @@ fn test_submit_order_when_invalid_quantity_exceeds_maximum_then_denies(
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
         None, // correlation_id
+        None, // causation_id
     );
 
     risk_engine.execute(TradingCommand::SubmitOrder(submit_order));
@@ -2410,6 +2433,7 @@ fn test_submit_order_checks_instrument_minimum_quantity(
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
         None, // correlation_id
+        None, // causation_id
     );
 
     let command = TradingCommand::SubmitOrder(submit_order);
@@ -2838,6 +2862,7 @@ fn test_submit_market_order_sell_balance_scales(
         UUID4::new(),
         UnixNanos::default(),
         None,
+        None,
     ));
     risk_engine.execute(command.clone());
 
@@ -2971,6 +2996,7 @@ fn test_submit_order_list_sell_balance_scales_accumulate(
         None,
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
     );
     let mut risk_engine =
@@ -3387,6 +3413,7 @@ fn test_submit_reduce_only_wallet_sell_still_checks_asset_balance(
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
         None,
+        None,
     );
 
     risk_engine.execute(TradingCommand::SubmitOrder(command));
@@ -3485,6 +3512,7 @@ fn test_submit_market_order_list_resolves_price_per_order(
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
         None,
+        None,
     );
 
     risk_engine.execute(TradingCommand::SubmitOrderList(submit_order_list));
@@ -3557,6 +3585,7 @@ fn submit_market_order(
         None,
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
+        None,
         None,
     );
     risk_engine.execute(TradingCommand::SubmitOrder(submit_order));
@@ -3648,6 +3677,7 @@ fn test_submit_order_when_less_than_min_notional_for_instrument_then_denies(
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
         None, // correlation_id
+        None, // causation_id
     );
 
     risk_engine.execute(TradingCommand::SubmitOrder(submit_order));
@@ -3772,6 +3802,7 @@ fn test_submit_order_below_min_notional_respects_reduce_only(
         None,
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
+        None,
         None,
     );
 
@@ -3941,6 +3972,7 @@ fn test_submit_close_position_exempts_placeholder_bound(
         Some(close_position_params(true)),
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
+        None,
         None,
     );
 
@@ -4189,6 +4221,7 @@ fn test_submit_invalid_close_position_shape_is_denied(
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
         None,
+        None,
     );
 
     risk_engine.execute(TradingCommand::SubmitOrder(submit_order));
@@ -4288,6 +4321,7 @@ fn test_submit_close_position_order_list_does_not_bypass_max_quantity(
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
         None,
+        None,
     );
 
     risk_engine.execute(TradingCommand::SubmitOrderList(submit_order_list));
@@ -4383,6 +4417,7 @@ fn test_submit_close_position_preserves_quantity_and_trigger_checks(
         Some(close_position_params(true)),
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
+        None,
         None,
     );
 
@@ -4519,6 +4554,7 @@ fn reducing_command(
         None,
         UUID4::new(),
         ts_init,
+        None,
         None,
     )
 }
@@ -4837,6 +4873,7 @@ fn test_submit_order_when_greater_than_max_notional_for_instrument_then_denies(
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
         None, // correlation_id
+        None, // causation_id
     );
 
     risk_engine.execute(TradingCommand::SubmitOrder(submit_order));
@@ -4919,6 +4956,7 @@ fn test_submit_order_when_buy_market_order_and_over_max_notional_then_denies(
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
         None, // correlation_id
+        None, // causation_id
     );
 
     risk_engine.execute(TradingCommand::SubmitOrder(submit_order));
@@ -4990,6 +5028,7 @@ fn test_submit_order_when_notional_is_unrepresentable_then_denies(
         None,
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
+        None,
         None,
     );
 
@@ -5068,6 +5107,7 @@ fn test_submit_order_when_sell_market_order_and_over_max_notional_then_denies(
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
         None, // correlation_id
+        None, // causation_id
     );
 
     risk_engine.execute(TradingCommand::SubmitOrder(submit_order));
@@ -5135,6 +5175,7 @@ fn test_submit_order_when_market_order_and_over_free_balance_then_denies(
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
         None, // correlation_id
+        None, // causation_id
     );
 
     risk_engine.execute(TradingCommand::SubmitOrder(submit_order));
@@ -5206,6 +5247,7 @@ fn test_submit_order_reduce_only_buy_over_free_balance_then_denies(
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
         None, // correlation_id
+        None, // causation_id
     );
 
     risk_engine.execute(TradingCommand::SubmitOrder(submit_order));
@@ -5278,6 +5320,7 @@ fn test_submit_order_reduce_only_buy_within_free_balance_then_sends_to_execution
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
         None, // correlation_id
+        None, // causation_id
     );
 
     risk_engine.execute(TradingCommand::SubmitOrder(submit_order));
@@ -5345,6 +5388,7 @@ fn test_submit_order_when_market_order_over_free_balance_with_borrowing_enabled_
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
         None, // correlation_id
+        None, // causation_id
     );
 
     risk_engine.execute(TradingCommand::SubmitOrder(submit_order));
@@ -5446,6 +5490,7 @@ fn test_submit_order_list_denies_unrepresentable_cumulative_notional(
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
         None,
+        None,
     );
 
     risk_engine.execute(TradingCommand::SubmitOrderList(submit));
@@ -5533,6 +5578,7 @@ fn test_submit_order_list_buys_when_over_free_balance_then_denies(
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
         None, // correlation_id
+        None, // causation_id
     );
 
     risk_engine.execute(TradingCommand::SubmitOrderList(submit_order));
@@ -5624,6 +5670,7 @@ fn test_submit_order_list_sells_when_over_free_balance_then_denies(
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
         None, // correlation_id
+        None, // causation_id
     );
 
     risk_engine.execute(TradingCommand::SubmitOrderList(submit_order));
@@ -5691,6 +5738,7 @@ fn test_submit_order_when_trading_halted_then_denies_order(
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
         None, // correlation_id
+        None, // causation_id
     );
 
     risk_engine.set_trading_state(TradingState::Halted);
@@ -5759,6 +5807,7 @@ fn test_submit_order_beyond_rate_limit_then_denies_order(
             UUID4::new(),
             risk_engine.clock().borrow().timestamp_ns(),
             None, // correlation_id
+            None, // causation_id
         );
 
         risk_engine.execute(TradingCommand::SubmitOrder(submit_order));
@@ -5864,6 +5913,7 @@ fn test_submit_order_list_when_trading_halted_then_denies_orders(
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
         None, // correlation_id
+        None, // causation_id
     );
 
     risk_engine.set_trading_state(TradingState::Halted);
@@ -5945,6 +5995,7 @@ fn test_submit_order_list_denies_when_non_representative_instrument_missing(
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
         None,
+        None,
     );
 
     risk_engine.execute(TradingCommand::SubmitOrderList(submit));
@@ -6020,6 +6071,7 @@ fn test_submit_order_list_denies_when_representative_instrument_not_in_list(
         None,
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
+        None,
         None,
     );
 
@@ -6119,6 +6171,7 @@ fn test_submit_order_list_check_order_uses_each_orders_own_instrument(
         None,
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
+        None,
         None,
     );
 
@@ -6231,6 +6284,7 @@ fn test_submit_bracket_order_when_instrument_not_in_cache_then_denies(
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
         None, // correlation_id
+        None, // causation_id
     );
 
     risk_engine.execute(TradingCommand::SubmitOrderList(submit_bracket));
@@ -6288,6 +6342,7 @@ fn test_modify_order_when_no_order_found_emits_correlated_denial(
         risk_engine.clock().borrow().timestamp_ns(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
 
     let command_id = modify_order.command_id;
@@ -6365,6 +6420,7 @@ fn test_modify_order_beyond_rate_limit_then_rejects(
             risk_engine.clock().borrow().timestamp_ns(),
             None,
             None, // correlation_id
+            None, // causation_id
         );
 
         risk_engine.execute(TradingCommand::ModifyOrder(modify_order));
@@ -6501,6 +6557,7 @@ fn test_risk_rejects_when_checks_cannot_complete(
             UUID4::new(),
             UnixNanos::default(),
             None,
+            None,
         ))
     } else {
         order = accept_order(order, AccountId::from("BINANCE-001"));
@@ -6515,6 +6572,7 @@ fn test_risk_rejects_when_checks_cannot_complete(
                 vec![modify],
                 UUID4::new(),
                 UnixNanos::default(),
+                None,
                 None,
                 None,
             ))
@@ -6692,6 +6750,7 @@ fn test_order_risk_in_account_base_currency(
             UUID4::new(),
             UnixNanos::default(),
             None,
+            None,
         ))
     } else {
         order = accept_order(order, AccountId::from("BINANCE-001"));
@@ -6706,6 +6765,7 @@ fn test_order_risk_in_account_base_currency(
                 vec![modify],
                 UUID4::new(),
                 UnixNanos::default(),
+                None,
                 None,
                 None,
             ))
@@ -6881,6 +6941,7 @@ fn test_modify_priced_order_uses_limit_for_risk(
             UnixNanos::default(),
             None,
             None,
+            None,
         ))
     } else {
         TradingCommand::ModifyOrder(modify)
@@ -6972,6 +7033,7 @@ fn test_modify_market_to_limit_credits_unpriced_original_at_market(
             UnixNanos::default(),
             None,
             None,
+            None,
         ))
     } else {
         TradingCommand::ModifyOrder(modify)
@@ -7061,6 +7123,7 @@ fn test_priced_trailing_limit_validates_offset_without_trigger(
             None,
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
         ))
     };
@@ -7155,6 +7218,7 @@ fn test_modify_order_rechecks_max_notional(
             vec![modify],
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         ))
@@ -7994,7 +8058,8 @@ fn test_submit_order_releases_reservation_of_order_denied_by_submit_throttler(
     let first_command = submit_order_command(&first);
 
     risk_engine.execute(first_command.clone());
-    risk_engine.execute(submit_order_command(&throttled));
+    let throttled_command = submit_order_command(&throttled);
+    risk_engine.execute(throttled_command.clone());
 
     // The execution engine applies the throttler's denial
     let throttler_denial = get_process_order_event_handler_messages(&process_order_event_handler)
@@ -8012,6 +8077,16 @@ fn test_submit_order_releases_reservation_of_order_denied_by_submit_throttler(
     let commands = get_execute_order_event_handler_messages(&execute_order_event_handler);
     assert_eq!(events.len(), 2);
     assert_eq!(events[0].client_order_id(), throttled.client_order_id());
+
+    let TradingCommand::SubmitOrder(submit) = throttled_command else {
+        panic!("expected submit order");
+    };
+
+    let OrderEventAny::Denied(denied) = &events[0] else {
+        panic!("expected order denial");
+    };
+
+    assert_eq!(denied.causation_id, Some(submit.command_id));
     assert_eq!(events[0].message(), Some(Ustr::from("RATE_LIMIT_EXCEEDED")));
     assert_eq!(events[1].client_order_id(), third.client_order_id());
     assert_eq!(
@@ -8154,6 +8229,7 @@ fn test_submit_order_list_charges_held_child_until_accepted(
         UUID4::new(),
         UnixNanos::default(),
         None,
+        None,
     )));
 
     // The venue accepts the entry and holds the child until the entry fills
@@ -8273,6 +8349,7 @@ fn test_batch_modify_orders_checks_cumulative_cash_increase(
         ],
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     ));
@@ -8408,6 +8485,7 @@ fn test_batch_modify_orders_checks_cumulative_margin_increase(
             .collect(),
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     ));
@@ -8628,7 +8706,7 @@ fn test_modify_order_risk_rejection_restores_pending_update(
     );
     let command = modify_command(&order, Some(Quantity::from("2000")), None, None);
 
-    let mut pending = OrderPendingUpdate::new(
+    let pending = OrderPendingUpdate::new(
         order.trader_id(),
         order.strategy_id(),
         order.instrument_id(),
@@ -8640,8 +8718,9 @@ fn test_modify_order_risk_rejection_restores_pending_update(
         false,
         order.venue_order_id(),
         command.quantity,
+        Some(command.command_id),
     );
-    pending.causation_id = Some(command.command_id);
+
     order.apply(OrderEventAny::PendingUpdate(pending)).unwrap();
     cache.add_order(order.clone(), None, None, true).unwrap();
     let mut risk_engine = get_risk_engine(Some(Rc::new(RefCell::new(cache))), None, None, false);
@@ -8889,6 +8968,7 @@ fn test_submit_trailing_order_risk_price(
         UUID4::new(),
         UnixNanos::default(),
         None,
+        None,
     ));
 
     capture_risk_logs();
@@ -9089,6 +9169,7 @@ fn test_modify_orders_reject_invalid_notional_limit(
             UnixNanos::default(),
             None,
             None,
+            None,
         ))
     } else {
         TradingCommand::ModifyOrder(changes.remove(0))
@@ -9211,6 +9292,7 @@ fn test_batch_modify_orders_reserves_closing_capacity(
             .collect(),
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     ));
@@ -9942,6 +10024,7 @@ fn test_batch_modify_orders_error_paths(
         UnixNanos::default(),
         None,
         None,
+        None,
     ));
 
     let mut risk = get_risk_engine(
@@ -10167,6 +10250,7 @@ fn test_batch_modify_rejection_tolerates_cache_reset_in_callback(
         UnixNanos::default(),
         None,
         None,
+        None,
     )));
 
     let (rejected, reason) = match failure {
@@ -10363,6 +10447,7 @@ fn modify_command(
         UnixNanos::default(),
         None,
         None,
+        None,
     )
 }
 
@@ -10453,6 +10538,7 @@ fn test_modify_order_with_default_settings_then_sends_to_client(
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
         None, // correlation_id
+        None, // causation_id
     );
 
     let modify_order = ModifyOrder::new(
@@ -10469,6 +10555,7 @@ fn test_modify_order_with_default_settings_then_sends_to_client(
         risk_engine.clock().borrow().timestamp_ns(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
 
     risk_engine.execute(TradingCommand::SubmitOrder(submit_order));
@@ -10544,6 +10631,7 @@ fn test_batch_modify_orders_counts_each_child_against_rate_limit(
             ts_init,
             None,
             None, // correlation_id
+            None, // causation_id
         ),
         ModifyOrder::new(
             trader_id,
@@ -10559,6 +10647,7 @@ fn test_batch_modify_orders_counts_each_child_against_rate_limit(
             ts_init,
             None,
             None, // correlation_id
+            None, // causation_id
         ),
     ];
 
@@ -10572,6 +10661,7 @@ fn test_batch_modify_orders_counts_each_child_against_rate_limit(
         ts_init,
         None,
         None, // correlation_id
+        None, // causation_id
     );
 
     let batch = TradingCommand::ModifyOrders(command.clone());
@@ -10655,6 +10745,7 @@ fn test_batch_modify_orders_rejects_all_children_when_one_child_fails_validation
             ts_init,
             None,
             None, // correlation_id
+            None, // causation_id
         ),
         ModifyOrder::new(
             trader_id,
@@ -10670,6 +10761,7 @@ fn test_batch_modify_orders_rejects_all_children_when_one_child_fails_validation
             ts_init,
             None,
             None, // correlation_id
+            None, // causation_id
         ),
     ];
     let command = BatchModifyOrders::new(
@@ -10682,6 +10774,7 @@ fn test_batch_modify_orders_rejects_all_children_when_one_child_fails_validation
         ts_init,
         None,
         None, // correlation_id
+        None, // causation_id
     );
 
     risk_engine.execute(TradingCommand::ModifyOrders(command));
@@ -10762,6 +10855,7 @@ fn test_modify_order_when_negative_price_for_commodity_then_allows(
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
         None, // correlation_id
+        None, // causation_id
     );
 
     let modify_order = ModifyOrder::new(
@@ -10778,6 +10872,7 @@ fn test_modify_order_when_negative_price_for_commodity_then_allows(
         risk_engine.clock().borrow().timestamp_ns(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
 
     risk_engine.execute(TradingCommand::SubmitOrder(submit_order));
@@ -10820,6 +10915,7 @@ fn test_modify_order_when_risk_bypassed_ignores_trading_state(
         risk_engine.clock().borrow().timestamp_ns(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
 
     risk_engine.execute(TradingCommand::ModifyOrder(modify_order));
@@ -10896,6 +10992,7 @@ fn test_submit_order_when_betting_back_order_liability_within_free_balance_then_
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
         None, // correlation_id
+        None, // causation_id
     );
 
     risk_engine.execute(TradingCommand::SubmitOrder(submit_order));
@@ -10966,6 +11063,7 @@ fn test_submit_order_when_betting_back_order_liability_exceeds_free_balance_then
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
         None, // correlation_id
+        None, // causation_id
     );
 
     risk_engine.execute(TradingCommand::SubmitOrder(submit_order));
@@ -11078,6 +11176,7 @@ fn test_submit_order_when_betting_sell_reduces_long_position_then_accepts(
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
         None, // correlation_id
+        None, // causation_id
     );
 
     risk_engine.execute(TradingCommand::SubmitOrder(submit_order));
@@ -11152,6 +11251,7 @@ fn test_submit_order_for_less_than_max_cum_transaction_value_adausdt_with_crypto
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
         None, // correlation_id
+        None, // causation_id
     );
 
     risk_engine.execute(TradingCommand::SubmitOrder(submit_order));
@@ -11257,6 +11357,7 @@ fn test_submit_order_with_gtd_expire_time_already_passed(
         UUID4::new(),
         clock.borrow().timestamp_ns(),
         None, // correlation_id
+        None, // causation_id
     );
 
     clock.borrow().set_time(UnixNanos::from(2_000));
@@ -11377,6 +11478,7 @@ fn test_submit_order_with_quote_quantity_skips_min_max_quantity_check(
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
         None, // correlation_id
+        None, // causation_id
     );
 
     risk_engine.execute(TradingCommand::SubmitOrder(submit_order));
@@ -11493,6 +11595,7 @@ fn test_submit_order_with_quote_quantity_does_not_deny_on_base_max_quantity(
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
         None, // correlation_id
+        None, // causation_id
     );
 
     risk_engine.execute(TradingCommand::SubmitOrder(submit_order));
@@ -11602,6 +11705,7 @@ fn test_submit_order_with_quote_quantity_does_not_deny_on_base_min_quantity(
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
         None, // correlation_id
+        None, // causation_id
     );
 
     risk_engine.execute(TradingCommand::SubmitOrder(submit_order));
@@ -11709,6 +11813,7 @@ fn test_submit_order_with_quote_quantity_still_enforces_min_notional(
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
         None, // correlation_id
+        None, // causation_id
     );
 
     risk_engine.execute(TradingCommand::SubmitOrder(submit_order));
@@ -11794,6 +11899,7 @@ fn test_submit_order_list_beyond_rate_limit_then_denies_all_orders(
             UUID4::new(),
             risk_engine.clock().borrow().timestamp_ns(),
             None, // correlation_id
+            None, // causation_id
         );
 
         risk_engine.execute(TradingCommand::SubmitOrderList(submit_order_list));
@@ -11839,6 +11945,7 @@ fn test_submit_order_list_beyond_rate_limit_then_denies_all_orders(
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
         None, // correlation_id
+        None, // causation_id
     );
 
     risk_engine.execute(TradingCommand::SubmitOrderList(submit_throttled));
@@ -11921,6 +12028,7 @@ fn test_submit_order_list_beyond_rate_limit_denies_all_orders_in_list(
             UUID4::new(),
             risk_engine.clock().borrow().timestamp_ns(),
             None, // correlation_id
+            None, // causation_id
         );
 
         risk_engine.execute(TradingCommand::SubmitOrderList(submit));
@@ -11979,6 +12087,7 @@ fn test_submit_order_list_beyond_rate_limit_denies_all_orders_in_list(
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
         None, // correlation_id
+        None, // causation_id
     );
 
     risk_engine.execute(TradingCommand::SubmitOrderList(submit_bracket));
@@ -12319,6 +12428,7 @@ fn test_submit_order_list_within_rate_limit_passes_through(
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
         None, // correlation_id
+        None, // causation_id
     );
 
     risk_engine.execute(TradingCommand::SubmitOrderList(submit));
@@ -12440,6 +12550,7 @@ fn test_submit_order_cash_account_sell_checks_asset_balance(
         UUID4::new(),
         ts_init,
         None,
+        None,
     );
 
     risk_engine.execute(TradingCommand::SubmitOrder(submit_order));
@@ -12538,6 +12649,7 @@ fn test_submit_order_margin_account_within_free_balance(
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
         None, // correlation_id
+        None, // causation_id
     );
 
     risk_engine.execute(TradingCommand::SubmitOrder(submit_order));
@@ -12667,6 +12779,7 @@ fn test_submit_order_after_reported_margin_initialization(
         UUID4::new(),
         0.into(),
         None,
+        None,
     );
 
     risk_engine.execute(TradingCommand::SubmitOrder(submit));
@@ -12771,6 +12884,7 @@ fn test_submit_order_margin_account_quanto_checks_settlement_balance(
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
         None, // correlation_id
+        None, // causation_id
     );
 
     risk_engine.execute(TradingCommand::SubmitOrder(submit_order));
@@ -12859,6 +12973,7 @@ fn test_submit_order_margin_account_buy_exceeds_free_balance(
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
         None, // correlation_id
+        None, // causation_id
     );
 
     risk_engine.execute(TradingCommand::SubmitOrder(submit_order));
@@ -12935,6 +13050,7 @@ fn test_submit_order_when_initial_margin_is_unrepresentable_then_denies(
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
         None,
+        None,
     );
 
     risk_engine.execute(TradingCommand::SubmitOrder(submit_order));
@@ -13010,6 +13126,7 @@ fn test_submit_order_margin_account_sell_short_exceeds_free_balance(
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
         None, // correlation_id
+        None, // causation_id
     );
 
     risk_engine.execute(TradingCommand::SubmitOrder(submit_order));
@@ -13116,6 +13233,7 @@ fn test_submit_order_margin_account_position_reducing_sell_passes(
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
         None, // correlation_id
+        None, // causation_id
     );
 
     risk_engine.execute(TradingCommand::SubmitOrder(submit_order));
@@ -13225,6 +13343,7 @@ fn test_submit_order_margin_account_position_reducing_buy_passes(
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
         None, // correlation_id
+        None, // causation_id
     );
 
     risk_engine.execute(TradingCommand::SubmitOrder(submit_order));
@@ -13319,6 +13438,7 @@ fn test_submit_order_list_when_cumulative_initial_margin_exceeds_free_balance(
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
         None, // correlation_id
+        None, // causation_id
     );
 
     risk_engine.execute(TradingCommand::SubmitOrderList(submit));
@@ -13430,6 +13550,7 @@ fn test_submit_order_list_when_cumulative_initial_margin_is_unrepresentable_then
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
         None,
+        None,
     );
 
     risk_engine.execute(TradingCommand::SubmitOrderList(submit));
@@ -13504,6 +13625,7 @@ fn test_submit_order_margin_account_limit_order_within_balance(
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
         None, // correlation_id
+        None, // causation_id
     );
 
     risk_engine.execute(TradingCommand::SubmitOrder(submit_order));
@@ -13607,6 +13729,7 @@ fn test_submit_buy_when_reducing_and_net_long_then_denies(
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
         None, // correlation_id
+        None, // causation_id
     );
 
     risk_engine.execute(TradingCommand::SubmitOrder(submit_order));
@@ -13716,6 +13839,7 @@ fn test_submit_sell_when_reducing_and_net_short_then_denies(
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
         None, // correlation_id
+        None, // causation_id
     );
 
     risk_engine.execute(TradingCommand::SubmitOrder(submit_order));
@@ -13830,6 +13954,7 @@ fn test_submit_sell_when_reducing_and_net_long_then_allows(
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
         None, // correlation_id
+        None, // causation_id
     );
 
     risk_engine.execute(TradingCommand::SubmitOrder(submit_order));
@@ -13947,6 +14072,7 @@ fn test_submit_order_list_when_reducing_denies_every_order(
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
         None,
+        None,
     );
 
     risk_engine.execute(TradingCommand::SubmitOrderList(submit));
@@ -14041,6 +14167,7 @@ fn test_submit_trailing_stop_market_buy_with_trigger_price_then_passes(
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
         None, // correlation_id
+        None, // causation_id
     );
 
     risk_engine.execute(TradingCommand::SubmitOrder(submit_order));
@@ -14113,6 +14240,7 @@ fn test_submit_trailing_stop_with_trigger_price_set_then_passes(
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
         None, // correlation_id
+        None, // causation_id
     );
 
     risk_engine.execute(TradingCommand::SubmitOrder(submit_order));
@@ -14175,6 +14303,7 @@ fn test_submit_order_with_zero_price_on_non_spread_instrument_then_denies(
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
         None, // correlation_id
+        None, // causation_id
     );
 
     risk_engine.execute(TradingCommand::SubmitOrder(submit_order));
@@ -14270,6 +14399,7 @@ fn test_modify_order_when_trading_restricted_then_rejects(
         risk_engine.clock().borrow().timestamp_ns(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
 
     risk_engine.execute(TradingCommand::ModifyOrder(modify_order));
@@ -14353,6 +14483,7 @@ fn test_modify_order_with_invalid_price_precision_then_rejects(
         risk_engine.clock().borrow().timestamp_ns(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
 
     risk_engine.execute(TradingCommand::ModifyOrder(modify_order));
@@ -14434,6 +14565,7 @@ fn test_modify_order_with_invalid_quantity_precision_then_rejects(
         risk_engine.clock().borrow().timestamp_ns(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
 
     risk_engine.execute(TradingCommand::ModifyOrder(modify_order));
@@ -14551,6 +14683,7 @@ fn test_submit_sell_cash_account_with_long_position_reduces_then_passes(
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
         None, // correlation_id
+        None, // causation_id
     );
 
     risk_engine.execute(TradingCommand::SubmitOrder(submit_order));
@@ -14671,6 +14804,7 @@ fn test_spot_notional_fields_ignore_metadata(
         None,
         UUID4::new(),
         risk_engine.clock().borrow().timestamp_ns(),
+        None,
         None,
     );
 
@@ -15315,6 +15449,7 @@ fn submit_order_list_for_accounts(
         UUID4::new(),
         UnixNanos::default(),
         None,
+        None,
     );
 
     (risk_engine, orders, command)
@@ -15396,6 +15531,7 @@ fn test_submit_sell_binary_option_no_position_not_denied_for_collateral(
         None,
         UUID4::new(),
         UnixNanos::from(0),
+        None,
         None,
     );
     risk_engine.execute(TradingCommand::SubmitOrder(submit_order));
@@ -15485,6 +15621,7 @@ fn test_submit_sell_no_instrument_base_currency_reaches_execution(
         UUID4::new(),
         UnixNanos::from(0),
         None,
+        None,
     );
     risk_engine.execute(TradingCommand::SubmitOrder(submit_order));
 
@@ -15556,6 +15693,7 @@ fn test_submit_buy_no_instrument_base_currency_still_denied_for_collateral(
         None,
         UUID4::new(),
         UnixNanos::from(0),
+        None,
         None,
     );
     risk_engine.execute(TradingCommand::SubmitOrder(submit_order));
@@ -15999,6 +16137,7 @@ fn test_emulated_release_callback_revalidates_remaining_matches(
             UnixNanos::default(),
             None,
             None,
+            None,
         );
 
         let handler = TypedHandler::from(move |event: &OrderEventAny| {
@@ -16101,6 +16240,7 @@ fn test_emulated_release_denial_precedes_linked_callback_command(
             Some(trigger),
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         );
@@ -16677,6 +16817,7 @@ impl EmulatedExecution {
             UUID4::new(),
             UnixNanos::default(),
             None,
+            None,
         ))
     }
 
@@ -16889,6 +17030,7 @@ fn test_submit_negative_price_sales_reserve_funding(
             UUID4::new(),
             UnixNanos::default(),
             None,
+            None,
         );
 
         engine.execute(TradingCommand::SubmitOrderList(command));
@@ -17023,6 +17165,7 @@ fn test_submit_betting_list_combines_funding_across_sides(
         None,
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
     ));
     let mut engine = get_risk_engine(Some(Rc::new(RefCell::new(cache))), None, None, false);
@@ -17175,6 +17318,7 @@ fn test_batch_modify_betting_orders_combines_funding_across_sides(
             .collect(),
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     ));
@@ -17570,6 +17714,7 @@ fn test_order_list_combines_sale_inventory_and_purchase_funding(
         UUID4::new(),
         UnixNanos::default(),
         None,
+        None,
     ));
     let mut risk = get_risk_engine(Some(Rc::new(RefCell::new(cache))), None, None, false);
 
@@ -17809,6 +17954,7 @@ fn test_pending_cash_close_reserves_sale_inventory(
             UUID4::new(),
             UnixNanos::default(),
             None,
+            None,
         ));
         risk.execute(command.clone());
         vec![command]
@@ -18033,6 +18179,7 @@ fn test_single_currency_cash_list_combines_both_sides(
         None,
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
     ));
     let mut risk = get_risk_engine(Some(Rc::new(RefCell::new(cache))), None, None, false);
@@ -18286,6 +18433,7 @@ fn test_batch_modify_cash_sales_reserves_only_inventory_increases(
         modifications,
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     ));

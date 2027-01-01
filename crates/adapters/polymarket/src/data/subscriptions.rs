@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -56,6 +56,7 @@ pub(crate) struct DataSubscriptions {
     pub(super) token_meta: Arc<DashMap<Ustr, TokenMeta>>,
     pub(super) order_books: Arc<DashMap<InstrumentId, OrderBook>>,
     pub(super) last_quotes: Arc<DashMap<InstrumentId, QuoteTick>>,
+    pub(super) last_snapshot_ticks: Arc<DashMap<InstrumentId, BookIntegrity>>,
     pub(super) active_quote_subs: Arc<DashSet<InstrumentId>>,
     pub(super) active_delta_subs: Arc<DashSet<InstrumentId>>,
     pub(super) active_trade_subs: Arc<DashSet<InstrumentId>>,
@@ -89,6 +90,7 @@ impl DataSubscriptions {
             token_meta: Arc::new(DashMap::new()),
             order_books: Arc::new(DashMap::new()),
             last_quotes: Arc::new(DashMap::new()),
+            last_snapshot_ticks: Arc::new(DashMap::new()),
             active_quote_subs: Arc::new(DashSet::new()),
             active_delta_subs: Arc::new(DashSet::new()),
             active_trade_subs: Arc::new(DashSet::new()),
@@ -113,6 +115,7 @@ impl DataSubscriptions {
         mut integrity: MutexGuard<'_, AHashMap<InstrumentId, BookIntegrity>>,
     ) {
         self.order_books.remove(&id);
+        self.last_snapshot_ticks.remove(&id);
 
         if let Some(previous) = integrity.remove(&id) {
             expected.preserve_sequence(previous);

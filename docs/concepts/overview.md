@@ -170,7 +170,8 @@ historical requests and live subscriptions depends on the provider and adapter. 
 - `InstrumentStatus`
 - `InstrumentClose`
 
-Use [custom data](custom_data.md) for application-specific types.
+With the `defi` feature, the Rust model also supports [blockchain data](data/index.md#built-in-data-types)
+through `DefiData`. Use [custom data](custom_data.md) for application-specific types.
 
 The following `PriceType` options select granular data for internal bar aggregation:
 
@@ -214,15 +215,18 @@ aggregation can run during live trading when the required input data is availabl
 
 ## Account types
 
-The [accounting engine](accounting.md#account-types) supports the following configurations in both
-live and backtest environments:
+For live trading and backtests, choose an [account type](accounting.md#account-types) that matches the venue.
 
 - `Cash` single-currency (base currency)
 - `Cash` multi-currency
 - `Margin` single-currency (base currency)
 - `Margin` multi-currency
 - `Betting` single-currency
-- `Wallet` multi-currency (blockchain wallets, with execution client in development)
+- `Wallet` multi-currency
+
+Backtests can simulate [wallet accounts](accounting.md#wallet-accounts). The Blockchain adapter
+uses wallet accounts for live trading. Its [execution client](../integrations/blockchain.md#execution)
+supports locally signed Uniswap V3 market swaps and is not production-ready.
 
 ## Order types
 

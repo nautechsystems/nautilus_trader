@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -749,6 +749,7 @@ impl OrderMatchingEngine {
             Some(position.id),
             Some(Money::zero(self.instrument.quote_currency())),
             None,
+            None,
         )
     }
 
@@ -785,6 +786,7 @@ impl OrderMatchingEngine {
             false,
             None,
             Some(Money::zero(underlying_instrument.quote_currency())),
+            None,
             None,
         )
     }

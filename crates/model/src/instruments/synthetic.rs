@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -28,7 +28,7 @@ use crate::types::fixed::MAX_FLOAT_PRECISION;
 use crate::{
     expressions::{Bindings, CompiledExpression, ExpressionError, QuotePlan, compile_numeric},
     identifiers::{InstrumentId, Symbol, Venue},
-    types::Price,
+    types::{Price, fixed::check_fixed_precision},
 };
 
 const MAX_INLINE_COMPONENTS: usize = 8;
@@ -168,6 +168,8 @@ impl SyntheticInstrument {
             }
             .into());
         }
+
+        check_fixed_precision(price_precision)?;
 
         let price_increment = Price::from_mantissa_exponent_checked(
             1,
@@ -760,7 +762,12 @@ mod tests {
     }
 
     #[rstest]
-    fn test_new_checked_rejects_invalid_precision_with_validation_error() {
+    #[case::fixed_precision_plus_one(FIXED_PRECISION + 1)]
+    #[case::i8_min_boundary(128)]
+    #[case::u8_max(u8::MAX)]
+    fn test_new_checked_rejects_invalid_precision_with_validation_error(
+        #[case] price_precision: u8,
+    ) {
         let components = vec![
             InstrumentId::from_str("BTC.BINANCE").unwrap(),
             InstrumentId::from_str("LTC.BINANCE").unwrap(),
@@ -768,7 +775,7 @@ mod tests {
 
         let error = SyntheticInstrument::new_checked(
             Symbol::from("BTC-LTC"),
-            FIXED_PRECISION + 1,
+            price_precision,
             components,
             "BTC.BINANCE + LTC.BINANCE",
             0.into(),

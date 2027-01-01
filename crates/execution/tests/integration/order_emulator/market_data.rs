@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -517,6 +517,7 @@ fn test_modify_last_price_limit_uses_trade_in_mixed_core(
         0.into(),
         None,
         None,
+        None,
     );
 
     emulator
@@ -699,6 +700,7 @@ fn test_modify_last_price_order_ignores_cached_quote_before_first_trade(
         0.into(),
         None,
         None,
+        None,
     );
 
     emulator
@@ -790,6 +792,7 @@ fn test_last_price_emulated_stop_triggers_on_trades_not_quotes(
             Some(Price::from("5100.00")),
             UUID4::new(),
             0.into(),
+            None,
             None,
             None,
         );

@@ -250,6 +250,38 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "fuzz-ws-decode"
+path = "fuzz/fuzz_targets/fuzz_ws_decode.rs"
+required-features = ["fuzz"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz-rest-decode"
+path = "fuzz/fuzz_targets/fuzz_rest_decode.rs"
+required-features = ["fuzz"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz-exec-report"
+path = "fuzz/fuzz_targets/fuzz_exec_report.rs"
+required-features = ["fuzz"]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz-numeric-parse"
+path = "fuzz/fuzz_targets/fuzz_numeric_parse.rs"
+required-features = ["fuzz"]
+test = false
+doc = false
+bench = false
+
 # Run with `cargo run --example lighter-data-tester --package nautilus-lighter --features examples`.
 [[example]]
 name = "lighter-data-tester"

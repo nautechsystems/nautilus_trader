@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -23,7 +23,6 @@
 use std::time::Duration;
 
 use databento::{dbn, live::Subscription};
-use nautilus_common::testing::wait_until_async;
 use nautilus_databento::live::{DatabentoMessage, HandlerCommand};
 use nautilus_model::{
     data::Data,
@@ -71,7 +70,7 @@ async fn test_connect_and_authenticate() {
 
     server.authenticate();
     server.expect_subscription();
-    server.start();
+    let started = server.start_notify();
 
     let handle = tokio::spawn(async move { handler.run().await });
 
@@ -80,42 +79,16 @@ async fn test_connect_and_authenticate() {
         .unwrap();
     cmd_tx.send(HandlerCommand::Start).unwrap();
 
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    tokio::time::timeout(RECV_TIMEOUT, started)
+        .await
+        .expect("timed out waiting for start")
+        .unwrap();
     cmd_tx.send(HandlerCommand::Close).unwrap();
 
     let close_msg = recv_msg(&mut msg_rx).await;
     assert!(matches!(close_msg, DatabentoMessage::Close));
 
     handle.await.unwrap().unwrap();
-    server.stop().await;
-}
-
-#[rstest]
-#[tokio::test]
-async fn test_close_command_stops_handler() {
-    let server = MockLsgServer::new(TEST_DATASET).await;
-    let (cmd_tx, mut msg_rx, mut handler) = create_test_handler(&server.addr(), TEST_DATASET);
-
-    server.authenticate();
-    server.expect_subscription();
-    server.start();
-
-    let handle = tokio::spawn(async move { handler.run().await });
-
-    cmd_tx
-        .send(HandlerCommand::Subscribe(subscription(dbn::Schema::Trades)))
-        .unwrap();
-    cmd_tx.send(HandlerCommand::Start).unwrap();
-
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    cmd_tx.send(HandlerCommand::Close).unwrap();
-
-    let msg = recv_msg(&mut msg_rx).await;
-    assert!(matches!(msg, DatabentoMessage::Close));
-
-    let result = handle.await.unwrap();
-    assert!(result.is_ok());
-
     server.stop().await;
 }
 
@@ -545,10 +518,23 @@ async fn test_trades_and_mbp1_send_each_trade_once() {
 }
 
 #[rstest]
+#[case::timestamp_on_open(false, 1_000_000_000)]
+#[case::timestamp_on_close(true, 2_000_000_000)]
 #[tokio::test]
-async fn test_subscribe_bars_ohlcv() {
+async fn test_subscribe_bars_ohlcv(
+    #[case] bars_timestamp_on_close: bool,
+    #[case] expected_ts_event: u64,
+) {
     let server = MockLsgServer::new(TEST_DATASET).await;
-    let (cmd_tx, mut msg_rx, mut handler) = create_test_handler(&server.addr(), TEST_DATASET);
+
+    let (cmd_tx, mut msg_rx, mut handler) = create_test_handler_with_config(
+        &server.addr(),
+        TEST_DATASET,
+        &TestHandlerConfig {
+            bars_timestamp_on_close,
+            ..Default::default()
+        },
+    );
 
     server.authenticate();
     server.expect_subscription();
@@ -569,10 +555,12 @@ async fn test_subscribe_bars_ohlcv() {
     let msg = recv_msg(&mut msg_rx).await;
     match msg {
         DatabentoMessage::Data(Data::Bar(bar)) => {
-            assert!(bar.high.as_f64() >= bar.low.as_f64());
-            assert!(bar.high.as_f64() >= bar.open.as_f64());
-            assert!(bar.high.as_f64() >= bar.close.as_f64());
-            assert!(bar.volume.as_f64() > 0.0);
+            assert_eq!(bar.open, Price::from("100.00"));
+            assert_eq!(bar.high, Price::from("102.00"));
+            assert_eq!(bar.low, Price::from("99.00"));
+            assert_eq!(bar.close, Price::from("101.00"));
+            assert_eq!(bar.volume, Quantity::from(1000));
+            assert_eq!(bar.ts_event.as_u64(), expected_ts_event);
         }
         other => panic!("expected Data::Bar, was {other:?}"),
     }
@@ -656,51 +644,6 @@ async fn test_subscribe_book_depth_mbp10() {
             }
         }
         other => panic!("expected Data::BookDepth, was {other:?}"),
-    }
-
-    cmd_tx.send(HandlerCommand::Close).unwrap();
-    let _ = handle.await;
-    server.stop().await;
-}
-
-#[rstest]
-#[tokio::test]
-async fn test_subscribe_book_deltas_mbo() {
-    let server = MockLsgServer::new(TEST_DATASET).await;
-    let (cmd_tx, mut msg_rx, mut handler) = create_test_handler(&server.addr(), TEST_DATASET);
-
-    server.authenticate();
-    server.expect_subscription();
-    server.start();
-    server.send_record(symbol_mapping_msg(INSTRUMENT_ID, RAW_SYMBOL));
-
-    // F_LAST (0x80) | F_SNAPSHOT (0x20) = snapshot that completes the book image
-    server.send_record(mbo_msg(
-        INSTRUMENT_ID,
-        b'A',
-        b'B',
-        128 | 32,
-        100_000_000_000,
-    ));
-
-    // F_LAST only: real-time delta that triggers emission of buffered deltas
-    server.send_record(mbo_msg(INSTRUMENT_ID, b'A', b'A', 128, 101_000_000_000));
-
-    server.disconnect();
-
-    let handle = tokio::spawn(async move { handler.run().await });
-
-    cmd_tx
-        .send(HandlerCommand::Subscribe(subscription(dbn::Schema::Mbo)))
-        .unwrap();
-    cmd_tx.send(HandlerCommand::Start).unwrap();
-
-    let msg = recv_msg(&mut msg_rx).await;
-    match msg {
-        DatabentoMessage::Data(Data::BookDeltas(deltas)) => {
-            assert!(!deltas.deltas.is_empty(), "expected at least one delta");
-        }
-        other => panic!("expected Data::BookDeltas, was {other:?}"),
     }
 
     cmd_tx.send(HandlerCommand::Close).unwrap();
@@ -830,7 +773,7 @@ async fn test_close_during_backoff() {
     let server = MockLsgServer::new(TEST_DATASET).await;
     let (cmd_tx, _msg_rx, mut handler) = create_test_handler(&server.addr(), TEST_DATASET);
 
-    server.authenticate_reject("test rejection");
+    let rejected = server.authenticate_reject_notify("test rejection");
 
     let handle = tokio::spawn(async move { handler.run().await });
 
@@ -839,7 +782,10 @@ async fn test_close_during_backoff() {
         .unwrap();
     cmd_tx.send(HandlerCommand::Start).unwrap();
 
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    tokio::time::timeout(RECV_TIMEOUT, rejected)
+        .await
+        .expect("timed out waiting for auth rejection")
+        .unwrap();
     cmd_tx.send(HandlerCommand::Close).unwrap();
 
     let result = handle.await.unwrap();
@@ -930,10 +876,23 @@ async fn test_system_msg_subscription_ack() {
 }
 
 #[rstest]
+#[case::publisher_venue(false, "GLBX")]
+#[case::exchange_venue(true, "XCME")]
 #[tokio::test]
-async fn test_subscribe_instrument_def() {
+async fn test_subscribe_instrument_def(
+    #[case] use_exchange_as_venue: bool,
+    #[case] expected_venue: &str,
+) {
     let server = MockLsgServer::new(TEST_DATASET).await;
-    let (cmd_tx, mut msg_rx, mut handler) = create_test_handler(&server.addr(), TEST_DATASET);
+
+    let (cmd_tx, mut msg_rx, mut handler) = create_test_handler_with_config(
+        &server.addr(),
+        TEST_DATASET,
+        &TestHandlerConfig {
+            use_exchange_as_venue,
+            ..Default::default()
+        },
+    );
 
     server.authenticate();
     server.expect_subscription();
@@ -955,6 +914,7 @@ async fn test_subscribe_instrument_def() {
     match msg {
         DatabentoMessage::Instrument(instrument) => {
             assert_eq!(instrument.id().symbol.as_str(), RAW_SYMBOL);
+            assert_eq!(instrument.id().venue.as_str(), expected_venue);
         }
         other => panic!("expected DatabentoMessage::Instrument, was {other:?}"),
     }
@@ -1693,6 +1653,117 @@ async fn test_reconnect_timeout_gives_up() {
 }
 
 #[rstest]
+#[tokio::test(start_paused = true)]
+async fn test_reconnect_timeout_positive_retries_until_expiry() {
+    use nautilus_databento::live::DatabentoLiveClient;
+    use nautilus_testkit::clock::with_clock_hold;
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+        net::TcpListener,
+    };
+
+    use crate::common::{TEST_KEY, publishers_path};
+
+    with_clock_hold("positive reconnect timeout", async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let (rejected_tx, mut rejected_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let mut stream = BufReader::new(stream);
+                let _ = stream.write_all(b"lsg-test\ncram=test-challenge\n").await;
+                let _ = stream.flush().await;
+                let mut auth_line = String::new();
+                let _ = stream.read_line(&mut auth_line).await;
+                let _ = stream.write_all(b"success=0|error=unauthorized\n").await;
+                let _ = stream.flush().await;
+                let _ = stream.shutdown().await;
+                // Wait for the client to close its socket so run_session has returned Err
+                let mut buf = [0_u8; 1];
+                let _ = stream.read(&mut buf).await;
+                let _ = rejected_tx.send(());
+            }
+        });
+
+        let mut client = DatabentoLiveClient::new(
+            TEST_KEY.to_string(),
+            TEST_DATASET.to_string(),
+            publishers_path(),
+            false,
+            None,
+            Some(1),
+        )
+        .unwrap();
+        client
+            .subscribe(
+                "trades".to_string(),
+                vec![InstrumentId::from("ESM4.GLBX")],
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+
+        let (handler, mut msg_rx) = client.start().unwrap();
+        let mut handler = handler.with_gateway_addr(addr);
+
+        let handle = tokio::spawn(async move { handler.run().await });
+
+        // Attempt 1 fails at t=0; wait for client EOF and yield so handler enters backoff sleep
+        rejected_rx.recv().await.expect("attempt 1 rejected");
+        tokio::task::yield_now().await;
+
+        // Backoff delays are base + jitter(0..=1s) for base = 1, 2, 4, 8, 16s; advancing by
+        // base + 1s wakes each backoff with at most 1s (< 5s connect timeout) elapsed after wakeup.
+        // Total elapsed after attempt 6 is 2 + 3 + 5 + 9 + 17 = 36s (< 60s).
+        for step_secs in [2_u64, 3, 5, 9, 17] {
+            tokio::time::advance(Duration::from_secs(step_secs)).await;
+            rejected_rx.recv().await.expect("retry rejected");
+            tokio::task::yield_now().await;
+        }
+
+        // Advance to t=59s (23s into the 32..=33s backoff) and verify handler is still active
+        tokio::time::advance(Duration::from_secs(23)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            !handle.is_finished(),
+            "handler exited before 1-minute timeout"
+        );
+        assert!(rejected_rx.try_recv().is_err());
+        assert!(msg_rx.try_recv().is_err());
+
+        // Advance 10s to t=69s (crossing the 60s deadline and waking the 32..=33s backoff)
+        tokio::time::advance(Duration::from_secs(10)).await;
+        rejected_rx.recv().await.expect("final attempt rejected");
+
+        let result = handle.await.unwrap();
+        server.abort();
+
+        let err = result.expect_err("handler should give up after positive reconnect timeout");
+        assert!(
+            err.to_string().contains("unauthorized"),
+            "unexpected error: {err}",
+        );
+
+        let msg = msg_rx.try_recv().expect("expected timeout error message");
+
+        let DatabentoMessage::Error(err_msg) = msg else {
+            panic!("expected DatabentoMessage::Error, was {msg:?}");
+        };
+
+        assert!(
+            err_msg
+                .to_string()
+                .contains("Reconnection timeout after 1 minutes"),
+            "unexpected error message: {err_msg}",
+        );
+    })
+    .await;
+}
+
+#[rstest]
 #[tokio::test]
 async fn test_command_channel_disconnect_stops_handler() {
     let server = MockLsgServer::new(TEST_DATASET).await;
@@ -1700,7 +1771,7 @@ async fn test_command_channel_disconnect_stops_handler() {
 
     server.authenticate();
     server.expect_subscription();
-    server.start();
+    let started = server.start_notify();
 
     let handle = tokio::spawn(async move { handler.run().await });
 
@@ -1709,7 +1780,10 @@ async fn test_command_channel_disconnect_stops_handler() {
         .unwrap();
     cmd_tx.send(HandlerCommand::Start).unwrap();
 
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    tokio::time::timeout(RECV_TIMEOUT, started)
+        .await
+        .expect("timed out waiting for start")
+        .unwrap();
     drop(cmd_tx);
 
     let result = handle.await.unwrap();
@@ -1719,84 +1793,40 @@ async fn test_command_channel_disconnect_stops_handler() {
 }
 
 #[rstest]
+#[case::spaced(true, "BRK B.GLBX")]
+#[case::dotted(false, "BRK.B.GLBX")]
 #[tokio::test]
-async fn test_bars_timestamp_on_close_enabled() {
+async fn test_share_class_spelling(#[case] share_class_space: bool, #[case] expected: &str) {
     let server = MockLsgServer::new(TEST_DATASET).await;
-    let (cmd_tx, mut msg_rx, mut handler) = create_test_handler_with_config(
-        &server.addr(),
-        TEST_DATASET,
-        &TestHandlerConfig {
-            bars_timestamp_on_close: true,
-            ..Default::default()
-        },
-    );
+    let (cmd_tx, mut msg_rx, handler) = create_test_handler(&server.addr(), TEST_DATASET);
+    let mut handler = handler.with_share_class_space(share_class_space);
 
     server.authenticate();
     server.expect_subscription();
     server.start();
-    server.send_record(symbol_mapping_msg(INSTRUMENT_ID, RAW_SYMBOL));
-    server.send_record(ohlcv_msg(INSTRUMENT_ID));
+    server.send_record(symbol_mapping_msg(INSTRUMENT_ID, "BRK.B"));
+    server.send_record(trade_msg(INSTRUMENT_ID, 480_250_000_000, 10));
     server.disconnect();
 
     let handle = tokio::spawn(async move { handler.run().await });
 
     cmd_tx
-        .send(HandlerCommand::Subscribe(subscription(
-            dbn::Schema::Ohlcv1S,
-        )))
+        .send(HandlerCommand::Subscribe(
+            Subscription::builder()
+                .symbols("BRK.B")
+                .schema(dbn::Schema::Trades)
+                .stype_in(dbn::SType::RawSymbol)
+                .build(),
+        ))
         .unwrap();
     cmd_tx.send(HandlerCommand::Start).unwrap();
 
     let msg = recv_msg(&mut msg_rx).await;
     match msg {
-        DatabentoMessage::Data(Data::Bar(bar)) => {
-            // With bars_timestamp_on_close, ts_event shifts by the bar interval (1s)
-            assert!(bar.ts_event.as_u64() > 0);
+        DatabentoMessage::Data(Data::Trade(trade)) => {
+            assert_eq!(trade.instrument_id, InstrumentId::from(expected));
         }
-        other => panic!("expected Data::Bar, was {other:?}"),
-    }
-
-    cmd_tx.send(HandlerCommand::Close).unwrap();
-    let _ = handle.await;
-    server.stop().await;
-}
-
-#[rstest]
-#[tokio::test]
-async fn test_instrument_def_with_exchange_as_venue() {
-    let server = MockLsgServer::new(TEST_DATASET).await;
-    let (cmd_tx, mut msg_rx, mut handler) = create_test_handler_with_config(
-        &server.addr(),
-        TEST_DATASET,
-        &TestHandlerConfig {
-            use_exchange_as_venue: true,
-            ..Default::default()
-        },
-    );
-
-    server.authenticate();
-    server.expect_subscription();
-    server.start();
-    server.send_record(symbol_mapping_msg(INSTRUMENT_ID, RAW_SYMBOL));
-    server.send_record(instrument_def_msg(INSTRUMENT_ID, b'F'));
-    server.disconnect();
-
-    let handle = tokio::spawn(async move { handler.run().await });
-
-    cmd_tx
-        .send(HandlerCommand::Subscribe(subscription(
-            dbn::Schema::Definition,
-        )))
-        .unwrap();
-    cmd_tx.send(HandlerCommand::Start).unwrap();
-
-    let msg = recv_msg(&mut msg_rx).await;
-    match msg {
-        DatabentoMessage::Instrument(instrument) => {
-            // Venue from exchange field, not publisher map
-            assert_eq!(instrument.id().venue.as_str(), "XCME");
-        }
-        other => panic!("expected DatabentoMessage::Instrument, was {other:?}"),
+        other => panic!("expected Data::Trade, was {other:?}"),
     }
 
     cmd_tx.send(HandlerCommand::Close).unwrap();
@@ -2018,11 +2048,6 @@ async fn test_replay_after_failed_connect_drops_replayed_trades() {
 #[rstest]
 #[tokio::test]
 async fn test_session_success_resets_backoff() {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    };
-
     let server = MockLsgServer::new(TEST_DATASET).await;
     let (cmd_tx, mut msg_rx, mut handler) = create_test_handler(&server.addr(), TEST_DATASET);
 
@@ -2045,9 +2070,6 @@ async fn test_session_success_resets_backoff() {
     server.send_record(trade_msg(INSTRUMENT_ID, 101_000_000_000, 25));
     server.disconnect();
 
-    let trade_count = Arc::new(AtomicUsize::new(0));
-    let trade_count_rx = trade_count.clone();
-
     let handle = tokio::spawn(async move { handler.run().await });
 
     cmd_tx
@@ -2055,45 +2077,23 @@ async fn test_session_success_resets_backoff() {
         .unwrap();
     cmd_tx.send(HandlerCommand::Start).unwrap();
 
-    let collect_handle = tokio::spawn(async move {
-        while let Ok(Some(msg)) = tokio::time::timeout(Duration::from_secs(10), msg_rx.recv()).await
-        {
-            if matches!(msg, DatabentoMessage::Data(Data::Trade(_))) {
-                trade_count_rx.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-    });
-
-    wait_until_async(
-        || {
-            let c = trade_count.clone();
-            async move { c.load(Ordering::Relaxed) >= 2 }
-        },
-        Duration::from_secs(15),
-    )
-    .await;
-
-    assert!(trade_count.load(Ordering::Relaxed) >= 2);
+    let msg1 = recv_msg(&mut msg_rx).await;
+    let msg2 = recv_msg(&mut msg_rx).await;
+    assert!(matches!(msg1, DatabentoMessage::Data(Data::Trade(_))));
+    assert!(matches!(msg2, DatabentoMessage::Data(Data::Trade(_))));
 
     cmd_tx.send(HandlerCommand::Close).unwrap();
     let _ = handle.await;
-    collect_handle.abort();
     server.stop().await;
 }
 
 #[rstest]
 #[tokio::test]
-async fn test_buffered_subscribe_during_backoff() {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    };
-
+async fn test_reconnect_after_empty_session_resubscribes() {
     let server = MockLsgServer::new(TEST_DATASET).await;
     let (cmd_tx, mut msg_rx, mut handler) = create_test_handler(&server.addr(), TEST_DATASET);
 
-    // First attempt: subscribe + start succeed, then session fails quickly
-    // (no data, gateway closes immediately -> session error -> backoff)
+    // First attempt: gateway closes immediately after start -> session error -> backoff
     server.authenticate();
     server.expect_subscription();
     server.start();
@@ -2101,14 +2101,11 @@ async fn test_buffered_subscribe_during_backoff() {
 
     // Second attempt: handler resubscribes stored subs from first session
     server.authenticate();
-    server.expect_subscription(); // resubscribed from first session
+    server.expect_subscription();
     server.start();
-    server.send_record(symbol_mapping_msg(1, "ESM4"));
-    server.send_record(trade_msg(1, 100_000_000_000, 50));
+    server.send_record(symbol_mapping_msg(INSTRUMENT_ID, RAW_SYMBOL));
+    server.send_record(trade_msg(INSTRUMENT_ID, 100_000_000_000, 50));
     server.disconnect();
-
-    let got_trade = Arc::new(AtomicBool::new(false));
-    let got_trade_rx = got_trade.clone();
 
     let handle = tokio::spawn(async move { handler.run().await });
 
@@ -2117,29 +2114,11 @@ async fn test_buffered_subscribe_during_backoff() {
         .unwrap();
     cmd_tx.send(HandlerCommand::Start).unwrap();
 
-    let collect_handle = tokio::spawn(async move {
-        while let Ok(Some(msg)) = tokio::time::timeout(Duration::from_secs(10), msg_rx.recv()).await
-        {
-            if matches!(msg, DatabentoMessage::Data(Data::Trade(_))) {
-                got_trade_rx.store(true, Ordering::Relaxed);
-            }
-        }
-    });
-
-    wait_until_async(
-        || {
-            let c = got_trade.clone();
-            async move { c.load(Ordering::Relaxed) }
-        },
-        Duration::from_secs(15),
-    )
-    .await;
-
-    assert!(got_trade.load(Ordering::Relaxed));
+    let msg = recv_msg(&mut msg_rx).await;
+    assert!(matches!(msg, DatabentoMessage::Data(Data::Trade(_))));
 
     cmd_tx.send(HandlerCommand::Close).unwrap();
     let _ = handle.await;
-    collect_handle.abort();
     server.stop().await;
 }
 

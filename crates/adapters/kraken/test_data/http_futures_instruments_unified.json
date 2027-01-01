@@ -1,0 +1,854 @@
+{
+  "result": "success",
+  "instruments": [
+    {
+      "symbol": "PF_XBTUSD",
+      "type": "flexible_futures",
+      "tickSize": 1,
+      "contractSize": 1,
+      "tradeable": true,
+      "impactMidSize": 0.17,
+      "maxPositionSize": 1600.0,
+      "openingDate": "2022-03-22T13:15:36Z",
+      "marginLevels": [
+        {
+          "numNonContractUnits": 0.0,
+          "initialMargin": 0.01,
+          "maintenanceMargin": 0.005
+        },
+        {
+          "numNonContractUnits": 1000000.0,
+          "initialMargin": 0.02,
+          "maintenanceMargin": 0.01
+        },
+        {
+          "numNonContractUnits": 3000000.0,
+          "initialMargin": 0.04,
+          "maintenanceMargin": 0.02
+        },
+        {
+          "numNonContractUnits": 5000000.0,
+          "initialMargin": 0.05,
+          "maintenanceMargin": 0.025
+        },
+        {
+          "numNonContractUnits": 10000000.0,
+          "initialMargin": 0.1,
+          "maintenanceMargin": 0.05
+        },
+        {
+          "numNonContractUnits": 30000000.0,
+          "initialMargin": 0.2,
+          "maintenanceMargin": 0.1
+        },
+        {
+          "numNonContractUnits": 50000000.0,
+          "initialMargin": 0.3,
+          "maintenanceMargin": 0.15
+        },
+        {
+          "numNonContractUnits": 150000000.0,
+          "initialMargin": 0.5,
+          "maintenanceMargin": 0.25
+        }
+      ],
+      "fundingRateCoefficient": 8,
+      "maxRelativeFundingRate": 0.005,
+      "isin": "GB00BQ84JX13",
+      "contractValueTradePrecision": 4,
+      "postOnly": false,
+      "suspended": false,
+      "mtf": true,
+      "platformsPermitted": [
+        "beaufort_fiduciaries",
+        "dlt",
+        "dlt_onboarding",
+        "europa",
+        "europa_crypto",
+        "mtf",
+        "payward_digital_solutions"
+      ],
+      "countriesBanned": [],
+      "base": "BTC",
+      "quote": "USD",
+      "pair": "BTC:USD",
+      "retailMarginLevels": [
+        {
+          "numNonContractUnits": 0.0,
+          "initialMargin": 0.01,
+          "maintenanceMargin": 0.005
+        },
+        {
+          "numNonContractUnits": 1000000.0,
+          "initialMargin": 0.02,
+          "maintenanceMargin": 0.01
+        },
+        {
+          "numNonContractUnits": 3000000.0,
+          "initialMargin": 0.04,
+          "maintenanceMargin": 0.02
+        },
+        {
+          "numNonContractUnits": 5000000.0,
+          "initialMargin": 0.05,
+          "maintenanceMargin": 0.025
+        },
+        {
+          "numNonContractUnits": 10000000.0,
+          "initialMargin": 0.1,
+          "maintenanceMargin": 0.05
+        },
+        {
+          "numNonContractUnits": 30000000.0,
+          "initialMargin": 0.2,
+          "maintenanceMargin": 0.1
+        },
+        {
+          "numNonContractUnits": 50000000.0,
+          "initialMargin": 0.3,
+          "maintenanceMargin": 0.15
+        },
+        {
+          "numNonContractUnits": 150000000.0,
+          "initialMargin": 0.5,
+          "maintenanceMargin": 0.25
+        }
+      ],
+      "marginSchedules": {
+        "europa": {
+          "retail": [
+            {
+              "numNonContractUnits": 0.0,
+              "initialMargin": 0.1,
+              "maintenanceMargin": 0.05
+            },
+            {
+              "numNonContractUnits": 30000000.0,
+              "initialMargin": 0.2,
+              "maintenanceMargin": 0.1
+            },
+            {
+              "numNonContractUnits": 50000000.0,
+              "initialMargin": 0.3,
+              "maintenanceMargin": 0.15
+            },
+            {
+              "numNonContractUnits": 150000000.0,
+              "initialMargin": 0.5,
+              "maintenanceMargin": 0.25
+            }
+          ],
+          "professional": [
+            {
+              "numNonContractUnits": 0.0,
+              "initialMargin": 0.1,
+              "maintenanceMargin": 0.05
+            },
+            {
+              "numNonContractUnits": 30000000.0,
+              "initialMargin": 0.2,
+              "maintenanceMargin": 0.1
+            },
+            {
+              "numNonContractUnits": 50000000.0,
+              "initialMargin": 0.3,
+              "maintenanceMargin": 0.15
+            },
+            {
+              "numNonContractUnits": 150000000.0,
+              "initialMargin": 0.5,
+              "maintenanceMargin": 0.25
+            }
+          ]
+        },
+        "europa_crypto": {
+          "retail": [
+            {
+              "numNonContractUnits": 0.0,
+              "initialMargin": 0.1,
+              "maintenanceMargin": 0.05
+            },
+            {
+              "numNonContractUnits": 30000000.0,
+              "initialMargin": 0.2,
+              "maintenanceMargin": 0.1
+            },
+            {
+              "numNonContractUnits": 50000000.0,
+              "initialMargin": 0.3,
+              "maintenanceMargin": 0.15
+            },
+            {
+              "numNonContractUnits": 150000000.0,
+              "initialMargin": 0.5,
+              "maintenanceMargin": 0.25
+            }
+          ],
+          "professional": [
+            {
+              "numNonContractUnits": 0.0,
+              "initialMargin": 0.1,
+              "maintenanceMargin": 0.05
+            },
+            {
+              "numNonContractUnits": 30000000.0,
+              "initialMargin": 0.2,
+              "maintenanceMargin": 0.1
+            },
+            {
+              "numNonContractUnits": 50000000.0,
+              "initialMargin": 0.3,
+              "maintenanceMargin": 0.15
+            },
+            {
+              "numNonContractUnits": 150000000.0,
+              "initialMargin": 0.5,
+              "maintenanceMargin": 0.25
+            }
+          ]
+        },
+        "dlt": {
+          "retail": [
+            {
+              "numNonContractUnits": 0.0,
+              "initialMargin": 0.5,
+              "maintenanceMargin": 0.25
+            }
+          ],
+          "professional": [
+            {
+              "numNonContractUnits": 0.0,
+              "initialMargin": 0.02,
+              "maintenanceMargin": 0.01
+            },
+            {
+              "numNonContractUnits": 2000000.0,
+              "initialMargin": 0.04,
+              "maintenanceMargin": 0.02
+            },
+            {
+              "numNonContractUnits": 5000000.0,
+              "initialMargin": 0.05,
+              "maintenanceMargin": 0.025
+            },
+            {
+              "numNonContractUnits": 10000000.0,
+              "initialMargin": 0.1,
+              "maintenanceMargin": 0.05
+            },
+            {
+              "numNonContractUnits": 30000000.0,
+              "initialMargin": 0.2,
+              "maintenanceMargin": 0.1
+            },
+            {
+              "numNonContractUnits": 50000000.0,
+              "initialMargin": 0.3,
+              "maintenanceMargin": 0.15
+            },
+            {
+              "numNonContractUnits": 150000000.0,
+              "initialMargin": 0.5,
+              "maintenanceMargin": 0.25
+            }
+          ]
+        },
+        "dlt_onboarding": {
+          "retail": [
+            {
+              "numNonContractUnits": 0.0,
+              "initialMargin": 0.5,
+              "maintenanceMargin": 0.25
+            }
+          ],
+          "professional": [
+            {
+              "numNonContractUnits": 0.0,
+              "initialMargin": 0.02,
+              "maintenanceMargin": 0.01
+            },
+            {
+              "numNonContractUnits": 2000000.0,
+              "initialMargin": 0.04,
+              "maintenanceMargin": 0.02
+            },
+            {
+              "numNonContractUnits": 5000000.0,
+              "initialMargin": 0.05,
+              "maintenanceMargin": 0.025
+            },
+            {
+              "numNonContractUnits": 10000000.0,
+              "initialMargin": 0.1,
+              "maintenanceMargin": 0.05
+            },
+            {
+              "numNonContractUnits": 30000000.0,
+              "initialMargin": 0.2,
+              "maintenanceMargin": 0.1
+            },
+            {
+              "numNonContractUnits": 50000000.0,
+              "initialMargin": 0.3,
+              "maintenanceMargin": 0.15
+            },
+            {
+              "numNonContractUnits": 150000000.0,
+              "initialMargin": 0.5,
+              "maintenanceMargin": 0.25
+            }
+          ]
+        }
+      },
+      "category": "Layer 1",
+      "tags": [],
+      "rebateLevels": {},
+      "tradfi": false,
+      "isExpired": false
+    },
+    {
+      "symbol": "PF_ADAUSD",
+      "type": "flexible_futures",
+      "tickSize": 1e-05,
+      "contractSize": 1,
+      "tradeable": true,
+      "impactMidSize": 35000.0,
+      "maxPositionSize": 32000000.0,
+      "openingDate": "2022-03-22T14:11:11Z",
+      "marginLevels": [
+        {
+          "numNonContractUnits": 0.0,
+          "initialMargin": 0.02,
+          "maintenanceMargin": 0.01
+        },
+        {
+          "numNonContractUnits": 2000000.0,
+          "initialMargin": 0.04,
+          "maintenanceMargin": 0.02
+        },
+        {
+          "numNonContractUnits": 5000000.0,
+          "initialMargin": 0.05,
+          "maintenanceMargin": 0.025
+        },
+        {
+          "numNonContractUnits": 10000000.0,
+          "initialMargin": 0.1,
+          "maintenanceMargin": 0.05
+        },
+        {
+          "numNonContractUnits": 30000000.0,
+          "initialMargin": 0.2,
+          "maintenanceMargin": 0.1
+        },
+        {
+          "numNonContractUnits": 50000000.0,
+          "initialMargin": 0.3,
+          "maintenanceMargin": 0.15
+        },
+        {
+          "numNonContractUnits": 150000000.0,
+          "initialMargin": 0.5,
+          "maintenanceMargin": 0.25
+        }
+      ],
+      "fundingRateCoefficient": 8,
+      "maxRelativeFundingRate": 0.005,
+      "isin": "GB00BQ84JQ46",
+      "contractValueTradePrecision": 0,
+      "postOnly": false,
+      "suspended": false,
+      "mtf": true,
+      "platformsPermitted": [
+        "beaufort_fiduciaries",
+        "dlt",
+        "dlt_onboarding",
+        "europa",
+        "europa_crypto",
+        "mtf",
+        "payward_digital_solutions"
+      ],
+      "countriesBanned": [],
+      "base": "ADA",
+      "quote": "USD",
+      "pair": "ADA:USD",
+      "retailMarginLevels": [
+        {
+          "numNonContractUnits": 0.0,
+          "initialMargin": 0.02,
+          "maintenanceMargin": 0.01
+        },
+        {
+          "numNonContractUnits": 2000000.0,
+          "initialMargin": 0.04,
+          "maintenanceMargin": 0.02
+        },
+        {
+          "numNonContractUnits": 5000000.0,
+          "initialMargin": 0.05,
+          "maintenanceMargin": 0.025
+        },
+        {
+          "numNonContractUnits": 10000000.0,
+          "initialMargin": 0.1,
+          "maintenanceMargin": 0.05
+        },
+        {
+          "numNonContractUnits": 30000000.0,
+          "initialMargin": 0.2,
+          "maintenanceMargin": 0.1
+        },
+        {
+          "numNonContractUnits": 50000000.0,
+          "initialMargin": 0.3,
+          "maintenanceMargin": 0.15
+        },
+        {
+          "numNonContractUnits": 150000000.0,
+          "initialMargin": 0.5,
+          "maintenanceMargin": 0.25
+        }
+      ],
+      "marginSchedules": {
+        "europa": {
+          "retail": [
+            {
+              "numNonContractUnits": 0.0,
+              "initialMargin": 0.1,
+              "maintenanceMargin": 0.05
+            },
+            {
+              "numNonContractUnits": 30000000.0,
+              "initialMargin": 0.2,
+              "maintenanceMargin": 0.1
+            },
+            {
+              "numNonContractUnits": 50000000.0,
+              "initialMargin": 0.3,
+              "maintenanceMargin": 0.15
+            },
+            {
+              "numNonContractUnits": 150000000.0,
+              "initialMargin": 0.5,
+              "maintenanceMargin": 0.25
+            }
+          ],
+          "professional": [
+            {
+              "numNonContractUnits": 0.0,
+              "initialMargin": 0.1,
+              "maintenanceMargin": 0.05
+            },
+            {
+              "numNonContractUnits": 30000000.0,
+              "initialMargin": 0.2,
+              "maintenanceMargin": 0.1
+            },
+            {
+              "numNonContractUnits": 50000000.0,
+              "initialMargin": 0.3,
+              "maintenanceMargin": 0.15
+            },
+            {
+              "numNonContractUnits": 150000000.0,
+              "initialMargin": 0.5,
+              "maintenanceMargin": 0.25
+            }
+          ]
+        },
+        "europa_crypto": {
+          "retail": [
+            {
+              "numNonContractUnits": 0.0,
+              "initialMargin": 0.1,
+              "maintenanceMargin": 0.05
+            },
+            {
+              "numNonContractUnits": 30000000.0,
+              "initialMargin": 0.2,
+              "maintenanceMargin": 0.1
+            },
+            {
+              "numNonContractUnits": 50000000.0,
+              "initialMargin": 0.3,
+              "maintenanceMargin": 0.15
+            },
+            {
+              "numNonContractUnits": 150000000.0,
+              "initialMargin": 0.5,
+              "maintenanceMargin": 0.25
+            }
+          ],
+          "professional": [
+            {
+              "numNonContractUnits": 0.0,
+              "initialMargin": 0.1,
+              "maintenanceMargin": 0.05
+            },
+            {
+              "numNonContractUnits": 30000000.0,
+              "initialMargin": 0.2,
+              "maintenanceMargin": 0.1
+            },
+            {
+              "numNonContractUnits": 50000000.0,
+              "initialMargin": 0.3,
+              "maintenanceMargin": 0.15
+            },
+            {
+              "numNonContractUnits": 150000000.0,
+              "initialMargin": 0.5,
+              "maintenanceMargin": 0.25
+            }
+          ]
+        },
+        "dlt": {
+          "retail": [
+            {
+              "numNonContractUnits": 0.0,
+              "initialMargin": 0.5,
+              "maintenanceMargin": 0.25
+            }
+          ],
+          "professional": [
+            {
+              "numNonContractUnits": 0.0,
+              "initialMargin": 0.02,
+              "maintenanceMargin": 0.01
+            },
+            {
+              "numNonContractUnits": 2000000.0,
+              "initialMargin": 0.04,
+              "maintenanceMargin": 0.02
+            },
+            {
+              "numNonContractUnits": 5000000.0,
+              "initialMargin": 0.05,
+              "maintenanceMargin": 0.025
+            },
+            {
+              "numNonContractUnits": 10000000.0,
+              "initialMargin": 0.1,
+              "maintenanceMargin": 0.05
+            },
+            {
+              "numNonContractUnits": 30000000.0,
+              "initialMargin": 0.2,
+              "maintenanceMargin": 0.1
+            },
+            {
+              "numNonContractUnits": 50000000.0,
+              "initialMargin": 0.3,
+              "maintenanceMargin": 0.15
+            },
+            {
+              "numNonContractUnits": 150000000.0,
+              "initialMargin": 0.5,
+              "maintenanceMargin": 0.25
+            }
+          ]
+        },
+        "dlt_onboarding": {
+          "retail": [
+            {
+              "numNonContractUnits": 0.0,
+              "initialMargin": 0.5,
+              "maintenanceMargin": 0.25
+            }
+          ],
+          "professional": [
+            {
+              "numNonContractUnits": 0.0,
+              "initialMargin": 0.02,
+              "maintenanceMargin": 0.01
+            },
+            {
+              "numNonContractUnits": 2000000.0,
+              "initialMargin": 0.04,
+              "maintenanceMargin": 0.02
+            },
+            {
+              "numNonContractUnits": 5000000.0,
+              "initialMargin": 0.05,
+              "maintenanceMargin": 0.025
+            },
+            {
+              "numNonContractUnits": 10000000.0,
+              "initialMargin": 0.1,
+              "maintenanceMargin": 0.05
+            },
+            {
+              "numNonContractUnits": 30000000.0,
+              "initialMargin": 0.2,
+              "maintenanceMargin": 0.1
+            },
+            {
+              "numNonContractUnits": 50000000.0,
+              "initialMargin": 0.3,
+              "maintenanceMargin": 0.15
+            },
+            {
+              "numNonContractUnits": 150000000.0,
+              "initialMargin": 0.5,
+              "maintenanceMargin": 0.25
+            }
+          ]
+        }
+      },
+      "category": "Layer 1",
+      "tags": [],
+      "rebateLevels": {},
+      "tradfi": false,
+      "isExpired": false
+    },
+    {
+      "symbol": "FF_ETHUSD_270326",
+      "type": "flexible_futures",
+      "lastTradingTime": "2027-03-26T08:00:00Z",
+      "tickSize": 0.1,
+      "contractSize": 1,
+      "tradeable": true,
+      "impactMidSize": 1.75,
+      "maxPositionSize": 8000.0,
+      "openingDate": "2026-09-17T07:06:44Z",
+      "marginLevels": [
+        {
+          "numNonContractUnits": 0.0,
+          "initialMargin": 0.02,
+          "maintenanceMargin": 0.01
+        },
+        {
+          "numNonContractUnits": 2000000.0,
+          "initialMargin": 0.04,
+          "maintenanceMargin": 0.02
+        },
+        {
+          "numNonContractUnits": 5000000.0,
+          "initialMargin": 0.05,
+          "maintenanceMargin": 0.025
+        },
+        {
+          "numNonContractUnits": 10000000.0,
+          "initialMargin": 0.1,
+          "maintenanceMargin": 0.05
+        },
+        {
+          "numNonContractUnits": 30000000.0,
+          "initialMargin": 0.2,
+          "maintenanceMargin": 0.1
+        },
+        {
+          "numNonContractUnits": 50000000.0,
+          "initialMargin": 0.3,
+          "maintenanceMargin": 0.15
+        },
+        {
+          "numNonContractUnits": 150000000.0,
+          "initialMargin": 0.5,
+          "maintenanceMargin": 0.25
+        }
+      ],
+      "isin": "GB00LS6P6D96",
+      "contractValueTradePrecision": 3,
+      "postOnly": false,
+      "suspended": false,
+      "mtf": true,
+      "platformsPermitted": [
+        "beaufort_fiduciaries",
+        "dlt",
+        "dlt_onboarding",
+        "europa",
+        "europa_crypto",
+        "mtf",
+        "payward_digital_solutions"
+      ],
+      "countriesBanned": [],
+      "base": "ETH",
+      "quote": "USD",
+      "pair": "ETH:USD",
+      "retailMarginLevels": [
+        {
+          "numNonContractUnits": 0.0,
+          "initialMargin": 0.02,
+          "maintenanceMargin": 0.01
+        },
+        {
+          "numNonContractUnits": 2000000.0,
+          "initialMargin": 0.04,
+          "maintenanceMargin": 0.02
+        },
+        {
+          "numNonContractUnits": 5000000.0,
+          "initialMargin": 0.05,
+          "maintenanceMargin": 0.025
+        },
+        {
+          "numNonContractUnits": 10000000.0,
+          "initialMargin": 0.1,
+          "maintenanceMargin": 0.05
+        },
+        {
+          "numNonContractUnits": 30000000.0,
+          "initialMargin": 0.2,
+          "maintenanceMargin": 0.1
+        },
+        {
+          "numNonContractUnits": 50000000.0,
+          "initialMargin": 0.3,
+          "maintenanceMargin": 0.15
+        },
+        {
+          "numNonContractUnits": 150000000.0,
+          "initialMargin": 0.5,
+          "maintenanceMargin": 0.25
+        }
+      ],
+      "marginSchedules": {
+        "dlt_onboarding": {
+          "retail": [
+            {
+              "numNonContractUnits": 0.0,
+              "initialMargin": 0.5,
+              "maintenanceMargin": 0.25
+            }
+          ],
+          "professional": [
+            {
+              "numNonContractUnits": 0.0,
+              "initialMargin": 0.02,
+              "maintenanceMargin": 0.01
+            },
+            {
+              "numNonContractUnits": 2000000.0,
+              "initialMargin": 0.04,
+              "maintenanceMargin": 0.02
+            },
+            {
+              "numNonContractUnits": 5000000.0,
+              "initialMargin": 0.05,
+              "maintenanceMargin": 0.025
+            },
+            {
+              "numNonContractUnits": 10000000.0,
+              "initialMargin": 0.1,
+              "maintenanceMargin": 0.05
+            },
+            {
+              "numNonContractUnits": 30000000.0,
+              "initialMargin": 0.2,
+              "maintenanceMargin": 0.1
+            },
+            {
+              "numNonContractUnits": 50000000.0,
+              "initialMargin": 0.3,
+              "maintenanceMargin": 0.15
+            },
+            {
+              "numNonContractUnits": 150000000.0,
+              "initialMargin": 0.5,
+              "maintenanceMargin": 0.25
+            }
+          ]
+        },
+        "europa": {
+          "retail": [
+            {
+              "numNonContractUnits": 0.0,
+              "initialMargin": 0.1,
+              "maintenanceMargin": 0.05
+            },
+            {
+              "numNonContractUnits": 30000000.0,
+              "initialMargin": 0.2,
+              "maintenanceMargin": 0.1
+            },
+            {
+              "numNonContractUnits": 50000000.0,
+              "initialMargin": 0.3,
+              "maintenanceMargin": 0.15
+            },
+            {
+              "numNonContractUnits": 150000000.0,
+              "initialMargin": 0.5,
+              "maintenanceMargin": 0.25
+            }
+          ],
+          "professional": [
+            {
+              "numNonContractUnits": 0.0,
+              "initialMargin": 0.1,
+              "maintenanceMargin": 0.05
+            },
+            {
+              "numNonContractUnits": 30000000.0,
+              "initialMargin": 0.2,
+              "maintenanceMargin": 0.1
+            },
+            {
+              "numNonContractUnits": 50000000.0,
+              "initialMargin": 0.3,
+              "maintenanceMargin": 0.15
+            },
+            {
+              "numNonContractUnits": 150000000.0,
+              "initialMargin": 0.5,
+              "maintenanceMargin": 0.25
+            }
+          ]
+        },
+        "europa_crypto": {
+          "retail": [
+            {
+              "numNonContractUnits": 0.0,
+              "initialMargin": 0.1,
+              "maintenanceMargin": 0.05
+            },
+            {
+              "numNonContractUnits": 30000000.0,
+              "initialMargin": 0.2,
+              "maintenanceMargin": 0.1
+            },
+            {
+              "numNonContractUnits": 50000000.0,
+              "initialMargin": 0.3,
+              "maintenanceMargin": 0.15
+            },
+            {
+              "numNonContractUnits": 150000000.0,
+              "initialMargin": 0.5,
+              "maintenanceMargin": 0.25
+            }
+          ],
+          "professional": [
+            {
+              "numNonContractUnits": 0.0,
+              "initialMargin": 0.1,
+              "maintenanceMargin": 0.05
+            },
+            {
+              "numNonContractUnits": 30000000.0,
+              "initialMargin": 0.2,
+              "maintenanceMargin": 0.1
+            },
+            {
+              "numNonContractUnits": 50000000.0,
+              "initialMargin": 0.3,
+              "maintenanceMargin": 0.15
+            },
+            {
+              "numNonContractUnits": 150000000.0,
+              "initialMargin": 0.5,
+              "maintenanceMargin": 0.25
+            }
+          ]
+        }
+      },
+      "category": "Layer 1",
+      "tags": [],
+      "rebateLevels": {},
+      "tradfi": false,
+      "isExpired": false
+    }
+  ],
+  "serverTime": "2026-12-28T12:29:12.009Z"
+}

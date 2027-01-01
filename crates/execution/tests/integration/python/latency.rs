@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -77,6 +77,7 @@ model = ReplayLatency(100)
             UnixNanos::new(17),
             None,
             None,
+            None,
         ));
         let insert = model
             .get_insert_latency(&command, UnixNanos::new(41))
@@ -136,6 +137,7 @@ fn test_python_latency_model_rejects_invalid_delay(#[case] value: &str) {
             None,
             UUID4::new(),
             UnixNanos::new(17),
+            None,
             None,
             None,
         ));

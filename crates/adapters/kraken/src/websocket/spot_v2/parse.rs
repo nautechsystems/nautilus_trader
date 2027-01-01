@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -19,7 +19,10 @@ use anyhow::Context;
 use jiff::Timestamp;
 use nautilus_core::{UUID4, nanos::UnixNanos};
 use nautilus_model::{
-    data::{Bar, BarSpecification, BarType, BookOrder, OrderBookDelta, QuoteTick, TradeTick},
+    data::{
+        Bar, BarSpecification, BarType, BookOrder, FundingRateUpdate, MarkPriceUpdate,
+        OrderBookDelta, QuoteTick, TradeTick,
+    },
     enums::{
         AggregationSource, AggressorSide, BarAggregation, BookAction, LiquiditySide, OrderSide,
         OrderStatus, OrderType, PriceType, RecordFlag, TimeInForce,
@@ -34,9 +37,9 @@ use rust_decimal::Decimal;
 use super::{
     enums::{KrakenExecType, KrakenLiquidityInd, KrakenWsOrderStatus},
     messages::{
-        KrakenSpotWsMessage, KrakenWsBookData, KrakenWsBookLevel, KrakenWsExecutionData,
-        KrakenWsExecutionTriggers, KrakenWsOhlcData, KrakenWsOrderResponse, KrakenWsTickerData,
-        KrakenWsTradeData,
+        KrakenSpotWsMessage, KrakenWsBookData, KrakenWsBookLevel, KrakenWsDerivativesTickerData,
+        KrakenWsExecutionData, KrakenWsExecutionTriggers, KrakenWsOhlcData, KrakenWsOrderResponse,
+        KrakenWsTickerData, KrakenWsTradeData,
     },
 };
 use crate::common::{
@@ -325,6 +328,52 @@ pub fn parse_ws_bar(
     let ts_event = UnixNanos::from(u64::try_from(close_time.as_nanosecond()).unwrap_or(0));
 
     Bar::new_checked(bar_type, open, high, low, close, volume, ts_event, ts_init)
+}
+
+pub(crate) fn parse_derivatives_mark_price(
+    ticker: &KrakenWsDerivativesTickerData,
+    instrument: &InstrumentAny,
+    ts_init: UnixNanos,
+) -> anyhow::Result<Option<MarkPriceUpdate>> {
+    let Some(mark) = ticker.mark else {
+        return Ok(None);
+    };
+
+    let price = Price::from_decimal_dp(mark, instrument.price_precision())
+        .context("Failed to construct mark Price")?;
+    let ts_event = datetime_to_nanos(ticker.timestamp, "ticker.timestamp")?;
+
+    Ok(Some(MarkPriceUpdate::new(
+        instrument.id(),
+        price,
+        ts_event,
+        ts_init,
+    )))
+}
+
+pub(crate) fn parse_derivatives_funding_rate(
+    ticker: &KrakenWsDerivativesTickerData,
+    instrument: &InstrumentAny,
+    ts_init: UnixNanos,
+) -> anyhow::Result<Option<FundingRateUpdate>> {
+    let Some(rate) = ticker.relative_funding_rate else {
+        return Ok(None);
+    };
+
+    let ts_event = datetime_to_nanos(ticker.timestamp, "ticker.timestamp")?;
+    let next_funding_ns = ticker
+        .next_funding_rate_time
+        .map(|time| datetime_to_nanos(time, "ticker.next_funding_rate_time"))
+        .transpose()?;
+
+    Ok(Some(FundingRateUpdate::new(
+        instrument.id(),
+        rate,
+        None,
+        next_funding_ns,
+        ts_event,
+        ts_init,
+    )))
 }
 
 /// Converts a Kraken OHLC interval (minutes) to a Nautilus bar specification.
@@ -789,7 +838,9 @@ pub fn parse_order_response(text: &str) -> anyhow::Result<Option<KrakenSpotWsMes
 
 #[cfg(test)]
 mod tests {
-    use nautilus_model::{enums::TriggerType, identifiers::Symbol, types::Currency};
+    use nautilus_model::{
+        enums::TriggerType, identifiers::Symbol, instruments::CryptoPerpetual, types::Currency,
+    };
     use rstest::rstest;
     use rust_decimal_macros::dec;
     use ustr::Ustr;
@@ -801,6 +852,110 @@ mod tests {
     };
 
     const TS: UnixNanos = UnixNanos::new(1_700_000_000_000_000_000);
+
+    fn perpetual(symbol: &str, price: &str) -> InstrumentAny {
+        let price_increment = Price::from(price);
+
+        InstrumentAny::CryptoPerpetual(
+            CryptoPerpetual::builder()
+                .instrument_id(InstrumentId::new(Symbol::new(symbol), *KRAKEN_VENUE))
+                .raw_symbol(Symbol::new(symbol))
+                .base_currency(Currency::BTC())
+                .quote_currency(Currency::USD())
+                .settlement_currency(Currency::USD())
+                .is_inverse(false)
+                .price_precision(price_increment.precision)
+                .size_precision(0)
+                .price_increment(price_increment)
+                .size_increment(Quantity::from("1"))
+                .ts_event(TS)
+                .ts_init(TS)
+                .build()
+                .unwrap(),
+        )
+    }
+
+    // Kraken names only the fields a contract has a value for, so a missing one is no error.
+    #[rstest]
+    #[case::perpetual(
+        include_str!("../../../test_data/ws_unified_ticker_perpetual.json"),
+        "PF_XBTUSD",
+        "1",
+        "48242",
+        true
+    )]
+    #[case::fixed_maturity(
+        include_str!("../../../test_data/ws_unified_ticker_fixed_maturity.json"),
+        "FF_ETHUSD_270326",
+        "0.1",
+        "1542.8",
+        false
+    )]
+    #[case::one_sided_market(
+        include_str!("../../../test_data/ws_unified_ticker_no_ask.json"),
+        "PF_OURAXUSD",
+        "0.01",
+        "50.54",
+        true
+    )]
+    fn test_derivatives_ticker_values(
+        #[case] json: &str,
+        #[case] symbol: &str,
+        #[case] increment: &str,
+        #[case] mark: &str,
+        #[case] has_funding: bool,
+    ) {
+        let message: KrakenWsRawMessage = serde_json::from_str(json).unwrap();
+        let ticker: KrakenWsDerivativesTickerData =
+            serde_json::from_str(message.data[0].get()).unwrap();
+        let raw: serde_json::Value = serde_json::from_str(message.data[0].get()).unwrap();
+        let instrument = perpetual(symbol, increment);
+        let ts_event = UnixNanos::from(raw["timestamp"].as_str().unwrap());
+
+        let update = parse_derivatives_mark_price(&ticker, &instrument, TS)
+            .unwrap()
+            .expect("mark price");
+        assert_eq!(update.instrument_id, instrument.id());
+        assert_eq!(update.value, Price::from(mark));
+        assert_eq!((update.ts_event, update.ts_init), (ts_event, TS));
+
+        let funding = parse_derivatives_funding_rate(&ticker, &instrument, TS).unwrap();
+        assert_eq!(funding.is_some(), has_funding);
+
+        if let Some(funding) = funding {
+            assert_eq!(
+                funding.rate,
+                raw["relative_funding_rate"]
+                    .to_string()
+                    .parse::<Decimal>()
+                    .unwrap()
+            );
+            assert_eq!(funding.interval, None);
+            assert_eq!(
+                funding.next_funding_ns,
+                Some(UnixNanos::from("2026-12-28T13:00:00Z"))
+            );
+            assert_eq!(funding.ts_event, ts_event);
+        }
+    }
+
+    #[rstest]
+    fn test_unified_trade_keeps_the_numeric_id_and_nanoseconds() {
+        let message: KrakenWsRawMessage =
+            serde_json::from_str(include_str!("../../../test_data/ws_unified_trade.json")).unwrap();
+        let trade: KrakenWsTradeData = serde_json::from_str(message.data[0].get()).unwrap();
+
+        let tick = parse_trade_tick(&trade, &perpetual("PF_ADAUSD", "0.00001"), TS).unwrap();
+
+        assert_eq!(tick.trade_id, TradeId::new("19452773"));
+        assert_eq!(tick.price, Price::from("0.12290"));
+        assert_eq!(tick.size, Quantity::from("1"));
+        assert_eq!(tick.aggressor_side, AggressorSide::Buy);
+        assert_eq!(
+            tick.ts_event,
+            UnixNanos::from("2026-12-28T12:47:44.427445686Z")
+        );
+    }
 
     #[rstest]
     fn test_parse_time_in_force_fok() {

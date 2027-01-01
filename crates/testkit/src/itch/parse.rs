@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -40,6 +40,17 @@ struct OrderState {
     price: Price,
     size: u32,
     side: OrderSide,
+}
+
+impl OrderState {
+    fn to_book_order(&self, reference: u64, size: u32) -> BookOrder {
+        BookOrder::new(
+            self.side,
+            self.price,
+            Quantity::new(f64::from(size), SIZE_PRECISION),
+            reference,
+        )
+    }
 }
 
 /// Converts a stream of ITCH 5.0 messages into [`OrderBookDelta`] events
@@ -155,7 +166,7 @@ impl ItchParser {
                     reference,
                     cancelled,
                 } => {
-                    self.handle_cancel(reference, cancelled, ts_event, ts_init, &mut deltas);
+                    self.handle_reduce_order(reference, cancelled, ts_event, ts_init, &mut deltas);
                 }
                 itchy::Body::OrderExecuted {
                     reference,
@@ -167,7 +178,7 @@ impl ItchParser {
                     executed,
                     ..
                 } => {
-                    self.handle_execution(reference, executed, ts_event, ts_init, &mut deltas);
+                    self.handle_reduce_order(reference, executed, ts_event, ts_init, &mut deltas);
                 }
                 itchy::Body::ReplaceOrder(ref replace) => {
                     self.handle_replace(replace, ts_event, ts_init, &mut deltas);
@@ -191,34 +202,13 @@ impl ItchParser {
         ts_init: UnixNanos,
         deltas: &mut Vec<OrderBookDelta>,
     ) {
-        let side = convert_side(add.side);
-        let price = convert_price(add.price);
+        let state = OrderState {
+            price: convert_price(add.price),
+            size: add.shares,
+            side: convert_side(add.side),
+        };
 
-        self.orders.insert(
-            add.reference,
-            OrderState {
-                price,
-                size: add.shares,
-                side,
-            },
-        );
-
-        self.sequence += 1;
-        let order = BookOrder::new(
-            side,
-            price,
-            Quantity::new(f64::from(add.shares), SIZE_PRECISION),
-            add.reference,
-        );
-        deltas.push(OrderBookDelta::new(
-            self.instrument_id,
-            BookAction::Add,
-            order,
-            RecordFlag::F_LAST as u8,
-            self.sequence,
-            ts_event,
-            ts_init,
-        ));
+        self.add_order(add.reference, state, ts_event, ts_init, deltas);
     }
 
     fn handle_delete_order(
@@ -229,127 +219,48 @@ impl ItchParser {
         deltas: &mut Vec<OrderBookDelta>,
     ) {
         if let Some(state) = self.orders.remove(&reference) {
-            self.sequence += 1;
-            let order = BookOrder::new(
-                state.side,
-                state.price,
-                Quantity::new(0.0, SIZE_PRECISION),
-                reference,
-            );
-            deltas.push(OrderBookDelta::new(
-                self.instrument_id,
+            self.push_delta(
                 BookAction::Delete,
-                order,
+                state.to_book_order(reference, 0),
                 RecordFlag::F_LAST as u8,
-                self.sequence,
                 ts_event,
                 ts_init,
-            ));
+                deltas,
+            );
         }
     }
 
-    fn handle_cancel(
+    /// Reduces the resting size of an order after a cancellation or execution.
+    fn handle_reduce_order(
         &mut self,
         reference: u64,
-        cancelled: u32,
+        quantity: u32,
         ts_event: UnixNanos,
         ts_init: UnixNanos,
         deltas: &mut Vec<OrderBookDelta>,
     ) {
-        if let Some(state) = self.orders.get_mut(&reference) {
-            state.size = state.size.saturating_sub(cancelled);
+        let Some(state) = self.orders.get_mut(&reference) else {
+            return;
+        };
 
-            if state.size == 0 {
-                // Full cancel
-                let state = self.orders.remove(&reference).unwrap();
-                self.sequence += 1;
-                let order = BookOrder::new(
-                    state.side,
-                    state.price,
-                    Quantity::new(0.0, SIZE_PRECISION),
-                    reference,
-                );
-                deltas.push(OrderBookDelta::new(
-                    self.instrument_id,
-                    BookAction::Delete,
-                    order,
-                    RecordFlag::F_LAST as u8,
-                    self.sequence,
-                    ts_event,
-                    ts_init,
-                ));
-            } else {
-                // Partial cancel
-                self.sequence += 1;
-                let order = BookOrder::new(
-                    state.side,
-                    state.price,
-                    Quantity::new(f64::from(state.size), SIZE_PRECISION),
-                    reference,
-                );
-                deltas.push(OrderBookDelta::new(
-                    self.instrument_id,
-                    BookAction::Update,
-                    order,
-                    RecordFlag::F_LAST as u8,
-                    self.sequence,
-                    ts_event,
-                    ts_init,
-                ));
-            }
-        }
-    }
+        state.size = state.size.saturating_sub(quantity);
+        let order = state.to_book_order(reference, state.size);
 
-    fn handle_execution(
-        &mut self,
-        reference: u64,
-        executed: u32,
-        ts_event: UnixNanos,
-        ts_init: UnixNanos,
-        deltas: &mut Vec<OrderBookDelta>,
-    ) {
-        if let Some(state) = self.orders.get_mut(&reference) {
-            state.size = state.size.saturating_sub(executed);
+        let action = if state.size == 0 {
+            self.orders.remove(&reference);
+            BookAction::Delete
+        } else {
+            BookAction::Update
+        };
 
-            if state.size == 0 {
-                // Fully consumed
-                let state = self.orders.remove(&reference).unwrap();
-                self.sequence += 1;
-                let order = BookOrder::new(
-                    state.side,
-                    state.price,
-                    Quantity::new(0.0, SIZE_PRECISION),
-                    reference,
-                );
-                deltas.push(OrderBookDelta::new(
-                    self.instrument_id,
-                    BookAction::Delete,
-                    order,
-                    RecordFlag::F_LAST as u8,
-                    self.sequence,
-                    ts_event,
-                    ts_init,
-                ));
-            } else {
-                // Partial execution
-                self.sequence += 1;
-                let order = BookOrder::new(
-                    state.side,
-                    state.price,
-                    Quantity::new(f64::from(state.size), SIZE_PRECISION),
-                    reference,
-                );
-                deltas.push(OrderBookDelta::new(
-                    self.instrument_id,
-                    BookAction::Update,
-                    order,
-                    RecordFlag::F_LAST as u8,
-                    self.sequence,
-                    ts_event,
-                    ts_init,
-                ));
-            }
-        }
+        self.push_delta(
+            action,
+            order,
+            RecordFlag::F_LAST as u8,
+            ts_event,
+            ts_init,
+            deltas,
+        );
     }
 
     fn handle_replace(
@@ -359,52 +270,24 @@ impl ItchParser {
         ts_init: UnixNanos,
         deltas: &mut Vec<OrderBookDelta>,
     ) {
-        // Delete old order
         if let Some(old_state) = self.orders.remove(&replace.old_reference) {
-            self.sequence += 1;
-            let old_order = BookOrder::new(
-                old_state.side,
-                old_state.price,
-                Quantity::new(0.0, SIZE_PRECISION),
-                replace.old_reference,
-            );
-            deltas.push(OrderBookDelta::new(
-                self.instrument_id,
+            self.push_delta(
                 BookAction::Delete,
-                old_order,
+                old_state.to_book_order(replace.old_reference, 0),
                 0, // Not the last in this event group
-                self.sequence,
                 ts_event,
                 ts_init,
-            ));
-
-            // Add new order (inherits side from old order)
-            let new_price = convert_price(replace.price);
-            self.orders.insert(
-                replace.new_reference,
-                OrderState {
-                    price: new_price,
-                    size: replace.shares,
-                    side: old_state.side,
-                },
+                deltas,
             );
 
-            self.sequence += 1;
-            let new_order = BookOrder::new(
-                old_state.side,
-                new_price,
-                Quantity::new(f64::from(replace.shares), SIZE_PRECISION),
-                replace.new_reference,
-            );
-            deltas.push(OrderBookDelta::new(
-                self.instrument_id,
-                BookAction::Add,
-                new_order,
-                RecordFlag::F_LAST as u8,
-                self.sequence,
-                ts_event,
-                ts_init,
-            ));
+            // The new order inherits its side from the old order
+            let new_state = OrderState {
+                price: convert_price(replace.price),
+                size: replace.shares,
+                side: old_state.side,
+            };
+
+            self.add_order(replace.new_reference, new_state, ts_event, ts_init, deltas);
         }
     }
 
@@ -417,6 +300,47 @@ impl ItchParser {
         self.sequence += 1;
         deltas.push(OrderBookDelta::clear(
             self.instrument_id,
+            self.sequence,
+            ts_event,
+            ts_init,
+        ));
+    }
+
+    fn add_order(
+        &mut self,
+        reference: u64,
+        state: OrderState,
+        ts_event: UnixNanos,
+        ts_init: UnixNanos,
+        deltas: &mut Vec<OrderBookDelta>,
+    ) {
+        let order = state.to_book_order(reference, state.size);
+        self.orders.insert(reference, state);
+        self.push_delta(
+            BookAction::Add,
+            order,
+            RecordFlag::F_LAST as u8,
+            ts_event,
+            ts_init,
+            deltas,
+        );
+    }
+
+    fn push_delta(
+        &mut self,
+        action: BookAction,
+        order: BookOrder,
+        flags: u8,
+        ts_event: UnixNanos,
+        ts_init: UnixNanos,
+        deltas: &mut Vec<OrderBookDelta>,
+    ) {
+        self.sequence += 1;
+        deltas.push(OrderBookDelta::new(
+            self.instrument_id,
+            action,
+            order,
+            flags,
             self.sequence,
             ts_event,
             ts_init,
@@ -790,6 +714,75 @@ mod tests {
         for i in 1..deltas.len() {
             assert!(deltas[i].sequence > deltas[i - 1].sequence);
         }
+    }
+
+    #[rstest]
+    fn test_order_lifecycle_produces_exact_deltas() {
+        use BookAction::{Add, Delete, Update};
+        use OrderSide::{Buy, Sell};
+
+        const F_LAST: u8 = RecordFlag::F_LAST as u8;
+
+        let base_ns: u64 = 1_000;
+        let buf = aapl_stream_with(&[
+            build_add_order_msg(1, 42, b'B', 100, 1_500_000),
+            build_order_cancelled_msg(1, 42, 30),
+            build_order_executed_msg(1, 42, 20, 1001),
+            build_order_executed_msg(1, 42, 50, 1002),
+            build_add_order_msg(1, 43, b'S', 200, 1_510_000),
+            build_replace_order_msg(1, 43, 44, 150, 1_520_000),
+            build_order_cancelled_msg(1, 44, 150),
+            build_add_order_msg(1, 45, b'B', 10, 1_490_000),
+            build_delete_order_msg(1, 45),
+        ]);
+        let mut parser = setup_parser(base_ns);
+        let deltas = parser.parse_reader(&buf[..]).unwrap();
+
+        let rows: Vec<_> = deltas
+            .iter()
+            .map(|delta| {
+                assert_eq!(delta.instrument_id, InstrumentId::from(AAPL_ID));
+                assert_eq!(delta.ts_event, UnixNanos::from(base_ns));
+
+                (
+                    delta.sequence,
+                    delta.action,
+                    delta.order.order_id,
+                    delta.order.side,
+                    delta.order.price,
+                    delta.order.size,
+                    delta.flags,
+                )
+            })
+            .collect();
+
+        let row = |sequence, action, order_id, side, price, size, flags| {
+            (
+                sequence,
+                action,
+                order_id,
+                Some(side),
+                Price::from(price),
+                Quantity::from(size),
+                flags,
+            )
+        };
+
+        assert_eq!(
+            rows,
+            vec![
+                row(1, Add, 42, Buy, "150.0000", "100", F_LAST),
+                row(2, Update, 42, Buy, "150.0000", "70", F_LAST),
+                row(3, Update, 42, Buy, "150.0000", "50", F_LAST),
+                row(4, Delete, 42, Buy, "150.0000", "0", F_LAST),
+                row(5, Add, 43, Sell, "151.0000", "200", F_LAST),
+                row(6, Delete, 43, Sell, "151.0000", "0", 0),
+                row(7, Add, 44, Sell, "152.0000", "150", F_LAST),
+                row(8, Delete, 44, Sell, "152.0000", "0", F_LAST),
+                row(9, Add, 45, Buy, "149.0000", "10", F_LAST),
+                row(10, Delete, 45, Buy, "149.0000", "0", F_LAST),
+            ],
+        );
     }
 
     #[rstest]

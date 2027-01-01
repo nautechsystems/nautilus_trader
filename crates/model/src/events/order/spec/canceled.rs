@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -49,6 +49,7 @@ pub struct OrderCanceledSpec {
     pub venue_order_id: Option<VenueOrderId>,
     pub account_id: Option<AccountId>,
     pub reason: Option<Ustr>,
+    pub causation_id: Option<UUID4>,
 }
 
 impl<S: order_canceled_spec_builder::IsComplete> OrderCanceledSpecBuilder<S> {
@@ -69,6 +70,7 @@ impl<S: order_canceled_spec_builder::IsComplete> OrderCanceledSpecBuilder<S> {
             spec.venue_order_id,
             spec.account_id,
             spec.reason,
+            spec.causation_id,
         )
     }
 }

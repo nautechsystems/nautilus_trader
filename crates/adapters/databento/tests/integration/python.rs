@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -26,6 +26,7 @@ use nautilus_databento::{
     data::DatabentoDataClientConfig,
     enums::{DatabentoStatisticType, DatabentoStatisticUpdateAction},
     factories::DatabentoDataClientFactory,
+    live::DatabentoLiveClient,
     python,
     types::{DatabentoImbalance, DatabentoStatistics},
 };
@@ -37,9 +38,12 @@ use nautilus_model::{
 use nautilus_system::get_global_pyo3_registry;
 use pyo3::{
     Py, Python,
-    types::{PyAnyMethods, PyModule},
+    exceptions::{PyRuntimeError, PyValueError},
+    types::{PyAnyMethods, PyDict, PyDictMethods, PyModule},
 };
 use rstest::rstest;
+
+use crate::common::publishers_path;
 
 #[rstest]
 fn test_databento_python_data_factory_extracts_from_registry() {
@@ -107,6 +111,118 @@ fn test_databento_statistics_to_from_dict_round_trip() {
 
         assert_eq!(stat_type, "OPENING_PRICE");
         assert_eq!(restored, original);
+    });
+}
+
+#[rstest]
+#[case(None, 2)]
+#[case(Some(1), 1)]
+#[case(Some(2), 2)]
+fn test_python_futures_year_digits(#[case] configured: Option<u8>, #[case] expected: u8) {
+    Python::initialize();
+    Python::attach(|py| {
+        let kwargs = PyDict::new(py);
+        if let Some(digits) = configured {
+            kwargs.set_item("futures_year_digits", digits).unwrap();
+        }
+
+        let config = py
+            .get_type::<DatabentoDataClientConfig>()
+            .call(("test-key", "publishers.json"), Some(&kwargs))
+            .unwrap();
+        assert_eq!(
+            config
+                .getattr("futures_year_digits")
+                .unwrap()
+                .extract::<u8>()
+                .unwrap(),
+            expected
+        );
+    });
+}
+
+#[rstest]
+#[case(0)]
+#[case(3)]
+#[case(4)]
+#[case(u8::MAX)]
+fn test_python_rejects_invalid_futures_year_digits(#[case] digits: u8) {
+    Python::initialize();
+    Python::attach(|py| {
+        let kwargs = PyDict::new(py);
+        kwargs.set_item("futures_year_digits", digits).unwrap();
+        let error = py
+            .get_type::<DatabentoDataClientConfig>()
+            .call(("test-key", "publishers.json"), Some(&kwargs))
+            .unwrap_err();
+        assert!(error.is_instance_of::<PyValueError>(py));
+        assert_eq!(
+            error.value(py).to_string(),
+            "`futures_year_digits` must be either 1 or 2"
+        );
+    });
+}
+
+#[rstest]
+fn test_python_live_subscribe_maps_invalid_input_to_value_error() {
+    Python::initialize();
+    let client = DatabentoLiveClient::new(
+        "test-api-key".to_string(),
+        "GLBX.MDP3".to_string(),
+        publishers_path(),
+        true,
+        None,
+        None,
+    )
+    .unwrap();
+
+    Python::attach(|py| {
+        let py_client = Py::new(py, client).unwrap();
+        let kwargs = PyDict::new(py);
+        kwargs.set_item("stype_in", "not-a-stype").unwrap();
+        let err = py_client
+            .bind(py)
+            .call_method(
+                "subscribe",
+                ("definition", vec![InstrumentId::from("ES.FUT.GLBX")]),
+                Some(&kwargs),
+            )
+            .unwrap_err();
+
+        assert!(err.is_instance_of::<PyValueError>(py));
+    });
+}
+
+#[rstest]
+fn test_python_live_subscribe_maps_command_send_error_to_runtime_error() {
+    Python::initialize();
+    let mut client = DatabentoLiveClient::new(
+        "test-api-key".to_string(),
+        "GLBX.MDP3".to_string(),
+        publishers_path(),
+        true,
+        None,
+        None,
+    )
+    .unwrap();
+    let (feed_handler, msg_rx) = client.start().unwrap();
+    drop(feed_handler);
+    drop(msg_rx);
+
+    Python::attach(|py| {
+        let py_client = Py::new(py, client).unwrap();
+        let kwargs = PyDict::new(py);
+        kwargs.set_item("stype_in", "parent").unwrap();
+        let err = py_client
+            .bind(py)
+            .call_method(
+                "subscribe",
+                ("definition", vec![InstrumentId::from("ES.FUT.GLBX")]),
+                Some(&kwargs),
+            )
+            .unwrap_err();
+
+        assert!(err.is_instance_of::<PyRuntimeError>(py));
     });
 }
 

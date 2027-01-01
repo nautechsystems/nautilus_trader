@@ -138,23 +138,22 @@ alloy-primitives = { version = "1.8.1", default-features = false, features = [
 ] }
 anyhow = "1.0.105"
 arc-swap = "1.9.5"
-arrow = { version = "60.2.0", default-features = false, features = [
+arrow = { version = "60.3.0", default-features = false, features = [
   "ipc",
   "ffi",
 ] }
 async-stream = "0.3.6"
-async-trait = "0.1.92"
+async-trait = "0.1.95"
 aws-lc-rs = { version = "1.20.0", default-features = false, features = [
   "non-fips", # FIPS 140-3 mode blocked: aws-lc-fips-sys requires Go toolchain
 ] }
 base64 = { version = "0.23.1", default-features = false, features = ["std"] }
 blake3 = { version = "1.8.9", default-features = false, features = ["std"] }
-# Pinned: 3.10.1 pulls prettyplease 0.3 while prost-build still requires 0.2.
-bon = "=3.9.3"
+bon = "3.11.0"
 bytes = { version = "1.12.2", features = ["serde"] }
 clap = { version = "4.6.10", features = ["derive", "env"] }
 dashmap = "6.2.1"
-datafusion = { version = "56.0.0", default-features = false, features = [
+datafusion = { version = "56.1.0", default-features = false, features = [
   "parquet",
   "regex_expressions",
   "unicode_expressions",
@@ -166,7 +165,7 @@ derive_builder = { version = "0.20.2", default-features = false, features = [
 dotenvy = "0.15.7"
 ed25519-dalek = "3.0.0"
 enum_dispatch = "0.3.13"
-flate2 = "1.1.11"
+flate2 = "1.2.0"
 futures = { version = "0.3.34", default-features = false, features = [
   "std",
   "async-await",
@@ -213,18 +212,20 @@ log = { version = "0.4.35", features = [
 ] }
 madsim = { version = "0.2.34", default-features = false, features = ["macros"] }
 mimalloc = "0.1.52"
+num-bigint = "0.5.1"
+num-integer = "0.1.47"
 object_store = { version = "0.14.3", default-features = false, features = [
   "fs",
 ] }
 parking_lot = "0.13.0"
-parquet = { version = "60.2.0", default-features = false, features = [
+parquet = { version = "60.3.0", default-features = false, features = [
   "arrow",
   "arrow_canonical_extension_types",
   "async",
 ] }
 pem = "4.0.1"
 percent-encoding = "2.3.2"
-proc-macro2 = "1.0.107"
+proc-macro2 = "1.0.113"
 pyo3 = { version = "0.30.1", default-features = false, features = [
   "hashbrown",
   "indexmap",
@@ -248,7 +249,7 @@ rand = { version = "0.10.5", default-features = false, features = [
   "thread_rng",
 ] }
 redb = { version = "5.0.1", default-features = false, features = ["std"] }
-redis = { version = "1.8.5", default-features = false, features = [
+redis = { version = "1.8.6", default-features = false, features = [
   "connection-manager",
   "sentinel",
   "streams",
@@ -306,7 +307,7 @@ sysinfo = { version = "0.40.5", default-features = false, features = [
 ] }
 tabled = { version = "0.22.0", default-features = false, features = ["std"] }
 thiserror = "2.0.24"
-tokio = { version = "1.55.0", default-features = false, features = [
+tokio = { version = "1.55.1", default-features = false, features = [
   "parking_lot",
   "rt-multi-thread",
   "sync",
@@ -410,7 +411,7 @@ pyo3-stub-gen = { path = "crates/pyo3-stubgen/src/metadata" }
 cargo-codspeed = "6.2.0"
 cbindgen = "0.29.4"
 flamegraph = "0.6.15"
-lychee = "0.24.2"
+lychee = "0.25.0"
 
 # cargo-vet supply chain security configuration
 [workspace.metadata.vet]
@@ -740,6 +741,9 @@ similar_names = "allow" # Domain terms like trade/trader and side/size are inten
 # unwrap_used = "warn"        # Forces explicit error handling instead of panics
 # expect_used = "warn"        # Forces explicit error handling instead of panics
 # indexing_slicing = "warn"   # Prevents panics from out-of-bounds access
+
+[workspace.lints.cargo]
+non_kebab_case_bins = "warn"
 
 [workspace.lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(madsim)"] }

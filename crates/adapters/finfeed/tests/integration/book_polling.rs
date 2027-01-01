@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -25,23 +25,26 @@ use nautilus_common::{
     clients::DataClient,
     messages::{DataEvent, data::*},
 };
-use nautilus_core::{UUID4, UnixNanos};
-use nautilus_finfeed::{common::symbol::to_instrument_id, data::FinFeedDataClient};
+use nautilus_core::{UUID4, UnixNanos, time::get_atomic_clock_realtime};
+use nautilus_finfeed::{
+    common::symbol::to_instrument_id, data::FinFeedDataClient, http::client::FinFeedHttpConfig,
+};
 use nautilus_model::{
-    data::{BookOrder, Data, NULL_ORDER, OrderBookDeltas, OrderBookDepth},
+    data::{BarType, BookOrder, Data, NULL_ORDER, OrderBookDeltas, OrderBookDepth},
     enums::{BookAction, BookType, OrderSide, RecordFlag},
     identifiers::InstrumentId,
     orderbook::{OrderBook, analysis::book_check_integrity},
     types::{Price, Quantity},
 };
-use nautilus_network::dst::time;
+use nautilus_network::dst::{task, time};
 use rstest::rstest;
 use serde_json::Value;
+use tokio::io::AsyncWriteExt;
 
 use super::{
     dst::{
-        HttpPeer, next_request, start_peer, start_peer_gated, start_peer_waiting,
-        wait_for_condition, wait_for_http_idle,
+        HttpPeer, bind_peer, next_request, read_request, start_peer, start_peer_gated,
+        start_peer_waiting, wait_for_condition, wait_for_http_idle,
     },
     polling::{capture_diagnostics, connected_selection, timed_peer, wait_for_retry_backoff},
 };
@@ -447,131 +450,258 @@ async fn partial_unsubscribe_drops_old_request_before_starting_fresh_remaining_f
 #[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
 #[cfg_attr(not(all(feature = "simulation", madsim)), tokio::test)]
 async fn endpoint_churn_does_not_cancel_the_other_inflight_endpoint(#[case] book_inflight: bool) {
-    let source = if book_inflight {
-        BOOK
-    } else {
-        include_str!("../../test_data/poll-activity.json")
+    #[cfg(all(feature = "simulation", madsim))]
+    {
+        let clock = get_atomic_clock_realtime();
+        clock.make_static();
+        clock.make_realtime();
+    }
+
+    let bar_type = BarType::from(format!("{}-1-SECOND-LAST-EXTERNAL", id()).as_str());
+
+    if book_inflight {
+        let (peer, http, mut observed, release) = start_peer_gated(
+            vec![(200, "", EXCHANGES), (200, "", MARKET), (200, "", BOOK)],
+            2,
+        )
+        .await;
+        let (mut client, mut receiver) =
+            connected_selection(http, vec![MARKET_ID.into()], 86_400_000).await;
+
+        subscribe(&mut client, true, BookType::L2_MBP, None).unwrap();
+
+        for expected in 0..=2 {
+            assert_eq!(next_request(&mut observed).await, expected);
+        }
+
+        for _ in 0..8 {
+            client
+                .subscribe_bars(SubscribeBars::new(
+                    bar_type,
+                    Some(client.client_id()),
+                    None,
+                    UUID4::new(),
+                    UnixNanos::from(0),
+                    None,
+                    None,
+                ))
+                .unwrap();
+            client
+                .unsubscribe_bars(&UnsubscribeBars::new(
+                    bar_type,
+                    Some(client.client_id()),
+                    None,
+                    UUID4::new(),
+                    UnixNanos::from(0),
+                    None,
+                    None,
+                ))
+                .unwrap();
+        }
+
+        release.send(()).unwrap();
+        let first = event(&mut receiver).await;
+        assert_deltas(id(), first, BIDS, ASKS, (1, 2));
+
+        let requests = time::timeout(Duration::from_secs(5), peer)
+            .await
+            .unwrap()
+            .unwrap();
+        client.disconnect().await.unwrap();
+        assert_eq!(requests.len(), 3);
+        assert!(receiver.try_recv().is_err());
+        return;
+    }
+
+    let periods = include_str!("../../test_data/periods.json");
+    let bars_template = include_str!("../../test_data/client-bars.json");
+    let (listener, address) = bind_peer().await;
+
+    let http = FinFeedHttpConfig {
+        base_url: format!("http://{address}/v1/").into(),
+        min_request_interval_ms: 1,
+        ..Default::default()
     };
 
-    let (peer, http, mut observed, release) = start_peer_gated(
-        vec![(200, "", EXCHANGES), (200, "", MARKET), (200, "", source)],
-        2,
-    )
-    .await;
+    let (ready, mut observed) = tokio::sync::mpsc::unbounded_channel();
+    let (release, gate) = tokio::sync::oneshot::channel::<()>();
+
+    let peer = task::spawn(async move {
+        let mut requests = Vec::new();
+        let mut gate = Some(gate);
+        let mut bar_end = 0_u64;
+        let mut bar_body = String::new();
+
+        for index in 0..4 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = read_request(&mut stream).await;
+            requests.push(request);
+            ready.send(index).unwrap();
+
+            let body: &str = match index {
+                0 => EXCHANGES,
+                1 => MARKET,
+                2 => {
+                    bar_end =
+                        ((get_atomic_clock_realtime().get_time_ns().as_u64() / 100) + 10_000) * 100;
+                    wait_for_condition(|| {
+                        get_atomic_clock_realtime().get_time_ns().as_u64() >= bar_end
+                    })
+                    .await;
+
+                    let start = bar_end - 1_000_000_000;
+                    let mut rows: Value = serde_json::from_str(bars_template).unwrap();
+                    rows.as_array_mut().unwrap().truncate(1);
+
+                    for (field, ts) in [
+                        ("time_period_start", start),
+                        ("time_period_end", bar_end),
+                        ("time_open", start + 100),
+                        ("time_close", bar_end - 100),
+                    ] {
+                        rows[0][field] =
+                            Value::String(UnixNanos::from(ts).to_datetime_utc().to_string());
+                    }
+
+                    bar_body = rows.to_string();
+                    periods
+                }
+                3 => {
+                    if let Some(gate) = gate.take() {
+                        let _ = gate.await;
+                    }
+
+                    &bar_body
+                }
+                _ => unreachable!(),
+            };
+
+            stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            stream.flush().await.unwrap();
+        }
+
+        (requests, bar_end)
+    });
+
     let (mut client, mut receiver) =
         connected_selection(http, vec![MARKET_ID.into()], 86_400_000).await;
 
-    if book_inflight {
-        subscribe(&mut client, true, BookType::L2_MBP, None).unwrap();
-    } else {
-        super::polling::subscribe(&mut client, true, false);
-    }
+    client
+        .subscribe_bars(SubscribeBars::new(
+            bar_type,
+            Some(client.client_id()),
+            None,
+            UUID4::new(),
+            UnixNanos::from(0),
+            None,
+            None,
+        ))
+        .unwrap();
 
-    for expected in 0..3 {
+    for expected in 0..=3 {
         assert_eq!(next_request(&mut observed).await, expected);
     }
 
     for _ in 0..8 {
-        if book_inflight {
-            super::polling::subscribe(&mut client, true, false);
-            super::polling::unsubscribe(&mut client, true, false);
-        } else {
-            subscribe(&mut client, true, BookType::L2_MBP, None).unwrap();
-            unsubscribe(&mut client, true);
-        }
+        subscribe(&mut client, true, BookType::L2_MBP, None).unwrap();
+        unsubscribe(&mut client, true);
     }
 
     release.send(()).unwrap();
     let first = event(&mut receiver).await;
-    if book_inflight {
-        assert_deltas(id(), first, BIDS, ASKS, (1, 2));
-    } else {
-        let Data::Quote(first) = first else {
-            panic!("expected surviving quote")
-        };
+    let (requests, bar_end) = time::timeout(Duration::from_secs(5), peer)
+        .await
+        .unwrap()
+        .unwrap();
 
-        let Data::Quote(second) = event(&mut receiver).await else {
-            panic!("expected surviving quote")
-        };
+    let Data::Bar(bar) = first else {
+        panic!("expected delivered bar after book churn, received {first:?}");
+    };
 
-        assert_eq!(first.instrument_id, id());
-        assert_eq!(first.bid_price.to_string(), "0.3000");
-        assert_eq!(second.bid_price.to_string(), "0.3100");
-    }
+    assert_eq!(bar.bar_type, bar_type);
+    assert_eq!(bar.ts_event, UnixNanos::from(bar_end));
 
     client.disconnect().await.unwrap();
-    assert_eq!(
-        time::timeout(Duration::from_secs(5), peer)
-            .await
-            .unwrap()
-            .unwrap()
-            .len(),
-        3
-    );
+    assert_eq!(requests.len(), 4);
     assert!(receiver.try_recv().is_err());
 }
 
 #[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
 #[cfg_attr(not(all(feature = "simulation", madsim)), tokio::test)]
-async fn activity_and_book_endpoints_poll_serially_by_independent_due_times() {
+async fn book_and_bar_endpoints_poll_serially_by_independent_due_times() {
+    let periods = include_str!("../../test_data/periods.json");
     let (peer, http, mut observed, release) = start_peer_gated(
         vec![
             (200, "", EXCHANGES),
             (200, "", MARKET),
-            (200, "", include_str!("../../test_data/poll-activity.json")),
             (200, "", BOOK),
-            (200, "", include_str!("../../test_data/poll-older.json")),
+            (200, "", periods),
+            (200, "", "[]"),
             (200, "", REPLACEMENT),
+            (200, "", "[]"),
         ],
         2,
     )
     .await;
     let (mut client, mut receiver) = connected_selection(http, vec![MARKET_ID.into()], 250).await;
-    super::polling::subscribe(&mut client, true, false);
+    let bar_type = BarType::from(format!("{}-1-SECOND-LAST-EXTERNAL", id()).as_str());
+    subscribe(&mut client, true, BookType::L2_MBP, None).unwrap();
 
     for expected in 0..3 {
         assert_eq!(next_request(&mut observed).await, expected);
     }
 
-    subscribe(&mut client, true, BookType::L2_MBP, None).unwrap();
+    client
+        .subscribe_bars(SubscribeBars::new(
+            bar_type,
+            Some(client.client_id()),
+            None,
+            UUID4::new(),
+            UnixNanos::from(0),
+            None,
+            None,
+        ))
+        .unwrap();
     release.send(()).unwrap();
 
-    let events = [
-        event(&mut receiver).await,
-        event(&mut receiver).await,
-        event(&mut receiver).await,
-        event(&mut receiver).await,
-        event(&mut receiver).await,
-    ];
-    client.disconnect().await.unwrap();
-    let [quote1, quote2, book1, quote3, book2] = events;
-    for quote in [quote1, quote2, quote3] {
-        let Data::Quote(quote) = quote else {
-            panic!("expected sampled quote")
-        };
+    let book1 = event(&mut receiver).await;
+    let book2 = event(&mut receiver).await;
 
-        assert_eq!(quote.instrument_id, id());
+    for expected in 3..7 {
+        assert_eq!(next_request(&mut observed).await, expected);
     }
 
+    client.disconnect().await.unwrap();
     assert_deltas(id(), book1, BIDS, ASKS, (1, 2));
     assert_deltas(id(), book2, &[("0.2500", "6.000006")], &[], (3, 4));
     let requests = time::timeout(Duration::from_secs(5), peer)
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(requests.len(), 6);
-
-    for request in [&requests[3], &requests[5]] {
-        assert_current(request);
-    }
-
-    for request in [&requests[2], &requests[4]] {
-        assert_eq!(
-            request.lines().next().unwrap(),
-            format!("GET /v1/activity/POLYMARKET/{MARKET_ID}/latest?limit=100 HTTP/1.1")
-        );
-    }
-
+    assert_eq!(requests.len(), 7);
+    assert_current(&requests[2]);
+    assert_eq!(
+        requests[3].lines().next().unwrap(),
+        "GET /v1/ohlcv/periods HTTP/1.1"
+    );
+    assert_eq!(
+        requests[4].lines().next().unwrap(),
+        format!("GET /v1/ohlcv/POLYMARKET/{MARKET_ID}/latest?period_id=1SEC&limit=101 HTTP/1.1")
+    );
+    assert_current(&requests[5]);
+    assert_eq!(
+        requests[6].lines().next().unwrap(),
+        format!("GET /v1/ohlcv/POLYMARKET/{MARKET_ID}/latest?period_id=1SEC&limit=101 HTTP/1.1")
+    );
     assert!(receiver.try_recv().is_err());
 }
 

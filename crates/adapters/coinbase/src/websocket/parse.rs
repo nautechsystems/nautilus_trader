@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -28,7 +28,7 @@ use nautilus_model::{
         AggregationSource, BookAction, LiquiditySide, MarketStatusAction, OrderSide, OrderStatus,
         RecordFlag,
     },
-    identifiers::{AccountId, ClientOrderId, InstrumentId, TradeId, VenueOrderId},
+    identifiers::{AccountId, InstrumentId, TradeId, VenueOrderId},
     instruments::{Instrument, InstrumentAny},
     reports::{FillReport, OrderStatusReport},
     types::{Money, Price, Quantity},
@@ -39,9 +39,10 @@ use ustr::Ustr;
 use crate::{
     common::enums::CoinbaseProductStatus,
     http::parse::{
-        coinbase_side_to_aggressor, parse_cancel_reason, parse_epoch_secs_timestamp,
-        parse_order_side, parse_order_side_optional, parse_order_status, parse_order_type,
-        parse_price, parse_quantity, parse_rfc3339_timestamp, parse_time_in_force,
+        coinbase_side_to_aggressor, parse_cancel_reason, parse_client_order_id,
+        parse_epoch_secs_timestamp, parse_order_side, parse_order_side_optional,
+        parse_order_status, parse_order_type, parse_price, parse_quantity, parse_rfc3339_timestamp,
+        parse_time_in_force,
     },
     websocket::messages::{
         WsBookSide, WsCandle, WsL2DataEvent, WsL2Update, WsOrderUpdate, WsStatusProduct, WsTicker,
@@ -58,7 +59,7 @@ pub fn parse_ws_trade(
     let price = parse_price(&trade.price, instrument.price_precision())?;
     let size = parse_quantity(&trade.size, instrument.size_precision())?;
     let aggressor_side = coinbase_side_to_aggressor(&trade.side);
-    let trade_id = TradeId::new(&trade.trade_id);
+    let trade_id = TradeId::new_checked(&trade.trade_id).context("failed to parse trade_id")?;
     let ts_event = parse_rfc3339_timestamp(&trade.time)?;
 
     TradeTick::new_checked(
@@ -249,9 +250,13 @@ fn ws_book_side_to_order_side(side: WsBookSide) -> OrderSide {
 /// promotes the `Accepted` status to `PartiallyFilled` when the cumulative
 /// fill is positive but below the total quantity, mirroring the REST parser.
 ///
+/// Omits an invalid client order ID and, unless it is empty, logs a warning with the venue order ID.
+///
 /// # Errors
 ///
-/// Returns an error if any numeric field cannot be parsed against the instrument precision.
+/// Returns an error if:
+/// - The order ID is invalid.
+/// - Any numeric field cannot be parsed against the instrument precision.
 pub fn parse_ws_user_event_to_order_status_report(
     update: &WsOrderUpdate,
     instrument: &InstrumentAny,
@@ -267,12 +272,9 @@ pub fn parse_ws_user_event_to_order_status_report(
     let time_in_force = parse_time_in_force(Some(update.time_in_force));
     let mut order_status = parse_order_status(update.status);
 
-    let venue_order_id = VenueOrderId::new(&update.order_id);
-    let client_order_id = if update.client_order_id.is_empty() {
-        None
-    } else {
-        Some(ClientOrderId::new(&update.client_order_id))
-    };
+    let venue_order_id =
+        VenueOrderId::new_checked(&update.order_id).context("failed to parse order_id")?;
+    let client_order_id = parse_client_order_id(&update.client_order_id, venue_order_id);
 
     let filled_qty = if update.cumulative_quantity.is_empty() {
         Quantity::zero(size_precision)
@@ -344,6 +346,14 @@ pub fn parse_ws_user_event_to_order_status_report(
 ///   multi-fill orders)
 /// - `commission`: the commission delta since the previous cumulative state
 /// - `trade_id`: synthesized from the order ID plus the new cumulative total
+///
+/// Omits an invalid client order ID and, unless it is empty, logs a warning with the venue order ID.
+///
+/// # Errors
+///
+/// Returns an error if:
+/// - The order ID is invalid.
+/// - The order side is invalid.
 #[allow(clippy::too_many_arguments)]
 pub fn parse_ws_user_event_to_fill_report(
     update: &WsOrderUpdate,
@@ -359,12 +369,9 @@ pub fn parse_ws_user_event_to_fill_report(
 ) -> anyhow::Result<FillReport> {
     let instrument_id = instrument.id();
 
-    let venue_order_id = VenueOrderId::new(&update.order_id);
-    let client_order_id = if update.client_order_id.is_empty() {
-        None
-    } else {
-        Some(ClientOrderId::new(&update.client_order_id))
-    };
+    let venue_order_id =
+        VenueOrderId::new_checked(&update.order_id).context("failed to parse order_id")?;
+    let client_order_id = parse_client_order_id(&update.client_order_id, venue_order_id);
     let order_side = parse_order_side(&update.order_side)?;
 
     Ok(FillReport::new(
@@ -488,6 +495,27 @@ mod tests {
             }
             _ => panic!("Expected MarketTrades"),
         }
+    }
+
+    #[rstest]
+    #[case::empty("")]
+    #[case::whitespace(" ")]
+    #[case::non_ascii("99509870é")]
+    #[case::overlong("1111111111111111111111111111111111111")]
+    fn test_parse_ws_trade_rejects_invalid_trade_id(#[case] trade_id: &str) {
+        let json = load_test_fixture("ws_market_trades.json");
+        let msg: CoinbaseWsMessage = serde_json::from_str(&json).unwrap();
+
+        let CoinbaseWsMessage::MarketTrades { mut events, .. } = msg else {
+            panic!("expected MarketTrades, was {msg:?}");
+        };
+
+        let trade = &mut events[0].trades[0];
+        trade.trade_id = trade_id.to_string();
+
+        let error = parse_ws_trade(trade, &test_instrument(), UnixNanos::default()).unwrap_err();
+
+        assert_eq!(error.to_string(), "failed to parse trade_id");
     }
 
     #[rstest]
@@ -781,6 +809,75 @@ mod tests {
         assert_eq!(report.filled_qty, Quantity::from("0.00000000"));
         assert_eq!(report.quantity, Quantity::from("0.00100000"));
         assert_eq!(report.ts_init, ts_init);
+    }
+
+    fn user_order_update() -> WsOrderUpdate {
+        let json = load_test_fixture("ws_user.json");
+        let msg: CoinbaseWsMessage = serde_json::from_str(&json).unwrap();
+        match msg {
+            CoinbaseWsMessage::User { events, .. } => events[0].orders[0].clone(),
+            other => panic!("expected User, was {other:?}"),
+        }
+    }
+
+    fn parse_user_order(update: &WsOrderUpdate) -> anyhow::Result<OrderStatusReport> {
+        parse_ws_user_event_to_order_status_report(
+            update,
+            &test_instrument(),
+            AccountId::new("COINBASE-001"),
+            UnixNanos::from(2),
+            UnixNanos::from(3),
+        )
+    }
+
+    fn parse_user_fill(update: &WsOrderUpdate) -> anyhow::Result<FillReport> {
+        parse_ws_user_event_to_fill_report(
+            update,
+            Quantity::from("0.00050000"),
+            Price::from("68900.50"),
+            Money::from("0.05 USD"),
+            TradeId::new("trade-1"),
+            &test_instrument(),
+            AccountId::new("COINBASE-001"),
+            LiquiditySide::Maker,
+            UnixNanos::from(2),
+            UnixNanos::from(3),
+        )
+    }
+
+    #[rstest]
+    #[case::empty("")]
+    #[case::whitespace(" ")]
+    #[case::non_ascii("venue-é")]
+    fn test_parse_ws_user_event_rejects_invalid_order_id(#[case] order_id: &str) {
+        let mut update = user_order_update();
+        update.order_id = order_id.to_string();
+
+        let order_error = parse_user_order(&update).unwrap_err();
+        let fill_error = parse_user_fill(&update).unwrap_err();
+
+        assert_eq!(order_error.to_string(), "failed to parse order_id");
+        assert_eq!(fill_error.to_string(), "failed to parse order_id");
+    }
+
+    #[rstest]
+    #[case::whitespace(" ")]
+    #[case::non_ascii("client-é")]
+    fn test_parse_ws_user_event_omits_invalid_client_order_id(#[case] client_order_id: &str) {
+        let mut update = user_order_update();
+        let mut expected_order = parse_user_order(&update).unwrap();
+        let mut expected_fill = parse_user_fill(&update).unwrap();
+        update.client_order_id = client_order_id.to_string();
+
+        let order = parse_user_order(&update).unwrap();
+        let fill = parse_user_fill(&update).unwrap();
+
+        expected_order.client_order_id = None;
+        expected_order.report_id = order.report_id;
+        expected_fill.client_order_id = None;
+        expected_fill.report_id = fill.report_id;
+        assert_eq!(order, expected_order);
+        assert_eq!(fill, expected_fill);
     }
 
     #[rstest]

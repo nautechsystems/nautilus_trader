@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -753,6 +753,7 @@ mod tests {
                     Decimal::new(75, 2),
                     None,
                     &submission.emitter,
+                    Some(submission.command_id),
                 )
                 .unwrap();
             state.epoch = Some(submission.epoch);

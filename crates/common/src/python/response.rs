@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
 //  You may not use this file except in compliance with the License.
@@ -49,9 +49,7 @@ use crate::{
         BarWarmupBuffer, DataActor, DataActorNative, ResponseScope, callbacks_queued,
         data_actor::queue_released_bars,
         indicators::Indicators,
-        registry::{
-            ActorEntry, DetachedCallback, actor_lifecycle_generation, try_get_actor_unchecked,
-        },
+        registry::{ActorEntry, DetachedCallback, actor_lifecycle_generation},
     },
     component::ComponentAccessError,
     messages::data::{DataResponse, DataResponseEnvelope},
@@ -196,11 +194,18 @@ where
             }
 
             let mut overflow = None;
-            let current = try_get_actor_unchecked::<T>(&actor_id).is_some_and(|actor| {
-                let core = actor.core();
-                overflow = core.bar_warmup().failure_after_history(envelope);
-                core.complete_request(overflow.as_ref().unwrap_or(envelope), &scope)
-            });
+
+            let current = ActorEntry::<T>::find(&actor_id)
+                .and_then(|entry| {
+                    entry
+                        .read(|actor| {
+                            let core = actor.core();
+                            overflow = core.bar_warmup().failure_after_history(envelope);
+                            core.complete_request(overflow.as_ref().unwrap_or(envelope), &scope)
+                        })
+                        .ok()
+                })
+                .unwrap_or(false);
 
             if current {
                 let envelope = overflow.as_ref().unwrap_or(envelope);
@@ -496,20 +501,25 @@ fn prepare_response<T>(
 where
     T: DataActor + HookOwner + Debug + 'static,
 {
-    let Some(actor) = try_get_actor_unchecked::<T>(&actor_id) else {
+    let Some(entry) = ActorEntry::<T>::find(&actor_id) else {
         log::error!("Actor {actor_id} not found for response handling");
         return None;
     };
 
-    let core = actor.core();
-    let failure = core.bar_warmup().failure(envelope);
-    let envelope = failure.as_ref().unwrap_or(envelope);
-    let scope = core.begin_response(envelope.correlation_id())?;
-    let updates = updates_indicators(envelope)
-        .then(|| (core.indicators().clone(), core.bar_warmup().clone()));
-    let instance = actor.instance();
-    drop(actor);
+    let Ok(prepared) = entry.read(|actor| {
+        let core = actor.core();
+        let failure = core.bar_warmup().failure(envelope);
+        let envelope = failure.as_ref().unwrap_or(envelope);
+        let scope = core.begin_response(envelope.correlation_id())?;
+        let updates = updates_indicators(envelope)
+            .then(|| (core.indicators().clone(), core.bar_warmup().clone()));
+        let instance = actor.instance();
+        Some((scope, updates, instance, failure))
+    }) else {
+        return None;
+    };
 
+    let (scope, updates, instance, failure) = prepared?;
     if let Some((indicators, warmup)) = updates {
         update_indicators(&indicators, &warmup, envelope);
     }

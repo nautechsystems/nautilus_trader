@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -85,6 +85,7 @@ use nautilus_common::{
         replace_time_event_sender,
     },
 };
+use nautilus_execution::engine::ExecutionEngine;
 use nautilus_model::events::OrderEventAny;
 
 use crate::dispatch::drain_callbacks;
@@ -615,6 +616,9 @@ impl AsyncRunner {
             ExecutionEvent::Order(order_event) => {
                 msgbus::send_order_event(MessagingSwitchboard::exec_engine_process(), order_event);
             }
+            ExecutionEvent::OrderAcknowledged(event) => {
+                ExecutionEngine::dispatch_order_acknowledgement(&event);
+            }
             ExecutionEvent::OrderSubmittedBatch(batch) => {
                 for submitted in batch {
                     msgbus::send_order_event(
@@ -985,6 +989,7 @@ mod tests {
                     timestamp.into(),
                     None,
                     None,
+                    None,
                 )),
             ));
         }
@@ -1274,6 +1279,7 @@ mod tests {
                         Some(OrderSide::Buy),
                         UUID4::new(),
                         UnixNanos::from(3),
+                        None,
                         None,
                         None,
                     )),
@@ -1688,6 +1694,7 @@ mod tests {
             UnixNanos::from(11),
             None,
             None,
+            None,
         ));
         let expected_data = data.clone();
         let expected_trading = trading.clone();
@@ -1792,6 +1799,7 @@ mod tests {
                     "SIM-001".into(),
                     UUID4::new(),
                     19.into(),
+                    None,
                     None,
                     None,
                 )),
@@ -1907,6 +1915,7 @@ mod tests {
                     31.into(),
                     None,
                     None,
+                    None,
                 )),
             ));
             drain_trading_cmd_queue();
@@ -1987,6 +1996,7 @@ mod tests {
                 31.into(),
                 None,
                 None,
+                None,
             )),
         ));
         drain_trading_cmd_queue();
@@ -2061,6 +2071,7 @@ mod tests {
                     UnixNanos::default(),
                     None,
                     None,
+                    None,
                 )),
             ));
             sender.execute(TradingCommandMessage::new(
@@ -2073,6 +2084,7 @@ mod tests {
                     Some(OrderSide::Sell),
                     UUID4::new(),
                     UnixNanos::default(),
+                    None,
                     None,
                     None,
                 )),
@@ -2142,6 +2154,7 @@ mod tests {
                     UnixNanos::default(),
                     None,
                     None,
+                    None,
                 )),
             ));
             sender.execute(TradingCommandMessage::new(
@@ -2154,6 +2167,7 @@ mod tests {
                     Some(OrderSide::Sell),
                     UUID4::new(),
                     UnixNanos::default(),
+                    None,
                     None,
                     None,
                 )),
@@ -2201,6 +2215,7 @@ mod tests {
                 Some(OrderSide::Buy),
                 UUID4::new(),
                 UnixNanos::default(),
+                None,
                 None,
                 None,
             ));
@@ -2272,6 +2287,7 @@ mod tests {
                 UnixNanos::from(index),
                 None,
                 Some(UUID4::new()),
+                None,
             ));
             runner
                 .exec_cmd_tx
@@ -2421,6 +2437,7 @@ mod tests {
                     UnixNanos::default(),
                     None,
                     None, // correlation_id
+                    None, // causation_id
                 )),
             ));
             assert!(runner.channels.exec_cmd_rx.try_recv().is_ok());

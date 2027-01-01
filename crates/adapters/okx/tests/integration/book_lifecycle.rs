@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -33,7 +33,7 @@ use axum::{
 };
 use nautilus_common::{
     clients::DataClient,
-    live::runner::replace_data_event_sender,
+    live::{get_runtime, runner::replace_data_event_sender},
     messages::{
         DataEvent,
         data::{
@@ -61,6 +61,9 @@ use rstest::rstest;
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
 use ustr::Ustr;
+
+const PUBLIC_ENDPOINT: &str = "okx-public-data-streams";
+const BUSINESS_ENDPOINT: &str = "okx-business-data-streams";
 
 #[derive(Default)]
 struct BookWire {
@@ -362,10 +365,10 @@ impl BookClient {
             .unwrap();
     }
 
-    fn reconnect(&self) {
+    fn reconnect(&self, endpoint: &str) {
         let handle = self
             .registry
-            .handle(*OKX_CLIENT_ID, Ustr::from("okx-public-data-streams"))
+            .handle(*OKX_CLIENT_ID, Ustr::from(endpoint))
             .unwrap();
         assert_eq!(
             handle.request_reconnect(),
@@ -440,7 +443,7 @@ async fn recovery_survives_reconnect_with_snapshot_pending(#[case] timeout: u64)
         Duration::from_secs(5),
     )
     .await;
-    session.reconnect();
+    session.reconnect(PUBLIC_ENDPOINT);
     session.snapshots(&[id], 2).await;
     assert_eq!(session.wire.connections.load(Ordering::SeqCst), 2);
     assert_eq!(session.wire.gaps.load(Ordering::SeqCst), 1);
@@ -471,7 +474,7 @@ async fn unsubscribe_during_recovery_does_not_replay_book(#[case] timeout: u64) 
         Duration::from_secs(5),
     )
     .await;
-    session.reconnect();
+    session.reconnect(PUBLIC_ENDPOINT);
     wait_until_async(
         || async { session.wire.connections.load(Ordering::SeqCst) == 2 },
         Duration::from_secs(5),
@@ -518,7 +521,7 @@ async fn spread_recovery_retries_missing_snapshot_on_business_socket() {
     session.business.drop_snapshots.store(2, Ordering::SeqCst);
     let handle = session
         .registry
-        .handle(*OKX_CLIENT_ID, Ustr::from("okx-business-data-streams"))
+        .handle(*OKX_CLIENT_ID, Ustr::from(BUSINESS_ENDPOINT))
         .unwrap();
     assert_eq!(
         handle.request_reconnect(),
@@ -546,6 +549,96 @@ async fn spread_recovery_retries_missing_snapshot_on_business_socket() {
             .map(|n| (Decimal::from(8_900 + n), Decimal::ONE))
             .collect::<Vec<_>>()
     );
+    session.stop().await;
+}
+
+#[rstest]
+#[case::public(false)]
+#[case::business(true)]
+#[tokio::test]
+async fn reconnect_deadline_recovers_only_missing_snapshot(
+    #[case] spread: bool,
+    #[values(0, 1)] missing: usize,
+) {
+    let mut session = BookClient::connect(1).await;
+
+    let (id, wire, endpoint) = if spread {
+        (
+            InstrumentId::from("BTC-USDT_BTC-USDT-SWAP.OKX"),
+            Arc::clone(&session.business),
+            BUSINESS_ENDPOINT,
+        )
+    } else {
+        (
+            InstrumentId::from("BTC-USD.OKX"),
+            Arc::clone(&session.wire),
+            PUBLIC_ENDPOINT,
+        )
+    };
+
+    session.subscribe(id);
+    session.snapshots(&[id], 1).await;
+    wire.drop_snapshots.store(missing, Ordering::SeqCst);
+
+    session.reconnect(endpoint);
+    session.snapshots(&[id], 2).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1200), session.events.recv())
+            .await
+            .is_err()
+    );
+
+    assert_eq!(wire.connections.load(Ordering::SeqCst), 2);
+    assert_eq!(wire.dropped.load(Ordering::SeqCst), missing);
+    assert_eq!(wire.subscriptions.load(Ordering::SeqCst), 2 + missing);
+    assert_eq!(wire.unsubscriptions.load(Ordering::SeqCst), missing);
+    assert_eq!(session.snapshots[&id], 2);
+    session.stop().await;
+}
+
+#[rstest]
+#[case::public(false, 1)]
+#[case::business(true, 0)]
+#[tokio::test]
+async fn reconnect_with_unrepresentable_timeout_restores_book(
+    #[case] spread: bool,
+    #[case] recoveries: usize,
+) {
+    let mut session = BookClient::connect(u64::MAX).await;
+
+    let (id, wire, endpoint) = if spread {
+        (
+            InstrumentId::from("BTC-USDT_BTC-USDT-SWAP.OKX"),
+            Arc::clone(&session.business),
+            BUSINESS_ENDPOINT,
+        )
+    } else {
+        (
+            InstrumentId::from("BTC-USD.OKX"),
+            Arc::clone(&session.wire),
+            PUBLIC_ENDPOINT,
+        )
+    };
+
+    session.subscribe(id);
+    session.snapshots(&[id], 1).await;
+    session.reconnect(endpoint);
+    session.snapshots(&[id], 2).await;
+    wire.drop_snapshots.store(1, Ordering::SeqCst);
+    session.reconnect(endpoint);
+    wait_until_async(
+        || async { wire.dropped.load(Ordering::SeqCst) == 1 },
+        Duration::from_secs(5),
+    )
+    .await;
+
+    // The next incremental update asks for recovery; a spread update is itself a snapshot
+    wire.push.notify_one();
+    session.snapshots(&[id], 3).await;
+
+    assert_eq!(wire.connections.load(Ordering::SeqCst), 3);
+    assert_eq!(wire.subscriptions.load(Ordering::SeqCst), 3 + recoveries);
+    assert_eq!(wire.unsubscriptions.load(Ordering::SeqCst), recoveries);
     session.stop().await;
 }
 
@@ -625,6 +718,77 @@ async fn initial_snapshot_wait_cancels_on_unsubscribe_and_resubscribe(#[case] sp
     assert_eq!(wire.unsubscriptions.load(Ordering::SeqCst), 1);
     assert_eq!(wire.dropped.load(Ordering::SeqCst), 1);
     assert_eq!(session.snapshots[&id], 1);
+    session.stop().await;
+}
+
+#[rstest]
+#[case::public(false, 10)]
+#[case::public_disabled(false, 0)]
+#[case::business(true, 10)]
+#[case::business_disabled(true, 0)]
+#[tokio::test]
+async fn book_resubscribe_preserves_wire_order_and_replay(
+    #[case] spread: bool,
+    #[case] timeout: u64,
+) {
+    let mut session = BookClient::connect(timeout).await;
+
+    let (id, wire, endpoint) = if spread {
+        (
+            InstrumentId::from("BTC-USDT_BTC-USDT-SWAP.OKX"),
+            Arc::clone(&session.business),
+            BUSINESS_ENDPOINT,
+        )
+    } else {
+        (
+            InstrumentId::from("BTC-USD.OKX"),
+            Arc::clone(&session.wire),
+            PUBLIC_ENDPOINT,
+        )
+    };
+
+    session.subscribe(id);
+    session.snapshots(&[id], 1).await;
+
+    // Run both calls on a worker that can schedule the newest task first
+    session = get_runtime()
+        .spawn(async move {
+            session.unsubscribe(id);
+            session.subscribe(id);
+            session
+        })
+        .await
+        .unwrap();
+
+    for generation in 2..=3 {
+        if generation == 3 {
+            session.reconnect(endpoint);
+        }
+
+        session.snapshots(&[id], generation).await;
+        assert_eq!(wire.connections.load(Ordering::SeqCst), generation - 1);
+        assert_eq!(wire.subscriptions.load(Ordering::SeqCst), generation);
+        assert_eq!(wire.unsubscriptions.load(Ordering::SeqCst), 1);
+        assert!(wire.deltas_active.load(Ordering::SeqCst));
+
+        wire.push.notify_one();
+        let event = tokio::time::timeout(Duration::from_secs(3), session.events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let DataEvent::Data(Data::BookDeltas(deltas)) = event else {
+            panic!("expected book deltas after resubscription");
+        };
+
+        assert_eq!(deltas.instrument_id, id);
+        assert_eq!(deltas.sequence, if spread { 123_456 } else { 123_457 });
+        assert_eq!(
+            RecordFlag::F_SNAPSHOT.matches(deltas.deltas[0].flags),
+            spread
+        );
+    }
+
     session.stop().await;
 }
 
@@ -916,7 +1080,7 @@ async fn native_depth_resubscribes_after_reconnect() {
         assert_eq!(depth.ask_counts.as_slice(), &[13, 2, 1, 1, 1]);
 
         if generation == 1 {
-            session.reconnect();
+            session.reconnect(PUBLIC_ENDPOINT);
         }
     }
 

@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -217,6 +217,7 @@ fn measure_format(config: &Run<'_>) {
         AccountId::from("SIM-1"),
         UUID4::new(),
         (TS_BASE + 138).into(),
+        None,
         None,
         None,
     ));

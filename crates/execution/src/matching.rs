@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -139,6 +139,8 @@ pub struct OrderMatchingCore {
     pub ask: Option<Price>,
     /// The last price for the matching core.
     pub last: Option<Price>,
+    /// The mark price for the matching core.
+    pub mark: Option<Price>,
     fill_limit_inside_spread: bool,
     bid_limits: BTreeMap<Price, OrderBucket>,
     ask_limits: BTreeMap<Price, OrderBucket>,
@@ -147,7 +149,6 @@ pub struct OrderMatchingCore {
     pending_bid: SmallVec<[RestingOrder; 2]>,
     pending_ask: SmallVec<[RestingOrder; 2]>,
     order_index: AHashMap<ClientOrderId, (OrderSide, Option<(BookKind, Price)>)>,
-    pub(crate) mark: Option<Price>,
 }
 
 impl OrderMatchingCore {
@@ -160,6 +161,7 @@ impl OrderMatchingCore {
             bid: None,
             ask: None,
             last: None,
+            mark: None,
             fill_limit_inside_spread: false,
             bid_limits: BTreeMap::new(),
             ask_limits: BTreeMap::new(),
@@ -168,7 +170,6 @@ impl OrderMatchingCore {
             pending_bid: SmallVec::new(),
             pending_ask: SmallVec::new(),
             order_index: AHashMap::new(),
-            mark: None,
         }
     }
 
@@ -196,7 +197,12 @@ impl OrderMatchingCore {
     /// (lowest) first, then pending unkeyed orders. Borrowed view; for an
     /// owned snapshot use [`Self::get_orders_bid`].
     pub fn iter_bid_orders(&self) -> impl Iterator<Item = &RestingOrder> {
-        self.iter_bid_book_orders().chain(self.pending_bid.iter())
+        self.bid_limits
+            .values()
+            .rev()
+            .flatten()
+            .chain(self.bid_stops.values().flatten())
+            .chain(self.pending_bid.iter())
     }
 
     /// Iterates the ask-side orders in price-time priority without
@@ -204,7 +210,11 @@ impl OrderMatchingCore {
     /// (highest) first, then pending unkeyed orders. Borrowed view; for an
     /// owned snapshot use [`Self::get_orders_ask`].
     pub fn iter_ask_orders(&self) -> impl Iterator<Item = &RestingOrder> {
-        self.iter_ask_book_orders().chain(self.pending_ask.iter())
+        self.ask_limits
+            .values()
+            .flatten()
+            .chain(self.ask_stops.values().rev().flatten())
+            .chain(self.pending_ask.iter())
     }
 
     /// Iterates all orders without allocating, bids (best first) then asks
@@ -212,16 +222,6 @@ impl OrderMatchingCore {
     /// [`Self::get_orders`].
     pub fn iter_orders(&self) -> impl Iterator<Item = &RestingOrder> {
         self.iter_bid_orders().chain(self.iter_ask_orders())
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        // Duplicate inserts can leave matchable orders outside the ID index
-        self.bid_limits.is_empty()
-            && self.ask_limits.is_empty()
-            && self.bid_stops.is_empty()
-            && self.ask_stops.is_empty()
-            && self.pending_bid.is_empty()
-            && self.pending_ask.is_empty()
     }
 
     /// Returns the bid-side orders in price-time priority: limits best
@@ -254,6 +254,16 @@ impl OrderMatchingCore {
     #[must_use]
     pub fn order_exists(&self, client_order_id: ClientOrderId) -> bool {
         self.order_index.contains_key(&client_order_id)
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        // Duplicate inserts can leave matchable orders outside the ID index
+        self.bid_limits.is_empty()
+            && self.ask_limits.is_empty()
+            && self.bid_stops.is_empty()
+            && self.ask_stops.is_empty()
+            && self.pending_bid.is_empty()
+            && self.pending_ask.is_empty()
     }
 
     /// Sets the last traded price.
@@ -381,26 +391,41 @@ impl OrderMatchingCore {
     /// Matches bid-side orders: limits best (highest) first, then stops
     /// nearest-trigger (lowest) first. FIFO within each price level.
     pub fn iterate_bids(&self) -> Vec<MatchAction> {
-        self.bid_limits
+        let limits = self
+            .bid_limits
             .iter()
             .rev()
             .take_while(|(price, _)| self.is_limit_fillable(OrderSide::Buy, **price))
             .flat_map(|(_, bucket)| bucket)
-            .chain(self.bid_stops.values().flatten())
-            .filter_map(|order| self.match_order(order))
-            .collect()
+            .map(|order| MatchAction::FillLimit(order.client_order_id));
+
+        let stops = self
+            .bid_stops
+            .values()
+            .flatten()
+            .filter_map(|order| self.match_stop_order(order));
+
+        limits.chain(stops).collect()
     }
 
     /// Matches ask-side orders: limits best (lowest) first, then stops
     /// nearest-trigger (highest) first. FIFO within each price level.
     pub fn iterate_asks(&self) -> Vec<MatchAction> {
-        self.ask_limits
+        let limits = self
+            .ask_limits
             .iter()
             .take_while(|(price, _)| self.is_limit_fillable(OrderSide::Sell, **price))
             .flat_map(|(_, bucket)| bucket)
-            .chain(self.ask_stops.values().rev().flatten())
-            .filter_map(|order| self.match_order(order))
-            .collect()
+            .map(|order| MatchAction::FillLimit(order.client_order_id));
+
+        let stops = self
+            .ask_stops
+            .values()
+            .rev()
+            .flatten()
+            .filter_map(|order| self.match_stop_order(order));
+
+        limits.chain(stops).collect()
     }
 
     /// Returns a [`MatchAction`] if the order matches the current market,
@@ -488,13 +513,13 @@ impl OrderMatchingCore {
             return false;
         }
 
-        if let (Some(bid), Some(ask)) = (self.bid, self.ask) {
-            match side {
-                OrderSide::Buy => price >= bid,
-                OrderSide::Sell => price <= ask,
-            }
-        } else {
-            false
+        let (Some(bid), Some(ask)) = (self.bid, self.ask) else {
+            return false;
+        };
+
+        match side {
+            OrderSide::Buy => price >= bid,
+            OrderSide::Sell => price <= ask,
         }
     }
 
@@ -534,21 +559,6 @@ impl OrderMatchingCore {
         }
     }
 
-    fn iter_bid_book_orders(&self) -> impl Iterator<Item = &RestingOrder> {
-        self.bid_limits
-            .values()
-            .rev()
-            .flatten()
-            .chain(self.bid_stops.values().flatten())
-    }
-
-    fn iter_ask_book_orders(&self) -> impl Iterator<Item = &RestingOrder> {
-        self.ask_limits
-            .values()
-            .flatten()
-            .chain(self.ask_stops.values().rev().flatten())
-    }
-
     fn locate(order: &RestingOrder) -> Option<(BookKind, Price)> {
         if let Some(price) = order.trigger_price {
             Some((BookKind::Stop, price))
@@ -584,11 +594,7 @@ impl OrderMatchingCore {
             ),
         };
 
-        if is_triggered {
-            Some(MatchAction::TriggerStop(order.client_order_id))
-        } else {
-            None
-        }
+        is_triggered.then_some(MatchAction::TriggerStop(order.client_order_id))
     }
 
     fn market_price_for_trigger(
@@ -699,9 +705,17 @@ impl From<&PassiveOrderAny> for RestingOrder {
                 is_activated: true,
             },
             PassiveOrderAny::Stop(stop) => {
+                let trigger_price = stop.stop_px();
+
                 let limit_price = match stop {
                     StopOrderAny::LimitIfTouched(o) => Some(o.price),
                     StopOrderAny::StopLimit(o) => Some(o.price),
+                    // A trailing stop limit awaiting its first trigger price must not rest as a plain limit
+                    StopOrderAny::TrailingStopLimit(o)
+                        if !o.is_triggered && trigger_price.is_none() =>
+                    {
+                        None
+                    }
                     StopOrderAny::TrailingStopLimit(o) => o.price,
                     StopOrderAny::MarketIfTouched(_)
                     | StopOrderAny::StopMarket(_)
@@ -717,7 +731,7 @@ impl From<&PassiveOrderAny> for RestingOrder {
                     order_side: stop.order_side(),
                     order_type: stop.order_type(),
                     trigger_type: Some(stop.trigger_type().unwrap_or(TriggerType::Default)),
-                    trigger_price: stop.stop_px(),
+                    trigger_price,
                     limit_price,
                     is_activated,
                 }
@@ -738,8 +752,13 @@ mod fixtures;
 
 #[cfg(test)]
 mod tests {
-    use nautilus_model::enums::{OrderSide, TriggerType};
+    use nautilus_model::{
+        enums::{OrderSide, OrderType, TrailingOffsetType, TriggerType},
+        orders::{OrderAny, OrderTestBuilder},
+        types::Quantity,
+    };
     use rstest::rstest;
+    use rust_decimal_macros::dec;
 
     use super::{fixtures::*, *};
 
@@ -812,5 +831,62 @@ mod tests {
         );
         core.reset();
         assert_eq!(core.mark, None);
+    }
+
+    #[rstest]
+    fn test_resting_order_from_activated_trailing_stop_limit_without_trigger_stays_inert() {
+        let instrument_id = InstrumentId::from("AAPL.XNAS");
+        let mut order = OrderTestBuilder::new(OrderType::TrailingStopLimit)
+            .instrument_id(instrument_id)
+            .side(OrderSide::Sell)
+            .quantity(Quantity::from(10))
+            .activation_price(Price::from("105.00"))
+            .price(Price::from("101.00"))
+            .trigger_type(TriggerType::Default)
+            .limit_offset(dec!(1))
+            .trailing_offset(dec!(1))
+            .trailing_offset_type(TrailingOffsetType::Price)
+            .build();
+
+        if let OrderAny::TrailingStopLimit(inner) = &mut order {
+            inner.set_activated();
+            inner.trigger_price = None;
+        }
+
+        let passive = PassiveOrderAny::try_from(order.clone()).unwrap();
+        let resting = RestingOrder::from(&passive);
+        assert_eq!(resting.trigger_price, None);
+        assert_eq!(resting.limit_price, None);
+        assert!(!resting.is_limit());
+
+        let mut core = create_matching_core(instrument_id, Price::from("0.01"));
+        core.bid = Some(Price::from("106.00"));
+        core.add_order(resting);
+        assert_eq!(core.match_order(&resting), None);
+
+        if let OrderAny::TrailingStopLimit(inner) = &mut order {
+            inner.trigger_price = Some(Price::from("102.00"));
+        }
+
+        let passive_with_trigger = PassiveOrderAny::try_from(order).unwrap();
+        let resting_with_trigger = RestingOrder::from(&passive_with_trigger);
+        assert_eq!(
+            resting_with_trigger.trigger_price,
+            Some(Price::from("102.00"))
+        );
+        assert_eq!(
+            resting_with_trigger.limit_price,
+            Some(Price::from("101.00"))
+        );
+        assert!(!resting_with_trigger.is_limit());
+        assert_eq!(core.match_order(&resting_with_trigger), None);
+
+        core.bid = Some(Price::from("102.00"));
+        assert_eq!(
+            core.match_order(&resting_with_trigger),
+            Some(MatchAction::TriggerStop(
+                resting_with_trigger.client_order_id
+            ))
+        );
     }
 }

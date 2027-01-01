@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -272,7 +272,10 @@ impl<'a> ReportReconciler<'a> {
         let ts_now = self.engine.clock.borrow().timestamp_ns();
 
         if requires_authoritative_fills && report.filled_qty > order.filled_qty() {
-            if order.status() == OrderStatus::Submitted || Self::is_quantity_increase(order, report)
+            if matches!(
+                order.status(),
+                OrderStatus::Initialized | OrderStatus::Submitted
+            ) || Self::is_quantity_increase(order, report)
             {
                 self.apply_pre_fill_events(order, report, ts_now);
             }
@@ -655,6 +658,7 @@ impl<'a> ReportReconciler<'a> {
             None,
             None,
             order.is_quote_quantity(),
+            None,
         );
 
         self.process(&OrderEventAny::Updated(updated));
@@ -677,6 +681,7 @@ impl<'a> ReportReconciler<'a> {
             report.venue_order_id,
             report.account_id,
             report.ts_accepted,
+            Some(report.report_id),
         );
         Some(order)
     }
@@ -688,6 +693,7 @@ impl<'a> ReportReconciler<'a> {
             report.venue_order_id,
             report.account_id,
             report.ts_event,
+            Some(report.report_id),
         );
         Some(order)
     }
@@ -698,6 +704,7 @@ impl<'a> ReportReconciler<'a> {
         venue_order_id: VenueOrderId,
         account_id: AccountId,
         ts_event: UnixNanos,
+        causation_id: Option<UUID4>,
     ) -> OrderAny {
         let ts_now = self.engine.clock.borrow().timestamp_ns();
 
@@ -712,6 +719,7 @@ impl<'a> ReportReconciler<'a> {
             ts_event,
             ts_now,
             true,
+            causation_id,
         );
 
         self.process(&OrderEventAny::Accepted(accepted));

@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -118,6 +118,20 @@ fn extract_interactive_brokers_exec_config(
         })
 }
 
+/// Registers Interactive Brokers custom data codecs and Python extractors.
+///
+/// Safe to call multiple times (idempotent).
+///
+/// # Errors
+///
+/// Returns an error if registering any Python extractor fails.
+pub fn register_custom_data() -> PyResult<()> {
+    register_ib_custom_data();
+    ensure_rust_extractor_registered::<InteractiveBrokersSubscriptionIdle>()
+        .map_err(to_pyruntime_err)?;
+    Ok(())
+}
+
 /// Exposed through `nautilus_trader.adapters.interactive_brokers`.
 ///
 /// # Errors
@@ -164,8 +178,7 @@ pub fn interactive_brokers(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult
     m.add_class::<IbVolatilityType>()?;
     m.add_class::<SymbologyMethod>()?;
     m.add_class::<InteractiveBrokersSubscriptionIdle>()?;
-    register_ib_custom_data();
-    let _ = ensure_rust_extractor_registered::<InteractiveBrokersSubscriptionIdle>();
+    register_custom_data()?;
     m.add_class::<InteractiveBrokersDataClientConfig>()?;
     m.add_class::<InteractiveBrokersExecutionClientConfig>()?;
     m.add_class::<InteractiveBrokersInstrumentProviderConfig>()?;

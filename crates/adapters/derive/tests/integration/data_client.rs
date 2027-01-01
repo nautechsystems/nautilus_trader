@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -79,7 +79,7 @@ use crate::{
         parse::parse_derive_instrument_any,
     },
     config::DeriveDataClientConfig,
-    data::DeriveDataClient,
+    data::{ChannelOwner, DeriveDataClient},
     http::DeriveHttpError,
     websocket::{
         WsSubscriptionPayload, parse_orderbook_deltas, parse_orderbook_depth, parse_orderbook_msg,
@@ -1879,6 +1879,49 @@ async fn test_refused_subscribe_cleans_up_and_allows_fresh_subscription(#[case] 
     }
 
     assert_eq!(ws_state.unsubscribes().await.len(), 1);
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_subscribe_book_deltas_rolls_back_after_lazy_load_failure() {
+    let rest_state = RestState::default();
+    let ws_state = WsState::default();
+    let rest_addr = start_rest_server(rest_state.clone()).await;
+    let ws_addr = start_ws_server(ws_state.clone()).await;
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    replace_data_event_sender(tx);
+    let mut client = DeriveDataClient::new(*DERIVE_CLIENT_ID, config(rest_addr, ws_addr)).unwrap();
+    client.connect().await.unwrap();
+
+    *rest_state.instruments_response.lock().await =
+        Some(json!({"error": {"code": 13000, "message": "catalog unavailable"}}));
+    let perp_id = InstrumentId::from("ETH-PERP.DERIVE");
+    client
+        .subscribe_book_deltas(subscribe_book_deltas(perp_id, None, None))
+        .unwrap();
+    wait_until_async(
+        || async { !rest_state.requests().await.is_empty() },
+        Duration::from_secs(5),
+    )
+    .await;
+    wait_until_async(
+        || {
+            let lifecycle = client.subscription_lifecycle();
+            async move { !lifecycle.is_active(ChannelOwner::BookDeltas(perp_id)) }
+        },
+        Duration::from_secs(5),
+    )
+    .await;
+
+    assert!(ws_state.subscribes().await.is_empty());
+
+    *rest_state.instruments_response.lock().await =
+        Some(json!({"result": [load_json("perps/instrument_eth.json")]}));
+    client
+        .subscribe_book_deltas(subscribe_book_deltas(perp_id, None, None))
+        .unwrap();
+    wait_for_subscribe(&ws_state, "orderbook.ETH-PERP.1.10").await;
     client.disconnect().await.unwrap();
 }
 
@@ -4303,6 +4346,60 @@ async fn test_request_bars_dedups_overlapping_pages() {
             bar.ts_event
         );
     }
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_request_bars_exits_early_when_page_contains_only_seen_timestamps() {
+    let rest_state = RestState::default();
+    let ws_state = WsState::default();
+    let period: i64 = 60;
+    let start_secs: i64 = 1_700_000_000;
+    let end_secs: i64 = start_secs + period * 5;
+
+    {
+        let mut pages = rest_state.candles_pages.lock().await;
+        pages.insert(
+            end_secs,
+            Value::Array(vec![
+                candle_json(start_secs + period * 3),
+                candle_json(start_secs + period * 4),
+            ]),
+        );
+        // Page 2 repeats only timestamps already seen on page 1; pagination must exit immediately.
+        pages.insert(
+            start_secs + period * 3 - 1,
+            Value::Array(vec![candle_json(start_secs + period * 3)]),
+        );
+    }
+
+    let rest_addr = start_rest_server(rest_state.clone()).await;
+    let ws_addr = start_ws_server(ws_state).await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
+    replace_data_event_sender(tx);
+
+    let client = connect_with_eth_currency(rest_addr, ws_addr).await;
+    let bar_type = BarType::from("ETH-PERP.DERIVE-1-MINUTE-LAST-EXTERNAL");
+
+    client
+        .request_bars(request_bars_window(
+            bar_type,
+            Some(datetime_from_secs(start_secs)),
+            Some(datetime_from_secs(end_secs)),
+            None,
+        ))
+        .unwrap();
+
+    let DataResponse::Bars(bars) = recv_response(&mut rx).await else {
+        panic!("expected bars response");
+    };
+
+    assert_eq!(bars.data.len(), 2);
+    assert_eq!(
+        rest_state.candles_calls().await.len(),
+        2,
+        "all-seen page must stop pagination without spinning to the safety cap"
+    );
 }
 
 #[rstest]

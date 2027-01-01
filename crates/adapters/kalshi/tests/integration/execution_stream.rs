@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -35,7 +35,7 @@ use nautilus_common::{
     live::runner::{replace_data_event_sender, replace_exec_event_sender, set_exec_event_sender},
     messages::{
         DataEvent, ExecutionEvent,
-        data::{SubscribeBookDeltas, SubscribeQuotes},
+        data::{SubscribeBookDeltas, SubscribeInstrumentClose, SubscribeQuotes},
         execution::{
             BatchCancelOrders, CancelAllOrders, CancelOrder, ExecutionReport, GenerateFillReports,
             GenerateOrderStatusReports, GeneratePositionStatusReports, ModifyOrder, QueryAccount,
@@ -89,7 +89,9 @@ use nautilus_model::{
         AccountState, OrderAccepted, OrderEventAny, OrderFilled, OrderPendingCancel,
         OrderPendingUpdate, OrderRejected, OrderSubmitted,
     },
-    identifiers::{AccountId, ClientOrderId, PositionId, StrategyId, TradeId, VenueOrderId},
+    identifiers::{
+        AccountId, ClientOrderId, InstrumentId, PositionId, StrategyId, TradeId, VenueOrderId,
+    },
     instruments::{BinaryOption, InstrumentAny},
     orders::{Order, OrderAny, builder::OrderTestBuilder},
     position::Position,
@@ -751,6 +753,7 @@ async fn position_report_uses_definition_published_while_rest_lookup_is_pending(
             None,
             None,
             None,
+            None,
         );
 
         let market = peer.market_gate.acquire().await.unwrap();
@@ -1038,6 +1041,7 @@ async fn external_resting_orders_reserve_both_sides_without_command_metadata(
             let mass = client.generate_mass_status(Some(60)).await.unwrap().unwrap();
             let reports = client.generate_order_status_reports(&GenerateOrderStatusReports::new(
                 UUID4::new(), UnixNanos::from(1), true, None, None, None, None, None,
+                None,
             )).await.unwrap();
             assert!(!mass.reports_complete());
             assert!(mass.order_reports().is_empty());
@@ -1369,6 +1373,7 @@ async fn late_fill_on_recovered_external_order(claimed: bool) {
                 UnixNanos::default(),
                 None,
                 None,
+                None,
             );
 
             harness
@@ -1536,6 +1541,7 @@ async fn query_account_accepts_authoritative_non_fill_cash_changes_and_rejects_w
             UnixNanos::from(432),
             None,
             None,
+            None,
         );
 
         let mut wrong = command.clone();
@@ -1601,9 +1607,9 @@ async fn venue_binding_prevents_a_stale_cached_order_from_overwriting_snapshot_h
         let (mut client, cache, mut output) = client(&peer);
         cache.borrow_mut().add_instrument(InstrumentAny::BinaryOption(instrument.clone())).unwrap();
         let mut order = OrderTestBuilder::new(OrderType::Limit).instrument_id(instrument.id).trader_id("TEST-001".into()).client_order_id(ClientOrderId::from("client-a")).side(OrderSide::Buy).quantity(if stale { Quantity::from("2.00") } else { Quantity::from("1.00") }).price(if stale { Price::from("0.600100") } else { Price::from("0.300000") }).build();
-        order.apply(OrderEventAny::Accepted(OrderAccepted::new(order.trader_id(), order.strategy_id(), instrument.id, order.client_order_id(), VenueOrderId::from("order-a"), client.account_id(), UUID4::new(), if stale { nautilus_core::datetime::try_datetime_to_unix_nanos("2026-10-16T09:09:09Z".parse().unwrap()).unwrap() } else { UnixNanos::from(2) }, UnixNanos::from(3), false))).unwrap();
+        order.apply(OrderEventAny::Accepted(OrderAccepted::new(order.trader_id(), order.strategy_id(), instrument.id, order.client_order_id(), VenueOrderId::from("order-a"), client.account_id(), UUID4::new(), if stale { nautilus_core::datetime::try_datetime_to_unix_nanos("2026-10-16T09:09:09Z".parse().unwrap()).unwrap() } else { UnixNanos::from(2) }, UnixNanos::from(3), false, None))).unwrap();
         if terminal {
-            order.apply(OrderEventAny::PendingCancel(OrderPendingCancel::new(order.trader_id(), order.strategy_id(), instrument.id, order.client_order_id(), order.account_id(), UUID4::new(), UnixNanos::from(order.ts_last().as_u64()+1), UnixNanos::from(4), false, order.venue_order_id()))).unwrap();
+            order.apply(OrderEventAny::PendingCancel(OrderPendingCancel::new(order.trader_id(), order.strategy_id(), instrument.id, order.client_order_id(), order.account_id(), UUID4::new(), UnixNanos::from(order.ts_last().as_u64()+1), UnixNanos::from(4), false, order.venue_order_id(), None))).unwrap();
         }
 
         cache.borrow_mut().add_order(order, None, Some(client.client_id()), false).unwrap();
@@ -1731,6 +1737,7 @@ async fn persisted_close_and_received_fill_evidence_fence_account_recovery(
                 UnixNanos::from(2),
                 UnixNanos::from(3),
                 false,
+                None,
             )))
             .unwrap();
         cache
@@ -2155,6 +2162,7 @@ async fn startup_recovers_resting_external_order_for_mass_status() {
             UnixNanos::default(),
             None,
             None,
+            None,
         );
 
         harness
@@ -2446,7 +2454,7 @@ async fn startup_claimed_resting_order_cancel_rejection_preserves_claimant() {
         let now = nautilus_core::time::get_atomic_clock_realtime().get_time_ns();
         let command_id = UUID4::new();
 
-        let mut pending = OrderPendingCancel::new(
+        let pending = OrderPendingCancel::new(
             cached.trader_id(),
             claimant,
             instrument.id,
@@ -2457,9 +2465,9 @@ async fn startup_claimed_resting_order_cancel_rejection_preserves_claimant() {
             now,
             false,
             cached.venue_order_id(),
+            Some(command_id),
         );
 
-        pending.causation_id = Some(command_id);
         AsyncRunner::handle_exec_event(ExecutionEvent::Order(OrderEventAny::PendingCancel(
             pending,
         )));
@@ -2474,6 +2482,7 @@ async fn startup_claimed_resting_order_cancel_rejection_preserves_claimant() {
             cached.venue_order_id(),
             command_id,
             UnixNanos::default(),
+            None,
             None,
             None,
         );
@@ -2618,6 +2627,7 @@ async fn claimed_resting_order_cancels_with_claimant(cancel_all: bool) {
                 UnixNanos::default(),
                 None,
                 None,
+                None,
             );
 
             harness
@@ -2639,6 +2649,7 @@ async fn claimed_resting_order_cancels_with_claimant(cancel_all: bool) {
                 cached.venue_order_id(),
                 UUID4::new(),
                 UnixNanos::default(),
+                None,
                 None,
                 None,
             );
@@ -3645,6 +3656,7 @@ fn bootstrap_ownership(
             UnixNanos::from(1),
             UnixNanos::from(1),
             false,
+            None,
         ));
         harness
             .cache()
@@ -3742,6 +3754,7 @@ fn bootstrap_strategy_position(
         false,
         Some(position_id),
         Some(Money::from_decimal_exact(Decimal::new(7, 6), Currency::USD()).unwrap()),
+        None,
         None,
     );
 
@@ -5341,6 +5354,7 @@ async fn native_unsent_rejection_is_not_recovered_by_mass_status() {
                 UUID4::new(),
                 submitted_at,
                 submitted_at,
+                None,
             )))
             .unwrap();
         order
@@ -5356,6 +5370,7 @@ async fn native_unsent_rejection_is_not_recovered_by_mass_status() {
                 rejected_at,
                 false,
                 false,
+                None,
             )))
             .unwrap();
         harness
@@ -7567,6 +7582,7 @@ async fn native_gtc_queued_denial_keeps_the_submission_claim(#[case] upfront: bo
             UnixNanos::default(),
             None,
             None,
+            None,
         );
 
         harness
@@ -8213,6 +8229,7 @@ async fn native_reduce_only_stops_when_recovery_session_changes_before_dispatch(
             UnixNanos::default(),
             None,
             None,
+            None,
         );
 
         harness
@@ -8469,6 +8486,89 @@ async fn native_hold_quota_discovery(peer: &Peer) -> tokio::sync::OwnedSemaphore
     let discovery = Arc::clone(&peer.limits_gate).acquire_owned().await.unwrap();
     peer.limits_read.notified().await;
     discovery
+}
+
+#[tokio::test]
+async fn startup_rejects_conflicting_execution_settlements_before_publication() {
+    tokio::time::timeout(Duration::from_secs(12), async {
+        let peer = Peer::new(None).await;
+        let data_peer = crate::data_peer::Peer::new().await;
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        replace_data_event_sender(sender.clone());
+        let (_execution, _cache, _output) = client(&peer);
+        let ids = ["MARKET-A", "MARKET-B", "MARKET-C"]
+            .map(|ticker| parse_instrument_id(ticker).unwrap());
+        let mut data = KalshiDataClient::new(
+            *KALSHI_CLIENT_ID,
+            data_peer.config.clone(),
+            ids.to_vec(),
+            sender.into(),
+        )
+        .unwrap();
+        let fixtures: Value =
+            serde_json::from_str(include_str!("../../test_data/instruments.json")).unwrap();
+        let mut market = fixtures["definitions"]["live"]["market"].clone();
+        market["status"] = "finalized".into();
+        market["settlement_value_dollars"] = "0.67".into();
+        market["settlement_ts"] = "2026-10-17T03:45:01Z".into();
+        *data_peer.market.lock().unwrap() = Some(market.clone());
+
+        let subscribe = |data: &mut KalshiDataClient, markets: &[InstrumentId]| {
+            for id in markets {
+                data.subscribe_instrument_close(SubscribeInstrumentClose::new(
+                    *id,
+                    Some(*KALSHI_CLIENT_ID),
+                    None,
+                    UUID4::new(),
+                    UnixNanos::from(1),
+                    None,
+                    None,
+                ))
+                .unwrap();
+            }
+        };
+
+        subscribe(&mut data, &ids[1..]);
+        data.connect().await.unwrap();
+        data.disconnect().await.unwrap();
+        data.reset().unwrap();
+
+        let assert_definitions = |events: &mut tokio::sync::mpsc::UnboundedReceiver<DataEvent>| {
+            for id in ids {
+                let DataEvent::Data(data @ Data::Instrument(_)) = events.try_recv().unwrap() else {
+                    panic!("expected instrument definition");
+                };
+
+                assert_eq!(data.instrument_id(), id);
+            }
+
+            assert!(events.try_recv().is_err());
+        };
+
+        assert_definitions(&mut events);
+
+        // Execution retains both seals, but only MARKET-C has a new close subscription.
+        subscribe(&mut data, &ids[2..]);
+        let mut conflict = market.clone();
+        conflict["settlement_value_dollars"] = "0.33".into();
+        *data_peer.market.lock().unwrap() = Some(conflict);
+        let error = data.connect().await.unwrap_err();
+
+        assert!(events.try_recv().is_err());
+        assert_eq!(
+            error.to_string(),
+            "failed to load Kalshi markets: MARKET-B.KALSHI (final close contradicts execution settlement), \
+             MARKET-C.KALSHI (final close contradicts execution settlement)"
+        );
+        assert!(data.is_disconnected());
+
+        *data_peer.market.lock().unwrap() = Some(market);
+        data.connect().await.unwrap();
+        assert_definitions(&mut events);
+        data.disconnect().await.unwrap();
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -9013,6 +9113,7 @@ fn native_modify(
         UnixNanos::default(),
         None,
         None,
+        None,
     );
 
     harness
@@ -9037,6 +9138,7 @@ fn native_cancel(harness: &ExecutionHarness, order: &OrderAny) -> UUID4 {
         order.venue_order_id(),
         command_id,
         UnixNanos::default(),
+        None,
         None,
         None,
     );
@@ -9313,6 +9415,7 @@ async fn native_changes_dispatch_during_query_recovery(
             cached.venue_order_id(),
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         );
@@ -10217,13 +10320,14 @@ async fn native_cancel_local_rejection_preserves_the_inflight_amendment(#[case] 
             UnixNanos::default(),
             None,
             None,
+            None,
         );
 
         *peer.changes.mode.lock().unwrap() = "success".into();
         let now = nautilus_core::time::get_atomic_clock_realtime().get_time_ns();
 
         if !stale {
-            let mut pending = OrderPendingUpdate::new(
+            let pending = OrderPendingUpdate::new(
                 cached.trader_id(),
                 cached.strategy_id(),
                 cached.instrument_id(),
@@ -10235,9 +10339,9 @@ async fn native_cancel_local_rejection_preserves_the_inflight_amendment(#[case] 
                 false,
                 cached.venue_order_id(),
                 None,
+                Some(command.command_id),
             );
 
-            pending.causation_id = Some(command.command_id);
             AsyncRunner::handle_exec_event(ExecutionEvent::Order(OrderEventAny::PendingUpdate(
                 pending,
             )));
@@ -10260,7 +10364,7 @@ async fn native_cancel_local_rejection_preserves_the_inflight_amendment(#[case] 
 
         let command_id = UUID4::new();
 
-        let mut pending = OrderPendingCancel::new(
+        let pending = OrderPendingCancel::new(
             cached.trader_id(),
             cached.strategy_id(),
             cached.instrument_id(),
@@ -10271,9 +10375,9 @@ async fn native_cancel_local_rejection_preserves_the_inflight_amendment(#[case] 
             now,
             false,
             cached.venue_order_id(),
+            Some(command_id),
         );
 
-        pending.causation_id = Some(command_id);
         AsyncRunner::handle_exec_event(ExecutionEvent::Order(OrderEventAny::PendingCancel(
             pending,
         )));
@@ -10291,6 +10395,7 @@ async fn native_cancel_local_rejection_preserves_the_inflight_amendment(#[case] 
             },
             command_id,
             UnixNanos::default(),
+            None,
             None,
             None,
         );
@@ -10592,6 +10697,7 @@ async fn native_change_completed_commands_do_not_replay(#[case] rejected: bool) 
             None,
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         );
@@ -11460,6 +11566,7 @@ fn native_list(harness: &ExecutionHarness, orders: &[OrderAny]) {
         UUID4::new(),
         UnixNanos::default(),
         None,
+        None,
     );
 
     for order in orders {
@@ -11494,6 +11601,7 @@ fn native_cancel_batch(harness: &ExecutionHarness, orders: &[OrderAny]) -> Batch
                 UnixNanos::default(),
                 None,
                 None,
+                None,
             )
         })
         .collect();
@@ -11506,6 +11614,7 @@ fn native_cancel_batch(harness: &ExecutionHarness, orders: &[OrderAny]) -> Batch
         cancels,
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     );
@@ -11522,7 +11631,7 @@ fn native_cancel_batch(harness: &ExecutionHarness, orders: &[OrderAny]) -> Batch
             continue;
         }
 
-        let mut pending = OrderPendingCancel::new(
+        let pending = OrderPendingCancel::new(
             cached.trader_id(),
             cached.strategy_id(),
             cached.instrument_id(),
@@ -11533,9 +11642,9 @@ fn native_cancel_batch(harness: &ExecutionHarness, orders: &[OrderAny]) -> Batch
             cached.ts_last(),
             false,
             cached.venue_order_id(),
+            Some(cmd.cancels[index].command_id),
         );
 
-        pending.causation_id = Some(cmd.cancels[index].command_id);
         AsyncRunner::handle_exec_event(ExecutionEvent::Order(OrderEventAny::PendingCancel(
             pending,
         )));
@@ -12310,6 +12419,7 @@ fn native_cancel_all(
         UnixNanos::default(),
         None,
         None,
+        None,
     );
 
     harness
@@ -12984,6 +13094,7 @@ fn native_scope_peers(harness: &ExecutionHarness, strategy: StrategyId) -> Vec<O
                 UnixNanos::from(1),
                 UnixNanos::from(1),
                 false,
+                None,
             )))
             .unwrap();
 
@@ -13049,6 +13160,7 @@ fn native_refresh(harness: &ExecutionHarness) {
         harness.account_id(),
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     );
@@ -14129,6 +14241,7 @@ async fn conformance_schedule_preserves_order_totals_reports_and_teardown() {
                 None,
                 None,
                 None,
+                None,
             ))
             .await
             .unwrap();
@@ -14146,6 +14259,7 @@ async fn conformance_schedule_preserves_order_totals_reports_and_teardown() {
                 None,
                 None,
                 None,
+                None,
             ))
             .await
             .unwrap();
@@ -14158,6 +14272,7 @@ async fn conformance_schedule_preserves_order_totals_reports_and_teardown() {
                 UUID4::new(),
                 UnixNanos::from(1),
                 Some(order.instrument_id()),
+                None,
                 None,
                 None,
                 None,

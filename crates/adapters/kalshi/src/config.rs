@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -32,7 +32,7 @@ use crate::{
         credential::validate_credentials,
         enums::{ApiUsageTier, KalshiEnvironment},
         parse::parse_ticker,
-        urls::{kalshi_http_base_url, kalshi_ws_url},
+        urls::{kalshi_http_base_url, kalshi_http_read_base_url, kalshi_ws_url},
     },
     http::query::AccountQuery,
 };
@@ -56,8 +56,10 @@ pub struct KalshiDataClientConfig {
     /// Target API and credential environment.
     #[builder(default)]
     pub environment: KalshiEnvironment,
-    /// Optional REST base URL override.
+    /// Optional trading REST base URL. Also used for GET requests unless a read URL is set.
     pub base_url_http: Option<SecretString>,
+    /// Optional REST base URL for GET requests, overriding the shared URL or environment default.
+    pub base_url_http_read: Option<SecretString>,
     /// Optional WebSocket URL override.
     pub base_url_ws: Option<SecretString>,
     /// Optional HTTP/HTTPS proxy URL.
@@ -119,13 +121,26 @@ impl KalshiDataClientConfig {
                 .is_some_and(|s| !s.expose_secret().trim().is_empty())
     }
 
-    /// Returns the REST base URL, with an explicit override taking precedence.
+    /// Returns the trading REST base URL, with an explicit override taking precedence.
     #[must_use]
     pub fn http_url(&self) -> &str {
         self.base_url_http.as_ref().map_or_else(
             || kalshi_http_base_url(self.environment),
             SecretString::expose_secret,
         )
+    }
+
+    /// Returns the GET base URL, preferring the read override, shared override,
+    /// then the environment default.
+    #[must_use]
+    pub fn http_read_url(&self) -> &str {
+        self.base_url_http_read
+            .as_ref()
+            .or(self.base_url_http.as_ref())
+            .map_or_else(
+                || kalshi_http_read_base_url(self.environment),
+                SecretString::expose_secret,
+            )
     }
 
     /// Returns the WebSocket URL, with an explicit override taking precedence.
@@ -150,7 +165,7 @@ impl KalshiDataClientConfig {
         validate_credentials(self.api_key_id.as_ref(), self.private_key.as_ref())?;
         validate_transport(
             self.environment,
-            self.http_url(),
+            (self.http_url(), self.http_read_url()),
             self.ws_url(),
             self.proxy_url.as_ref(),
             self.http_timeout_secs,
@@ -211,8 +226,10 @@ pub struct KalshiExecutionClientConfig {
     /// Target API and credential environment.
     #[builder(default)]
     pub environment: KalshiEnvironment,
-    /// Optional REST base URL override.
+    /// Optional trading REST base URL. Also used for GET requests unless a read URL is set.
     pub base_url_http: Option<SecretString>,
+    /// Optional REST base URL for GET requests, overriding the shared URL or environment default.
+    pub base_url_http_read: Option<SecretString>,
     /// Optional WebSocket URL override.
     pub base_url_ws: Option<SecretString>,
     /// Optional HTTP/HTTPS proxy URL.
@@ -276,13 +293,26 @@ impl KalshiExecutionClientConfig {
                 .is_some_and(|s| !s.expose_secret().trim().is_empty())
     }
 
-    /// Returns the REST base URL, with an explicit override taking precedence.
+    /// Returns the trading REST base URL, with an explicit override taking precedence.
     #[must_use]
     pub fn http_url(&self) -> &str {
         self.base_url_http.as_ref().map_or_else(
             || kalshi_http_base_url(self.environment),
             SecretString::expose_secret,
         )
+    }
+
+    /// Returns the GET base URL, preferring the read override, shared override,
+    /// then the environment default.
+    #[must_use]
+    pub fn http_read_url(&self) -> &str {
+        self.base_url_http_read
+            .as_ref()
+            .or(self.base_url_http.as_ref())
+            .map_or_else(
+                || kalshi_http_read_base_url(self.environment),
+                SecretString::expose_secret,
+            )
     }
 
     /// Returns the WebSocket URL, with an explicit override taking precedence.
@@ -325,7 +355,7 @@ impl KalshiExecutionClientConfig {
         validate_credentials(self.api_key_id.as_ref(), self.private_key.as_ref())?;
         validate_transport(
             self.environment,
-            self.http_url(),
+            (self.http_url(), self.http_read_url()),
             self.ws_url(),
             self.proxy_url.as_ref(),
             self.http_timeout_secs,
@@ -346,7 +376,7 @@ impl KalshiExecutionClientConfig {
 
 fn validate_transport(
     environment: KalshiEnvironment,
-    http_url: &str,
+    (http_url, http_read_url): (&str, &str),
     ws_url: &str,
     proxy_url: Option<&SecretString>,
     http_timeout_secs: u64,
@@ -361,6 +391,12 @@ fn validate_transport(
     }
 
     validate_endpoint("base_url_http", http_url, &["http", "https"], environment)?;
+    validate_endpoint(
+        "base_url_http_read",
+        http_read_url,
+        &["http", "https"],
+        environment,
+    )?;
     validate_endpoint("base_url_ws", ws_url, &["ws", "wss"], environment)?;
 
     if let Some(proxy) = proxy_url {
@@ -424,12 +460,14 @@ fn validate_endpoint(
     let host = url.host_str().unwrap_or_default();
 
     let venue_environment = match host.strip_suffix('.').unwrap_or(host) {
-        "external-api.kalshi.com" | "external-api-ws.kalshi.com" | "api.elections.kalshi.com" => {
-            Some(KalshiEnvironment::Production)
-        }
-        "external-api.demo.kalshi.co" | "external-api-ws.demo.kalshi.co" | "demo-api.kalshi.co" => {
-            Some(KalshiEnvironment::Demo)
-        }
+        "external-api.kalshi.com"
+        | "external-api-read.kalshi.com"
+        | "external-api-ws.kalshi.com"
+        | "api.elections.kalshi.com" => Some(KalshiEnvironment::Production),
+        "external-api.demo.kalshi.co"
+        | "external-api-read.demo.kalshi.co"
+        | "external-api-ws.demo.kalshi.co"
+        | "demo-api.kalshi.co" => Some(KalshiEnvironment::Demo),
         _ => None,
     };
 
@@ -541,6 +579,7 @@ mod tests {
                 private_key: None,
                 environment: KalshiEnvironment::Production,
                 base_url_http: None,
+                base_url_http_read: None,
                 base_url_ws: None,
                 proxy_url: None,
                 http_timeout_secs: 60,
@@ -559,6 +598,7 @@ mod tests {
                 private_key: None,
                 environment: KalshiEnvironment::Production,
                 base_url_http: None,
+                base_url_http_read: None,
                 base_url_ws: None,
                 proxy_url: None,
                 http_timeout_secs: 60,
@@ -684,22 +724,29 @@ mod tests {
         assert_eq!(data.ws_url(), "ws://localhost:14002/custom-ws");
         assert_eq!(execution.http_url(), "http://localhost:14001/custom-api");
         assert_eq!(execution.ws_url(), "ws://localhost:14002/custom-ws");
+        assert!(data.base_url_http_read.is_none());
+        assert!(execution.base_url_http_read.is_none());
+        assert_eq!(data.http_read_url(), data.http_url());
+        assert_eq!(execution.http_read_url(), execution.http_url());
     }
 
     #[rstest]
     #[case(
         KalshiEnvironment::Production,
         "https://external-api.kalshi.com/trade-api/v2",
+        "https://external-api-read.kalshi.com/trade-api/v2",
         "wss://external-api-ws.kalshi.com/trade-api/ws/v2"
     )]
     #[case(
         KalshiEnvironment::Demo,
         "https://external-api.demo.kalshi.co/trade-api/v2",
+        "https://external-api-read.demo.kalshi.co/trade-api/v2",
         "wss://external-api-ws.demo.kalshi.co/trade-api/ws/v2"
     )]
     fn test_environment_endpoints(
         #[case] environment: KalshiEnvironment,
         #[case] http_url: &str,
+        #[case] http_read_url: &str,
         #[case] ws_url: &str,
     ) {
         let data = KalshiDataClientConfig {
@@ -713,9 +760,53 @@ mod tests {
         };
 
         assert_eq!(data.http_url(), http_url);
+        assert_eq!(data.http_read_url(), http_read_url);
         assert_eq!(data.ws_url(), ws_url);
         assert_eq!(execution.http_url(), http_url);
+        assert_eq!(execution.http_read_url(), http_read_url);
         assert_eq!(execution.ws_url(), ws_url);
+    }
+
+    #[rstest]
+    #[case(None, "https://external-api.demo.kalshi.co/trade-api/v2")]
+    #[case(Some("http://localhost:14001/write"), "http://localhost:14001/write")]
+    fn test_read_override_precedence_and_round_trip(
+        #[case] write_override: Option<&str>,
+        #[case] write_url: &str,
+    ) {
+        let mut input = serde_json::json!({
+            "environment": "demo",
+            "base_url_http_read": "http://localhost:14002/read",
+        });
+
+        if let Some(write_override) = write_override {
+            input["base_url_http"] = write_override.into();
+        }
+
+        let data: KalshiDataClientConfig = serde_json::from_value(input.clone()).unwrap();
+        let execution: KalshiExecutionClientConfig = serde_json::from_value(input).unwrap();
+        assert_eq!(data.validate(), Ok(()));
+        assert_eq!(execution.validate(), Ok(()));
+        assert_eq!(data.http_url(), write_url);
+        assert_eq!(execution.http_url(), write_url);
+        assert_eq!(data.http_read_url(), "http://localhost:14002/read");
+        assert_eq!(execution.http_read_url(), "http://localhost:14002/read");
+
+        let encoded_data = serde_json::to_value(&data).unwrap();
+        let encoded_execution = serde_json::to_value(&execution).unwrap();
+        assert_eq!(encoded_data["base_url_http_read"], data.http_read_url());
+        assert_eq!(
+            encoded_execution["base_url_http_read"],
+            execution.http_read_url()
+        );
+        assert_eq!(
+            serde_json::from_value::<KalshiDataClientConfig>(encoded_data).unwrap(),
+            data,
+        );
+        assert_eq!(
+            serde_json::from_value::<KalshiExecutionClientConfig>(encoded_execution).unwrap(),
+            execution,
+        );
     }
 
     #[rstest]
@@ -741,6 +832,31 @@ mod tests {
     )]
     #[case("api_key_id = 'key'\nprivate_key = ' '", "private_key")]
     #[case("base_url_http = 'invalid-secret-url'", "base_url_http")]
+    #[case("base_url_http_read = 'invalid-secret-url'", "base_url_http_read")]
+    #[case(
+        "base_url_http = 'invalid-secret-url'\nbase_url_http_read = 'invalid-secret-url'",
+        "base_url_http"
+    )]
+    #[case(
+        "base_url_http_read = 'https://external-api-read.demo.kalshi.co/trade-api/v2'",
+        "base_url_http_read"
+    )]
+    #[case(
+        "environment = 'demo'\nbase_url_http_read = 'https://external-api-read.kalshi.com./path'",
+        "base_url_http_read"
+    )]
+    #[case(
+        "base_url_http_read = 'http://user:secret@localhost/path'",
+        "base_url_http_read"
+    )]
+    #[case(
+        "base_url_http_read = 'http://localhost/path?token=secret'",
+        "base_url_http_read"
+    )]
+    #[case(
+        "base_url_http_read = 'http://localhost/path#secret'",
+        "base_url_http_read"
+    )]
     #[case("base_url_http = 'wss://localhost/path'", "base_url_http")]
     #[case("base_url_ws = 'https://localhost/path'", "base_url_ws")]
     #[case(
@@ -803,9 +919,11 @@ mod tests {
 
     #[rstest]
     #[case(KalshiEnvironment::Production, "external-api.kalshi.com")]
+    #[case(KalshiEnvironment::Production, "external-api-read.kalshi.com")]
     #[case(KalshiEnvironment::Production, "external-api-ws.kalshi.com")]
     #[case(KalshiEnvironment::Production, "api.elections.kalshi.com")]
     #[case(KalshiEnvironment::Demo, "external-api.demo.kalshi.co")]
+    #[case(KalshiEnvironment::Demo, "external-api-read.demo.kalshi.co")]
     #[case(KalshiEnvironment::Demo, "external-api-ws.demo.kalshi.co")]
     #[case(KalshiEnvironment::Demo, "demo-api.kalshi.co")]
     fn test_venue_endpoints_require_encryption(
@@ -815,6 +933,7 @@ mod tests {
         for suffix in ["", "."] {
             for (field, scheme, secure_scheme) in [
                 ("base_url_http", "http", "https"),
+                ("base_url_http_read", "http", "https"),
                 ("base_url_ws", "ws", "wss"),
             ] {
                 let input = format!(
@@ -918,6 +1037,7 @@ mod tests {
             api_key_id: Some("distinct-key".into()),
             private_key: Some("distinct-private".into()),
             base_url_http: Some("http://secret-host/path".into()),
+            base_url_http_read: Some("http://secret-read/path".into()),
             base_url_ws: Some("ws://secret-ws/path".into()),
             proxy_url: Some("http://user:distinct-proxy@localhost".into()),
             ..Default::default()
@@ -928,18 +1048,20 @@ mod tests {
             api_key_id: data.api_key_id.clone(),
             private_key: data.private_key.clone(),
             base_url_http: data.base_url_http.clone(),
+            base_url_http_read: data.base_url_http_read.clone(),
             base_url_ws: data.base_url_ws.clone(),
             proxy_url: data.proxy_url.clone(),
             ..Default::default()
         };
 
         for formatted in [format!("{data:?}"), format!("{execution:?}")] {
-            assert_eq!(formatted.matches("<redacted>").count(), 5);
+            assert_eq!(formatted.matches("<redacted>").count(), 6);
 
             for secret in [
                 "distinct-key",
                 "distinct-private",
                 "secret-host",
+                "secret-read",
                 "secret-ws",
                 "distinct-proxy",
             ] {

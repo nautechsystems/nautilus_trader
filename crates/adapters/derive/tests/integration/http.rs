@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -50,10 +50,10 @@ use nautilus_derive::{
         DeriveCredentials, DeriveHttpClient, DeriveHttpError,
         models::DeriveTickerSnapshot,
         query::{
-            DeriveCancelByLabelParams, DeriveGetOpenOrdersParams, DeriveGetOrderHistoryParams,
-            DeriveGetOrderParams, DeriveGetPositionsParams, DeriveGetSubaccountParams,
-            DeriveGetTradeHistoryParams, DeriveGetTriggerOrdersParams, DeriveOrderParams,
-            DeriveSignedEnvelope,
+            DeriveCancelByLabelParams, DeriveCancelParams, DeriveGetOpenOrdersParams,
+            DeriveGetOrderHistoryParams, DeriveGetOrderParams, DeriveGetPositionsParams,
+            DeriveGetSubaccountParams, DeriveGetTradeHistoryParams, DeriveGetTriggerOrdersParams,
+            DeriveOrderParams, DeriveReplaceParams, DeriveSignedEnvelope,
         },
     },
 };
@@ -254,6 +254,9 @@ async fn start_mock_server(state: TestServerState) -> SocketAddr {
         .route("/private/get_positions", post(handle_order))
         .route("/private/order", post(handle_order))
         .route("/v3/private/order", post(handle_order))
+        .route("/private/cancel", post(handle_order))
+        .route("/private/replace", post(handle_order))
+        .route("/private/custom_write", post(handle_order))
         .route("/private/cancel_by_label", post(handle_cancel_by_label))
         .route("/health", axum::routing::get(handle_health))
         .with_state(state);
@@ -1120,5 +1123,156 @@ async fn test_read_per_attempt_timeout_uses_remaining_retry_budget() {
     for request in requests {
         assert_eq!(request.path, "/public/get_instrument");
         assert_eq!(request.body, json!({"instrument_name": "ETH-PERP"}));
+    }
+}
+
+fn sample_order_params() -> DeriveOrderParams {
+    DeriveOrderParams {
+        envelope: DeriveSignedEnvelope {
+            subaccount_id: 42,
+            nonce: 123,
+            signer: "0xsigner".to_string(),
+            signature_expiry_sec: 1_700_001_000,
+            signature: "0x00".into(),
+        },
+        instrument_name: "ETH-PERP".into(),
+        direction: DeriveOrderSide::Buy,
+        order_type: DeriveOrderType::Limit,
+        time_in_force: DeriveTimeInForce::Gtc,
+        limit_price: dec!(3500),
+        amount: dec!(1),
+        max_fee: dec!(1),
+        label: "client-1".to_string(),
+        referral_code: "nautilus".to_string(),
+        reduce_only: None,
+        mmp: None,
+        trigger_price: None,
+        trigger_price_type: None,
+        trigger_type: None,
+    }
+}
+
+#[rstest]
+#[case::submit_http_503("submit", false)]
+#[case::submit_jsonrpc_9002("submit", true)]
+#[case::cancel_http_503("cancel", false)]
+#[case::cancel_jsonrpc_9002("cancel", true)]
+#[case::replace_http_503("replace", false)]
+#[case::replace_jsonrpc_9002("replace", true)]
+#[case::private_once_jsonrpc_9002("private_once", true)]
+#[tokio::test]
+async fn test_private_write_does_not_retry_on_retryable_errors(
+    #[case] op: &str,
+    #[case] jsonrpc: bool,
+) {
+    let state = TestServerState::with_success_response();
+    if jsonrpc {
+        *state.response_body.lock().await = json!({
+            "error": {"code": 9002, "message": "Backend unavailable", "data": null},
+        });
+    } else {
+        *state.response_status.lock().await = StatusCode::SERVICE_UNAVAILABLE;
+        *state.response_body.lock().await = json!({"message": "Unavailable"});
+    }
+
+    let addr = start_mock_server(state.clone()).await;
+    let mut config = http_retry_config(3, 1, 1);
+    config.jitter_ms = 0;
+    let client = DeriveHttpClient::with_credentials(
+        base_url(addr),
+        test_credentials(),
+        Some(5),
+        None,
+        Some(config),
+    )
+    .unwrap();
+
+    let expected_path = match op {
+        "submit" => {
+            let _ = client
+                .submit_order(&sample_order_params())
+                .await
+                .unwrap_err();
+            "/private/order"
+        }
+        "cancel" => {
+            let params = DeriveCancelParams::new(42, "ETH-PERP", "ord-1");
+            let _ = client.cancel_order(&params).await.unwrap_err();
+            "/private/cancel"
+        }
+        "replace" => {
+            let params = DeriveReplaceParams {
+                order: sample_order_params(),
+                order_id_to_cancel: "ord-0".to_string(),
+                expected_filled_amount: None,
+            };
+
+            let _ = client.replace_order(&params).await.unwrap_err();
+            "/private/replace"
+        }
+        "private_once" => {
+            let _: DeriveHttpError = client
+                .send_private_once::<_, Value>("/private/custom_write", &json!({"a": 1}))
+                .await
+                .unwrap_err();
+            "/private/custom_write"
+        }
+        other => panic!("unexpected op {other}"),
+    };
+
+    let requests = state.captured_all().await;
+    assert_eq!(
+        requests.len(),
+        1,
+        "private write {op} must execute at most once even on retryable errors"
+    );
+    assert_eq!(requests[0].path, expected_path);
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_private_read_retries_on_retryable_jsonrpc_error() {
+    let state = TestServerState::with_success_response();
+    *state.response_body.lock().await = json!({
+        "error": {"code": 9002, "message": "Backend unavailable", "data": null},
+    });
+    let addr = start_mock_server(state.clone()).await;
+    let mut config = http_retry_config(2, 1, 1);
+    config.jitter_ms = 0;
+    let client = DeriveHttpClient::with_credentials(
+        base_url(addr),
+        test_credentials(),
+        Some(5),
+        None,
+        Some(config),
+    )
+    .unwrap();
+
+    let params = DeriveGetOpenOrdersParams::new(42);
+    let _ = client.get_open_orders(&params).await.unwrap_err();
+    let requests = state.captured_all().await;
+    assert_eq!(
+        requests.len(),
+        3,
+        "private read must retry up to max_retries"
+    );
+
+    for request in &requests {
+        assert_eq!(request.path, "/private/get_open_orders");
+        assert!(
+            request
+                .headers
+                .contains_key(&HEADER_DERIVE_WALLET.to_ascii_lowercase())
+        );
+        assert!(
+            request
+                .headers
+                .contains_key(&HEADER_DERIVE_TIMESTAMP.to_ascii_lowercase())
+        );
+        assert!(
+            request
+                .headers
+                .contains_key(&HEADER_DERIVE_SIGNATURE.to_ascii_lowercase())
+        );
     }
 }

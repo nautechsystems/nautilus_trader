@@ -1,0 +1,46 @@
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "result": {
+    "state": "open",
+    "price_index": "btc_usd",
+    "kind": "option",
+    "instrument_name": "BTC-29JAN27-48000-C",
+    "is_active": true,
+    "maker_commission": 0.0003,
+    "taker_commission": 0.0003,
+    "instrument_type": "reversed",
+    "expiration_timestamp": 1801209600000,
+    "product_group": "BTC",
+    "underlying_type": "crypto",
+    "instrument_id": 671137,
+    "creation_timestamp": 1794704640000,
+    "contract_size": 1.0,
+    "strike": 4.8e4,
+    "tick_size": 0.0001,
+    "counter_currency": "USD",
+    "lot_size": 1,
+    "option_type": "call",
+    "min_trade_amount": 0.1,
+    "block_trade_commission": 0.0003,
+    "block_trade_min_trade_amount": 25,
+    "block_trade_tick_size": 0.0001,
+    "settlement_currency": "BTC",
+    "settlement_period": "month",
+    "base_currency": "BTC",
+    "index_id": 1000033,
+    "quote_currency": "BTC",
+    "tick_size_steps": [
+      {
+        "tick_size": 0.0005,
+        "above_price": 0.005
+      }
+    ],
+    "base_currency_uuid": "5b71fc48-3dd3-540c-809b-f8c94d0e68b5",
+    "quote_currency_uuid": "5b71fc48-3dd3-540c-809b-f8c94d0e68b5"
+  },
+  "usIn": 1798572284842481,
+  "usOut": 1798572284842717,
+  "usDiff": 236,
+  "testnet": true
+}

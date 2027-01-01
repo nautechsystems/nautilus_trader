@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -31,6 +31,7 @@ use nautilus_finfeed::{
     http::{client::FinFeedHttpConfig, parse::parse_instrument},
     instruments::FinFeedInstrumentSelection,
     loaders::FinFeedDataLoader,
+    websocket::client::FinFeedWsConfig,
 };
 use nautilus_model::{
     data::{Bar, BarType, Data, QuoteTick, TradeTick},
@@ -48,7 +49,8 @@ use tokio::io::AsyncWriteExt;
 
 use super::{
     dst::{assert_request, start_peer},
-    polling::{connected_selection, event, timed_peer},
+    polling::{connected_selection, connected_selection_ws, event, timed_peer},
+    websocket::WsPeerServer,
 };
 
 const MARKET: &str = include_str!("../../test_data/polymarket-market.json");
@@ -696,57 +698,89 @@ async fn quote_history_preserves_every_tick() {
 async fn mixed_activity_preserves_every_tick() {
     let market_id = ACTIVITY_MARKET_ID;
     let id = nautilus_finfeed::common::symbol::to_instrument_id("POLYMARKET", market_id).unwrap();
-    let (peer, http) = start_peer(vec![
-        (200, "", EXCHANGES),
-        (200, "", ACTIVITY_MARKET),
-        (200, "", include_str!("../../test_data/activity-mixed.json")),
-    ])
-    .await;
+    let (peer, http) = start_peer(vec![(200, "", EXCHANGES), (200, "", ACTIVITY_MARKET)]).await;
+    let mut ws_peer = WsPeerServer::start().await;
+
+    let ws = FinFeedWsConfig {
+        polymarket_url: ws_peer.url.clone().into(),
+        ..Default::default()
+    };
+
     let (mut client, mut receiver) =
-        connected_selection(http.clone(), vec![market_id.into()], 60_000).await;
+        connected_selection_ws(http.clone(), ws, vec![market_id.into()], 60_000).await;
 
-    let target = format!("/v1/activity/POLYMARKET/{market_id}/latest?limit=100");
+    client
+        .subscribe_quotes(SubscribeQuotes::new(
+            id,
+            Some(client.client_id()),
+            None,
+            UUID4::new(),
+            UnixNanos::from(11),
+            None,
+            None,
+        ))
+        .unwrap();
+    client
+        .subscribe_trades(SubscribeTrades::new(
+            id,
+            Some(client.client_id()),
+            None,
+            UUID4::new(),
+            UnixNanos::from(13),
+            None,
+            None,
+        ))
+        .unwrap();
 
-    let cancelled = peer
-        .cancel_request(
-            &mut client,
-            &target,
-            |client| {
-                client
-                    .subscribe_quotes(SubscribeQuotes::new(
-                        id,
-                        Some(client.client_id()),
-                        None,
-                        UUID4::new(),
-                        UnixNanos::from(11),
-                        None,
-                        None,
-                    ))
-                    .unwrap();
-            },
-            |client| {
-                client
-                    .subscribe_trades(SubscribeTrades::new(
-                        id,
-                        Some(client.client_id()),
-                        None,
-                        UUID4::new(),
-                        UnixNanos::from(13),
-                        None,
-                        None,
-                    ))
-                    .unwrap();
-            },
-        )
+    let mut conn = ws_peer.accept().await;
+    let mut hello = conn.recv_hello().await;
+    if hello["subscribe_data_type"].as_array().unwrap().len() == 1 {
+        conn.ack_hello(&hello).await;
+        hello = conn.recv_hello().await;
+    }
+
+    conn.ack_hello(&hello).await;
+
+    let mixed: serde_json::Value =
+        serde_json::from_str(include_str!("../../test_data/activity-mixed.json")).unwrap();
+
+    for quote in mixed["quotes"].as_array().unwrap().iter().rev() {
+        conn.send_json(&json!({
+            "type": "quote",
+            "exchange_id": "POLYMARKET",
+            "market_id": market_id,
+            "bid": quote["bid"],
+            "ask": quote["ask"],
+            "bid_size": quote["bid_volume"],
+            "ask_size": quote["ask_volume"],
+            "timestamp": quote["entry_time"],
+            "time_received": quote["recv_time"],
+        }))
         .await;
+    }
 
-    assert_request(&cancelled, &target, &http);
+    for trade in mixed["trades"].as_array().unwrap().iter().rev() {
+        conn.send_json(&json!({
+            "type": "trade",
+            "exchange_id": "POLYMARKET",
+            "market_id": market_id,
+            "id": trade["id"],
+            "price": trade["price"],
+            "quantity": trade["quantity"],
+            "side": trade["side"],
+            "timestamp": trade["timestamp"],
+        }))
+        .await;
+    }
+
     let mut actual = Vec::new();
     for _ in 0..18 {
         actual.push(event(&mut receiver).await);
     }
 
     client.disconnect().await.unwrap();
+    conn.wait_closed().await;
+    assert_eq!(peer.await.unwrap().len(), 2);
 
     let mut expected: Vec<_> = [
         (
@@ -892,11 +926,28 @@ async fn mixed_activity_preserves_every_tick() {
         ));
     }
 
+    assert_eq!(actual.len(), expected.len());
+    let mut prev_init = UnixNanos::default();
+
+    for (got, want) in actual.iter().zip(expected.iter_mut()) {
+        let ts_init = match got {
+            Data::Quote(quote) => quote.ts_init,
+            Data::Trade(trade) => trade.ts_init,
+            _ => unreachable!(),
+        };
+
+        assert!(ts_init >= prev_init && ts_init > UnixNanos::default());
+        prev_init = ts_init;
+
+        match want {
+            Data::Quote(quote) => quote.ts_init = ts_init,
+            Data::Trade(trade) => trade.ts_init = ts_init,
+            _ => unreachable!(),
+        }
+    }
+
     assert_eq!(actual, expected);
     assert!(receiver.try_recv().is_err());
-    let requests = peer.await.unwrap();
-    assert_eq!(requests.len(), 3);
-    assert_request(&requests[2], &target, &http);
 }
 
 #[cfg_attr(all(feature = "simulation", madsim), madsim::test)]

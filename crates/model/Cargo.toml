@@ -153,3 +153,35 @@ harness = false
 name = "position_replay_criterion"
 path = "benches/position_replay_criterion.rs"
 harness = false
+
+[[bench]]
+name = "order_lifecycle_criterion"
+path = "benches/order_lifecycle_criterion.rs"
+harness = false
+
+[[bench]]
+name = "book_queries_criterion"
+path = "benches/book_queries_criterion.rs"
+harness = false
+
+[[bench]]
+name = "bar_criterion"
+path = "benches/bar_criterion.rs"
+harness = false
+
+[[bench]]
+name = "account_criterion"
+path = "benches/account_criterion.rs"
+harness = false
+
+[[bench]]
+name = "pool_profiler_criterion"
+path = "benches/pool_profiler_criterion.rs"
+harness = false
+required-features = ["defi"]
+
+[[bench]]
+name = "python_conversion_criterion"
+path = "benches/python_conversion_criterion.rs"
+harness = false
+required-features = ["python"]

@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -145,20 +145,17 @@ async fn day_long_polling_exhausts_shared_allowance_and_reconnects_deliberately(
     let market_id = "TEST-OUTCOME_NO";
     let exchanges = include_str!("../../test_data/exchanges.json");
     let market = include_str!("../../test_data/polymarket-market.json");
-    let activity = include_str!("../../test_data/poll-activity.json");
+    let book = include_str!("../../test_data/poll-book.json");
+    let book_next = include_str!("../../test_data/poll-book-replacement.json");
     let mut replies = vec![
         (200, exchanges, Duration::ZERO),
         (200, market, Duration::ZERO),
     ];
-    replies.extend(vec![(200, activity, Duration::ZERO); allowance - 2]);
+    replies.extend(vec![(200, book, Duration::ZERO); allowance - 2]);
     replies.extend([
         (200, exchanges, Duration::ZERO),
         (200, market, Duration::ZERO),
-        (
-            200,
-            include_str!("../../test_data/poll-older.json"),
-            Duration::ZERO,
-        ),
+        (200, book_next, Duration::ZERO),
     ]);
     let (peer, mut http, mut observed) = super::polling::timed_peer(replies).await;
     http.attempt_budget = allowance as u64;
@@ -169,7 +166,21 @@ async fn day_long_polling_exhausts_shared_allowance_and_reconnects_deliberately(
     let (mut client, mut receiver) =
         connected_selection(http, vec![market_id.into()], 600_000).await;
     let started = time::Instant::now();
-    super::polling::subscribe(&mut client, true, true);
+    let id = to_instrument_id("POLYMARKET", market_id).unwrap();
+    client
+        .subscribe_book_deltas(SubscribeBookDeltas::new(
+            id,
+            BookType::L2_MBP,
+            Some(client.client_id()),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            false,
+            None,
+            None,
+        ))
+        .unwrap();
 
     for index in 0..allowance {
         let (actual_index, _) = time::timeout(Duration::from_secs(620), observed.recv())
@@ -184,14 +195,13 @@ async fn day_long_polling_exhausts_shared_allowance_and_reconnects_deliberately(
     assert!(observed.try_recv().is_err());
     assert!(client.is_connected());
     client.connect().await.unwrap();
-    super::polling::subscribe(&mut client, true, true);
     time::sleep(Duration::from_secs(620)).await;
     assert!(observed.try_recv().is_err());
 
-    for _ in 0..4 {
-        super::polling::event(&mut receiver).await;
-    }
-
+    assert!(matches!(
+        receiver.try_recv().unwrap(),
+        DataEvent::Data(Data::BookDeltas(_))
+    ));
     assert!(receiver.try_recv().is_err());
     client.disconnect().await.unwrap();
     client.connect().await.unwrap();
@@ -200,10 +210,7 @@ async fn day_long_polling_exhausts_shared_allowance_and_reconnects_deliberately(
         panic!("expected reconnect definition")
     };
 
-    assert_eq!(
-        instrument.id(),
-        to_instrument_id("POLYMARKET", market_id).unwrap()
-    );
+    assert_eq!(instrument.id(), id);
 
     for index in allowance..allowance + 3 {
         let (actual_index, _) = time::timeout(Duration::from_secs(40), observed.recv())
@@ -213,17 +220,16 @@ async fn day_long_polling_exhausts_shared_allowance_and_reconnects_deliberately(
         assert_eq!(actual_index, index);
     }
 
-    let events = vec![
-        super::polling::event(&mut receiver).await,
-        super::polling::event(&mut receiver).await,
-    ];
-    assert_eq!(
-        events,
-        vec![
-            super::polling::quote("0.2", "0.3", "5.000005", "6.000006", 0, 1),
-            super::polling::trade("trade-2", "0.21", "3.000003", 1)
-        ]
-    );
+    let DataEvent::Data(Data::BookDeltas(deltas)) =
+        time::timeout(Duration::from_secs(5), receiver.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    else {
+        panic!("expected resumed book deltas")
+    };
+
+    assert_eq!(deltas.instrument_id, id);
     client.disconnect().await.unwrap();
     let requests = peer.await.unwrap();
     assert_eq!(requests.len(), allowance + 3);
@@ -245,7 +251,7 @@ async fn day_long_polling_exhausts_shared_allowance_and_reconnects_deliberately(
     {
         assert_eq!(
             request.lines().next().unwrap(),
-            format!("GET /v1/activity/POLYMARKET/{market_id}/latest?limit=100 HTTP/1.1")
+            format!("GET /v1/orderbook/POLYMARKET/{market_id}/current HTTP/1.1")
         );
     }
 }
@@ -349,7 +355,7 @@ async fn polling_workload_shares_feeds_and_bounds_fanout(#[case] markets: usize)
     });
 
     let (listener, address) = bind_peer().await;
-    let attempts = 1 + 8 * markets;
+    let attempts = 1 + 6 * markets;
     let (observed, mut requests) = tokio::sync::mpsc::unbounded_channel();
 
     let peer = HttpPeer::spawn(move |mut cancellations| async move {
@@ -381,8 +387,8 @@ async fn polling_workload_shares_feeds_and_bounds_fanout(#[case] markets: usize)
     let http = FinFeedHttpConfig {
         base_url: format!("http://{address}/v1/").into(),
         min_request_interval_ms: 1,
-        // Each market cancels its first activity and book request during setup
-        attempt_budget: (attempts + 2 * markets) as u64,
+        // Each market cancels its first book request during setup
+        attempt_budget: (attempts + markets) as u64,
         ..Default::default()
     };
 
@@ -433,7 +439,6 @@ async fn polling_workload_shares_feeds_and_bounds_fanout(#[case] markets: usize)
         assert_eq!(counts[&format!("/v1/markets/POLYMARKET/{market}")].len(), 1);
 
         for target in [
-            format!("/v1/activity/POLYMARKET/{market}/latest?limit=100"),
             format!("/v1/orderbook/POLYMARKET/{market}/current"),
             format!("/v1/ohlcv/POLYMARKET/{market}/latest?period_id=1MIN&limit=101"),
         ] {
@@ -443,7 +448,7 @@ async fn polling_workload_shares_feeds_and_bounds_fanout(#[case] markets: usize)
         }
     }
 
-    let setup_calls = 2 * markets;
+    let setup_calls = markets;
     let managed_calls = actual + setup_calls;
     println!(
         "markets={markets}, managed_calls={managed_calls}, canceled_setup_calls={setup_calls}, elapsed={elapsed:?}, shared_spacing_ms=1, endpoint_interval_ms=5000"
@@ -453,46 +458,6 @@ async fn polling_workload_shares_feeds_and_bounds_fanout(#[case] markets: usize)
 async fn subscribe(client: &mut FinFeedDataClient, id: InstrumentId, peer: &HttpPeer) {
     let client_id = Some(client.client_id());
     let (_, market) = from_instrument_id(id).unwrap();
-
-    let target = format!("/v1/activity/POLYMARKET/{market}/latest?limit=100");
-
-    let request = peer
-        .cancel_request(
-            client,
-            &target,
-            |client| {
-                client
-                    .subscribe_quotes(SubscribeQuotes::new(
-                        id,
-                        client_id,
-                        None,
-                        UUID4::new(),
-                        UnixNanos::default(),
-                        None,
-                        None,
-                    ))
-                    .unwrap();
-            },
-            |client| {
-                client
-                    .subscribe_trades(SubscribeTrades::new(
-                        id,
-                        client_id,
-                        None,
-                        UUID4::new(),
-                        UnixNanos::default(),
-                        None,
-                        None,
-                    ))
-                    .unwrap();
-            },
-        )
-        .await;
-
-    assert_eq!(
-        request.lines().next().unwrap(),
-        format!("GET {target} HTTP/1.1")
-    );
 
     let target = format!("/v1/orderbook/POLYMARKET/{market}/current");
 

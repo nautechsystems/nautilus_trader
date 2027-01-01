@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -90,6 +90,10 @@ impl InstrumentUpdateState {
             current.ts_event > ts_event
                 || (current.tick_size.is_none() && current.ts_event == ts_event)
         })
+    }
+
+    pub(super) fn contains_live_tick(&self, token_id: &Ustr) -> bool {
+        self.live_ticks.contains_key(token_id)
     }
 
     pub(super) fn record_live_tick(
@@ -1588,12 +1592,6 @@ mod tests {
         },
         websocket::pool::PolymarketMarketConnectionPool,
     };
-
-    impl InstrumentUpdateState {
-        pub(in crate::data) fn contains_live_tick(&self, token_id: &Ustr) -> bool {
-            self.live_ticks.contains_key(token_id)
-        }
-    }
 
     fn make_client(config: PolymarketDataClientConfig) -> PolymarketDataClient {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();

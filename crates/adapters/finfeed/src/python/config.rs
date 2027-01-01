@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -21,7 +21,7 @@ use pyo3::prelude::*;
 
 use crate::{
     config::FinFeedDataClientConfig, http::client::FinFeedHttpConfig,
-    instruments::FinFeedInstrumentSelection,
+    instruments::FinFeedInstrumentSelection, websocket::client::FinFeedWsConfig,
 };
 
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
@@ -55,7 +55,7 @@ impl FinFeedInstrumentSelection {
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pymethods]
 impl FinFeedDataClientConfig {
-    /// Explicit startup selections and bounded REST, bootstrap, and polling controls.
+    /// Explicit startup selections and bounded REST, WebSocket, bootstrap, and polling controls.
     ///
     /// # Bootstrap
     ///
@@ -64,13 +64,15 @@ impl FinFeedDataClientConfig {
     ///
     /// # Python Configuration
     ///
-    /// Python exposes nested Rust HTTP controls as flat constructor keywords:
+    /// Python exposes nested Rust HTTP and WebSocket controls as flat constructor keywords:
     ///
     /// - `http`: `base_url_http`, `proxy_url`, `http_timeout_secs`, `max_concurrent_requests`,
     ///   `attempt_budget`, `min_request_interval_ms`, and `kalshi_metadata_url`.
     /// - `http.retry`: `max_retries`, `retry_delay_initial_ms`, `retry_delay_max_ms`,
     ///   `retry_backoff_factor`, `retry_jitter_ms`, `retry_operation_timeout_ms`,
     ///   `retry_immediate_first`, and `retry_max_elapsed_ms`.
+    /// - `ws`: `kalshi_ws_url`, `polymarket_ws_url`, `ws_timeout_secs`, and
+    ///   `ws_heartbeat_timeout_secs`.
     ///
     /// Omitted or `None` options use Rust defaults. Configuration construction rejects unknown
     /// keywords and wrong types. API keys and proxy URLs expose presence indicators instead of
@@ -102,6 +104,10 @@ impl FinFeedDataClientConfig {
         poll_limit = None,
         connect_timeout_secs = None,
         kalshi_metadata_url = None,
+        kalshi_ws_url = None,
+        polymarket_ws_url = None,
+        ws_timeout_secs = None,
+        ws_heartbeat_timeout_secs = None,
     ))]
     #[expect(clippy::too_many_arguments)]
     fn py_new(
@@ -125,6 +131,10 @@ impl FinFeedDataClientConfig {
         poll_limit: Option<u32>,
         connect_timeout_secs: Option<u64>,
         kalshi_metadata_url: Option<String>,
+        kalshi_ws_url: Option<String>,
+        polymarket_ws_url: Option<String>,
+        ws_timeout_secs: Option<u64>,
+        ws_heartbeat_timeout_secs: Option<u64>,
     ) -> Self {
         let defaults = Self::default();
 
@@ -147,6 +157,17 @@ impl FinFeedDataClientConfig {
                 retry_max_elapsed_ms,
                 kalshi_metadata_url,
             ),
+            ws: FinFeedWsConfig {
+                kalshi_url: kalshi_ws_url
+                    .map(SecretString::from)
+                    .unwrap_or(defaults.ws.kalshi_url),
+                polymarket_url: polymarket_ws_url
+                    .map(SecretString::from)
+                    .unwrap_or(defaults.ws.polymarket_url),
+                timeout_secs: ws_timeout_secs.unwrap_or(defaults.ws.timeout_secs),
+                heartbeat_timeout_secs: ws_heartbeat_timeout_secs
+                    .unwrap_or(defaults.ws.heartbeat_timeout_secs),
+            },
             instruments: instruments.unwrap_or(defaults.instruments),
             poll_interval_ms: poll_interval_ms.unwrap_or(defaults.poll_interval_ms),
             poll_limit: poll_limit.unwrap_or(defaults.poll_limit),
@@ -259,14 +280,37 @@ impl FinFeedDataClientConfig {
         self.http.retry.max_elapsed_ms
     }
 
-    /// Delay after each instrument's poll on the same endpoint completes, in milliseconds, in `[100, 86400000]`.
+    /// Kalshi WebSocket endpoint (`wss://`, or direct canonical loopback `ws://`).
+    #[getter]
+    fn kalshi_ws_url(&self) -> &str {
+        self.ws.kalshi_url.expose_secret()
+    }
+
+    /// Polymarket WebSocket endpoint (`wss://`, or direct canonical loopback `ws://`).
+    #[getter]
+    fn polymarket_ws_url(&self) -> &str {
+        self.ws.polymarket_url.expose_secret()
+    }
+
+    /// Timeout in `[1, 86400]` seconds applied separately to WebSocket connect, sending `hello`, and waiting for `hello` acknowledgment.
+    #[getter]
+    fn ws_timeout_secs(&self) -> u64 {
+        self.ws.timeout_secs
+    }
+
+    /// Maximum quiet interval before a silent connection reconnects, in seconds, in `[1, 86400]`.
+    #[getter]
+    fn ws_heartbeat_timeout_secs(&self) -> u64 {
+        self.ws.heartbeat_timeout_secs
+    }
+
+    /// Delay after each instrument's book or bar poll on the same endpoint completes, in milliseconds, in `[100, 86400000]`.
     #[getter]
     fn poll_interval_ms(&self) -> u64 {
         self.poll_interval_ms
     }
 
-    /// Maximum latest trades and quotes per poll, independently, in `[1, 10000]`.
-    /// OHLCV requests add one record slot for a running period, within the endpoint limit.
+    /// Base row limit for OHLCV polls in `[1, 10000]`; each request asks for `poll_limit + 1` rows to allow a running period.
     #[getter]
     fn poll_limit(&self) -> u32 {
         self.poll_limit
@@ -371,6 +415,15 @@ mod tests {
                     "http://localhost:8125/metadata-sentinel/",
                 )
                 .unwrap();
+            kwargs
+                .set_item("kalshi_ws_url", "wss://localhost:8126/ws-kalshi-sentinel/")
+                .unwrap();
+            kwargs
+                .set_item(
+                    "polymarket_ws_url",
+                    "wss://localhost:8127/ws-polymarket-sentinel/",
+                )
+                .unwrap();
             let selection = Py::new(
                 py,
                 FinFeedInstrumentSelection::py_new(
@@ -394,6 +447,8 @@ mod tests {
                 ("poll_interval_ms", 137),
                 ("poll_limit", 23),
                 ("connect_timeout_secs", 43),
+                ("ws_timeout_secs", 11),
+                ("ws_heartbeat_timeout_secs", 17),
             ] {
                 kwargs.set_item(name, value).unwrap();
             }
@@ -460,6 +515,32 @@ mod tests {
             assert_eq!(config.poll_interval_ms, 137);
             assert_eq!(config.poll_limit, 23);
             assert_eq!(config.connect_timeout_secs, 43);
+            assert_eq!(
+                config.ws.kalshi_url.expose_secret(),
+                "wss://localhost:8126/ws-kalshi-sentinel/"
+            );
+            assert_eq!(
+                object
+                    .getattr("kalshi_ws_url")
+                    .unwrap()
+                    .extract::<String>()
+                    .unwrap(),
+                "wss://localhost:8126/ws-kalshi-sentinel/"
+            );
+            assert_eq!(
+                config.ws.polymarket_url.expose_secret(),
+                "wss://localhost:8127/ws-polymarket-sentinel/"
+            );
+            assert_eq!(
+                object
+                    .getattr("polymarket_ws_url")
+                    .unwrap()
+                    .extract::<String>()
+                    .unwrap(),
+                "wss://localhost:8127/ws-polymarket-sentinel/"
+            );
+            assert_eq!(config.ws.timeout_secs, 11);
+            assert_eq!(config.ws.heartbeat_timeout_secs, 17);
             let debug = format!("{config:?}");
             let http_object = py
                 .get_type::<PyFinFeedHttpClient>()
@@ -479,7 +560,13 @@ mod tests {
                 "FinFeedHttpClient"
             );
 
-            for secret in ["projection-secret", "proxy-secret", "path-sentinel"] {
+            for secret in [
+                "projection-secret",
+                "proxy-secret",
+                "path-sentinel",
+                "ws-kalshi-sentinel",
+                "ws-polymarket-sentinel",
+            ] {
                 assert!(!debug.contains(secret));
                 assert!(!http_debug.contains(secret));
             }

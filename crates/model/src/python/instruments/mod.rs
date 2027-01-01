@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -22,6 +22,7 @@ use std::{
 
 use jiff::Timestamp;
 use nautilus_core::{
+    Params,
     correctness::check_in_range_inclusive_usize,
     python::{
         IntoPyObjectNautilusExt, serialization::from_dict_pyo3, to_pyruntime_err, to_pyvalue_err,
@@ -29,7 +30,7 @@ use nautilus_core::{
 };
 use pyo3::{
     IntoPyObjectExt, Py, PyAny, PyResult, Python,
-    types::{PyAnyMethods, PyDict, PyDictMethods},
+    types::{PyAnyMethods, PyDict, PyDictMethods, PyModule},
 };
 use rust_decimal::Decimal;
 use serde::de::DeserializeOwned;
@@ -162,6 +163,21 @@ fn instrument_dict_with_tick_scheme_alias(
     let dict = dict.copy()?;
     if let Some(value) = dict.get_item("tick_scheme_name")? {
         dict.set_item("tick_scheme", value)?;
+    }
+
+    Ok(dict.unbind())
+}
+
+pub(crate) fn info_to_pydict(py: Python<'_>, info: Option<&Params>) -> PyResult<Py<PyDict>> {
+    let dict = PyDict::new(py);
+
+    if let Some(info) = info {
+        // `Params::to_pydict` rejects integers above 64 bits, which `json.loads` accepts
+        for (key, value) in info {
+            let json = serde_json::to_string(value).map_err(to_pyvalue_err)?;
+            let value = PyModule::import(py, "json")?.call_method1("loads", (json,))?;
+            dict.set_item(key, value)?;
+        }
     }
 
     Ok(dict.unbind())

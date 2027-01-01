@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -1108,6 +1108,7 @@ pub(crate) fn ensure_accepted_emitted(
         ts_event,
         ts_init,
         false,
+        None,
     );
 
     emitter.send_order_event(OrderEventAny::Accepted(accepted));
@@ -1142,6 +1143,7 @@ pub(crate) fn fill_report_to_order_filled(
         false,
         report.venue_position_id,
         Some(report.commission),
+        None,
         None,
     )
 }

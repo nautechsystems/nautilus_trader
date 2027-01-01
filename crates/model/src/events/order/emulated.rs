@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -68,6 +68,7 @@ pub struct OrderEmulated {
 impl OrderEmulated {
     /// Creates a new [`OrderEmulated`] instance.
     #[must_use]
+    #[expect(clippy::too_many_arguments)]
     pub fn new(
         trader_id: TraderId,
         strategy_id: StrategyId,
@@ -76,6 +77,7 @@ impl OrderEmulated {
         event_id: UUID4,
         ts_event: UnixNanos,
         ts_init: UnixNanos,
+        causation_id: Option<UUID4>,
     ) -> Self {
         Self {
             trader_id,
@@ -85,7 +87,7 @@ impl OrderEmulated {
             event_id,
             ts_event,
             ts_init,
-            causation_id: None,
+            causation_id,
         }
     }
 }

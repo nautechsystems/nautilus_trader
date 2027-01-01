@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -64,7 +64,10 @@ use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
 use ustr::Ustr;
 
-use super::{apply_instrument_definitions, instrument_refresh_interval};
+use super::{
+    apply_instrument_definitions, held_l2_subscriptions, instrument_refresh_interval,
+    spawn_l2_resyncs,
+};
 use crate::{
     book::sync::{BookSyncTracker, spawn_recovery},
     common::{
@@ -622,7 +625,7 @@ impl KrakenSpotDataClient {
                                 let resyncs =
                                     Self::handle_ws_message(ws_msg, &context, &mut l2_books);
 
-                                Self::spawn_l2_resyncs(&session_spawner, &ws_client, &mut l2_books, snapshot_timeout, resyncs);
+                                spawn_l2_resyncs(&session_spawner, &ws_client, &mut l2_books, snapshot_timeout, snapshot_timeout, resyncs);
                             }
                             None => {
                                 log::debug!("Spot WebSocket stream ended");
@@ -633,7 +636,7 @@ impl KrakenSpotDataClient {
                     }
                     _ = watchdog.tick() => {
                         let resyncs = Self::check_l2_snapshots(&context, &mut l2_books);
-                        Self::spawn_l2_resyncs(&session_spawner, &ws_client, &mut l2_books, snapshot_timeout, resyncs);
+                        spawn_l2_resyncs(&session_spawner, &ws_client, &mut l2_books, snapshot_timeout, snapshot_timeout, resyncs);
                     }
                 }
             }
@@ -644,58 +647,13 @@ impl KrakenSpotDataClient {
             .context("failed to register Kraken Spot message handler")
     }
 
-    fn spawn_l2_resyncs(
-        spawner: &TaskSpawner,
-        ws_client: &KrakenSpotWebSocketClient,
-        books: &mut L2BookState,
-        timeout: Duration,
-        requests: Vec<L2ResyncRequest>,
-    ) {
-        for request in requests {
-            let id = request.instrument_id;
-
-            let Some(recovery) = books
-                .sync
-                .get_mut(id)
-                .filter(|book| book.position().is_none())
-                .and_then(|book| book.claim())
-            else {
-                continue;
-            };
-
-            ws_client.register_l2_recovery(id, request.generation, &recovery);
-            let ws_client = ws_client.clone();
-            spawn_recovery(spawner, recovery, id, timeout, timeout, move |cancel, _| {
-                let ws_client = ws_client.clone();
-                async move {
-                    ws_client
-                        .recover_l2_book(id, request.generation, cancel)
-                        .await
-                }
-            });
-        }
-    }
-
     fn check_l2_snapshots(
         context: &SpotMessageContext,
         l2_books: &mut L2BookState,
     ) -> Vec<L2ResyncRequest> {
-        l2_books.overdue_snapshots(Instant::now(), &Self::held_l2_subscriptions(context))
-    }
-
-    fn held_l2_subscriptions(
-        context: &SpotMessageContext,
-    ) -> AHashMap<InstrumentId, L2Subscription> {
-        let instruments = context.instruments.load();
-        context
-            .l2_depths
-            .held()
-            .into_iter()
-            .filter_map(|(symbol, subscription)| {
-                lookup_instrument_in_snapshot(&instruments, &symbol)
-                    .map(|instrument| (instrument.id(), subscription))
-            })
-            .collect()
+        let now = Instant::now();
+        let held = held_l2_subscriptions(context.l2_depths, context.instruments);
+        l2_books.overdue_snapshots(now, &held)
     }
 
     fn flush_ohlc_buffer(ohlc_buffer: &OhlcBuffer, sender: &EventSender<DataEvent>) {
@@ -840,6 +798,7 @@ impl KrakenSpotDataClient {
             KrakenSpotWsMessage::OrderResponse(_) => {}
             KrakenSpotWsMessage::L3Snapshot(_) => {}
             KrakenSpotWsMessage::L3Update(_) => {}
+            KrakenSpotWsMessage::DerivativesTicker(_) => {}
             KrakenSpotWsMessage::SubscriptionAck {
                 req_id,
                 symbol,
@@ -2626,10 +2585,11 @@ mod tests {
             .position()
             .unwrap();
 
-        KrakenSpotDataClient::spawn_l2_resyncs(
+        spawn_l2_resyncs(
             &client.session_tasks.spawner().unwrap(),
             &client.ws,
             &mut harness.l2_books,
+            Duration::from_secs(1),
             Duration::from_secs(1),
             requests,
         );

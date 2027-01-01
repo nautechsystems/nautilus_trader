@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -13,12 +13,13 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use std::io::Cursor;
+use std::{collections::HashMap, io::Cursor};
 
-use arrow::ipc::reader::StreamReader;
+use arrow::{ipc::reader::StreamReader, record_batch::RecordBatch};
 use nautilus_core::python::{to_pyruntime_err, to_pyvalue_err};
 use nautilus_serialization::{
-    arrow::ArrowSchemaProvider, python::arrow::arrow_record_batch_to_pybytes,
+    arrow::{ArrowSchemaProvider, EncodingError},
+    python::arrow::arrow_record_batch_to_pybytes,
 };
 use pyo3::{
     conversion::IntoPyObjectExt,
@@ -86,19 +87,7 @@ pub fn py_databento_imbalance_from_arrow_record_batch_bytes(
     _py: Python,
     data: Vec<u8>,
 ) -> PyResult<Vec<DatabentoImbalance>> {
-    let cursor = Cursor::new(data);
-    let reader = StreamReader::try_new(cursor, None).map_err(to_pyruntime_err)?;
-
-    let mut results = Vec::new();
-
-    for batch_result in reader {
-        let batch = batch_result.map_err(to_pyruntime_err)?;
-        let metadata = batch.schema_ref().metadata().into();
-        let decoded = decode_imbalance_batch(&metadata, &batch).map_err(to_pyvalue_err)?;
-        results.extend(decoded);
-    }
-
-    Ok(results)
+    decode_arrow_ipc_bytes(data, decode_imbalance_batch)
 }
 
 /// Encodes a list of `DatabentoStatistics` into Arrow IPC bytes.
@@ -128,6 +117,13 @@ pub fn py_databento_statistics_from_arrow_record_batch_bytes(
     _py: Python,
     data: Vec<u8>,
 ) -> PyResult<Vec<DatabentoStatistics>> {
+    decode_arrow_ipc_bytes(data, decode_statistics_batch)
+}
+
+fn decode_arrow_ipc_bytes<T, F>(data: Vec<u8>, mut decode: F) -> PyResult<Vec<T>>
+where
+    F: FnMut(&HashMap<String, String>, &RecordBatch) -> Result<Vec<T>, EncodingError>,
+{
     let cursor = Cursor::new(data);
     let reader = StreamReader::try_new(cursor, None).map_err(to_pyruntime_err)?;
 
@@ -136,7 +132,7 @@ pub fn py_databento_statistics_from_arrow_record_batch_bytes(
     for batch_result in reader {
         let batch = batch_result.map_err(to_pyruntime_err)?;
         let metadata = batch.schema_ref().metadata().into();
-        let decoded = decode_statistics_batch(&metadata, &batch).map_err(to_pyvalue_err)?;
+        let decoded = decode(&metadata, &batch).map_err(to_pyvalue_err)?;
         results.extend(decoded);
     }
 

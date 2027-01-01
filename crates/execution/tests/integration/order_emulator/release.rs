@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -54,6 +54,7 @@ fn test_release_updates_cache_before_publication_and_defers_reentrant_commands(
         None,
         UUID4::new(),
         0.into(),
+        None,
         None,
         None,
     );
@@ -591,6 +592,7 @@ fn test_reentrant_command_from_event_handler_does_not_panic(instrument: CryptoPe
         None,
         UUID4::new(),
         0.into(),
+        None,
         None,
         None,
     );

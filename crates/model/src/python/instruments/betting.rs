@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -332,22 +332,7 @@ impl BettingInstrument {
     #[getter]
     #[pyo3(name = "info")]
     fn py_info(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
-        // Convert HashMap<String, serde_json::Value> back to Python dict
-        if let Some(ref info_map) = self.info {
-            let py_dict = PyDict::new(py);
-
-            for (key, value) in info_map {
-                // Convert serde_json::Value back to Python object via JSON
-                let json_str = serde_json::to_string(value).map_err(to_pyvalue_err)?;
-                let py_value =
-                    PyModule::import(py, "json")?.call_method("loads", (json_str,), None)?;
-                py_dict.set_item(key, py_value)?;
-            }
-
-            Ok(py_dict.unbind())
-        } else {
-            Ok(PyDict::new(py).unbind())
-        }
+        crate::python::instruments::info_to_pydict(py, self.info.as_ref())
     }
 
     #[getter]
@@ -399,23 +384,7 @@ impl BettingInstrument {
         dict.set_item("margin_maint", self.margin_maint.to_string())?;
         dict.set_item("ts_event", self.ts_event.as_u64())?;
         dict.set_item("ts_init", self.ts_init.as_u64())?;
-
-        // Serialize info dict
-        if let Some(ref info_map) = self.info {
-            let info_dict = PyDict::new(py);
-
-            for (key, value) in info_map {
-                let json_str = serde_json::to_string(value).map_err(to_pyvalue_err)?;
-                let py_value =
-                    PyModule::import(py, "json")?.call_method("loads", (json_str,), None)?;
-                info_dict.set_item(key, py_value)?;
-            }
-
-            dict.set_item("info", info_dict)?;
-        } else {
-            dict.set_item("info", PyDict::new(py))?;
-        }
-
+        dict.set_item("info", self.py_info(py)?)?;
         match self.max_quantity {
             Some(value) => dict.set_item("max_quantity", value.to_string())?,
             None => dict.set_item("max_quantity", py.None())?,

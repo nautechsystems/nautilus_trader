@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -88,12 +88,6 @@ impl TraderId {
         Self::new_checked(value).expect_display(FAILED)
     }
 
-    /// Sets the inner identifier value.
-    #[cfg_attr(not(feature = "python"), allow(dead_code))]
-    pub(crate) fn set_inner(&mut self, value: &str) {
-        self.0 = Ustr::from(value);
-    }
-
     /// Returns the inner identifier value.
     #[must_use]
     pub fn inner(&self) -> Ustr {
@@ -107,13 +101,11 @@ impl TraderId {
     }
 
     /// Returns the numerical tag portion of the trader ID.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the internal ID string does not contain a '-' separator.
     #[must_use]
     pub fn get_tag(&self) -> &str {
-        self.0.split('-').next_back().unwrap()
+        self.0
+            .rsplit_once('-')
+            .map_or(self.0.as_str(), |(_, tag)| tag)
     }
 
     /// Creates an external trader ID used for orders from external sources.

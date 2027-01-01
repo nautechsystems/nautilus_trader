@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -43,6 +43,7 @@ pub struct OrderEmulatedSpec {
     pub ts_event: UnixNanos,
     #[builder(default = UnixNanos::default())]
     pub ts_init: UnixNanos,
+    pub causation_id: Option<UUID4>,
 }
 
 impl<S: order_emulated_spec_builder::IsComplete> OrderEmulatedSpecBuilder<S> {
@@ -59,6 +60,7 @@ impl<S: order_emulated_spec_builder::IsComplete> OrderEmulatedSpecBuilder<S> {
             spec.event_id,
             spec.ts_event,
             spec.ts_init,
+            spec.causation_id,
         )
     }
 }

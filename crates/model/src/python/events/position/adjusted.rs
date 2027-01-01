@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -180,23 +180,12 @@ impl PositionAdjusted {
         dict.set_item("account_id", self.account_id.to_string())?;
         dict.set_item("adjustment_type", self.adjustment_type.to_string())?;
 
-        match self.quantity_change {
-            Some(quantity_change) => {
-                dict.set_item("quantity_change", quantity_change.to_string())?;
-            }
-            None => dict.set_item("quantity_change", py.None())?,
-        }
-
-        match self.pnl_change {
-            Some(pnl_change) => dict.set_item("pnl_change", pnl_change.to_string())?,
-            None => dict.set_item("pnl_change", py.None())?,
-        }
-
-        match self.reason {
-            Some(reason) => dict.set_item("reason", reason.to_string())?,
-            None => dict.set_item("reason", py.None())?,
-        }
-
+        dict.set_item(
+            "quantity_change",
+            self.quantity_change.map(|x| x.to_string()),
+        )?;
+        dict.set_item("pnl_change", self.pnl_change.map(|x| x.to_string()))?;
+        dict.set_item("reason", self.reason.map(|x| x.to_string()))?;
         dict.set_item("event_id", self.event_id.to_string())?;
         dict.set_item("ts_event", self.ts_event.as_u64())?;
         dict.set_item("ts_init", self.ts_init.as_u64())?;

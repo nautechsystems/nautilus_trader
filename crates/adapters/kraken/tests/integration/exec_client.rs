@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -1557,6 +1557,7 @@ async fn test_spot_margin_bulk_reports_leave_an_unleveraged_cached_position_alon
             None,
             None,
             None,
+            None,
         ))
         .await
         .unwrap();
@@ -2237,6 +2238,7 @@ async fn test_spot_periodic_position_reports_add_no_flat() {
         .generate_position_status_reports(&GeneratePositionStatusReports::new(
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
             None,
@@ -6061,6 +6063,7 @@ fn add_cached_stop_limit(
             false,
             Some(venue_order_id),
             Some(test_account_id()),
+            None,
         )));
     }
 
@@ -7926,6 +7929,7 @@ async fn test_spot_open_row_with_a_fill_reports_accepted_in_every_read(#[case] r
             None,
             None,
             None,
+            None,
         )
     };
 
@@ -7953,6 +7957,7 @@ async fn test_spot_open_row_with_a_fill_reports_accepted_in_every_read(#[case] r
                 Some(test_spot_instrument_id()),
                 None,
                 Some(VenueOrderId::from(RESTORED_VENUE_ORDER_ID)),
+                None,
                 None,
                 None,
             ))
@@ -8028,6 +8033,7 @@ async fn test_futures_open_order_reports_error_on_unresolved_symbol() {
             None,
             None,
             None,
+            None,
         ))
         .await
         .expect_err("an unresolvable in-scope open order must fail the read");
@@ -8054,6 +8060,7 @@ async fn test_futures_position_reports_error_on_unresolved_symbol() {
         .generate_position_status_reports(&GeneratePositionStatusReports::new(
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
             None,
@@ -8091,6 +8098,7 @@ async fn test_futures_scoped_open_order_read_skips_an_unresolved_row_of_another_
             None,
             None,
             None,
+            None,
         ))
         .await
         .expect("a scoped read ignores rows of other symbols, resolvable or not");
@@ -8116,6 +8124,7 @@ async fn test_futures_order_status_report_lookup_is_scoped_to_its_instrument() {
         Some(InstrumentId::from("PI_XBTUSD.KRAKEN")),
         None,
         Some(VenueOrderId::from("V-HELD")),
+        None,
         None,
         None,
     );
@@ -8149,6 +8158,7 @@ async fn test_futures_query_order_is_scoped_to_its_instrument() {
             Some(VenueOrderId::from("V-HELD")),
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         ))
@@ -8185,6 +8195,7 @@ async fn test_spot_order_status_report_lookup_is_scoped_to_its_instrument(
         instrument_id,
         None,
         Some(VenueOrderId::from("OHELD1-AAAAA-AAAAAA")),
+        None,
         None,
         None,
     );
@@ -8226,6 +8237,7 @@ async fn test_spot_order_status_report_lookup_reaches_closed_orders_past_an_unre
         Some(VenueOrderId::from("OCLOSED-0")),
         None,
         None,
+        None,
     );
 
     let report = client
@@ -8250,6 +8262,7 @@ async fn test_spot_order_status_report_lookup_for_an_unheld_instrument_reads_not
         Some(InstrumentId::from("PI_XBTUSD.KRAKEN")),
         None,
         Some(VenueOrderId::from("O26VBY-ISGAE-JP5TLU")),
+        None,
         None,
         None,
     );
@@ -8281,6 +8294,7 @@ async fn test_spot_query_order_is_scoped_to_its_instrument() {
             Some(VenueOrderId::from("OHELD1-AAAAA-AAAAAA")),
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         ))
@@ -8324,6 +8338,7 @@ async fn read_open_orders(
                 None,
                 None,
                 None,
+                None,
             );
 
             client
@@ -8340,6 +8355,7 @@ async fn read_open_orders(
                 Some(InstrumentId::from(instrument_id)),
                 None,
                 Some(VenueOrderId::from(venue_order_id)),
+                None,
                 None,
                 None,
             );
@@ -8661,6 +8677,7 @@ async fn test_spot_order_lookup_reports_absence_only_from_a_read_that_rules_the_
         venue_order_id.map(VenueOrderId::from),
         None,
         None,
+        None,
     );
 
     let result = tokio::time::timeout(
@@ -8963,6 +8980,7 @@ async fn test_futures_order_lookup_reports_absence_only_from_a_read_that_rules_t
         Some(VenueOrderId::from(venue_order_id)),
         None,
         None,
+        None,
     );
 
     let result = client.generate_order_status_report(&cmd).await;
@@ -9024,6 +9042,7 @@ async fn test_futures_order_lookup_dates_an_order_from_its_earlier_known_time(
         Some(VenueOrderId::from("V-DATED-1")),
         None,
         None,
+        None,
     );
 
     let result = client.generate_order_status_report(&cmd).await;
@@ -9051,6 +9070,7 @@ async fn test_order_lookup_on_an_instrument_the_client_does_not_hold(
         Some(InstrumentId::from(instrument_id)),
         None,
         Some(VenueOrderId::from("V-UNHELD-1")),
+        None,
         None,
         None,
     );
@@ -9101,6 +9121,7 @@ async fn test_futures_order_lookup_without_a_cached_order_needs_a_complete_read(
         Some(test_instrument_id()),
         None,
         Some(VenueOrderId::from("V-UNCACHED-1")),
+        None,
         None,
         None,
     );
@@ -9378,6 +9399,7 @@ async fn test_futures_scoped_position_read_skips_an_unresolved_row_of_another_sy
             None,
             None,
             None,
+            None,
         ))
         .await
         .expect("a scoped read ignores rows of other symbols, resolvable or not");
@@ -9404,6 +9426,7 @@ async fn test_futures_position_read_fails_on_an_unparsable_position() {
         .generate_position_status_reports(&GeneratePositionStatusReports::new(
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
             None,
@@ -9482,6 +9505,7 @@ fn history_orders_cmd() -> GenerateOrderStatusReports {
         UUID4::new(),
         UnixNanos::default(),
         false, // open_only=false, so the history read runs alongside the open-order read
+        None,
         None,
         None,
         None,
@@ -9666,6 +9690,7 @@ async fn read_history_report(
                     Some(test_instrument_id()),
                     None,
                     Some(venue_order_id),
+                    None,
                     None,
                     None,
                 ))
@@ -9894,6 +9919,7 @@ fn cache_order_with_fills(
             None,
             None,
             None,
+            None,
         );
 
         cache
@@ -10013,6 +10039,7 @@ async fn test_futures_history_filled_report_counts_the_cached_order_fills(
         UnixNanos::default(),
         UnixNanos::default(),
         false,
+        None,
         None,
         None,
         None,
@@ -11014,6 +11041,7 @@ async fn test_futures_scoped_order_reads_reject_rows_of_another_held_instrument(
             None,
             None,
             None,
+            None,
         )
     };
 
@@ -11059,6 +11087,7 @@ async fn test_futures_scoped_position_reports_match_the_resolved_instrument() {
             UUID4::new(),
             UnixNanos::default(),
             instrument_id,
+            None,
             None,
             None,
             None,
@@ -11114,6 +11143,7 @@ async fn test_futures_scoped_order_reports_match_the_resolved_instrument() {
             None,
             None,
             None,
+            None,
         )
     };
 
@@ -11165,6 +11195,7 @@ async fn test_futures_scoped_fill_reports_match_the_resolved_instrument() {
             UUID4::new(),
             UnixNanos::default(),
             instrument_id,
+            None,
             None,
             None,
             None,
@@ -11331,6 +11362,7 @@ async fn test_spot_closed_order_pagination_stops_at_the_cap() {
         UUID4::new(),
         UnixNanos::default(),
         false, // open_only=false, so the closed-order pages are read
+        None,
         None,
         None,
         None,
@@ -11703,6 +11735,7 @@ fn submit_order_command(order: &OrderAny) -> SubmitOrder {
         UUID4::new(),
         UnixNanos::default(),
         None,
+        None,
     )
 }
 
@@ -11719,6 +11752,7 @@ fn modify_order_command(order: &OrderAny, venue_order_id: VenueOrderId) -> Modif
         None,
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     )
@@ -11753,6 +11787,7 @@ fn submit_order_list_command(
         None,
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
     )
 }
@@ -11792,6 +11827,7 @@ fn cancel_order_command(
         UnixNanos::default(),
         None,
         None,
+        None,
     )
 }
 
@@ -11810,6 +11846,7 @@ fn spot_cancel_order_command(
         UnixNanos::default(),
         None,
         None,
+        None,
     )
 }
 
@@ -11822,6 +11859,7 @@ fn batch_cancel_command(cancels: Vec<CancelOrder>) -> BatchCancelOrders {
         cancels,
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     )
@@ -11838,6 +11876,7 @@ fn spot_batch_cancel_command(cancels: Vec<CancelOrder>) -> BatchCancelOrders {
         UnixNanos::default(),
         None,
         None,
+        None,
     )
 }
 
@@ -11850,6 +11889,7 @@ fn cancel_all_orders_command() -> CancelAllOrders {
         None,
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     )
@@ -11866,6 +11906,7 @@ fn cancel_all_orders_command_with_side(order_side: Option<OrderSide>) -> CancelA
         UnixNanos::default(),
         None,
         None,
+        None,
     )
 }
 
@@ -11880,6 +11921,7 @@ fn spot_cancel_all_orders_command() -> CancelAllOrders {
         UnixNanos::default(),
         None,
         None,
+        None,
     )
 }
 
@@ -11892,6 +11934,7 @@ fn spot_cancel_all_orders_command_with_side(order_side: Option<OrderSide>) -> Ca
         order_side,
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     )
@@ -13104,6 +13147,7 @@ fn mark_cached_order_submitted(cache: &Rc<RefCell<Cache>>, order: &OrderAny) {
         UUID4::new(),
         UnixNanos::default(),
         UnixNanos::default(),
+        None,
     );
 
     cache
@@ -13129,6 +13173,7 @@ fn mark_cached_order_rejected(cache: &Rc<RefCell<Cache>>, order: &OrderAny) {
         UnixNanos::default(),
         false,
         false,
+        None,
     );
 
     cache
@@ -13152,6 +13197,7 @@ fn mark_cached_order_pending_cancel_while_held(cache: &Rc<RefCell<Cache>>, order
         UnixNanos::default(),
         UnixNanos::default(),
         false,
+        None,
         None,
     );
 
@@ -13229,6 +13275,7 @@ fn accept_cached_order_at(
         ts_event,
         ts_event,
         false,
+        None,
     );
 
     cache
@@ -13440,6 +13487,7 @@ async fn test_futures_open_order_reports_include_orders_status_window() {
         None,
         None,
         None,
+        None,
     );
 
     let reports = client.generate_order_status_reports(&cmd).await.unwrap();
@@ -13514,6 +13562,7 @@ async fn test_futures_orders_status_window_report_carries_the_full_client_order_
             UUID4::new(),
             UnixNanos::default(),
             true,
+            None,
             None,
             None,
             None,
@@ -13690,6 +13739,7 @@ async fn test_futures_orders_status_window_report_names_only_an_unambiguous_orde
         None,
         None,
         None,
+        None,
     );
 
     let reports = client.generate_order_status_reports(&cmd).await.unwrap();
@@ -13748,6 +13798,7 @@ async fn test_futures_orders_status_window_report_names_an_order_placed_after_it
         UUID4::new(),
         UnixNanos::default(),
         true,
+        None,
         None,
         None,
         None,
@@ -13895,6 +13946,7 @@ async fn test_futures_orders_status_window_keeps_the_latest_state_both_requests_
             None,
             None,
             None,
+            None,
         );
 
         client
@@ -13996,6 +14048,7 @@ async fn test_futures_targeted_order_status_resolves_held_order_by_client_id() {
         UnixNanos::default(),
         Some(InstrumentId::from("PI_XBTUSD.KRAKEN")),
         Some(ClientOrderId::new("cli+ord&id=001")),
+        None,
         None,
         None,
         None,
@@ -14179,6 +14232,7 @@ fn deny_cached_order(cache: &Rc<RefCell<Cache>>, order: &OrderAny) {
         UUID4::new(),
         UnixNanos::default(),
         UnixNanos::default(),
+        None,
     );
 
     cache
@@ -14211,6 +14265,7 @@ async fn test_futures_query_order_names_the_report_by_the_cached_order() {
             Some(VenueOrderId::from("V-OWNED-1")),
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         ))
@@ -14266,6 +14321,7 @@ fn stop_limit_modify_command(
         trigger_price.map(Price::from),
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     )
@@ -15653,6 +15709,7 @@ async fn test_spot_rest_open_order_reads_record_the_kraken_type(#[case] read: Re
                     None,
                     None,
                     None,
+                    None,
                 ))
                 .await
                 .unwrap();
@@ -15665,6 +15722,7 @@ async fn test_spot_rest_open_order_reads_record_the_kraken_type(#[case] read: Re
                     Some(instrument_id),
                     None,
                     Some(venue_order_id),
+                    None,
                     None,
                     None,
                 ))
@@ -15683,6 +15741,7 @@ async fn test_spot_rest_open_order_reads_record_the_kraken_type(#[case] read: Re
                     Some(venue_order_id),
                     UUID4::new(),
                     UnixNanos::default(),
+                    None,
                     None,
                     None,
                 ))
@@ -16325,6 +16384,7 @@ async fn test_futures_order_lookup_takes_only_the_queried_order(
         with_venue_order_id.then(|| VenueOrderId::from("V-OWN-1")),
         None,
         None,
+        None,
     );
 
     let result = client.generate_order_status_report(&cmd).await;
@@ -16431,6 +16491,7 @@ async fn test_futures_order_lookup_without_a_cached_order_takes_the_echo(
         Some(test_instrument_id()),
         Some(client_order_id),
         with_venue_order_id.then(|| VenueOrderId::from("V-OWN-1")),
+        None,
         None,
         None,
     );
@@ -16663,6 +16724,7 @@ async fn test_futures_window_copy_of_a_venue_read_order_names_it_once(
             None,
             None,
             None,
+            None,
         );
 
         client.generate_order_status_reports(&cmd).await.unwrap()
@@ -16837,6 +16899,7 @@ async fn test_futures_reports_of_a_cached_order_carry_its_client_order_id(
                 None,
                 None,
                 None,
+                None,
             ))
             .await
             .unwrap()
@@ -16850,6 +16913,7 @@ async fn test_futures_reports_of_a_cached_order_carry_its_client_order_id(
                 Some(test_instrument_id()),
                 Some(client_order_id),
                 Some(VenueOrderId::from("V-LEGACY-1")),
+                None,
                 None,
                 None,
             );
@@ -16874,6 +16938,7 @@ async fn test_futures_reports_of_a_cached_order_carry_its_client_order_id(
                     Some(VenueOrderId::from("V-LEGACY-1")),
                     UUID4::new(),
                     UnixNanos::default(),
+                    None,
                     None,
                     None,
                 ))
@@ -16956,6 +17021,7 @@ async fn test_futures_scoped_window_run_keeps_only_its_instrument(
         None,
         None,
         None,
+        None,
     );
 
     let reports = client.generate_order_status_reports(&cmd).await.unwrap();
@@ -16983,6 +17049,7 @@ async fn test_futures_orders_status_failure_fails_report_generation() {
         UUID4::new(),
         UnixNanos::default(),
         true,
+        None,
         None,
         None,
         None,
@@ -17047,6 +17114,7 @@ async fn test_futures_targeted_fully_executed_prefers_fill_pricing() {
         UnixNanos::default(),
         Some(InstrumentId::from("PI_XBTUSD.KRAKEN")),
         Some(ClientOrderId::new("futures-filled-006")),
+        None,
         None,
         None,
         None,
@@ -17160,6 +17228,7 @@ async fn test_futures_open_order_reports_exclude_unpriced_filled() {
         None,
         None,
         None,
+        None,
     );
 
     let reports = client.generate_order_status_reports(&cmd).await.unwrap();
@@ -17194,6 +17263,7 @@ async fn test_futures_targeted_fully_executed_without_fills_defers() {
         None,
         None,
         None,
+        None,
     );
 
     let result = client.generate_order_status_report(&cmd).await;
@@ -17223,6 +17293,7 @@ async fn test_futures_orders_status_parse_failure_fails_lookup() {
         None,
         None,
         None,
+        None,
     );
 
     let result = client.generate_order_status_report(&cmd).await;
@@ -17248,6 +17319,7 @@ async fn test_futures_targeted_absent_order_returns_none() {
         UnixNanos::default(),
         Some(InstrumentId::from("PI_XBTUSD.KRAKEN")),
         Some(ClientOrderId::new("futures-absent-010")),
+        None,
         None,
         None,
         None,
@@ -18046,6 +18118,7 @@ async fn test_spot_local_cancel_validation_failure_does_not_emit_cancel_rejected
         Some(VenueOrderId::from("SPOT-SINGLE")),
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     );
@@ -19016,6 +19089,7 @@ async fn test_local_cancel_validation_failure_does_not_emit_cancel_rejected() {
         UnixNanos::default(),
         None,
         None,
+        None,
     );
 
     client.cancel_order(command).unwrap();
@@ -19051,6 +19125,7 @@ async fn test_batch_cancel_local_validation_failure_does_not_emit_cancel_rejecte
         UnixNanos::default(),
         None,
         None,
+        None,
     );
 
     client
@@ -19062,6 +19137,7 @@ async fn test_batch_cancel_local_validation_failure_does_not_emit_cancel_rejecte
             vec![command],
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         ))

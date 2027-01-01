@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -1460,6 +1460,14 @@ pub fn send_response(correlation_id: &UUID4, message: &DataResponse) {
 /// callbacks queued in this scope run after that publication's pending callbacks. A panic that
 /// unwinds through this call latches a fatal callback dispatch failure.
 pub fn send_response_envelope(message: &DataResponseEnvelope) {
+    if crate::component::defer_sync_response_if_publishing(message) {
+        return;
+    }
+
+    send_response_envelope_direct(message);
+}
+
+pub(crate) fn send_response_envelope_direct(message: &DataResponseEnvelope) {
     let _publication = PublicationScope::enter();
     let correlation_id = message.correlation_id();
     dispatch_tap_response(correlation_id, message);
@@ -3006,6 +3014,7 @@ mod tests {
                 ts_init,
                 None,
                 Some(UUID4::from("00000000-0000-4000-8000-000000000004")),
+                None,
             )),
         );
         assert_typed_payload_round_trips(
@@ -3020,6 +3029,7 @@ mod tests {
                 ts_init,
                 None,
                 Some(UUID4::from("00000000-0000-4000-8000-000000000006")),
+                None,
             ),
         );
 
@@ -3961,6 +3971,7 @@ mod tests {
             0.into(),
             None,
             None, // correlation_id
+            None, // causation_id
         ));
         send_trading_command(endpoint, cmd);
 
@@ -4428,6 +4439,7 @@ mod tests {
                 0.into(),
                 None,
                 None, // correlation_id
+                None, // causation_id
             ));
             send_trading_command(cmd_endpoint, command);
             *command_sent_clone.borrow_mut() = true;
@@ -4530,6 +4542,7 @@ mod tests {
             0.into(),
             None,
             None, // correlation_id
+            None, // causation_id
         ));
         send_trading_command(cmd_endpoint, command);
 
@@ -4582,6 +4595,7 @@ mod tests {
                 0.into(),
                 None,
                 None, // correlation_id
+                None, // causation_id
             ));
             send_trading_command(mid_cmd_endpoint, command);
         });
@@ -4809,6 +4823,7 @@ mod tests {
             nautilus_core::UnixNanos::from(1),
             None,
             None, // correlation_id
+            None, // causation_id
         );
 
         send_trading_command(

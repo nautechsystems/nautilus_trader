@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -285,12 +285,17 @@ impl ExecutionClient for Sink {
             })
             .unwrap();
 
-        self.emitter.emit_order_submitted(&order);
+        self.emitter
+            .emit_order_submitted(&order, Some(command.command_id));
         let venue_id = VenueOrderId::from(format!("V-TTT-{index}"));
+        self.emitter.emit_order_accepted(
+            &order,
+            venue_id,
+            command.ts_init,
+            Some(command.command_id),
+        );
         self.emitter
-            .emit_order_accepted(&order, venue_id, command.ts_init);
-        self.emitter
-            .emit_order_canceled(&order, Some(venue_id), command.ts_init);
+            .emit_order_canceled(&order, Some(venue_id), command.ts_init, None);
         Ok(())
     }
 }

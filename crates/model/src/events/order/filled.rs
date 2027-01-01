@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -117,6 +117,7 @@ impl OrderFilled {
         position_id: Option<PositionId>,
         commission: Option<Money>,
         info: Option<IndexMap<Ustr, Ustr>>,
+        causation_id: Option<UUID4>,
     ) -> Self {
         Self {
             trader_id,
@@ -139,7 +140,7 @@ impl OrderFilled {
             position_id,
             commission,
             info,
-            causation_id: None,
+            causation_id,
         }
     }
 
@@ -516,6 +517,7 @@ mod tests {
             false,
             Some(PositionId::from("P-001")),
             Some(Money::new(2.5, Currency::USD())),
+            None,
             None,
         )
     }

@@ -69,6 +69,10 @@ class BacktestDataConfig:
     def optimize_file_loading(self) -> bool: ...
     @property
     def batch_deltas(self) -> bool: ...
+    @property
+    def instrument_type(self) -> model.NautilusInstrumentType | None: ...
+    @property
+    def params(self) -> dict | None: ...
     def __new__(
         cls,
         data_type: model.NautilusDataType,
@@ -84,6 +88,8 @@ class BacktestDataConfig:
         bar_types: typing.Sequence[str] | None = None,
         optimize_file_loading: bool | None = None,
         batch_deltas: bool | None = None,
+        instrument_type: model.NautilusInstrumentType | None = None,
+        params: dict | None = None,
     ) -> BacktestDataConfig: ...
 
 @typing.final
@@ -156,6 +162,7 @@ class BacktestEngine:
         liquidation_trigger_ratio: float | None = None,
         liquidation_cancel_open_orders: bool = True,
         order_priority_reset_policy: execution.OrderPriorityResetPolicy = execution.OrderPriorityResetPolicy.PRICE_CHANGE,
+        defer_option_settlement: bool = True,
     ) -> None: ...
     def change_fill_model(self, venue: model.Venue, fill_model: typing.Any) -> None: ...
     def add_data(
@@ -265,11 +272,11 @@ class BacktestEngineConfig:
         shutdown_on_error: bool | None = None,
         bypass_logging: bool | None = None,
         run_analysis: bool | None = None,
-        timeout_connection_secs: int | None = None,
-        timeout_reconciliation_secs: int | None = None,
-        timeout_portfolio_secs: int | None = None,
-        timeout_disconnection_secs: int | None = None,
-        delay_post_stop_secs: int | None = None,
+        timeout_connection_secs: float | None = None,
+        timeout_reconciliation_secs: float | None = None,
+        timeout_portfolio_secs: float | None = None,
+        timeout_disconnection_secs: float | None = None,
+        delay_post_stop_secs: float | None = None,
         logging: common.LoggerConfig | None = None,
         instance_id: core.UUID4 | None = None,
         cache: common.CacheConfig | None = None,
@@ -419,6 +426,8 @@ class BacktestVenueConfig:
     @property
     def use_reduce_only(self) -> bool: ...
     @property
+    def use_message_queue(self) -> bool: ...
+    @property
     def bar_execution(self) -> bool: ...
     @property
     def trade_execution(self) -> bool: ...
@@ -436,6 +445,8 @@ class BacktestVenueConfig:
     def queue_position(self) -> bool: ...
     @property
     def oto_trigger_mode(self) -> model.OtoTriggerMode: ...
+    @property
+    def defer_option_settlement(self) -> bool: ...
     @property
     def base_currency(self) -> model.Currency | None: ...
     @property
@@ -496,6 +507,8 @@ class BacktestVenueConfig:
         liquidation_trigger_ratio: float | None = None,
         liquidation_cancel_open_orders: bool | None = None,
         order_priority_reset_policy: execution.OrderPriorityResetPolicy | None = None,
+        use_message_queue: bool | None = None,
+        defer_option_settlement: bool | None = None,
     ) -> BacktestVenueConfig: ...
 
 @typing.final

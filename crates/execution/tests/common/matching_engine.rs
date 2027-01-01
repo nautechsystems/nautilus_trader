@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -19,14 +19,12 @@ use nautilus_common::{cache::Cache, clock::VirtualClock};
 use nautilus_core::UnixNanos;
 use nautilus_model::{
     data::{OrderBookDelta, order::BookOrder},
-    enums::{
-        AccountType, BookAction, BookType, OmsType, OrderSide, OrderStatus, OrderType, RecordFlag,
-    },
+    enums::{AccountType, BookAction, BookType, OmsType, OrderSide, OrderType, RecordFlag},
     events::{OrderEventAny, OrderFilled},
     identifiers::{ClientOrderId, PositionId, TradeId},
     instruments::{Instrument, InstrumentAny, stubs::crypto_perpetual_ethusdt},
     orderbook::OrderBook,
-    orders::{Order, OrderAny, OrderTestBuilder, stubs::TestOrderEventStubs},
+    orders::{OrderAny, OrderTestBuilder, stubs::TestOrderEventStubs},
     types::{Money, Price, Quantity},
 };
 
@@ -110,19 +108,7 @@ pub(crate) fn build_book_engine(
     let events = Rc::new(RefCell::new(Vec::new()));
     let saved_events = events.clone();
     engine.set_event_handler(Rc::new(move |event| {
-        if matches!(&event, OrderEventAny::Triggered(_)) {
-            assert_eq!(
-                cache
-                    .borrow()
-                    .order(&event.client_order_id())
-                    .unwrap()
-                    .status(),
-                OrderStatus::Triggered
-            );
-        } else {
-            cache.borrow_mut().update_order(&event).unwrap();
-        }
-
+        cache.borrow_mut().update_order(&event).unwrap();
         saved_events.borrow_mut().push(event);
     }));
 

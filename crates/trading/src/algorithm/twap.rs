@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -87,6 +87,7 @@ impl TwapAlgorithm {
             core.clock_mut().cancel_timer(timer_name);
         }
         core.remove_submit_params(&primary_id);
+        core.remove_submit_command_id(&primary_id);
         self.scheduled_orders.remove(&primary_id);
         log::info!("Completed TWAP execution for {primary_id}");
     }
@@ -1471,6 +1472,7 @@ mod tests {
             None,
             UUID4::new(),
             0.into(),
+            None,
             None,
             None,
         );

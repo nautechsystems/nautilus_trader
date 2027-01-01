@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -1149,6 +1149,7 @@ mod tests {
             AccountId::from("SIM-001"),
             UUID4::from("00000000-0000-4000-8000-000000000001"),
             UnixNanos::from(1),
+            None,
             None,
             None,
         ));

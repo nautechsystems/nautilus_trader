@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -13,16 +13,15 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use std::{num::NonZeroUsize, time::Duration};
+use std::{fmt::Debug, num::NonZeroUsize};
 
-use ahash::{AHashMap, AHashSet};
+use ahash::AHashMap;
+use indexmap::IndexSet;
 use jiff::{SignedDuration, Timestamp};
 use nautilus_common::{
     actor::{DataActor, DataActorCore},
-    config::ConfigError,
     enums::LogColor,
     log_info, nautilus_actor,
-    timer::TimeEvent,
 };
 use nautilus_model::{
     data::{
@@ -36,7 +35,13 @@ use nautilus_model::{
 };
 
 use super::config::DataTesterConfig;
-use crate::testers::timestamps::{warn_if_implausible_optional, warn_if_implausible_unix_nanos};
+use crate::testers::{
+    book::{resolve_book_depth, resolve_book_interval},
+    timestamps::{warn_if_implausible_optional, warn_if_implausible_unix_nanos},
+};
+
+const DEFAULT_LOOKBACK: SignedDuration = SignedDuration::from_hours(1);
+const DEFAULT_LOOKBACK_FUNDING_RATES: SignedDuration = SignedDuration::from_hours(7 * 24);
 
 /// A data tester actor for live testing market data subscriptions.
 ///
@@ -56,215 +61,56 @@ pub struct DataTester {
 nautilus_actor!(DataTester);
 
 impl DataActor for DataTester {
-    #[expect(
-        clippy::too_many_lines,
-        reason = "startup subscribes to each configured data scenario explicitly"
-    )]
     fn on_start(&mut self) -> anyhow::Result<()> {
         let instrument_ids = self.config.instrument_ids.clone();
-        let client_id = self.config.client_id;
-        let subscribe_params = self.config.subscribe_params.clone();
-        let request_params = self.config.request_params.clone();
-        let stats_interval_secs = self.config.stats_interval_secs;
-        let request_end = self.config.request_end;
-        let request_anchor = request_end.unwrap_or_else(|| self.clock().utc_now());
-        let request_start = self
+        let request_anchor = self
             .config
-            .request_start
-            .unwrap_or_else(|| request_anchor - SignedDuration::from_hours(1));
-        let request_limit = self.config.request_limit;
+            .request_end
+            .unwrap_or_else(|| self.clock().utc_now());
+        let request_start = self.resolve_request_start(request_anchor, DEFAULT_LOOKBACK);
 
-        // Request instruments if configured
         if self.config.request_instruments {
-            let mut venues = AHashSet::new();
-            for instrument_id in &instrument_ids {
-                venues.insert(instrument_id.venue);
-            }
-
+            let venues: IndexSet<_> = instrument_ids.iter().map(|id| id.venue).collect();
             for venue in venues {
-                let _ = self.request_instruments(
+                if let Err(e) = self.request_instruments(
                     Some(venue),
                     None,
                     None,
-                    client_id,
-                    request_params.clone(),
-                );
-            }
-        }
-
-        let book_depth = self
-            .config
-            .book_depth
-            .map(|depth| {
-                NonZeroUsize::new(depth)
-                    .ok_or_else(|| ConfigError::range("book_depth", "must be positive, was 0"))
-            })
-            .transpose()?;
-
-        // Subscribe to data for each instrument
-        for instrument_id in instrument_ids {
-            if self.config.subscribe_instrument {
-                self.subscribe_instrument(instrument_id, client_id, subscribe_params.clone());
-            }
-
-            if self.config.subscribe_book_deltas {
-                self.subscribe_book_deltas(
-                    instrument_id,
-                    self.config.book_type,
-                    book_depth,
-                    client_id,
-                    self.config.manage_book,
-                    subscribe_params.clone(),
-                );
-
-                if self.config.manage_book {
-                    let book = OrderBook::new(instrument_id, self.config.book_type);
-                    self.books.insert(instrument_id, book);
-                }
-            }
-
-            if self.config.subscribe_book_at_interval {
-                self.subscribe_book_at_interval(
-                    instrument_id,
-                    self.config.book_type,
-                    book_depth,
-                    NonZeroUsize::new(self.config.book_interval_ms).ok_or_else(|| {
-                        ConfigError::range("book_interval_ms", "must be positive, was 0")
-                    })?,
-                    client_id,
-                    subscribe_params.clone(),
-                );
-            }
-
-            if self.config.subscribe_book_depth {
-                self.subscribe_book_depth(
-                    instrument_id,
-                    self.config.book_type,
-                    book_depth,
-                    client_id,
-                    self.config.manage_book
-                        && !self.config.subscribe_book_deltas
-                        && !self.config.subscribe_book_at_interval,
-                    subscribe_params.clone(),
-                );
-            }
-
-            if self.config.subscribe_quotes {
-                self.subscribe_quotes(instrument_id, client_id, subscribe_params.clone());
-            }
-
-            if self.config.subscribe_trades {
-                self.subscribe_trades(instrument_id, client_id, subscribe_params.clone());
-            }
-
-            if self.config.subscribe_mark_prices {
-                self.subscribe_mark_prices(instrument_id, client_id, subscribe_params.clone());
-            }
-
-            if self.config.subscribe_index_prices {
-                self.subscribe_index_prices(instrument_id, client_id, subscribe_params.clone());
-            }
-
-            if self.config.subscribe_funding_rates {
-                self.subscribe_funding_rates(instrument_id, client_id, subscribe_params.clone());
-            }
-
-            if self.config.subscribe_instrument_status {
-                self.subscribe_instrument_status(
-                    instrument_id,
-                    client_id,
-                    subscribe_params.clone(),
-                );
-            }
-
-            if self.config.subscribe_instrument_close {
-                self.subscribe_instrument_close(instrument_id, client_id, subscribe_params.clone());
-            }
-
-            if self.config.subscribe_option_greeks {
-                self.subscribe_option_greeks(instrument_id, client_id, subscribe_params.clone());
-            }
-
-            if self.config.request_quotes
-                && let Err(e) = self.request_quotes(
-                    instrument_id,
-                    Some(request_start),
-                    request_end,
-                    request_limit,
-                    client_id,
-                    request_params.clone(),
-                )
-            {
-                log::error!("Failed to request quotes for {instrument_id}: {e}");
-            }
-
-            self.request_book_data(instrument_id, book_depth, request_start);
-
-            if self.config.request_trades
-                && let Err(e) = self.request_trades(
-                    instrument_id,
-                    Some(request_start),
-                    request_end,
-                    request_limit,
-                    client_id,
-                    request_params.clone(),
-                )
-            {
-                log::error!("Failed to request trades for {instrument_id}: {e}");
-            }
-
-            if self.config.request_funding_rates {
-                let start = self
-                    .config
-                    .request_start
-                    .unwrap_or_else(|| request_anchor - SignedDuration::from_hours(7 * 24));
-
-                if let Err(e) = self.request_funding_rates(
-                    instrument_id,
-                    Some(start),
-                    request_end,
-                    request_limit,
-                    client_id,
-                    request_params.clone(),
+                    self.config.client_id,
+                    self.config.request_params.clone(),
                 ) {
-                    log::error!("Failed to request funding rates for {instrument_id}: {e}");
+                    log::error!("Failed to request instruments for {venue}: {e}");
                 }
             }
         }
 
-        // Subscribe to bars
-        if let Some(bar_types) = self.config.bar_types.clone() {
-            for bar_type in bar_types {
-                if self.config.subscribe_bars {
-                    self.subscribe_bars(bar_type, client_id, subscribe_params.clone());
-                }
-
-                if self.config.request_bars
-                    && let Err(e) = self.request_bars(
-                        bar_type,
-                        Some(request_start),
-                        request_end,
-                        request_limit,
-                        client_id,
-                        request_params.clone(),
-                    )
-                {
-                    log::error!("Failed to request bars for {bar_type}: {e}");
-                }
-            }
+        let book_depth = resolve_book_depth(self.config.book_depth)?;
+        for instrument_id in instrument_ids {
+            self.subscribe_instrument_data(instrument_id, book_depth)?;
+            self.request_instrument_data(instrument_id, book_depth, request_start, request_anchor);
         }
 
-        // Set up stats timer
-        if stats_interval_secs > 0 {
-            self.clock().set_timer(
-                "STATS-TIMER",
-                Duration::from_secs(stats_interval_secs),
-                None,
-                None,
-                None,
-                Some(true),
-                Some(false),
-            )?;
+        for bar_type in self.config.bar_types.clone().unwrap_or_default() {
+            if self.config.subscribe_bars {
+                self.subscribe_bars(
+                    bar_type,
+                    self.config.client_id,
+                    self.config.subscribe_params.clone(),
+                );
+            }
+
+            if self.config.request_bars
+                && let Err(e) = self.request_bars(
+                    bar_type,
+                    Some(request_start),
+                    self.config.request_end,
+                    self.config.request_limit,
+                    self.config.client_id,
+                    self.config.request_params.clone(),
+                )
+            {
+                log::error!("Failed to request bars for {bar_type}: {e}");
+            }
         }
 
         Ok(())
@@ -275,88 +121,20 @@ impl DataActor for DataTester {
             return Ok(());
         }
 
-        let instrument_ids = self.config.instrument_ids.clone();
-        let client_id = self.config.client_id;
-        let subscribe_params = self.config.subscribe_params.clone();
+        for instrument_id in self.config.instrument_ids.clone() {
+            self.unsubscribe_instrument_data(instrument_id)?;
+        }
 
-        for instrument_id in instrument_ids {
-            if self.config.subscribe_instrument {
-                self.unsubscribe_instrument(instrument_id, client_id, subscribe_params.clone());
-            }
-
-            if self.config.subscribe_book_deltas {
-                self.unsubscribe_book_deltas(instrument_id, client_id, subscribe_params.clone());
-            }
-
-            if self.config.subscribe_book_at_interval {
-                self.unsubscribe_book_at_interval(
-                    instrument_id,
-                    NonZeroUsize::new(self.config.book_interval_ms).ok_or_else(|| {
-                        ConfigError::range("book_interval_ms", "must be positive, was 0")
-                    })?,
-                    client_id,
-                    subscribe_params.clone(),
+        if self.config.subscribe_bars {
+            for bar_type in self.config.bar_types.clone().unwrap_or_default() {
+                self.unsubscribe_bars(
+                    bar_type,
+                    self.config.client_id,
+                    self.config.subscribe_params.clone(),
                 );
-            }
-
-            if self.config.subscribe_book_depth {
-                self.unsubscribe_book_depth(instrument_id, client_id, subscribe_params.clone());
-            }
-
-            if self.config.subscribe_quotes {
-                self.unsubscribe_quotes(instrument_id, client_id, subscribe_params.clone());
-            }
-
-            if self.config.subscribe_trades {
-                self.unsubscribe_trades(instrument_id, client_id, subscribe_params.clone());
-            }
-
-            if self.config.subscribe_mark_prices {
-                self.unsubscribe_mark_prices(instrument_id, client_id, subscribe_params.clone());
-            }
-
-            if self.config.subscribe_index_prices {
-                self.unsubscribe_index_prices(instrument_id, client_id, subscribe_params.clone());
-            }
-
-            if self.config.subscribe_funding_rates {
-                self.unsubscribe_funding_rates(instrument_id, client_id, subscribe_params.clone());
-            }
-
-            if self.config.subscribe_instrument_status {
-                self.unsubscribe_instrument_status(
-                    instrument_id,
-                    client_id,
-                    subscribe_params.clone(),
-                );
-            }
-
-            if self.config.subscribe_instrument_close {
-                self.unsubscribe_instrument_close(
-                    instrument_id,
-                    client_id,
-                    subscribe_params.clone(),
-                );
-            }
-
-            if self.config.subscribe_option_greeks {
-                self.unsubscribe_option_greeks(instrument_id, client_id, subscribe_params.clone());
             }
         }
 
-        if let Some(bar_types) = self.config.bar_types.clone() {
-            for bar_type in bar_types {
-                if self.config.subscribe_bars {
-                    self.unsubscribe_bars(bar_type, client_id, subscribe_params.clone());
-                }
-            }
-        }
-
-        Ok(())
-    }
-
-    fn on_time_event(&mut self, _event: &TimeEvent) -> anyhow::Result<()> {
-        // Timer events are used by the actor but don't require specific handling
         Ok(())
     }
 
@@ -501,15 +279,7 @@ impl DataActor for DataTester {
         }
 
         if self.config.log_data {
-            log_info!(
-                "Received {} historical book deltas",
-                deltas.len(),
-                color = LogColor::Cyan
-            );
-
-            for delta in deltas.iter().take(5) {
-                log_info!("  {delta:?}", color = LogColor::Cyan);
-            }
+            log_historical_records("book deltas", deltas);
         }
 
         Ok(())
@@ -521,23 +291,7 @@ impl DataActor for DataTester {
         }
 
         if self.config.log_data {
-            log_info!(
-                "Received {} historical trades",
-                trades.len(),
-                color = LogColor::Cyan
-            );
-
-            for trade in trades.iter().take(5) {
-                log_info!("  {trade:?}", color = LogColor::Cyan);
-            }
-
-            if trades.len() > 5 {
-                log_info!(
-                    "  ... and {} more trades",
-                    trades.len() - 5,
-                    color = LogColor::Cyan
-                );
-            }
+            log_historical_records("trades", trades);
         }
         Ok(())
     }
@@ -548,23 +302,7 @@ impl DataActor for DataTester {
         }
 
         if self.config.log_data {
-            log_info!(
-                "Received {} historical quotes",
-                quotes.len(),
-                color = LogColor::Cyan
-            );
-
-            for quote in quotes.iter().take(5) {
-                log_info!("  {quote:?}", color = LogColor::Cyan);
-            }
-
-            if quotes.len() > 5 {
-                log_info!(
-                    "  ... and {} more quotes",
-                    quotes.len() - 5,
-                    color = LogColor::Cyan
-                );
-            }
+            log_historical_records("quotes", quotes);
         }
         Ok(())
     }
@@ -583,23 +321,7 @@ impl DataActor for DataTester {
         }
 
         if self.config.log_data {
-            log_info!(
-                "Received {} historical funding rates",
-                funding_rates.len(),
-                color = LogColor::Cyan
-            );
-
-            for rate in funding_rates.iter().take(5) {
-                log_info!("  {rate:?}", color = LogColor::Cyan);
-            }
-
-            if funding_rates.len() > 5 {
-                log_info!(
-                    "  ... and {} more funding rates",
-                    funding_rates.len() - 5,
-                    color = LogColor::Cyan
-                );
-            }
+            log_historical_records("funding rates", funding_rates);
         }
         Ok(())
     }
@@ -610,23 +332,7 @@ impl DataActor for DataTester {
         }
 
         if self.config.log_data {
-            log_info!(
-                "Received {} historical bars",
-                bars.len(),
-                color = LogColor::Cyan
-            );
-
-            for bar in bars.iter().take(5) {
-                log_info!("  {bar:?}", color = LogColor::Cyan);
-            }
-
-            if bars.len() > 5 {
-                log_info!(
-                    "  ... and {} more bars",
-                    bars.len() - 5,
-                    color = LogColor::Cyan
-                );
-            }
+            log_historical_records("bars", bars);
         }
         Ok(())
     }
@@ -643,19 +349,243 @@ impl DataTester {
         }
     }
 
+    fn subscribe_instrument_data(
+        &mut self,
+        instrument_id: InstrumentId,
+        book_depth: Option<NonZeroUsize>,
+    ) -> anyhow::Result<()> {
+        let client_id = self.config.client_id;
+        let params = self.config.subscribe_params.clone();
+        if self.config.subscribe_instrument {
+            self.subscribe_instrument(instrument_id, client_id, params.clone());
+        }
+
+        self.subscribe_book_data(instrument_id, book_depth)?;
+
+        if self.config.subscribe_quotes {
+            self.subscribe_quotes(instrument_id, client_id, params.clone());
+        }
+
+        if self.config.subscribe_trades {
+            self.subscribe_trades(instrument_id, client_id, params.clone());
+        }
+
+        if self.config.subscribe_mark_prices {
+            self.subscribe_mark_prices(instrument_id, client_id, params.clone());
+        }
+
+        if self.config.subscribe_index_prices {
+            self.subscribe_index_prices(instrument_id, client_id, params.clone());
+        }
+
+        if self.config.subscribe_funding_rates {
+            self.subscribe_funding_rates(instrument_id, client_id, params.clone());
+        }
+
+        if self.config.subscribe_instrument_status {
+            self.subscribe_instrument_status(instrument_id, client_id, params.clone());
+        }
+
+        if self.config.subscribe_instrument_close {
+            self.subscribe_instrument_close(instrument_id, client_id, params.clone());
+        }
+
+        if self.config.subscribe_option_greeks {
+            self.subscribe_option_greeks(instrument_id, client_id, params);
+        }
+
+        Ok(())
+    }
+
+    fn subscribe_book_data(
+        &mut self,
+        instrument_id: InstrumentId,
+        depth: Option<NonZeroUsize>,
+    ) -> anyhow::Result<()> {
+        let book_type = self.config.book_type;
+        let client_id = self.config.client_id;
+        let params = self.config.subscribe_params.clone();
+
+        if self.config.subscribe_book_deltas {
+            self.subscribe_book_deltas(
+                instrument_id,
+                book_type,
+                depth,
+                client_id,
+                self.config.manage_book,
+                params.clone(),
+            );
+
+            if self.config.manage_book {
+                let book = OrderBook::new(instrument_id, book_type);
+                self.books.insert(instrument_id, book);
+            }
+        }
+
+        if self.config.subscribe_book_at_interval {
+            self.subscribe_book_at_interval(
+                instrument_id,
+                book_type,
+                depth,
+                resolve_book_interval(self.config.book_interval_ms)?,
+                client_id,
+                params.clone(),
+            );
+        }
+
+        if self.config.subscribe_book_depth {
+            self.subscribe_book_depth(
+                instrument_id,
+                book_type,
+                depth,
+                client_id,
+                self.config.manage_book
+                    && !self.config.subscribe_book_deltas
+                    && !self.config.subscribe_book_at_interval,
+                params,
+            );
+        }
+
+        Ok(())
+    }
+
+    fn unsubscribe_instrument_data(&mut self, instrument_id: InstrumentId) -> anyhow::Result<()> {
+        let client_id = self.config.client_id;
+        let params = self.config.subscribe_params.clone();
+        if self.config.subscribe_instrument {
+            self.unsubscribe_instrument(instrument_id, client_id, params.clone());
+        }
+
+        self.unsubscribe_book_data(instrument_id)?;
+
+        if self.config.subscribe_quotes {
+            self.unsubscribe_quotes(instrument_id, client_id, params.clone());
+        }
+
+        if self.config.subscribe_trades {
+            self.unsubscribe_trades(instrument_id, client_id, params.clone());
+        }
+
+        if self.config.subscribe_mark_prices {
+            self.unsubscribe_mark_prices(instrument_id, client_id, params.clone());
+        }
+
+        if self.config.subscribe_index_prices {
+            self.unsubscribe_index_prices(instrument_id, client_id, params.clone());
+        }
+
+        if self.config.subscribe_funding_rates {
+            self.unsubscribe_funding_rates(instrument_id, client_id, params.clone());
+        }
+
+        if self.config.subscribe_instrument_status {
+            self.unsubscribe_instrument_status(instrument_id, client_id, params.clone());
+        }
+
+        if self.config.subscribe_instrument_close {
+            self.unsubscribe_instrument_close(instrument_id, client_id, params.clone());
+        }
+
+        if self.config.subscribe_option_greeks {
+            self.unsubscribe_option_greeks(instrument_id, client_id, params);
+        }
+
+        Ok(())
+    }
+
+    fn unsubscribe_book_data(&mut self, instrument_id: InstrumentId) -> anyhow::Result<()> {
+        let client_id = self.config.client_id;
+        let params = self.config.subscribe_params.clone();
+        if self.config.subscribe_book_deltas {
+            self.unsubscribe_book_deltas(instrument_id, client_id, params.clone());
+        }
+
+        if self.config.subscribe_book_at_interval {
+            self.unsubscribe_book_at_interval(
+                instrument_id,
+                resolve_book_interval(self.config.book_interval_ms)?,
+                client_id,
+                params.clone(),
+            );
+        }
+
+        if self.config.subscribe_book_depth {
+            self.unsubscribe_book_depth(instrument_id, client_id, params);
+        }
+
+        Ok(())
+    }
+
+    fn request_instrument_data(
+        &mut self,
+        instrument_id: InstrumentId,
+        book_depth: Option<NonZeroUsize>,
+        start: Timestamp,
+        anchor: Timestamp,
+    ) {
+        let end = self.config.request_end;
+        let limit = self.config.request_limit;
+        let client_id = self.config.client_id;
+
+        if self.config.request_quotes
+            && let Err(e) = self.request_quotes(
+                instrument_id,
+                Some(start),
+                end,
+                limit,
+                client_id,
+                self.config.request_params.clone(),
+            )
+        {
+            log::error!("Failed to request quotes for {instrument_id}: {e}");
+        }
+
+        self.request_book_data(instrument_id, book_depth, start);
+
+        if self.config.request_trades
+            && let Err(e) = self.request_trades(
+                instrument_id,
+                Some(start),
+                end,
+                limit,
+                client_id,
+                self.config.request_params.clone(),
+            )
+        {
+            log::error!("Failed to request trades for {instrument_id}: {e}");
+        }
+
+        if self.config.request_funding_rates {
+            let start = self.resolve_request_start(anchor, DEFAULT_LOOKBACK_FUNDING_RATES);
+
+            if let Err(e) = self.request_funding_rates(
+                instrument_id,
+                Some(start),
+                end,
+                limit,
+                client_id,
+                self.config.request_params.clone(),
+            ) {
+                log::error!("Failed to request funding rates for {instrument_id}: {e}");
+            }
+        }
+    }
+
     fn request_book_data(
         &mut self,
         instrument_id: InstrumentId,
         depth: Option<NonZeroUsize>,
         start: Timestamp,
     ) {
-        if self.config.request_book_snapshot {
-            let _ = self.request_book_snapshot(
+        if self.config.request_book_snapshot
+            && let Err(e) = self.request_book_snapshot(
                 instrument_id,
                 depth,
                 self.config.client_id,
                 self.config.request_params.clone(),
-            );
+            )
+        {
+            log::error!("Failed to request book snapshot for {instrument_id}: {e}");
         }
 
         if self.config.request_book_deltas
@@ -670,5 +600,33 @@ impl DataTester {
         {
             log::error!("Failed to request book deltas for {instrument_id}: {e}");
         }
+    }
+
+    fn resolve_request_start(&self, anchor: Timestamp, lookback: SignedDuration) -> Timestamp {
+        self.config
+            .request_start
+            .unwrap_or_else(|| anchor - lookback)
+    }
+}
+
+fn log_historical_records<T: Debug>(kind: &str, records: &[T]) {
+    const PREVIEW_COUNT: usize = 5;
+
+    log_info!(
+        "Received {} historical {kind}",
+        records.len(),
+        color = LogColor::Cyan
+    );
+
+    for record in records.iter().take(PREVIEW_COUNT) {
+        log_info!("  {record:?}", color = LogColor::Cyan);
+    }
+
+    if records.len() > PREVIEW_COUNT {
+        log_info!(
+            "  ... and {} more {kind}",
+            records.len() - PREVIEW_COUNT,
+            color = LogColor::Cyan
+        );
     }
 }

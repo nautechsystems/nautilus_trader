@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -27,6 +27,8 @@ use nautilus_model::{
     identifiers::{ClientId, InstrumentId},
 };
 use serde::{Deserialize, Serialize};
+
+use crate::testers::book::{resolve_book_depth, resolve_book_interval};
 
 /// Configuration for the data tester actor.
 #[derive(Clone, Debug, Serialize, Deserialize, bon::Builder)]
@@ -144,9 +146,6 @@ pub struct DataTesterConfig {
     /// Whether to log received data.
     #[builder(default = true)]
     pub log_data: bool,
-    /// Stats logging interval in seconds (0 to disable).
-    #[builder(default = 5)]
-    pub stats_interval_secs: u64,
     /// Start time for historical book deltas, quotes, trades, bars, and funding rates.
     /// The default lookback is one hour, or seven days for funding rates, from the configured end
     /// or current time.
@@ -181,17 +180,8 @@ impl DataTesterConfig {
     pub fn validate(&self) -> ConfigResult<()> {
         let mut errors = ConfigErrorCollector::new();
 
-        errors.check(
-            self.book_interval_ms > 0,
-            ConfigError::range("book_interval_ms", "must be positive, was 0"),
-        );
-
-        if let Some(book_depth) = self.book_depth {
-            errors.check(
-                book_depth > 0,
-                ConfigError::range("book_depth", "must be positive, was 0"),
-            );
-        }
+        errors.collect(resolve_book_interval(self.book_interval_ms).map(drop));
+        errors.collect(resolve_book_depth(self.book_depth).map(drop));
 
         if let (Some(start), Some(end)) = (self.request_start, self.request_end) {
             errors.check(
@@ -207,44 +197,9 @@ impl DataTesterConfig {
     #[must_use]
     pub fn new(client_id: ClientId, instrument_ids: Vec<InstrumentId>) -> Self {
         Self {
-            base: DataActorConfig::default(),
             instrument_ids,
             client_id: Some(client_id),
-            bar_types: None,
-            subscribe_book_deltas: false,
-            subscribe_book_depth: false,
-            subscribe_book_at_interval: false,
-            subscribe_quotes: false,
-            subscribe_trades: false,
-            subscribe_mark_prices: false,
-            subscribe_index_prices: false,
-            subscribe_funding_rates: false,
-            subscribe_bars: false,
-
-            subscribe_instrument: false,
-            subscribe_instrument_status: false,
-            subscribe_instrument_close: false,
-            subscribe_option_greeks: false,
-            subscribe_params: None,
-            request_params: None,
-            can_unsubscribe: true,
-            request_instruments: false,
-            request_quotes: false,
-            request_trades: false,
-            request_bars: false,
-            request_book_snapshot: false,
-            request_book_deltas: false,
-            request_funding_rates: false,
-            book_type: BookType::L2_MBP,
-            book_depth: None,
-            book_interval_ms: 1000,
-            book_levels_to_print: 10,
-            manage_book: true,
-            log_data: true,
-            stats_interval_secs: 5,
-            request_start: None,
-            request_end: None,
-            request_limit: None,
+            ..Default::default()
         }
     }
 }

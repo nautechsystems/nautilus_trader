@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -49,19 +49,8 @@ pub extern "C" fn quote_tick_new(
     )
 }
 
-/// # Panics
-///
-/// Panics if any field of the two `QuoteTick` instances differs.
 #[unsafe(no_mangle)]
 pub extern "C" fn quote_tick_eq(lhs: &QuoteTick, rhs: &QuoteTick) -> u8 {
-    assert_eq!(lhs.ask_price, rhs.ask_price);
-    assert_eq!(lhs.ask_size, rhs.ask_size);
-    assert_eq!(lhs.bid_price, rhs.bid_price);
-    assert_eq!(lhs.bid_size, rhs.bid_size);
-    assert_eq!(lhs.ts_event, rhs.ts_event);
-    assert_eq!(lhs.ts_init, rhs.ts_init);
-    assert_eq!(lhs.instrument_id.symbol, rhs.instrument_id.symbol);
-    assert_eq!(lhs.instrument_id.venue, rhs.instrument_id.venue);
     u8::from(lhs == rhs)
 }
 
@@ -76,4 +65,105 @@ pub extern "C" fn quote_tick_hash(delta: &QuoteTick) -> u64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn quote_tick_to_cstr(quote: &QuoteTick) -> *const c_char {
     str_to_cstr(&quote.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+
+    #[rstest]
+    fn test_quote_tick_eq_returns_one_for_equal_and_zero_for_different_quotes() {
+        let base = QuoteTick::new(
+            InstrumentId::from("ETHUSDT-PERP.BINANCE"),
+            Price::from("100.00"),
+            Price::from("100.50"),
+            Quantity::from("1.00"),
+            Quantity::from("2.00"),
+            UnixNanos::from(1),
+            UnixNanos::from(2),
+        );
+
+        assert_eq!(quote_tick_eq(&base, &base), 1);
+
+        let variants = [
+            QuoteTick::new(
+                InstrumentId::from("BTCUSDT-PERP.BINANCE"),
+                base.bid_price,
+                base.ask_price,
+                base.bid_size,
+                base.ask_size,
+                base.ts_event,
+                base.ts_init,
+            ),
+            QuoteTick::new(
+                InstrumentId::from("ETHUSDT-PERP.BYBIT"),
+                base.bid_price,
+                base.ask_price,
+                base.bid_size,
+                base.ask_size,
+                base.ts_event,
+                base.ts_init,
+            ),
+            QuoteTick::new(
+                base.instrument_id,
+                Price::from("99.00"),
+                base.ask_price,
+                base.bid_size,
+                base.ask_size,
+                base.ts_event,
+                base.ts_init,
+            ),
+            QuoteTick::new(
+                base.instrument_id,
+                base.bid_price,
+                Price::from("101.00"),
+                base.bid_size,
+                base.ask_size,
+                base.ts_event,
+                base.ts_init,
+            ),
+            QuoteTick::new(
+                base.instrument_id,
+                base.bid_price,
+                base.ask_price,
+                Quantity::from("3.00"),
+                base.ask_size,
+                base.ts_event,
+                base.ts_init,
+            ),
+            QuoteTick::new(
+                base.instrument_id,
+                base.bid_price,
+                base.ask_price,
+                base.bid_size,
+                Quantity::from("4.00"),
+                base.ts_event,
+                base.ts_init,
+            ),
+            QuoteTick::new(
+                base.instrument_id,
+                base.bid_price,
+                base.ask_price,
+                base.bid_size,
+                base.ask_size,
+                UnixNanos::from(10),
+                base.ts_init,
+            ),
+            QuoteTick::new(
+                base.instrument_id,
+                base.bid_price,
+                base.ask_price,
+                base.bid_size,
+                base.ask_size,
+                base.ts_event,
+                UnixNanos::from(20),
+            ),
+        ];
+
+        for other in &variants {
+            assert_eq!(quote_tick_eq(&base, other), 0);
+        }
+    }
 }

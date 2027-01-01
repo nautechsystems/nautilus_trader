@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -82,6 +82,7 @@ fn accepted_market_order(quantity: Quantity) -> MarketOrder {
         UnixNanos::default(),
         UnixNanos::default(),
         false,
+        None,
     );
 
     order.apply(OrderEventAny::Accepted(accepted)).unwrap();
@@ -110,6 +111,7 @@ fn fill_events(count: u64) -> Vec<OrderEventAny> {
                 i.into(),
                 i.into(),
                 false,
+                None,
                 None,
                 None,
                 None,

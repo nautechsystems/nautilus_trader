@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -2277,6 +2277,16 @@ async fn test_http_request_order_status_reports_paginates_pending_spreads() {
 #[tokio::test]
 async fn test_http_request_fill_reports_routes_spread_request(#[case] spread_endpoint: bool) {
     let state = Arc::new(TestServerState::default());
+    let mut response = load_test_data("http_get_spread_trades.json");
+    for (trade_id, ts) in [("9000", "1699999999999"), ("9002", "1700000002001")] {
+        let mut outside = response["data"][0].clone();
+        outside["tradeId"] = json!(trade_id);
+        outside["ts"] = json!(ts);
+        outside["legs"][0]["fee"] = json!("");
+        response["data"].as_array_mut().unwrap().push(outside);
+    }
+
+    *state.spread_trades_response.lock().await = Some(response);
     let addr = start_test_server(state.clone()).await;
     let base_url = format!("http://{addr}");
 

@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -47,8 +47,7 @@ impl Symbol {
         let py_tuple: &Bound<'_, PyTuple> = state.cast::<PyTuple>()?;
         let binding = py_tuple.get_item(0)?;
         let value = binding.cast::<PyString>()?.extract::<&str>()?;
-        let validated = Self::new_checked(value).map_err(to_pyvalue_err)?;
-        self.set_inner(validated.as_str());
+        *self = Self::new_checked(value).map_err(to_pyvalue_err)?;
         Ok(())
     }
 

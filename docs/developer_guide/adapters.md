@@ -812,6 +812,26 @@ invariant instead of sharing it merely to avoid passing a message. Use `Ustr` fo
 when interning reduces allocation or comparison cost. Keep unique request IDs and short-lived payload text in
 their natural types.
 
+#### Common state names
+
+Use these field names when adding or changing state with the corresponding role. Choose adapter-owned
+collections according to the rules above and use shared types where the [shared baseline](#shared-baseline)
+requires them. Qualify narrower roles, such as `pending_subscription_requests` for wire requests limited
+to subscription changes. Use `pending_commands` when tracking one outstanding operation per order.
+
+| Preferred name     | Tracks                                                                           | Key                               | Lifetime                                                                        |
+| ------------------ | -------------------------------------------------------------------------------- | --------------------------------- | ------------------------------------------------------------------------------- |
+| `book_sync`        | Snapshot acceptance, sequencing, and recovery in `BookSyncTracker`.              | Book, market, or venue stream ID. | While the book, market, or stream is tracked, including across reconnects.      |
+| `subscriptions`    | Topic intent, confirmation, and reference counts in `SubscriptionState`.         | Stable topic key.                 | While desired or pending unsubscribe. Reconnect clears pending unsubscriptions. |
+| `pending_requests` | Wire request metadata used to correlate a response.                              | Protocol request ID.              | Until the response is handled or the request is retired.                        |
+| `pending_commands` | An outstanding order operation that can span several wire requests or updates.   | `ClientOrderId`.                  | Until the operation resolves.                                                   |
+| `order_identities` | Stable routing fields for tracked orders (`OrderIdentity`).                      | `ClientOrderId`.                  | While the order can produce owned updates.                                      |
+| `order_contexts`   | Order identity and submitted fields used to build later events (`OrderContext`). | Order ID used for lookup.         | While the order can produce owned updates.                                      |
+
+See [Order book recovery](#order-book-recovery-ownership),
+[Subscription management](#subscription-management), and
+[Tracked and external execution updates](#tracked-and-external-execution-updates) for the lifecycle rules.
+
 ### Connection lifecycle (`connect`)
 
 Treat each lifecycle method as a contract:
@@ -1231,9 +1251,9 @@ Venue rules determine how each adapter replaces a book and which snapshots it ac
   existing socket. See
   [Deribit sequence gap recovery](../integrations/deribit.md#sequence-gap-recovery) for timer
   defaults and live validation.
-- **Kraken**: replaces subscriptions with an unsubscribe/subscribe pair. Spot matches
-  acknowledgements by request ID and queues all book commands and replay in connection order.
-  A confirmed replay can satisfy an in-flight recovery. Futures matches by feed and product,
+- **Kraken**: replaces subscriptions with an unsubscribe/subscribe pair. Spot and live Futures match
+  acknowledgements by request ID and queue all book commands and replay in connection order.
+  A confirmed replay can satisfy an in-flight recovery. Demo Futures matches by feed and product,
   binds writes to the observed connection, and confirms each transition before proceeding. See
   [Kraken order book recovery](../integrations/kraken.md#order-book-recovery) for defaults and validation.
 

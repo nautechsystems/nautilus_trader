@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -20,11 +20,10 @@ use std::collections::HashSet;
 use alloy::signers::local::PrivateKeySigner;
 use alloy_primitives::{Address, B256, U256};
 use anyhow::Context;
-#[cfg(test)]
-use nautilus_core::string::secret::REDACTED;
 use nautilus_core::{
     serialization::{
-        deserialize_decimal, serialize_decimal_as_str, serialize_optional_decimal_as_str,
+        deserialize_decimal, deserialize_optional_decimal, serialize_decimal_as_str,
+        serialize_optional_decimal_as_str,
     },
     string::secret::SecretString,
 };
@@ -138,7 +137,7 @@ pub struct DeriveOrderParams {
         default,
         skip_serializing_if = "Option::is_none",
         serialize_with = "serialize_optional_decimal_as_str",
-        deserialize_with = "nautilus_core::serialization::deserialize_optional_decimal"
+        deserialize_with = "deserialize_optional_decimal"
     )]
     pub trigger_price: Option<Decimal>,
     /// Trigger price source for `private/order`; omitted for normal orders.
@@ -177,7 +176,7 @@ pub struct DeriveReplaceParams {
         default,
         skip_serializing_if = "Option::is_none",
         serialize_with = "serialize_optional_decimal_as_str",
-        deserialize_with = "nautilus_core::serialization::deserialize_optional_decimal"
+        deserialize_with = "deserialize_optional_decimal"
     )]
     pub expected_filled_amount: Option<Decimal>,
 }
@@ -484,7 +483,7 @@ impl DeriveGetPositionsParams {
 
 /// Builds typed params for a signed `private/order` request.
 ///
-/// `wallet` is the owner address, `signer_address` the session-key address,
+/// `wallet` is the owner address, `signer` the session-key signer,
 /// and `nonce` / `signature_expiry_sec` come from
 /// [`crate::signing::nonce::NonceManager`] and the configured expiry policy.
 /// `explicit_price` overrides the limit price slot. Callers must supply it
@@ -511,28 +510,30 @@ pub fn order_to_derive_payload(
     max_fee: Decimal,
     explicit_price: Option<Decimal>,
 ) -> anyhow::Result<DeriveOrderParams> {
-    validate_order_support(order)?;
+    let (order_type, time_in_force) = validate_order_terms(order)?;
     let limit_price = resolve_limit_price(order, explicit_price)?;
     let amount = order.quantity().as_decimal();
-    let order_type = order_type_to_derive(order.order_type())?;
-    let time_in_force = time_in_force_to_derive(order.time_in_force(), order.is_post_only())?;
     build_signed_order_params(
         order,
         instrument,
-        subaccount_id,
-        wallet,
-        signer,
-        nonce,
-        signature_expiry_sec,
-        module_address,
-        domain_separator,
-        action_typehash,
-        max_fee,
-        limit_price,
-        amount,
-        order_type,
-        time_in_force,
-        None,
+        &OrderSigningParams {
+            subaccount_id,
+            wallet,
+            signer,
+            nonce,
+            signature_expiry_sec,
+            module_address,
+            domain_separator,
+            action_typehash,
+            max_fee,
+        },
+        &SignedOrderTerms {
+            limit_price,
+            amount,
+            order_type,
+            time_in_force,
+            trigger_fields: None,
+        },
     )
 }
 
@@ -563,11 +564,9 @@ pub fn trigger_order_to_derive_payload(
     conn_id: impl Into<String>,
     order_id: impl Into<String>,
 ) -> anyhow::Result<DeriveTriggerOrderParams> {
-    validate_trigger_order_support(order)?;
+    let (order_type, time_in_force, trigger_price_type) = validate_trigger_order_terms(order)?;
     let limit_price = resolve_limit_price(order, explicit_price)?;
     let amount = order.quantity().as_decimal();
-    let order_type = trigger_order_type_to_derive(order.order_type())?;
-    let time_in_force = time_in_force_to_derive(order.time_in_force(), order.is_post_only())?;
 
     let trigger_price = order.trigger_price().ok_or_else(|| {
         anyhow::anyhow!(
@@ -578,27 +577,31 @@ pub fn trigger_order_to_derive_payload(
 
     let trigger_fields = DeriveTriggerFields {
         trigger_price: trigger_price.as_decimal(),
-        trigger_price_type: trigger_price_type_to_derive(order.trigger_type())?,
+        trigger_price_type,
         trigger_type: trigger_type_to_derive(order.order_type())?,
     };
 
     let order = build_signed_order_params(
         order,
         instrument,
-        subaccount_id,
-        wallet,
-        signer,
-        nonce,
-        signature_expiry_sec,
-        module_address,
-        domain_separator,
-        action_typehash,
-        max_fee,
-        limit_price,
-        amount,
-        order_type,
-        time_in_force,
-        Some(trigger_fields),
+        &OrderSigningParams {
+            subaccount_id,
+            wallet,
+            signer,
+            nonce,
+            signature_expiry_sec,
+            module_address,
+            domain_separator,
+            action_typehash,
+            max_fee,
+        },
+        &SignedOrderTerms {
+            limit_price,
+            amount,
+            order_type,
+            time_in_force,
+            trigger_fields: Some(trigger_fields),
+        },
     )?;
 
     Ok(DeriveTriggerOrderParams {
@@ -636,28 +639,31 @@ pub fn order_replace_to_derive_payload(
     explicit_price: Option<Decimal>,
     order_id_to_cancel: &str,
 ) -> anyhow::Result<DeriveReplaceParams> {
-    validate_order_support(order)?;
+    let (order_type, time_in_force) = validate_order_terms(order)?;
     let limit_price = resolve_limit_price(order, explicit_price)?;
     let amount = explicit_quantity.unwrap_or_else(|| order.quantity().as_decimal());
-    let order_type = order_type_to_derive(order.order_type())?;
-    let time_in_force = time_in_force_to_derive(order.time_in_force(), order.is_post_only())?;
+
     let order = build_signed_order_params(
         order,
         instrument,
-        subaccount_id,
-        wallet,
-        signer,
-        nonce,
-        signature_expiry_sec,
-        module_address,
-        domain_separator,
-        action_typehash,
-        max_fee,
-        limit_price,
-        amount,
-        order_type,
-        time_in_force,
-        None,
+        &OrderSigningParams {
+            subaccount_id,
+            wallet,
+            signer,
+            nonce,
+            signature_expiry_sec,
+            module_address,
+            domain_separator,
+            action_typehash,
+            max_fee,
+        },
+        &SignedOrderTerms {
+            limit_price,
+            amount,
+            order_type,
+            time_in_force,
+            trigger_fields: None,
+        },
     )?;
 
     Ok(DeriveReplaceParams {
@@ -668,36 +674,51 @@ pub fn order_replace_to_derive_payload(
 }
 
 pub(crate) fn validate_order_support(order: &OrderAny) -> anyhow::Result<()> {
+    validate_order_terms(order).map(|_| ())
+}
+
+pub(crate) fn validate_trigger_order_support(order: &OrderAny) -> anyhow::Result<()> {
+    validate_trigger_order_terms(order).map(|_| ())
+}
+
+fn validate_order_terms(order: &OrderAny) -> anyhow::Result<(DeriveOrderType, DeriveTimeInForce)> {
     let order_type = order_type_to_derive(order.order_type()).map_err(|_| {
         OrderDeniedReason::UnsupportedOrderType {
             order_type: order.order_type(),
         }
     })?;
 
-    validate_order_flags(order, order_type)
+    let time_in_force = validate_order_flags(order, order_type)?;
+    Ok((order_type, time_in_force))
 }
 
-pub(crate) fn validate_trigger_order_support(order: &OrderAny) -> anyhow::Result<()> {
+fn validate_trigger_order_terms(
+    order: &OrderAny,
+) -> anyhow::Result<(DeriveOrderType, DeriveTimeInForce, DeriveTriggerPriceType)> {
     let order_type = trigger_order_type_to_derive(order.order_type()).map_err(|_| {
         OrderDeniedReason::UnsupportedOrderType {
             order_type: order.order_type(),
         }
     })?;
 
-    validate_order_flags(order, order_type)?;
+    let time_in_force = validate_order_flags(order, order_type)?;
     let trigger_type = order
         .trigger_type()
         .ok_or(OrderDeniedReason::MissingTriggerType)?;
-    trigger_price_type_to_derive(Some(trigger_type)).map_err(|e| {
+
+    let trigger_price_type = trigger_price_type_to_derive(Some(trigger_type)).map_err(|e| {
         OrderDeniedReason::ValidationFailed {
             detail: e.to_string(),
         }
     })?;
 
-    Ok(())
+    Ok((order_type, time_in_force, trigger_price_type))
 }
 
-fn validate_order_flags(order: &OrderAny, order_type: DeriveOrderType) -> anyhow::Result<()> {
+fn validate_order_flags(
+    order: &OrderAny,
+    order_type: DeriveOrderType,
+) -> anyhow::Result<DeriveTimeInForce> {
     if order.is_quote_quantity() {
         anyhow::bail!(OrderDeniedReason::unsupported_quote_quantity());
     }
@@ -726,7 +747,7 @@ fn validate_order_flags(order: &OrderAny, order_type: DeriveOrderType) -> anyhow
         });
     }
 
-    Ok(())
+    Ok(time_in_force)
 }
 
 fn resolve_limit_price(
@@ -752,24 +773,31 @@ struct DeriveTriggerFields {
     trigger_type: DeriveTriggerType,
 }
 
-#[expect(clippy::too_many_arguments)]
-fn build_signed_order_params(
-    order: &OrderAny,
-    instrument: &DeriveInstrument,
+struct OrderSigningParams<'a> {
     subaccount_id: u64,
     wallet: Address,
-    signer: &PrivateKeySigner,
+    signer: &'a PrivateKeySigner,
     nonce: u64,
     signature_expiry_sec: i64,
     module_address: Address,
     domain_separator: B256,
     action_typehash: B256,
     max_fee: Decimal,
+}
+
+struct SignedOrderTerms {
     limit_price: Decimal,
     amount: Decimal,
     order_type: DeriveOrderType,
     time_in_force: DeriveTimeInForce,
     trigger_fields: Option<DeriveTriggerFields>,
+}
+
+fn build_signed_order_params(
+    order: &OrderAny,
+    instrument: &DeriveInstrument,
+    signing: &OrderSigningParams<'_>,
+    terms: &SignedOrderTerms,
 ) -> anyhow::Result<DeriveOrderParams> {
     let direction = order_side_to_derive(order.order_side());
 
@@ -791,43 +819,49 @@ fn build_signed_order_params(
     let trade = TradeModuleData {
         asset_address,
         sub_id,
-        limit_price,
-        amount,
-        max_fee,
-        recipient_id: subaccount_id,
+        limit_price: terms.limit_price,
+        amount: terms.amount,
+        max_fee: signing.max_fee,
+        recipient_id: signing.subaccount_id,
         is_bid: matches!(direction, DeriveOrderSide::Buy),
     };
 
     let ctx = ActionContext {
-        subaccount_id,
-        nonce,
-        module_address,
-        signature_expiry_sec,
-        owner: wallet,
-        signer: signer.address(),
+        subaccount_id: signing.subaccount_id,
+        nonce: signing.nonce,
+        module_address: signing.module_address,
+        signature_expiry_sec: signing.signature_expiry_sec,
+        owner: signing.wallet,
+        signer: signing.signer.address(),
     };
 
-    let mut action = SignedAction::new(ctx, &trade, domain_separator, action_typehash);
+    let mut action = SignedAction::new(
+        ctx,
+        &trade,
+        signing.domain_separator,
+        signing.action_typehash,
+    );
+
     action
-        .sign(signer)
+        .sign(signing.signer)
         .context("failed to sign Derive trade action")?;
 
     Ok(DeriveOrderParams {
         envelope: DeriveSignedEnvelope::from_signed_action(&action),
         instrument_name: instrument.instrument_name,
         direction,
-        order_type,
-        time_in_force,
-        limit_price,
-        amount,
-        max_fee,
+        order_type: terms.order_type,
+        time_in_force: terms.time_in_force,
+        limit_price: terms.limit_price,
+        amount: terms.amount,
+        max_fee: signing.max_fee,
         label: order.client_order_id().to_string(),
         referral_code: DERIVE_NAUTILUS_REFERRAL_CODE.to_string(),
         reduce_only: order.is_reduce_only().then_some(true),
         mmp: order.is_post_only().then_some(false),
-        trigger_price: trigger_fields.map(|f| f.trigger_price),
-        trigger_price_type: trigger_fields.map(|f| f.trigger_price_type),
-        trigger_type: trigger_fields.map(|f| f.trigger_type),
+        trigger_price: terms.trigger_fields.as_ref().map(|f| f.trigger_price),
+        trigger_price_type: terms.trigger_fields.as_ref().map(|f| f.trigger_price_type),
+        trigger_type: terms.trigger_fields.as_ref().map(|f| f.trigger_type),
     })
 }
 
@@ -955,7 +989,7 @@ impl PaginationCursor {
 mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use nautilus_core::{UUID4, UnixNanos};
+    use nautilus_core::{UUID4, UnixNanos, string::secret::REDACTED};
     use nautilus_model::{
         enums::{OrderSide, OrderType, TimeInForce, TriggerType},
         identifiers::{ClientOrderId, InstrumentId, StrategyId, Symbol, TraderId},
@@ -1243,20 +1277,24 @@ mod tests {
             build_signed_order_params(
                 &order,
                 &instrument,
-                30769,
-                sample_wallet(),
-                &signer,
-                1_700_000_000_000_000_000,
-                fresh_expiry_secs(),
-                sample_module(),
-                sample_domain(),
-                sample_typehash(),
-                fee,
-                price,
-                amount,
-                DeriveOrderType::Limit,
-                DeriveTimeInForce::Gtc,
-                None,
+                &OrderSigningParams {
+                    subaccount_id: 30769,
+                    wallet: sample_wallet(),
+                    signer: &signer,
+                    nonce: 1_700_000_000_000_000_000,
+                    signature_expiry_sec: fresh_expiry_secs(),
+                    module_address: sample_module(),
+                    domain_separator: sample_domain(),
+                    action_typehash: sample_typehash(),
+                    max_fee: fee,
+                },
+                &SignedOrderTerms {
+                    limit_price: price,
+                    amount,
+                    order_type: DeriveOrderType::Limit,
+                    time_in_force: DeriveTimeInForce::Gtc,
+                    trigger_fields: None,
+                },
             )
             .unwrap_err()
         };

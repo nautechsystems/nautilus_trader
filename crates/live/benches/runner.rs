@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -375,6 +375,7 @@ fn bench_command_channels(c: &mut Criterion) {
             2.into(),
             None,
             None,
+            None,
         )),
     );
 
@@ -506,6 +507,7 @@ fn bench_channel_transport<T: std::fmt::Debug + 'static, S: Fn(T) + 'static>(
                     "SIM-001".into(),
                     UUID4::from("00000000-0000-4000-8000-000000000003"),
                     3.into(),
+                    None,
                     None,
                     None,
                 )),

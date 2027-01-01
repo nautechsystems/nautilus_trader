@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -119,13 +119,21 @@ fn publish_price_change_quote(
     }
 
     let integrity = ctx.subscriptions.book_integrity.lock();
-    if integrity.get(&instrument_id).is_some_and(|state| {
+    let quote_mismatch = |state: &BookIntegrity| {
         state.quote_tick_mismatch(
             ts_event,
             change.best_bid.as_deref(),
             change.best_ask.as_deref(),
         )
-    }) {
+    };
+
+    if integrity.get(&instrument_id).is_some_and(quote_mismatch)
+        || ctx
+            .subscriptions
+            .last_snapshot_ticks
+            .get(&instrument_id)
+            .is_some_and(|state| quote_mismatch(&state))
+    {
         return;
     }
 
@@ -328,7 +336,16 @@ fn handle_sequenced_book_changes(
         return false;
     }
 
+    let last = subscriptions.last_snapshot_ticks.get_mut(&instrument_id);
+    if let Some(last) = &last {
+        last.discard_retired_changes(changes);
+    }
+
     let selected = select_sequenced_changes(changes, state, true);
+
+    if let Some(mut last) = last {
+        last.preserve_publishers(state);
+    }
 
     if changes.is_empty() {
         return false;
@@ -551,7 +568,12 @@ fn apply_book_changes(
 
         Some(grid.price_increment.as_decimal())
     } else {
-        state.reseed_tick(ts_event)
+        state.reseed_tick(ts_event).or_else(|| {
+            ctx.subscriptions
+                .last_snapshot_ticks
+                .get(&instrument_id)?
+                .reseed_tick(ts_event)
+        })
     };
 
     let mut parsed = Vec::with_capacity(changes.len());
@@ -751,7 +773,7 @@ fn apply_price_change(
     OrderBookDeltas::new(instrument_id, batch)
 }
 
-fn is_crossed(book: &OrderBook) -> bool {
+pub(super) fn is_crossed(book: &OrderBook) -> bool {
     matches!(
         (book.best_bid_price(), book.best_ask_price()),
         (Some(bid), Some(ask)) if bid > ask

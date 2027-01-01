@@ -131,8 +131,11 @@ create_tearsheet(
 When `currency` is `None` (default), statistics for all currencies are displayed separately in the tearsheet.
 
 For `BacktestEngine` input, return-based charts require a single currency. They are derived from portfolio
-equity snapshots, falling back to account reports, and cannot be built for mixed-currency accounts without a
-filter. Pass `currency` for multi-currency backtests so return charts use the selected currency.
+equity snapshots, falling back to account reports. A spot account resolves to its
+[funding currency](portfolio.md#funding-currency-conversion). Other mixed-currency accounts need a filter, so
+pass `currency` to make return charts use the selected currency. With a filter, the charts use whole-account
+equity only when all usable snapshots across the accounts resolve in that currency. Otherwise, snapshots
+use only the equity held in the selected currency.
 
 For `BacktestResult` input, `currency` filters PnL statistics and account balances. The result's **stored
 return series stays unchanged**.

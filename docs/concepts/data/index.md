@@ -6,7 +6,7 @@ backtesting, sandbox, and live environments.
 
 ## Built-in data types
 
-Each main built-in market data type has a dedicated guide to its fields, behavior, and construction.
+The linked guides cover fields, behavior, and construction for each data type.
 
 | Data type                                     | Category             | Description                                          |
 | --------------------------------------------- | -------------------- | ---------------------------------------------------- |
@@ -20,8 +20,13 @@ Each main built-in market data type has a dedicated guide to its fields, behavio
 | [`IndexPriceUpdate`](index_price_update.md)   | Derivative reference | Index price used by a derivatives market.            |
 | [`FundingRateUpdate`](funding_rate_update.md) | Derivative reference | Funding rate and next funding metadata.              |
 | [`OptionGreeks`](option_greeks.md)            | Options              | Venue-provided Greeks and implied volatility.        |
+| [`Instrument`](../instruments/)               | Reference data       | Instrument definition and trading constraints.       |
 | [`InstrumentStatus`](instrument_status.md)    | Instrument event     | Trading, quoting, and halt status changes.           |
 | [`InstrumentClose`](instrument_close.md)      | Instrument event     | Close, settlement, or other venue close price event. |
+
+With the `defi` feature, `Data::Defi` carries [blockchain data](../../integrations/blockchain.md)
+as `DefiData`. This includes blocks, pool definitions and snapshots, swaps, liquidity changes, fee
+events, and flash loans.
 
 Topic-addressable data on the message bus stays under the `data` root:
 

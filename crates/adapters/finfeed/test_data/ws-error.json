@@ -1,0 +1,5 @@
+{
+  "type": "error",
+  "message": "Parameter 'subscribe_data_type' is required and must not be empty. Allowed values: trade, quote.",
+  "error_code": "SubscribeDataTypeRequired"
+}

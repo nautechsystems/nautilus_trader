@@ -96,9 +96,10 @@ recorded in [`benches/BENCHMARKS.md`](benches/BENCHMARKS.md).
 
 ## Fuzzing
 
-Coverage-guided fuzz targets for the L2 signer live in [`fuzz/`](fuzz/README.md). They require the
-workspace-pinned `cargo-fuzz` binary and a Rust nightly toolchain; install them from the repository
-root with `make install-tools` and `rustup toolchain install nightly`.
+Coverage-guided fuzz targets for the L2 signer, REST and WebSocket parsers, execution and
+account-state parsers, and numeric converters require the workspace-pinned `cargo-fuzz` binary and a
+Rust nightly toolchain. See the [fuzz targets and setup guide](fuzz/README.md) for installation and
+run commands.
 
 ## Documentation
 
@@ -125,4 +126,4 @@ Use of this software is subject to the [Disclaimer](https://nautilustrader.io/le
 
 <img src="https://github.com/nautechsystems/nautilus_trader/raw/develop/assets/nautilus-logo-white.png" alt="logo" width="300" height="auto"/>
 
-© 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+© 2015-2027 Nautech Systems Pty Ltd. All rights reserved.

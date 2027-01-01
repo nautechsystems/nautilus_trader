@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -46,7 +46,6 @@ use std::{
 use nautilus_common::{
     cache::{Cache, CacheConfig, database::CacheDatabaseAdapter},
     clock::Clock,
-    component::Component,
     enums::{ComponentState, Environment},
     logging::{
         arm_shutdown_on_error, disarm_shutdown_on_error, headers, init_logging,
@@ -843,7 +842,7 @@ impl NautilusKernel {
         if trader_state == ComponentState::PreInitialized {
             log::info!("Initializing trader");
 
-            if let Err(e) = self.trader.borrow_mut().initialize() {
+            if let Err(e) = Trader::initialize_with_callbacks(&self.trader) {
                 log::error!("Error initializing trader: {e:?}");
                 return;
             }
@@ -956,16 +955,20 @@ impl NautilusKernel {
     pub fn try_stop_trader(&mut self) -> anyhow::Result<()> {
         disarm_shutdown_on_error();
 
-        if !self.trader.borrow().is_running() {
-            return Ok(());
+        let state = self.trader.borrow().state();
+        match state {
+            ComponentState::Running | ComponentState::Degraded => {
+                log::info!("Stopping trader...");
+                Trader::stop_with_callbacks(&self.trader)
+                    .inspect_err(|e| log::error!("Error stopping trader: {e}"))
+            }
+            ComponentState::Faulted => {
+                log::info!("Stopping faulted trader components...");
+                Trader::stop_components_with_callbacks(&self.trader)
+                    .inspect_err(|e| log::error!("Error stopping trader components: {e}"))
+            }
+            _ => Ok(()),
         }
-
-        log::info!("Stopping trader...");
-
-        self.trader
-            .borrow_mut()
-            .stop()
-            .inspect_err(|e| log::error!("Error stopping trader: {e}"))
     }
 
     /// Starts strategy shutdown. Pass the returned scope to [`Self::finish_trader_shutdown`]
@@ -974,10 +977,13 @@ impl NautilusKernel {
         disarm_shutdown_on_error();
         let exits = MarketExitStopErrors::enter();
 
-        let initial = if self.trader.borrow().is_running() {
-            Trader::begin_shutdown(&self.trader)
-        } else {
-            Ok(())
+        let state = self.trader.borrow().state();
+        let initial = match state {
+            ComponentState::Running | ComponentState::Degraded => {
+                Trader::begin_shutdown(&self.trader)
+            }
+            ComponentState::Faulted => Trader::stop_components_with_callbacks(&self.trader),
+            _ => Ok(()),
         };
 
         TraderShutdown { initial, exits }
@@ -999,7 +1005,10 @@ impl NautilusKernel {
     ) -> anyhow::Result<()> {
         let finish = if matches!(
             self.trader.borrow().state(),
-            ComponentState::Stopping | ComponentState::Stopped
+            ComponentState::Stopping
+                | ComponentState::Stopped
+                | ComponentState::Faulted
+                | ComponentState::Degraded
         ) {
             Trader::finish_shutdown(&self.trader, deadline_elapsed)
         } else {
@@ -1020,15 +1029,20 @@ impl NautilusKernel {
     pub fn stop_trader_after_start_failure(&mut self) -> anyhow::Result<()> {
         disarm_shutdown_on_error();
 
-        if !matches!(
-            self.trader.borrow().state(),
-            ComponentState::Starting | ComponentState::Running
-        ) {
-            return Ok(());
+        let state = self.trader.borrow().state();
+        match state {
+            ComponentState::Starting | ComponentState::Running => {
+                log::info!("Stopping trader immediately...");
+                Trader::stop_after_start_failure_with_callbacks(&self.trader)
+            }
+            ComponentState::Stopping | ComponentState::Faulted | ComponentState::Degraded => {
+                log::info!(
+                    "Trader is {state} during startup failure cleanup; stopping active components..."
+                );
+                Trader::stop_components_after_start_failure_for_callbacks(&self.trader)
+            }
+            _ => Ok(()),
         }
-
-        log::info!("Stopping trader immediately...");
-        self.trader.borrow_mut().stop_after_start_failure()
     }
 
     /// Finalizes the kernel shutdown after the grace period.
@@ -1044,16 +1058,21 @@ impl NautilusKernel {
     /// Returns an error if a managed stop misses the deadline, a component fails to stop,
     /// state collection fails, the backing reports a DeFi currency integrity error, or the
     /// streaming writer fails to flush.
-    #[allow(unknown_lints)]
+    #[allow(clippy::unused_async_trait_impl, reason = "inherent method")]
     #[expect(
         clippy::unused_async,
-        clippy::unused_async_trait_impl,
         reason = "keeps the public async kernel API shape stable"
     )]
     pub async fn finalize_stop(&mut self) -> anyhow::Result<()> {
         disarm_shutdown_on_error();
 
-        let stop_result = if self.trader.borrow().is_stopped() {
+        let stop_result = if matches!(
+            self.trader.borrow().state(),
+            ComponentState::Stopping
+                | ComponentState::Stopped
+                | ComponentState::Faulted
+                | ComponentState::Degraded
+        ) {
             Trader::finish_shutdown(&self.trader, true)
         } else {
             Ok(())
@@ -1128,7 +1147,7 @@ impl NautilusKernel {
         disarm_shutdown_on_error();
         log::info!("Resetting");
 
-        if let Err(e) = self.trader.borrow_mut().reset() {
+        if let Err(e) = Trader::reset_with_callbacks(&self.trader) {
             log::error!("Error resetting trader: {e:?}");
         }
 
@@ -1176,7 +1195,7 @@ impl NautilusKernel {
                     errors.push(format!("Failed to complete trader shutdown: {e:#}"));
                 }
             }
-            ComponentState::Starting => {
+            ComponentState::Starting | ComponentState::Faulted | ComponentState::Degraded => {
                 if let Err(e) = self.stop_trader_after_start_failure() {
                     errors.push(format!(
                         "Error stopping partial trader start during disposal: {e:#}"
@@ -1190,24 +1209,14 @@ impl NautilusKernel {
             errors.push(format!("Error saving trader state during disposal: {e:#}"));
         }
 
+        if self.trader.borrow().state() == ComponentState::PreInitialized
+            && let Err(e) = Trader::initialize_with_callbacks(&self.trader)
         {
-            let mut trader = self.trader.borrow_mut();
-            if trader.state() == ComponentState::PreInitialized
-                && let Err(e) = trader.initialize()
-            {
-                errors.push(format!("Error initializing trader for disposal: {e:#}"));
-            }
+            errors.push(format!("Error initializing trader for disposal: {e:#}"));
+        }
 
-            let disposal = match trader.state() {
-                ComponentState::Disposed => Ok(()),
-                // A faulted trader cannot enter the disposal transition again
-                ComponentState::Faulted => trader.dispose_components(),
-                _ => trader.dispose(),
-            };
-
-            if let Err(e) = disposal {
-                errors.push(format!("Error disposing trader: {e:#}"));
-            }
+        if let Err(e) = Trader::dispose_with_callbacks(&self.trader) {
+            errors.push(format!("Error disposing trader: {e:#}"));
         }
 
         self.stop_engines();
@@ -1873,6 +1882,7 @@ mod lifecycle_tests {
         actor::registry::get_actor_unchecked,
         cache::Cache,
         clock::VirtualClock,
+        component::Component,
         messages::data::{DataCommand, SubscribeCommand, UnsubscribeCommand},
         msgbus::stubs::{TypedIntoMessageSavingHandler, get_typed_into_message_saving_handler},
     };
@@ -2525,6 +2535,331 @@ mod lifecycle_tests {
 
         assert_eq!(ts_started, Some(restart_ns));
         assert_eq!(trader_state, ComponentState::Running);
+    }
+
+    #[rstest]
+    fn test_finish_trader_shutdown_stops_remaining_children_after_faulted_managed_shutdown() {
+        use nautilus_common::{
+            component::component_state,
+            messages::system::ComponentStateChanged,
+            msgbus::{self, MessagingSwitchboard, ShareableMessageHandler},
+        };
+        use nautilus_model::identifiers::ComponentId;
+        use nautilus_trading::StrategyNative;
+
+        let actor_id = ActorId::from("FAULT-SHUTDOWN-ACTOR");
+        let managed_id = StrategyId::from("MANAGED-001");
+        let sibling_id = StrategyId::from("SIBLING-002");
+        let control = TestCacheDatabaseControl::default();
+        let mut kernel = NautilusKernelBuilder::default().build().unwrap();
+        let actor = StateActor::new(actor_id, control.clone(), IndexMap::new());
+        let mut managed = StateStrategy::new(managed_id, control.clone(), IndexMap::new());
+        managed.strategy_core_mut().config.manage_stop = true;
+        let sibling = StateStrategy::new(sibling_id, control.clone(), IndexMap::new());
+        add_state_components(&kernel, &control, actor, managed);
+        Trader::add_strategy_with_callbacks(&kernel.trader, sibling).unwrap();
+
+        kernel.start();
+        kernel.start_trader().unwrap();
+
+        let trader_handle = kernel.trader.clone();
+        msgbus::subscribe_any(
+            MessagingSwitchboard::component_state_changed_pattern(Some(ComponentId::from(
+                sibling_id,
+            ))),
+            ShareableMessageHandler::from_typed(move |event: &ComponentStateChanged| {
+                if event.state == ComponentState::Stopping {
+                    trader_handle.borrow_mut().fault().unwrap();
+                }
+            }),
+            None,
+        );
+
+        let shutdown = kernel.begin_trader_shutdown();
+        assert_eq!(kernel.trader.borrow().state(), ComponentState::Faulted);
+        // Managed strategy and actor remain running while the managed exit is pending
+        assert_eq!(
+            component_state(&managed_id.inner()).unwrap(),
+            ComponentState::Running
+        );
+        assert_eq!(
+            component_state(&actor_id.inner()).unwrap(),
+            ComponentState::Running
+        );
+
+        let _ = kernel.finish_trader_shutdown(shutdown, false);
+        assert_eq!(
+            component_state(&managed_id.inner()).unwrap(),
+            ComponentState::Stopped
+        );
+        assert_eq!(
+            component_state(&sibling_id.inner()).unwrap(),
+            ComponentState::Stopped
+        );
+        assert_eq!(
+            component_state(&actor_id.inner()).unwrap(),
+            ComponentState::Stopped
+        );
+        kernel.dispose();
+    }
+
+    #[rstest]
+    fn test_try_stop_trader_and_finalize_stop_cleans_up_remaining_children_after_fault() {
+        use nautilus_common::{
+            component::component_state,
+            messages::system::ComponentStateChanged,
+            msgbus::{self, MessagingSwitchboard, ShareableMessageHandler},
+        };
+        use nautilus_model::identifiers::ComponentId;
+        use nautilus_trading::StrategyNative;
+
+        let actor_id = ActorId::from("FINALIZE-FAULT-ACTOR");
+        let managed_id = StrategyId::from("FINALIZE-MANAGED-001");
+        let sibling_id = StrategyId::from("FINALIZE-SIBLING-002");
+        let control = TestCacheDatabaseControl::default();
+        let mut kernel = NautilusKernelBuilder::default().build().unwrap();
+        let actor = StateActor::new(actor_id, control.clone(), IndexMap::new());
+        let mut managed = StateStrategy::new(managed_id, control.clone(), IndexMap::new());
+        managed.strategy_core_mut().config.manage_stop = true;
+        let sibling = StateStrategy::new(sibling_id, control.clone(), IndexMap::new());
+        add_state_components(&kernel, &control, actor, managed);
+        Trader::add_strategy_with_callbacks(&kernel.trader, sibling).unwrap();
+
+        kernel.start();
+        kernel.start_trader().unwrap();
+
+        let trader_handle = kernel.trader.clone();
+        msgbus::subscribe_any(
+            MessagingSwitchboard::component_state_changed_pattern(Some(ComponentId::from(
+                sibling_id,
+            ))),
+            ShareableMessageHandler::from_typed(move |event: &ComponentStateChanged| {
+                if event.state == ComponentState::Stopping {
+                    trader_handle.borrow_mut().fault().unwrap();
+                }
+            }),
+            None,
+        );
+
+        kernel.try_stop_trader().unwrap();
+        assert_eq!(kernel.trader.borrow().state(), ComponentState::Faulted);
+        assert_eq!(
+            component_state(&managed_id.inner()).unwrap(),
+            ComponentState::Running
+        );
+        assert_eq!(
+            component_state(&actor_id.inner()).unwrap(),
+            ComponentState::Running
+        );
+
+        let _ = finalize(&mut kernel);
+        assert_eq!(
+            component_state(&managed_id.inner()).unwrap(),
+            ComponentState::Stopped
+        );
+        assert_eq!(
+            component_state(&sibling_id.inner()).unwrap(),
+            ComponentState::Stopped
+        );
+        assert_eq!(
+            component_state(&actor_id.inner()).unwrap(),
+            ComponentState::Stopped
+        );
+        kernel.dispose();
+    }
+
+    #[rstest]
+    fn test_dispose_cleans_up_children_when_observer_faults_trader_during_disposing() {
+        use nautilus_common::{
+            actor::registry::get_actor,
+            component::get_component,
+            messages::system::ComponentStateChanged,
+            msgbus::{self, MessagingSwitchboard, ShareableMessageHandler},
+        };
+
+        let actor_id = ActorId::from("DISPOSE-FAULT-ACTOR");
+        let strategy_id = StrategyId::from("DISPOSE-FAULT-STRAT-001");
+        let control = TestCacheDatabaseControl::default();
+        let mut kernel = NautilusKernelBuilder::default().build().unwrap();
+        let actor = StateActor::new(actor_id, control.clone(), IndexMap::new());
+        let strategy = StateStrategy::new(strategy_id, control.clone(), IndexMap::new());
+        add_state_components(&kernel, &control, actor, strategy);
+
+        kernel.start();
+        kernel.start_trader().unwrap();
+
+        let trader_handle = kernel.trader.clone();
+        let trader_component_id = trader_handle.borrow().component_id();
+        msgbus::subscribe_any(
+            MessagingSwitchboard::component_state_changed_pattern(Some(trader_component_id)),
+            ShareableMessageHandler::from_typed(move |event: &ComponentStateChanged| {
+                if event.state == ComponentState::Disposing {
+                    trader_handle.borrow_mut().fault().unwrap();
+                }
+            }),
+            None,
+        );
+
+        let err = kernel.try_dispose().unwrap_err();
+        assert!(err.to_string().contains("disposal"), "{err:#}");
+        assert_eq!(kernel.trader.borrow().state(), ComponentState::Faulted);
+        assert!(get_component(&actor_id.inner()).is_none());
+        assert!(get_actor(&actor_id.inner()).is_none());
+        assert!(get_component(&strategy_id.inner()).is_none());
+        assert!(get_actor(&strategy_id.inner()).is_none());
+        assert!(kernel.trader.borrow().actor_ids().is_empty());
+        assert!(kernel.trader.borrow().strategy_ids().is_empty());
+        assert!(kernel.trader.borrow().get_component_clocks().is_empty());
+    }
+
+    #[rstest]
+    fn test_dispose_preserves_child_error_when_observer_faults_trader_during_child_disposal() {
+        use std::cell::Cell;
+
+        use nautilus_common::{
+            actor::{
+                DataActor,
+                data_actor::{DataActorConfig, DataActorCore},
+                registry::get_actor,
+            },
+            component::get_component,
+            messages::system::ComponentStateChanged,
+            msgbus::{self, MessagingSwitchboard, ShareableMessageHandler},
+            nautilus_actor,
+        };
+        use nautilus_model::identifiers::ComponentId;
+
+        #[derive(Debug)]
+        struct FailingDisposeActor {
+            core: DataActorCore,
+            disposed_called: Rc<Cell<bool>>,
+        }
+
+        nautilus_actor!(FailingDisposeActor);
+
+        impl DataActor for FailingDisposeActor {
+            fn on_dispose(&mut self) -> anyhow::Result<()> {
+                self.disposed_called.set(true);
+                anyhow::bail!("child disposal failed");
+            }
+        }
+
+        let actor_id = ActorId::from("DISPOSE-ERR-ACTOR");
+        let disposed_called = Rc::new(Cell::new(false));
+        let mut kernel = NautilusKernelBuilder::default().build().unwrap();
+        Trader::add_actor_with_callbacks(
+            &kernel.trader,
+            FailingDisposeActor {
+                core: DataActorCore::new(DataActorConfig {
+                    actor_id: Some(actor_id),
+                    ..Default::default()
+                }),
+                disposed_called: disposed_called.clone(),
+            },
+        )
+        .unwrap();
+
+        kernel.start();
+        kernel.start_trader().unwrap();
+
+        let trader_handle = kernel.trader.clone();
+        msgbus::subscribe_any(
+            MessagingSwitchboard::component_state_changed_pattern(Some(ComponentId::from(
+                actor_id,
+            ))),
+            ShareableMessageHandler::from_typed(move |event: &ComponentStateChanged| {
+                if event.state == ComponentState::Disposing {
+                    trader_handle.borrow_mut().fault().unwrap();
+                }
+            }),
+            None,
+        );
+
+        let err = kernel.try_dispose().unwrap_err();
+        assert!(disposed_called.get());
+        assert!(
+            err.to_string().contains("child disposal failed"),
+            "original child disposal error was masked: {err:#}"
+        );
+        assert_eq!(kernel.trader.borrow().state(), ComponentState::Faulted);
+        assert!(get_component(&actor_id.inner()).is_none());
+        assert!(get_actor(&actor_id.inner()).is_none());
+    }
+
+    #[rstest]
+    fn test_dispose_publishes_fault_events_after_releasing_trader_borrow() {
+        use std::cell::Cell;
+
+        use nautilus_common::{
+            actor::{
+                DataActor,
+                data_actor::{DataActorConfig, DataActorCore},
+            },
+            messages::system::ComponentStateChanged,
+            msgbus::{self, MessagingSwitchboard, ShareableMessageHandler},
+            nautilus_actor,
+        };
+
+        #[derive(Debug)]
+        struct FailingDisposeActor {
+            core: DataActorCore,
+            disposed_called: Rc<Cell<bool>>,
+        }
+
+        nautilus_actor!(FailingDisposeActor);
+
+        impl DataActor for FailingDisposeActor {
+            fn on_dispose(&mut self) -> anyhow::Result<()> {
+                self.disposed_called.set(true);
+                anyhow::bail!("child disposal failed");
+            }
+        }
+
+        let actor_id = ActorId::from("DISPOSE-BORROW-ACTOR");
+        let disposed_called = Rc::new(Cell::new(false));
+        let mut kernel = NautilusKernelBuilder::default().build().unwrap();
+        Trader::add_actor_with_callbacks(
+            &kernel.trader,
+            FailingDisposeActor {
+                core: DataActorCore::new(DataActorConfig {
+                    actor_id: Some(actor_id),
+                    ..Default::default()
+                }),
+                disposed_called: disposed_called.clone(),
+            },
+        )
+        .unwrap();
+
+        kernel.start();
+        kernel.start_trader().unwrap();
+
+        let observed_states = Rc::new(RefCell::new(Vec::new()));
+        let observed_sink = observed_states.clone();
+        let trader_handle = kernel.trader.clone();
+        let trader_component_id = trader_handle.borrow().component_id();
+        msgbus::subscribe_any(
+            MessagingSwitchboard::component_state_changed_pattern(Some(trader_component_id)),
+            ShareableMessageHandler::from_typed(move |event: &ComponentStateChanged| {
+                // Must succeed without hitting BorrowError on the trader RefCell
+                let live_state = trader_handle.borrow().state();
+                observed_sink.borrow_mut().push((event.state, live_state));
+            }),
+            None,
+        );
+
+        let err = kernel.try_dispose().unwrap_err();
+        assert!(disposed_called.get());
+        assert!(err.to_string().contains("child disposal failed"), "{err:#}");
+        assert_eq!(
+            *observed_states.borrow(),
+            vec![
+                (ComponentState::Stopping, ComponentState::Stopping),
+                (ComponentState::Stopped, ComponentState::Stopped),
+                (ComponentState::Disposing, ComponentState::Disposing),
+                (ComponentState::Faulting, ComponentState::Faulting),
+                (ComponentState::Faulted, ComponentState::Faulted),
+            ]
+        );
     }
 }
 

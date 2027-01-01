@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -34,6 +34,7 @@ use std::{
 };
 
 use dashmap::DashMap;
+use nautilus_core::time::wall_clock_now;
 use serde::{Deserialize, Deserializer, Serializer, de::Error};
 use thiserror::Error;
 
@@ -82,7 +83,7 @@ impl NonceManager {
     /// Returns an error if the system clock is invalid, the timestamp cannot be encoded, or
     /// rollback places the nonce outside the order window.
     pub fn next_nonce(&self, wallet: &str, subaccount_id: u64) -> Result<u64, NonceError> {
-        let now_ns = nautilus_core::time::wall_clock_now()
+        let now_ns = wall_clock_now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_| NonceError::ClockBeforeEpoch)?
             .as_nanos()

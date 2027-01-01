@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -1176,6 +1176,7 @@ mod tests {
             end.map(UnixNanos::from),
             None,
             None,
+            None,
         );
 
         assert_eq!(
@@ -1200,6 +1201,7 @@ mod tests {
                 None,
                 start.map(UnixNanos::from),
                 end.map(UnixNanos::from),
+                None,
                 None,
                 None,
             );
@@ -1524,6 +1526,7 @@ mod tests {
                 None,
                 Some(UnixNanos::from(1)),
                 Some(UnixNanos::from(100)),
+                None,
                 None,
                 None,
             ),
@@ -2402,6 +2405,7 @@ mod tests {
                 None,
                 Some(UnixNanos::from(1_000)),
                 Some(UnixNanos::from(2_000)),
+                None,
                 None,
                 None,
             ),

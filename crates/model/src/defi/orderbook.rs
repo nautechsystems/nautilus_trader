@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -100,11 +100,7 @@ pub fn get_worst_px_for_quantity(
         }
     }
 
-    if cumulative_size_raw == 0 {
-        None
-    } else {
-        worst_price
-    }
+    worst_price
 }
 
 /// Calculates the estimated average price for a specified exposure from a set of

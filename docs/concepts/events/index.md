@@ -1,8 +1,8 @@
 # Events
 
-NautilusTrader models execution, position, account, and time changes as events. The `MessageBus`
-routes these events to interested components and, where supported, to strategy handlers. This guide
-covers the event types, their dispatch, and how order fills and corrections produce position events.
+NautilusTrader uses events to report changes to orders, positions, accounts, and system state.
+Clocks also deliver events for timers and alerts. This guide covers event dispatch and how order
+fills and corrections produce position events.
 
 ## Event categories
 
@@ -11,13 +11,13 @@ covers the event types, their dispatch, and how order fills and corrections prod
 | Order    | `OrderAccepted`, `OrderFilled`, `OrderCanceled` | Execution pipeline              |
 | Position | `PositionOpened`, `PositionAdjusted`            | Fills and accounting changes    |
 | Account  | `AccountState`                                  | `ExecutionClient` / `Portfolio` |
+| System   | `ComponentStateChanged`, `QueueStateChanged`    | Components and the live node    |
 | Time     | `TimeEvent`                                     | `Clock` (timers and alerts)     |
 
 ## Handler dispatch
 
-When an event reaches a strategy, the system calls handlers in a fixed order. The **specific
-handler** runs before the **aggregate handler**, so you can handle events at either granularity or
-use both.
+When an order or position lifecycle event reaches a strategy, the **specific handler** runs
+before the **aggregate handler**. You can implement either handler or both.
 
 A strategy must be running when it starts handling an order or position event. It skips events that
 arrive before start or after stop.
@@ -46,6 +46,23 @@ For the position lifecycle events dispatched to strategies:
 
 1. Specific handler (for example, `on_position_opened`).
 1. `on_position_event` (aggregate handler).
+
+### System events
+
+Actors, strategies, and execution algorithms can subscribe to system events on the in-process
+message bus. Each subscription has its own handler.
+
+| Event                   | Subscription                  | Handler              |
+| ----------------------- | ----------------------------- | -------------------- |
+| `ComponentStateChanged` | `subscribe_component_state()` | `on_component_state` |
+| `QueueStateChanged`     | `subscribe_queue_state()`     | `on_queue_state`     |
+| `SocketStateChanged`    | `subscribe_socket_state()`    | `on_socket_state`    |
+
+Use [component lifecycle events](../actors.md#component-lifecycle-state) to observe state transitions
+in backtests and live runs. The live node also reports
+[queue pressure](../actors.md#queue-pressure-state). Adapters that report transport changes let you
+monitor [socket availability](../actors.md#socket-transport-state).
+A connected socket alone does not establish that the adapter has authenticated or restored subscriptions.
 
 ### Time events
 

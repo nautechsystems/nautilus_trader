@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -297,22 +297,6 @@ pub fn parse_trade_tick_from_rest(
         (_, DeriveOrderSide::Sell) => AggressorSide::Sell,
     };
 
-    build_trade_tick(
-        trade,
-        aggressor_side,
-        price_precision,
-        size_precision,
-        ts_init,
-    )
-}
-
-fn build_trade_tick(
-    trade: &DerivePublicTrade,
-    aggressor_side: AggressorSide,
-    price_precision: u8,
-    size_precision: u8,
-    ts_init: UnixNanos,
-) -> anyhow::Result<TradeTick> {
     let instrument_id = format_instrument_id(trade.instrument_name)?;
     let price = Price::from_decimal_dp(trade.trade_price, price_precision)
         .with_context(|| format!("invalid trade price for {}", trade.instrument_name))?;
@@ -347,27 +331,18 @@ pub fn parse_ticker_quote(
     size_precision: u8,
     ts_init: UnixNanos,
 ) -> anyhow::Result<QuoteTick> {
-    let instrument_id = msg.data.instrument_id()?;
-    let instrument_name = msg.data.instrument_name().as_str();
-    let bid_price = Price::from_decimal_dp(msg.data.best_bid_price(), price_precision)
-        .with_context(|| format!("invalid bid price for {instrument_name}"))?;
-    let ask_price = Price::from_decimal_dp(msg.data.best_ask_price(), price_precision)
-        .with_context(|| format!("invalid ask price for {instrument_name}"))?;
-    let bid_size = Quantity::from_decimal_dp(msg.data.best_bid_amount(), size_precision)
-        .with_context(|| format!("invalid bid amount for {instrument_name}"))?;
-    let ask_size = Quantity::from_decimal_dp(msg.data.best_ask_amount(), size_precision)
-        .with_context(|| format!("invalid ask amount for {instrument_name}"))?;
-    let timestamp =
-        u64::try_from(msg.data.timestamp()).context("negative Derive ticker timestamp")?;
-    let ts_event = timestamp_millis_to_nanos(timestamp, "timestamp")?;
-
-    QuoteTick::new_checked(
-        instrument_id,
-        bid_price,
-        ask_price,
-        bid_size,
-        ask_size,
-        ts_event,
+    build_quote_tick(
+        msg.data.instrument_id()?,
+        msg.data.instrument_name().as_str(),
+        &QuoteFields {
+            bid_price: msg.data.best_bid_price(),
+            ask_price: msg.data.best_ask_price(),
+            bid_size: msg.data.best_bid_amount(),
+            ask_size: msg.data.best_ask_amount(),
+            timestamp_ms: msg.data.timestamp(),
+        },
+        price_precision,
+        size_precision,
         ts_init,
     )
 }
@@ -383,18 +358,47 @@ pub fn parse_ticker_quote_from_rest(
     size_precision: u8,
     ts_init: UnixNanos,
 ) -> anyhow::Result<QuoteTick> {
-    let instrument_id = format_instrument_id(ticker.instrument_name)?;
-    let instrument_name = ticker.instrument_name.as_str();
-    let bid_price = Price::from_decimal_dp(ticker.best_bid_price, price_precision)
+    build_quote_tick(
+        format_instrument_id(ticker.instrument_name)?,
+        ticker.instrument_name.as_str(),
+        &QuoteFields {
+            bid_price: ticker.best_bid_price,
+            ask_price: ticker.best_ask_price,
+            bid_size: ticker.best_bid_amount,
+            ask_size: ticker.best_ask_amount,
+            timestamp_ms: ticker.timestamp,
+        },
+        price_precision,
+        size_precision,
+        ts_init,
+    )
+}
+
+struct QuoteFields {
+    bid_price: rust_decimal::Decimal,
+    ask_price: rust_decimal::Decimal,
+    bid_size: rust_decimal::Decimal,
+    ask_size: rust_decimal::Decimal,
+    timestamp_ms: i64,
+}
+
+fn build_quote_tick(
+    instrument_id: InstrumentId,
+    instrument_name: &str,
+    fields: &QuoteFields,
+    price_precision: u8,
+    size_precision: u8,
+    ts_init: UnixNanos,
+) -> anyhow::Result<QuoteTick> {
+    let bid_price = Price::from_decimal_dp(fields.bid_price, price_precision)
         .with_context(|| format!("invalid bid price for {instrument_name}"))?;
-    let ask_price = Price::from_decimal_dp(ticker.best_ask_price, price_precision)
+    let ask_price = Price::from_decimal_dp(fields.ask_price, price_precision)
         .with_context(|| format!("invalid ask price for {instrument_name}"))?;
-    let bid_size = Quantity::from_decimal_dp(ticker.best_bid_amount, size_precision)
+    let bid_size = Quantity::from_decimal_dp(fields.bid_size, size_precision)
         .with_context(|| format!("invalid bid amount for {instrument_name}"))?;
-    let ask_size = Quantity::from_decimal_dp(ticker.best_ask_amount, size_precision)
+    let ask_size = Quantity::from_decimal_dp(fields.ask_size, size_precision)
         .with_context(|| format!("invalid ask amount for {instrument_name}"))?;
-    let timestamp = u64::try_from(ticker.timestamp).context("negative Derive ticker timestamp")?;
-    let ts_event = timestamp_millis_to_nanos(timestamp, "timestamp")?;
+    let ts_event = ticker_ts_event(fields.timestamp_ms)?;
 
     QuoteTick::new_checked(
         instrument_id,
@@ -492,7 +496,7 @@ fn timestamp_millis_to_nanos(value: u64, field: &str) -> anyhow::Result<UnixNano
     Ok(UnixNanos::from(nanos))
 }
 
-pub(crate) fn ticker_ts_event(timestamp_ms: i64) -> anyhow::Result<UnixNanos> {
+fn ticker_ts_event(timestamp_ms: i64) -> anyhow::Result<UnixNanos> {
     let timestamp = u64::try_from(timestamp_ms).context("negative Derive ticker timestamp")?;
     timestamp_millis_to_nanos(timestamp, "timestamp")
 }
@@ -501,7 +505,7 @@ pub(crate) fn ticker_ts_event(timestamp_ms: i64) -> anyhow::Result<UnixNanos> {
 ///
 /// # Errors
 ///
-/// Returns an error if the ticker timestamp is negative or overflows.
+/// Returns an error if instrument identity, mark price, or timestamp conversion fails.
 pub fn parse_mark_price(
     msg: &DeriveTickerMsg,
     price_precision: u8,
@@ -523,7 +527,7 @@ pub fn parse_mark_price(
 ///
 /// # Errors
 ///
-/// Returns an error if the ticker timestamp is negative or overflows.
+/// Returns an error if instrument identity, index price, or timestamp conversion fails.
 pub fn parse_index_price(
     msg: &DeriveTickerMsg,
     price_precision: u8,
@@ -547,7 +551,7 @@ pub fn parse_index_price(
 ///
 /// # Errors
 ///
-/// Returns an error if the ticker timestamp is negative or overflows.
+/// Returns an error if instrument identity or timestamp conversion fails.
 pub fn parse_funding_rate(
     msg: &DeriveTickerMsg,
     ts_init: UnixNanos,
@@ -687,7 +691,7 @@ fn timestamp_seconds_to_nanos(value: u64, field: &str) -> anyhow::Result<UnixNan
 ///
 /// # Errors
 ///
-/// Returns an error if the ticker timestamp is negative or overflows.
+/// Returns an error if instrument identity, timestamp, or `f64` conversion fails.
 pub fn parse_option_greeks(
     msg: &DeriveTickerMsg,
     ts_init: UnixNanos,
@@ -998,6 +1002,7 @@ mod tests {
         assert_eq!(quote.bid_size, quantity("1.505"));
         assert_eq!(quote.ask_size, quantity("1.505"));
         assert_eq!(quote.ts_event, UnixNanos::from(1_779_953_796_714_000_000));
+        assert_eq!(quote.ts_init, UnixNanos::from(789));
     }
 
     #[rstest]
@@ -1152,6 +1157,26 @@ mod tests {
         assert_eq!(quote.bid_size, quantity("0.80"));
         assert_eq!(quote.ask_size, quantity("1.20"));
         assert_eq!(quote.ts_event, UnixNanos::from(1_700_000_000_013_000_000));
+        assert_eq!(quote.ts_init, UnixNanos::from(791));
+    }
+
+    #[rstest]
+    fn test_parse_ticker_quote_rejects_invalid_precision() {
+        let payload = subscription_data_payload(
+            "ticker_slim.ETH-PERP.1000",
+            &load_json("perps/ws_ticker_slim_eth.json"),
+        );
+
+        let msg = parse_ticker_msg(&payload).unwrap();
+        let err = parse_ticker_quote(
+            &msg,
+            INVALID_PRECISION,
+            SIZE_PRECISION,
+            UnixNanos::from(789),
+        )
+        .expect_err("must reject invalid quote price precision");
+
+        assert!(err.to_string().contains("invalid bid price for ETH-PERP"));
     }
 
     #[rstest]

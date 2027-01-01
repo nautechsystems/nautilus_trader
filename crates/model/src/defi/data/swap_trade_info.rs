@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -76,7 +76,7 @@ impl SwapTradeInfo {
         self.spot_price_before = Some(price);
     }
 
-    /// Calculates price impact in basis points (requires token references for decimal adjustment).
+    /// Calculates price impact in basis points.
     ///
     /// Price impact measures the market movement caused by the swap size,
     /// excluding fees. This is the percentage change in spot price from
@@ -89,19 +89,10 @@ impl SwapTradeInfo {
     ///
     /// Returns an error if the spot price before the swap is not set or is zero.
     pub fn get_price_impact_bps(&self) -> anyhow::Result<u32> {
-        if let Some(spot_price_before) = self.spot_price_before {
-            Self::check_spot_price_before(spot_price_before, PriceMetric::Impact)?;
-            let price_change = self.spot_price - spot_price_before;
-            let price_impact =
-                (price_change.as_decimal() / spot_price_before.as_decimal()).abs() * dec!(10_000);
-
-            Ok(price_impact.round().to_u32().unwrap_or(u32::MAX))
-        } else {
-            anyhow::bail!("Cannot calculate price impact, the spot price before is not set");
-        }
+        self.spot_price_deviation_bps(self.spot_price, "price impact")
     }
 
-    /// Calculates slippage in basis points (requires token references for decimal adjustment).
+    /// Calculates slippage in basis points.
     ///
     /// Slippage includes both price impact and fees, representing the total
     /// deviation from the spot price before the swap. This measures the total
@@ -114,42 +105,24 @@ impl SwapTradeInfo {
     ///
     /// Returns an error if the spot price before the swap is not set or is zero.
     pub fn get_slippage_bps(&self) -> anyhow::Result<u32> {
-        if let Some(spot_price_before) = self.spot_price_before {
-            Self::check_spot_price_before(spot_price_before, PriceMetric::Slippage)?;
-            let price_change = self.execution_price - spot_price_before;
-            let slippage =
-                (price_change.as_decimal() / spot_price_before.as_decimal()).abs() * dec!(10_000);
-
-            Ok(slippage.round().to_u32().unwrap_or(u32::MAX))
-        } else {
-            anyhow::bail!("Cannot calculate slippage, the spot price before is not set")
-        }
+        self.spot_price_deviation_bps(self.execution_price, "slippage")
     }
 
-    fn check_spot_price_before(
-        spot_price_before: Price,
-        metric: PriceMetric,
-    ) -> anyhow::Result<()> {
-        let metric = metric.name();
+    fn spot_price_deviation_bps(&self, price: Price, metric: &str) -> anyhow::Result<u32> {
+        let Some(spot_price_before) = self.spot_price_before else {
+            anyhow::bail!("Cannot calculate {metric}, the spot price before is not set");
+        };
+
         anyhow::ensure!(
             !spot_price_before.is_zero(),
             "Cannot calculate {metric}, the spot price before is zero"
         );
-        Ok(())
-    }
-}
 
-enum PriceMetric {
-    Impact,
-    Slippage,
-}
+        let price_change = price - spot_price_before;
+        let deviation =
+            (price_change.as_decimal() / spot_price_before.as_decimal()).abs() * dec!(10_000);
 
-impl PriceMetric {
-    const fn name(self) -> &'static str {
-        match self {
-            Self::Impact => "price impact",
-            Self::Slippage => "slippage",
-        }
+        Ok(deviation.round().to_u32().unwrap_or(u32::MAX))
     }
 }
 
@@ -487,6 +460,25 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "Cannot calculate slippage, the spot price before is zero"
+        );
+    }
+
+    #[rstest]
+    fn test_get_price_impact_and_slippage_bps_reject_unset_spot_price_before(
+        mut swap_trade_info: SwapTradeInfo,
+    ) {
+        swap_trade_info.spot_price_before = None;
+
+        let price_impact_error = swap_trade_info.get_price_impact_bps().unwrap_err();
+        let slippage_error = swap_trade_info.get_slippage_bps().unwrap_err();
+
+        assert_eq!(
+            price_impact_error.to_string(),
+            "Cannot calculate price impact, the spot price before is not set"
+        );
+        assert_eq!(
+            slippage_error.to_string(),
+            "Cannot calculate slippage, the spot price before is not set"
         );
     }
 

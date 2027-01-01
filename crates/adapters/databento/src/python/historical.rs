@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -23,7 +23,7 @@ use nautilus_core::{
 };
 use nautilus_model::{
     enums::BarAggregation,
-    identifiers::{InstrumentId, Symbol, futures::FuturesYearDigits},
+    identifiers::{InstrumentId, Symbol},
     python::instruments::instrument_any_to_pyobject,
 };
 use pyo3::{
@@ -32,6 +32,7 @@ use pyo3::{
     types::{PyDict, PyList},
 };
 
+use super::parse_futures_year_digits;
 use crate::{
     common::Credential,
     historical::{DatabentoHistoricalClient as CoreDatabentoHistoricalClient, RangeQueryParams},
@@ -58,6 +59,31 @@ impl Debug for DatabentoHistoricalClient {
     }
 }
 
+impl DatabentoHistoricalClient {
+    fn build_range_query_params(
+        &self,
+        dataset: String,
+        instrument_ids: &[InstrumentId],
+        start: u64,
+        end: Option<u64>,
+        limit: Option<u64>,
+        price_precision: Option<u8>,
+    ) -> RangeQueryParams {
+        let symbols = self
+            .inner
+            .prepare_symbols_from_instrument_ids(instrument_ids);
+
+        RangeQueryParams {
+            dataset,
+            symbols,
+            start: start.into(),
+            end: end.map(Into::into),
+            limit,
+            price_precision,
+        }
+    }
+}
+
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pymethods]
 impl DatabentoHistoricalClient {
@@ -74,11 +100,7 @@ impl DatabentoHistoricalClient {
         futures_year_digits: Option<u8>,
         share_class_space: bool,
     ) -> PyResult<Self> {
-        let futures_year_digits = futures_year_digits
-            .map(FuturesYearDigits::try_from)
-            .transpose()
-            .map_err(to_pyvalue_err)?
-            .unwrap_or_default();
+        let futures_year_digits = parse_futures_year_digits(futures_year_digits)?;
 
         let clock = get_atomic_clock_realtime();
 
@@ -161,16 +183,8 @@ impl DatabentoHistoricalClient {
         limit: Option<u64>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
-        let symbols = inner.prepare_symbols_from_instrument_ids(&instrument_ids);
-
-        let params = RangeQueryParams {
-            dataset,
-            symbols,
-            start: start.into(),
-            end: end.map(Into::into),
-            limit,
-            price_precision: None,
-        };
+        let params =
+            self.build_range_query_params(dataset, &instrument_ids, start, end, limit, None);
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let instruments = inner
@@ -210,16 +224,14 @@ impl DatabentoHistoricalClient {
         schema: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
-        let symbols = inner.prepare_symbols_from_instrument_ids(&instrument_ids);
-
-        let params = RangeQueryParams {
+        let params = self.build_range_query_params(
             dataset,
-            symbols,
-            start: start.into(),
-            end: end.map(Into::into),
+            &instrument_ids,
+            start,
+            end,
             limit,
             price_precision,
-        };
+        );
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let quotes = inner
@@ -250,16 +262,14 @@ impl DatabentoHistoricalClient {
         schema: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
-        let symbols = inner.prepare_symbols_from_instrument_ids(&instrument_ids);
-
-        let params = RangeQueryParams {
+        let params = self.build_range_query_params(
             dataset,
-            symbols,
-            start: start.into(),
-            end: end.map(Into::into),
+            &instrument_ids,
+            start,
+            end,
             limit,
             price_precision,
-        };
+        );
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let trades = inner
@@ -291,16 +301,14 @@ impl DatabentoHistoricalClient {
         timestamp_on_close: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
-        let symbols = inner.prepare_symbols_from_instrument_ids(&instrument_ids);
-
-        let params = RangeQueryParams {
+        let params = self.build_range_query_params(
             dataset,
-            symbols,
-            start: start.into(),
-            end: end.map(Into::into),
+            &instrument_ids,
+            start,
+            end,
             limit,
             price_precision,
-        };
+        );
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let bars = inner
@@ -324,16 +332,8 @@ impl DatabentoHistoricalClient {
         depth: Option<usize>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
-        let symbols = inner.prepare_symbols_from_instrument_ids(&instrument_ids);
-
-        let params = RangeQueryParams {
-            dataset,
-            symbols,
-            start: start.into(),
-            end: end.map(Into::into),
-            limit: None,
-            price_precision: None,
-        };
+        let params =
+            self.build_range_query_params(dataset, &instrument_ids, start, end, None, None);
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let depths = inner
@@ -363,16 +363,14 @@ impl DatabentoHistoricalClient {
         price_precision: Option<u8>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
-        let symbols = inner.prepare_symbols_from_instrument_ids(&instrument_ids);
-
-        let params = RangeQueryParams {
+        let params = self.build_range_query_params(
             dataset,
-            symbols,
-            start: start.into(),
-            end: end.map(Into::into),
+            &instrument_ids,
+            start,
+            end,
             limit,
             price_precision,
-        };
+        );
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let deltas = inner
@@ -402,16 +400,14 @@ impl DatabentoHistoricalClient {
         price_precision: Option<u8>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
-        let symbols = inner.prepare_symbols_from_instrument_ids(&instrument_ids);
-
-        let params = RangeQueryParams {
+        let params = self.build_range_query_params(
             dataset,
-            symbols,
-            start: start.into(),
-            end: end.map(Into::into),
+            &instrument_ids,
+            start,
+            end,
             limit,
             price_precision,
-        };
+        );
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let imbalances = inner
@@ -441,16 +437,14 @@ impl DatabentoHistoricalClient {
         price_precision: Option<u8>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
-        let symbols = inner.prepare_symbols_from_instrument_ids(&instrument_ids);
-
-        let params = RangeQueryParams {
+        let params = self.build_range_query_params(
             dataset,
-            symbols,
-            start: start.into(),
-            end: end.map(Into::into),
+            &instrument_ids,
+            start,
+            end,
             limit,
             price_precision,
-        };
+        );
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let statistics = inner
@@ -479,16 +473,8 @@ impl DatabentoHistoricalClient {
         limit: Option<u64>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
-        let symbols = inner.prepare_symbols_from_instrument_ids(&instrument_ids);
-
-        let params = RangeQueryParams {
-            dataset,
-            symbols,
-            start: start.into(),
-            end: end.map(Into::into),
-            limit,
-            price_precision: None,
-        };
+        let params =
+            self.build_range_query_params(dataset, &instrument_ids, start, end, limit, None);
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let statuses = inner

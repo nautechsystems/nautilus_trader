@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -25,14 +25,14 @@ pub use super::{
         CancelledOrder, FuturesBatchOrderResponse, FuturesCachedOrder,
         FuturesCancelAllOrdersResponse, FuturesCancelAllStatus, FuturesCancelOrderResponse,
         FuturesCancelStatus, FuturesCandle, FuturesCandlesResponse, FuturesEditOrderResponse,
-        FuturesEditStatus, FuturesFill, FuturesFillsResponse, FuturesInstrument,
-        FuturesInstrumentsResponse, FuturesMarginLevel, FuturesOpenOrder,
+        FuturesEditStatus, FuturesFill, FuturesFillsResponse, FuturesHistoryTrade,
+        FuturesInstrument, FuturesInstrumentsResponse, FuturesMarginLevel, FuturesOpenOrder,
         FuturesOpenOrdersResponse, FuturesOpenPositionsResponse, FuturesOrderEvent,
         FuturesOrderEventsResponse, FuturesOrderStatusDetails, FuturesOrdersStatusResponse,
         FuturesPosition, FuturesPublicExecution, FuturesPublicExecutionElement,
         FuturesPublicExecutionEvent, FuturesPublicExecutionWrapper,
         FuturesPublicExecutionsResponse, FuturesPublicOrder, FuturesSendOrderResponse,
-        FuturesSendStatus, FuturesTicker, FuturesTickersResponse,
+        FuturesSendStatus, FuturesTicker, FuturesTickersResponse, FuturesTradeHistoryResponse,
     },
     spot::models::{
         AssetPairInfo, AssetPairsResponse, KrakenResponse, OhlcData, OhlcResponse, OrderBookData,

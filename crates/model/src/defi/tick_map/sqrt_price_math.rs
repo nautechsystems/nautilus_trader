@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -30,7 +30,6 @@ use crate::{
 ///
 /// Panics if:
 /// - `amount1` is zero (division by zero).
-/// - `sqrt(amount1)` is zero during overflow handling.
 /// - Mathematical operations result in overflow during `mul_div`.
 #[must_use]
 pub fn encode_sqrt_ratio_x96(amount0: u128, amount1: u128) -> U160 {
@@ -57,19 +56,12 @@ pub fn encode_sqrt_ratio_x96(amount0: u128, amount1: u128) -> U160 {
         let sqrt_amount0 = FullMath::sqrt(amount0_u256);
         let sqrt_amount1 = FullMath::sqrt(amount1_u256);
 
-        assert!(!sqrt_amount1.is_zero(), "Division by zero in sqrt");
-
         let q96 = U256::from(1_u128) << 96;
 
         // Use FullMath for precise division
         let result = FullMath::mul_div(sqrt_amount0, q96, sqrt_amount1).expect("mul_div overflow");
 
-        // Convert to U160, truncating if necessary
-        return if result > U256::from(U160::MAX) {
-            U160::MAX
-        } else {
-            U160::from(result)
-        };
+        return U160::saturating_from(result);
     }
 
     // Standard path: calculate (amount0 * 2^192) / amount1, then sqrt
@@ -78,12 +70,7 @@ pub fn encode_sqrt_ratio_x96(amount0: u128, amount1: u128) -> U160 {
     // Take the square root of the ratio
     let sqrt_result = FullMath::sqrt(ratio_q192);
 
-    // Convert to U160, truncating if necessary
-    if sqrt_result > U256::from(U160::MAX) {
-        U160::MAX
-    } else {
-        U160::from(sqrt_result)
-    }
+    U160::saturating_from(sqrt_result)
 }
 
 /// Calculates the next sqrt price when trading token0 for token1, rounding up.

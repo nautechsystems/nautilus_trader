@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -4193,6 +4193,35 @@ fn test_process_burn_underflow_leaves_state_unchanged() {
 }
 
 #[rstest]
+#[case::process_burn(false)]
+#[case::execute_burn(true)]
+fn test_burn_rejects_liquidity_above_i128_max(#[case] simulated: bool) {
+    let pool_definition = pool_definition(Some(500), Some(10), Some(encode_sqrt_ratio_x96(1, 1)));
+    let mut profiler = PoolProfiler::new(Arc::new(pool_definition));
+    profiler.initialize(encode_sqrt_ratio_x96(1, 1)).unwrap();
+
+    let owner = lp_address();
+    let liquidity = i128::MAX as u128 + 1;
+
+    let error = if simulated {
+        profiler
+            .execute_burn(owner, create_block_position(), -10, 10, liquidity)
+            .unwrap_err()
+    } else {
+        profiler
+            .process_burn(&create_burn_event(owner, -10, 10, liquidity))
+            .unwrap_err()
+    };
+
+    assert_eq!(
+        error.to_string(),
+        "Liquidity 170141183460469231731687303715884105728 exceeds i128::MAX"
+    );
+    assert_eq!(profiler.analytics.total_burns, 0);
+    assert!(profiler.get_position(&owner, -10, 10).is_none());
+}
+
+#[rstest]
 fn test_process_burn_tick_underflow_leaves_state_unchanged() {
     use crate::defi::pool_analysis::error::{PoolEventKind, PoolProfilerError};
 
@@ -4648,6 +4677,40 @@ fn test_simulate_traverse_is_noop_when_swap_stays_liquid(low_fee_pool_profiler: 
     assert_eq!(replay.liquidity_after, forward.liquidity_after);
     assert_eq!(replay.amount0, forward.amount0);
     assert_eq!(replay.amount1, forward.amount1);
+}
+
+#[rstest]
+#[case::above_price(10, 20, true, false)]
+#[case::below_price(-20, -10, false, true)]
+#[case::spanning_price(-10, 20, true, true)]
+fn test_estimate_balances_match_minted_amounts(
+    mut empty_low_fee_pool_profiler: PoolProfiler,
+    #[case] tick_lower: i32,
+    #[case] tick_upper: i32,
+    #[case] holds_token0: bool,
+    #[case] holds_token1: bool,
+) {
+    let mint = empty_low_fee_pool_profiler
+        .execute_mint(
+            lp_address(),
+            create_block_position(),
+            tick_lower,
+            tick_upper,
+            expand_to_18_decimals(1),
+        )
+        .unwrap();
+
+    assert_eq!(
+        (mint.amount0 > U256::ZERO, mint.amount1 > U256::ZERO),
+        (holds_token0, holds_token1)
+    );
+    assert_eq!(
+        (
+            empty_low_fee_pool_profiler.estimate_balance_of_token0(),
+            empty_low_fee_pool_profiler.estimate_balance_of_token1(),
+        ),
+        (mint.amount0, mint.amount1)
+    );
 }
 
 #[rstest]

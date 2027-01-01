@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -41,7 +41,6 @@ pub const RATE: usize = 8;
 /// S-box exponent: `x -> x^7`. The S-box itself is hard-coded in the
 /// permutation for performance; this constant exists to make the full
 /// parameter set explicit alongside the round counts it pairs with.
-#[allow(dead_code)]
 pub const D: u64 = 7;
 
 /// Number of full (external) rounds.

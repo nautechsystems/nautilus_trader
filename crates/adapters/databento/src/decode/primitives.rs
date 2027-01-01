@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -114,19 +114,17 @@ pub(super) fn parse_currency_or_usd_default(
 /// Returns `(None, None)` if `value` has fewer than three characters.
 #[must_use]
 pub fn parse_cfi_iso10926(value: &str) -> (Option<AssetClass>, Option<InstrumentClass>) {
-    let chars: Vec<char> = value.chars().collect();
-    if chars.len() < 3 {
-        return (None, None);
-    }
+    let mut chars = value.chars();
 
-    let cfi_category = chars[0];
-    let cfi_group = chars[1];
-    let cfi_attribute1 = chars[2];
+    let (Some(cfi_category), Some(cfi_group), Some(cfi_attribute1)) =
+        (chars.next(), chars.next(), chars.next())
+    else {
+        return (None, None);
+    };
 
     let mut asset_class = match cfi_category {
         'D' => Some(AssetClass::Debt),
         'E' => Some(AssetClass::Equity),
-        'S' => None,
         _ => None,
     };
 
@@ -440,22 +438,13 @@ pub fn decode_optional_timestamp(value: u64) -> Option<UnixNanos> {
 ///
 /// Returns an error if value is negative (invalid multiplier).
 pub fn decode_multiplier(value: i64) -> anyhow::Result<Quantity> {
-    const SCALE: u64 = 1_000_000_000;
-
     match value {
         0 | i64::MAX => Ok(quantity_from_whole(1)),
         v if v < 0 => anyhow::bail!("Invalid negative multiplier: {v}"),
         v => {
-            let mantissa = v as u64;
-            let mut frac_part = mantissa % SCALE;
-            let mut precision = 9_u8;
-            while precision > 0 && frac_part.is_multiple_of(10) {
-                frac_part /= 10;
-                precision -= 1;
-            }
-
+            let precision = precision_from_raw(v);
             Ok(Quantity::from_mantissa_exponent_checked(
-                mantissa, -9, precision,
+                v as u64, -9, precision,
             )?)
         }
     }
