@@ -714,6 +714,10 @@ For a `success=true` response, it emits `OrderAccepted` only when all three chec
   The client also excludes `batch` and `fills`, which select List Orders and List Fills.
 - Any nonempty top-level `order_id` matches `success_response.order_id`.
 
+The client emits `OrderAccepted` once, even if a user-channel update or REST query confirms the
+order before the submit response. The event's `causation_id` carries the ID of the submit command
+or order status report that first confirmed the order.
+
 **HTTP refusal.** For HTTP 400, 401, or 403, the client removes the submit metadata and emits `OrderRejected`.
 
 **Unknown outcome.** The client leaves the order in flight if any identity check fails or it encounters
@@ -859,23 +863,35 @@ older than a previously published recovery leaves the batch pending. A slow, fai
 read delays all processing on the user channel, including acceptances, amendments, reconnect account
 refreshes, and futures balance updates. Those messages queue until the read completes.
 
-The client does not read `limit_price`, `stop_price`, `post_only`, or `end_time` from user-channel
+The client does not read `stop_price`, `post_only`, or `end_time` from user-channel
 updates, and the channel has no trigger type field. For `GTD` limit orders, the channel sends
-`0001-01-01T00:00:00Z` as `end_time`. The client takes these values from other sources:
+`0001-01-01T00:00:00Z` as `end_time`. The source of these values and the limit price depends on
+who submitted the order.
 
-- **Own orders.** The client uses its submission and modification metadata.
+- **Own orders.** The client uses its submission and modification metadata. For `LIMIT` and
+  `STOP_LIMIT` orders, a valid positive `limit_price` that differs from the metadata prevents a
+  non-snapshot update from changing either the limit price or the trigger price. Otherwise,
+  the client uses both prices from the metadata.
+  When the only frame with the new price arrives before the HTTP edit response, the client waits
+  for another frame or reconciliation. Reconciliation can refresh the metadata if it still matches
+  the previous order price and no update command remains pending.
+  - A non-snapshot update produces `OrderUpdated` when the reported quantity, resolved limit
+    price, or trigger price from the metadata differs from the cached order. If the engine has yet
+    to apply an `OrderUpdated` event, the client compares against the latest such event instead.
+    On cancellation or expiry, the client retains the current quantity if `leaves_quantity` is zero.
+  - The client skips amendments with a venue timestamp older than the last recorded amendment
+    timestamp or a lower cumulative fill quantity. Snapshots and fill recovery preserve cached
+    limit and trigger prices.
 - **External orders.** On an unfilled, non-terminal update for a limit or stop order, the client reads the
   order over REST. It caches the result, so later updates need no further read.
 - **Unavailable values.** If that read fails, or returns an external `GTD` order without a usable `end_time`,
   the client logs a warning and publishes no order status report for that update. It reads the order again on
   the next unfilled, non-terminal update.
 
-For orders submitted by this client, non-snapshot user updates can emit native amendments using the
-reported quantity and captured submission or modification metadata. User-channel snapshots and fill
-recovery preserve cached limit and trigger prices.
-
 **Base quantity.** For an open order, recovery publishes `OrderUpdated` before the fill reports when
-the complete fill total exceeds the cached size or a terminal `Filled` report confirms a different size.
+the complete fill total exceeds the order size or a terminal `Filled` report confirms a different size.
+Recovery uses the quantity from the latest `OrderUpdated` awaiting application, or the cached order
+quantity if no such event is pending.
 
 - **Missed increases.** When the fill total equals the cached size, a partial fill can look final.
   Recovery can publish the larger REST size before the fills if the matching report shows a partial
@@ -1248,9 +1264,9 @@ The current Python examples show how to pair these configs with
 - **Position reports are always empty for Cash accounts.** Coinbase spot has
   no positions. Derivatives (CFM) position reports come from `cfm/positions`
   and appear only on Margin clients.
-- **External orders need a REST lookup.** The client does not take prices, trigger type, post-only flag,
-  or expiry from user-channel updates. It reads an external limit or stop order from
-  `/orders/historical/{venue_order_id}` and caches these values until a closed REST status is published.
+- **External orders need a REST lookup.** The client reads prices, trigger type, post-only flag,
+  and expiry for external limit or stop orders from `/orders/historical/{venue_order_id}`.
+  It caches these values until a closed REST status is published.
   The lookup adds latency.
   The metadata supplies external order status reports; known orders use native lifecycle events.
   See [User WebSocket channel](#user-websocket-channel) for amendments and live recovery.

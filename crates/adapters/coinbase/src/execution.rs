@@ -80,7 +80,7 @@ use crate::{
         models::{CancelResult, CreateOrderResponse},
         parse::{
             OrderUpdateTime, is_supported_futures_asset, parse_order_status_report_with_times,
-            parse_ws_cfm_account_state,
+            parse_price, parse_ws_cfm_account_state,
         },
         query::OrderListQuery,
     },
@@ -281,6 +281,7 @@ impl CoinbaseExecutionClient {
         let core = self.core.clone();
         let lifecycle = Arc::clone(&self.lifecycle);
         let emitter = self.emitter.clone();
+        let order_contexts = Arc::clone(&self.order_contexts);
 
         let handler = TypedHandler::from(move |event: &OrderEventAny| {
             if event.instrument_id().venue != core.venue
@@ -289,23 +290,38 @@ impl CoinbaseExecutionClient {
                 return;
             }
 
-            let order = core
+            let Some(order) = core
                 .cache()
                 .order(&event.client_order_id())
-                .map(|order| order.clone());
+                .filter(|order| order.account_id().is_none_or(|id| id == core.account_id))
+                .map(|order| order.clone())
+            else {
+                return;
+            };
 
-            if let Some(order) = order
-                && order.account_id().is_none_or(|id| id == core.account_id)
-            {
-                let mut lifecycle = lifecycle.lock();
-                if matches!(event, OrderEventAny::Updated(_)) {
-                    lifecycle.confirm_quantity_updates(&order, std::slice::from_ref(event));
-                }
+            let mut lifecycle = lifecycle.lock();
+            if let OrderEventAny::Updated(update) = event {
+                lifecycle.confirm_order_updates(&order, std::slice::from_ref(event));
 
-                lifecycle.track(order);
-                if let Err(e) = lifecycle.dispatch(&emitter) {
-                    log::warn!("Retaining Coinbase lifecycle recovery: {e}");
+                if update.reconciliation
+                    && !order.has_pending_update_command()
+                    && update.price.is_some()
+                    && let Some(meta) = order_contexts
+                        .lock()
+                        .get_mut(update.client_order_id.as_str())
+                    && lifecycle
+                        .orders
+                        .get(&update.client_order_id)
+                        .is_some_and(|prior| prior.price() == meta.price)
+                {
+                    meta.price = update.price;
                 }
+            }
+
+            lifecycle.track(order);
+
+            if let Err(e) = lifecycle.dispatch(&emitter) {
+                log::warn!("Retaining Coinbase lifecycle recovery: {e}");
             }
         });
 
@@ -314,15 +330,17 @@ impl CoinbaseExecutionClient {
 
         let cache = self.core.cache();
         let mut lifecycle = self.lifecycle.lock();
-
-        for order in cache.orders_refs(Some(&self.core.venue), None, None, None, None) {
-            if order
-                .account_id()
-                .is_none_or(|id| id == self.core.account_id)
-            {
-                lifecycle.confirm_quantity_updates(&order, order.events_ref());
-                lifecycle.track(order.clone());
-            }
+        for order in cache
+            .orders_refs(Some(&self.core.venue), None, None, None, None)
+            .into_iter()
+            .filter(|order| {
+                order
+                    .account_id()
+                    .is_none_or(|id| id == self.core.account_id)
+            })
+        {
+            lifecycle.confirm_order_updates(&order, order.events_ref());
+            lifecycle.track(order.clone());
         }
     }
 
@@ -783,6 +801,10 @@ impl ExecutionClient for CoinbaseExecutionClient {
                 .as_ref()
                 .is_some_and(|previous| !previous.same_channel(&sender))
             {
+                lifecycle.accepted.clear();
+                lifecycle
+                    .order_updates
+                    .retain(|_, update| update.queued.is_none());
                 lifecycle.quote_market_updates_pending.clear();
 
                 for amendment in lifecycle.amendments.values_mut() {
@@ -970,6 +992,7 @@ impl ExecutionClient for CoinbaseExecutionClient {
         log::debug!("OrderSubmitted client_order_id={}", order.client_order_id());
         self.emitter.emit_order_submitted(&order, Some(command_id));
 
+        let lifecycle = Arc::clone(&self.lifecycle);
         let http_client = self.http_client.clone();
         let emitter = self.emitter.clone();
         let order_contexts = Arc::clone(&self.order_contexts);
@@ -988,12 +1011,7 @@ impl ExecutionClient for CoinbaseExecutionClient {
         let is_quote_quantity = order.is_quote_quantity();
         let reduce_only = order.is_reduce_only();
 
-        // Cache limit/trigger metadata under `client_order_id` synchronously
-        // before the spawn so user-channel updates that race the REST submit
-        // response can still patch their reports. Coinbase's user channel does
-        // not echo `price`, `stop_price`, `trigger_type`, or whether the order
-        // is `post_only`, so without this the engine reconciler would clear
-        // the local price or lose maker-only semantics.
+        // User updates can race the submit response and omit order terms
         {
             let mut map = self.order_contexts.lock();
             map.insert(
@@ -1050,13 +1068,13 @@ impl ExecutionClient for CoinbaseExecutionClient {
                             return Ok(());
                         };
 
-                        let ts_event = clock.get_time_ns();
-                        emitter.emit_order_accepted(
-                            &order,
+                        lifecycle.lock().send_acceptance(
+                            client_order_id,
                             venue_order_id,
-                            ts_event,
-                            Some(command_id),
-                        );
+                            clock.get_time_ns(),
+                            command_id,
+                            &emitter,
+                        )?;
                     } else {
                         let reason = submit_rejection_reason(&response);
 
@@ -1176,12 +1194,7 @@ impl ExecutionClient for CoinbaseExecutionClient {
             match result {
                 Ok(resp) => {
                     if resp.success {
-                        // Refresh the submit-time metadata cache so subsequent
-                        // user-channel updates patch with the new price /
-                        // trigger_price (Coinbase user channel does not echo
-                        // these fields, so a stale cache would let the
-                        // reconciler revert the local order to the pre-edit
-                        // values).
+                        // Keep fallback terms for user updates without prices
                         let mut map = order_contexts.lock();
                         if let Some(meta) = map.get_mut(client_order_id.as_str()) {
                             if price.is_some() {
@@ -2008,7 +2021,7 @@ impl UserOrderRecovery {
         }
     }
 
-    async fn handle_update(&self, carrier: UserOrderUpdate) {
+    async fn handle_update(&self, mut carrier: UserOrderUpdate) {
         let terminal = carrier.update.status.is_terminal();
         if terminal
             && !carrier.update.cumulative_quantity.is_empty()
@@ -2018,7 +2031,6 @@ impl UserOrderRecovery {
         }
 
         let needs_fills = carrier.report.filled_qty.is_positive() || terminal;
-        let is_snapshot = carrier.is_snapshot;
         let own_context = self
             .order_contexts
             .lock()
@@ -2046,22 +2058,59 @@ impl UserOrderRecovery {
         )
         .await;
 
-        if let Some(report) = prepare_user_order_report(carrier, context) {
-            if !is_snapshot
-                && own_context
-                && let Err(e) = self.lifecycle.lock().update(&report, &self.emitter)
-            {
-                log::warn!("Failed to publish Coinbase amendment: {e}");
-            }
+        let native = !carrier.is_snapshot && own_context;
+        let limit_price = carrier.update.limit_price.take();
+        let price_precision = carrier.instrument.price_precision();
 
-            if !needs_fills && let Err(e) = self.publish(&[RecoveryReport::status_only(report)]) {
-                log::warn!("Failed to publish Coinbase acceptance: {e}");
+        if let Some(report) = prepare_user_order_report(carrier, context) {
+            let result = match (native, needs_fills) {
+                (true, _) => {
+                    self.publish_order_update(report, limit_price.as_deref(), price_precision)
+                }
+                (false, false) => self.publish(&[RecoveryReport::status_only(report)]),
+                (false, true) => Ok(()),
+            };
+
+            if let Err(e) = result {
+                log::warn!("Failed to publish Coinbase order update: {e}");
             }
         }
 
         if needs_fills {
             self.retry().await;
         }
+    }
+
+    fn publish_order_update(
+        &self,
+        mut report: OrderStatusReport,
+        limit_price: Option<&str>,
+        price_precision: u8,
+    ) -> anyhow::Result<()> {
+        if self
+            .pending
+            .lock()
+            .get(&report.venue_order_id)
+            .is_some_and(|target| target.filled_qty > report.filled_qty)
+        {
+            return Ok(());
+        }
+
+        let limit_price = limit_price
+            .filter(|_| matches!(report.order_type, OrderType::Limit | OrderType::StopLimit))
+            .and_then(|price| parse_price(price, price_precision).ok())
+            .filter(|price| price.is_positive());
+
+        let mut lifecycle = self.lifecycle.lock();
+
+        if let Some(id) = report.client_order_id
+            && let Some(meta) = self.order_contexts.lock().get(id.as_str())
+        {
+            report.price = meta.price;
+            report.trigger_price = meta.trigger_price;
+        }
+
+        lifecycle.update(&report, limit_price, &self.emitter)
     }
 
     async fn handle_replay(&self, report: &OrderStatusReport) -> bool {
@@ -2457,6 +2506,14 @@ impl UserOrderRecovery {
         };
 
         let id = report.venue_order_id;
+
+        if matches!(
+            lifecycle.pending.get(&id),
+            Some((prior, RecoveryUpdate::Owned)) if report.filled_qty < prior.filled_qty
+        ) {
+            return Ok(true);
+        }
+
         let previous = lifecycle.amendments.get(&id);
         let pending = matches!(
             lifecycle.pending.get(&id),
@@ -2469,7 +2526,18 @@ impl UserOrderRecovery {
 
         let quantity = lifecycle.effective_quantity(order, id);
         let mut next = report.clone();
-        let mut update = RecoveryUpdate::Ordinary;
+        let owned = recovery.base_time.is_some()
+            && self
+                .order_contexts
+                .lock()
+                .contains_key(order.client_order_id().as_str());
+
+        let mut update =
+            if owned && report.filled_qty.is_positive() && !is_quote_market_order(order) {
+                RecoveryUpdate::Owned
+            } else {
+                RecoveryUpdate::Ordinary
+            };
 
         // A queued native amendment can outlive its submission context after a close
         if let Some(time) = recovery.base_time
@@ -2478,10 +2546,7 @@ impl UserOrderRecovery {
                 || ((report.filled_qty >= quantity
                     || (previous.is_some() && time.ts_edit.is_some()))
                     && !lifecycle.closed.contains(&id)
-                    && !self
-                        .order_contexts
-                        .lock()
-                        .contains_key(order.client_order_id().as_str())))
+                    && !owned))
             && let Some(source) = RecoveryAmendment::from_report(recovery, time, previous, quantity)
             && let Some((amendment, action)) =
                 source.apply(order, &mut next, previous, pending, &self.emitter)?
@@ -2539,6 +2604,7 @@ impl RecoveryReport {
 #[derive(Clone, Copy, Debug)]
 enum RecoveryUpdate {
     Ordinary,
+    Owned,
     Increase,
     Partial,
 }
@@ -2808,6 +2874,16 @@ impl RecoveryEdit {
     }
 }
 
+#[derive(Debug, Default)]
+struct OrderUpdate {
+    quantity: Quantity,
+    price: Option<Price>,
+    trigger_price: Option<Price>,
+    filled_qty: Quantity,
+    ts_frame: Option<UnixNanos>,
+    queued: Option<UUID4>,
+}
+
 // `opened` holds orders that the venue has reported open since the first connection.
 // `waiting` counts the user updates of each order that `UserOrderRecovery::process` has yet to handle.
 #[derive(Debug)]
@@ -2818,6 +2894,7 @@ struct RecoveryLifecycle {
     pending: AHashMap<VenueOrderId, (OrderStatusReport, RecoveryUpdate)>,
     amendments: AHashMap<VenueOrderId, RecoveryAmendment>,
     accepted: AHashSet<VenueOrderId>,
+    order_updates: AHashMap<VenueOrderId, OrderUpdate>,
     quote_market_updates_pending: AHashMap<VenueOrderId, (Quantity, UUID4)>,
     opened: AHashSet<VenueOrderId>,
     waiting: AHashMap<VenueOrderId, usize>,
@@ -2835,6 +2912,7 @@ impl RecoveryLifecycle {
             pending: AHashMap::new(),
             amendments: AHashMap::new(),
             accepted: AHashSet::new(),
+            order_updates: AHashMap::new(),
             quote_market_updates_pending: AHashMap::new(),
             opened: AHashSet::new(),
             waiting: AHashMap::new(),
@@ -2848,6 +2926,7 @@ impl RecoveryLifecycle {
         if let Some(venue_order_id) = order.venue_order_id() {
             if order.is_closed() {
                 self.amendments.remove(&venue_order_id);
+                self.order_updates.remove(&venue_order_id);
             }
 
             if !matches!(
@@ -2867,14 +2946,21 @@ impl RecoveryLifecycle {
         self.orders.insert(order.client_order_id(), order);
     }
 
-    fn confirm_quantity_updates(&mut self, order: &OrderAny, events: &[OrderEventAny]) {
+    fn confirm_order_updates(&mut self, order: &OrderAny, events: &[OrderEventAny]) {
         let Some(venue_order_id) = order.venue_order_id() else {
             return;
         };
 
+        let applied = |id| events.iter().rev().any(|event| event.event_id() == id);
+
+        if let Some(update) = self.order_updates.get_mut(&venue_order_id)
+            && update.queued.is_some_and(applied)
+        {
+            update.queued = None;
+        }
+
         if let Some(state) = self.amendments.get_mut(&venue_order_id)
-            && let Some(id) = state.queued
-            && events.iter().rev().any(|event| event.event_id() == id)
+            && state.queued.is_some_and(applied)
         {
             state.queued = None;
         }
@@ -2890,6 +2976,12 @@ impl RecoveryLifecycle {
     }
 
     fn effective_quantity(&self, order: &OrderAny, id: VenueOrderId) -> Quantity {
+        if let Some(update) = self.order_updates.get(&id)
+            && update.queued.is_some()
+        {
+            return update.quantity;
+        }
+
         self.amendments
             .get(&id)
             .filter(|state| state.queued.is_some())
@@ -2998,6 +3090,16 @@ impl RecoveryLifecycle {
             if terminal_quote_market {
                 self.quote_market_updates_pending
                     .insert(report.venue_order_id, (report.quantity, event_id));
+            } else if matches!(update, RecoveryUpdate::Owned) {
+                let state = self.order_updates.entry(report.venue_order_id).or_default();
+                if state.queued.is_none() {
+                    state.price = order.price();
+                    state.trigger_price = order.trigger_price();
+                }
+
+                state.quantity = report.quantity;
+                state.filled_qty = report.filled_qty;
+                state.queued = Some(event_id);
             }
         }
 
@@ -3112,67 +3214,147 @@ impl RecoveryLifecycle {
         report: &OrderStatusReport,
         emitter: &ExecutionEventEmitter,
     ) -> anyhow::Result<()> {
-        let Some(order) = self.order(report) else {
-            return Ok(());
-        };
-
-        let factory = &self.factory;
-        let now = get_atomic_clock_realtime().get_time_ns();
-        let awaiting_acceptance = matches!(
-            order.status(),
-            OrderStatus::Initialized | OrderStatus::Submitted
-        );
-
-        if awaiting_acceptance
-            && report.order_status != OrderStatus::Rejected
-            && !self.accepted.contains(&report.venue_order_id)
+        if report.order_status != OrderStatus::Rejected
+            && let Some(order) = self.order(report)
+            && matches!(
+                order.status(),
+                OrderStatus::Initialized | OrderStatus::Submitted
+            )
         {
-            let event = factory.generate_order_accepted(
-                order,
+            self.send_acceptance(
+                order.client_order_id(),
                 report.venue_order_id,
                 report.ts_accepted,
-                now,
-                Some(report.report_id),
-            );
-            emitter.try_send_order_event(event)?;
-            self.accepted.insert(report.venue_order_id);
+                report.report_id,
+                emitter,
+            )?;
         }
 
         Ok(())
     }
 
-    fn update(
-        &self,
-        report: &OrderStatusReport,
+    fn send_acceptance(
+        &mut self,
+        client_order_id: ClientOrderId,
+        venue_order_id: VenueOrderId,
+        ts_event: UnixNanos,
+        causation_id: UUID4,
         emitter: &ExecutionEventEmitter,
     ) -> anyhow::Result<()> {
-        let Some(order) = self.order(report) else {
-            return Ok(());
-        };
-
-        if order.is_closed()
-            || is_quote_market_order(order)
-            || (order.quantity() == report.quantity
-                && order.price() == report.price
-                && order.trigger_price() == report.trigger_price)
+        let order = &self.orders[&client_order_id];
+        if order.ts_accepted().is_some()
+            || order.is_closed()
+            || self.accepted.contains(&venue_order_id)
         {
             return Ok(());
         }
 
-        let factory = &self.factory;
         let now = get_atomic_clock_realtime().get_time_ns();
-        let event = factory.generate_order_updated(
+        let event = self.factory.generate_order_accepted(
             order,
-            report.venue_order_id,
-            report.quantity,
-            report.price,
-            report.trigger_price,
+            venue_order_id,
+            ts_event,
+            now,
+            Some(causation_id),
+        );
+        emitter.try_send_order_event(event)?;
+        self.accepted.insert(venue_order_id);
+        self.venue_ids.insert(venue_order_id, client_order_id);
+        Ok(())
+    }
+
+    fn update(
+        &mut self,
+        report: &OrderStatusReport,
+        limit_price: Option<Price>,
+        emitter: &ExecutionEventEmitter,
+    ) -> anyhow::Result<()> {
+        self.accept(report, emitter)?;
+
+        let Some(order) = self.order(report) else {
+            return Ok(());
+        };
+
+        let id = report.venue_order_id;
+
+        if order.is_closed()
+            || is_quote_market_order(order)
+            || report.order_status == OrderStatus::Rejected
+        {
+            return Ok(());
+        }
+
+        let last = self.order_updates.get(&id);
+        let ts_frame = (report.ts_last != report.ts_init).then_some(report.ts_last);
+
+        if report.filled_qty < order.filled_qty()
+            || self
+                .pending
+                .get(&id)
+                .is_some_and(|(pending, _)| report.filled_qty < pending.filled_qty)
+            || last.is_some_and(|update| {
+                report.filled_qty < update.filled_qty
+                    || ts_frame.is_some_and(|ts| Some(ts) < update.ts_frame)
+            })
+        {
+            return Ok(());
+        }
+
+        let queued = last.filter(|update| update.queued.is_some());
+        let (current_quantity, current_price, current_trigger_price) = queued.map_or_else(
+            || (order.quantity(), order.price(), order.trigger_price()),
+            |update| (update.quantity, update.price, update.trigger_price),
+        );
+
+        // Coinbase can clear the leaves on cancellation and expiry
+        let quantity = if matches!(
+            report.order_status,
+            OrderStatus::Canceled | OrderStatus::Expired
+        ) && report.quantity == report.filled_qty
+        {
+            current_quantity
+        } else {
+            report.quantity
+        };
+
+        // The old frame may arrive after HTTP confirms the new price
+        let (price, trigger_price) = match limit_price {
+            Some(price) if Some(price) != report.price => (current_price, current_trigger_price),
+            _ => (report.price, report.trigger_price),
+        };
+
+        if current_quantity == quantity
+            && current_price == price
+            && current_trigger_price == trigger_price
+        {
+            return Ok(());
+        }
+
+        let now = get_atomic_clock_realtime().get_time_ns();
+        let event = self.factory.generate_order_updated(
+            order,
+            id,
+            quantity,
+            price,
+            trigger_price,
             None,
             report.ts_last,
             now,
             None,
         );
-        emitter.try_send_order_event(event)
+
+        let update = OrderUpdate {
+            quantity,
+            price,
+            trigger_price,
+            filled_qty: report.filled_qty,
+            ts_frame: ts_frame.or_else(|| last.and_then(|update| update.ts_frame)),
+            queued: Some(event.event_id()),
+        };
+
+        emitter.try_send_order_event(event)?;
+        self.order_updates.insert(id, update);
+        Ok(())
     }
 
     fn order(&self, report: &OrderStatusReport) -> Option<&OrderAny> {
@@ -3410,7 +3592,10 @@ mod tests {
         cache::Cache,
         enums::Environment,
         live::runner::replace_exec_event_sender,
-        messages::{ExecutionEvent, ExecutionReport, execution::GenerateOrderStatusReportsBuilder},
+        messages::{
+            ExecutionEvent, ExecutionReport,
+            execution::{GenerateOrderStatusReportBuilder, GenerateOrderStatusReportsBuilder},
+        },
         msgbus::{publish_instrument, switchboard::get_instrument_topic},
         testing::wait_until_async,
     };
@@ -4762,6 +4947,7 @@ mod tests {
             cancel_reason: String::new(),
             reject_reason: String::new(),
             total_value_after_fees: String::new(),
+            limit_price: None,
         }
     }
 
@@ -4920,6 +5106,12 @@ mod tests {
             let submit = post({
                 let state = Arc::clone(&state);
                 move |uri: axum::http::Uri, Json(body): Json<Value>| async move {
+                    let gate = state.lock().order_gate.take();
+                    if let Some(gate) = gate {
+                        gate.started.notify_one();
+                        gate.released.notified().await;
+                    }
+
                     let mut state = state.lock();
                     state.submit_requests.push(body);
                     let (status, value) = state.response(&uri);
@@ -8854,7 +9046,7 @@ mod tests {
             spec.recovery
                 .lifecycle
                 .lock()
-                .update(&edit.report, &spec.recovery.emitter)
+                .update(&edit.report, None, &spec.recovery.emitter)
                 .unwrap();
             spec.apply(&node);
         }
@@ -11959,7 +12151,7 @@ mod tests {
     ) {
         let mut spec = RecoverySpec::new().await;
         let node = recovery_node();
-        let close = setup_open_order(&mut spec, &node, CANCELED.0, CANCELED.1, false);
+        let mut close = setup_open_order(&mut spec, &node, CANCELED.0, CANCELED.1, false);
         let venue_order_id = close.report.venue_order_id;
         let order_id = venue_order_id.as_str();
         close_at_venue(&spec, CANCELED.1);
@@ -11971,6 +12163,7 @@ mod tests {
             .get_mut("TEST-1")
             .unwrap()
             .price = Some(price);
+        close.update.limit_price = Some(price.to_string());
         let mut amendment = make_open_snapshot(&close);
         amendment.is_snapshot = false;
 
@@ -12017,12 +12210,10 @@ mod tests {
             process_event(&node, ExecutionEvent::Order(event));
         }
 
-        // Each update repeats the amendment until the engine applies it
-        let mut types: Vec<_> = event_times(&node)
+        let types: Vec<_> = event_times(&node)
             .into_iter()
             .map(|(event_type, _)| event_type)
             .collect();
-        types.dedup();
         assert_eq!(types, ["Accepted", "Updated", "Canceled"]);
 
         {
@@ -12319,6 +12510,76 @@ mod tests {
             "expected cancellation, was {event:?}"
         );
         assert!(rx.try_recv().is_err());
+    }
+
+    #[rstest]
+    #[case::dated(1, "BIT-24APR26-CDE")]
+    #[case::perpetual(0, "BIP-20DEC30-CDE")]
+    #[tokio::test]
+    async fn test_margin_native_replay(#[case] index: usize, #[case] product_id: &str) {
+        let products: Value =
+            serde_json::from_str(include_str!("../test_data/http_products_future.json")).unwrap();
+        let product = serde_json::from_value(products["products"][index].clone()).unwrap();
+        let instrument = parse_instrument(&product, UnixNanos::default()).unwrap();
+        let instrument_id = instrument.id();
+        assert_eq!(instrument_id.symbol.as_str(), product_id);
+        let mut venue = ReportsVenue::new(AccountType::Margin, []).await;
+        venue.client.on_instrument(instrument.clone());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        venue.client.emitter.set_sender(tx);
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument_id)
+            .client_order_id(ClientOrderId::from("client-1"))
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("1"))
+            .price(Price::from("100"))
+            .build();
+        let recovery = venue.client.order_recovery();
+        recovery.lifecycle.lock().track(order);
+        recovery
+            .order_contexts
+            .lock()
+            .insert("client-1".into(), make_limit_context());
+
+        let mut update = make_user_order_update("0", "1", "0", "0", CbStatus::Open);
+        update.product_id = Ustr::from(product_id);
+        update.product_type = CbProductType::Future;
+        update.contract_expiry_type = CoinbaseContractExpiryType::Expiring;
+        update.risk_managed_by = CoinbaseRiskManagedBy::ManagedByFcm;
+        update.limit_price = Some("100".into());
+        let old = make_carrier_with_instrument(update.clone(), instrument.clone(), false);
+        recovery.handle_update(old.clone()).await;
+        recovery
+            .order_contexts
+            .lock()
+            .get_mut("client-1")
+            .unwrap()
+            .price = Some(Price::from("105"));
+        recovery.handle_update(old.clone()).await;
+        assert_eq!(rx.len(), 1);
+        update.limit_price = Some("105".into());
+        let new = make_carrier_with_instrument(update, instrument, false);
+        recovery.handle_update(new.clone()).await;
+        recovery.handle_update(new).await;
+
+        let ExecutionEvent::Order(OrderEventAny::Accepted(accepted)) = rx.try_recv().unwrap()
+        else {
+            panic!("expected acceptance")
+        };
+
+        let ExecutionEvent::Order(OrderEventAny::Updated(edit)) = rx.try_recv().unwrap() else {
+            panic!("expected amendment")
+        };
+
+        assert_eq!(accepted.instrument_id, instrument_id);
+        assert_eq!(accepted.causation_id, Some(old.report.report_id));
+        assert_eq!(edit.instrument_id, instrument_id);
+        assert_eq!(edit.venue_order_id, Some(accepted.venue_order_id));
+        assert_eq!(edit.quantity, Quantity::from("1"));
+        assert_eq!(edit.price, Some(Price::from("105")));
+        assert!(!edit.reconciliation);
+        assert!(rx.is_empty());
+        assert!(venue.requests.lock().is_empty());
     }
 
     #[rstest]
@@ -13018,13 +13279,834 @@ mod tests {
         }
     }
 
+    fn setup_limit_edit(
+        spec: &mut RecoverySpec,
+        side: OrderSide,
+        trigger_price: Option<Price>,
+    ) -> (LiveNode, OrderAny) {
+        let node = recovery_node();
+
+        let mut builder = OrderTestBuilder::new(if trigger_price.is_some() {
+            OrderType::StopLimit
+        } else {
+            OrderType::Limit
+        });
+
+        if let Some(trigger) = trigger_price {
+            builder
+                .trigger_price(trigger)
+                .trigger_type(TriggerType::LastPrice);
+        }
+
+        let mut order = builder
+            .trader_id(TraderId::from("TRADER-001"))
+            .strategy_id(StrategyId::from("STRATEGY-007"))
+            .instrument_id(test_instrument().id())
+            .client_order_id(ClientOrderId::from("client-1"))
+            .side(side)
+            .quantity(Quantity::from("1.00000000"))
+            .price(Price::from("100.00"))
+            .build();
+        accept_order(
+            &mut order,
+            VenueOrderId::from("venue-1"),
+            timestamp_ns("2024-01-15T09:59:00Z"),
+        );
+        node.kernel()
+            .cache
+            .borrow_mut()
+            .add_order(order.clone(), None, None, false)
+            .unwrap();
+        spec.recovery.order_contexts.lock().insert(
+            "client-1".into(),
+            OrderContext {
+                trigger_price,
+                trigger_type: order.trigger_type(),
+                ..make_limit_context()
+            },
+        );
+
+        spec.attach(&node);
+        (node, order)
+    }
+
+    fn limit_edit_frame(order: &OrderAny, price: &str, ts: &str) -> UserOrderUpdate {
+        let mut frame: Value =
+            serde_json::from_str(include_str!("../test_data/ws_user.json")).unwrap();
+        frame["events"][0]["type"] = "update".into();
+        frame["timestamp"] = ts.into();
+        let fields = &mut frame["events"][0]["orders"][0];
+        fields["order_id"] = "venue-1".into();
+        fields["client_order_id"] = "client-1".into();
+        fields["order_side"] = order.order_side().to_string().into();
+
+        if order.order_type() == OrderType::StopLimit {
+            fields["order_type"] = "Stop Limit".into();
+        }
+
+        fields["leaves_quantity"] = "1".into();
+        fields["limit_price"] = price.into();
+
+        let CoinbaseWsMessage::User {
+            mut events,
+            timestamp,
+            ..
+        } = serde_json::from_value(frame).unwrap()
+        else {
+            panic!("expected user event")
+        };
+
+        let update = events[0].orders.remove(0);
+        with_frame_time(&make_carrier(update), &timestamp)
+    }
+
+    fn submit_limit_edit(
+        spec: &RecoverySpec,
+        node: &LiveNode,
+        order: &OrderAny,
+        price: &str,
+        quantity: Option<Quantity>,
+        trigger_price: Option<Price>,
+    ) -> UUID4 {
+        let ts = timestamp_ns("2026-04-07T14:30:06Z");
+        let command_id = UUID4::new();
+        let pending = OrderEventAny::PendingUpdate(OrderPendingUpdate::new(
+            order.trader_id(),
+            order.strategy_id(),
+            order.instrument_id(),
+            order.client_order_id(),
+            order.account_id(),
+            UUID4::new(),
+            ts,
+            ts,
+            false,
+            order.venue_order_id(),
+            quantity,
+            Some(command_id),
+        ));
+        node.kernel().exec_engine.borrow_mut().process(&pending);
+
+        let edit = ModifyOrder::new(
+            order.trader_id(),
+            None,
+            order.strategy_id(),
+            order.instrument_id(),
+            order.client_order_id(),
+            order.venue_order_id(),
+            quantity,
+            Some(Price::from(price)),
+            trigger_price,
+            command_id,
+            ts,
+            None,
+            None,
+            None,
+        );
+
+        spec.client.as_ref().unwrap().modify_order(edit).unwrap();
+        command_id
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum EditTiming {
+        Queued,
+        Drained,
+        Applied,
+        OldBeforeResponse,
+        NewBeforeResponse,
+        Reconciled,
+        ReconciledBeforeResponse,
+        Unpriced,
+    }
+
     #[rstest]
-    #[case::gtc(TimeInForce::Gtc, CbTif::GoodUntilCancelled)]
-    #[case::gtd(TimeInForce::Gtd, CbTif::GoodUntilDateTime)]
+    #[case::queued(EditTiming::Queued)]
+    #[case::drained(EditTiming::Drained)]
+    #[case::applied(EditTiming::Applied)]
+    #[case::old_before_response(EditTiming::OldBeforeResponse)]
+    #[case::new_before_response(EditTiming::NewBeforeResponse)]
+    #[case::rest_first(EditTiming::Reconciled)]
+    #[case::early_rest(EditTiming::ReconciledBeforeResponse)]
+    #[case::unpriced(EditTiming::Unpriced)]
+    #[tokio::test]
+    async fn test_limit_edit_emits_one_update(
+        #[case] timing: EditTiming,
+        #[values(OrderSide::Buy, OrderSide::Sell)] side: OrderSide,
+    ) {
+        let mut spec = RecoverySpec::new().await;
+        let (node, order) = setup_limit_edit(&mut spec, side, None);
+
+        let price = if side == OrderSide::Buy {
+            "99.00"
+        } else {
+            "101.00"
+        };
+
+        let old = limit_edit_frame(&order, "100.00", "2026-04-07T14:30:07Z");
+        let new = limit_edit_frame(&order, price, "2026-04-07T14:30:08Z");
+        let gate = Arc::new(ReadGate::default());
+
+        {
+            let mut state = spec.state.lock();
+            state.orders.insert("edit".into(), json!({"success":true}));
+            state.order_gate = Some(Arc::clone(&gate));
+        }
+
+        let command_id = submit_limit_edit(&spec, &node, &order, price, None, None);
+        tokio::time::timeout(Duration::from_secs(5), gate.started.notified())
+            .await
+            .unwrap();
+
+        if timing == EditTiming::OldBeforeResponse {
+            spec.receive(old.clone()).await;
+            assert!(spec.rx.is_empty());
+        } else if timing == EditTiming::NewBeforeResponse {
+            spec.receive(new.clone()).await;
+            let mut fallback = new.clone();
+            fallback.update.limit_price = None;
+            spec.receive(fallback).await;
+            assert!(spec.rx.is_empty());
+        }
+
+        if timing != EditTiming::ReconciledBeforeResponse {
+            gate.released.notify_one();
+            wait_for_commands(spec.client.as_ref().unwrap()).await;
+        }
+
+        let reconciled = matches!(
+            timing,
+            EditTiming::Reconciled | EditTiming::ReconciledBeforeResponse
+        );
+        let ts_edit = "2026-04-07T14:30:07.500Z";
+
+        if reconciled {
+            {
+                let mut state = spec.state.lock();
+                let report = &mut state.order["order"];
+                report["order_configuration"]["limit_limit_gtc"]["limit_price"] = price.into();
+                report["side"] = side.to_string().into();
+                report["status"] = "OPEN".into();
+                report["filled_size"] = "0".into();
+                report["edit_history"] = json!([{"replace_accept_timestamp": ts_edit}]);
+            }
+
+            reconcile_order(&spec, &node, order.venue_order_id().unwrap()).await;
+        }
+
+        if timing == EditTiming::Unpriced {
+            let mut fallback = old.clone();
+            fallback.update.limit_price = None;
+            spec.receive(fallback).await;
+        }
+
+        if !matches!(
+            timing,
+            EditTiming::OldBeforeResponse | EditTiming::NewBeforeResponse
+        ) {
+            spec.receive(old.clone()).await;
+            assert_eq!(spec.rx.len(), usize::from(timing == EditTiming::Unpriced));
+        }
+
+        if timing == EditTiming::ReconciledBeforeResponse {
+            gate.released.notify_one();
+            wait_for_commands(spec.client.as_ref().unwrap()).await;
+        }
+
+        spec.receive(new.clone()).await;
+
+        let drained = match timing {
+            EditTiming::Drained => Some(spec.rx.try_recv().unwrap()),
+            EditTiming::Applied => {
+                spec.apply(&node);
+                None
+            }
+            _ => None,
+        };
+
+        spec.receive(new.clone()).await;
+
+        if let Some(event) = drained {
+            assert!(spec.rx.is_empty());
+            process_event(&node, event);
+        }
+
+        spec.apply(&node);
+        spec.receive(new.clone()).await;
+        spec.apply(&node);
+
+        let cache = node.kernel().cache.borrow();
+        let applied = cache.order(&order.client_order_id()).unwrap();
+
+        let [
+            OrderEventAny::Initialized(_),
+            OrderEventAny::Submitted(_),
+            OrderEventAny::Accepted(_),
+            OrderEventAny::PendingUpdate(pending),
+            OrderEventAny::Updated(update),
+        ] = applied.events_ref()
+        else {
+            panic!(
+                "expected exactly one edit, found {:?}",
+                applied.events_ref()
+            )
+        };
+
+        assert_eq!(pending.causation_id, Some(command_id));
+        assert_eq!(update.client_order_id, order.client_order_id());
+        assert_eq!(update.venue_order_id, order.venue_order_id());
+        assert_eq!(update.account_id, order.account_id());
+        assert_eq!(update.instrument_id, order.instrument_id());
+        assert_eq!(update.strategy_id, order.strategy_id());
+        assert_eq!(update.trader_id, order.trader_id());
+        assert_eq!(update.causation_id, None);
+        assert_eq!(update.reconciliation, reconciled);
+        assert_eq!(
+            update.ts_event,
+            match timing {
+                EditTiming::Reconciled | EditTiming::ReconciledBeforeResponse =>
+                    timestamp_ns(ts_edit),
+                EditTiming::Unpriced => old.ts_event,
+                _ => new.ts_event,
+            }
+        );
+        assert_eq!(update.quantity, order.quantity());
+        assert_eq!(update.price, Some(Price::from(price)));
+        assert_eq!(update.trigger_price, None);
+        assert_eq!(applied.status(), OrderStatus::Accepted);
+        assert_eq!(applied.price(), update.price);
+        assert_eq!(applied.quantity(), order.quantity());
+        assert_eq!(applied.filled_qty(), Quantity::from("0"));
+        assert!(applied.trade_ids().is_empty());
+        assert_eq!(
+            spec.state.lock().requests.len(),
+            if reconciled { 2 } else { 1 }
+        );
+    }
+
+    #[rstest]
+    #[case::combined("105.00")]
+    #[case::trigger_only("100.00")]
+    #[tokio::test]
+    async fn test_stop_limit_edit_keeps_prices_together(#[case] price: &str) {
+        let mut spec = RecoverySpec::new().await;
+        let (node, order) = setup_limit_edit(&mut spec, OrderSide::Buy, Some(Price::from("98.00")));
+        spec.state
+            .lock()
+            .orders
+            .insert("edit".into(), json!({"success":true}));
+
+        let trigger = Some(Price::from("99.00"));
+        let command_id = submit_limit_edit(&spec, &node, &order, price, None, trigger);
+        wait_for_edit(&spec).await;
+        let old = limit_edit_frame(&order, "100.00", "2026-04-07T14:30:07Z");
+        let new = limit_edit_frame(&order, price, "2026-04-07T14:30:08Z");
+
+        spec.receive(old.clone()).await;
+        spec.apply(&node);
+        spec.receive(new.clone()).await;
+        spec.apply(&node);
+
+        let cache = node.kernel().cache.borrow();
+        let applied = cache.order(&order.client_order_id()).unwrap();
+
+        let [
+            OrderEventAny::Initialized(_),
+            OrderEventAny::Submitted(_),
+            OrderEventAny::Accepted(_),
+            OrderEventAny::PendingUpdate(pending),
+            OrderEventAny::Updated(edit),
+        ] = applied.events_ref()
+        else {
+            panic!(
+                "expected exactly one stop edit, found {:?}",
+                applied.events_ref()
+            )
+        };
+
+        assert_eq!(pending.causation_id, Some(command_id));
+        assert_eq!(edit.price, Some(Price::from(price)));
+        assert_eq!(edit.trigger_price, trigger);
+        assert_eq!(edit.quantity, order.quantity());
+        assert_eq!(
+            edit.ts_event,
+            if price == "100.00" {
+                old.ts_event
+            } else {
+                new.ts_event
+            }
+        );
+        assert!(!edit.reconciliation);
+        assert_eq!(applied.price(), edit.price);
+        assert_eq!(applied.trigger_price(), trigger);
+        assert_eq!(applied.status(), OrderStatus::Accepted);
+    }
+
+    async fn wait_for_edit(spec: &RecoverySpec) {
+        wait_until_async(
+            || async { spec.client.as_ref().unwrap().pending_tasks.all_finished() },
+            Duration::from_secs(5),
+        )
+        .await;
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_two_native_limit_edits(
+        #[values(OrderSide::Buy, OrderSide::Sell)] side: OrderSide,
+        #[values(false, true)] before_response: bool,
+    ) {
+        let mut spec = RecoverySpec::new().await;
+        let (node, order) = setup_limit_edit(&mut spec, side, None);
+        spec.state
+            .lock()
+            .orders
+            .insert("edit".into(), json!({"success":true}));
+
+        let prices = if side == OrderSide::Buy {
+            ["99.00", "98.00"]
+        } else {
+            ["101.00", "102.00"]
+        };
+
+        let times = ["2026-04-07T14:30:07Z", "2026-04-07T14:30:08Z"];
+        for (price, ts) in prices.into_iter().zip(times) {
+            let gate = Arc::new(ReadGate::default());
+            spec.state.lock().order_gate = Some(Arc::clone(&gate));
+            submit_limit_edit(&spec, &node, &order, price, None, None);
+            tokio::time::timeout(Duration::from_secs(5), gate.started.notified())
+                .await
+                .unwrap();
+            let frame = limit_edit_frame(&order, price, ts);
+
+            if before_response {
+                let queued = spec.rx.len();
+                spec.receive(frame.clone()).await;
+                assert_eq!(spec.rx.len(), queued);
+            }
+
+            gate.released.notify_one();
+            wait_for_edit(&spec).await;
+
+            spec.receive(frame.clone()).await;
+            spec.receive(frame).await;
+        }
+
+        assert_eq!(spec.rx.len(), 2);
+        process_event(&node, spec.rx.try_recv().unwrap());
+        spec.receive(limit_edit_frame(&order, prices[1], times[1]))
+            .await;
+        spec.apply(&node);
+        let cache = node.kernel().cache.borrow();
+        let applied = cache.order(&order.client_order_id()).unwrap();
+
+        let [
+            _,
+            _,
+            _,
+            OrderEventAny::PendingUpdate(_),
+            OrderEventAny::PendingUpdate(_),
+            OrderEventAny::Updated(first),
+            OrderEventAny::Updated(second),
+        ] = applied.events_ref()
+        else {
+            panic!("expected two edits")
+        };
+
+        assert_eq!(first.price, Some(Price::from(prices[0])));
+        assert_eq!(second.price, Some(Price::from(prices[1])));
+        assert_eq!(first.ts_event, timestamp_ns(times[0]));
+        assert_eq!(second.ts_event, timestamp_ns(times[1]));
+        assert_eq!(applied.price(), second.price);
+        assert_eq!(applied.status(), OrderStatus::Accepted);
+        assert_eq!(spec.state.lock().requests.len(), 2);
+    }
+
+    #[rstest]
+    #[case::old_frame(false, "100.00", None)]
+    #[case::unpriced(true, "98.00", None)]
+    #[case::reversal(true, "100.00", Some(Quantity::from("2")))]
+    #[tokio::test]
+    async fn test_second_limit_edit_overlaps_reconciliation(
+        #[case] http_first: bool,
+        #[case] second_price: &str,
+        #[case] quantity: Option<Quantity>,
+    ) {
+        let mut spec = RecoverySpec::new().await;
+        let (node, order) = setup_limit_edit(&mut spec, OrderSide::Buy, None);
+
+        let ts_edit = "2026-04-07T14:30:07.500Z";
+
+        {
+            let mut state = spec.state.lock();
+            state.orders.insert("edit".into(), json!({"success":true}));
+            let report = &mut state.order["order"];
+            report["order_configuration"]["limit_limit_gtc"]["limit_price"] = "99".into();
+            report["status"] = "OPEN".into();
+            report["filled_size"] = "0".into();
+            report["edit_history"] = json!([{"replace_accept_timestamp": ts_edit}]);
+        }
+
+        submit_limit_edit(&spec, &node, &order, "99.00", None, None);
+        wait_for_edit(&spec).await;
+        let cmd = GenerateOrderStatusReportBuilder::default()
+            .venue_order_id(order.venue_order_id())
+            .ts_init(UnixNanos::default())
+            .build()
+            .unwrap();
+        let report = spec
+            .client
+            .as_ref()
+            .unwrap()
+            .generate_order_status_report(&cmd)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let reconcile = || {
+            node.kernel()
+                .exec_engine
+                .borrow_mut()
+                .reconcile_order_with_fills(&report, &[]);
+        };
+
+        let gate = Arc::new(ReadGate::default());
+
+        if !http_first {
+            reconcile();
+            spec.state.lock().order_gate = Some(Arc::clone(&gate));
+        }
+
+        submit_limit_edit(&spec, &node, &order, second_price, quantity, None);
+        let ts = "2026-04-07T14:30:08Z";
+        let mut next = limit_edit_frame(&order, second_price, ts);
+
+        if http_first {
+            wait_for_edit(&spec).await;
+            reconcile();
+
+            if let Some(quantity) = quantity {
+                next.update.leaves_quantity = quantity.to_string();
+                next = with_frame_time(&make_carrier(*next.update), ts);
+            } else {
+                next.update.limit_price = None;
+            }
+        } else {
+            tokio::time::timeout(Duration::from_secs(5), gate.started.notified())
+                .await
+                .unwrap();
+            spec.receive(limit_edit_frame(&order, "100.00", "2026-04-07T14:30:07Z"))
+                .await;
+            assert!(spec.rx.is_empty(), "older frame consumed pending edit");
+            gate.released.notify_one();
+            wait_for_edit(&spec).await;
+        }
+
+        spec.receive(next.clone()).await;
+        spec.apply(&node);
+        let cache = node.kernel().cache.borrow();
+        let applied = cache.order(&order.client_order_id()).unwrap();
+
+        let updates: Vec<_> = applied
+            .events_ref()
+            .iter()
+            .filter_map(|event| match event {
+                OrderEventAny::Updated(edit) => {
+                    Some((edit.price, edit.ts_event, edit.reconciliation))
+                }
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(
+            updates,
+            [
+                (Some(Price::from("99.00")), timestamp_ns(ts_edit), true),
+                (Some(Price::from(second_price)), next.ts_event, false),
+            ]
+        );
+        assert_eq!(applied.status(), OrderStatus::Accepted);
+        assert_eq!(applied.price(), Some(Price::from(second_price)));
+        assert_eq!(applied.quantity(), quantity.unwrap_or(order.quantity()));
+        assert_eq!(spec.state.lock().requests.len(), 3);
+    }
+
+    #[rstest]
+    #[case::equal("2024-01-15T10:00:00Z", false, true)]
+    #[case::older("2024-01-15T09:59:59Z", false, false)]
+    #[case::receipt("2024-01-15T09:59:59Z", true, true)]
+    #[tokio::test]
+    async fn test_native_quantity_reversal(
+        #[case] ts: &str,
+        #[case] receipt: bool,
+        #[case] reversed: bool,
+    ) {
+        let mut spec = RecoverySpec::new().await;
+        let (node, order) = setup_limit_edit(&mut spec, OrderSide::Buy, None);
+        let mut first = with_frame_time(
+            &make_carrier(make_user_order_update("0", "2", "0", "0", CbStatus::Open)),
+            "2024-01-15T10:00:00Z",
+        );
+
+        if receipt {
+            first.ts_init = first.ts_event;
+            first.report.ts_init = first.ts_init;
+        }
+
+        let second = with_frame_time(
+            &make_carrier(make_user_order_update("0", "1", "0", "0", CbStatus::Open)),
+            ts,
+        );
+
+        spec.receive(first.clone()).await;
+        spec.receive(second.clone()).await;
+        spec.receive(second.clone()).await;
+        spec.apply(&node);
+        let cache = node.kernel().cache.borrow();
+        let applied = cache.order(&order.client_order_id()).unwrap();
+
+        let updates: Vec<_> = applied
+            .events_ref()
+            .iter()
+            .filter_map(|event| match event {
+                OrderEventAny::Updated(edit) => Some((edit.quantity, edit.ts_event)),
+                _ => None,
+            })
+            .collect();
+
+        let mut expected = vec![(Quantity::from("2"), first.ts_event)];
+        if reversed {
+            expected.push((Quantity::from("1"), second.ts_event));
+        }
+
+        assert_eq!(updates, expected);
+        assert_eq!(applied.quantity(), expected.last().unwrap().0);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_native_replay_after_failed_delivery_and_restart(
+        #[values(false, true)] replace_queue: bool,
+    ) {
+        let mut spec = RecoverySpec::new().await;
+        let node = recovery_node();
+        let order = make_tracked_limit("1");
+        let id = order.client_order_id();
+        track_order(&mut spec, &node, order);
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        spec.rx = rx;
+        replace_exec_event_sender(tx.clone());
+        spec.client.as_mut().unwrap().start().unwrap();
+        let mut update = make_user_order_update("0", "1", "0", "0", CbStatus::Open);
+        update.client_order_id = id.to_string();
+        let first = make_carrier(update.clone());
+        update.leaves_quantity = "2".into();
+        let amended = make_carrier(update);
+        for frame in [first.clone(), amended.clone()] {
+            let (closed, rx) = tokio::sync::mpsc::unbounded_channel();
+            drop(rx);
+            spec.recovery.emitter.set_sender(closed);
+            spec.receive(frame.clone()).await;
+            spec.recovery.emitter.set_sender(tx.clone());
+            spec.receive(frame).await;
+        }
+
+        assert_eq!(spec.rx.len(), 2);
+        spec.client.as_mut().unwrap().stop().unwrap();
+
+        if replace_queue {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            spec.rx = rx;
+            replace_exec_event_sender(tx);
+        }
+
+        spec.client.as_mut().unwrap().start().unwrap();
+        spec.receive(amended.clone()).await;
+        assert_eq!(spec.rx.len(), 2);
+        spec.apply(&node);
+        spec.receive(amended.clone()).await;
+        let cache = node.kernel().cache.borrow();
+        let applied = cache.order(&id).unwrap();
+
+        let [
+            _,
+            _,
+            OrderEventAny::Accepted(accepted),
+            OrderEventAny::Updated(update),
+        ] = applied.events_ref()
+        else {
+            panic!("expected one acceptance before one amendment")
+        };
+
+        assert_eq!(
+            accepted.causation_id,
+            Some(if replace_queue {
+                amended.report.report_id
+            } else {
+                first.report.report_id
+            })
+        );
+        assert_eq!(accepted.venue_order_id, amended.report.venue_order_id);
+        assert_eq!(update.quantity, Quantity::from("2"));
+        assert_eq!(applied.quantity(), update.quantity);
+        assert!(spec.rx.is_empty());
+    }
+
+    #[rstest]
+    #[case::open(CbStatus::Open, "OPEN", "1", OrderStatus::PartiallyFilled, false)]
+    #[case::lagging(CbStatus::Open, "OPEN", "1", OrderStatus::PartiallyFilled, true)]
+    #[case::cancel_leaves(CbStatus::Cancelled, "CANCELLED", "1", OrderStatus::Canceled, false)]
+    #[case::expiry_leaves(CbStatus::Expired, "EXPIRED", "1", OrderStatus::Expired, false)]
+    #[case::canceled(CbStatus::Cancelled, "CANCELLED", "0", OrderStatus::Canceled, false)]
+    #[case::expired(CbStatus::Expired, "EXPIRED", "0", OrderStatus::Expired, false)]
+    #[tokio::test]
+    async fn test_queued_size_increase_before_fill(
+        #[case] status: CbStatus,
+        #[case] rest_status: &str,
+        #[case] leaves: &str,
+        #[case] expected: OrderStatus,
+        #[case] lagging: bool,
+    ) {
+        let mut spec = RecoverySpec::new().await;
+        let (node, order) = setup_limit_edit(&mut spec, OrderSide::Buy, None);
+
+        if status == CbStatus::Open || leaves == "0" {
+            let increase = make_user_order_update("0", "2", "0", "0", CbStatus::Open);
+            spec.receive(make_carrier(increase)).await;
+        }
+
+        spec.set_partial(rest_status);
+
+        {
+            let mut state = spec.state.lock();
+            let report = &mut state.order["order"];
+            report["filled_size"] = "1".into();
+            report["order_configuration"]["limit_limit_gtc"]["base_size"] = "2".into();
+            report["order_configuration"]["limit_limit_gtc"]["limit_price"] = "100".into();
+            state.fills["fills"][0]["size"] = "1".into();
+            state.fills["fills"][0]["commission"] = "0.10".into();
+            state.fail_order = lagging;
+        }
+
+        let update = make_user_order_update("1", leaves, "100", "0.10", status);
+        spec.receive(make_carrier(update)).await;
+
+        if status == CbStatus::Open {
+            let snapshot = make_user_order_update("0", "1", "0", "0", CbStatus::Open);
+            spec.receive(make_carrier_with_kind(snapshot, true)).await;
+            let replay = make_user_order_update("0", "1", "0", "0", CbStatus::Open);
+            spec.receive(make_carrier(replay)).await;
+        }
+
+        if lagging {
+            spec.state.lock().fail_order = false;
+            spec.recovery.retry().await;
+        }
+
+        spec.apply(&node);
+        let cache = node.kernel().cache.borrow();
+        let applied = cache.order(&order.client_order_id()).unwrap();
+
+        let [
+            _,
+            _,
+            _,
+            OrderEventAny::Updated(edit),
+            OrderEventAny::Filled(fill),
+            terminal @ ..,
+        ] = applied.events_ref()
+        else {
+            panic!("expected an increase followed by the first trade")
+        };
+
+        assert_eq!(edit.quantity, Quantity::from("2"));
+        assert_eq!(edit.price, order.price());
+        assert!(!edit.reconciliation);
+        assert_eq!(fill.trade_id, TradeId::from("trade-alpha"));
+        assert_eq!(fill.last_qty, Quantity::from("1"));
+        assert_eq!(terminal.len(), usize::from(status.is_terminal()));
+        assert_eq!(applied.status(), expected);
+        assert_eq!(applied.quantity(), edit.quantity);
+        assert_eq!(applied.filled_qty(), fill.last_qty);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_stale_native_edit_after_queued_recovery(
+        #[values(false, true)] reduction_applied: bool,
+    ) {
+        let mut spec = RecoverySpec::new().await;
+        let (node, order) = setup_limit_edit(&mut spec, OrderSide::Buy, None);
+
+        let frame = |qty, ts| {
+            let update = make_user_order_update("0", qty, "0", "0", CbStatus::Open);
+            with_frame_time(&make_carrier(update), ts)
+        };
+
+        let old = frame("4", "2024-01-15T10:00:00Z");
+        spec.receive(old.clone()).await;
+        spec.apply(&node);
+        spec.receive(frame("2", "2024-01-15T10:01:00Z")).await;
+
+        if reduction_applied {
+            spec.apply(&node);
+        }
+
+        spec.set_partial("OPEN");
+
+        {
+            let mut state = spec.state.lock();
+            let report = &mut state.order["order"];
+            report["filled_size"] = "2.5".into();
+            report["order_configuration"]["limit_limit_gtc"]["base_size"] = "3".into();
+            report["order_configuration"]["limit_limit_gtc"]["limit_price"] = "100".into();
+            state.fills["fills"][0]["size"] = "2.5".into();
+            state.fills["fills"][0]["commission"] = "0.25".into();
+        }
+
+        spec.recovery.retry().await;
+        spec.receive(old.clone()).await;
+        spec.receive(frame("4", "2024-01-15T10:31:00Z")).await;
+        let reads = spec.state.lock().requests.clone();
+        let partial = make_user_order_update("2.5", "0.5", "100", "0.25", CbStatus::Open);
+        spec.receive(make_carrier(partial)).await;
+        assert_eq!(spec.state.lock().requests, [reads.clone(), reads].concat());
+        spec.apply(&node);
+        spec.receive(old).await;
+        spec.apply(&node);
+        let cache = node.kernel().cache.borrow();
+        let applied = cache.order(&order.client_order_id()).unwrap();
+
+        let updates: Vec<_> = applied
+            .events_ref()
+            .iter()
+            .filter_map(|event| match event {
+                OrderEventAny::Updated(edit) => Some((edit.quantity, edit.reconciliation)),
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(applied.filled_qty(), Quantity::from("2.50000000"));
+        assert_eq!(applied.quantity(), Quantity::from("3.00000000"));
+        assert_eq!(applied.trade_ids(), vec![&TradeId::from("trade-alpha")]);
+        assert_eq!(
+            updates,
+            [
+                (Quantity::from("4"), false),
+                (Quantity::from("2"), false),
+                (Quantity::from("3"), true)
+            ]
+        );
+    }
+
+    #[rstest]
+    #[case::gtc(TimeInForce::Gtc, CbTif::GoodUntilCancelled, None)]
+    #[case::gtd(TimeInForce::Gtd, CbTif::GoodUntilDateTime, None)]
+    #[case::zero_price(TimeInForce::Gtc, CbTif::GoodUntilCancelled, Some("0"))]
     #[tokio::test]
     async fn test_own_order_amendments_keep_native_events_without_rest_reads(
         #[case] time_in_force: TimeInForce,
         #[case] channel_time_in_force: CbTif,
+        #[case] limit_price: Option<&str>,
     ) {
         let mut spec = RecoverySpec::new().await;
 
@@ -13135,6 +14217,7 @@ mod tests {
         .await;
 
         update.leaves_quantity = "2.0".into();
+        update.limit_price = limit_price.map(str::to_string);
         spec.receive(make_carrier(update)).await;
         spec.apply(&node);
 
@@ -13162,6 +14245,87 @@ mod tests {
                 "/api/v3/brokerage/orders/edit".to_string(),
             ]
         );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_submit_and_user_channel_accept_once(
+        #[values(false, true)] stream_first: bool,
+        #[values(false, true)] applied: bool,
+    ) {
+        let mut spec = RecoverySpec::new().await;
+        let gate = Arc::new(ReadGate::default());
+        spec.state.lock().order_gate = Some(Arc::clone(&gate));
+        let mut response: Value = serde_json::from_str(CREATE_SUCCESS).unwrap();
+        response["success_response"]["order_id"] = "venue-1".into();
+        let (order, node, command_id) =
+            start_limit_order(&mut spec, response, TimeInForce::Gtc, false);
+        tokio::time::timeout(Duration::from_secs(5), gate.started.notified())
+            .await
+            .unwrap();
+        spec.apply(&node);
+        let update = make_user_order_update("0", "1", "0", "0", CbStatus::Pending);
+        let mut pending = make_carrier(update);
+        let ts = timestamp_ns("2026-04-07T14:30:07Z");
+        pending.report.ts_accepted = ts;
+
+        let cause = if stream_first {
+            spec.receive(pending.clone()).await;
+            pending.report.report_id
+        } else {
+            gate.released.notify_one();
+            wait_for_commands(spec.client.as_ref().unwrap()).await;
+            command_id
+        };
+
+        assert_eq!(spec.rx.len(), 1);
+
+        if applied {
+            spec.apply(&node);
+        }
+
+        if stream_first {
+            gate.released.notify_one();
+            wait_for_commands(spec.client.as_ref().unwrap()).await;
+        } else {
+            spec.receive(pending.clone()).await;
+        }
+
+        pending.is_snapshot = true;
+        spec.receive(pending.clone()).await;
+        assert_eq!(spec.rx.len(), usize::from(!applied));
+        spec.apply(&node);
+        spec.receive(pending).await;
+
+        let cache = node.kernel().cache.borrow();
+        let result = cache.order(&order.client_order_id()).unwrap();
+
+        let [
+            OrderEventAny::Initialized(_),
+            OrderEventAny::Submitted(submitted),
+            OrderEventAny::Accepted(accepted),
+        ] = result.events_ref()
+        else {
+            panic!("expected one submission and one acceptance")
+        };
+
+        assert_eq!(submitted.causation_id, Some(command_id));
+        assert_eq!(accepted.client_order_id, order.client_order_id());
+        assert_eq!(accepted.venue_order_id, VenueOrderId::from("venue-1"));
+        assert_eq!(accepted.instrument_id, order.instrument_id());
+        assert_eq!(accepted.trader_id, order.trader_id());
+        assert_eq!(accepted.strategy_id, order.strategy_id());
+        assert_eq!(accepted.account_id, AccountId::from("COINBASE-001"));
+        assert_eq!(accepted.causation_id, Some(cause));
+        assert!(!accepted.reconciliation);
+
+        if stream_first {
+            assert_eq!(accepted.ts_event, ts);
+        }
+
+        assert_eq!(result.status(), OrderStatus::Accepted);
+        assert!(spec.rx.is_empty());
+        assert_submit_request(&spec);
     }
 
     #[rstest]
@@ -13698,6 +14862,17 @@ mod tests {
         time_in_force: TimeInForce,
         post_only: bool,
     ) -> (OrderAny, LiveNode, UUID4) {
+        let submitted = start_limit_order(spec, response, time_in_force, post_only);
+        wait_for_commands(spec.client.as_ref().unwrap()).await;
+        submitted
+    }
+
+    fn start_limit_order(
+        spec: &mut RecoverySpec,
+        response: Value,
+        time_in_force: TimeInForce,
+        post_only: bool,
+    ) -> (OrderAny, LiveNode, UUID4) {
         spec.state.lock().orders.insert("orders".into(), response);
         let instrument = spec.cache_usdc_instrument();
         spec.recovery
@@ -13742,7 +14917,6 @@ mod tests {
                 UnixNanos::default(),
             ))
             .unwrap();
-        wait_for_commands(client).await;
         (order, node, command_id)
     }
 
