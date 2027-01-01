@@ -100,7 +100,6 @@ async fn main() -> anyhow::Result<()> {
         .subscribe_quotes(true)
         .subscribe_trades(true)
         .subscribe_book_deltas(true)
-        .stats_interval_secs(0)
         .log_data(true)
         .build()?;
     node.add_actor(DataTester::new(tester))?;

@@ -1304,15 +1304,49 @@ ExecTesterConfig::builder()
 | Field              | Value                                                                                                           |
 | ------------------ | --------------------------------------------------------------------------------------------------------------- |
 | **Prerequisite**   | Open limit order, adapter does NOT support modify.                                                              |
-| **Action**         | Attempt to modify the order (programmatically, not via ExecTester auto-maintain).                               |
-| **Event sequence** | `OrderModifyDenied`.                                                                                            |
+| **Action**         | ExecTester attempts one price modify of the open limit order.                                                   |
+| **Event sequence** | `OrderPendingUpdate` -> `OrderModifyDenied`.                                                                    |
 | **Pass criteria**  | Modify attempt results in `OrderModifyDenied` with the command ID and reason. Original order remains unchanged. |
 | **Skip when**      | Adapter supports order modification.                                                                            |
 
 **Considerations**:
 
+- `test_modify_rejected=True` attempts one modify per run, on a quote or book update after the order is accepted.
+  It does not wait for price drift.
+- If no `OrderPendingUpdate` follows, the case is inconclusive. For example, no usable update arrived after
+  acceptance, or the attempted price matched the order's current price.
 - This tests the adapter's local denial path, not the ExecTester's cancel-replace logic.
 - The denial reason should indicate that modification is not supported.
+- `OrderModifyRejected` does not pass this case.
+
+**Python config**:
+
+```python
+ExecTesterConfig(
+    instrument_id=instrument_id,
+    order_qty=Quantity.from_str("0.01"),
+    enable_limit_buys=True,
+    enable_limit_sells=False,
+    test_modify_rejected=True,
+)
+```
+
+**Rust config**:
+
+```rust
+ExecTesterConfig::builder()
+    .base(StrategyConfig {
+        strategy_id: Some(strategy_id),
+        ..Default::default()
+    })
+    .instrument_id(instrument_id)
+    .client_id(client_id)
+    .order_qty(Quantity::from("0.01"))
+    .enable_limit_buys(true)
+    .enable_limit_sells(false)
+    .test_modify_rejected(true)
+    .build()?
+```
 
 ---
 

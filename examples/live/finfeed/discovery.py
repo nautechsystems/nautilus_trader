@@ -114,7 +114,6 @@ async def main() -> None:
                 instrument_ids=[instrument.id],
                 request_instruments=True,
                 subscribe_quotes=True,
-                stats_interval_secs=0,
                 log_data=True,
             ),
         ),

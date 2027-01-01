@@ -731,8 +731,8 @@ impl ExecTester {
         }
     }
 
-    /// Submits the one-shot programmatic modify that exercises the adapter's modify-rejection
-    /// path (TC-E36), using a small price bump rather than waiting for drift.
+    /// Submits the one-shot modify that exercises the adapter's denial of an unsupported modify
+    /// (TC-E36), using a small price bump rather than waiting for drift.
     fn attempt_modify_rejected(
         &mut self,
         side: OrderSide,
@@ -1093,7 +1093,10 @@ impl ExecTester {
         let instrument_id = self.config.instrument_id;
         let post_only = self.config.use_post_only || self.config.test_reject_post_only;
         let quote_quantity = self.config.use_quote_quantity;
-        let display_qty = self.config.order_display_qty;
+        let display_qty = self
+            .config
+            .order_display_qty
+            .map(|display_qty| display_qty.min(quantity));
         let emulation_trigger = self.config.emulation_trigger;
 
         let mut create_order = |side, price| {

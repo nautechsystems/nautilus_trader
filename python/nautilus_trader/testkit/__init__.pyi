@@ -84,8 +84,6 @@ class DataTesterConfig:
     @property
     def log_data(self) -> bool: ...
     @property
-    def stats_interval_secs(self) -> int: ...
-    @property
     def request_start(self) -> datetime.datetime | None: ...
     @property
     def request_end(self) -> datetime.datetime | None: ...
@@ -129,7 +127,6 @@ class DataTesterConfig:
         book_levels_to_print: int | None = None,
         manage_book: bool | None = None,
         log_data: bool | None = None,
-        stats_interval_secs: int | None = None,
         log_events: bool | None = None,
         log_commands: bool | None = None,
         request_start: datetime.datetime | None = None,

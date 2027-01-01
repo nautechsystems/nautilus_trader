@@ -485,7 +485,6 @@ def test_builtin_data_tester_streams_quotes_and_trades_over_ws_and_stops() -> No
                     instrument_ids=[INSTRUMENT_ID],
                     subscribe_quotes=True,
                     subscribe_trades=True,
-                    stats_interval_secs=0,
                 ),
             ),
         )

@@ -76,7 +76,6 @@ def test_data_tester_config_readback() -> None:
         book_levels_to_print=30,
         manage_book=False,
         log_data=False,
-        stats_interval_secs=40,
         log_events=False,
         log_commands=False,
         request_start=request_start,
@@ -115,7 +114,6 @@ def test_data_tester_config_readback() -> None:
     assert config.book_levels_to_print == 30
     assert config.manage_book is False
     assert config.log_data is False
-    assert config.stats_interval_secs == 40
     assert config.log_events is False
     assert config.log_commands is False
     assert config.request_start == request_start

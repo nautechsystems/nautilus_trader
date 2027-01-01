@@ -27,3 +27,6 @@ mod stress;
 
 #[cfg(feature = "streaming")]
 mod streaming;
+
+#[cfg(all(feature = "simulation", madsim))]
+mod testers;

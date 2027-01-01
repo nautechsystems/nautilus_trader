@@ -30,6 +30,7 @@ Released on TBD (UTC).
 - Removed `BacktestExecutionClient::drain_queued_events`; `BacktestEngine` drains events internally
 - Removed unused `frozen_account` parameter from `BacktestExecutionClient::new`
 - Removed unused `cache` parameter from `BacktestDataClient::new`
+- Removed unused `DataTesterConfig.stats_interval_secs`; drop it and pass later Python arguments by keyword
 - Replaced `Position::inverse_entry_notional_closed` with `entry_value_closed`, which excludes the multiplier
 - Replaced positional `OrderFactory` and `OrderApi` order methods with `bon` builders finalized with `.call()`
 - Renamed `Position::inverse_gross_pnl_closed` to `gross_pnl_closed`
@@ -84,6 +85,9 @@ Released on TBD (UTC).
 - Fixed FFI `quote_tick_eq` aborting on unequal quotes instead of returning `0`
 - Fixed `StopOrderAny::stop_px` returning `activation_price` after trailing stop activation
 - Fixed `nautilus-testkit` placing downloaded files at the target path before checksum verification
+- Fixed `ExecTester` panicking on batched limit pairs by capping `order_display_qty` at the order quantity
+- Fixed `DataTester` to send venue instrument requests in the configured order
+- Fixed `DataTester` to log errors from instrument and book snapshot requests
 - Fixed duplicate client and engine shutdown when backtests abort during startup or finalization
 - Fixed `FXRolloverInterestModule` to log rollover totals sorted by currency code
 - Fixed Binance Spot sending `icebergQty` when `display_qty` is not below the order quantity

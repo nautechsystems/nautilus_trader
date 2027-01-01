@@ -81,7 +81,6 @@ def main() -> None:
                 request_funding_rates=True,
                 manage_book=True,
                 log_data=True,
-                stats_interval_secs=0,
             ),
         ),
     )

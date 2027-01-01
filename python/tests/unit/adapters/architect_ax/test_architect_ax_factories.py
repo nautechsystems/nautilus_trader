@@ -142,7 +142,6 @@ def test_architect_ax_data_tester_runs(monkeypatch: pytest.MonkeyPatch) -> None:
         "request_funding_rates": True,
         "manage_book": True,
         "log_data": True,
-        "stats_interval_secs": 0,
     }
     assert captured["delay_post_stop_secs"] == 5
     assert captured["run_called"] is True

@@ -433,7 +433,6 @@ fn data_tester_node(config: FinFeedDataClientConfig) -> LiveNode {
         .instrument_ids(vec![instrument_id])
         .subscribe_quotes(true)
         .subscribe_book_deltas(true)
-        .stats_interval_secs(0)
         .build()
         .unwrap();
     node.add_actor(DataTester::new(tester)).unwrap();

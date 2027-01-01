@@ -146,9 +146,6 @@ pub struct DataTesterConfig {
     /// Whether to log received data.
     #[builder(default = true)]
     pub log_data: bool,
-    /// Stats logging interval in seconds (0 to disable).
-    #[builder(default = 5)]
-    pub stats_interval_secs: u64,
     /// Start time for historical book deltas, quotes, trades, bars, and funding rates.
     /// The default lookback is one hour, or seven days for funding rates, from the configured end
     /// or current time.

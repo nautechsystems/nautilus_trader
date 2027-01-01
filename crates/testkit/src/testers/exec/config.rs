@@ -200,12 +200,12 @@ pub struct ExecTesterConfig {
     /// Test reduce-only rejection by setting `reduce_only` on open position order.
     #[builder(default = false)]
     pub test_reject_reduce_only: bool,
-    /// Programmatically attempt one strategy-wide modify against the next
-    /// accepted limit order (whichever side acks first) to exercise the
-    /// adapter's modify-rejection path (TC-E36). Independent of
-    /// `modify_orders_to_maintain_tob_offset`, which only fires on price drift.
-    /// Not honored when `batch_submit_limit_pair` is true; combine with
-    /// individual buy/sell maintenance instead.
+    /// Attempts one limit order modify per tester, without waiting for price
+    /// drift, to exercise the adapter's denial of an unsupported modify (TC-E36).
+    /// Each quote or book update checks the buy order before the sell order and
+    /// uses the first that it can modify and price from that update.
+    /// Independent of `modify_orders_to_maintain_tob_offset`. Has no effect when
+    /// `batch_submit_limit_pair` is true and both limit sides are enabled.
     #[builder(default = false)]
     pub test_modify_rejected: bool,
     /// Whether unsubscribe is supported on stop.
