@@ -2044,8 +2044,7 @@ impl PrivateState {
                 "Kalshi repeated execution mismatch account_id={} instrument_id={} \
                  client_order_id={} venue_order_id={} trade_id={} order_side={} \
                  recorded[last_qty={} last_px={} commission={:?} liquidity_side={} ts_event_ns={}] \
-                 received[last_qty={} last_px={} commission={} liquidity_side={} ts_event_ns={}] \
-                 continuing recovery",
+                 received[last_qty={} last_px={} commission={} liquidity_side={} ts_event_ns={}]",
                 report.account_id.as_str().escape_debug(),
                 report.instrument_id,
                 recorded.client_order_id.as_str().escape_debug(),
