@@ -527,6 +527,13 @@ impl CoinbaseExecutionClient {
             mass_status.set_report_window(start, complete);
         }
 
+        if self.fills_start.is_some() {
+            let mut lifecycle = self.lifecycle.lock();
+            for report in &order_reports {
+                lifecycle.record_open(report);
+            }
+        }
+
         mass_status.add_order_reports(order_reports);
         mass_status.add_fill_reports(fill_reports);
         mass_status.add_position_reports(position_reports);

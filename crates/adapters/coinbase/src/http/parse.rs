@@ -888,11 +888,11 @@ pub(crate) fn parse_order_status_report_with_times(
         &[&order.reject_message, &order.reject_reason],
     );
 
+    let valid_fill = ts_fill.filter(|ts| valid_order_time(*ts, ts_created));
+
     let ts_update = OrderUpdateTime {
-        ts_last: ts_fill
-            .filter(|ts| valid_order_time(*ts, ts_created))
-            .max(ts_edit)
-            .or(ts_created),
+        ts_last: valid_fill.max(ts_edit).or(ts_created),
+        ts_fill: valid_fill,
         ts_edit,
     };
 
@@ -902,6 +902,7 @@ pub(crate) fn parse_order_status_report_with_times(
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct OrderUpdateTime {
     pub(crate) ts_last: Option<UnixNanos>,
+    pub(crate) ts_fill: Option<UnixNanos>,
     pub(crate) ts_edit: Option<UnixNanos>,
 }
 

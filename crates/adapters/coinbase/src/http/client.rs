@@ -35,7 +35,7 @@ use nautilus_core::{
     time::{AtomicTime, get_atomic_clock_realtime},
 };
 use nautilus_model::{
-    enums::{OrderSide, OrderType, TimeInForce},
+    enums::{OrderSide, OrderStatus, OrderType, TimeInForce},
     events::AccountState,
     identifiers::{AccountId, ClientOrderId, InstrumentId, Symbol, TradeId, VenueOrderId},
     instruments::{Instrument, InstrumentAny},
@@ -1394,8 +1394,10 @@ impl CoinbaseHttpClient {
             client_order_id_filter: None,
         };
 
-        self.fetch_order_status_reports(account_id, &query, None)
-            .await
+        let (reports, _) = self
+            .fetch_order_status_reports(account_id, &query, None)
+            .await?;
+        Ok(reports)
     }
 
     pub(crate) async fn fetch_order_status_reports(
@@ -1403,7 +1405,7 @@ impl CoinbaseHttpClient {
         account_id: AccountId,
         query: &OrderListQuery,
         fills_since: Option<UnixNanos>,
-    ) -> anyhow::Result<Vec<OrderStatusReport>> {
+    ) -> anyhow::Result<(Vec<OrderStatusReport>, Vec<OrderStatusReport>)> {
         let orders = self
             .inner
             .fetch_all_orders(query)
@@ -1412,6 +1414,7 @@ impl CoinbaseHttpClient {
 
         let ts_init = self.ts_now();
         let mut reports = Vec::with_capacity(orders.len());
+        let mut older = Vec::new();
 
         for order in &orders {
             let instrument = match self.get_or_fetch_instrument(order.product_id).await {
@@ -1425,13 +1428,23 @@ impl CoinbaseHttpClient {
             match parse_order_status_report_with_times(order, &instrument, account_id, ts_init) {
                 Ok((report, ts_fill, _))
                     if report.filled_qty.is_positive()
-                        && fills_since.is_some_and(|start| ts_fill < start) => {}
+                        && fills_since.is_some_and(|start| ts_fill < start) =>
+                {
+                    if !report.order_status.is_closed()
+                        || matches!(
+                            report.order_status,
+                            OrderStatus::Canceled | OrderStatus::Expired
+                        )
+                    {
+                        older.push(report);
+                    }
+                }
                 Ok((report, _, _)) => reports.push(report),
                 Err(e) => log::warn!("Failed to parse order {}: {e}", order.order_id),
             }
         }
 
-        Ok(reports)
+        Ok((reports, older))
     }
 
     /// Requests fill reports, optionally filtered by instrument, venue order ID,
