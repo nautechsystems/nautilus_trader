@@ -34,6 +34,7 @@ A `Strategy` builds on data actor capabilities and adds methods for managing ord
 - `submit_order(...)`
 - `submit_order_list(...)`
 - `modify_order(...)`
+- `modify_orders(...)`
 - `cancel_order(...)`
 - `cancel_orders(...)`
 - `cancel_all_orders(...)`
@@ -47,14 +48,20 @@ publishes events such as `OrderInitialized`.
 
 Commands follow different routes:
 
-- `submit_order(...)` routes to `OrderEmulator` for emulated orders, to an `ExecutionAlgorithm` when
-  `exec_algorithm_id` is set, and to the `RiskEngine` otherwise.
-- `submit_order_list(...)` follows the same branching behavior based on emulation and `exec_algorithm_id`.
-- For emulated orders, `modify_order(...)` routes to the `OrderEmulator`. For non-emulated orders, it routes
-  to an `ExecutionAlgorithm` if the order has an `exec_algorithm_id` and is still active within the local
-  system. Otherwise, it routes to the `RiskEngine`.
-- Cancel and query commands can route directly to the `OrderEmulator`, `ExecutionAlgorithm`, or
-  `ExecutionEngine`, depending on the command and order state.
+- `submit_order(...)` routes orders with an emulation trigger to the `OrderEmulator`. Otherwise,
+  `exec_algorithm_id` selects the `ExecutionAlgorithm`. Orders without either go to the `RiskEngine`.
+- `submit_order_list(...)` requires a nonempty list of `INITIALIZED` orders for the same venue.
+  If any order has an emulation trigger, the strategy routes the whole list to the `OrderEmulator`.
+  Otherwise, the first order's `exec_algorithm_id` selects the `ExecutionAlgorithm`.
+  If the first order has no algorithm ID, the list goes to the `RiskEngine`.
+- `modify_order(...)` and `cancel_order(...)` route to the `OrderEmulator` for orders with an emulation
+  trigger or `EMULATED` status. Otherwise, they route to the assigned algorithm only while the order is
+  active locally and the engine has not dispatched it to an execution client. In all other cases,
+  modifications go to the `RiskEngine` and cancellations go to the `ExecutionEngine`.
+- `modify_orders(...)` sends a batch to the `RiskEngine`. `cancel_orders(...)` sends a batch to the
+  `ExecutionEngine`. Both require a nonempty list for one instrument and exclude active local orders.
+- `cancel_all_orders(...)` follows the [cancel-all routing rules](#cancel-all-routing).
+- `query_account(...)` and `query_order(...)` go directly to the `ExecutionEngine`.
 
 New orders typically enter one of these paths:
 
@@ -363,10 +370,12 @@ for configuration details.
 ## Execution algorithms
 
 An `ExecutionAlgorithm` receives primary orders selected by `exec_algorithm_id` and can split them
-into smaller spawned orders. NautilusTrader supports custom algorithms and includes a native Rust TWAP implementation.
+into smaller spawned orders. The built-in Rust algorithms are available from both Rust and Python.
+[TWAP](algorithms.md#twap-time-weighted-average-price) spreads slices over time.
+[SPLIT](algorithms.md#split-quantity-capped-order-splitting) caps slice quantities and supports
+optional pacing and retries for eligible denials.
 
-See [Execution algorithms](algorithms.md) for TWAP configuration, custom algorithms,
-spawned-order behavior, and cache queries.
+See [Execution algorithms](algorithms.md) for configuration, custom algorithms, spawned orders, and cache queries.
 
 ## Cancel-all routing
 
@@ -706,7 +715,7 @@ The supported adapters and sources are:
 ## Related guides
 
 - [Events](../events/): Order and position event types and dispatch.
-- [Execution algorithms](algorithms.md): TWAP, custom algorithms, and spawned orders.
+- [Execution algorithms](algorithms.md): TWAP, SPLIT, custom algorithms, and spawned orders.
 - [Execution policies](policies.md): Delivery, state, persistence, and recovery boundaries.
 - [Execution Reconciliation](reconciliation.md): Shared report model, configuration, and invariants.
 - [Startup Reconciliation](reconciliation_startup.md): Recovery before actors and strategies start.

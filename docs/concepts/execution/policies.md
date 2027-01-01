@@ -330,7 +330,7 @@ protection, and missing-order behavior.
 ## Related guides
 
 - [Execution](index.md): Component roles, routing, OMS behavior, and risk checks.
-- [Execution algorithms](algorithms.md): TWAP, custom algorithms, and spawned orders.
+- [Execution algorithms](algorithms.md): TWAP, SPLIT, custom algorithms, and spawned orders.
 - [Orders](../orders/): Order types, statuses, and the primary state flow.
 - [Events](../events/): Event fields, dispatch, and order-to-position effects.
 - [Execution reconciliation](reconciliation.md): Startup recovery, continuous checks, and
