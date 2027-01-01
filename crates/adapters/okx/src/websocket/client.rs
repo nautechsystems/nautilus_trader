@@ -2563,6 +2563,7 @@ impl OKXWebSocketClient {
         px_vol: Option<String>,
         outcome: Option<String>,
         slippage_pct: Option<String>,
+        px_amend_type: Option<String>,
         rpi: Option<bool>,
         rpi_taker_access: Option<bool>,
         rpi_px_round: Option<bool>,
@@ -2588,6 +2589,7 @@ impl OKXWebSocketClient {
             px_vol,
             outcome,
             slippage_pct,
+            px_amend_type,
             rpi,
             rpi_taker_access,
             rpi_px_round,
@@ -2619,6 +2621,7 @@ impl OKXWebSocketClient {
         px_vol: Option<String>,
         outcome: Option<String>,
         slippage_pct: Option<String>,
+        px_amend_type: Option<String>,
         rpi: Option<bool>,
         rpi_taker_access: Option<bool>,
         rpi_px_round: Option<bool>,
@@ -2778,6 +2781,10 @@ impl OKXWebSocketClient {
 
         if let Some(slippage) = slippage_pct {
             builder.slippage_pct(slippage);
+        }
+
+        if let Some(px_amend_type) = px_amend_type {
+            builder.px_amend_type(px_amend_type);
         }
 
         if let Some(rpi_taker_access) = rpi_taker_access {

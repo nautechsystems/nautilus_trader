@@ -79,6 +79,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             None, // px_vol
             None, // outcome
             None, // slippage_pct
+            None, // px_amend_type
             None, // rpi
             None, // rpi_taker_access
             None, // rpi_px_round

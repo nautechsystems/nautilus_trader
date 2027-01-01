@@ -408,6 +408,7 @@ async fn close_position(client: &OKXHttpClient, open: &OpenPosition) -> anyhow::
             attach_algo_ords: None,
             outcome: None,
             slippage_pct: None,
+            px_amend_type: None,
             rpi_taker_access: None,
             rpi_px_round: None,
         })

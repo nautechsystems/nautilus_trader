@@ -1037,6 +1037,7 @@ impl OKXHttpClient {
         px_vol=None,
         outcome=None,
         slippage_pct=None,
+        px_amend_type=None,
     ))]
     #[expect(clippy::too_many_arguments)]
     fn py_place_order<'py>(
@@ -1061,6 +1062,7 @@ impl OKXHttpClient {
         px_vol: Option<String>,
         outcome: Option<String>,
         slippage_pct: Option<String>,
+        px_amend_type: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let attach_algo_ords = parse_attach_algo_ords(py, attach_algo_ords)?;
         let client = self.clone();
@@ -1087,6 +1089,7 @@ impl OKXHttpClient {
                     px_vol,
                     outcome,
                     slippage_pct,
+                    px_amend_type,
                     None,
                     None,
                     None,

@@ -722,6 +722,7 @@ async fn test_submit_event_order_omits_speed_bump() {
             None,
             None,
             None,
+            None,
         )
         .await
         .expect("submit event order failed");
@@ -785,6 +786,7 @@ async fn test_submit_limit_fok_order_uses_fok_on_wire(
             Some(Price::from("0.0002")),
             None,
             Some(false),
+            None,
             None,
             None,
             None,
@@ -867,6 +869,7 @@ async fn test_submit_event_post_only_order_omits_speed_bump() {
             None,
             None,
             Some("yes".to_string()),
+            None,
             None,
             None,
             None,
@@ -999,6 +1002,7 @@ async fn test_submit_margin_cross_order_without_reduce_only() {
             None,
             None,
             None,
+            None,
         )
         .await
         .expect("submit margin order failed");
@@ -1118,6 +1122,7 @@ async fn test_order_operations_during_reconnect_are_replayed(
                 None,
                 Some(false),
                 Some(false),
+                None,
                 None,
                 None,
                 None,
@@ -1307,6 +1312,7 @@ async fn test_submit_spot_order_rejects_reduce_only(
             None,
             None,
             None,
+            None,
         )
         .await
         .unwrap_err();
@@ -1349,6 +1355,7 @@ async fn test_submit_swap_hedge_mode_order_omits_reduce_only_on_wire() {
             Some(true),
             None,
             Some(PositionSide::Long),
+            None,
             None,
             None,
             None,
@@ -1423,6 +1430,7 @@ async fn test_submit_swap_hedge_mode_rejects_non_closing_reduce_only_order() {
             None,
             None,
             None,
+            None,
         )
         .await
         .unwrap_err();
@@ -1466,6 +1474,7 @@ async fn test_submit_swap_net_mode_order_preserves_reduce_only_on_wire() {
             None,
             Some(false),
             Some(true),
+            None,
             None,
             None,
             None,
@@ -1659,6 +1668,7 @@ async fn test_submit_event_order_requires_outcome() {
             None,
             None,
             None,
+            None,
         )
         .await;
 
@@ -1787,6 +1797,7 @@ async fn send_event_order_operation(client: &OKXWebSocketClient, operation: &str
                 None,
                 None,
                 Some("yes".to_string()),
+                None,
                 None,
                 None,
                 None,
@@ -2063,6 +2074,7 @@ async fn test_rpi_websocket_subscription_and_single_batch_order_matrix() {
             None,
             None,
             None,
+            None,
             Some(true),
             None,
             None,
@@ -2089,6 +2101,7 @@ async fn test_rpi_websocket_subscription_and_single_batch_order_matrix() {
             None,
             Some(false),
             Some(false),
+            None,
             None,
             None,
             None,
@@ -4479,6 +4492,7 @@ async fn test_submit_usdc_spot_order_serializes_usd_trade_quote_ccy() {
             None,
             None,
             None,
+            None,
         )
         .await
         .expect("submit USDC spot order failed");
@@ -4578,6 +4592,7 @@ async fn test_spot_market_quantity_units(
                 Some(false),
                 Some(false),
                 quote_quantity,
+                None,
                 None,
                 None,
                 None,
@@ -4705,6 +4720,7 @@ async fn test_submit_usdc_spot_order_rejects_unlisted_trade_quote_ccy() {
             Some(Price::from("100000.0")),
             None,
             Some(false),
+            None,
             None,
             None,
             None,
@@ -4985,6 +5001,7 @@ async fn test_submit_order_fails_without_inst_id_code() {
             OrderSide::Buy,
             OrderType::Limit,
             Quantity::from("0.01"),
+            None,
             None,
             None,
             None,

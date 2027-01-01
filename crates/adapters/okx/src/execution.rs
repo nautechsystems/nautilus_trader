@@ -548,6 +548,7 @@ impl OKXExecutionClient {
         let px_vol = get_param_as_string(cmd.params.as_ref(), "px_vol");
         let outcome = get_param_as_string(cmd.params.as_ref(), "outcome");
         let slippage_pct = get_param_as_string(cmd.params.as_ref(), "slippage_pct");
+        let px_amend_type = get_param_as_string(cmd.params.as_ref(), "px_amend_type");
         let rpi = get_param_as_bool(cmd.params.as_ref(), "rpi");
         let rpi_taker_access = get_param_as_bool(cmd.params.as_ref(), "rpi_taker_access");
         let rpi_px_round = get_param_as_bool(cmd.params.as_ref(), "rpi_px_round");
@@ -576,6 +577,7 @@ impl OKXExecutionClient {
                     px_vol,
                     outcome,
                     slippage_pct,
+                    px_amend_type,
                     rpi,
                     rpi_taker_access,
                     rpi_px_round,
@@ -632,6 +634,7 @@ impl OKXExecutionClient {
         let price = context.price;
         let is_post_only = context.is_post_only;
         let is_reduce_only = context.is_reduce_only;
+        let px_amend_type = get_param_as_string(cmd.params.as_ref(), "px_amend_type");
         let rpi = get_param_as_bool(cmd.params.as_ref(), "rpi");
         let rpi_taker_access = get_param_as_bool(cmd.params.as_ref(), "rpi_taker_access");
         let rpi_px_round = get_param_as_bool(cmd.params.as_ref(), "rpi_px_round");
@@ -657,6 +660,7 @@ impl OKXExecutionClient {
                     None,
                     None,
                     None,
+                    px_amend_type,
                     rpi,
                     rpi_taker_access,
                     rpi_px_round,

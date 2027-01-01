@@ -93,6 +93,7 @@ fn build_place_limit() -> OKXPlaceOrderRequest {
         attach_algo_ords: None,
         outcome: None,
         slippage_pct: None,
+        px_amend_type: None,
         rpi_taker_access: None,
         rpi_px_round: None,
     }
@@ -118,6 +119,7 @@ fn build_place_market() -> OKXPlaceOrderRequest {
         attach_algo_ords: None,
         outcome: None,
         slippage_pct: None,
+        px_amend_type: None,
         rpi_taker_access: None,
         rpi_px_round: None,
     }

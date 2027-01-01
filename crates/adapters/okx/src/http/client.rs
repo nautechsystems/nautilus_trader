@@ -6400,6 +6400,7 @@ impl OKXHttpClient {
         px_vol: Option<String>,
         outcome: Option<String>,
         slippage_pct: Option<String>,
+        px_amend_type: Option<String>,
         rpi: Option<bool>,
         rpi_taker_access: Option<bool>,
         rpi_px_round: Option<bool>,
@@ -6416,6 +6417,7 @@ impl OKXHttpClient {
                 || px_vol.is_some()
                 || outcome.is_some()
                 || slippage_pct.is_some()
+                || px_amend_type.is_some()
                 || rpi
                 || rpi_taker_access.is_some()
                 || rpi_px_round.is_some()
@@ -6578,6 +6580,7 @@ impl OKXHttpClient {
             attach_algo_ords,
             outcome,
             slippage_pct,
+            px_amend_type,
             rpi_taker_access,
             rpi_px_round,
         };

@@ -1148,6 +1148,10 @@ pub struct OKXPlaceOrderRequest {
     /// the venue's accepted range. See the OKX v5 docs for the current matrix.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub slippage_pct: Option<String>,
+    /// Price amendment type when the order price exceeds the venue price limit
+    /// (`"0"` = reject, `"1"` = amend to the best available price within the limit).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub px_amend_type: Option<String>,
     /// Whether the order may take RPI liquidity.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rpi_taker_access: Option<bool>,
@@ -2658,6 +2662,7 @@ mod tests {
             attach_algo_ords: None,
             outcome: None,
             slippage_pct: None,
+            px_amend_type: None,
             rpi_taker_access: None,
             rpi_px_round: None,
         };
@@ -2690,6 +2695,7 @@ mod tests {
             attach_algo_ords: None,
             outcome: None,
             slippage_pct: None,
+            px_amend_type: None,
             rpi_taker_access: None,
             rpi_px_round: None,
         };
@@ -2721,12 +2727,43 @@ mod tests {
             attach_algo_ords: None,
             outcome: None,
             slippage_pct: Some("0.005".to_string()),
+            px_amend_type: None,
             rpi_taker_access: None,
             rpi_px_round: None,
         };
 
         let json: serde_json::Value = serde_json::to_value(&request).unwrap();
         assert_eq!(json["slippagePct"], "0.005");
+    }
+
+    #[rstest]
+    fn test_place_order_request_serializes_px_amend_type() {
+        let request = OKXPlaceOrderRequest {
+            inst_id: "BTC-USDT-SWAP".to_string(),
+            td_mode: OKXTradeMode::Cross,
+            ccy: None,
+            cl_ord_id: Some("lmt-amend-1".to_string()),
+            tag: None,
+            side: OKXSide::Sell,
+            pos_side: Some(OKXPositionSide::Net),
+            ord_type: OKXOrderType::Limit,
+            sz: "1".to_string(),
+            px: Some("50000".to_string()),
+            px_usd: None,
+            px_vol: None,
+            reduce_only: None,
+            tgt_ccy: None,
+            trade_quote_ccy: None,
+            attach_algo_ords: None,
+            outcome: None,
+            slippage_pct: None,
+            px_amend_type: Some("1".to_string()),
+            rpi_taker_access: None,
+            rpi_px_round: None,
+        };
+
+        let json: serde_json::Value = serde_json::to_value(&request).unwrap();
+        assert_eq!(json["pxAmendType"], "1");
     }
 
     #[rstest]
@@ -2750,6 +2787,7 @@ mod tests {
             attach_algo_ords: None,
             outcome: None,
             slippage_pct: None,
+            px_amend_type: None,
             rpi_taker_access: Some(true),
             rpi_px_round: Some(false),
         };
@@ -2953,6 +2991,7 @@ mod tests {
             attach_algo_ords: None,
             outcome: Some("yes".to_string()),
             slippage_pct: None,
+            px_amend_type: None,
             rpi_taker_access: None,
             rpi_px_round: None,
         };
@@ -2985,6 +3024,7 @@ mod tests {
             attach_algo_ords: None,
             outcome: None,
             slippage_pct: None,
+            px_amend_type: None,
             rpi_taker_access: None,
             rpi_px_round: None,
         };
@@ -3015,6 +3055,7 @@ mod tests {
             attach_algo_ords: None,
             outcome: None,
             slippage_pct: None,
+            px_amend_type: None,
             rpi_taker_access: None,
             rpi_px_round: None,
         };

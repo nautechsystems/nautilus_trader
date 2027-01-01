@@ -1715,6 +1715,7 @@ async fn test_usd_margined_futures_use_regular_http_endpoints(#[case] symbol: &s
             None,
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -1833,6 +1834,7 @@ async fn test_http_place_order_with_domain_types_routes_spread_request() {
             Quantity::from("10"),
             Some(TimeInForce::Gtc),
             Some(Price::from("1.25")),
+            None,
             None,
             None,
             None,
@@ -2003,6 +2005,7 @@ async fn test_http_place_order_with_domain_types_rejects_invalid_spread_inputs(
             Quantity::from("10"),
             time_in_force,
             price,
+            None,
             None,
             None,
             None,
@@ -6913,6 +6916,7 @@ async fn test_http_place_event_order_omits_speed_bump(
             None,
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -6984,6 +6988,7 @@ async fn test_http_place_event_order_requires_outcome(#[case] post_only: bool) {
             None,
             None,
             None,
+            None,
         )
         .await
         .unwrap_err();
@@ -7037,6 +7042,7 @@ async fn test_http_place_limit_fok_order_uses_fok_on_wire(
             Some(TimeInForce::Fok),
             Some(Price::from("0.0002")),
             Some(false),
+            None,
             None,
             None,
             None,
@@ -7125,6 +7131,7 @@ async fn test_http_place_order_with_attached_tp_sl_uses_single_oco_payload() {
                 new_callback_spread: None,
                 new_active_px: None,
             }]),
+            None,
             None,
             None,
             None,
@@ -8130,6 +8137,7 @@ async fn test_place_order_venue_error_preserves_submit_retry_gate(
         attach_algo_ords: None,
         outcome: None,
         slippage_pct: None,
+        px_amend_type: None,
         rpi_taker_access: None,
         rpi_px_round: None,
     };
@@ -8412,6 +8420,7 @@ async fn test_place_order_truncated_response_is_ambiguous_transport_failure() {
         attach_algo_ords: None,
         outcome: None,
         slippage_pct: None,
+        px_amend_type: None,
         rpi_taker_access: None,
         rpi_px_round: None,
     };
@@ -9622,6 +9631,7 @@ async fn test_rpi_rest_single_batch_place_and_amend_client_paths() {
             None,
             None,
             None,
+            None,
             Some(true),
             None,
             None,
@@ -9655,6 +9665,7 @@ async fn test_rpi_rest_single_batch_place_and_amend_client_paths() {
         attach_algo_ords: None,
         outcome: None,
         slippage_pct: None,
+        px_amend_type: None,
         rpi_taker_access: Some(true),
         rpi_px_round: Some(false),
     };
@@ -9782,6 +9793,7 @@ async fn test_rpi_rest_batch_preserves_partial_success_items() {
         attach_algo_ords: None,
         outcome: None,
         slippage_pct: None,
+        px_amend_type: None,
         rpi_taker_access: Some(false),
         rpi_px_round: Some(true),
     };
@@ -11208,6 +11220,7 @@ async fn test_http_place_order_serializes_usd_trade_quote_ccy() {
             None,
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -11284,6 +11297,7 @@ async fn test_http_spot_market_quantity_units(
             None,
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -11335,6 +11349,7 @@ async fn test_http_place_order_omits_trade_quote_ccy_by_default() {
             Quantity::from("0.01"),
             Some(TimeInForce::Gtc),
             Some(Price::from("100000.0")),
+            None,
             None,
             None,
             None,
@@ -11402,6 +11417,7 @@ async fn test_http_place_order_rejects_unlisted_trade_quote_ccy() {
             None,
             None,
             None,
+            None,
         )
         .await
         .unwrap_err();
@@ -11453,6 +11469,7 @@ async fn test_http_place_order_preserves_usdc_activation_error_code() {
             Quantity::from("0.01"),
             Some(TimeInForce::Gtc),
             Some(Price::from("100000.0")),
+            None,
             None,
             None,
             None,

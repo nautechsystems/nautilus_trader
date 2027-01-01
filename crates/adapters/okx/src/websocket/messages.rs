@@ -1587,6 +1587,11 @@ pub struct WsPostOrderParams {
     #[builder(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub slippage_pct: Option<String>,
+    /// Price amendment type when the order price exceeds the venue price limit
+    /// (`"0"` = reject, `"1"` = amend to the best available price within the limit).
+    #[builder(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub px_amend_type: Option<String>,
     /// Whether the order may take RPI liquidity.
     #[builder(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2401,7 +2406,28 @@ mod tests {
 
         let json = serde_json::to_string(&params).unwrap();
         assert!(!json.contains("slippagePct"));
+        assert!(!json.contains("pxAmendType"));
         assert!(!json.contains("tradeQuoteCcy"));
+    }
+
+    #[rstest]
+    fn test_ws_post_order_params_serializes_px_amend_type() {
+        use super::WsPostOrderParamsBuilder;
+        use crate::common::enums::{OKXOrderType, OKXSide, OKXTradeMode};
+
+        let params = WsPostOrderParamsBuilder::default()
+            .inst_id_code(10459_u64)
+            .td_mode(OKXTradeMode::Cross)
+            .side(OKXSide::Sell)
+            .ord_type(OKXOrderType::Limit)
+            .sz("0.01".to_string())
+            .px("50000".to_string())
+            .px_amend_type("1".to_string())
+            .build()
+            .unwrap();
+
+        let json: serde_json::Value = serde_json::to_value(&params).unwrap();
+        assert_eq!(json["pxAmendType"], "1");
     }
 
     #[rstest]
