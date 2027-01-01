@@ -71,7 +71,6 @@ fn setup_client_with_latency() -> (BacktestExecutionClient, Rc<RefCell<Simulated
         cache,
         clock,
         None,
-        None,
     );
 
     (client, exchange)

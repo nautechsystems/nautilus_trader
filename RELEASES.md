@@ -27,6 +27,9 @@ Released on TBD (UTC).
 - Removed Python `add_builtin_actor`; pass a constructed `DataTester` to `LiveNode.add_actor`
 - Removed Python `add_builtin_strategy`; pass a constructed strategy to `add_strategy`
 - Removed Python `add_native_exec_algorithm`; pass a constructed `TwapAlgorithm` to `add_exec_algorithm`
+- Removed `BacktestExecutionClient::drain_queued_events`; `BacktestEngine` drains events internally
+- Removed unused `frozen_account` parameter from `BacktestExecutionClient::new`
+- Removed unused `cache` parameter from `BacktestDataClient::new`
 - Replaced `Position::inverse_entry_notional_closed` with `entry_value_closed`, which excludes the multiplier
 - Replaced positional `OrderFactory` and `OrderApi` order methods with `bon` builders finalized with `.call()`
 - Renamed `Position::inverse_gross_pnl_closed` to `gross_pnl_closed`
@@ -152,6 +155,7 @@ Released on TBD (UTC).
 - Optimized `OrderBook::get_avg_px_for_quantity` when the `defi` feature is disabled
 - Optimized raw value validation in `Quantity::from_raw_checked`
 - Optimized order fill voids and fill price restatements
+- Optimized `SimulatedExchange` liquidation checks to avoid cloning cached account and positions
 - Upgraded Rust (MSRV) to 1.101.0
 - Upgraded `cargo-binstall` tool to v1.31.0
 - Upgraded `cargo-codspeed` tool to v6.2.0

@@ -443,7 +443,7 @@ iteration order for:
 - Liquidation.
 - Seeded `FillModel` draws.
 
-The source locations are `crates/backtest/src/engine.rs` and `crates/backtest/src/exchange.rs`.
+The source locations are `crates/backtest/src/engine/` and `crates/backtest/src/exchange/`.
 
 #### Trading algorithm
 

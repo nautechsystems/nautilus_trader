@@ -299,7 +299,6 @@ fn get_exchange_with_modules(
         cache,
         Rc::new(RefCell::new(exec_clock)),
         None,
-        None,
     );
 
     exchange
@@ -525,7 +524,6 @@ fn test_process_modules_skips_when_account_adjustments_are_unavailable(
             cache,
             clock,
             None,
-            Some(frozen_account),
         );
 
         exchange

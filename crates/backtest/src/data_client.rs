@@ -15,8 +15,6 @@
 
 //! Provides a `BacktestDataClient` implementation for backtesting.
 
-use std::{cell::RefCell, rc::Rc};
-
 #[cfg(feature = "defi")]
 use nautilus_common::messages::defi::{
     RequestPoolSnapshot, SubscribeBlocks, SubscribePool, SubscribePoolFeeCollects,
@@ -25,7 +23,6 @@ use nautilus_common::messages::defi::{
     UnsubscribePoolLiquidityUpdates, UnsubscribePoolSwaps,
 };
 use nautilus_common::{
-    cache::Cache,
     clients::DataClient,
     messages::data::{
         RequestOptionChainReferencePrice, SubscribeBars, SubscribeBookDeltas, SubscribeBookDepth,
@@ -49,18 +46,13 @@ use nautilus_model::identifiers::{ClientId, Venue};
 pub struct BacktestDataClient {
     pub client_id: ClientId,
     pub venue: Venue,
-    _cache: Rc<RefCell<Cache>>,
 }
 
 impl BacktestDataClient {
     /// Creates a new [`BacktestDataClient`] instance.
     #[must_use]
-    pub const fn new(client_id: ClientId, venue: Venue, cache: Rc<RefCell<Cache>>) -> Self {
-        Self {
-            client_id,
-            venue,
-            _cache: cache,
-        }
+    pub const fn new(client_id: ClientId, venue: Venue) -> Self {
+        Self { client_id, venue }
     }
 }
 

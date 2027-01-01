@@ -275,8 +275,8 @@ fn get_exchange_with_fee_model(
         cache.clone(),
         Rc::new(RefCell::new(exec_clock)),
         None,
-        None,
     );
+
     exchange
         .borrow_mut()
         .register_client(Rc::new(execution_client));

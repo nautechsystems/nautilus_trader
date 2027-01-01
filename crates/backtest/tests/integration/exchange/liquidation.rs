@@ -147,7 +147,6 @@ fn test_liquidation_closes_all_breached_currencies_in_one_pass(
         cache.clone(),
         clock.clone(),
         None,
-        None,
     );
 
     exchange.borrow_mut().register_client(Rc::new(client));
@@ -637,7 +636,6 @@ fn liquidation_fallback_exchange(
         &exchange,
         cache.clone(),
         clock.clone(),
-        None,
         None,
     );
 
