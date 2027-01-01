@@ -6,6 +6,10 @@ These guides explain the core components, architecture, and design of NautilusTr
 
 Main features and intended use cases for the platform.
 
+## Glossary
+
+The [Glossary](glossary.md) defines terms used across the platform and links to their concept guides.
+
 ## Architecture
 
 [Architecture](architecture.md) describes the components, runtime boundaries, and data flows.
