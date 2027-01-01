@@ -22,7 +22,11 @@ use std::{
     rc::Rc,
 };
 
-use nautilus_common::{cache::Cache, clock::VirtualClock, messages::execution::ModifyOrder};
+use nautilus_common::{
+    cache::Cache,
+    clock::VirtualClock,
+    messages::execution::{CancelAllOrders, CancelOrder, ModifyOrder},
+};
 use nautilus_core::{UUID4, UnixNanos, correctness::CorrectnessError};
 use nautilus_model::{
     data::{
@@ -61,6 +65,7 @@ use rstest::rstest;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use strum::IntoEnumIterator;
+use ustr::Ustr;
 
 pub(super) use self::fixtures::{TestBookFillModel, pending_position_fill};
 use self::fixtures::{build_book_engine, get_queue_engine};
@@ -9165,6 +9170,715 @@ fn test_spread_consumption_rejection_preserves_reservations(
     assert_eq!(engine.ask_consumption, asks);
     assert_eq!(engine.trade_consumption, trade);
     assert_eq!(engine.orders.cached_filled_qty.borrow().len(), 0);
+}
+
+#[rstest]
+fn test_trigger_post_only_stop_limit_rejection_defers_cache_mutation() {
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let mut engine = OrderMatchingEngine::new(
+        instrument,
+        1,
+        FillModelHandle::default(),
+        FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into(),
+        BookType::L2_MBP,
+        OmsType::Netting,
+        AccountType::Margin,
+        Rc::new(RefCell::new(VirtualClock::new())),
+        cache.clone(),
+        OrderMatchingEngineConfig {
+            reject_stop_orders: false,
+            ..Default::default()
+        },
+    );
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let saved_events = events.clone();
+    let handler_cache = cache.clone();
+    engine.set_event_handler(Rc::new(move |event| {
+        if matches!(event, OrderEventAny::Accepted(_)) {
+            handler_cache.borrow_mut().update_order(&event).unwrap();
+        }
+        saved_events.borrow_mut().push(event);
+    }));
+
+    engine
+        .process_order_book_delta(&OrderBookDelta::new(
+            engine.instrument.id(),
+            BookAction::Add,
+            BookOrder::new(
+                OrderSide::Sell,
+                Price::from("1500.00"),
+                Quantity::from("2.000"),
+                1,
+            ),
+            RecordFlag::F_LAST as u8,
+            1,
+            UnixNanos::from(1),
+            UnixNanos::from(1),
+        ))
+        .unwrap();
+
+    let id = ClientOrderId::from("STOP-LIMIT-POST-ONLY-DEFERRED");
+    let mut order = OrderTestBuilder::new(OrderType::StopLimit)
+        .instrument_id(engine.instrument.id())
+        .client_order_id(id)
+        .side(OrderSide::Buy)
+        .trigger_type(TriggerType::LastPrice)
+        .trigger_price(Price::from("1505.00"))
+        .price(Price::from("1506.00"))
+        .quantity(Quantity::from("1.000"))
+        .post_only(true)
+        .submit(true)
+        .build();
+    process_cached_order(&mut engine, &mut order, AccountId::from("SIM-001"));
+    events.borrow_mut().clear();
+
+    engine.process_trade_tick(&TradeTick::new(
+        engine.instrument.id(),
+        Price::from("1505.00"),
+        Quantity::from("1.000"),
+        AggressorSide::Buy,
+        TradeId::from("T-TRIG-PO"),
+        2.into(),
+        2.into(),
+    ));
+
+    let saved = events.borrow();
+    assert_eq!(saved.len(), 2);
+    assert!(matches!(saved[0], OrderEventAny::Triggered(_)));
+    assert!(matches!(saved[1], OrderEventAny::Rejected(_)));
+    assert_eq!(
+        cache.borrow().order(&id).unwrap().status(),
+        OrderStatus::Accepted
+    );
+    assert!(engine.orders.pending_triggers.borrow().is_empty());
+
+    cache.borrow_mut().update_order(&saved[0]).unwrap();
+    assert_eq!(
+        cache.borrow().order(&id).unwrap().status(),
+        OrderStatus::Triggered
+    );
+    cache.borrow_mut().update_order(&saved[1]).unwrap();
+    assert_eq!(
+        cache.borrow().order(&id).unwrap().status(),
+        OrderStatus::Rejected
+    );
+}
+
+#[rstest]
+#[case::oco_reciprocal(ContingencyType::Oco, true)]
+#[case::ouo_reciprocal(ContingencyType::Ouo, true)]
+#[case::oco_one_way(ContingencyType::Oco, false)]
+#[case::ouo_one_way(ContingencyType::Ouo, false)]
+fn test_deferred_post_only_stop_limit_rejection_rejects_linked_contingent_leg(
+    #[case] contingency: ContingencyType,
+    #[case] reciprocal: bool,
+) {
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let mut engine = OrderMatchingEngine::new(
+        instrument,
+        1,
+        FillModelHandle::default(),
+        FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into(),
+        BookType::L2_MBP,
+        OmsType::Netting,
+        AccountType::Margin,
+        Rc::new(RefCell::new(VirtualClock::new())),
+        cache.clone(),
+        OrderMatchingEngineConfig {
+            reject_stop_orders: false,
+            support_contingent_orders: true,
+            ..Default::default()
+        },
+    );
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let saved_events = events.clone();
+    engine.set_event_handler(Rc::new(move |event| {
+        saved_events.borrow_mut().push(event);
+    }));
+
+    engine
+        .process_order_book_delta(&OrderBookDelta::new(
+            engine.instrument.id(),
+            BookAction::Add,
+            BookOrder::new(
+                OrderSide::Sell,
+                Price::from("1500.00"),
+                Quantity::from("2.000"),
+                1,
+            ),
+            RecordFlag::F_LAST as u8,
+            1,
+            UnixNanos::from(1),
+            UnixNanos::from(1),
+        ))
+        .unwrap();
+    engine.process_trade_tick(&TradeTick::new(
+        engine.instrument.id(),
+        Price::from("1505.00"),
+        Quantity::from("1.000"),
+        AggressorSide::Buy,
+        TradeId::from("T-SEED"),
+        1.into(),
+        1.into(),
+    ));
+
+    let stop_id = ClientOrderId::from("CONTINGENT-STOP-LIMIT");
+    let limit_id = ClientOrderId::from("CONTINGENT-LIMIT");
+    let mut stop_builder = OrderTestBuilder::new(OrderType::StopLimit);
+    stop_builder
+        .instrument_id(engine.instrument.id())
+        .client_order_id(stop_id)
+        .side(OrderSide::Buy)
+        .trigger_type(TriggerType::LastPrice)
+        .trigger_price(Price::from("1505.00"))
+        .price(Price::from("1506.00"))
+        .quantity(Quantity::from("1.000"))
+        .post_only(true)
+        .submit(true);
+
+    if reciprocal {
+        stop_builder
+            .contingency_type(contingency)
+            .linked_order_ids(vec![limit_id]);
+    }
+
+    let mut stop_order = stop_builder.build();
+    let mut limit_order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(engine.instrument.id())
+        .client_order_id(limit_id)
+        .side(OrderSide::Buy)
+        .price(Price::from("1490.00"))
+        .quantity(Quantity::from("1.000"))
+        .contingency_type(contingency)
+        .linked_order_ids(vec![stop_id])
+        .submit(true)
+        .build();
+
+    cache
+        .borrow_mut()
+        .add_order(stop_order.clone(), None, None, false)
+        .unwrap();
+    cache
+        .borrow_mut()
+        .add_order(limit_order.clone(), None, None, false)
+        .unwrap();
+
+    let account_id = AccountId::from("SIM-001");
+    engine.process_order(&mut stop_order, account_id);
+
+    assert_eq!(
+        cache.borrow().order(&stop_id).unwrap().status(),
+        OrderStatus::Submitted
+    );
+    assert!(engine.orders.rejected_order_ids.borrow().contains(&stop_id));
+    assert!(engine.orders.pending_triggers.borrow().is_empty());
+
+    engine.process_order(&mut limit_order, account_id);
+
+    let deferred = events.borrow().clone();
+    assert_eq!(deferred.len(), 4);
+    assert_eq!(deferred[0].event_type(), OrderEventType::Accepted);
+    assert_eq!(deferred[0].client_order_id(), stop_id);
+    assert_eq!(deferred[1].event_type(), OrderEventType::Triggered);
+    assert_eq!(deferred[1].client_order_id(), stop_id);
+    assert_eq!(deferred[2].event_type(), OrderEventType::Rejected);
+    assert_eq!(deferred[2].client_order_id(), stop_id);
+    assert_eq!(deferred[3].event_type(), OrderEventType::Rejected);
+    assert_eq!(deferred[3].client_order_id(), limit_id);
+    assert_eq!(
+        deferred[3].message(),
+        Some(Ustr::from(
+            format!("Contingent order {stop_id} already closed").as_str()
+        ))
+    );
+    assert!(!engine.core.order_exists(limit_id));
+
+    for event in &deferred {
+        cache.borrow_mut().update_order(event).unwrap();
+    }
+
+    assert_eq!(
+        cache.borrow().order(&stop_id).unwrap().status(),
+        OrderStatus::Rejected
+    );
+    assert_eq!(
+        cache.borrow().order(&limit_id).unwrap().status(),
+        OrderStatus::Rejected
+    );
+    engine.purge_applied_order_state();
+    assert!(engine.orders.rejected_order_ids.borrow().is_empty());
+    assert!(engine.orders.pending_triggers.borrow().is_empty());
+}
+
+#[rstest]
+fn test_deferred_post_only_ouo_stop_rejection_does_not_cascade_cancel_on_same_quote_fill() {
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let mut engine = OrderMatchingEngine::new(
+        instrument,
+        1,
+        FillModelHandle::default(),
+        FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into(),
+        BookType::L1_MBP,
+        OmsType::Netting,
+        AccountType::Margin,
+        Rc::new(RefCell::new(VirtualClock::new())),
+        cache.clone(),
+        OrderMatchingEngineConfig {
+            reject_stop_orders: false,
+            support_contingent_orders: true,
+            ..Default::default()
+        },
+    );
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let saved_events = events.clone();
+    let handler_cache = cache.clone();
+    engine.set_event_handler(Rc::new(move |event| {
+        if matches!(event, OrderEventAny::Accepted(_)) {
+            handler_cache.borrow_mut().update_order(&event).unwrap();
+        }
+        saved_events.borrow_mut().push(event);
+    }));
+
+    engine.process_quote_tick(&QuoteTick::new(
+        engine.instrument.id(),
+        Price::from("100.00"),
+        Price::from("101.00"),
+        Quantity::from("3.000"),
+        Quantity::from("3.000"),
+        UnixNanos::from(1),
+        UnixNanos::from(1),
+    ));
+
+    let stop_id = ClientOrderId::from("OUO-STOP-PO");
+    let limit_fill_id = ClientOrderId::from("OUO-LIMIT-FILL");
+    let limit_rest_id = ClientOrderId::from("OUO-LIMIT-REST");
+
+    let mut stop_order = OrderTestBuilder::new(OrderType::StopLimit)
+        .instrument_id(engine.instrument.id())
+        .client_order_id(stop_id)
+        .side(OrderSide::Buy)
+        .trigger_type(TriggerType::BidAsk)
+        .trigger_price(Price::from("102.00"))
+        .price(Price::from("105.00"))
+        .quantity(Quantity::from("1.000"))
+        .post_only(true)
+        .contingency_type(ContingencyType::Ouo)
+        .linked_order_ids(vec![limit_fill_id, limit_rest_id])
+        .submit(true)
+        .build();
+    let mut limit_fill = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(engine.instrument.id())
+        .client_order_id(limit_fill_id)
+        .side(OrderSide::Sell)
+        .price(Price::from("102.00"))
+        .quantity(Quantity::from("1.000"))
+        .contingency_type(ContingencyType::Ouo)
+        .linked_order_ids(vec![stop_id])
+        .submit(true)
+        .build();
+    let mut limit_rest = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(engine.instrument.id())
+        .client_order_id(limit_rest_id)
+        .side(OrderSide::Sell)
+        .price(Price::from("110.00"))
+        .quantity(Quantity::from("1.000"))
+        .submit(true)
+        .build();
+
+    cache
+        .borrow_mut()
+        .add_order(stop_order.clone(), None, None, false)
+        .unwrap();
+    cache
+        .borrow_mut()
+        .add_order(limit_fill.clone(), None, None, false)
+        .unwrap();
+    cache
+        .borrow_mut()
+        .add_order(limit_rest.clone(), None, None, false)
+        .unwrap();
+
+    let account_id = AccountId::from("SIM-001");
+    engine.process_order(&mut stop_order, account_id);
+    engine.process_order(&mut limit_fill, account_id);
+    engine.process_order(&mut limit_rest, account_id);
+    events.borrow_mut().clear();
+
+    engine.process_quote_tick(&QuoteTick::new(
+        engine.instrument.id(),
+        Price::from("103.00"),
+        Price::from("104.00"),
+        Quantity::from("3.000"),
+        Quantity::from("3.000"),
+        UnixNanos::from(2),
+        UnixNanos::from(2),
+    ));
+
+    let deferred = events.borrow().clone();
+    assert!(deferred.iter().any(|e| {
+        e.client_order_id() == stop_id && e.event_type() == OrderEventType::Triggered
+    }));
+    assert!(
+        deferred.iter().any(|e| {
+            e.client_order_id() == stop_id && e.event_type() == OrderEventType::Rejected
+        })
+    );
+    assert!(
+        !deferred.iter().any(|e| {
+            e.client_order_id() == stop_id && e.event_type() == OrderEventType::Canceled
+        })
+    );
+    assert!(deferred.iter().any(|e| {
+        e.client_order_id() == limit_fill_id && e.event_type() == OrderEventType::Filled
+    }));
+    assert!(!deferred.iter().any(|e| {
+        e.client_order_id() == limit_rest_id && e.event_type() == OrderEventType::Canceled
+    }));
+    assert!(engine.core.order_exists(limit_rest_id));
+
+    for event in &deferred {
+        cache.borrow_mut().update_order(event).unwrap();
+    }
+
+    assert_eq!(
+        cache.borrow().order(&stop_id).unwrap().status(),
+        OrderStatus::Rejected
+    );
+    assert_eq!(
+        cache.borrow().order(&limit_fill_id).unwrap().status(),
+        OrderStatus::Filled
+    );
+    assert_eq!(
+        cache.borrow().order(&limit_rest_id).unwrap().status(),
+        OrderStatus::Accepted
+    );
+    engine.purge_applied_order_state();
+    assert!(engine.orders.rejected_order_ids.borrow().is_empty());
+}
+
+#[rstest]
+#[case::oco(ContingencyType::Oco)]
+#[case::ouo(ContingencyType::Ouo)]
+fn test_deferred_post_only_stop_rejection_rejects_direct_cancel_and_keeps_linked_limits_working(
+    #[case] contingency: ContingencyType,
+) {
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let mut engine = OrderMatchingEngine::new(
+        instrument,
+        1,
+        FillModelHandle::default(),
+        FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into(),
+        BookType::L1_MBP,
+        OmsType::Netting,
+        AccountType::Margin,
+        Rc::new(RefCell::new(VirtualClock::new())),
+        cache.clone(),
+        OrderMatchingEngineConfig {
+            reject_stop_orders: false,
+            support_contingent_orders: true,
+            ..Default::default()
+        },
+    );
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let saved_events = events.clone();
+    let handler_cache = cache.clone();
+    engine.set_event_handler(Rc::new(move |event| {
+        if matches!(event, OrderEventAny::Accepted(_)) {
+            handler_cache.borrow_mut().update_order(&event).unwrap();
+        }
+        saved_events.borrow_mut().push(event);
+    }));
+
+    engine.process_quote_tick(&QuoteTick::new(
+        engine.instrument.id(),
+        Price::from("100.00"),
+        Price::from("101.00"),
+        Quantity::from("3.000"),
+        Quantity::from("3.000"),
+        UnixNanos::from(1),
+        UnixNanos::from(1),
+    ));
+
+    let stop_id = ClientOrderId::from("CANCEL-STOP-PO");
+    let limit_a_id = ClientOrderId::from("CANCEL-LIMIT-A");
+    let limit_b_id = ClientOrderId::from("CANCEL-LIMIT-B");
+
+    let mut stop_order = OrderTestBuilder::new(OrderType::StopLimit)
+        .instrument_id(engine.instrument.id())
+        .client_order_id(stop_id)
+        .side(OrderSide::Buy)
+        .trigger_type(TriggerType::BidAsk)
+        .trigger_price(Price::from("102.00"))
+        .price(Price::from("105.00"))
+        .quantity(Quantity::from("1.000"))
+        .post_only(true)
+        .contingency_type(contingency)
+        .linked_order_ids(vec![limit_a_id, limit_b_id])
+        .submit(true)
+        .build();
+    let mut limit_a = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(engine.instrument.id())
+        .client_order_id(limit_a_id)
+        .side(OrderSide::Sell)
+        .price(Price::from("110.00"))
+        .quantity(Quantity::from("1.000"))
+        .submit(true)
+        .build();
+    let mut limit_b = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(engine.instrument.id())
+        .client_order_id(limit_b_id)
+        .side(OrderSide::Sell)
+        .price(Price::from("111.00"))
+        .quantity(Quantity::from("1.000"))
+        .submit(true)
+        .build();
+
+    cache
+        .borrow_mut()
+        .add_order(stop_order.clone(), None, None, false)
+        .unwrap();
+    cache
+        .borrow_mut()
+        .add_order(limit_a.clone(), None, None, false)
+        .unwrap();
+    cache
+        .borrow_mut()
+        .add_order(limit_b.clone(), None, None, false)
+        .unwrap();
+
+    let account_id = AccountId::from("SIM-001");
+    engine.process_order(&mut stop_order, account_id);
+    engine.process_order(&mut limit_a, account_id);
+    engine.process_order(&mut limit_b, account_id);
+    events.borrow_mut().clear();
+
+    engine.process_quote_tick(&QuoteTick::new(
+        engine.instrument.id(),
+        Price::from("103.00"),
+        Price::from("104.00"),
+        Quantity::from("3.000"),
+        Quantity::from("3.000"),
+        UnixNanos::from(2),
+        UnixNanos::from(2),
+    ));
+
+    let cancel = CancelOrder::new(
+        stop_order.trader_id(),
+        None,
+        stop_order.strategy_id(),
+        engine.instrument.id(),
+        stop_id,
+        None,
+        UUID4::new(),
+        UnixNanos::from(3),
+        None,
+        None,
+        None,
+    );
+    engine.process_cancel(&cancel, account_id);
+
+    let deferred = events.borrow().clone();
+    assert!(deferred.iter().any(|e| {
+        e.client_order_id() == stop_id && e.event_type() == OrderEventType::Triggered
+    }));
+    assert!(
+        deferred.iter().any(|e| {
+            e.client_order_id() == stop_id && e.event_type() == OrderEventType::Rejected
+        })
+    );
+    assert!(deferred.iter().any(|e| {
+        e.client_order_id() == stop_id && e.event_type() == OrderEventType::CancelRejected
+    }));
+    assert!(!deferred.iter().any(|e| {
+        matches!(e.event_type(), OrderEventType::Canceled)
+            && matches!(e.client_order_id(), id if id == stop_id || id == limit_a_id || id == limit_b_id)
+    }));
+    assert!(engine.core.order_exists(limit_a_id));
+    assert!(engine.core.order_exists(limit_b_id));
+
+    for event in &deferred {
+        if !matches!(event, OrderEventAny::CancelRejected(_)) {
+            cache.borrow_mut().update_order(event).unwrap();
+        }
+    }
+
+    assert_eq!(
+        cache.borrow().order(&stop_id).unwrap().status(),
+        OrderStatus::Rejected
+    );
+    assert_eq!(
+        cache.borrow().order(&limit_a_id).unwrap().status(),
+        OrderStatus::Accepted
+    );
+    assert_eq!(
+        cache.borrow().order(&limit_b_id).unwrap().status(),
+        OrderStatus::Accepted
+    );
+    engine.purge_applied_order_state();
+    assert!(engine.orders.rejected_order_ids.borrow().is_empty());
+}
+
+#[rstest]
+#[case::oco(ContingencyType::Oco)]
+#[case::ouo(ContingencyType::Ouo)]
+fn test_deferred_post_only_stop_rejection_ignores_buy_cancel_all_and_keeps_linked_limits_working(
+    #[case] contingency: ContingencyType,
+) {
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let mut engine = OrderMatchingEngine::new(
+        instrument,
+        1,
+        FillModelHandle::default(),
+        FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into(),
+        BookType::L1_MBP,
+        OmsType::Netting,
+        AccountType::Margin,
+        Rc::new(RefCell::new(VirtualClock::new())),
+        cache.clone(),
+        OrderMatchingEngineConfig {
+            reject_stop_orders: false,
+            support_contingent_orders: true,
+            ..Default::default()
+        },
+    );
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let saved_events = events.clone();
+    let handler_cache = cache.clone();
+    engine.set_event_handler(Rc::new(move |event| {
+        if matches!(event, OrderEventAny::Accepted(_)) {
+            handler_cache.borrow_mut().update_order(&event).unwrap();
+        }
+        saved_events.borrow_mut().push(event);
+    }));
+
+    engine.process_quote_tick(&QuoteTick::new(
+        engine.instrument.id(),
+        Price::from("100.00"),
+        Price::from("101.00"),
+        Quantity::from("3.000"),
+        Quantity::from("3.000"),
+        UnixNanos::from(1),
+        UnixNanos::from(1),
+    ));
+
+    let stop_id = ClientOrderId::from("CANCELALL-STOP-PO");
+    let limit_a_id = ClientOrderId::from("CANCELALL-LIMIT-A");
+    let limit_b_id = ClientOrderId::from("CANCELALL-LIMIT-B");
+
+    let mut stop_order = OrderTestBuilder::new(OrderType::StopLimit)
+        .instrument_id(engine.instrument.id())
+        .client_order_id(stop_id)
+        .side(OrderSide::Buy)
+        .trigger_type(TriggerType::BidAsk)
+        .trigger_price(Price::from("102.00"))
+        .price(Price::from("105.00"))
+        .quantity(Quantity::from("1.000"))
+        .post_only(true)
+        .contingency_type(contingency)
+        .linked_order_ids(vec![limit_a_id, limit_b_id])
+        .submit(true)
+        .build();
+    let mut limit_a = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(engine.instrument.id())
+        .client_order_id(limit_a_id)
+        .side(OrderSide::Sell)
+        .price(Price::from("110.00"))
+        .quantity(Quantity::from("1.000"))
+        .submit(true)
+        .build();
+    let mut limit_b = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(engine.instrument.id())
+        .client_order_id(limit_b_id)
+        .side(OrderSide::Sell)
+        .price(Price::from("111.00"))
+        .quantity(Quantity::from("1.000"))
+        .submit(true)
+        .build();
+
+    cache
+        .borrow_mut()
+        .add_order(stop_order.clone(), None, None, false)
+        .unwrap();
+    cache
+        .borrow_mut()
+        .add_order(limit_a.clone(), None, None, false)
+        .unwrap();
+    cache
+        .borrow_mut()
+        .add_order(limit_b.clone(), None, None, false)
+        .unwrap();
+
+    let account_id = AccountId::from("SIM-001");
+    engine.process_order(&mut stop_order, account_id);
+    engine.process_order(&mut limit_a, account_id);
+    engine.process_order(&mut limit_b, account_id);
+    events.borrow_mut().clear();
+
+    engine.process_quote_tick(&QuoteTick::new(
+        engine.instrument.id(),
+        Price::from("103.00"),
+        Price::from("104.00"),
+        Quantity::from("3.000"),
+        Quantity::from("3.000"),
+        UnixNanos::from(2),
+        UnixNanos::from(2),
+    ));
+
+    let cancel_all = CancelAllOrders::new(
+        stop_order.trader_id(),
+        None,
+        stop_order.strategy_id(),
+        engine.instrument.id(),
+        Some(OrderSide::Buy),
+        UUID4::new(),
+        UnixNanos::from(3),
+        None,
+        None,
+        None,
+    );
+    engine.process_cancel_all(&cancel_all, account_id);
+
+    let deferred = events.borrow().clone();
+    assert!(deferred.iter().any(|e| {
+        e.client_order_id() == stop_id && e.event_type() == OrderEventType::Triggered
+    }));
+    assert!(
+        deferred.iter().any(|e| {
+            e.client_order_id() == stop_id && e.event_type() == OrderEventType::Rejected
+        })
+    );
+    assert!(!deferred.iter().any(|e| {
+        matches!(
+            e.event_type(),
+            OrderEventType::Canceled | OrderEventType::CancelRejected
+        )
+    }));
+    assert!(engine.core.order_exists(limit_a_id));
+    assert!(engine.core.order_exists(limit_b_id));
+
+    for event in &deferred {
+        cache.borrow_mut().update_order(event).unwrap();
+    }
+
+    assert_eq!(
+        cache.borrow().order(&stop_id).unwrap().status(),
+        OrderStatus::Rejected
+    );
+    assert_eq!(
+        cache.borrow().order(&limit_a_id).unwrap().status(),
+        OrderStatus::Accepted
+    );
+    assert_eq!(
+        cache.borrow().order(&limit_b_id).unwrap().status(),
+        OrderStatus::Accepted
+    );
+    engine.purge_applied_order_state();
+    assert!(engine.orders.rejected_order_ids.borrow().is_empty());
 }
 
 mod spread_price_allocator {

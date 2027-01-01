@@ -54,6 +54,7 @@ pub struct MatchingOrders {
     pub(super) pending_oto_order_ids: Rc<RefCell<IndexSet<ClientOrderId>>>,
     pub(super) released_oto_order_ids: Rc<RefCell<IndexSet<ClientOrderId>>>,
     pub(super) rejected_oto_parent_ids: Rc<RefCell<IndexSet<ClientOrderId>>>,
+    pub(super) rejected_order_ids: Rc<RefCell<IndexSet<ClientOrderId>>>,
     pub(super) closed_oto_order_ids: Rc<RefCell<IndexSet<ClientOrderId>>>,
     pub(super) commands: Rc<RefCell<VecDeque<OtoCommand>>>,
 }
@@ -145,6 +146,7 @@ impl MatchingOrders {
         self.pending_oto_order_ids.borrow_mut().retain(keep);
         self.released_oto_order_ids.borrow_mut().retain(keep);
         self.rejected_oto_parent_ids.borrow_mut().retain(keep);
+        self.rejected_order_ids.borrow_mut().retain(keep);
         self.closed_oto_order_ids.borrow_mut().retain(keep);
         self.commands.borrow_mut().retain(|command| {
             command.instrument_id() != instrument_id && !matches!(command,
@@ -232,6 +234,7 @@ mod tests {
             orders.pending_oto_order_ids.borrow_mut().insert(id);
             orders.released_oto_order_ids.borrow_mut().insert(id);
             orders.rejected_oto_parent_ids.borrow_mut().insert(id);
+            orders.rejected_order_ids.borrow_mut().insert(id);
             orders.closed_oto_order_ids.borrow_mut().insert(id);
         }
 
@@ -288,6 +291,10 @@ mod tests {
         );
         assert_eq!(
             *orders.rejected_oto_parent_ids.borrow(),
+            IndexSet::from([second_id])
+        );
+        assert_eq!(
+            *orders.rejected_order_ids.borrow(),
             IndexSet::from([second_id])
         );
         assert_eq!(
