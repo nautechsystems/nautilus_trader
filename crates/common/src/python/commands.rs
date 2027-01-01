@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -2595,6 +2595,7 @@ mod tests {
             271.into(),
             None,
             Some(UUID4::new()),
+            None,
         );
 
         let mut second = first.clone();
@@ -2614,6 +2615,7 @@ mod tests {
             293.into(),
             None,
             Some(UUID4::new()),
+            None,
         );
 
         Python::attach(|py| {

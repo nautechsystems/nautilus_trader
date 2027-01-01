@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -32,7 +32,7 @@ use nautilus_model::{
         Bar, Data, InstrumentClose, NautilusDataType, NautilusRecordType, OrderBookDepth,
         QuoteTick, TradeTick, stubs::quote_ethusdt_binance,
     },
-    enums::{InstrumentCloseType, LiquiditySide, OrderSide, PositionSide},
+    enums::{AvgPxReconciliation, InstrumentCloseType, LiquiditySide, OrderSide, PositionSide},
     events::AccountState,
     identifiers::{AccountId, ClientId, InstrumentId, TradeId, Venue, VenueOrderId},
     instruments::{
@@ -59,7 +59,7 @@ use nautilus_serialization::{
     },
     ensure_custom_data_registered,
 };
-use object_store::local::LocalFileSystem;
+use object_store::{local::LocalFileSystem, memory::InMemory};
 use parquet::arrow::{ArrowWriter, arrow_reader::ParquetRecordBatchReaderBuilder};
 use rstest::rstest;
 use rust_decimal::Decimal;
@@ -817,6 +817,29 @@ fn migration_adds_optional_columns_missing_from_older_records() {
 }
 
 #[rstest]
+fn migration_accepts_records_written_back_from_a_query() {
+    let source = TempDir::new().unwrap();
+    let temporary = TempDir::new().unwrap();
+    let target = temporary.path().join("destination");
+    let expected = fill_report();
+    let mut catalog = ParquetDataCatalog::builder()
+        .uri(source.path())
+        .build()
+        .unwrap();
+    let record_type = NautilusRecordType::FillReport;
+    write_queried_record(&mut catalog, record_type, &expected);
+
+    let report = migrate_parquet_catalog(config(source.path(), &target, false)).unwrap();
+    let mut catalog = ParquetDataCatalog::builder().uri(&target).build().unwrap();
+
+    assert_eq!(report.migrated_files, 1);
+    assert_eq!(
+        query_records::<FillReport>(&mut catalog, record_type, None),
+        vec![expected]
+    );
+}
+
+#[rstest]
 fn migration_rejects_records_missing_a_column_the_decoder_requires() {
     let source = TempDir::new().unwrap();
     let temporary = TempDir::new().unwrap();
@@ -877,20 +900,360 @@ fn migration_rejects_records_missing_a_column_before_a_present_one() {
     assert!(!target.exists());
 }
 
+#[rstest]
+#[case::older_first(2, 4)]
+#[case::current_first(4, 2)]
+fn consolidation_adds_optional_columns_missing_from_older_records(
+    #[case] older_ts_init: u64,
+    #[case] current_ts_init: u64,
+) {
+    let source = TempDir::new().unwrap();
+
+    let older = FillReport {
+        ts_init: UnixNanos::from(older_ts_init),
+        ..fill_report()
+    };
+
+    let current = FillReport {
+        ts_init: UnixNanos::from(current_ts_init),
+        ..settlement_fill_report()
+    };
+
+    let mut expected = vec![older.clone(), current.clone()];
+    expected.sort_by_key(|report| report.ts_init);
+
+    let mut catalog = ParquetDataCatalog::builder()
+        .uri(source.path())
+        .build()
+        .unwrap();
+    let record_type = NautilusRecordType::FillReport;
+    write_record(
+        &mut catalog,
+        record_type,
+        &older,
+        &["avg_px", "is_settlement"],
+    );
+    write_record(&mut catalog, record_type, &current, &[]);
+
+    catalog
+        .consolidate_catalog(None, None, Some(false), None)
+        .unwrap();
+
+    let files = catalog.list_parquet_files("data/fill_report").unwrap();
+    let mut query =
+        |where_clause| query_records::<FillReport>(&mut catalog, record_type, where_clause);
+
+    assert_eq!(files.len(), 1);
+    assert_eq!(query(None), expected);
+    assert_eq!(query(Some("is_settlement = false")), vec![older]);
+}
+
+#[rstest]
+fn consolidation_merges_records_written_back_from_a_query() {
+    let source = TempDir::new().unwrap();
+    let expected = [fill_report(), settlement_fill_report()];
+    let mut catalog = ParquetDataCatalog::builder()
+        .uri(source.path())
+        .build()
+        .unwrap();
+    let record_type = NautilusRecordType::FillReport;
+    write_queried_record(&mut catalog, record_type, &expected[0]);
+    write_record(&mut catalog, record_type, &expected[1], &[]);
+
+    catalog
+        .consolidate_catalog(None, None, Some(false), None)
+        .unwrap();
+
+    let files = catalog.list_parquet_files("data/fill_report").unwrap();
+
+    assert_eq!(files.len(), 1);
+    assert_eq!(
+        query_records::<FillReport>(&mut catalog, record_type, None),
+        expected
+    );
+}
+
+#[rstest]
+fn consolidation_marks_mass_statuses_without_evidence_columns_incomplete() {
+    let source = TempDir::new().unwrap();
+    let expected = write_mass_statuses(source.path());
+    let mut catalog = ParquetDataCatalog::builder()
+        .uri(source.path())
+        .build()
+        .unwrap();
+
+    catalog
+        .consolidate_catalog(None, None, Some(false), None)
+        .unwrap();
+
+    let files = catalog
+        .list_parquet_files("data/execution_mass_status")
+        .unwrap();
+
+    let mut query = |where_clause| {
+        query_records::<ExecutionMassStatus>(
+            &mut catalog,
+            NautilusRecordType::ExecutionMassStatus,
+            where_clause,
+        )
+    };
+
+    assert_eq!(files.len(), 1);
+    assert_eq!(query(None), expected);
+    assert_eq!(query(Some("reports_complete = false")), expected);
+    assert_eq!(query(Some("lookback_start IS NULL")), expected[..1]);
+}
+
+#[rstest]
+fn consolidation_extends_older_records_under_a_storage_prefix() {
+    let temporary = TempDir::new().unwrap();
+    let mut catalog = ParquetDataCatalog::builder()
+        .uri(temporary.path())
+        .build()
+        .unwrap();
+    catalog.base_path = "data/catalog".to_string();
+    catalog.original_uri = "s3://test-bucket/data/catalog".to_string();
+    catalog.object_store = Arc::new(InMemory::new());
+    let record_type = NautilusRecordType::FillReport;
+    let reports = [fill_report(), settlement_fill_report()];
+    write_record(
+        &mut catalog,
+        record_type,
+        &reports[0],
+        &["avg_px", "is_settlement"],
+    );
+    write_record(&mut catalog, record_type, &reports[1], &[]);
+
+    catalog
+        .consolidate_catalog(None, None, Some(false), None)
+        .unwrap();
+
+    let directory = catalog.make_path("fill_report", None).unwrap();
+    let files = catalog.list_parquet_files(&directory).unwrap();
+
+    assert_eq!(files.len(), 1);
+    assert_eq!(
+        query_records::<FillReport>(&mut catalog, record_type, None),
+        reports
+    );
+}
+
+#[rstest]
+fn consolidation_merges_records_with_different_older_columns() {
+    let source = TempDir::new().unwrap();
+
+    let first = PositionStatusReport::new(
+        AccountId::from("SIM-001"),
+        InstrumentId::from("AUD/USD.SIM"),
+        PositionSide::Long,
+        Quantity::from("100"),
+        UnixNanos::from(1),
+        UnixNanos::from(2),
+        None,
+        None,
+        Some(Decimal::new(12_345, 4)),
+    );
+
+    let second = PositionStatusReport {
+        report_id: UUID4::new(),
+        avg_px_open_reconciliation: AvgPxReconciliation::OpeningOnly,
+        avg_px_open_precision: Some(4),
+        ts_init: UnixNanos::from(4),
+        ..first
+    };
+
+    let mut catalog = ParquetDataCatalog::builder()
+        .uri(source.path())
+        .build()
+        .unwrap();
+    let record_type = NautilusRecordType::PositionStatusReport;
+    write_record(
+        &mut catalog,
+        record_type,
+        &first,
+        &[
+            "avg_px_open_reconciliation",
+            "avg_px_open_precision",
+            "liquidation_price",
+        ],
+    );
+    write_record(&mut catalog, record_type, &second, &["liquidation_price"]);
+
+    catalog
+        .consolidate_catalog(None, None, Some(false), None)
+        .unwrap();
+
+    let files = catalog
+        .list_parquet_files("data/position_status_report")
+        .unwrap();
+
+    assert_eq!(files.len(), 1);
+    assert_eq!(
+        query_records::<PositionStatusReport>(&mut catalog, record_type, None),
+        vec![first, second]
+    );
+}
+
+#[rstest]
+fn consolidation_extends_older_batches_that_mix_instruments() {
+    let source = TempDir::new().unwrap();
+
+    let older = [
+        fill_report(),
+        FillReport {
+            instrument_id: InstrumentId::from("EUR/USD.SIM"),
+            ts_init: UnixNanos::from(3),
+            ..fill_report()
+        },
+    ];
+
+    let current = settlement_fill_report();
+    let mut catalog = ParquetDataCatalog::builder()
+        .uri(source.path())
+        .build()
+        .unwrap();
+    let record_type = NautilusRecordType::FillReport;
+    write_records(
+        &mut catalog,
+        record_type,
+        &older,
+        &["avg_px", "is_settlement"],
+    );
+    write_record(&mut catalog, record_type, &current, &[]);
+
+    catalog
+        .consolidate_catalog(None, None, Some(false), None)
+        .unwrap();
+
+    let files = catalog.list_parquet_files("data/fill_report").unwrap();
+
+    assert_eq!(files.len(), 1);
+    assert_eq!(
+        query_records::<FillReport>(&mut catalog, record_type, None),
+        [older.as_slice(), &[current]].concat()
+    );
+}
+
+#[rstest]
+fn consolidation_keeps_older_columns_that_every_file_shares() {
+    let source = TempDir::new().unwrap();
+    let first = fill_report();
+
+    let second = FillReport {
+        ts_init: UnixNanos::from(4),
+        ..first
+    };
+
+    let mut catalog = ParquetDataCatalog::builder()
+        .uri(source.path())
+        .build()
+        .unwrap();
+    let record_type = NautilusRecordType::FillReport;
+    let omitted = ["avg_px", "is_settlement"];
+    write_record(&mut catalog, record_type, &first, &omitted);
+    write_record(&mut catalog, record_type, &second, &omitted);
+
+    catalog
+        .consolidate_catalog(None, None, Some(false), None)
+        .unwrap();
+
+    let files = catalog_files(source.path());
+    let file = fs::File::open(source.path().join(&files[0].0)).unwrap();
+    let schema = ParquetRecordBatchReaderBuilder::try_new(file)
+        .unwrap()
+        .schema()
+        .clone();
+
+    assert_eq!(files.len(), 1);
+    assert_eq!(schema.fields().last().unwrap().name(), "venue_position_id");
+    assert_eq!(
+        query_records::<FillReport>(&mut catalog, record_type, None),
+        vec![first, second]
+    );
+}
+
+#[rstest]
+#[case::required_column(&["venue_position_id", "avg_px", "is_settlement"], &[])]
+#[case::gap(&["avg_px"], &[])]
+#[case::gap_after_older(&["avg_px", "is_settlement"], &["avg_px"])]
+fn consolidation_rejects_records_with_unreadable_columns(
+    #[case] first_omitted: &[&str],
+    #[case] second_omitted: &[&str],
+) {
+    let source = TempDir::new().unwrap();
+    let first = fill_report();
+
+    let second = FillReport {
+        ts_init: UnixNanos::from(4),
+        ..first
+    };
+
+    let mut catalog = ParquetDataCatalog::builder()
+        .uri(source.path())
+        .build()
+        .unwrap();
+    let record_type = NautilusRecordType::FillReport;
+    write_record(&mut catalog, record_type, &first, first_omitted);
+    write_record(&mut catalog, record_type, &second, second_omitted);
+    let before = catalog_files(source.path());
+
+    let error = catalog
+        .consolidate_catalog(None, None, Some(false), None)
+        .unwrap_err();
+
+    assert!(
+        error.to_string().ends_with("field schemas differ"),
+        "{error}"
+    );
+    assert_eq!(catalog_files(source.path()), before);
+}
+
+#[rstest]
+fn consolidation_rejects_older_rows_that_do_not_decode() {
+    let source = TempDir::new().unwrap();
+    let older = fill_report();
+    let batch = FillReport::encode_batch(&older.metadata(), &[older]).unwrap();
+    let mut columns = batch.columns().to_vec();
+    columns[batch.schema().index_of("commission").unwrap()] =
+        Arc::new(StringArray::from(vec!["1.25 ZZZ"]));
+    let batch = RecordBatch::try_new(batch.schema(), columns).unwrap();
+
+    let mut catalog = ParquetDataCatalog::builder()
+        .uri(source.path())
+        .build()
+        .unwrap();
+    let record_type = NautilusRecordType::FillReport;
+    write_batch(
+        &mut catalog,
+        record_type,
+        &batch,
+        &["avg_px", "is_settlement"],
+    );
+    write_record(&mut catalog, record_type, &settlement_fill_report(), &[]);
+    let before = catalog_files(source.path());
+
+    let error = catalog
+        .consolidate_catalog(None, None, Some(false), None)
+        .unwrap_err();
+
+    assert_eq!(
+        error.to_string(),
+        "failed to re-encode Parquet consolidation batch"
+    );
+    assert!(
+        error
+            .root_cause()
+            .to_string()
+            .contains("Unknown currency: ZZZ"),
+        "{error:#}"
+    );
+    assert_eq!(catalog_files(source.path()), before);
+}
+
 // Writes one report without the `omitted` columns and a later one with every column
 fn write_fill_reports(root: &Path, omitted: &[&str]) -> Vec<FillReport> {
     let older = fill_report();
-
-    let later = FillReport {
-        trade_id: TradeId::from("T-2"),
-        avg_px: Some(Decimal::new(80_125, 5)),
-        is_settlement: true,
-        report_id: UUID4::new(),
-        ts_event: UnixNanos::from(3),
-        ts_init: UnixNanos::from(4),
-        ..older
-    };
-
+    let later = settlement_fill_report();
     let mut catalog = ParquetDataCatalog::builder().uri(root).build().unwrap();
     let record_type = NautilusRecordType::FillReport;
     write_record(&mut catalog, record_type, &older, omitted);
@@ -973,13 +1336,62 @@ fn fill_report() -> FillReport {
     )
 }
 
+fn settlement_fill_report() -> FillReport {
+    FillReport {
+        trade_id: TradeId::from("T-2"),
+        avg_px: Some(Decimal::new(80_125, 5)),
+        is_settlement: true,
+        report_id: UUID4::new(),
+        ts_event: UnixNanos::from(3),
+        ts_init: UnixNanos::from(4),
+        ..fill_report()
+    }
+}
+
+// Writes `record` to a separate catalog, then writes the batch that a query returns to `catalog`
+fn write_queried_record<T: EncodeToRecordBatch>(
+    catalog: &mut ParquetDataCatalog,
+    record_type: NautilusRecordType,
+    record: &T,
+) {
+    let directory = TempDir::new().unwrap();
+    let mut source = ParquetDataCatalog::builder()
+        .uri(directory.path())
+        .build()
+        .unwrap();
+    write_record(&mut source, record_type, record, &[]);
+
+    let batches = source
+        .query_record_batches(&record_type.into(), None, None, None, None, true)
+        .unwrap();
+    write_batch(catalog, record_type, &batches[0], &[]);
+}
+
 fn write_record<T: EncodeToRecordBatch>(
     catalog: &mut ParquetDataCatalog,
     record_type: NautilusRecordType,
     record: &T,
     omitted: &[&str],
 ) {
-    let batch = T::encode_batch(&record.metadata(), std::slice::from_ref(record)).unwrap();
+    write_records(catalog, record_type, std::slice::from_ref(record), omitted);
+}
+
+fn write_records<T: EncodeToRecordBatch>(
+    catalog: &mut ParquetDataCatalog,
+    record_type: NautilusRecordType,
+    records: &[T],
+    omitted: &[&str],
+) {
+    let batch = T::encode_batch(&T::chunk_metadata(records), records).unwrap();
+    write_batch(catalog, record_type, &batch, omitted);
+}
+
+fn write_batch(
+    catalog: &mut ParquetDataCatalog,
+    record_type: NautilusRecordType,
+    batch: &RecordBatch,
+    omitted: &[&str],
+) {
     let columns: Vec<_> = (0..batch.num_columns())
         .filter(|&index| !omitted.contains(&batch.schema().field(index).name().as_str()))
         .collect();

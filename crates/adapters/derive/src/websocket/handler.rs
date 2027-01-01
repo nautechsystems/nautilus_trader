@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -48,10 +48,7 @@ use tokio_util::sync::CancellationToken;
 use super::{
     client::{SUBSCRIPTION_ACCEPTED_STATUSES, UNAUTHENTICATED_CONNECTION_EPOCH},
     error::{DeriveWsError, RequestFailure, RequestResult, Result},
-    messages::{
-        DeriveWsChannel, ParsedFrame, WsSubscribeParams, WsSubscribeResult, WsSubscriptionPayload,
-        methods,
-    },
+    messages::{DeriveWsChannel, ParsedFrame, WsSubscribeResult, WsSubscriptionPayload, methods},
 };
 use crate::{
     book::sync::{BookSyncTracker, BookWrite},
@@ -228,8 +225,7 @@ impl Drop for PendingResponse<'_> {
 /// Events emitted by the handler for the outer client and downstream consumers.
 #[derive(Clone, Debug)]
 pub enum DeriveWsMessage {
-    /// `public/login` succeeded. Consumed by the client's spawn loop to drive
-    /// resubscription; not forwarded to data/execution layers.
+    /// Reserved variant for session authentication notifications.
     Authenticated,
     /// Underlying transport reconnected; outer client triggers re-login and
     /// resubscribes the tracked channels.
@@ -301,8 +297,23 @@ pub(super) struct FeedHandler {
     authenticated_epoch: Arc<AtomicU64>,
 }
 
+struct HandlerRequest {
+    method: &'static str,
+    params: SecretString,
+    connection_epoch: Option<u64>,
+    cancellation: Option<CancellationToken>,
+    registration: RequestRegistration,
+    response_tx: tokio::sync::oneshot::Sender<Response>,
+}
+
+enum NextStep {
+    Continue,
+    Emit(u64, DeriveWsMessage),
+    Stop,
+}
+
 impl FeedHandler {
-    pub(super) fn new_with_send_task(
+    pub(super) fn new(
         signal: Arc<AtomicBool>,
         cmd_rx: tokio::sync::mpsc::UnboundedReceiver<HandlerCommand>,
         raw_rx: tokio::sync::mpsc::UnboundedReceiver<(u64, Message)>,
@@ -345,236 +356,252 @@ impl FeedHandler {
         let mut command_ready = true;
 
         loop {
-            tokio::select! {
+            let step = tokio::select! {
                 biased;
                 Some(failure) = self.send_failure_rx.recv() => {
                     self.handle_send_failure(&failure);
+                    NextStep::Continue
                 }
                 cmd = self.cmd_rx.recv(), if !self.cmd_closed && command_ready => {
                     command_ready = false;
-
-                    match cmd {
-                        None => {
-                            self.cmd_closed = true;
-
-                            if self.raw_closed {
-                                self.shutdown_send_path(
-                                    "WebSocket handler stopped before response was received",
-                                )
-                                .await;
-                                return None;
-                            }
-                        }
-                        Some(HandlerCommand::SetClient(client)) => {
-                            log::debug!("Setting WebSocket client in Derive handler");
-                            let client = Arc::new(client);
-                            self.stop_send_worker().await;
-                            self.start_send_worker(Arc::clone(&client));
-                            self.session_requests = None;
-                            self.client = Some(client);
-                        }
-                        Some(HandlerCommand::Request {
-                            method,
-                            params,
-                            connection_epoch,
-                            cancellation,
-                            registration,
-                            response_tx,
-                        }) => {
-                            self.dispatch_request(method, params, connection_epoch, cancellation, &registration, response_tx);
-                        }
-                        Some(HandlerCommand::RetireRequest(id)) => {
-                            if self.pending.get(&id).is_some_and(|pending| pending.response_tx.is_closed()) {
-                                self.pending.remove(&id);
-                            }
-                        }
-                        Some(HandlerCommand::Disconnect) => {
-                            log::debug!("Derive handler received disconnect command");
-                            self.shutdown_send_path(
-                                "WebSocket disconnected before response was received",
-                            )
-                            .await;
-
-                            if let Some(ref client) = self.client {
-                                client.disconnect().await;
-                            }
-                            self.signal.store(true, Ordering::SeqCst);
-                            return None;
-                        }
-                    }
+                    self.handle_command(cmd).await
                 }
-
                 raw = self.raw_rx.recv(), if !self.raw_closed => {
                     command_ready = true;
-
-                    match raw {
-                        None => {
-                            self.raw_closed = true;
-
-                            if self.cmd_closed {
-                                self.shutdown_send_path(
-                                    "WebSocket handler stopped before response was received",
-                                )
-                                .await;
-                                return None;
-                            }
-                        }
-                        Some((epoch, Message::Text(text))) => {
-                            if text.as_str() == RECONNECTED {
-                                log::info!("Derive WebSocket reconnected sentinel received");
-                                self.auth_tracker.invalidate();
-                                self.authenticated_epoch.store(
-                                    UNAUTHENTICATED_CONNECTION_EPOCH,
-                                    Ordering::Release,
-                                );
-                                self.restart_send_worker(
-                                    "WebSocket reconnected before response was received",
-                                )
-                                .await;
-                                if let Some((tracker, timeout)) = &self.book_sync {
-                                    tracker.reset_on_reconnect(*timeout);
-                                }
-                                return Some((epoch, DeriveWsMessage::Reconnected));
-                            }
-
-                            match ParsedFrame::parse(&text) {
-                                Ok(ParsedFrame::Response { id, result, error }) => {
-                                    self.handle_response(id, result, error);
-                                }
-                                Ok(ParsedFrame::Subscription(payload)) => {
-                                    if let Some((tracker, _)) = &self.book_sync
-                                        && payload.channel.as_str().starts_with("orderbook.") {
-                                        let Some(write) = tracker.write(payload.channel.as_str()) else {
-                                            continue;
-                                        };
-
-                                        if write.generation.is_cancelled() || write.gate.lock().is_closed() {
-                                            continue;
-                                        }
-                                        return Some((epoch, DeriveWsMessage::BookSubscription {
-                                            payload,
-                                            generation: write.generation,
-                                        }));
-                                    }
-                                    return Some((epoch, DeriveWsMessage::Subscription(payload)));
-                                }
-                                Ok(ParsedFrame::UncorrelatedError(error)) => {
-                                    self.handle_uncorrelated_error(epoch, error);
-                                }
-                                Ok(ParsedFrame::Unknown(_)) => {
-                                    log::debug!("Derive WebSocket unknown frame, bytes={}", text.len());
-                                }
-                                Err(e) => {
-                                    log::error!(
-                                        "Derive WebSocket frame parse error: {:?}, line={}, column={}, bytes={}",
-                                        e.classify(),
-                                        e.line(),
-                                        e.column(),
-                                        text.len(),
-                                    );
-                                }
-                            }
-                        }
-                        Some((_, Message::Ping(data))) => {
-                            if let Some(ref client) = self.client
-                                && let Err(e) = client.send_pong(data.to_vec()).await {
-                                log::error!("Derive WebSocket send_pong failed: {e}");
-                            }
-                        }
-                        Some((_, Message::Close(_))) => {
-                            log::debug!("Derive WebSocket close frame received");
-                            self.shutdown_send_path(
-                                "WebSocket closed before response was received",
-                            )
-                            .await;
-                            return None;
-                        }
-                        Some(_) => {}
-                    }
+                    self.handle_raw_message(raw).await
                 }
-
-                () = task::yield_now(), if !command_ready => command_ready = true,
-
+                () = task::yield_now(), if !command_ready => {
+                    command_ready = true;
+                    NextStep::Continue
+                }
                 else => {
                     log::debug!("Derive handler shutting down: channels closed");
-                    self.shutdown_send_path(
-                        "WebSocket handler stopped before response was received",
-                    )
-                    .await;
-                    return None;
+                    self.shutdown_stopped().await;
+                    NextStep::Stop
                 }
+            };
+
+            match step {
+                NextStep::Continue => {}
+                NextStep::Emit(epoch, msg) => return Some((epoch, msg)),
+                NextStep::Stop => return None,
             }
         }
     }
 
-    fn dispatch_request(
-        &mut self,
-        method: &'static str,
-        params: SecretString,
-        connection_epoch: Option<u64>,
-        cancellation: Option<CancellationToken>,
-        registration: &RequestRegistration,
-        response_tx: tokio::sync::oneshot::Sender<Response>,
-    ) {
-        if response_tx.is_closed() {
+    async fn shutdown_stopped(&mut self) {
+        self.shutdown_send_path("WebSocket handler stopped before response was received")
+            .await;
+    }
+
+    async fn handle_command(&mut self, cmd: Option<HandlerCommand>) -> NextStep {
+        match cmd {
+            None => {
+                self.cmd_closed = true;
+
+                if self.raw_closed {
+                    self.shutdown_stopped().await;
+                    return NextStep::Stop;
+                }
+            }
+            Some(HandlerCommand::SetClient(client)) => {
+                log::debug!("Setting WebSocket client in Derive handler");
+                let client = Arc::new(client);
+                self.stop_send_worker().await;
+                self.start_send_worker(Arc::clone(&client));
+                self.session_requests = None;
+                self.client = Some(client);
+            }
+            Some(HandlerCommand::Request {
+                method,
+                params,
+                connection_epoch,
+                cancellation,
+                registration,
+                response_tx,
+            }) => {
+                self.dispatch_request(HandlerRequest {
+                    method,
+                    params,
+                    connection_epoch,
+                    cancellation,
+                    registration,
+                    response_tx,
+                });
+            }
+            Some(HandlerCommand::RetireRequest(id)) => {
+                if self
+                    .pending
+                    .get(&id)
+                    .is_some_and(|pending| pending.response_tx.is_closed())
+                {
+                    self.pending.remove(&id);
+                }
+            }
+            Some(HandlerCommand::Disconnect) => {
+                log::debug!("Derive handler received disconnect command");
+                self.shutdown_send_path("WebSocket disconnected before response was received")
+                    .await;
+
+                if let Some(ref client) = self.client {
+                    client.disconnect().await;
+                }
+
+                self.signal.store(true, Ordering::SeqCst);
+                return NextStep::Stop;
+            }
+        }
+
+        NextStep::Continue
+    }
+
+    async fn handle_raw_message(&mut self, raw: Option<(u64, Message)>) -> NextStep {
+        match raw {
+            None => {
+                self.raw_closed = true;
+
+                if self.cmd_closed {
+                    self.shutdown_stopped().await;
+                    return NextStep::Stop;
+                }
+            }
+            Some((epoch, Message::Text(text))) => {
+                return self.handle_text_frame(epoch, &text).await;
+            }
+            Some((_, Message::Ping(data))) => {
+                if let Some(ref client) = self.client
+                    && let Err(e) = client.send_pong(data.to_vec()).await
+                {
+                    log::error!("Derive WebSocket send_pong failed: {e}");
+                }
+            }
+            Some((_, Message::Close(_))) => {
+                log::debug!("Derive WebSocket close frame received");
+                self.shutdown_send_path("WebSocket closed before response was received")
+                    .await;
+                return NextStep::Stop;
+            }
+            Some(_) => {}
+        }
+
+        NextStep::Continue
+    }
+
+    async fn handle_text_frame(&mut self, epoch: u64, text: &str) -> NextStep {
+        if text == RECONNECTED {
+            log::info!("Derive WebSocket reconnected sentinel received");
+            self.auth_tracker.invalidate();
+            self.authenticated_epoch
+                .store(UNAUTHENTICATED_CONNECTION_EPOCH, Ordering::Release);
+            self.restart_send_worker("WebSocket reconnected before response was received")
+                .await;
+
+            if let Some((tracker, timeout)) = &self.book_sync {
+                tracker.reset_on_reconnect(*timeout);
+            }
+
+            return NextStep::Emit(epoch, DeriveWsMessage::Reconnected);
+        }
+
+        match ParsedFrame::parse(text) {
+            Ok(ParsedFrame::Response { id, result, error }) => {
+                self.handle_response(id, result, error);
+            }
+            Ok(ParsedFrame::Subscription(payload)) => {
+                if let Some((tracker, _)) = &self.book_sync
+                    && payload.channel.as_str().starts_with("orderbook.")
+                {
+                    let Some(write) = tracker.write(payload.channel.as_str()) else {
+                        return NextStep::Continue;
+                    };
+
+                    if write.generation.is_cancelled() || write.gate.lock().is_closed() {
+                        return NextStep::Continue;
+                    }
+
+                    return NextStep::Emit(
+                        epoch,
+                        DeriveWsMessage::BookSubscription {
+                            payload,
+                            generation: write.generation,
+                        },
+                    );
+                }
+
+                return NextStep::Emit(epoch, DeriveWsMessage::Subscription(payload));
+            }
+            Ok(ParsedFrame::UncorrelatedError(error)) => {
+                self.handle_uncorrelated_error(epoch, error);
+            }
+            Ok(ParsedFrame::Unknown(_)) => {
+                log::debug!("Derive WebSocket unknown frame, bytes={}", text.len());
+            }
+            Err(e) => {
+                log::error!(
+                    "Derive WebSocket frame parse error: {:?}, line={}, column={}, bytes={}",
+                    e.classify(),
+                    e.line(),
+                    e.column(),
+                    text.len(),
+                );
+            }
+        }
+
+        NextStep::Continue
+    }
+
+    fn dispatch_request(&mut self, request: HandlerRequest) {
+        if request.response_tx.is_closed() {
             return;
         }
 
-        if cancellation
+        if request
+            .cancellation
             .as_ref()
             .is_some_and(CancellationToken::is_cancelled)
         {
-            let _ = response_tx.send(Err(DeriveWsError::NotConnected));
+            let _ = request.response_tx.send(Err(DeriveWsError::NotConnected));
             return;
         }
 
         let Some(client) = self.client.as_ref() else {
-            let _ = response_tx.send(Err(DeriveWsError::NotConnected));
+            let _ = request.response_tx.send(Err(DeriveWsError::NotConnected));
             return;
         };
 
         let current_epoch = client.connection_epoch();
 
-        let connection_epoch = if method.starts_with("private/") {
-            let authenticated_epoch = self.authenticated_epoch.load(Ordering::Acquire);
-            if !client.connection_mode().is_active() || authenticated_epoch != current_epoch {
-                let _ = response_tx.send(Err(DeriveWsError::Authentication {
-                    operation: method.to_string(),
-                    reason: "WebSocket session is not authenticated".to_string(),
-                }));
+        if request.method.starts_with("private/")
+            && (!client.connection_mode().is_active()
+                || self.authenticated_epoch.load(Ordering::Acquire) != current_epoch)
+        {
+            let _ = request.response_tx.send(Err(DeriveWsError::Authentication {
+                operation: request.method.to_string(),
+                reason: "WebSocket session is not authenticated".to_string(),
+            }));
 
-                return;
-            }
-
-            connection_epoch.unwrap_or(authenticated_epoch)
-        } else {
-            connection_epoch.unwrap_or(current_epoch)
-        };
-
-        if !client.connection_mode().is_active() || connection_epoch != current_epoch {
-            let _ = response_tx.send(Err(DeriveWsError::NotConnected));
             return;
         }
 
-        self.enqueue_request(
+        let connection_epoch = request.connection_epoch.unwrap_or(current_epoch);
+        if !client.connection_mode().is_active() || connection_epoch != current_epoch {
+            let _ = request.response_tx.send(Err(DeriveWsError::NotConnected));
+            return;
+        }
+
+        self.enqueue_request(request, connection_epoch);
+    }
+
+    fn enqueue_request(&mut self, request: HandlerRequest, connection_epoch: u64) {
+        let HandlerRequest {
             method,
-            params,
-            connection_epoch,
+            params: params_json,
             cancellation,
             registration,
             response_tx,
-        );
-    }
+            ..
+        } = request;
 
-    fn enqueue_request(
-        &mut self,
-        method: &'static str,
-        params_json: SecretString,
-        connection_epoch: u64,
-        cancellation: Option<CancellationToken>,
-        registration: &RequestRegistration,
-        response_tx: tokio::sync::oneshot::Sender<Response>,
-    ) {
         let Some(send_tx) = self.send_tx.clone() else {
             let _ = response_tx.send(Err(DeriveWsError::NotConnected));
             return;
@@ -594,42 +621,12 @@ impl FeedHandler {
 
         drop(params_json);
 
-        let book_writes = self
-            .book_sync
-            .as_ref()
-            .map_or_else(Vec::new, |(tracker, _)| {
-                params
-                    .get("channels")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .filter_map(|channel| {
-                        tracker
-                            .write(channel)
-                            .map(|write| (channel.to_owned(), write))
-                    })
-                    .collect::<Vec<_>>()
-            });
+        let (book_writes, book_generations) =
+            self.book_writes_for_request(method, &params, cancellation.is_some());
 
-        let book_generations = if cancellation.is_some() {
-            book_writes
-                .iter()
-                .map(|(_, write)| write.generation.clone())
-                .collect()
-        } else {
-            Vec::new()
-        };
-
-        let book_writes = if method == "subscribe" {
-            book_writes
-        } else {
-            Vec::new()
-        };
-
-        let mut request = JsonRpcRequest::new(id, method, params);
-        let serialized = serde_json::to_string(&request);
-        zeroize_json_value(&mut request.params);
+        let mut rpc_request = JsonRpcRequest::new(id, method, params);
+        let serialized = serde_json::to_string(&rpc_request);
+        zeroize_json_value(&mut rpc_request.params);
 
         let payload = match serialized {
             Ok(payload) => SecretString::from(payload),
@@ -673,17 +670,54 @@ impl FeedHandler {
                 payload,
                 cancellation,
                 book_generations,
-                registration: registration.clone(),
+                registration,
             })
             .is_err()
-            && self
-                .pending
-                .get(&id)
-                .is_some_and(|pending| pending.token == token)
             && let Some(pending) = self.pending.remove(&id)
         {
             let _ = pending.response_tx.send(Err(DeriveWsError::NotConnected));
         }
+    }
+
+    fn book_writes_for_request(
+        &self,
+        method: &'static str,
+        params: &Value,
+        track_generations: bool,
+    ) -> (Vec<(String, BookWrite)>, Vec<CancellationToken>) {
+        let is_subscribe = method == methods::PUBLIC_SUBSCRIBE;
+        if !is_subscribe && !track_generations {
+            return (Vec::new(), Vec::new());
+        }
+
+        let Some((tracker, _)) = &self.book_sync else {
+            return (Vec::new(), Vec::new());
+        };
+
+        let writes: Vec<_> = params
+            .get("channels")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter_map(|channel| {
+                tracker
+                    .write(channel)
+                    .map(|write| (channel.to_owned(), write))
+            })
+            .collect();
+
+        let generations = if track_generations {
+            writes
+                .iter()
+                .map(|(_, write)| write.generation.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let writes = if is_subscribe { writes } else { Vec::new() };
+        (writes, generations)
     }
 
     fn start_send_worker(&mut self, client: Arc<WebSocketClient>) {
@@ -928,14 +962,6 @@ fn complete_book_subscription(
     });
 }
 
-/// Builds `subscribe` params from a single channel topic.
-#[must_use]
-pub(super) fn subscribe_params(channel: DeriveWsChannel) -> WsSubscribeParams {
-    WsSubscribeParams {
-        channels: vec![channel],
-    }
-}
-
 fn send_error_to_derive(error: &SendError) -> DeriveWsError {
     match error {
         SendError::InvalidInput(_)
@@ -952,31 +978,6 @@ fn send_error_to_derive(error: &SendError) -> DeriveWsError {
     }
 }
 
-/// Convenience wrapper that produces the `subscribe` params for the
-/// `ticker_slim.{instrument_name}.{interval}` channel.
-#[must_use]
-pub(super) fn ticker_subscribe_params(instrument_name: &str, interval: &str) -> WsSubscribeParams {
-    subscribe_params(DeriveWsChannel::ticker_slim(instrument_name, interval))
-}
-
-/// Convenience wrapper that produces the `subscribe` params for the
-/// `orderbook.{instrument_name}.{group}.{depth}` channel.
-#[must_use]
-pub(super) fn orderbook_subscribe_params(
-    instrument_name: &str,
-    group: &str,
-    depth: &str,
-) -> WsSubscribeParams {
-    subscribe_params(DeriveWsChannel::orderbook(instrument_name, group, depth))
-}
-
-/// Convenience wrapper that produces the `subscribe` params for the
-/// `trades.{instrument_type}.{currency}` channel.
-#[must_use]
-pub(super) fn trades_subscribe_params(instrument_type: &str, currency: &str) -> WsSubscribeParams {
-    subscribe_params(DeriveWsChannel::trades(instrument_type, currency))
-}
-
 #[cfg(test)]
 mod tests {
     use futures_util::{SinkExt, StreamExt};
@@ -987,8 +988,24 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
     use tokio_tungstenite::WebSocketStream;
 
-    use super::*;
+    use super::{super::messages::WsSubscribeParams, *};
     use crate::common::retry::is_write_outcome_ambiguous_ws;
+
+    fn test_request(
+        method: &'static str,
+        params: SecretString,
+        connection_epoch: Option<u64>,
+        response_tx: tokio::sync::oneshot::Sender<Response>,
+    ) -> HandlerRequest {
+        HandlerRequest {
+            method,
+            params,
+            connection_epoch,
+            cancellation: None,
+            registration: RequestRegistration::default(),
+            response_tx,
+        }
+    }
 
     const WAIT: Duration = Duration::from_secs(3);
     const BOOK_CHANNEL: &str = "orderbook.ETH-USDC.1.10";
@@ -1536,7 +1553,7 @@ mod tests {
         auth_tracker: AuthTracker,
         authenticated_epoch: Arc<AtomicU64>,
     ) -> FeedHandler {
-        FeedHandler::new_with_send_task(
+        FeedHandler::new(
             signal,
             cmd_rx,
             raw_rx,
@@ -1545,42 +1562,6 @@ mod tests {
             authenticated_epoch,
             Arc::new(SharedTaskSlot::new()),
         )
-    }
-
-    #[rstest]
-    fn test_subscribe_params_carries_single_channel() {
-        let params = subscribe_params(DeriveWsChannel::ticker_slim("ETH-PERP", "1000"));
-        assert_eq!(
-            params.channels,
-            vec![DeriveWsChannel::ticker_slim("ETH-PERP", "1000")],
-        );
-    }
-
-    #[rstest]
-    fn test_ticker_subscribe_params_formats_topic() {
-        let params = ticker_subscribe_params("ETH-PERP", "1000");
-        assert_eq!(
-            params.channels,
-            vec![DeriveWsChannel::ticker_slim("ETH-PERP", "1000")],
-        );
-    }
-
-    #[rstest]
-    fn test_orderbook_subscribe_params_formats_topic() {
-        let params = orderbook_subscribe_params("ETH-PERP", "1", "10");
-        assert_eq!(
-            params.channels,
-            vec![DeriveWsChannel::orderbook("ETH-PERP", "1", "10")],
-        );
-    }
-
-    #[rstest]
-    fn test_trades_subscribe_params_formats_topic() {
-        let params = trades_subscribe_params("perp", "ETH");
-        assert_eq!(
-            params.channels,
-            vec![DeriveWsChannel::trades("perp", "ETH")],
-        );
     }
 
     #[rstest]
@@ -1604,14 +1585,7 @@ mod tests {
         let (response_tx, response_rx) = tokio::sync::oneshot::channel();
         let params =
             secret_json(serde_json::to_value(WsSubscribeParams { channels: vec![] }).unwrap());
-        handler.dispatch_request(
-            "public/login",
-            params,
-            None,
-            None,
-            &RequestRegistration::default(),
-            response_tx,
-        );
+        handler.dispatch_request(test_request("public/login", params, None, response_tx));
 
         let outcome = response_rx.await.expect("oneshot resolved");
         match outcome {
@@ -1687,11 +1661,14 @@ mod tests {
         authenticated_epoch.store(current, Ordering::Release);
 
         let (epoch, response_tx) = queued;
-        handler.dispatch_request(
+        handler.dispatch_request(test_request(
             "private/cancel",
-            secret_json(json!({"subaccount_id": 42, "order_id": "old-session", "instrument_name": "ETH-PERP"})),
-            Some(epoch), None, &RequestRegistration::default(), response_tx,
-        );
+            secret_json(
+                json!({"subaccount_id": 42, "order_id": "old-session", "instrument_name": "ETH-PERP"}),
+            ),
+            Some(epoch),
+            response_tx,
+        ));
         assert!(matches!(
             send_rx.try_recv(),
             Err(tokio::sync::mpsc::error::TryRecvError::Empty)
@@ -1729,20 +1706,17 @@ mod tests {
         let (first_tx, _first_rx) = tokio::sync::oneshot::channel();
         let (second_tx, _second_rx) = tokio::sync::oneshot::channel();
         handler.enqueue_request(
-            "first",
-            secret_json(json!({"sequence": 1})),
+            test_request("first", secret_json(json!({"sequence": 1})), None, first_tx),
             0,
-            None,
-            &RequestRegistration::default(),
-            first_tx,
         );
         handler.enqueue_request(
-            "second",
-            secret_json(json!({"sequence": 2})),
+            test_request(
+                "second",
+                secret_json(json!({"sequence": 2})),
+                None,
+                second_tx,
+            ),
             0,
-            None,
-            &RequestRegistration::default(),
-            second_tx,
         );
 
         let first = send_rx.recv().await.expect("first queued send");
@@ -1756,6 +1730,95 @@ mod tests {
         assert_eq!(second_payload["method"], "second");
         assert_eq!(handler.pending.get(&first.id).unwrap().token, first.token);
         assert_eq!(handler.pending.get(&second.id).unwrap().token, second.token);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_gated_unsubscribe_tracks_book_generations_without_book_writes() {
+        let signal = Arc::new(AtomicBool::new(false));
+        let (_cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel();
+        let next_id = Arc::new(AtomicU64::new(1));
+        let auth_tracker = AuthTracker::new();
+        let tracker = BookSyncTracker::default();
+        tracker.record_subscription(BOOK_CHANNEL, InstrumentId::from("ETH-USDC.DERIVE"));
+        let mut handler = feed_handler(
+            signal,
+            cmd_rx,
+            raw_rx,
+            next_id,
+            auth_tracker,
+            unauthenticated_epoch(),
+        )
+        .with_book_sync(Some((tracker.clone(), WAIT)));
+        let (send_tx, mut send_rx) = tokio::sync::mpsc::unbounded_channel();
+        handler.send_tx = Some(send_tx);
+
+        let cancel = CancellationToken::new();
+        let (response_tx, _response_rx) = tokio::sync::oneshot::channel();
+        handler.enqueue_request(
+            HandlerRequest {
+                method: methods::PUBLIC_UNSUBSCRIBE,
+                params: secret_json(json!({"channels": [BOOK_CHANNEL]})),
+                connection_epoch: None,
+                cancellation: Some(cancel),
+                registration: RequestRegistration::default(),
+                response_tx,
+            },
+            0,
+        );
+
+        let command = send_rx.recv().await.expect("queued unsubscribe command");
+        assert_eq!(command.book_generations.len(), 1);
+        assert!(
+            handler
+                .pending
+                .get(&command.id)
+                .unwrap()
+                .book_writes
+                .is_empty()
+        );
+
+        tracker.remove(BOOK_CHANNEL);
+        assert!(command.book_generations[0].is_cancelled());
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_enqueue_request_cleans_up_pending_when_send_channel_closed() {
+        let signal = Arc::new(AtomicBool::new(false));
+        let (_cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel();
+        let next_id = Arc::new(AtomicU64::new(1));
+        let auth_tracker = AuthTracker::new();
+        let mut handler = feed_handler(
+            signal,
+            cmd_rx,
+            raw_rx,
+            next_id,
+            auth_tracker,
+            unauthenticated_epoch(),
+        );
+        let (send_tx, send_rx) = tokio::sync::mpsc::unbounded_channel();
+        drop(send_rx);
+        handler.send_tx = Some(send_tx);
+
+        let (response_tx, response_rx) = tokio::sync::oneshot::channel();
+        handler.enqueue_request(
+            test_request(
+                methods::PUBLIC_SUBSCRIBE,
+                secret_json(json!({})),
+                None,
+                response_tx,
+            ),
+            0,
+        );
+
+        assert!(handler.pending.is_empty());
+        assert!(matches!(
+            response_rx.await.unwrap(),
+            Err(DeriveWsError::NotConnected)
+        ));
     }
 
     #[rstest]
@@ -1779,12 +1842,8 @@ mod tests {
 
         let (old_tx, old_rx) = tokio::sync::oneshot::channel();
         handler.enqueue_request(
-            "first",
-            secret_json(json!({})),
+            test_request("first", secret_json(json!({})), None, old_tx),
             0,
-            None,
-            &RequestRegistration::default(),
-            old_tx,
         );
         let old_send = send_rx.recv().await.expect("old queued send");
         let old_pending = handler.pending.remove(&old_send.id).unwrap();
@@ -1797,12 +1856,8 @@ mod tests {
         next_id.store(old_send.id, Ordering::Relaxed);
         let (new_tx, new_rx) = tokio::sync::oneshot::channel();
         handler.enqueue_request(
-            "second",
-            secret_json(json!({})),
+            test_request("second", secret_json(json!({})), None, new_tx),
             0,
-            None,
-            &RequestRegistration::default(),
-            new_tx,
         );
         let new_send = send_rx.recv().await.expect("new queued send");
         handler.handle_send_failure(&SendFailure {
@@ -1855,20 +1910,12 @@ mod tests {
         let (first_tx, first_rx) = tokio::sync::oneshot::channel();
         let (second_tx, second_rx) = tokio::sync::oneshot::channel();
         handler.enqueue_request(
-            "first",
-            secret_json(json!({})),
+            test_request("first", secret_json(json!({})), None, first_tx),
             0,
-            None,
-            &RequestRegistration::default(),
-            first_tx,
         );
         handler.enqueue_request(
-            "second",
-            secret_json(json!({})),
+            test_request("second", secret_json(json!({})), None, second_tx),
             0,
-            None,
-            &RequestRegistration::default(),
-            second_tx,
         );
         assert!(send_rx.try_recv().unwrap().registration.claim_send());
         handler.shutdown_send_path("disconnect requested").await;
@@ -1933,20 +1980,12 @@ mod tests {
         let (first_tx, first_rx) = tokio::sync::oneshot::channel();
         let (second_tx, second_rx) = tokio::sync::oneshot::channel();
         handler.enqueue_request(
-            "first",
-            secret_json(json!({})),
+            test_request("first", secret_json(json!({})), None, first_tx),
             0,
-            None,
-            &RequestRegistration::default(),
-            first_tx,
         );
         handler.enqueue_request(
-            "second",
-            secret_json(json!({})),
+            test_request("second", secret_json(json!({})), None, second_tx),
             0,
-            None,
-            &RequestRegistration::default(),
-            second_tx,
         );
 
         handler.handle_uncorrelated_error(
@@ -2126,14 +2165,14 @@ mod tests {
 
         assert!(response_tx.is_closed());
         assert!(!registration.register(17));
-        handler.dispatch_request(
+        handler.dispatch_request(HandlerRequest {
             method,
             params,
-            Some(epoch),
-            None,
-            &registration,
+            connection_epoch: Some(epoch),
+            cancellation: None,
+            registration,
             response_tx,
-        );
+        });
 
         let method = methods::PUBLIC_SUBSCRIBE;
         let mut current = PendingResponse::enqueue(
@@ -2584,14 +2623,12 @@ mod tests {
 
         let epoch = client.connection_epoch();
         let (response_tx, subscribe_rx) = tokio::sync::oneshot::channel();
-        handler.dispatch_request(
+        handler.dispatch_request(test_request(
             methods::PUBLIC_SUBSCRIBE,
             secret_json(json!({"channels": ["trades.perp.ETH"]})),
             Some(epoch),
-            None,
-            &RequestRegistration::default(),
             response_tx,
-        );
+        ));
         let subscription = tokio::time::timeout(WAIT, peer.next())
             .await
             .unwrap()

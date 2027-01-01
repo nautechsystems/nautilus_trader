@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -89,6 +89,7 @@ use crate::{
         DATA_STREAMS_ENDPOINT,
         book::{BookStreamOptions, BookStreamUse},
         client::HyperliquidWebSocketClient,
+        handler::all_mids_data_type,
         messages::NautilusWsMessage,
     },
 };
@@ -578,6 +579,33 @@ impl HyperliquidDataClient {
         Ok(Some(user.to_string()))
     }
 
+    fn custom_dex(data_type: &DataType) -> anyhow::Result<Option<String>> {
+        let dex = data_type
+            .metadata()
+            .and_then(|m| m.get("dex"))
+            .map(|v| v.as_str().context("metadata['dex'] must be a string"))
+            .transpose()?;
+
+        if let Some(dex) = dex {
+            anyhow::ensure!(
+                !dex.is_empty(),
+                "metadata['dex'] must not be empty, omit it for the default feed",
+            );
+            anyhow::ensure!(
+                dex == dex.trim(),
+                "metadata['dex'] must not contain surrounding whitespace",
+            );
+        }
+
+        // Updates reach only an equal data type, so any other key or an identifier gets none
+        anyhow::ensure!(
+            *data_type == all_mids_data_type(dex),
+            "HyperliquidAllMids supports only metadata['dex'] and no identifier",
+        );
+
+        Ok(dex.map(ToString::to_string))
+    }
+
     async fn bootstrap_instruments(&self) -> anyhow::Result<Vec<InstrumentAny>> {
         // a pass that fetched before the bootstrap must not apply over its universe
         let _update_guard = self.instrument_update_lock.lock().await;
@@ -1060,15 +1088,7 @@ impl DataClient for HyperliquidDataClient {
 
         if data_type == "HyperliquidAllMids" {
             let ws = self.ws_client.clone();
-            let dex = cmd
-                .data_type
-                .metadata()
-                .as_ref()
-                .and_then(|m| m.get("dex"))
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(ToString::to_string);
+            let dex = Self::custom_dex(&cmd.data_type)?;
 
             log::debug!("Subscribing to all mids (dex: {:?})", dex.as_deref());
 
@@ -1148,15 +1168,7 @@ impl DataClient for HyperliquidDataClient {
 
         if data_type == "HyperliquidAllMids" {
             let ws = self.ws_client.clone();
-            let dex = cmd
-                .data_type
-                .metadata()
-                .as_ref()
-                .and_then(|m| m.get("dex"))
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(ToString::to_string);
+            let dex = Self::custom_dex(&cmd.data_type)?;
 
             log::debug!("Unsubscribing from all mids (dex: {:?})", dex.as_deref());
 

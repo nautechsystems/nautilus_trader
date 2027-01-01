@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -359,8 +359,7 @@ async fn handle_get_order_history(
     state.order_history_calls.lock().await.push(parsed);
 
     let mut pages = state.order_history_pages.lock().await;
-    if !pages.is_empty() {
-        let page = pages.remove(0);
+    if let Some(page) = pages.try_remove(0) {
         return (StatusCode::OK, Json(json!({"id": 1, "result": page}))).into_response();
     }
 
@@ -396,8 +395,7 @@ async fn handle_get_trade_history(
     // `trade_history_pages` lets pagination tests sequence one response per
     // call; when empty, fall back to the single canned response.
     let mut pages = state.trade_history_pages.lock().await;
-    if !pages.is_empty() {
-        let page = pages.remove(0);
+    if let Some(page) = pages.try_remove(0) {
         return (StatusCode::OK, Json(json!({"id": 1, "result": page}))).into_response();
     }
 
@@ -455,6 +453,10 @@ async fn handle_get_instrument(
     let parsed: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     state.get_instrument_calls.lock().await.push(parsed.clone());
     let response = state.get_instrument_response.lock().await.clone();
+    if response.get("error").is_some() {
+        return (StatusCode::OK, Json(response)).into_response();
+    }
+
     let mut result = if response.is_null() {
         sample_instrument_json()
     } else {
@@ -1617,6 +1619,7 @@ fn accepted_order(
             UnixNanos::from(1),
             UnixNanos::from(1),
             false,
+            None,
         )))
         .expect("accept order");
     order
@@ -3444,6 +3447,7 @@ async fn test_reconnect_refreshes_cached_replacement_after_terminal_eviction() {
             UnixNanos::default(),
             None,
             None,
+            None,
         ))
         .unwrap();
     let updated = drain_until(
@@ -3620,6 +3624,7 @@ async fn test_reconnect_rebuild_rejects_unsent_modify() {
             None,
             command_id,
             UnixNanos::default(),
+            None,
             None,
             None,
         ))
@@ -4967,7 +4972,9 @@ async fn test_submit_trigger_session_key_expiry_emits_actionable_rejection(
         .borrow_mut()
         .add_order(order.clone(), None, None, false)
         .unwrap();
-    tc.client.submit_order(submit_cmd(&order)).unwrap();
+    let cmd = submit_cmd(&order);
+    let command_id = cmd.command_id;
+    tc.client.submit_order(cmd).unwrap();
     let _ = drain_until(
         &mut tc.rx,
         |e| matches!(e, ExecutionEvent::Order(OrderEventAny::Submitted(_))),
@@ -4996,7 +5003,7 @@ async fn test_submit_trigger_session_key_expiry_emits_actionable_rejection(
     );
     assert!(!rejected.due_post_only);
     assert!(!rejected.reconciliation);
-    assert_eq!(rejected.causation_id, None);
+    assert_eq!(rejected.causation_id, Some(command_id));
     assert_eq!(ws_state.submitted_trigger_orders.lock().await.len(), 1);
     assert!(ws_state.submitted_orders.lock().await.is_empty());
     tc.client.disconnect().await.unwrap();
@@ -5417,6 +5424,7 @@ async fn test_submit_order_list_denies_every_leg_before_submission(
         UUID4::new(),
         UnixNanos::default(),
         None,
+        None,
     );
 
     tc.client.submit_order_list(cmd).unwrap();
@@ -5538,6 +5546,7 @@ async fn test_submit_order_list_denies_native_linkage_before_submission(
         UUID4::new(),
         UnixNanos::default(),
         None,
+        None,
     );
 
     tc.client.submit_order_list(cmd).unwrap();
@@ -5643,6 +5652,7 @@ async fn test_submit_order_list_delegates_per_order(#[values(false, true)] empty
         UUID4::new(),
         UnixNanos::default(),
         None,
+        None,
     );
 
     tc.client
@@ -5746,6 +5756,7 @@ async fn test_commands_use_current_replacement_binding(#[case] operation: u8) {
             UnixNanos::default(),
             None,
             None,
+            None,
         ))
         .unwrap();
 
@@ -5760,6 +5771,7 @@ async fn test_commands_use_current_replacement_binding(#[case] operation: u8) {
                 Some(old_id),
                 UUID4::new(),
                 UnixNanos::default(),
+                None,
                 None,
                 None,
             ))
@@ -5807,6 +5819,7 @@ async fn test_commands_use_current_replacement_binding(#[case] operation: u8) {
                 UnixNanos::default(),
                 None,
                 None,
+                None,
             ))
             .unwrap();
     } else if operation == 3 {
@@ -5819,6 +5832,7 @@ async fn test_commands_use_current_replacement_binding(#[case] operation: u8) {
                 Some(OrderSide::Buy),
                 UUID4::new(),
                 UnixNanos::default(),
+                None,
                 None,
                 None,
             ))
@@ -5834,6 +5848,7 @@ async fn test_commands_use_current_replacement_binding(#[case] operation: u8) {
                 (operation == 0).then_some(old_id),
                 UUID4::new(),
                 UnixNanos::default(),
+                None,
                 None,
                 None,
             ))
@@ -5968,6 +5983,7 @@ async fn test_cancel_during_submit_targets_confirmed_order(
             UnixNanos::default(),
             None,
             None,
+            None,
         )
     };
 
@@ -6056,6 +6072,7 @@ async fn test_individual_cancel_fences_later_replacement() {
             UnixNanos::default(),
             None,
             None,
+            None,
         ))
         .unwrap();
     let modify_id = UUID4::new();
@@ -6072,6 +6089,7 @@ async fn test_individual_cancel_fences_later_replacement() {
             None,
             modify_id,
             UnixNanos::default(),
+            None,
             None,
             None,
         ))
@@ -6146,6 +6164,7 @@ async fn test_deferred_cancel_expires_without_proven_submit_binding(#[case] prov
                 None,
                 command_id,
                 UnixNanos::default(),
+                None,
                 None,
                 None,
             ))
@@ -6234,6 +6253,7 @@ async fn test_individual_cancel_preserves_pacing_and_venue_rejections(
                 Some(venue_id),
                 UUID4::new(),
                 UnixNanos::default(),
+                None,
                 None,
                 None,
             ))
@@ -6508,6 +6528,7 @@ async fn test_reconnect_recovers_submit_from_rest_fill(
             Some(venue_id),
             None,
             None,
+            None,
         );
 
         assert!(tc.client.generate_order_status_report_task(&cmd).is_none());
@@ -6599,6 +6620,7 @@ async fn probe_linked_parent_order(tc: &mut TestClient, rest: &RestState) {
         UUID4::new(),
         UnixNanos::default(),
         false,
+        None,
         None,
         None,
         None,
@@ -6737,6 +6759,7 @@ async fn replay_parent_fills_across_reads(
         None,
         None,
         None,
+        None,
     );
 
     assert_eq!(
@@ -6817,6 +6840,7 @@ async fn test_single_order_probe_keeps_parent_with_closed_successor_unresolved()
         Some(venue_id),
         None,
         None,
+        None,
     );
 
     let error = tc
@@ -6869,6 +6893,7 @@ async fn test_open_successor_proof_allows_parent_fill_without_order_history() {
         UnixNanos::default(),
         Some(InstrumentId::from("ETH-PERP.DERIVE")),
         Some(venue_id),
+        None,
         None,
         None,
         None,
@@ -7162,6 +7187,7 @@ async fn prove_submit_and_cancel(
             UnixNanos::default(),
             None,
             None,
+            None,
         ))
         .unwrap();
     wait_until(
@@ -7193,6 +7219,7 @@ async fn test_cancel_order_calls_private_cancel() {
         Some(VenueOrderId::from("ord-mock-1")),
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     );
@@ -7252,6 +7279,7 @@ async fn test_cancel_trigger_order_calls_private_cancel_trigger_order() {
         Some(VenueOrderId::from("trig-cancel-1")),
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     );
@@ -7392,6 +7420,7 @@ async fn test_cancel_trigger_uses_native_activation_before_cache_update(
         UnixNanos::default(),
         None,
         None,
+        None,
     );
 
     match route {
@@ -7408,6 +7437,7 @@ async fn test_cancel_trigger_uses_native_activation_before_cache_update(
                 UnixNanos::default(),
                 None,
                 None,
+                None,
             ))
             .unwrap(),
         2 | 3 => tc
@@ -7420,6 +7450,7 @@ async fn test_cancel_trigger_uses_native_activation_before_cache_update(
                 (route == 2).then_some(OrderSide::Buy),
                 UUID4::new(),
                 UnixNanos::default(),
+                None,
                 None,
                 None,
             ))
@@ -7573,6 +7604,7 @@ async fn test_cancel_trigger_rechecks_activation_after_label_lookup(#[case] empt
             UUID4::new(),
             UnixNanos::from(1),
             UnixNanos::from(1),
+            None,
         )))
         .unwrap();
     add_order_to_cache(&tc.cache, order, Some(ClientId::from("DERIVE")));
@@ -7602,6 +7634,7 @@ async fn test_cancel_trigger_rechecks_activation_after_label_lookup(#[case] empt
             None,
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         ))
@@ -7717,6 +7750,7 @@ async fn test_cancel_trigger_order_without_venue_id_resolves_label() {
         UnixNanos::default(),
         None,
         None,
+        None,
     );
 
     tc.client.cancel_order(cancel).expect("cancel_order Ok");
@@ -7799,6 +7833,7 @@ async fn test_cancel_trigger_order_without_venue_id_denies_lookup_failure(
         UnixNanos::default(),
         None,
         None,
+        None,
     );
 
     tc.client.cancel_order(cancel).expect("cancel_order Ok");
@@ -7850,6 +7885,7 @@ async fn test_cancel_order_without_venue_id_only_cancels_label_on_requested_inst
         None,
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     );
@@ -7950,6 +7986,7 @@ async fn test_cancel_order_by_label_zero_count_emits_cancel_rejected() {
         UnixNanos::default(),
         None,
         None,
+        None,
     );
 
     tc.client.cancel_order(cancel).expect("cancel_order Ok");
@@ -8010,6 +8047,7 @@ async fn test_cancel_order_by_label_ambiguous_response_does_not_emit_cancel_reje
         None,
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     );
@@ -8113,6 +8151,7 @@ async fn test_cancel_order_by_label_rejection_emits_cancel_rejected() {
         UnixNanos::default(),
         None,
         None,
+        None,
     );
 
     tc.client.cancel_order(cancel).expect("cancel_order Ok");
@@ -8158,6 +8197,7 @@ async fn test_cancel_all_orders_without_side_sends_cancel_by_instrument_for_empt
         None,
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     );
@@ -8257,6 +8297,7 @@ async fn test_cancel_all_orders_without_side_cancels_matching_triggers() {
         UnixNanos::default(),
         None,
         None,
+        None,
     );
 
     tc.client.cancel_all_orders(cmd).expect("cancel_all Ok");
@@ -8347,6 +8388,7 @@ async fn test_cancel_all_orders_trigger_failure_still_sends_cancel_by_instrument
         None,
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     );
@@ -8532,6 +8574,7 @@ async fn test_cancel_all_orders_side_filter_iterates_matching_open_orders(
         UnixNanos::default(),
         None,
         None,
+        None,
     );
 
     tc.client.cancel_all_orders(cmd).expect("cancel_all Ok");
@@ -8635,6 +8678,7 @@ async fn test_cancel_all_orders_missing_cached_venue_id_fails_closed(
         UnixNanos::default(),
         None,
         None,
+        None,
     );
 
     tc.client.cancel_all_orders(cmd).expect("cancel_all Ok");
@@ -8720,6 +8764,7 @@ async fn test_modify_order_posts_replace_and_emits_order_updated(
         UnixNanos::default(),
         None,
         None,
+        None,
     );
 
     tc.client.modify_order(cmd).expect("modify_order Ok");
@@ -8794,6 +8839,7 @@ async fn test_modify_order_denies_missing_cached_order_with_canonical_reason() {
         None,
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     );
@@ -8897,6 +8943,7 @@ async fn test_modify_order_suppresses_replace_cancel_leg() {
         None,
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     );
@@ -9039,6 +9086,7 @@ async fn test_modify_order_preserves_original_on_rejected_child_before_rpc_respo
         None,
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     );
@@ -9198,6 +9246,7 @@ async fn test_modify_order_accepts_replacement_open_before_rpc_response() {
         UnixNanos::default(),
         None,
         None,
+        None,
     );
 
     tc.client.modify_order(cmd).expect("modify_order Ok");
@@ -9289,6 +9338,7 @@ async fn test_modify_order_unexpected_response_shape_does_not_emit_updated() {
         None,
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     );
@@ -9426,6 +9476,7 @@ async fn test_modify_order_partial_replace_failure_emits_cancelled_once() {
         UnixNanos::default(),
         None,
         None,
+        None,
     );
 
     tc.client.modify_order(cmd).expect("modify_order Ok");
@@ -9527,6 +9578,7 @@ async fn test_modify_order_jsonrpc_rejection_emits_modify_rejected() {
         UnixNanos::default(),
         None,
         None,
+        None,
     );
 
     tc.client.modify_order(cmd).expect("modify_order Ok");
@@ -9616,6 +9668,7 @@ async fn test_modify_order_jsonrpc_ambiguous_does_not_emit_modify_rejected(#[cas
         None,
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     );
@@ -9708,6 +9761,7 @@ async fn test_modify_order_denies_invalid_command(
         UnixNanos::default(),
         None,
         None,
+        None,
     );
 
     tc.client.modify_order(cmd).expect("modify_order Ok");
@@ -9772,6 +9826,7 @@ async fn test_modify_order_denies_trigger_order() {
         None,
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     );
@@ -9860,6 +9915,7 @@ async fn test_batch_cancel_orders_routes_each_order_by_its_current_binding(
             UnixNanos::default(),
             None,
             None,
+            None,
         )
     };
 
@@ -9912,6 +9968,7 @@ async fn test_batch_cancel_orders_routes_each_order_by_its_current_binding(
         cancels,
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     );
@@ -10053,6 +10110,7 @@ async fn test_batch_cancel_duplicate_denial_uses_order_owner(#[case] tracked: bo
             UnixNanos::default(),
             None,
             None,
+            None,
         )
     };
 
@@ -10068,7 +10126,7 @@ async fn test_batch_cancel_duplicate_denial_uses_order_owner(#[case] tracked: bo
     let duplicate = cancel(caller);
     let duplicate_id = duplicate.command_id;
 
-    let mut pending = OrderPendingCancel::new(
+    let pending = OrderPendingCancel::new(
         order.trader_id(),
         order.strategy_id(),
         instrument_id,
@@ -10079,9 +10137,9 @@ async fn test_batch_cancel_duplicate_denial_uses_order_owner(#[case] tracked: bo
         UnixNanos::default(),
         false,
         Some(venue_order_id),
+        Some(duplicate_id),
     );
 
-    pending.causation_id = Some(duplicate_id);
     tc.cache
         .borrow_mut()
         .update_order(&OrderEventAny::PendingCancel(pending))
@@ -10095,6 +10153,7 @@ async fn test_batch_cancel_duplicate_denial_uses_order_owner(#[case] tracked: bo
             vec![duplicate],
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         ))
@@ -10152,6 +10211,7 @@ async fn test_query_order_emits_order_status_report(#[case] venue_order_id: Opti
         venue_order_id,
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     );
@@ -10220,6 +10280,7 @@ async fn test_query_order_by_label_does_not_emit_invalid_report(
             None,
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         ))
@@ -10529,6 +10590,7 @@ async fn test_query_account_incomplete_snapshot_emits_no_account_state(#[case] i
             UnixNanos::default(),
             None,
             None,
+            None,
         ))
         .unwrap();
     wait_until(
@@ -10598,6 +10660,7 @@ async fn test_query_account_emits_account_state_event(#[case] margin_type: &str)
         AccountId::from("DERIVE-001"),
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     );
@@ -10805,6 +10868,7 @@ async fn test_report_request_rejects_missing_active_metadata(
                 None,
                 None,
                 None,
+                None,
             ))
             .await
             .unwrap_err()
@@ -10813,6 +10877,7 @@ async fn test_report_request_rejects_missing_active_metadata(
             .generate_position_status_reports(&GeneratePositionStatusReports::new(
                 UUID4::new(),
                 UnixNanos::default(),
+                None,
                 None,
                 None,
                 None,
@@ -10861,6 +10926,7 @@ async fn test_load_ids_targeted_probe_does_not_infer_absence() {
         UnixNanos::default(),
         Some(InstrumentId::from("ETH-PERP.DERIVE")),
         Some(ClientOrderId::from("SHARED-LABEL")),
+        None,
         None,
         None,
         None,
@@ -10997,6 +11063,7 @@ async fn test_mass_status_load_ids_filters_mixed_records(
             None,
             None,
             None,
+            None,
         ))
         .await
         .unwrap();
@@ -11005,6 +11072,7 @@ async fn test_mass_status_load_ids_filters_mixed_records(
         .generate_position_status_reports(&GeneratePositionStatusReports::new(
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
             None,
@@ -11189,6 +11257,7 @@ async fn test_generate_order_status_reports_open_only_includes_trigger_orders() 
         None,
         None,
         None,
+        None,
     );
 
     let reports = tc
@@ -11239,6 +11308,7 @@ async fn test_generate_order_status_reports_history_path_when_not_open_only(#[ca
         Some(InstrumentId::from("ETH-PERP.DERIVE")),
         bounded.then_some(UnixNanos::from(1_700_000_002_000_000_000_u64)),
         bounded.then_some(UnixNanos::from(1_700_000_004_000_000_000_u64)),
+        None,
         None,
         None,
     );
@@ -11302,6 +11372,7 @@ async fn test_generate_order_status_reports_paginates_across_multiple_pages() {
         Some(UnixNanos::from(1_700_000_002_000_999_999_u64)),
         None,
         None,
+        None,
     );
 
     let reports = tc
@@ -11357,6 +11428,7 @@ async fn test_generate_order_status_reports_open_only_ignores_time_window() {
         Some(InstrumentId::from("ETH-PERP.DERIVE")),
         Some(UnixNanos::from(150_000_000_u64)), // 150 ms
         Some(UnixNanos::from(250_000_000_u64)), // 250 ms
+        None,
         None,
         None,
     );
@@ -11423,6 +11495,7 @@ async fn test_generate_order_status_report_falls_back_to_history_by_label(
         UnixNanos::default(),
         Some(InstrumentId::from("ETH-PERP.DERIVE")),
         Some(ClientOrderId::from("STRAT-LABEL")),
+        None,
         None,
         None,
         None,
@@ -11520,6 +11593,7 @@ async fn test_generate_order_status_report_finds_trigger_order_by_label_before_h
         None,
         None,
         None,
+        None,
     );
 
     let report = if query_order {
@@ -11580,6 +11654,7 @@ async fn test_generate_order_status_report_errors_on_instrument_mismatch() {
         Some(VenueOrderId::from("ord-mock-1")),
         None,
         None,
+        None,
     );
 
     let error = tc
@@ -11605,6 +11680,7 @@ async fn test_generate_order_status_report_errors_without_order_identity() {
         UUID4::new(),
         UnixNanos::default(),
         Some(InstrumentId::from("ETH-PERP.DERIVE")),
+        None,
         None,
         None,
         None,
@@ -11636,6 +11712,7 @@ async fn test_generate_order_status_report_returns_none_when_order_is_absent() {
         UnixNanos::default(),
         Some(InstrumentId::from("ETH-PERP.DERIVE")),
         Some(ClientOrderId::from("ABSENT-LABEL")),
+        None,
         None,
         None,
         None,
@@ -11686,6 +11763,7 @@ async fn test_generate_fill_reports_filters_by_venue_order_id() {
         None,
         None,
         None,
+        None,
     );
 
     let reports = tc.client.generate_fill_reports(cmd).await.expect("fills");
@@ -11730,6 +11808,7 @@ async fn test_generate_fill_reports_rejects_missing_execution_identity(
             filter_order.then_some(VenueOrderId::from("ord-identity")),
             start,
             end,
+            None,
             None,
             None,
         ))
@@ -11871,6 +11950,7 @@ async fn test_v3_fill_history_deduplicates_overlapping_pages_without_claiming_em
             Some(UnixNanos::from(1_700_000_003_000_000_000)),
             None,
             None,
+            None,
         )
     };
 
@@ -11935,6 +12015,7 @@ async fn test_generate_position_status_reports_filters_by_instrument() {
         UUID4::new(),
         UnixNanos::default(),
         Some(InstrumentId::from("ETH-PERP.DERIVE")),
+        None,
         None,
         None,
         None,
@@ -13196,6 +13277,7 @@ async fn test_generate_mass_status_normalizes_duplicate_labels() {
         None,
         None,
         None,
+        None,
     );
 
     let history_reports = tc
@@ -13781,6 +13863,7 @@ async fn test_generate_order_status_report_by_venue_id_uses_get_order() {
         Some(VenueOrderId::from("ord-mock-1")),
         None,
         None,
+        None,
     );
 
     let report = tc
@@ -13820,6 +13903,7 @@ async fn test_generate_order_status_report_invalid_id_returns_error(#[case] inva
         Some(InstrumentId::from("ETH-PERP.DERIVE")),
         Some(ClientOrderId::from("STRAT-QUERY")),
         Some(VenueOrderId::from("ord-query-known")),
+        None,
         None,
         None,
     );
@@ -13864,6 +13948,7 @@ async fn test_generate_order_status_report_invalid_label_uses_command_id(#[case]
         Some(InstrumentId::from("ETH-PERP.DERIVE")),
         Some(client_order_id),
         Some(venue_order_id),
+        None,
         None,
         None,
     );
@@ -13937,6 +14022,7 @@ async fn test_generate_order_status_report_by_venue_id_falls_back_to_trigger_ord
         Some(InstrumentId::from("ETH-PERP.DERIVE")),
         None,
         Some(VenueOrderId::from("trig-venue-1")),
+        None,
         None,
         None,
     );
@@ -14191,6 +14277,7 @@ async fn test_cross_source_dedup_skips_ws_trade_in_generate_fill_reports() {
         None,
         None,
         None,
+        None,
     );
 
     let reports = tc.client.generate_fill_reports(cmd).await.expect("fills");
@@ -14218,6 +14305,7 @@ async fn test_generate_fill_reports_does_not_mark_unconsumed_trades_emitted() {
             UUID4::new(),
             UnixNanos::default(),
             Some(InstrumentId::from("ETH-PERP.DERIVE")),
+            None,
             None,
             None,
             None,
@@ -14323,6 +14411,7 @@ async fn test_generate_fill_reports_rejects_unrepresentable_commission_and_retri
             UUID4::new(),
             UnixNanos::default(),
             Some(InstrumentId::from("ETH-PERP.DERIVE")),
+            None,
             None,
             None,
             None,
@@ -15449,6 +15538,7 @@ async fn test_cancel_order_jsonrpc_definitive_rejection_emits_order_cancel_rejec
         UnixNanos::default(),
         None,
         None,
+        None,
     );
 
     tc.client.cancel_order(cancel).expect("cancel_order Ok");
@@ -15504,6 +15594,7 @@ async fn test_cancel_order_jsonrpc_ambiguous_does_not_emit_cancel_rejected(#[cas
         Some(VenueOrderId::from("ord-retry-1")),
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     );
@@ -15567,6 +15658,7 @@ async fn test_cancel_all_orders_bulk_failures_emit_no_order_events(
         UnixNanos::default(),
         None,
         None,
+        None,
     );
 
     tc.client.cancel_all_orders(cmd).expect("cancel_all Ok");
@@ -15618,6 +15710,7 @@ async fn test_cancel_all_orders_buy_side_with_no_open_orders_is_noop() {
         UnixNanos::default(),
         None,
         None,
+        None,
     );
 
     tc.client.cancel_all_orders(cmd).expect("cancel_all Ok");
@@ -15665,6 +15758,7 @@ async fn test_query_order_unparsable_response_does_not_emit_report() {
         Some(VenueOrderId::from("ord-unknown-1")),
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     );
@@ -15715,6 +15809,7 @@ async fn test_generate_order_status_reports_open_no_filter_returns_all_instrumen
         UUID4::new(),
         UnixNanos::default(),
         true,
+        None,
         None,
         None,
         None,
@@ -15783,6 +15878,7 @@ async fn test_generate_position_status_reports_returns_long_short_and_flat() {
         None,
         None,
         None,
+        None,
     );
 
     let reports = tc
@@ -15839,6 +15935,7 @@ async fn test_generate_fill_reports_paginates_across_multiple_pages() {
         UUID4::new(),
         UnixNanos::default(),
         Some(InstrumentId::from("ETH-PERP.DERIVE")),
+        None,
         None,
         None,
         None,
@@ -16229,6 +16326,7 @@ async fn test_cancel_option_order_posts_private_cancel_and_emits_canceled() {
         UnixNanos::default(),
         None,
         None,
+        None,
     );
 
     tc.client.cancel_order(cancel).expect("cancel_order Ok");
@@ -16303,6 +16401,7 @@ async fn test_generate_position_status_reports_option_position() {
         UUID4::new(),
         UnixNanos::default(),
         Some(InstrumentId::from("ETH-20260626-3500-C.DERIVE")),
+        None,
         None,
         None,
         None,
@@ -17036,6 +17135,97 @@ async fn test_submit_spot_reduce_only_lazy_resolution_is_rejected() {
     tc.client.disconnect().await.expect("disconnect");
 }
 
+#[rstest]
+#[tokio::test]
+async fn test_submit_order_lazy_instrument_fetch_failure_rejects_and_clears_tracking() {
+    let rest_state = RestState::default();
+    let ws_state = WsState::default();
+    *rest_state.get_instrument_response.lock().await = json!({
+        "id": 1,
+        "error": {"code": 11000, "message": "instrument not found"},
+    });
+    let mut tc = build_client(rest_state.clone(), ws_state.clone()).await;
+    tc.client.connect().await.expect("connect");
+
+    let _ = drain_until(
+        &mut tc.rx,
+        |e| matches!(e, ExecutionEvent::Account(_)),
+        "initial AccountState",
+    )
+    .await;
+
+    let instrument_id = InstrumentId::from("SOL-PERP.DERIVE");
+    let client_order_id = ClientOrderId::from("STRAT-LAZY-FETCH-FAIL");
+    let order = OrderTestBuilder::new(OrderType::Limit)
+        .trader_id(TraderId::from("TRADER-001"))
+        .strategy_id(StrategyId::from("S-1"))
+        .instrument_id(instrument_id)
+        .client_order_id(client_order_id)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("1.0"))
+        .price(Price::from("150.0"))
+        .build();
+    tc.cache
+        .borrow_mut()
+        .add_order(order.clone(), None, None, false)
+        .expect("cache insert");
+    tc.client
+        .submit_order(submit_cmd(&order))
+        .expect("submit Ok");
+
+    let event = drain_until(
+        &mut tc.rx,
+        |e| matches!(e, ExecutionEvent::Order(OrderEventAny::Rejected(_))),
+        "OrderRejected for failed lazy instrument resolution",
+    )
+    .await;
+
+    if let ExecutionEvent::Order(OrderEventAny::Rejected(rejected)) = event {
+        assert_eq!(rejected.client_order_id, client_order_id);
+        assert!(
+            rejected.reason.contains("instrument resolution failed:"),
+            "unexpected reject reason: {}",
+            rejected.reason,
+        );
+    } else {
+        unreachable!();
+    }
+
+    assert!(ws_state.submitted_orders.lock().await.is_empty());
+
+    // Restore instrument resolution and verify a follow-up submit succeeds.
+    *rest_state.get_instrument_response.lock().await = Value::Null;
+    let retry_cid = ClientOrderId::from("STRAT-LAZY-FETCH-RETRY");
+    let retry_order = OrderTestBuilder::new(OrderType::Limit)
+        .trader_id(TraderId::from("TRADER-001"))
+        .strategy_id(StrategyId::from("S-1"))
+        .instrument_id(instrument_id)
+        .client_order_id(retry_cid)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("1.0"))
+        .price(Price::from("150.0"))
+        .build();
+    tc.cache
+        .borrow_mut()
+        .add_order(retry_order.clone(), None, None, false)
+        .expect("cache insert");
+    tc.client
+        .submit_order(submit_cmd(&retry_order))
+        .expect("retry submit Ok");
+
+    wait_until_async(
+        || async { ws_state.submitted_orders.lock().await.len() == 1 },
+        Duration::from_secs(5),
+    )
+    .await;
+    assert_eq!(
+        ws_state.submitted_orders.lock().await[0]["label"],
+        json!(retry_cid.as_str())
+    );
+
+    tc.client.disconnect().await.expect("disconnect");
+}
+
 async fn query_order_report(
     tc: &mut TestClient,
     cmd: &GenerateOrderStatusReport,
@@ -17050,6 +17240,7 @@ async fn query_order_report(
             None,
             cmd.command_id,
             cmd.ts_init,
+            None,
             None,
             None,
         ))
@@ -17176,6 +17367,7 @@ async fn test_modify_order_signs_native_remaining_amount_with_fresh_filled_guard
                 None,
                 None,
                 false,
+                None,
             )))
             .unwrap();
         add_order_to_cache(&tc.cache, restored, Some(ClientId::from("DERIVE")));
@@ -17206,6 +17398,7 @@ async fn test_modify_order_signs_native_remaining_amount_with_fresh_filled_guard
             None,
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         ))
@@ -17291,6 +17484,7 @@ async fn test_private_report_pagination_rejects_incomplete_pages(
                 None,
                 None,
                 None,
+                None,
             ))
             .await
             .map(|reports| {
@@ -17306,6 +17500,7 @@ async fn test_private_report_pagination_rejects_incomplete_pages(
                 UnixNanos::default(),
                 false,
                 Some(InstrumentId::from("ETH-PERP.DERIVE")),
+                None,
                 None,
                 None,
                 None,
@@ -17585,6 +17780,7 @@ async fn test_replacement_reports_project_logical_quantity_and_average(
             None,
             None,
             false,
+            None,
         )))
         .unwrap();
 
@@ -17602,6 +17798,7 @@ async fn test_replacement_reports_project_logical_quantity_and_average(
                 Some(current_id),
                 Some(AccountId::from("DERIVE-001")),
                 None,
+                None,
             )))
             .unwrap();
     }
@@ -17618,6 +17815,7 @@ async fn test_replacement_reports_project_logical_quantity_and_average(
                 Some(instrument_id),
                 Some(cid),
                 Some(if route == 12 { parent_id } else { current_id }),
+                None,
                 None,
                 None,
             );
@@ -17643,6 +17841,7 @@ async fn test_replacement_reports_project_logical_quantity_and_average(
                 None,
                 None,
                 None,
+                None,
             );
 
             finish_report_task(
@@ -17663,6 +17862,7 @@ async fn test_replacement_reports_project_logical_quantity_and_average(
                     Some(if route == 1 { parent_id } else { current_id }),
                     None,
                     None,
+                    None,
                 ))
                 .await
                 .unwrap()
@@ -17675,6 +17875,7 @@ async fn test_replacement_reports_project_logical_quantity_and_average(
                 UnixNanos::default(),
                 !terminal,
                 Some(instrument_id),
+                None,
                 None,
                 None,
                 None,
@@ -17981,6 +18182,7 @@ async fn test_order_lookup_falls_back_to_exact_scoped_history(
             Some(native_id),
             None,
             None,
+            None,
         ))
         .await;
 
@@ -18083,6 +18285,7 @@ async fn test_startup_refuses_unproved_replacement_before_private_connection(
                 UnixNanos::from(2),
                 false,
                 Some(old_id),
+                None,
                 None,
             )))
             .unwrap();
@@ -18246,6 +18449,7 @@ async fn test_modify_order_denies_invalid_native_replacement_chain_before_write(
             UnixNanos::default(),
             None,
             None,
+            None,
         ))
         .unwrap();
 
@@ -18395,6 +18599,7 @@ async fn test_modify_order_applies_target_before_synchronous_or_early_fill(
             None,
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         ))
@@ -18841,6 +19046,7 @@ async fn test_timeout_behind_blocked_write_denies_only_unsent_commands() {
             UnixNanos::default(),
             None,
             None,
+            None,
         );
         tc.client.modify_order(command).unwrap();
     };
@@ -18855,6 +19061,7 @@ async fn test_timeout_behind_blocked_write_denies_only_unsent_commands() {
             Some(VenueOrderId::from(venue_order_id)),
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         );
@@ -19049,6 +19256,7 @@ async fn test_write_timeout_retains_identity_for_late_private_fill(
                 None,
                 UUID4::new(),
                 UnixNanos::default(),
+                None,
                 None,
                 None,
             ))
@@ -19472,6 +19680,7 @@ async fn test_ambiguous_replace_does_not_hide_original_expiry() {
             UnixNanos::default(),
             None,
             None,
+            None,
         ))
         .unwrap();
     wait_until(
@@ -19864,6 +20073,7 @@ async fn test_cancel_trigger_invalid_response_identity_retains_identity_for_priv
             UnixNanos::default(),
             None,
             None,
+            None,
         ))
         .expect("cancel admitted");
     wait_until(
@@ -20032,6 +20242,7 @@ async fn test_replace_invalid_response_identity_retains_pending_modify_for_priva
             UnixNanos::default(),
             None,
             None,
+            None,
         ))
         .expect("modify admitted");
     wait_until(
@@ -20194,6 +20405,7 @@ async fn test_reports_defer_unproved_tracked_replacement_binding(#[case] operati
                 false,
                 Some(old_id),
                 None,
+                None,
             )))
             .unwrap();
         *rest_state.open_orders_response.lock().await =
@@ -20217,6 +20429,7 @@ async fn test_reports_defer_unproved_tracked_replacement_binding(#[case] operati
                 }),
                 None,
                 None,
+                None,
             ))
             .await
             .map(|_| ()),
@@ -20231,6 +20444,7 @@ async fn test_reports_defer_unproved_tracked_replacement_binding(#[case] operati
                 None,
                 None,
                 None,
+                None,
             ))
             .await
             .map(|_| ()),
@@ -20240,6 +20454,7 @@ async fn test_reports_defer_unproved_tracked_replacement_binding(#[case] operati
                 UUID4::new(),
                 UnixNanos::default(),
                 Some(instrument_id),
+                None,
                 None,
                 None,
                 None,
@@ -20272,6 +20487,7 @@ async fn test_reports_defer_unproved_tracked_replacement_binding(#[case] operati
             None,
             None,
             None,
+            None,
         ))
         .await
         .unwrap_err();
@@ -20297,6 +20513,7 @@ async fn test_reports_defer_unproved_tracked_replacement_binding(#[case] operati
             UnixNanos::default(),
             None,
             None,
+            None,
         );
 
         match operation {
@@ -20317,6 +20534,7 @@ async fn test_reports_defer_unproved_tracked_replacement_binding(#[case] operati
                     UnixNanos::default(),
                     None,
                     None,
+                    None,
                 ))
                 .unwrap(),
             9 => assert_eq!(
@@ -20329,6 +20547,7 @@ async fn test_reports_defer_unproved_tracked_replacement_binding(#[case] operati
                         Some(OrderSide::Buy),
                         UUID4::new(),
                         UnixNanos::default(),
+                        None,
                         None,
                         None,
                     ))
@@ -20354,6 +20573,7 @@ async fn test_reports_defer_unproved_tracked_replacement_binding(#[case] operati
                         ],
                         UUID4::new(),
                         UnixNanos::default(),
+                        None,
                         None,
                         None,
                     ))
@@ -20513,6 +20733,7 @@ async fn test_targeted_report_collection_rejects_incomplete_coverage(#[case] fil
                 None,
                 None,
                 None,
+                None,
             ))
             .await
             .unwrap_err()
@@ -20522,6 +20743,7 @@ async fn test_targeted_report_collection_rejects_incomplete_coverage(#[case] fil
                 UUID4::new(),
                 UnixNanos::default(),
                 false,
+                None,
                 None,
                 None,
                 None,
@@ -21146,6 +21368,7 @@ async fn test_rest_recovers_only_correlated_pending_replace(
             UnixNanos::default(),
             None,
             None,
+            None,
         ))
         .unwrap();
     wait_until(
@@ -21215,6 +21438,7 @@ async fn test_rest_recovers_only_correlated_pending_replace(
                     None,
                     None,
                     None,
+                    None,
                 ))
                 .await
         }
@@ -21229,6 +21453,7 @@ async fn test_rest_recovers_only_correlated_pending_replace(
                 None,
                 None,
                 None,
+                None,
             ))
             .await
             .map(|reports| reports.into_iter().find(|r| r.venue_order_id == new_id)),
@@ -21238,6 +21463,7 @@ async fn test_rest_recovers_only_correlated_pending_replace(
                 UUID4::new(),
                 UnixNanos::default(),
                 Some(instrument_id),
+                None,
                 None,
                 None,
                 None,
@@ -21374,6 +21600,7 @@ async fn test_private_pagination_restarts_complete_scan(
                 None,
                 None,
                 None,
+                None,
             ))
             .await
             .map(|reports| {
@@ -21389,6 +21616,7 @@ async fn test_private_pagination_restarts_complete_scan(
                 UnixNanos::default(),
                 false,
                 Some(InstrumentId::from("ETH-PERP.DERIVE")),
+                None,
                 None,
                 None,
                 None,
@@ -21485,6 +21713,7 @@ async fn test_reports_leave_uncached_replacement_unprojected(#[values(0, 1, 2, 3
         None,
         None,
         None,
+        None,
     );
 
     let result = if request == 4 {
@@ -21520,6 +21749,7 @@ async fn test_reports_leave_uncached_replacement_unprojected(#[values(0, 1, 2, 3
                 UnixNanos::default(),
                 None,
                 None,
+                None,
             ))
             .unwrap();
         let event = drain_until(
@@ -21542,6 +21772,7 @@ async fn test_reports_leave_uncached_replacement_unprojected(#[values(0, 1, 2, 3
                 Some(InstrumentId::from("ETH-PERP.DERIVE")),
                 Some(ClientOrderId::from("FOREIGN-REPLACEMENT")),
                 Some(VenueOrderId::from("foreign-current")),
+                None,
                 None,
                 None,
             ))
@@ -21874,6 +22105,7 @@ async fn test_fresh_cache_replacement_successor(
                 None,
                 None,
                 false,
+                None,
             )))
             .unwrap();
         add_order_to_cache(&tc.cache, order, Some(ClientId::from("DERIVE")));
@@ -21970,6 +22202,7 @@ async fn test_fresh_cache_replacement_successor(
             Some(current_id),
             UUID4::new(),
             UnixNanos::from(9),
+            None,
             None,
             None,
         ))
@@ -22244,6 +22477,7 @@ async fn test_report_task_finalizes_against_current_cache(#[case] request: u8) {
         None,
         None,
         None,
+        None,
     );
 
     let task = if request == 0 {
@@ -22253,6 +22487,7 @@ async fn test_report_task_finalizes_against_current_cache(#[case] request: u8) {
             Some(instrument_id),
             None,
             Some(VenueOrderId::from("ord-mock-1")),
+            None,
             None,
             None,
         );
@@ -22310,6 +22545,7 @@ async fn test_report_task_disposal_preserves_retry(#[case] completed: bool) {
         None,
         None,
         None,
+        None,
     );
 
     let response = state.trade_history_response.lock().await;
@@ -22359,6 +22595,7 @@ async fn test_report_task_uses_instrument_update_during_collection() {
         Some(VenueOrderId::from("ord-mock-1")),
         None,
         None,
+        None,
     );
 
     let response = state.get_order_response.lock().await;
@@ -22403,6 +22640,7 @@ async fn test_report_task_deduplicates_fill_delivered_after_collection() {
         UUID4::new(),
         UnixNanos::default(),
         Some(InstrumentId::from("ETH-PERP.DERIVE")),
+        None,
         None,
         None,
         None,
@@ -22457,6 +22695,7 @@ async fn request_report_content(
                 Some(VenueOrderId::from("ord-mock-1")),
                 None,
                 None,
+                None,
             );
 
             let report = report_result(
@@ -22473,6 +22712,7 @@ async fn request_report_content(
                 now,
                 request == 1,
                 Some(instrument_id),
+                None,
                 None,
                 None,
                 None,
@@ -22503,6 +22743,7 @@ async fn request_report_content(
                 Some(now),
                 None,
                 None,
+                None,
             );
 
             let reports = report_result(
@@ -22518,6 +22759,7 @@ async fn request_report_content(
                 UUID4::new(),
                 now,
                 Some(instrument_id),
+                None,
                 None,
                 None,
                 None,

@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -324,7 +324,9 @@ impl<T: Actor> ActorEntry<T> {
     #[must_use]
     pub fn find(id: &Ustr) -> Option<Self> {
         let actor = get_actor(id)?;
-        if !super::dispatch::queued() {
+        if !super::dispatch::queued()
+            && !super::access::is_component_busy_sync(Rc::as_ptr(&actor).cast::<()>())
+        {
             actor_ref_from_rc::<T>(actor.clone()).ok()?;
         }
 
@@ -334,38 +336,56 @@ impl<T: Actor> ActorEntry<T> {
     /// Runs `step` with access to the actor.
     ///
     /// Under queued delivery the access is checked, as for a queued callback. Under synchronous
-    /// delivery it is unchecked, as for a synchronous callback.
+    /// delivery it rejects busy actors (for example during `ComponentStateChanged` callbacks) and
+    /// tracks active-component reentry.
     ///
     /// # Errors
     ///
-    /// Returns an error if the actor has another type, or if the actor is busy under queued
-    /// delivery.
+    /// Returns an error if the actor has another type, or if the actor is busy.
     pub fn step<R>(&self, step: impl FnOnce(&mut T) -> R) -> Result<R, ActorAccessError> {
         if super::dispatch::queued() {
             let mut actor = super::access::ActorGuard::<T>::acquire(self.actor.clone())?;
             return Ok(step(&mut actor));
         }
 
-        let mut actor = self.unchecked()?;
-        Ok(step(&mut actor))
+        let address = Rc::as_ptr(&self.actor).cast::<()>();
+        if super::access::is_component_busy_sync(address) {
+            return Err(ActorAccessError::Busy);
+        }
+
+        let _lifecycle_step = crate::component::LifecycleStepGuard::enter();
+
+        let result = {
+            let mut actor = self.unchecked()?;
+            let _active = crate::component::ActiveComponentGuard::enter(address);
+            step(&mut actor)
+        };
+
+        Ok(result)
     }
 
     /// Runs `step` with shared access to the actor, for a step that only reads it.
     ///
     /// Access follows [`step`](Self::step), but creates no mutable reference. Under synchronous
-    /// delivery, a caller that holds a shared reference to the actor can therefore read it.
+    /// delivery, a caller that holds a shared reference to the actor can therefore read it when
+    /// it is not busy.
     ///
     /// # Errors
     ///
-    /// Returns an error if the actor has another type, or if the actor is busy under queued
-    /// delivery.
+    /// Returns an error if the actor has another type, or if the actor is busy.
     pub fn read<R>(&self, step: impl FnOnce(&T) -> R) -> Result<R, ActorAccessError> {
         if super::dispatch::queued() {
             let actor = super::access::ActorGuard::<T>::acquire(self.actor.clone())?;
             return Ok(step(&actor));
         }
 
+        let address = Rc::as_ptr(&self.actor).cast::<()>();
+        if super::access::is_component_busy_sync(address) {
+            return Err(ActorAccessError::Busy);
+        }
+
         let actor = self.unchecked()?;
+        let _active = crate::component::ActiveComponentGuard::enter(address);
         Ok(step(&actor))
     }
 
@@ -416,10 +436,37 @@ impl Registration {
     }
 }
 
-// Each registration has its own identity, including when the same allocation registers again
-#[cfg(feature = "python")]
-pub(super) fn registration_identity(id: &Ustr) -> Option<Rc<()>> {
+/// Returns the opaque identity token for the currently registered actor with `id`.
+///
+/// Each registration has its own identity, including when the same allocation registers again.
+#[must_use]
+pub fn registration_identity(id: &Ustr) -> Option<Rc<()>> {
     Registration::find(id).map(|registration| registration.identity)
+}
+
+/// Returns whether the currently registered actor with `id` still matches `identity`.
+#[must_use]
+pub fn registration_has_identity(id: &Ustr, identity: &Rc<()>) -> bool {
+    Registration::find(id).is_some_and(|registration| Rc::ptr_eq(&registration.identity, identity))
+}
+
+// Verifies the registered allocation address so a stale live instance cannot bind to a replacement
+pub(super) fn registration_identity_for_address(id: &Ustr, address: *const ()) -> Option<Rc<()>> {
+    Registration::find(id)
+        .filter(|registration| Rc::as_ptr(&registration.actor).cast::<()>() == address)
+        .map(|registration| registration.identity)
+}
+
+#[cfg(feature = "python")]
+pub(crate) fn registration_snapshot(id: &Ustr) -> Option<(Rc<()>, u64)> {
+    Registration::find(id).map(|registration| (registration.identity, registration.lifecycle.get()))
+}
+
+#[cfg(feature = "python")]
+pub(crate) fn registration_is_current(id: &Ustr, identity: &Rc<()>, generation: u64) -> bool {
+    Registration::find(id).is_some_and(|registration| {
+        Rc::ptr_eq(&registration.identity, identity) && registration.lifecycle.get() == generation
+    })
 }
 
 // Matches by address because an actor's ID can change after registration
@@ -1584,6 +1631,80 @@ mod tests {
         assert_eq!(busy, Err(ActorAccessError::Busy));
         assert!(!entered);
         assert_eq!(free, Ok(3));
+    }
+
+    #[rstest]
+    fn test_actor_entry_reports_busy_during_synchronous_component_state_publication() {
+        use std::cell::RefCell;
+
+        use indexmap::IndexMap;
+        use nautilus_core::{UUID4, UnixNanos};
+        use nautilus_model::identifiers::{ComponentId, TraderId};
+
+        use crate::{
+            component::publish_component_state_changed,
+            enums::ComponentState,
+            messages::system::ComponentStateChanged,
+            msgbus::{self, MessageBus, MessagingSwitchboard, ShareableMessageHandler},
+        };
+
+        clear_actor_registry();
+        *msgbus::get_message_bus().borrow_mut() = MessageBus::default();
+        let id = Ustr::from("sync-busy-entry-actor");
+        let allocation = register_actor(TestActor { id, value: 3 });
+
+        let observed = Rc::new(RefCell::new(Vec::new()));
+        let observed_cb = observed.clone();
+        let target_id = ComponentId::from("SyncBusyTarget-001");
+        msgbus::subscribe_any(
+            MessagingSwitchboard::component_state_changed_pattern(Some(target_id)),
+            ShareableMessageHandler::from_typed(move |_: &ComponentStateChanged| {
+                let entry = ActorEntry::<TestActor>::find(&id).unwrap();
+                observed_cb.borrow_mut().push((
+                    entry.step(|actor| actor.value),
+                    entry.read(|actor| actor.value),
+                ));
+            }),
+            None,
+        );
+
+        let event = ComponentStateChanged::new(
+            TraderId::from("TRADER-001"),
+            target_id.inner(),
+            Ustr::from("TestActor"),
+            ComponentState::Ready,
+            IndexMap::new(),
+            UUID4::new(),
+            UnixNanos::default(),
+            UnixNanos::default(),
+        );
+
+        let guard = ActorGuard::<TestActor>::acquire(allocation).unwrap();
+        publish_component_state_changed(&event);
+        drop(guard);
+
+        publish_component_state_changed(&event);
+
+        assert_eq!(
+            *observed.borrow(),
+            vec![
+                (Err(ActorAccessError::Busy), Err(ActorAccessError::Busy)),
+                (Ok(3), Ok(3)),
+            ]
+        );
+
+        // Synchronous step and read mark the allocation active while running
+        let entry = ActorEntry::<TestActor>::find(&id).unwrap();
+        let address = Rc::as_ptr(&get_actor(&id).unwrap()).cast::<()>();
+        assert_eq!(
+            entry.step(|_| crate::component::is_active_component(address)),
+            Ok(true)
+        );
+        assert_eq!(
+            entry.read(|_| crate::component::is_active_component(address)),
+            Ok(true)
+        );
+        assert!(!crate::component::is_active_component(address));
     }
 
     #[rstest]

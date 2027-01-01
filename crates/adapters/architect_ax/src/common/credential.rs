@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -19,7 +19,7 @@ use core::fmt::Debug;
 
 use nautilus_core::{
     env::resolve_env_var_pair,
-    string::secret::{REDACTED, mask_api_key},
+    string::secret::{REDACTED, SecretString, mask_api_key},
 };
 use zeroize::ZeroizeOnDrop;
 
@@ -35,8 +35,8 @@ pub fn credential_env_vars() -> (&'static str, &'static str) {
 /// are used to obtain a session token that is then used in the Authorization header.
 #[derive(Clone, ZeroizeOnDrop)]
 pub struct Credential {
-    api_key: Box<str>,
-    api_secret: Box<str>,
+    api_key: SecretString,
+    api_secret: SecretString,
 }
 
 impl Debug for Credential {
@@ -53,8 +53,8 @@ impl Credential {
     #[must_use]
     pub fn new(api_key: impl Into<String>, api_secret: impl Into<String>) -> Self {
         Self {
-            api_key: api_key.into().into_boxed_str(),
-            api_secret: api_secret.into().into_boxed_str(),
+            api_key: SecretString::from(api_key.into()),
+            api_secret: SecretString::from(api_secret.into()),
         }
     }
 
@@ -72,7 +72,7 @@ impl Credential {
     /// Returns the API key associated with this credential.
     #[must_use]
     pub fn api_key(&self) -> &str {
-        &self.api_key
+        self.api_key.expose_secret()
     }
 
     /// Returns the API secret associated with this credential.
@@ -82,13 +82,13 @@ impl Credential {
     /// The secret should be handled carefully and never logged or exposed.
     #[must_use]
     pub fn api_secret(&self) -> &str {
-        &self.api_secret
+        self.api_secret.expose_secret()
     }
 
     /// Returns a masked version of the API key for logging purposes.
     #[must_use]
     pub fn masked_api_key(&self) -> String {
-        mask_api_key(&self.api_key)
+        mask_api_key(self.api_key())
     }
 }
 
@@ -107,6 +107,30 @@ mod tests {
 
         assert_eq!(credential.api_key(), API_KEY);
         assert_eq!(credential.api_secret(), API_SECRET);
+    }
+
+    #[rstest]
+    fn test_credential_retains_secret_allocations() {
+        let values = ["test-api-key", "test-api-secret"];
+
+        let secrets = values.map(|value| {
+            let mut secret = String::with_capacity(256);
+            secret.push_str(value);
+            secret
+        });
+
+        let allocations = secrets.each_ref().map(|s| (s.as_ptr(), s.capacity()));
+        let [api_key, api_secret] = secrets;
+
+        let mut credential = Credential::new(api_key, api_secret);
+        let retained = [&mut credential.api_key, &mut credential.api_secret]
+            .map(|secret| std::mem::take(secret).into_inner());
+
+        assert_eq!(retained, values);
+        assert_eq!(
+            retained.each_ref().map(|s| (s.as_ptr(), s.capacity())),
+            allocations
+        );
     }
 
     #[rstest]

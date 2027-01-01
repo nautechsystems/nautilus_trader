@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -2210,6 +2210,7 @@ pub enum TimeInForce {
     Clone,
     Copy,
     Debug,
+    Default,
     PartialEq,
     Eq,
     PartialOrd,
@@ -2240,6 +2241,7 @@ pub enum TimeInForce {
 )]
 pub enum TradingState {
     /// Normal trading operations.
+    #[default]
     Active = 1,
     /// Only cancels, queries, and eligible reduce-only submissions are permitted.
     Reducing = 2,

@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -30,6 +30,7 @@ pub use mass_status::ExecutionMassStatus;
 use nautilus_core::UnixNanos;
 pub use order::OrderStatusReport;
 pub use position::PositionStatusReport;
+use serde::{Deserialize, Deserializer};
 
 use crate::data::HasTsInit;
 
@@ -55,6 +56,16 @@ impl HasTsInit for ExecutionMassStatus {
     fn ts_init(&self) -> UnixNanos {
         self.ts_init
     }
+}
+
+// Arrow decoding yields null for empty lists and for rows from files written before the field
+// existed
+fn deserialize_null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Option::unwrap_or_default)
 }
 
 #[cfg(test)]

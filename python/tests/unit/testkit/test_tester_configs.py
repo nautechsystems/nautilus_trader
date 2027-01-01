@@ -1,5 +1,5 @@
 # -------------------------------------------------------------------------------------------------
-#  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+#  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 #  https://nautechsystems.io
 #
 #  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -76,7 +76,6 @@ def test_data_tester_config_readback() -> None:
         book_levels_to_print=30,
         manage_book=False,
         log_data=False,
-        stats_interval_secs=40,
         log_events=False,
         log_commands=False,
         request_start=request_start,
@@ -115,7 +114,6 @@ def test_data_tester_config_readback() -> None:
     assert config.book_levels_to_print == 30
     assert config.manage_book is False
     assert config.log_data is False
-    assert config.stats_interval_secs == 40
     assert config.log_events is False
     assert config.log_commands is False
     assert config.request_start == request_start
@@ -205,6 +203,7 @@ def test_exec_tester_config_readback() -> None:
         enable_stop_sells=True,
         bracket_contingency_type=ContingencyType.OCO,
         bracket_tp_order_type=OrderType.MARKET_IF_TOUCHED,
+        bracket_exit_reduce_only=False,
         tob_offset_ticks=2,
         limit_time_in_force=TimeInForce.FOK,
         use_post_only=True,
@@ -244,6 +243,7 @@ def test_exec_tester_config_readback() -> None:
     assert config.enable_stop_sells is True
     assert config.bracket_contingency_type == ContingencyType.OCO
     assert config.bracket_tp_order_type == OrderType.MARKET_IF_TOUCHED
+    assert config.bracket_exit_reduce_only is False
     assert config.tob_offset_ticks == 2
     assert config.limit_time_in_force == TimeInForce.FOK
     assert config.use_post_only is True
@@ -271,6 +271,7 @@ def test_exec_tester_config_bracket_defaults() -> None:
 
     assert config.bracket_contingency_type == ContingencyType.OUO
     assert config.bracket_tp_order_type == OrderType.LIMIT
+    assert config.bracket_exit_reduce_only is True
 
 
 def test_exec_tester_config_legacy_positional_arguments() -> None:
@@ -287,6 +288,7 @@ def test_exec_tester_config_legacy_positional_arguments() -> None:
     assert config.log_commands is True
     assert config.bracket_contingency_type == ContingencyType.OUO
     assert config.bracket_tp_order_type == OrderType.LIMIT
+    assert config.bracket_exit_reduce_only is True
 
 
 def test_exec_tester_config_defaults_to_hyphenated_client_order_ids() -> None:

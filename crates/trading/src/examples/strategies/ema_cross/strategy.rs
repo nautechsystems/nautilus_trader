@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -83,19 +83,14 @@ impl EmaCross {
     fn enter(&mut self, side: OrderSide) -> anyhow::Result<()> {
         let instrument_id = self.instrument_id;
         let trade_size = self.trade_size;
-        let order = self.order().market(
-            instrument_id,
-            side,
-            trade_size,
-            None, // time_in_force
-            None, // reduce_only
-            None, // quote_quantity
-            None, // exec_algorithm_id
-            None, // exec_algorithm_params
-            None, // tags
-            None, // client_order_id
-        );
-        self.submit_order(order, None, None, None)
+        let order = self
+            .order()
+            .market()
+            .instrument_id(instrument_id)
+            .order_side(side)
+            .quantity(trade_size)
+            .call();
+        self.submit_order_with(order).call()
     }
 }
 

@@ -230,15 +230,15 @@ export NAUTILUS_LOG="stdout=Info;fileout=Debug;RiskEngine=Error;is_colored"
 
 **Supported keys**:
 
-| Key                   | Type      | Description                                      |
-| --------------------- | --------- | ------------------------------------------------ |
-| `stdout`              | Log level | Maximum level for stdout output.                 |
-| `fileout`             | Log level | Maximum level for file output.                   |
-| `is_colored`          | Flag      | Enable ANSI colors (default: true).              |
-| `print_config`        | Flag      | Print config to stdout at startup.               |
-| `log_components_only` | Flag      | Only log components with explicit filters.       |
-| `<Component>`         | Log level | Component-specific level (exact match).          |
-| `<module::path>`      | Log level | Module-specific level (prefix match, Rust only). |
+| Key                   | Type      | Description                                |
+| --------------------- | --------- | ------------------------------------------ |
+| `stdout`              | Log level | Maximum level for stdout output.           |
+| `fileout`             | Log level | Maximum level for file output.             |
+| `is_colored`          | Flag      | Enable ANSI colors (default: true).        |
+| `print_config`        | Flag      | Print config to stdout at startup.         |
+| `log_components_only` | Flag      | Only log components with explicit filters. |
+| `<Component>`         | Log level | Component-specific level (exact match).    |
+| `<module::path>`      | Log level | Module-specific level (prefix match).      |
 
 Flags are enabled by their presence in the spec string (no value needed). Log levels are case-insensitive: `Off`, `Trace`, `Debug`, `Info`, `Warn`, `Error`.
 
@@ -250,8 +250,8 @@ For Rust-only binaries, the logging subsystem initializes lazily on first use. S
 ### Components-only logging
 
 When focusing on a subset of noisy systems, enable `log_components_only` to log messages only from
-components listed in `component_levels`. All other components are suppressed regardless of the
-global stdout or file level.
+components listed in `component_levels` or module paths matching `module_levels`. All other records
+are suppressed regardless of the global stdout or file level.
 
 Example (Python configuration):
 
@@ -273,9 +273,9 @@ filters, for example:
 export NAUTILUS_LOG="stdout=Info;log_components_only;RiskEngine=Debug;Portfolio=Info"
 ```
 
-### Module path filtering (Rust only)
+### Module path filtering
 
-When using the `NAUTILUS_LOG` environment variable, you can filter by Rust module paths in addition to component names. Keys containing `::` are treated as module path filters with prefix matching, while keys without `::` are component filters with exact matching.
+Filter by Rust module paths in addition to component names using `LoggerConfig.module_levels` or the `NAUTILUS_LOG` environment variable. In `NAUTILUS_LOG`, keys containing `::` are treated as module path filters with prefix matching, while keys without `::` are component filters with exact matching.
 
 ```bash
 # Filter all OKX adapter modules to Warn, but allow Debug for the websocket modules
@@ -289,14 +289,14 @@ Rust log macros automatically capture the module path when no explicit component
 :::
 
 :::note
-Module path filtering is only available through the `NAUTILUS_LOG` environment variable. The Python
-`component_levels` configuration uses component name matching only.
+Module path filtering matches Rust module path prefixes through `LoggerConfig.module_levels` or
+`NAUTILUS_LOG`. `LoggerConfig.component_levels` uses exact component name matching only.
 :::
 
 :::warning
-If `log_components_only=True` (or `log_components_only` is present in the spec string) and
-`component_levels` is empty, no log messages will be emitted to stdout/stderr or files. Add at
-least one component filter or disable components-only logging.
+If `log_components_only=True` (or `log_components_only` is present in the spec string) and both
+`component_levels` and `module_levels` are empty, no log messages will be emitted to stdout/stderr
+or files. Add at least one component or module filter, or disable components-only logging.
 :::
 
 ### Log colors

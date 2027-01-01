@@ -1,5 +1,5 @@
 # -------------------------------------------------------------------------------------------------
-#  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+#  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 #  https://nautechsystems.io
 #
 #  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -29,6 +29,7 @@ import nautilus_trader.model
 from nautilus_trader.backtest import BacktestEngine
 from nautilus_trader.backtest import BacktestEngineConfig
 from nautilus_trader.common import ComponentState
+from nautilus_trader.common import ComponentStateChanged
 from nautilus_trader.common import CustomData
 from nautilus_trader.common import DataActor
 from nautilus_trader.common import ImportableActorConfig
@@ -52,6 +53,7 @@ from nautilus_trader.model import BookOrder
 from nautilus_trader.model import BookType
 from nautilus_trader.model import Chain
 from nautilus_trader.model import ClientId
+from nautilus_trader.model import ComponentId
 from nautilus_trader.model import DataType
 from nautilus_trader.model import Dex
 from nautilus_trader.model import FundingRateUpdate
@@ -119,6 +121,7 @@ TYPED_CALLBACKS = [
     ("on_time_event", "time_event"),
     ("on_data", "custom_data"),
     ("on_signal", "signal"),
+    ("on_component_state", "component_state_changed"),
     ("on_queue_state", "queue_state_changed"),
     ("on_socket_state", "socket_state_changed"),
     ("on_instrument", "instrument"),
@@ -154,8 +157,10 @@ HISTORICAL_CALLBACKS = [
 
 NO_PARAMETERS = ()
 STATE_PARAMETERS = ("state",)
+COMPONENT_STATE_SUBSCRIPTION_PARAMETERS = ("component_id", "priority")
 QUEUE_STATE_SUBSCRIPTION_PARAMETERS = ("channel", "priority")
 SOCKET_STATE_SUBSCRIPTION_PARAMETERS = ("client_id", "endpoint", "priority")
+COMPONENT_STATE_UNSUBSCRIBE_PARAMETERS = ("component_id",)
 QUEUE_STATE_UNSUBSCRIBE_PARAMETERS = ("channel",)
 SOCKET_STATE_UNSUBSCRIBE_PARAMETERS = ("client_id", "endpoint")
 
@@ -178,6 +183,7 @@ DATA_CALLBACK_SIGNATURES = [
     ("on_time_event", ("event",)),
     ("on_data", ("data",)),
     ("on_signal", ("signal",)),
+    ("on_component_state", ("event",)),
     ("on_queue_state", ("event",)),
     ("on_socket_state", ("event",)),
     ("on_instrument", ("instrument",)),
@@ -310,6 +316,7 @@ REGISTRATION_REQUIRED_SIGNATURES = [
     ("update_synthetic", SYNTHETIC_PARAMETERS),
     ("subscribe_data", DATA_SUBSCRIPTION_PARAMETERS),
     ("subscribe_signal", SIGNAL_SUBSCRIPTION_PARAMETERS),
+    ("subscribe_component_state", COMPONENT_STATE_SUBSCRIPTION_PARAMETERS),
     ("subscribe_queue_state", QUEUE_STATE_SUBSCRIPTION_PARAMETERS),
     ("subscribe_socket_state", SOCKET_STATE_SUBSCRIPTION_PARAMETERS),
     ("subscribe_instruments", VENUE_SUBSCRIPTION_PARAMETERS),
@@ -335,6 +342,7 @@ REGISTRATION_REQUIRED_SIGNATURES = [
     ("subscribe_pool_flash_events", INSTRUMENT_SUBSCRIPTION_PARAMETERS),
     ("unsubscribe_data", DATA_SUBSCRIPTION_PARAMETERS),
     ("unsubscribe_signal", SIGNAL_UNSUBSCRIBE_PARAMETERS),
+    ("unsubscribe_component_state", COMPONENT_STATE_UNSUBSCRIBE_PARAMETERS),
     ("unsubscribe_queue_state", QUEUE_STATE_UNSUBSCRIBE_PARAMETERS),
     ("unsubscribe_socket_state", SOCKET_STATE_UNSUBSCRIBE_PARAMETERS),
     ("unsubscribe_instruments", VENUE_SUBSCRIPTION_PARAMETERS),
@@ -465,6 +473,53 @@ def test_backtest_engine_registers_distinct_default_actor_ids() -> None:
         assert second.state() == ComponentState.READY
     finally:
         engine.dispose()
+
+
+def test_component_state_changed_exposes_all_fields() -> None:
+    """
+    Test component state changed exposes all fields.
+    """
+    trader_id = TraderId("TRADER-001")
+    component_id = ComponentId("MyStrategy-001")
+    event_id = UUID4()
+    config = {"mode": "live"}
+
+    event = ComponentStateChanged(
+        trader_id,
+        component_id,
+        "MyStrategy",
+        ComponentState.RUNNING,
+        config,
+        event_id,
+        29,
+        31,
+    )
+
+    assert type(event) is ComponentStateChanged
+    assert event.trader_id == trader_id
+    assert type(event.component_id) is ComponentId
+    assert event.component_id == component_id
+    assert event.component_type == "MyStrategy"
+    assert type(event.state) is ComponentState
+    assert event.state == ComponentState.RUNNING
+    assert event.config == config
+    assert event.event_id == event_id
+    assert event.ts_event == 29
+    assert event.ts_init == 31
+    assert event == ComponentStateChanged(
+        trader_id,
+        component_id,
+        "MyStrategy",
+        ComponentState.RUNNING,
+        config,
+        event_id,
+        29,
+        31,
+    )
+    assert repr(event) == (
+        f"ComponentStateChanged(trader_id={trader_id}, component_id={component_id}, "
+        f"component_type=MyStrategy, state=RUNNING, event_id={event_id})"
+    )
 
 
 def test_queue_state_changed_exposes_all_fields() -> None:
@@ -828,6 +883,7 @@ def _subscription_registration_cases() -> object:
     return [
         ("subscribe_data", (DataType("TestData"),)),
         ("subscribe_signal", ("risk",)),
+        ("subscribe_component_state", ()),
         ("subscribe_queue_state", ()),
         ("subscribe_socket_state", ()),
         ("subscribe_instruments", (Venue("SIM"),)),
@@ -853,6 +909,7 @@ def _subscription_registration_cases() -> object:
         ("subscribe_pool_flash_events", (instrument_id,)),
         ("unsubscribe_data", (DataType("TestData"),)),
         ("unsubscribe_signal", ("risk",)),
+        ("unsubscribe_component_state", ()),
         ("unsubscribe_queue_state", ()),
         ("unsubscribe_socket_state", ()),
         ("unsubscribe_instruments", (Venue("SIM"),)),
@@ -1059,6 +1116,16 @@ def test_data_actor_registration_precedes_params_conversion(actor: DataActor) ->
     assert str(exc_info.value) == "DataActor must be registered before managing subscriptions"
 
 
+def test_component_state_changed_subscription_priority_defaults_to_none(actor: DataActor) -> None:
+    """
+    Test component state changed subscription priority defaults to none.
+    """
+    signature = inspect.signature(actor.subscribe_component_state)
+
+    assert signature.parameters["component_id"].default is None
+    assert signature.parameters["priority"].default is None
+
+
 def test_queue_state_changed_subscription_priority_defaults_to_none(actor: DataActor) -> None:
     """
     Test queue state changed subscription priority defaults to none.
@@ -1217,6 +1284,17 @@ def sample_objects() -> object:
     index_price = IndexPriceUpdate(instrument.id, Price.from_str("1.00000"), 1, 2)
     funding_rate = FundingRateUpdate(instrument.id, Decimal("0.0001"), 1, 2, interval=480)
 
+    component_state_changed = ComponentStateChanged(
+        TraderId("TRADER-001"),
+        ComponentId("MyStrategy-001"),
+        "MyStrategy",
+        ComponentState.RUNNING,
+        {},
+        UUID4(),
+        7,
+        8,
+    )
+
     queue_state_changed = QueueStateChanged(
         TraderId("TRADER-001"),
         SystemChannel.EXEC_COMMANDS,
@@ -1244,6 +1322,7 @@ def sample_objects() -> object:
         "time_event": time_event,
         "custom_data": custom_data,
         "signal": Signal("sig", "value", 1, 2),
+        "component_state_changed": component_state_changed,
         "queue_state_changed": queue_state_changed,
         "socket_state_changed": socket_state_changed,
         "instrument": instrument,

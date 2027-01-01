@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -210,15 +210,7 @@ impl AllMidsDataTypeCache {
             // Replay uses the canonical default key, so retain the active request's metadata
             self.data_types
                 .entry(selector.to_owned())
-                .or_insert_with(|| {
-                    let metadata = dex.as_ref().map(|dex| {
-                        Params::new(
-                            [("dex".to_owned(), serde_json::Value::String(dex.clone()))].into(),
-                        )
-                    });
-
-                    DataType::new("HyperliquidAllMids", metadata, None)
-                });
+                .or_insert_with(|| all_mids_data_type(dex.as_deref()));
         } else {
             self.data_types.remove(selector);
         }
@@ -227,6 +219,14 @@ impl AllMidsDataTypeCache {
     fn get(&self, dex: &str) -> Option<&DataType> {
         self.data_types.get(dex)
     }
+}
+
+pub(crate) fn all_mids_data_type(dex: Option<&str>) -> DataType {
+    let metadata = dex.map(|dex| {
+        Params::new([("dex".to_owned(), serde_json::Value::String(dex.to_owned()))].into())
+    });
+
+    DataType::new("HyperliquidAllMids", metadata, None)
 }
 
 type BookCompletion = tokio::sync::oneshot::Sender<Result<(), HyperliquidWsError>>;
@@ -2401,7 +2401,7 @@ pub(crate) mod tests {
         enums::{AggressorSide, OrderStatus},
         identifiers::{AccountId, ClientOrderId, InstrumentId, Symbol, TradeId},
         instruments::{CryptoPerpetual, Instrument, InstrumentAny},
-        types::{Currency, Price, Quantity},
+        types::{Currency, Money, Price, Quantity},
     };
     use nautilus_network::{
         RECONNECTED,
@@ -2595,7 +2595,7 @@ pub(crate) mod tests {
             hash: "0x0".to_string(),
             oid: 123,
             crossed: false,
-            fee: Decimal::ZERO,
+            fee: dec!(0.012),
             tid: 456,
             liquidation: None,
             fee_token: Ustr::from("USDC"),
@@ -2613,9 +2613,9 @@ pub(crate) mod tests {
             payload_bytes: 0,
         };
 
-        let mut dispatch = || {
+        let mut dispatch = |fill: &WsFillData| {
             FeedHandler::handle_user_fills(
-                std::slice::from_ref(&fill),
+                std::slice::from_ref(fill),
                 context,
                 &instruments,
                 &cloid_cache,
@@ -2625,7 +2625,11 @@ pub(crate) mod tests {
             )
         };
 
-        let Some(NautilusWsMessage::ExecutionReports(first)) = dispatch() else {
+        let mut invalid = fill.clone();
+        invalid.fee = dec!(100000000000000);
+        assert!(dispatch(&invalid).is_none());
+
+        let Some(NautilusWsMessage::ExecutionReports(first)) = dispatch(&fill) else {
             panic!("Expected a fill report");
         };
 
@@ -2634,8 +2638,9 @@ pub(crate) mod tests {
         };
 
         assert_eq!(first.is_settlement, settlement);
+        assert_eq!(first.commission, Money::from("0.012 USDC"));
 
-        let duplicate = dispatch();
+        let duplicate = dispatch(&fill);
         if settlement {
             let Some(NautilusWsMessage::ExecutionReports(repeated)) = duplicate else {
                 panic!("Expected the settlement to be redelivered");

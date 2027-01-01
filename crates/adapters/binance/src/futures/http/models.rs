@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -1674,6 +1674,42 @@ impl BinanceFuturesAlgoOrder {
         treat_expired_as_canceled: bool,
         ts_init: UnixNanos,
     ) -> anyhow::Result<OrderStatusReport> {
+        self.validate_actual_order(actual)?;
+
+        let mut report = self.to_order_status_report(
+            account_id,
+            instrument_id,
+            price_precision,
+            size_precision,
+            ts_init,
+        )?;
+        let actual_report = actual.to_order_status_report(
+            account_id,
+            instrument_id,
+            price_precision,
+            size_precision,
+            treat_expired_as_canceled,
+            ts_init,
+        )?;
+        report.venue_order_id = actual_report.venue_order_id;
+        report.order_status = actual_report.order_status;
+        report.quantity = actual_report.quantity;
+        report.filled_qty = actual_report.filled_qty;
+        report.avg_px = actual_report.avg_px.or(report.avg_px);
+        report.expire_time = report.expire_time.or(actual_report.expire_time);
+        report.ts_last = actual_report.ts_last;
+
+        Ok(report)
+    }
+
+    pub(crate) fn validate_actual_order(&self, actual: &BinanceFuturesOrder) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            actual
+                .position_side
+                .zip(self.position_side)
+                .is_none_or(|(actual, parent)| actual == parent),
+            "Binance Futures conditional order position side mismatch"
+        );
         let expected_actual_order_id = self
             .actual_order_id
             .as_deref()
@@ -1703,30 +1739,7 @@ impl BinanceFuturesAlgoOrder {
             );
         }
 
-        let mut report = self.to_order_status_report(
-            account_id,
-            instrument_id,
-            price_precision,
-            size_precision,
-            ts_init,
-        )?;
-        let actual_report = actual.to_order_status_report(
-            account_id,
-            instrument_id,
-            price_precision,
-            size_precision,
-            treat_expired_as_canceled,
-            ts_init,
-        )?;
-        report.venue_order_id = actual_report.venue_order_id;
-        report.order_status = actual_report.order_status;
-        report.quantity = actual_report.quantity;
-        report.filled_qty = actual_report.filled_qty;
-        report.avg_px = actual_report.avg_px.or(report.avg_px);
-        report.expire_time = report.expire_time.or(actual_report.expire_time);
-        report.ts_last = actual_report.ts_last;
-
-        Ok(report)
+        Ok(())
     }
 
     fn parse_trigger_price(&self, price_precision: u8) -> anyhow::Result<Option<Price>> {

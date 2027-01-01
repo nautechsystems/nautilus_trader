@@ -27,6 +27,9 @@
 - `ws_account_all_positions_transaction_time.json` and `ws_account_all_assets_transaction_time.json`
   are constructed fixtures based on the existing account frames and the documented optional
   `transaction_time` envelope field.
+- `ws_bo_market_stats_update.json` and `ws_account_all_positions_bo_update.json` are constructed
+  binary-option WebSocket fixtures built from the `http_binary_option_events.json` stats schema and
+  the documented `bo_positions` envelope shape.
 - `ws_account_tx_metadata.json` uses synthetic transaction data to cover full and sparse updates.
 - `ws_order_book_subscribe_failed.json` is a constructed error fixture for subscription-failure
   routing tests. Its `channel` attribution is assumed until a genuine live 30012 frame is captured.

@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -23,21 +23,30 @@
 
 use std::{
     any::Any,
-    cell::{RefCell, UnsafeCell},
+    cell::{Cell, RefCell, UnsafeCell},
+    collections::VecDeque,
     fmt::Debug,
     rc::Rc,
 };
 
 use ahash::{AHashMap, AHashSet};
 use nautilus_model::identifiers::{ComponentId, TraderId};
+use smallvec::SmallVec;
 use thiserror::Error;
 use ustr::Ustr;
 
 use crate::{
-    actor::{Actor, access::AllocationGuard, callbacks_queued, registry::with_actor_registry},
+    actor::{
+        Actor,
+        access::{AllocationGuard, is_component_busy_sync},
+        callbacks_queued,
+        registry::with_actor_registry,
+    },
     cache::Cache,
     clock::Clock,
     enums::{ComponentState, ComponentTrigger},
+    messages::{data::DataResponseEnvelope, system::ComponentStateChanged},
+    msgbus::{self, MessagingSwitchboard},
 };
 
 /// Failure to acquire access to component state.
@@ -443,6 +452,7 @@ impl Lifecycle {
     }
 
     fn run<C: Component + ?Sized>(self, component: &mut C) -> anyhow::Result<()> {
+        let _active = ActiveComponentGuard::enter(std::ptr::from_ref(component).cast::<()>());
         self.begin(component)?;
         let result = self.hook(component);
         let mut retired = None;
@@ -521,6 +531,192 @@ impl ComponentState {
 
 thread_local! {
     static COMPONENT_REGISTRY: ComponentRegistry = ComponentRegistry::new();
+    static ACTIVE_COMPONENTS: RefCell<SmallVec<[*const (); 4]>> = RefCell::new(SmallVec::new());
+    static COMPONENT_STATE_DISPATCH: RefCell<ComponentStateDispatch> =
+        RefCell::new(ComponentStateDispatch::default());
+    static LIFECYCLE_STEP_DEPTH: Cell<usize> = const { Cell::new(0) };
+    static PENDING_SYNC_RESPONSES: RefCell<VecDeque<DataResponseEnvelope>> =
+        const { RefCell::new(VecDeque::new()) };
+}
+
+#[derive(Default)]
+struct ComponentStateDispatch {
+    active: bool,
+    pending: VecDeque<ComponentStateChanged>,
+}
+
+struct ComponentStateDispatchGuard;
+
+impl Drop for ComponentStateDispatchGuard {
+    fn drop(&mut self) {
+        COMPONENT_STATE_DISPATCH.with(|dispatch| {
+            let mut dispatch = dispatch.borrow_mut();
+            dispatch.active = false;
+            dispatch.pending.clear();
+        });
+    }
+}
+
+struct DrainStepGuard;
+
+impl Drop for DrainStepGuard {
+    fn drop(&mut self) {
+        let _ = LIFECYCLE_STEP_DEPTH.try_with(|depth| depth.set(depth.get().saturating_sub(1)));
+
+        if std::thread::panicking() {
+            let _ = PENDING_SYNC_RESPONSES.try_with(|pending| pending.borrow_mut().clear());
+        }
+    }
+}
+
+pub(crate) struct LifecycleStepGuard;
+
+impl LifecycleStepGuard {
+    pub(crate) fn enter() -> Self {
+        LIFECYCLE_STEP_DEPTH.with(|depth| depth.set(depth.get() + 1));
+        Self
+    }
+}
+
+impl Drop for LifecycleStepGuard {
+    fn drop(&mut self) {
+        let exited = LIFECYCLE_STEP_DEPTH
+            .try_with(|depth| {
+                let remaining = depth.get().saturating_sub(1);
+                depth.set(remaining);
+                remaining == 0
+            })
+            .unwrap_or(false);
+
+        if !exited {
+            return;
+        }
+
+        if std::thread::panicking() {
+            let _ = PENDING_SYNC_RESPONSES.try_with(|pending| pending.borrow_mut().clear());
+            return;
+        }
+
+        while let Some(envelope) = PENDING_SYNC_RESPONSES
+            .try_with(|pending| pending.borrow_mut().pop_front())
+            .ok()
+            .flatten()
+        {
+            LIFECYCLE_STEP_DEPTH.with(|depth| depth.set(depth.get() + 1));
+            let _drain_step = DrainStepGuard;
+            msgbus::send_response_envelope_direct(&envelope);
+        }
+    }
+}
+
+pub(crate) fn defer_sync_response_if_publishing(envelope: &DataResponseEnvelope) -> bool {
+    if callbacks_queued() || !is_publishing_component_state() {
+        return false;
+    }
+
+    LIFECYCLE_STEP_DEPTH.with(|depth| {
+        if depth.get() == 0 {
+            return false;
+        }
+
+        PENDING_SYNC_RESPONSES.with(|pending| pending.borrow_mut().push_back(envelope.clone()));
+        true
+    })
+}
+
+#[derive(Debug)]
+pub(crate) struct ActiveComponentGuard {
+    address: *const (),
+}
+
+impl ActiveComponentGuard {
+    pub(crate) fn enter(address: *const ()) -> Self {
+        ACTIVE_COMPONENTS.with(|active| active.borrow_mut().push(address));
+        Self { address }
+    }
+}
+
+impl Drop for ActiveComponentGuard {
+    fn drop(&mut self) {
+        let _ = ACTIVE_COMPONENTS.try_with(|active| {
+            let mut active = active.borrow_mut();
+            if let Some(pos) = active.iter().rposition(|addr| *addr == self.address) {
+                active.remove(pos);
+            }
+        });
+    }
+}
+
+pub(crate) fn is_active_component(address: *const ()) -> bool {
+    ACTIVE_COMPONENTS.with(|active| active.borrow().contains(&address))
+}
+
+pub(crate) fn is_publishing_component_state() -> bool {
+    COMPONENT_STATE_DISPATCH.with(|dispatch| dispatch.borrow().active)
+}
+
+// Strips module paths and generic arguments from the type name
+pub(crate) fn short_type_name<T: ?Sized>() -> Ustr {
+    let full = std::any::type_name::<T>();
+    let base = full.split('<').next().unwrap_or(full);
+    let short = base.rsplit("::").next().unwrap_or(base);
+    Ustr::from(short)
+}
+
+/// Ensures that any message bus registered on the current thread can accept a component state
+/// publication.
+///
+/// Succeeds when no message bus is registered on the current thread.
+///
+/// # Errors
+///
+/// Returns an error if the registered message bus is already borrowed.
+pub fn ensure_component_state_bus_available() -> anyhow::Result<()> {
+    if let Some(bus_rc) = msgbus::try_get_message_bus()
+        && bus_rc.try_borrow_mut().is_err()
+    {
+        anyhow::bail!("MessageBus is already borrowed");
+    }
+
+    Ok(())
+}
+
+/// Publishes a [`ComponentStateChanged`] event on the current thread's message bus.
+///
+/// Nested synchronous publications are queued FIFO and drained after the active publication
+/// finishes so all subscribers observe transitions in order. Does nothing when no message bus
+/// is registered on the current thread or when the bus is already borrowed.
+pub fn publish_component_state_changed(event: &ComponentStateChanged) {
+    let queued = COMPONENT_STATE_DISPATCH.with(|dispatch| {
+        let mut dispatch = dispatch.borrow_mut();
+        if dispatch.active {
+            dispatch.pending.push_back(event.clone());
+            true
+        } else {
+            dispatch.active = true;
+            false
+        }
+    });
+
+    if queued {
+        return;
+    }
+
+    let _guard = ComponentStateDispatchGuard;
+    publish_component_state_changed_now(event);
+
+    while let Some(next) =
+        COMPONENT_STATE_DISPATCH.with(|dispatch| dispatch.borrow_mut().pending.pop_front())
+    {
+        publish_component_state_changed_now(&next);
+    }
+}
+
+fn publish_component_state_changed_now(event: &ComponentStateChanged) {
+    let topic = MessagingSwitchboard::component_state_changed_topic(ComponentId::from(
+        event.component_id.as_str(),
+    ));
+    let _ = msgbus::try_publish_any(topic, event.as_any());
 }
 
 /// Registry for storing components with runtime borrow tracking.
@@ -730,6 +926,7 @@ fn with_registered_component<R>(
     id: &Ustr,
     f: impl FnOnce(&Rc<UnsafeCell<dyn Component>>) -> anyhow::Result<R>,
 ) -> anyhow::Result<R> {
+    let _lifecycle_step = LifecycleStepGuard::enter();
     let component = get_component(id)
         .ok_or_else(|| anyhow::anyhow!("Component '{id}' not found in global registry"))?;
     with_component_borrow(*id, |acquired| {
@@ -752,17 +949,17 @@ fn with_registered_component<R>(
 /// access ends. For any other component, the whole operation is one step.
 ///
 /// Under queued delivery each step holds checked access to the allocation, which excludes other
-/// checked access. Under synchronous delivery the access is unchecked.
+/// checked access. Under synchronous delivery it still rejects busy components (for example during
+/// `ComponentStateChanged` callbacks) and tracks active-component reentry.
 ///
 /// # Errors
 ///
-/// Returns an error if a transition is invalid, the hook fails, or the component is busy under
-/// queued delivery.
+/// Returns an error if a transition is invalid, the hook fails, or the component is busy.
 ///
 /// # Safety
 ///
-/// No reference to the component that a checked guard does not cover may be live while a step
-/// runs. Under synchronous delivery this applies to every other reference.
+/// No reference to the component that a checked or synchronous reentry guard does not cover may
+/// be live while a step runs.
 #[doc(hidden)]
 #[allow(unsafe_code)]
 pub unsafe fn run_lifecycle(
@@ -834,8 +1031,9 @@ pub fn deregister_component(id: &Ustr) {
 }
 
 // Runs `step` with access to `component`. Under queued delivery the access is checked and `None`
-// reports a busy component. Under synchronous delivery it is unchecked, so callers must exclude
-// overlapping access that a checked guard does not cover.
+// reports a busy component. Under synchronous delivery it rejects busy components via
+// `is_component_busy_sync` and tracks active reentry, while callers must still exclude other
+// overlapping access that those guards do not cover.
 unsafe fn step<R>(
     component: &Rc<UnsafeCell<dyn Component>>,
     step: impl FnOnce(&mut dyn Component) -> R,
@@ -845,8 +1043,20 @@ unsafe fn step<R>(
         return Some(step(&mut *guard));
     }
 
-    // SAFETY: The caller excludes overlapping access to this allocation
-    Some(step(unsafe { &mut *component.get() }))
+    let address = Rc::as_ptr(component).cast::<()>();
+    if is_component_busy_sync(address) {
+        return None;
+    }
+
+    let _lifecycle_step = LifecycleStepGuard::enter();
+
+    let result = {
+        let _active = ActiveComponentGuard::enter(address);
+        // SAFETY: The caller excludes overlapping access to this allocation
+        step(unsafe { &mut *component.get() })
+    };
+
+    Some(result)
 }
 
 // As `step`, with shared access for a step that only reads the component. Callers must exclude
@@ -860,6 +1070,12 @@ unsafe fn read<R>(
         return Some(step(&*guard));
     }
 
+    let address = Rc::as_ptr(component).cast::<()>();
+    if is_component_busy_sync(address) {
+        return None;
+    }
+
+    let _active = ActiveComponentGuard::enter(address);
     // SAFETY: The caller excludes mutable access to this allocation
     Some(step(unsafe { &*component.get() }))
 }
@@ -1943,6 +2159,20 @@ mod tests {
                 format!("Faulted access={step}"),
                 "retired state=Faulted access=free".to_string(),
             ]
+        );
+    }
+
+    #[rstest]
+    fn test_short_type_name_strips_module_path_and_generics() {
+        struct GenericComponent<T>(std::marker::PhantomData<T>);
+
+        assert_eq!(
+            short_type_name::<TestComponent>(),
+            Ustr::from("TestComponent")
+        );
+        assert_eq!(
+            short_type_name::<GenericComponent<String>>(),
+            Ustr::from("GenericComponent")
         );
     }
 }

@@ -1,5 +1,5 @@
 # -------------------------------------------------------------------------------------------------
-#  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+#  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 #  https://nautechsystems.io
 #
 #  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -405,7 +405,7 @@ def test_account_reconstruction_preserves_missing_field_error(
     ("field", "value"),
     [
         ("account_type", None),
-        ("base_currency", None),
+        ("base_currency", []),
         ("balances", None),
         ("margins", None),
         ("reported", None),

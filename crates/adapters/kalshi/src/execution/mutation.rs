@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -94,7 +94,7 @@ impl Mutation {
             &self.state,
             &self.ws_client,
             &self.cancellation,
-            Some(self.epoch),
+            self.epoch,
             None,
         );
         let result = self.send(&prepared).await;
@@ -145,7 +145,7 @@ impl Mutation {
                     || current.strategy_id().is_external())
                 && current.order_side() == self.order.order_side()
                 && current.venue_order_id() == self.order.venue_order_id()
-                && (matches!(&self.command, Command::Cancel(_))
+                && (matches!(&self.command, Command::Cancel(..))
                     || current.quantity() == self.order.quantity()
                         && current.price() == self.order.price()
                         && current.filled_qty() == self.order.filled_qty()),
@@ -388,21 +388,30 @@ impl Drop for Mutation {
 #[derive(Clone, Debug)]
 pub(super) enum Command {
     Modify(ModifyOrder),
-    Cancel(CancelOrder),
+    Cancel(CancelOrder, Option<UUID4>),
 }
 
 impl Command {
     pub(super) fn id(&self) -> UUID4 {
         match self {
             Self::Modify(cmd) => cmd.command_id,
-            Self::Cancel(cmd) => cmd.command_id,
+            Self::Cancel(cmd, _) => cmd.command_id,
+        }
+    }
+
+    pub(super) fn causation_id(&self) -> UUID4 {
+        match self {
+            Self::Modify(cmd) => cmd.command_id,
+            Self::Cancel(cmd, outcome_causation_id) => {
+                outcome_causation_id.unwrap_or(cmd.command_id)
+            }
         }
     }
 
     pub(super) fn client_order_id(&self) -> ClientOrderId {
         match self {
             Self::Modify(cmd) => cmd.client_order_id,
-            Self::Cancel(cmd) => cmd.client_order_id,
+            Self::Cancel(cmd, _) => cmd.client_order_id,
         }
     }
 
@@ -442,77 +451,61 @@ impl Command {
     ) -> OrderEventAny {
         let now = get_atomic_clock_realtime().get_time_ns();
 
-        match self {
-            Self::Modify(cmd) => {
-                let mut event = OrderModifyRejected::new(
-                    order.trader_id(),
-                    order.strategy_id(),
-                    order.instrument_id(),
-                    order.client_order_id(),
-                    reason.into(),
-                    UUID4::new(),
-                    ts_event,
-                    now,
-                    false,
-                    order.venue_order_id(),
-                    Some(emitter.account_id()),
-                );
-
-                event.causation_id = Some(cmd.command_id);
-
-                if denied {
-                    OrderEventAny::ModifyDenied(OrderModifyDenied {
-                        trader_id: event.trader_id,
-                        strategy_id: event.strategy_id,
-                        instrument_id: event.instrument_id,
-                        client_order_id: event.client_order_id,
-                        reason: event.reason,
-                        event_id: event.event_id,
-                        ts_event: event.ts_event,
-                        ts_init: event.ts_init,
-                        venue_order_id: event.venue_order_id,
-                        account_id: event.account_id,
-                        causation_id: event.causation_id,
-                    })
-                } else {
-                    OrderEventAny::ModifyRejected(event)
-                }
-            }
-            Self::Cancel(cmd) => {
-                let mut event = OrderCancelRejected::new(
-                    order.trader_id(),
-                    order.strategy_id(),
-                    order.instrument_id(),
-                    order.client_order_id(),
-                    reason.into(),
-                    UUID4::new(),
-                    ts_event,
-                    now,
-                    false,
-                    order.venue_order_id(),
-                    Some(emitter.account_id()),
-                );
-
-                event.causation_id = Some(cmd.command_id);
-
-                if denied {
-                    OrderEventAny::CancelDenied(OrderCancelDenied {
-                        trader_id: event.trader_id,
-                        strategy_id: event.strategy_id,
-                        instrument_id: event.instrument_id,
-                        client_order_id: event.client_order_id,
-                        reason: event.reason,
-                        event_id: event.event_id,
-                        ts_event: event.ts_event,
-                        ts_init: event.ts_init,
-                        venue_order_id: event.venue_order_id,
-                        account_id: event.account_id,
-                        causation_id: event.causation_id,
-                    })
-                } else {
-                    OrderEventAny::CancelRejected(event)
-                }
-            }
+        match (self, denied) {
+            (Self::Modify(_), true) => OrderEventAny::ModifyDenied(OrderModifyDenied::new(
+                order.trader_id(),
+                order.strategy_id(),
+                order.instrument_id(),
+                order.client_order_id(),
+                reason.into(),
+                UUID4::new(),
+                ts_event,
+                now,
+                order.venue_order_id(),
+                Some(emitter.account_id()),
+                Some(self.causation_id()),
+            )),
+            (Self::Modify(_), false) => OrderEventAny::ModifyRejected(OrderModifyRejected::new(
+                order.trader_id(),
+                order.strategy_id(),
+                order.instrument_id(),
+                order.client_order_id(),
+                reason.into(),
+                UUID4::new(),
+                ts_event,
+                now,
+                false,
+                order.venue_order_id(),
+                Some(emitter.account_id()),
+                Some(self.causation_id()),
+            )),
+            (Self::Cancel(..), true) => OrderEventAny::CancelDenied(OrderCancelDenied::new(
+                order.trader_id(),
+                order.strategy_id(),
+                order.instrument_id(),
+                order.client_order_id(),
+                reason.into(),
+                UUID4::new(),
+                ts_event,
+                now,
+                order.venue_order_id(),
+                Some(emitter.account_id()),
+                Some(self.causation_id()),
+            )),
+            (Self::Cancel(..), false) => OrderEventAny::CancelRejected(OrderCancelRejected::new(
+                order.trader_id(),
+                order.strategy_id(),
+                order.instrument_id(),
+                order.client_order_id(),
+                reason.into(),
+                UUID4::new(),
+                ts_event,
+                now,
+                false,
+                order.venue_order_id(),
+                Some(emitter.account_id()),
+                Some(self.causation_id()),
+            )),
         }
     }
 }
@@ -520,6 +513,7 @@ impl Command {
 #[derive(Debug)]
 pub(super) struct PendingMutation {
     pub(super) command_id: UUID4,
+    pub(super) causation_id: UUID4,
     pub(super) started: UnixNanos,
     pub(super) dispatched: bool,
     pub(super) acknowledgement: Option<Acknowledgement>,
@@ -527,6 +521,23 @@ pub(super) struct PendingMutation {
 }
 
 impl PendingMutation {
+    pub(super) fn matches_update(&self, quantity: Quantity, price: Price) -> bool {
+        self.dispatched
+            && self.terms.is_some_and(|(target_qty, target_price)| {
+                price == target_price
+                    && (quantity == target_qty
+                        || self
+                            .acknowledgement
+                            .as_ref()
+                            .is_some_and(|ack| ack.remaining.is_some())
+                            && quantity >= target_qty)
+            })
+    }
+
+    pub(super) fn matches_cancel(&self) -> bool {
+        self.dispatched && self.terms.is_none()
+    }
+
     pub(super) fn covered(&self, order: &OrderAny, source_ts: UnixNanos) -> bool {
         if order.is_closed() {
             return true;
@@ -595,16 +606,15 @@ fn prepare(
         "Kalshi change requires an open venue limit order"
     );
 
-    let Command::Modify(cmd) = command else {
-        let Command::Cancel(cmd) = command else {
-            unreachable!()
-        };
-
-        anyhow::ensure!(
-            cmd.params.as_ref().is_none_or(|params| params.is_empty()),
-            "unsupported Kalshi cancel parameters"
-        );
-        return Ok(Prepared::Cancel);
+    let cmd = match command {
+        Command::Modify(cmd) => cmd,
+        Command::Cancel(cmd, _) => {
+            anyhow::ensure!(
+                cmd.params.as_ref().is_none_or(|params| params.is_empty()),
+                "unsupported Kalshi cancel parameters"
+            );
+            return Ok(Prepared::Cancel);
+        }
     };
 
     anyhow::ensure!(
@@ -661,6 +671,7 @@ fn prepare(
         None,
         None,
         false,
+        Some(cmd.command_id),
     );
 
     target.apply(OrderEventAny::Updated(event))?;
@@ -729,6 +740,7 @@ mod tests {
                 UnixNanos::from(2),
                 UnixNanos::from(2),
                 false,
+                None,
             )))
             .unwrap();
         order
@@ -753,6 +765,7 @@ mod tests {
                 None,
                 Some(Money::zero(Currency::USD())),
                 None,
+                None,
             )))
             .unwrap();
 
@@ -768,6 +781,7 @@ mod tests {
             None,
             UUID4::new(),
             UnixNanos::from(4),
+            None,
             None,
             None,
         );
@@ -839,8 +853,11 @@ mod tests {
             .price(Price::from(price))
             .build();
 
+        let command_id = UUID4::new();
+
         let pending = PendingMutation {
-            command_id: UUID4::new(),
+            command_id,
+            causation_id: command_id,
             started: UnixNanos::from(100),
             dispatched: true,
             acknowledgement: acknowledged.map(|ts| Acknowledgement {
@@ -870,6 +887,7 @@ mod tests {
             UUID4::new(),
             UnixNanos::from(1),
             UnixNanos::from(1),
+            None,
         );
 
         order.apply(OrderEventAny::Submitted(submitted)).unwrap();
@@ -885,6 +903,7 @@ mod tests {
             UnixNanos::from(2),
             UnixNanos::from(2),
             false,
+            None,
         );
 
         order.apply(OrderEventAny::Accepted(accepted)).unwrap();
@@ -905,6 +924,7 @@ mod tests {
             UnixNanos::from(3),
             None,
             None,
+            None,
         );
 
         {
@@ -914,6 +934,7 @@ mod tests {
                 id,
                 PendingMutation {
                     command_id: command.command_id,
+                    causation_id: command.command_id,
                     started: UnixNanos::from(3),
                     dispatched: false,
                     acknowledgement: None,

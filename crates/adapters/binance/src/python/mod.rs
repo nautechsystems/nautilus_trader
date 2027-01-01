@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -137,6 +137,27 @@ fn py_decode_binance_futures_client_order_id(encoded: &str) -> String {
     decode_broker_id(encoded, BINANCE_NAUTILUS_FUTURES_BROKER_ID)
 }
 
+/// Registers Binance custom data codecs and Python extractors.
+///
+/// Safe to call multiple times (idempotent).
+///
+/// # Errors
+///
+/// Returns an error if registering any Python extractor fails.
+pub fn register_custom_data() -> PyResult<()> {
+    register_binance_custom_data();
+    ensure_rust_extractor_registered::<BinanceBar>().map_err(to_pyruntime_err)?;
+    ensure_rust_extractor_registered::<BinanceFuturesLiquidation>().map_err(to_pyruntime_err)?;
+    ensure_rust_extractor_registered::<BinanceFuturesTicker>().map_err(to_pyruntime_err)?;
+    ensure_rust_extractor_registered::<BinanceSpotTicker>().map_err(to_pyruntime_err)?;
+    ensure_rust_extractor_registered::<BinanceFuturesMarkPriceUpdate>()
+        .map_err(to_pyruntime_err)?;
+    ensure_rust_extractor_registered::<BinanceFuturesOpenInterest>().map_err(to_pyruntime_err)?;
+    ensure_rust_extractor_registered::<BinanceFuturesOpenInterestHist>()
+        .map_err(to_pyruntime_err)?;
+    Ok(())
+}
+
 /// Binance adapter Python module.
 ///
 /// Exposed through `nautilus_trader.adapters.binance`.
@@ -199,14 +220,7 @@ pub fn binance(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
         m
     )?)?;
 
-    register_binance_custom_data();
-    let _result = ensure_rust_extractor_registered::<BinanceBar>();
-    let _result = ensure_rust_extractor_registered::<BinanceFuturesLiquidation>();
-    let _result = ensure_rust_extractor_registered::<BinanceFuturesTicker>();
-    let _result = ensure_rust_extractor_registered::<BinanceSpotTicker>();
-    let _result = ensure_rust_extractor_registered::<BinanceFuturesMarkPriceUpdate>();
-    let _result = ensure_rust_extractor_registered::<BinanceFuturesOpenInterest>();
-    let _result = ensure_rust_extractor_registered::<BinanceFuturesOpenInterestHist>();
+    register_custom_data()?;
 
     let registry = get_global_pyo3_registry();
 

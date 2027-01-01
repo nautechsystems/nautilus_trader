@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -81,6 +81,7 @@ impl OrderSubmitted {
         event_id: UUID4,
         ts_event: UnixNanos,
         ts_init: UnixNanos,
+        causation_id: Option<UUID4>,
     ) -> Self {
         Self {
             trader_id,
@@ -91,7 +92,7 @@ impl OrderSubmitted {
             event_id,
             ts_event,
             ts_init,
-            causation_id: None,
+            causation_id,
         }
     }
 }
@@ -324,6 +325,7 @@ mod tests {
             UUID4::default(),
             UnixNanos::from(1_000_000_000),
             UnixNanos::from(2_000_000_000),
+            None,
         )
     }
 

@@ -199,6 +199,9 @@ the best-effort persistence policy, so their persistence failures are logged wit
 - Startup restores supported, successfully persisted general data, currencies, instruments,
   instrument closes, synthetics, accounts, orders, and positions. Postgres also restores previously
   stored Greeks and yield curves regardless of the write filter.
+- Startup restores the [closed cycles](positions.md#restarts) archived for each loaded position. For an
+  unreadable cycle or a gap in the archive, it logs an `ERROR` and continues with the readable cycles, so
+  historical realized PnL is incomplete. It cannot detect cycles missing from the end of the archive.
 - `Cache::add` rejects keys starting with `position_oms:`. The prefix is reserved for position OMS metadata.
 - Loading replaces Greeks and yield curves already in memory; Redis loads empty maps.
 - Instrument closes persist whenever a backing is configured, regardless of `save_market_data`:
@@ -637,10 +640,10 @@ open_orders = self.cache.orders_open()
 # Orders that have completed their lifecycle
 closed_orders = self.cache.orders_closed()
 
-# Orders being simulated locally by the system
+# Non-closed orders with an emulation trigger
 emulated_orders = self.cache.orders_emulated()
 
-# Orders submitted (or modified) to venue, but not yet confirmed
+# Orders with no emulation trigger and status SUBMITTED, PENDING_UPDATE, or PENDING_CANCEL
 inflight_orders = self.cache.orders_inflight()
 
 # Orders still managed locally (initialized, emulated, or released)
@@ -655,10 +658,10 @@ is_open = self.cache.is_order_open(client_order_id)
 # Checks if an order is closed
 is_closed = self.cache.is_order_closed(client_order_id)
 
-# Checks if an order is being simulated locally
+# Checks for a non-closed order with an emulation trigger
 is_emulated = self.cache.is_order_emulated(client_order_id)
 
-# Checks if an order is submitted or modified, but not yet confirmed
+# Checks the same in-flight status filter as orders_inflight()
 is_inflight = self.cache.is_order_inflight(client_order_id)
 
 # Checks if an order is still managed locally

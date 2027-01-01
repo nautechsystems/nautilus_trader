@@ -228,7 +228,8 @@ You can combine it with `skip_catalog_data`. Use `"catalog_name"` to select a re
 Write-back requires a client that reports completion explicitly, such as Databento, OKX, or a Python adapter.
 OKX reports completion only for instrument requests whose fetches and parsing all succeeded, and for bar, trade, and
 funding rate windows it returned in full; see [OKX historical requests](../../integrations/okx.md#historical-requests).
-Other clients return data without updating the catalog and log why write-back is skipped.
+Other clients reply with data only. The engine returns that data without updating the catalog and logs a warning,
+unless the reply's `params` set `update_catalog` to `False`.
 
 Write-back applies these coverage rules:
 
@@ -448,6 +449,7 @@ All of these query methods use UNIX nanosecond time bounds and accept a DataFusi
 [Migrate the catalog](../../how_to/migrate_parquet_catalog.md) before filtering on a record column that a later version
 added. In a directory that mixes older and later files, the older rows read as null, so a filter such as
 `is_settlement = false` skips them without an error. In a directory with only older files, the query fails.
+[Consolidating](#consolidate-catalog) a mixed directory also adds the missing columns to the rows it merges.
 :::
 
 Parquet and Feather `ExecutionMassStatus` files that predate the following columns stay readable without a filter on
@@ -536,9 +538,17 @@ validation, earlier directories stay consolidated and later ones are not process
 full span as covered, including gaps. Instrument snapshots can contain gaps, so a strict catalog-wide
 call can stop at an instrument directory.
 
-Record files written before an optional column was added do not merge with later files in the same directory.
-Consolidation stops there with a `field schemas differ` error.
-[Migrate the catalog](../../how_to/migrate_parquet_catalog.md) first.
+A record directory can mix files written before and after a version added optional columns. Consolidation adds the
+missing columns to the older rows and stores the value that each row decodes to. For example, an older `FillReport`
+stores `is_settlement = false` instead of null, so a filter on that value finds it.
+
+- **Same columns in every file**: The combined file keeps only those columns, even if a later version added more.
+  [Migrate the catalog](../../how_to/migrate_parquet_catalog.md) before filtering on the added columns.
+- **Incompatible columns**: Consolidation stops with a `field schemas differ` error if the column names, types, or
+  counts still differ. Examples are a file that lacks a required column, or one that lacks a column before another
+  that it has.
+- **Unreadable rows**: Consolidation stops if it needs to add columns to a row that it cannot decode, such as one with
+  an unregistered currency. The source files stay unchanged.
 
 When these methods merge Parquet files directly, each directory merge accepts up to 256 MiB of
 stored source data and 512 MiB of decoded Arrow array data. Sorting and deduplication reserve

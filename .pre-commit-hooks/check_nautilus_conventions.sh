@@ -6,8 +6,12 @@
 #    but fully qualify std::fmt::Formatter and std::fmt::Result (do not import them)
 # 3. debug_struct should always use stringify! macro for its value
 # 4. Deprecated Atomic::fetch_update is banned (renamed to try_update upstream)
+# 5. Adapters should not box strings or byte slices: shrinking a secret's buffer
+#    can leave an unzeroized copy in freed memory
 #
-# Use '// nautilus-import-ok' comment to allow specific exceptions
+# Use '// nautilus-import-ok' comment to allow specific import exceptions
+# Use '// box-ok: <reason>' comment, on the line or alone on the line above, to allow a
+# specific boxed string or byte slice
 
 set -euo pipefail
 
@@ -479,8 +483,58 @@ else
   echo "No deprecated fetch_update usage found"
 fi
 
+# Check for boxed strings and byte slices in adapters
+echo "Checking for boxed strings and byte slices in adapters..."
+
+BOX_VIOLATIONS=0
+box_status=0
+box_output=$(rg_workspace -n --no-heading \
+  '\bBox(::)?<(str|\[u8\])>|\binto_boxed_(str|slice)\b' \
+  crates/adapters --type rust) || box_status=$?
+
+# ripgrep exits 1 for no matches and 2 when it cannot complete the search
+if [ $box_status -gt 1 ]; then
+  echo -e "${RED}Error:${NC} Could not search crates/adapters for boxed strings and byte slices"
+  exit 1
+fi
+
+while IFS= read -r line; do
+  if [[ "$line" =~ ^([^:]+):([0-9]+):(.*)$ ]]; then
+    file="${BASH_REMATCH[1]}"
+    line_num="${BASH_REMATCH[2]}"
+    line_content="${BASH_REMATCH[3]}"
+
+    if [[ "$line_content" =~ ^[[:space:]]*// || "$line_content" =~ //\ box-ok:\ [^[:space:]] ]]; then
+      continue
+    fi
+
+    # rustfmt moves a trailing comment off a function signature, so accept a marker above it
+    if [[ "$line_num" -gt 1 ]]; then
+      prev_line=$(sed -n "$((line_num - 1))p" "$file")
+      if [[ "$prev_line" =~ ^[[:space:]]*//\ box-ok:\ [^[:space:]] ]]; then
+        continue
+      fi
+    fi
+
+    echo -e "${RED}Error:${NC} Boxed string or byte slice in $file:$line_num"
+    echo "  ${line_content:0:100}"
+    BOX_VIOLATIONS=$((BOX_VIOLATIONS + 1))
+  fi
+done <<< "$box_output"
+
+if [ $BOX_VIOLATIONS -gt 0 ]; then
+  echo
+  echo -e "${RED}Found $BOX_VIOLATIONS boxed string or byte slice violation(s)${NC}"
+  echo
+  echo -e "${YELLOW}To fix:${NC} Store secrets in SecretString or Zeroizing<Vec<u8>>"
+  echo "  If the value is not a secret, or its buffer cannot shrink, add: // box-ok: <reason>"
+  echo "  See: docs/developer_guide/adapters.md#use-secretstring-safely"
+else
+  echo "No boxed strings or byte slices found in adapters"
+fi
+
 # Exit with error if any violations found
-if [ $VIOLATIONS -gt 0 ] || [ $FMT_VIOLATIONS -gt 0 ] || [ "$GOT_VIOLATIONS" -gt 0 ] || [ $MACRO_VIOLATIONS -gt 0 ] || [ $MODULE_VIOLATIONS -gt 0 ] || [ $FETCH_UPDATE_VIOLATIONS -gt 0 ]; then
+if [ $VIOLATIONS -gt 0 ] || [ $FMT_VIOLATIONS -gt 0 ] || [ "$GOT_VIOLATIONS" -gt 0 ] || [ $MACRO_VIOLATIONS -gt 0 ] || [ $MODULE_VIOLATIONS -gt 0 ] || [ $FETCH_UPDATE_VIOLATIONS -gt 0 ] || [ $BOX_VIOLATIONS -gt 0 ]; then
   exit 1
 fi
 

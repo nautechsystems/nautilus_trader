@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -50,7 +50,11 @@ use nautilus_coinbase::{
     },
     config::CoinbaseExecutionClientConfig,
     execution::CoinbaseExecutionClient,
-    http::{client::CoinbaseHttpClient, parse::parse_instrument},
+    http::{
+        client::{CoinbaseHttpClient, CoinbaseRawHttpClient},
+        parse::parse_instrument,
+        query::FillListQuery,
+    },
 };
 use nautilus_common::{
     cache::Cache,
@@ -936,6 +940,96 @@ async fn test_exec_client_request_fill_reports_paginates_selector(
         fill_requests[1].raw_query,
         format!("{expected_query}&cursor=fillpage2")
     );
+}
+
+#[rstest]
+#[case::raw_unbounded(false, None, "")]
+#[case::raw_limit(false, Some(2), "limit=2")]
+#[case::targeted_limit(true, Some(2), "order_ids=venue-1&limit=2")]
+#[tokio::test]
+async fn test_fill_history_preserves_caller_limit(
+    #[case] targeted: bool,
+    #[case] limit: Option<u32>,
+    #[case] query: &str,
+) {
+    const PATH: &str = "/orders/historical/fills";
+    let state = TestState::default();
+    state.enqueue(
+        PATH,
+        json!({"fills": [fill_json("trade-1", "venue-1", "BTC-USD")], "cursor": "next"}),
+    );
+
+    let cursor = if limit.is_some() { "unused" } else { "" };
+    state.enqueue(
+        PATH,
+        json!({
+            "fills": [
+                fill_json("trade-2", "venue-1", "BTC-USD"),
+                fill_json("trade-3", "venue-1", "BTC-USD"),
+            ],
+            "cursor": cursor,
+        }),
+    );
+
+    let addr = start_mock_server(state.clone()).await;
+    let trade_ids: Vec<_> = if targeted {
+        let client = create_http_client(addr);
+        bootstrap_btc_usd_instrument(&client).await;
+        let reports = client
+            .request_fill_reports(
+                account_id(),
+                None,
+                Some(VenueOrderId::from("venue-1")),
+                None,
+                None,
+                limit,
+            )
+            .await
+            .unwrap();
+        reports.iter().map(|fill| fill.trade_id).collect()
+    } else {
+        let client = CoinbaseRawHttpClient::from_credentials(
+            &test_api_key(),
+            &test_pem_key(),
+            CoinbaseEnvironment::Live,
+            10,
+            None,
+            None,
+        )
+        .unwrap();
+        client.set_base_url(format!("http://{addr}"));
+
+        let query = FillListQuery {
+            limit,
+            ..Default::default()
+        };
+
+        let fills = client.fetch_all_fills(&query).await.unwrap();
+        fills
+            .iter()
+            .map(|fill| TradeId::from(fill.trade_id.as_str()))
+            .collect()
+    };
+
+    let mut expected = vec![TradeId::from("trade-1"), TradeId::from("trade-2")];
+    if limit.is_none() {
+        expected.push(TradeId::from("trade-3"));
+    }
+
+    let next = if query.is_empty() {
+        "cursor=next".to_owned()
+    } else {
+        format!("{query}&cursor=next")
+    };
+
+    let queries: Vec<_> = state
+        .requests_for(PATH)
+        .into_iter()
+        .map(|r| r.raw_query)
+        .collect();
+
+    assert_eq!(trade_ids, expected);
+    assert_eq!(queries, [query, next.as_str()]);
 }
 
 #[rstest]
@@ -1885,6 +1979,7 @@ fn make_cancel_order(
         UnixNanos::default(),
         None,
         None,
+        None,
     )
 }
 
@@ -2320,10 +2415,9 @@ async fn test_exec_submit_order_market_buy_with_quote_qty(
 
 async fn assert_exec_submit_order_configuration(order: &OrderAny, expected_configuration: &Value) {
     let state = TestState::default();
-    state.enqueue(
-        "/orders",
-        create_order_success_response("venue-accepted", "O-SUPPORTED-TIF"),
-    );
+    let mut response = create_order_success_response("venue-accepted", "O-SUPPORTED-TIF");
+    response["success_response"]["side"] = order.order_side().to_string().into();
+    state.enqueue("/orders", response);
     let addr = start_mock_server(state.clone()).await;
     let (mut client, mut rx, cache) =
         make_exec_client_with_events_and_cache(addr, AccountType::Cash);
@@ -2565,6 +2659,7 @@ async fn test_exec_submit_order_list_denies_all_orders() {
         None,
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
     );
 
@@ -2946,6 +3041,7 @@ async fn test_exec_modify_order_http_failure_does_not_emit_modify_rejected() {
         UnixNanos::default(),
         None,
         None,
+        None,
     );
 
     client.modify_order(cmd).unwrap();
@@ -3008,6 +3104,7 @@ async fn test_exec_batch_cancel_partial_failure_uses_child_cancel_identity() {
         cancels,
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     );
@@ -3079,7 +3176,7 @@ async fn test_batch_cancel_repeated_target_resolves_each_command(#[values(1, 2)]
 
     let causes: Vec<_> = cancels.iter().map(|cmd| cmd.command_id).collect();
     for cause in &causes {
-        let mut pending = OrderPendingCancel::new(
+        let pending = OrderPendingCancel::new(
             order.trader_id(),
             order.strategy_id(),
             order.instrument_id(),
@@ -3090,8 +3187,9 @@ async fn test_batch_cancel_repeated_target_resolves_each_command(#[values(1, 2)]
             1.into(),
             false,
             Some(venue),
+            Some(*cause),
         );
-        pending.causation_id = Some(*cause);
+
         order.apply(OrderEventAny::PendingCancel(pending)).unwrap();
     }
 
@@ -3104,6 +3202,7 @@ async fn test_batch_cancel_repeated_target_resolves_each_command(#[values(1, 2)]
             cancels,
             UUID4::new(),
             0.into(),
+            None,
             None,
             None,
         ))
@@ -3193,6 +3292,7 @@ async fn test_exec_batch_cancel_http_failure_does_not_emit_cancel_rejected() {
         UnixNanos::default(),
         None,
         None,
+        None,
     );
 
     client.batch_cancel_orders(cmd).unwrap();
@@ -3231,6 +3331,7 @@ async fn test_exec_batch_cancel_without_venue_id_does_not_emit_cancel_rejected()
         )],
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     );
@@ -3276,6 +3377,7 @@ async fn test_exec_cancel_all_http_failure_does_not_emit_cancel_rejected() {
         None,
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     );

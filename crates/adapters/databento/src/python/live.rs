@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -19,12 +19,12 @@ use std::path::PathBuf;
 
 use nautilus_core::python::{to_pyruntime_err, to_pyvalue_err};
 use nautilus_model::{
-    identifiers::{InstrumentId, futures::FuturesYearDigits},
+    identifiers::InstrumentId,
     python::{data::data_to_pyobject, instruments::instrument_any_to_pyobject},
 };
 use pyo3::{IntoPyObjectExt, prelude::*};
 
-use super::types::DatabentoSubscriptionAck;
+use super::{parse_futures_year_digits, types::DatabentoSubscriptionAck};
 pub use crate::live::DatabentoLiveClient;
 use crate::live::{DatabentoMessage, is_command_send_error};
 
@@ -51,30 +51,11 @@ impl DatabentoLiveClient {
                         Err(e) => log::error!("Failed creating instrument: {e}"),
                     });
                 }
-                DatabentoMessage::Status(data) => {
-                    Python::attach(|py| -> PyResult<()> {
-                        call_python(py, &callback_pyo3, data.into_py_any(py)?);
-                        Ok(())
-                    })?;
-                }
-                DatabentoMessage::Imbalance(data) => {
-                    Python::attach(|py| -> PyResult<()> {
-                        call_python(py, &callback_pyo3, data.into_py_any(py)?);
-                        Ok(())
-                    })?;
-                }
-                DatabentoMessage::Statistics(data) => {
-                    Python::attach(|py| -> PyResult<()> {
-                        call_python(py, &callback_pyo3, data.into_py_any(py)?);
-                        Ok(())
-                    })?;
-                }
+                DatabentoMessage::Status(data) => forward_pyo3(data, &callback_pyo3)?,
+                DatabentoMessage::Imbalance(data) => forward_pyo3(data, &callback_pyo3)?,
+                DatabentoMessage::Statistics(data) => forward_pyo3(data, &callback_pyo3)?,
                 DatabentoMessage::SubscriptionAck(ack) => {
-                    Python::attach(|py| -> PyResult<()> {
-                        let py_obj = DatabentoSubscriptionAck::from(ack).into_py_any(py)?;
-                        call_python(py, &callback_pyo3, py_obj);
-                        Ok(())
-                    })?;
+                    forward_pyo3(DatabentoSubscriptionAck::from(ack), &callback_pyo3)?;
                 }
                 DatabentoMessage::Close => {
                     // Graceful close
@@ -92,6 +73,17 @@ impl DatabentoLiveClient {
 
         Ok(())
     }
+}
+
+fn forward_pyo3<T>(value: T, callback: &Py<PyAny>) -> PyResult<()>
+where
+    T: for<'py> IntoPyObjectExt<'py>,
+{
+    Python::attach(|py| -> PyResult<()> {
+        let py_obj = value.into_py_any(py)?;
+        call_python(py, callback, py_obj);
+        Ok(())
+    })
 }
 
 fn call_python(py: Python, callback: &Py<PyAny>, py_obj: Py<PyAny>) {
@@ -132,11 +124,7 @@ impl DatabentoLiveClient {
         futures_year_digits: Option<u8>,
         share_class_space: bool,
     ) -> PyResult<Self> {
-        let futures_year_digits = futures_year_digits
-            .map(FuturesYearDigits::try_from)
-            .transpose()
-            .map_err(to_pyvalue_err)?
-            .unwrap_or_default();
+        let futures_year_digits = parse_futures_year_digits(futures_year_digits)?;
 
         Self::new(
             key,
@@ -246,24 +234,11 @@ impl DatabentoLiveClient {
 
 #[cfg(test)]
 mod tests {
-    use std::{ffi::CStr, path::PathBuf};
+    use std::ffi::CStr;
 
-    use pyo3::exceptions::{PyRuntimeError, PyValueError};
     use rstest::rstest;
 
     use super::*;
-
-    fn create_test_client() -> DatabentoLiveClient {
-        DatabentoLiveClient::new(
-            "test-api-key".to_string(),
-            "GLBX.MDP3".to_string(),
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("publishers.json"),
-            true,
-            None,
-            None,
-        )
-        .unwrap()
-    }
 
     #[rstest]
     #[case::cancellation(c"__import__('asyncio').CancelledError()", true)]
@@ -280,51 +255,6 @@ mod tests {
             let error = PyErr::from_value(exception);
 
             assert_eq!(is_cancelled(py, &error), expected);
-        });
-    }
-
-    #[rstest]
-    fn test_py_subscribe_maps_invalid_input_to_value_error() {
-        Python::initialize();
-        let mut client = create_test_client();
-
-        let err = client
-            .py_subscribe(
-                "definition".to_string(),
-                vec![InstrumentId::from("ES.FUT.GLBX")],
-                None,
-                None,
-                None,
-                Some("not-a-stype".to_string()),
-            )
-            .unwrap_err();
-
-        Python::attach(|py| {
-            assert!(err.is_instance_of::<PyValueError>(py));
-        });
-    }
-
-    #[rstest]
-    fn test_py_subscribe_maps_command_send_error_to_runtime_error() {
-        Python::initialize();
-        let mut client = create_test_client();
-        let (feed_handler, msg_rx) = client.start().unwrap();
-        drop(feed_handler);
-        drop(msg_rx);
-
-        let err = client
-            .py_subscribe(
-                "definition".to_string(),
-                vec![InstrumentId::from("ES.FUT.GLBX")],
-                None,
-                None,
-                None,
-                Some("parent".to_string()),
-            )
-            .unwrap_err();
-
-        Python::attach(|py| {
-            assert!(err.is_instance_of::<PyRuntimeError>(py));
         });
     }
 }

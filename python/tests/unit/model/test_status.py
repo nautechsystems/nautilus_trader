@@ -1,5 +1,5 @@
 # -------------------------------------------------------------------------------------------------
-#  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+#  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 #  https://nautechsystems.io
 #
 #  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -192,8 +192,7 @@ def test_instrument_close_repr(audusd_id: InstrumentId) -> None:
 
     r = repr(close)
 
-    assert "0.75000" in r
-    assert "END_OF_SESSION" in r
+    assert r == "InstrumentClose(AUD/USD.SIM,0.75000,END_OF_SESSION,0)"
 
 
 def test_instrument_close_to_dict_and_from_dict_roundtrip(audusd_id: InstrumentId) -> None:

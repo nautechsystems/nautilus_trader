@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -127,6 +127,8 @@ pub struct ModifyIntent {
     pub old_venue_order_id: Option<VenueOrderId>,
     /// User-intended absolute total quantity for the replacement.
     pub target_qty: Quantity,
+    /// Command ID of the modify command that originated this intent, if any.
+    pub command_id: Option<UUID4>,
     /// Exact venue request sent, used to size a corrective reduce.
     pub sent_request: Option<HyperliquidExchangePlaceOrderRequest>,
 }
@@ -504,6 +506,7 @@ impl WsDispatchState {
         client_order_id: ClientOrderId,
         old_venue_order_id: VenueOrderId,
         target_qty: Quantity,
+        command_id: Option<UUID4>,
     ) -> u64 {
         let mut chain = self
             .pending_modify_chains
@@ -515,6 +518,7 @@ impl WsDispatchState {
             generation,
             old_venue_order_id: Some(old_venue_order_id),
             target_qty,
+            command_id,
             sent_request: None,
         });
 
@@ -632,20 +636,21 @@ impl WsDispatchState {
         new_venue_order_id: VenueOrderId,
     ) -> Option<ModifyIntent> {
         self.claim_modify_intent(client_order_id, new_venue_order_id)
-            .map(|(intent, _)| intent)
+            .map(|(intent, _, _)| intent)
     }
 
     fn claim_modify_intent(
         &self,
         client_order_id: &ClientOrderId,
         new_venue_order_id: VenueOrderId,
-    ) -> Option<(ModifyIntent, Option<UUID4>)> {
+    ) -> Option<(ModifyIntent, Option<UUID4>, bool)> {
         let mut chain = self.pending_modify_chains.get_mut(client_order_id)?;
         let acceptance_id = chain
             .acceptance_id
             .take()
             .filter(|_| chain.next_generation == 1);
         let claimed = chain.intents.pop_front();
+        let is_unambiguous = chain.next_generation == 1 && chain.intents.is_empty();
         chain.held_cancel = None;
         if let Some(next) = chain.intents.front_mut() {
             next.old_venue_order_id = Some(new_venue_order_id);
@@ -655,7 +660,7 @@ impl WsDispatchState {
         // queue a new intent between the drop above and this remove
         self.pending_modify_chains
             .remove_if(client_order_id, |_, chain| chain.intents.is_empty());
-        claimed.map(|intent| (intent, acceptance_id))
+        claimed.map(|intent| (intent, acceptance_id, is_unambiguous))
     }
 
     pub(crate) fn record_closed_venue_order_id(&self, venue_order_id: VenueOrderId) {
@@ -1118,12 +1123,13 @@ pub fn dispatch_order_fill(
         report.last_px,
         report.commission.currency,
         report.liquidity_side,
-        UUID4::new(),
+        report.report_id,
         report.ts_event,
         ts_init,
         false,
         report.venue_position_id,
         Some(report.commission),
+        None,
         None,
     );
     emitter.send_order_event(OrderEventAny::Filled(filled));
@@ -1266,6 +1272,7 @@ fn handle_accepted(
         ts_event,
         ts_init,
         false,
+        None,
     );
     emitter.send_order_event(OrderEventAny::Accepted(accepted));
     DispatchOutcome::Tracked
@@ -1334,7 +1341,7 @@ fn reconcile_accepted_trigger(
 
     context.trigger_price = Some(trigger);
 
-    let mut updated = OrderUpdated::new(
+    let updated = OrderUpdated::new(
         emitter.trader_id(),
         context.identity.strategy_id,
         context.identity.instrument_id,
@@ -1350,9 +1357,8 @@ fn reconcile_accepted_trigger(
         Some(trigger),
         None,
         context.is_quote_quantity,
+        Some(report.report_id),
     );
-
-    updated.causation_id = Some(report.report_id);
 
     emitter.send_order_event(OrderEventAny::Updated(updated));
 }
@@ -1395,8 +1401,19 @@ fn promote_cancel_replace(
     }
 
     let claimed = state.claim_modify_intent(&client_order_id, venue_order_id);
-    let trigger_price =
-        report.and_then(|report| replacement_trigger_price(report, context, *cached, claimed));
+
+    let causation_id = claimed.as_ref().and_then(|(intent, _, is_unambiguous)| {
+        is_unambiguous.then_some(intent.command_id).flatten()
+    });
+
+    let trigger_price = report.and_then(|report| {
+        replacement_trigger_price(
+            report,
+            context,
+            *cached,
+            claimed.map(|(intent, acceptance_id, _)| (intent, acceptance_id)),
+        )
+    });
 
     if let Some(mut entry) = state.order_contexts.get_mut(&client_order_id) {
         entry.quantity = quantity;
@@ -1422,6 +1439,7 @@ fn promote_cancel_replace(
         trigger_price,
         None,
         false,
+        causation_id,
     );
     emitter.send_order_event(OrderEventAny::Updated(updated));
 
@@ -1592,7 +1610,7 @@ fn maybe_queue_corrective_reduce(
         let mut corrective = sent_request;
         corrective.size = remaining;
 
-        let generation = state.mark_pending_modify(client_order_id, venue_order_id, target);
+        let generation = state.mark_pending_modify(client_order_id, venue_order_id, target, None);
         state.stash_modify_request(client_order_id, corrective.clone());
         state.queue_corrective(
             client_order_id,
@@ -1657,6 +1675,7 @@ fn handle_triggered(
         false,
         Some(report.venue_order_id),
         Some(report.account_id),
+        None,
     );
     emitter.send_order_event(OrderEventAny::Triggered(triggered));
     DispatchOutcome::Tracked
@@ -1757,13 +1776,14 @@ fn handle_canceled(
         context.identity.strategy_id,
         context.identity.instrument_id,
         client_order_id,
-        UUID4::new(),
+        report.report_id,
         report.ts_last,
         ts_init,
         false,
         Some(venue_order_id),
         Some(report.account_id),
         report.cancel_reason.as_deref().map(Ustr::from),
+        None,
     );
     emitter.send_order_event(OrderEventAny::Canceled(canceled));
 
@@ -1799,12 +1819,13 @@ fn handle_expired(
         context.identity.strategy_id,
         context.identity.instrument_id,
         client_order_id,
-        UUID4::new(),
+        report.report_id,
         report.ts_last,
         ts_init,
         false,
         Some(report.venue_order_id),
         Some(report.account_id),
+        None,
     );
     emitter.send_order_event(OrderEventAny::Expired(expired));
     state.cleanup_terminal(&client_order_id);
@@ -1869,11 +1890,12 @@ fn handle_rejected(
         client_order_id,
         report.account_id,
         Ustr::from(&reason),
-        UUID4::new(),
+        report.report_id,
         report.ts_last,
         ts_init,
         false,
         report.post_only && reason.contains(HYPERLIQUID_POST_ONLY_WOULD_MATCH),
+        None,
     );
     emitter.send_order_event(OrderEventAny::Rejected(rejected));
     state.cleanup_terminal(&client_order_id);
@@ -1989,6 +2011,7 @@ fn ensure_accepted_emitted(
         ts_event,
         ts_init,
         false,
+        None,
     );
     emitter.send_order_event(OrderEventAny::Accepted(accepted));
 }
@@ -2223,7 +2246,7 @@ mod tests {
 
         assert!(state.pending_modify(&cid).is_none());
         assert!(state.pending_modify_target_qty(&cid).is_none());
-        state.mark_pending_modify(cid, voi, target_qty);
+        state.mark_pending_modify(cid, voi, target_qty, None);
         assert_eq!(state.pending_modify(&cid), Some(voi));
         assert_eq!(state.pending_modify_target_qty(&cid), Some(target_qty));
         state.clear_pending_modify(&cid);
@@ -2237,7 +2260,12 @@ mod tests {
         let cid = ClientOrderId::new("O-020");
         state.register_context(make_context(cid));
         state.insert_accepted(cid);
-        state.mark_pending_modify(cid, VenueOrderId::new("v-1"), Quantity::from("0.0001"));
+        state.mark_pending_modify(
+            cid,
+            VenueOrderId::new("v-1"),
+            Quantity::from("0.0001"),
+            None,
+        );
         state.insert_filled(cid);
         state.cleanup_terminal(&cid);
 
@@ -2254,7 +2282,7 @@ mod tests {
         let state = WsDispatchState::new();
         let cid = ClientOrderId::new("O-021");
         let request = sample_request(Decimal::from(1));
-        state.mark_pending_modify(cid, VenueOrderId::new("v-1"), Quantity::from("1"));
+        state.mark_pending_modify(cid, VenueOrderId::new("v-1"), Quantity::from("1"), None);
         state.stash_modify_request(cid, request.clone());
         state.queue_corrective(
             cid,
@@ -2294,10 +2322,18 @@ mod tests {
     fn test_modify_chain_keeps_both_intents_on_rapid_modifies() {
         let state = WsDispatchState::new();
         let cid = ClientOrderId::new("O-100");
-        let g0 =
-            state.mark_pending_modify(cid, VenueOrderId::new("v-0"), Quantity::from("0.00020"));
-        let g1 =
-            state.mark_pending_modify(cid, VenueOrderId::new("v-1"), Quantity::from("0.00030"));
+        let g0 = state.mark_pending_modify(
+            cid,
+            VenueOrderId::new("v-0"),
+            Quantity::from("0.00020"),
+            None,
+        );
+        let g1 = state.mark_pending_modify(
+            cid,
+            VenueOrderId::new("v-1"),
+            Quantity::from("0.00030"),
+            None,
+        );
 
         assert_ne!(g0, g1);
         assert!(state.has_pending_modify(&cid));
@@ -2318,9 +2354,18 @@ mod tests {
         let cid = ClientOrderId::new("O-101");
         // Two rapid modifies queued before either acked, both against the live
         // leg v-0.
-        let g0 =
-            state.mark_pending_modify(cid, VenueOrderId::new("v-0"), Quantity::from("0.00020"));
-        state.mark_pending_modify(cid, VenueOrderId::new("v-0"), Quantity::from("0.00030"));
+        let g0 = state.mark_pending_modify(
+            cid,
+            VenueOrderId::new("v-0"),
+            Quantity::from("0.00020"),
+            None,
+        );
+        state.mark_pending_modify(
+            cid,
+            VenueOrderId::new("v-0"),
+            Quantity::from("0.00030"),
+            None,
+        );
 
         // Failure of the first modify clears only its generation; the second
         // stays, still targeting the live leg v-0.
@@ -2340,8 +2385,18 @@ mod tests {
         let state = WsDispatchState::new();
         let cid = ClientOrderId::new("O-102");
         // Both queued against the same stale old leg (M2 fired before M1 acked)
-        state.mark_pending_modify(cid, VenueOrderId::new("v-0"), Quantity::from("0.00020"));
-        state.mark_pending_modify(cid, VenueOrderId::new("v-0"), Quantity::from("0.00030"));
+        state.mark_pending_modify(
+            cid,
+            VenueOrderId::new("v-0"),
+            Quantity::from("0.00020"),
+            None,
+        );
+        state.mark_pending_modify(
+            cid,
+            VenueOrderId::new("v-0"),
+            Quantity::from("0.00030"),
+            None,
+        );
 
         // Promoting the first replacement claims the front and advances the
         // next intent's old leg to the replacement id.
@@ -2374,7 +2429,12 @@ mod tests {
         // Queue one past the cap with no promotion or clear to drain them
         for i in 0..=MAX_PENDING_MODIFY_INTENTS {
             let voi = format!("v-{i}");
-            state.mark_pending_modify(cid, VenueOrderId::new(&voi), Quantity::from("0.00020"));
+            state.mark_pending_modify(
+                cid,
+                VenueOrderId::new(&voi),
+                Quantity::from("0.00020"),
+                None,
+            );
         }
 
         // The oldest intent was evicted; the newest remains and the front
@@ -2391,9 +2451,18 @@ mod tests {
         let cid = ClientOrderId::new("O-104");
         // Three rapid modifies where the first already promoted to v-1
         // (advancing the front to old=v-1); the third still holds stale v-0.
-        let g_front =
-            state.mark_pending_modify(cid, VenueOrderId::new("v-1"), Quantity::from("0.00020"));
-        state.mark_pending_modify(cid, VenueOrderId::new("v-0"), Quantity::from("0.00030"));
+        let g_front = state.mark_pending_modify(
+            cid,
+            VenueOrderId::new("v-1"),
+            Quantity::from("0.00020"),
+            None,
+        );
+        state.mark_pending_modify(
+            cid,
+            VenueOrderId::new("v-0"),
+            Quantity::from("0.00030"),
+            None,
+        );
 
         // The front is rejected; the next intent must inherit the live leg
         // (v-1), not keep stale v-0, or CANCELED(v-1) would surface as a real
@@ -2410,9 +2479,18 @@ mod tests {
     fn test_clear_non_front_modify_leaves_front_old() {
         let state = WsDispatchState::new();
         let cid = ClientOrderId::new("O-105");
-        state.mark_pending_modify(cid, VenueOrderId::new("v-0"), Quantity::from("0.00020"));
-        let g_back =
-            state.mark_pending_modify(cid, VenueOrderId::new("v-9"), Quantity::from("0.00030"));
+        state.mark_pending_modify(
+            cid,
+            VenueOrderId::new("v-0"),
+            Quantity::from("0.00020"),
+            None,
+        );
+        let g_back = state.mark_pending_modify(
+            cid,
+            VenueOrderId::new("v-9"),
+            Quantity::from("0.00030"),
+            None,
+        );
 
         // Removing a non-front intent must not disturb the front's old leg
         state.clear_modify_generation(&cid, g_back);
@@ -2425,9 +2503,19 @@ mod tests {
     fn test_stash_modify_request_targets_latest_intent() {
         let state = WsDispatchState::new();
         let cid = ClientOrderId::new("O-103");
-        state.mark_pending_modify(cid, VenueOrderId::new("v-0"), Quantity::from("0.00020"));
+        state.mark_pending_modify(
+            cid,
+            VenueOrderId::new("v-0"),
+            Quantity::from("0.00020"),
+            None,
+        );
         state.stash_modify_request(cid, sample_request(Decimal::from(1)));
-        state.mark_pending_modify(cid, VenueOrderId::new("v-1"), Quantity::from("0.00030"));
+        state.mark_pending_modify(
+            cid,
+            VenueOrderId::new("v-1"),
+            Quantity::from("0.00030"),
+            None,
+        );
         state.stash_modify_request(cid, sample_request(Decimal::from(2)));
 
         // Front intent keeps its own request
@@ -2502,8 +2590,12 @@ mod tests {
             state.record_venue_order_id(cid, VenueOrderId::new(voi));
         }
 
-        let generation =
-            state.mark_pending_modify(cid, VenueOrderId::new("v-0"), Quantity::from("0.0001"));
+        let generation = state.mark_pending_modify(
+            cid,
+            VenueOrderId::new("v-0"),
+            Quantity::from("0.0001"),
+            None,
+        );
         let canceled = canceled_report(cid, "v-0");
 
         let outcome = dispatch_order_event(&canceled, &state, &emitter, UnixNanos::default());
@@ -2526,8 +2618,8 @@ mod tests {
         let cid = ClientOrderId::new("O-108");
         let leg = VenueOrderId::new("v-0");
         state.record_venue_order_id(cid, leg);
-        let g0 = state.mark_pending_modify(cid, leg, Quantity::from("0.00020"));
-        let g1 = state.mark_pending_modify(cid, leg, Quantity::from("0.00030"));
+        let g0 = state.mark_pending_modify(cid, leg, Quantity::from("0.00020"), None);
+        let g1 = state.mark_pending_modify(cid, leg, Quantity::from("0.00030"), None);
         let canceled = canceled_report(cid, "v-0");
 
         let held = state.hold_cancel(&cid, &canceled);
@@ -2563,7 +2655,7 @@ mod tests {
             state.record_filled_qty(cid, Quantity::from("0.00004"));
         }
 
-        let generation = state.mark_pending_modify(cid, original, Quantity::from("0.0001"));
+        let generation = state.mark_pending_modify(cid, original, Quantity::from("0.0001"), None);
         let mut canceled = canceled_report(cid, "100");
         canceled.ts_last = UnixNanos::from(100);
         let mut rejected = canceled_report(cid, "101");
@@ -2623,9 +2715,18 @@ mod tests {
         let state = WsDispatchState::new();
         let cid = ClientOrderId::new("O-109");
         state.record_venue_order_id(cid, VenueOrderId::new("v-0"));
-        state.mark_pending_modify(cid, VenueOrderId::new("v-0"), Quantity::from("0.00020"));
-        let g1 =
-            state.mark_pending_modify(cid, VenueOrderId::new("v-0"), Quantity::from("0.00030"));
+        state.mark_pending_modify(
+            cid,
+            VenueOrderId::new("v-0"),
+            Quantity::from("0.00020"),
+            None,
+        );
+        let g1 = state.mark_pending_modify(
+            cid,
+            VenueOrderId::new("v-0"),
+            Quantity::from("0.00030"),
+            None,
+        );
 
         // The replacement shows the cancel was the first modify's cancel leg, so the second
         // modify failing later must not apply it
@@ -2672,7 +2773,7 @@ mod tests {
         state.register_context(context);
         state.insert_accepted(cid);
         state.record_venue_order_id(cid, VenueOrderId::new("100"));
-        state.mark_pending_modify(cid, VenueOrderId::new("100"), context.quantity);
+        state.mark_pending_modify(cid, VenueOrderId::new("100"), context.quantity, None);
 
         // The stream promotes the replacement from its cancel, which waits for the leg's fill
         let mut canceled = canceled_report(cid, "101");
@@ -2716,7 +2817,7 @@ mod tests {
         state.register_context(context);
         state.insert_accepted(cid);
         state.record_venue_order_id(cid, old);
-        state.mark_pending_modify(cid, old, context.quantity);
+        state.mark_pending_modify(cid, old, context.quantity, None);
         let mut request = sample_request(context.quantity.as_decimal());
 
         request.kind = HyperliquidExchangeOrderKind::Trigger {
@@ -2784,8 +2885,9 @@ mod tests {
         state.register_context(context);
         state.insert_accepted(cid);
         state.record_venue_order_id(cid, bound);
+
         if let Some(target) = pending {
-            state.mark_pending_modify(cid, bound, Quantity::from(target));
+            state.mark_pending_modify(cid, bound, Quantity::from(target), None);
         }
 
         if let Some(oid) = fill_oid {
@@ -2878,8 +2980,8 @@ mod tests {
         state.register_context(context);
         state.insert_accepted(cid);
         state.record_venue_order_id(cid, VenueOrderId::new("100"));
-        state.mark_pending_modify(cid, VenueOrderId::new("100"), context.quantity);
-        state.mark_pending_modify(cid, VenueOrderId::new("100"), context.quantity);
+        state.mark_pending_modify(cid, VenueOrderId::new("100"), context.quantity, None);
+        state.mark_pending_modify(cid, VenueOrderId::new("100"), context.quantity, None);
 
         // The stream and a query that read the old binding both promote the first replacement
         let promoted: Vec<_> = (0..2)
@@ -2922,7 +3024,7 @@ mod tests {
         state.register_context(context);
         state.insert_accepted(cid);
         state.record_venue_order_id(cid, VenueOrderId::new("100"));
-        state.mark_pending_modify(cid, VenueOrderId::new("100"), context.quantity);
+        state.mark_pending_modify(cid, VenueOrderId::new("100"), context.quantity, None);
 
         // The stream parks the new leg's partial cancel while a query is still promoting that leg
         let mut canceled = canceled_report(cid, "101");
@@ -3073,5 +3175,64 @@ mod tests {
         assert_eq!(replay, DispatchOutcome::Skip);
         assert_eq!(late_outcome, DispatchOutcome::External);
         assert!(state.lookup_context(&cid).is_none());
+    }
+
+    #[rstest]
+    fn test_overlapping_modify_recovery_leaves_update_causation_uncorrelated() {
+        let (emitter, mut rx) = test_emitter();
+        let state = WsDispatchState::new();
+        let cid = ClientOrderId::new("O-HL-OVERLAP-RECOVERY");
+        let old_oid = VenueOrderId::new("100");
+        let second_oid = VenueOrderId::new("102");
+        let first_cmd = UUID4::new();
+        let second_cmd = UUID4::new();
+
+        state.register_context(make_context(cid));
+        state.insert_accepted(cid);
+        state.record_venue_order_id(cid, old_oid);
+        state.mark_pending_modify(cid, old_oid, Quantity::from("0.00020"), Some(first_cmd));
+        state.mark_pending_modify(cid, old_oid, Quantity::from("0.00030"), Some(second_cmd));
+
+        let mut query_report = canceled_report(cid, "102");
+        query_report.order_status = OrderStatus::Accepted;
+        query_report.price = Some(Price::from("50000.0"));
+        query_report.quantity = Quantity::from("0.00030");
+
+        assert!(promote_replacement_from_query(
+            &query_report,
+            &state,
+            &emitter,
+            UnixNanos::default(),
+        ));
+
+        let ExecutionEvent::Order(OrderEventAny::Updated(updated)) = rx.try_recv().unwrap() else {
+            panic!("expected OrderUpdated from query replacement promotion");
+        };
+
+        assert_eq!(updated.venue_order_id, Some(second_oid));
+        assert_eq!(updated.causation_id, None);
+
+        // A subsequent replacement from the same overlapping chain must also stay uncorrelated
+        let third_oid = VenueOrderId::new("103");
+        let mut follow_up_report = canceled_report(cid, "103");
+        follow_up_report.order_status = OrderStatus::Accepted;
+        follow_up_report.price = Some(Price::from("50100.0"));
+        follow_up_report.quantity = Quantity::from("0.00025");
+
+        assert!(promote_replacement_from_query(
+            &follow_up_report,
+            &state,
+            &emitter,
+            UnixNanos::default(),
+        ));
+
+        let ExecutionEvent::Order(OrderEventAny::Updated(follow_up_updated)) =
+            rx.try_recv().unwrap()
+        else {
+            panic!("expected second OrderUpdated from overlapping modify chain");
+        };
+
+        assert_eq!(follow_up_updated.venue_order_id, Some(third_oid));
+        assert_eq!(follow_up_updated.causation_id, None);
     }
 }

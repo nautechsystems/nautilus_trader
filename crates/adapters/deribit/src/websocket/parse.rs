@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -897,6 +897,11 @@ fn parse_deribit_order_status(msg: &DeribitOrderMsg) -> anyhow::Result<OrderStat
     }
 }
 
+pub(super) fn is_working_order_state(state: &str) -> bool {
+    // Deribit holds a speed-bumped order before it enters the book, and accepts its cancellation
+    matches!(state, "open" | "untriggered" | "triggered" | "speed_bumped")
+}
+
 pub(crate) fn parse_deribit_closed_order_status(state: &str) -> Option<OrderStatus> {
     match state {
         "filled" => Some(OrderStatus::Filled),
@@ -937,21 +942,75 @@ fn parse_deribit_trigger_type(msg: &DeribitOrderMsg, order_type: OrderType) -> O
 ///
 /// # Errors
 ///
-/// Returns an error if the trade data cannot be parsed.
+/// Returns an error if:
+///
+/// - `order_id`, `trade_id`, `direction`, or `fee_currency` is invalid.
+/// - A nonempty `label` is not a valid client order ID.
+/// - `price`, `amount`, or `fee` cannot be represented.
+/// - `amount` is zero or rounds to zero at the instrument's size precision.
+/// - Converting `timestamp` from milliseconds to nanoseconds overflows `u64`.
 pub fn parse_user_trade_msg(
     msg: &DeribitUserTradeMsg,
     instrument: &InstrumentAny,
     account_id: AccountId,
     ts_init: UnixNanos,
 ) -> anyhow::Result<FillReport> {
-    let instrument_id = instrument.id();
+    let trade = parse_user_trade_fields(msg, Some(instrument), |_| None)?;
+    Ok(trade.into_report(account_id, instrument.id(), ts_init))
+}
+
+pub(crate) struct ParsedUserTrade {
+    pub(crate) venue_order_id: VenueOrderId,
+    pub(crate) trade_id: TradeId,
+    pub(crate) order_side: OrderSide,
+    pub(crate) last_qty: Quantity,
+    pub(crate) last_px: Price,
+    pub(crate) commission: Money,
+    pub(crate) liquidity_side: LiquiditySide,
+    pub(crate) client_order_id: Option<ClientOrderId>,
+    pub(crate) ts_event: UnixNanos,
+}
+
+impl ParsedUserTrade {
+    pub(crate) fn into_report(
+        self,
+        account_id: AccountId,
+        instrument_id: InstrumentId,
+        ts_init: UnixNanos,
+    ) -> FillReport {
+        FillReport::new(
+            account_id,
+            instrument_id,
+            self.venue_order_id,
+            self.trade_id,
+            self.order_side,
+            self.last_qty,
+            self.last_px,
+            self.commission,
+            self.liquidity_side,
+            self.client_order_id,
+            None, // venue_position_id
+            self.ts_event,
+            ts_init,
+            None, // report_id
+        )
+    }
+}
+
+pub(crate) fn parse_user_trade_fields(
+    msg: &DeribitUserTradeMsg,
+    instrument: Option<&InstrumentAny>,
+    fee_currency_fallback: impl FnOnce(&str) -> Option<Currency>,
+) -> anyhow::Result<ParsedUserTrade> {
     let venue_order_id =
         VenueOrderId::new_checked(&msg.order_id).context("invalid Deribit fill order_id")?;
     let trade_id = TradeId::new_checked(&msg.trade_id).context("invalid Deribit fill trade_id")?;
 
     // Deribit marks liquidation-triggered trades with "M" (maker liquidated),
     // "T" (taker liquidated), or "MT" (both). Absent means a normal trade.
-    if let Some(liq) = msg.liquidation.as_deref().filter(|s| !s.is_empty()) {
+    if let Some(instrument) = instrument
+        && let Some(liq) = msg.liquidation.as_deref().filter(|s| !s.is_empty())
+    {
         let who = match liq {
             "M" => "maker",
             "T" => "taker",
@@ -961,7 +1020,7 @@ pub fn parse_user_trade_msg(
 
         log::warn!(
             "Liquidation trade: {} trade_id={} order_id={} liquidation_side={} direction={} amount={} price={}",
-            instrument_id,
+            instrument.id(),
             msg.trade_id,
             msg.order_id,
             who,
@@ -977,11 +1036,7 @@ pub fn parse_user_trade_msg(
         _ => anyhow::bail!("Unknown trade direction: {}", msg.direction),
     };
 
-    let price_precision = instrument.price_precision();
-    let size_precision = instrument.size_precision();
-
-    let last_qty = Quantity::from_decimal_dp(msg.amount, size_precision)?;
-    let last_px = Price::from_decimal_dp(msg.price, price_precision)?;
+    let (last_qty, last_px) = parse_user_trade_economics(msg, instrument)?;
 
     let liquidity_side = match msg.liquidity.as_str() {
         "M" => LiquiditySide::Maker,
@@ -989,10 +1044,11 @@ pub fn parse_user_trade_msg(
         _ => LiquiditySide::NoLiquiditySide,
     };
 
-    // Get fee currency from the fee_currency field
-    let fee_currency = msg.fee_currency.parse::<Currency>()?;
-    let commission = Money::from_decimal(msg.fee, fee_currency)?;
-
+    let currency = msg
+        .fee_currency
+        .parse::<Currency>()
+        .or_else(|e| fee_currency_fallback(&msg.fee_currency).ok_or(e))?;
+    let commission = Money::from_decimal(msg.fee, currency)?;
     let client_order_id = msg
         .label
         .as_deref()
@@ -1000,12 +1056,13 @@ pub fn parse_user_trade_msg(
         .map(ClientOrderId::new_checked)
         .transpose()
         .context("invalid Deribit fill label")?;
+    let ts_event = msg
+        .timestamp
+        .checked_mul(NANOSECONDS_IN_MILLISECOND)
+        .map(UnixNanos::new)
+        .context("Deribit fill timestamp overflows nanoseconds")?;
 
-    let ts_event = UnixNanos::new(msg.timestamp * NANOSECONDS_IN_MILLISECOND);
-
-    Ok(FillReport::new(
-        account_id,
-        instrument_id,
+    Ok(ParsedUserTrade {
         venue_order_id,
         trade_id,
         order_side,
@@ -1014,24 +1071,52 @@ pub fn parse_user_trade_msg(
         commission,
         liquidity_side,
         client_order_id,
-        None, // venue_position_id
         ts_event,
-        ts_init,
-        None, // report_id
-    ))
+    })
+}
+
+fn parse_user_trade_economics(
+    msg: &DeribitUserTradeMsg,
+    instrument: Option<&InstrumentAny>,
+) -> anyhow::Result<(Quantity, Price)> {
+    if let Some(instrument) = instrument {
+        let size_precision = instrument.size_precision();
+        let quantity = Quantity::from_decimal_dp(msg.amount, size_precision)?;
+        anyhow::ensure!(
+            !quantity.is_zero(),
+            "Deribit fill amount {} rounds to zero at precision {size_precision}",
+            msg.amount,
+        );
+        let price = Price::from_decimal_dp(msg.price, instrument.price_precision())?;
+        return Ok((quantity, price));
+    }
+
+    let quantity = Quantity::from_decimal(msg.amount).context("invalid Deribit fill amount")?;
+    anyhow::ensure!(
+        !quantity.is_zero(),
+        "Deribit fill amount {} cannot be represented as a positive quantity",
+        msg.amount,
+    );
+    let price = Price::from_decimal(msg.price).context("invalid Deribit fill price")?;
+    Ok((quantity, price))
 }
 
 /// Parses a Deribit position into a Nautilus [`PositionStatusReport`].
 ///
-/// The size is rounded to the instrument size precision. `direction` selects the side: `buy` is
-/// long, `sell` is short, and `zero` with a zero size is flat. The venue average price is passed
-/// through unrounded.
+/// For a nonzero `size` on a linear perpetual or dated future, the report uses the magnitude of
+/// `size_currency` at instrument size precision. Other reports use the magnitude of `size`,
+/// rounded to that precision. The `direction` field selects long for `buy`, short for `sell`, or
+/// flat for `zero` with a zero `size`. The report retains the unrounded venue average price.
 ///
 /// # Errors
 ///
-/// Returns an error if the size exceeds the `Quantity` range, if a non-zero size rounds to
-/// zero, if `direction` is `zero` with a non-zero size, or if `direction` is not `buy`,
-/// `sell`, or `zero`.
+/// Returns an error if:
+/// - An open linear perpetual or dated future lacks a nonzero `size_currency` that fits the
+///   instrument size precision exactly.
+/// - The report uses `size` and its magnitude exceeds the `Quantity` range or a nonzero value
+///   rounds to zero.
+/// - `direction` is `zero` with a nonzero `size`.
+/// - `direction` is not `buy`, `sell`, or `zero`.
 pub fn parse_position_status_report(
     position: &DeribitPosition,
     instrument: &InstrumentAny,
@@ -1040,19 +1125,51 @@ pub fn parse_position_status_report(
 ) -> anyhow::Result<PositionStatusReport> {
     let instrument_id = instrument.id();
     let size_precision = instrument.size_precision();
+    let is_open = !position.size.is_zero();
 
-    let signed_qty =
-        Quantity::from_decimal_dp(position.size.abs(), size_precision).with_context(|| {
-            format!(
-                "position size {} for {} is not representable at precision {size_precision}",
-                position.size, position.instrument_name
-            )
-        })?;
+    // Inverse futures quote USD and settle in the base coin even without instrument_type
+    let uses_base_size = is_open
+        && matches!(
+            instrument,
+            InstrumentAny::CryptoPerpetual(_) | InstrumentAny::CryptoFuture(_)
+        )
+        && !instrument.is_inverse()
+        && !(instrument.quote_currency() == Currency::USD()
+            && instrument.base_currency() == Some(instrument.settlement_currency()));
 
-    if !position.size.is_zero() && signed_qty.is_zero() {
+    let size = if uses_base_size {
+        position
+            .size_currency
+            .filter(|size| !size.is_zero())
+            .with_context(|| {
+                format!(
+                    "position size_currency is missing or zero for {}",
+                    position.instrument_name
+                )
+            })?
+    } else {
+        position.size
+    };
+
+    let size_abs = size.abs();
+
+    let quantity = Quantity::from_decimal_dp(size_abs, size_precision).with_context(|| {
+        format!(
+            "position size {size} for {} is not representable at precision {size_precision}",
+            position.instrument_name
+        )
+    })?;
+
+    if is_open && quantity.is_zero() {
         anyhow::bail!(
-            "position size {} for {} rounds to zero at precision {size_precision}",
-            position.size,
+            "position size {size} for {} rounds to zero at precision {size_precision}",
+            position.instrument_name
+        );
+    }
+
+    if uses_base_size && quantity.as_decimal() != size_abs {
+        anyhow::bail!(
+            "position size_currency {size} for {} is not exact at precision {size_precision}",
             position.instrument_name
         );
     }
@@ -1060,7 +1177,7 @@ pub fn parse_position_status_report(
     let position_side = match position.direction.as_str() {
         "buy" => PositionSide::Long,
         "sell" => PositionSide::Short,
-        "zero" if position.size.is_zero() => PositionSide::Flat,
+        "zero" if !is_open => PositionSide::Flat,
         "zero" => anyhow::bail!(
             "position direction zero for {} has non-zero size",
             position.instrument_name
@@ -1077,7 +1194,7 @@ pub fn parse_position_status_report(
         account_id,
         instrument_id,
         position_side,
-        signed_qty,
+        quantity,
         ts_init,
         ts_init,
         Some(UUID4::new()),
@@ -1135,9 +1252,11 @@ pub fn parse_order_accepted(
         strategy_id,
         client_order_id,
         ts_init,
+        None,
     )
 }
 
+#[expect(clippy::too_many_arguments)]
 #[must_use]
 pub(crate) fn parse_order_accepted_with_client_order_id(
     msg: &DeribitOrderMsg,
@@ -1147,6 +1266,7 @@ pub(crate) fn parse_order_accepted_with_client_order_id(
     strategy_id: StrategyId,
     client_order_id: ClientOrderId,
     ts_init: UnixNanos,
+    causation_id: Option<nautilus_core::UUID4>,
 ) -> OrderAccepted {
     let instrument_id = instrument.id();
     let venue_order_id = VenueOrderId::new(&msg.order_id);
@@ -1163,6 +1283,7 @@ pub(crate) fn parse_order_accepted_with_client_order_id(
         ts_event,
         ts_init,
         false, // reconciliation
+        causation_id,
     )
 }
 
@@ -1188,9 +1309,11 @@ pub fn parse_order_canceled(
         strategy_id,
         client_order_id,
         ts_init,
+        None,
     )
 }
 
+#[expect(clippy::too_many_arguments)]
 #[must_use]
 pub(crate) fn parse_order_canceled_with_client_order_id(
     msg: &DeribitOrderMsg,
@@ -1200,6 +1323,7 @@ pub(crate) fn parse_order_canceled_with_client_order_id(
     strategy_id: StrategyId,
     client_order_id: ClientOrderId,
     ts_init: UnixNanos,
+    causation_id: Option<nautilus_core::UUID4>,
 ) -> OrderCanceled {
     let instrument_id = instrument.id();
     let venue_order_id = VenueOrderId::new(&msg.order_id);
@@ -1217,6 +1341,7 @@ pub(crate) fn parse_order_canceled_with_client_order_id(
         Some(venue_order_id),
         Some(account_id),
         msg.cancel_reason.as_deref().map(Ustr::from),
+        causation_id,
     )
 }
 
@@ -1271,6 +1396,7 @@ pub(crate) fn parse_order_expired_with_client_order_id(
         false, // reconciliation
         Some(venue_order_id),
         Some(account_id),
+        None,
     )
 }
 
@@ -1296,9 +1422,11 @@ pub fn parse_order_updated(
         strategy_id,
         client_order_id,
         ts_init,
+        None,
     )
 }
 
+#[expect(clippy::too_many_arguments)]
 #[must_use]
 pub(crate) fn parse_order_updated_with_client_order_id(
     msg: &DeribitOrderMsg,
@@ -1308,6 +1436,7 @@ pub(crate) fn parse_order_updated_with_client_order_id(
     strategy_id: StrategyId,
     client_order_id: ClientOrderId,
     ts_init: UnixNanos,
+    causation_id: Option<nautilus_core::UUID4>,
 ) -> OrderUpdated {
     let instrument_id = instrument.id();
     let price_precision = instrument.price_precision();
@@ -1340,6 +1469,7 @@ pub(crate) fn parse_order_updated_with_client_order_id(
         trigger_price,
         None,  // protection_price
         false, // is_quote_quantity
+        causation_id,
     )
 }
 
@@ -1430,6 +1560,76 @@ mod tests {
         parse_deribit_instrument_any(instrument, UnixNanos::default(), UnixNanos::default())
             .unwrap()
             .unwrap()
+    }
+
+    #[rstest]
+    fn test_parse_inverse_position_status_report_without_instrument_type() {
+        let json = load_test_json("http_get_instrument.json");
+        let response: DeribitJsonRpcResponse<DeribitInstrument> =
+            serde_json::from_str(&json).unwrap();
+        let mut definition = response.result.unwrap();
+        definition.instrument_type = None;
+        let instrument =
+            parse_deribit_instrument_any(&definition, UnixNanos::default(), UnixNanos::default())
+                .unwrap()
+                .unwrap();
+        assert!(!instrument.is_inverse());
+
+        let json = load_test_json("http_get_positions.json");
+        let response: DeribitJsonRpcResponse<Vec<DeribitPosition>> =
+            serde_json::from_str(&json).unwrap();
+        let position = response.result.unwrap().remove(0);
+
+        let report = parse_position_status_report(
+            &position,
+            &instrument,
+            AccountId::from("DERIBIT-001"),
+            UnixNanos::default(),
+        )
+        .unwrap();
+
+        assert_eq!(report.quantity.as_decimal(), dec!(50));
+        assert_eq!(report.position_side, PositionSide::Long);
+        assert_eq!(report.avg_px_open, Some(dec!(7440.18)));
+    }
+
+    #[rstest]
+    fn test_parse_flat_linear_position_status_report_without_base_size() {
+        let json = load_test_json("http_get_instrument.json");
+        let response: DeribitJsonRpcResponse<DeribitInstrument> =
+            serde_json::from_str(&json).unwrap();
+        let mut definition = response.result.unwrap();
+        definition.instrument_name = "BTC_USDC-PERPETUAL".into();
+        definition.instrument_type = Some("linear".to_string());
+        definition.quote_currency = "USDC".into();
+        definition.settlement_currency = Some("USDC".into());
+        definition.min_trade_amount = dec!(0.0001);
+        let instrument =
+            parse_deribit_instrument_any(&definition, UnixNanos::default(), UnixNanos::default())
+                .unwrap()
+                .unwrap();
+
+        let json = load_test_json("http_get_positions.json");
+        let response: DeribitJsonRpcResponse<Vec<DeribitPosition>> =
+            serde_json::from_str(&json).unwrap();
+        let mut position = response.result.unwrap().remove(0);
+        position.instrument_name = definition.instrument_name;
+        position.direction = "zero".to_string();
+        position.size = Decimal::ZERO;
+        position.size_currency = None;
+
+        let report = parse_position_status_report(
+            &position,
+            &instrument,
+            AccountId::from("DERIBIT-001"),
+            UnixNanos::default(),
+        )
+        .unwrap();
+
+        assert_eq!(report.position_side, PositionSide::Flat);
+        assert_eq!(report.quantity, Quantity::zero(4));
+        assert_eq!(report.quantity.precision, 4);
+        assert_eq!(report.signed_decimal_qty, Decimal::ZERO);
     }
 
     #[rstest]
@@ -3087,6 +3287,25 @@ mod tests {
         assert_eq!(
             fill.client_order_id.as_ref().map(ClientOrderId::as_str),
             expected
+        );
+    }
+
+    #[rstest]
+    fn test_parse_user_trade_msg_timestamp_boundary() {
+        let [last, overflow]: [DeribitUserTradeMsg; 2] =
+            parse_notification_data("ws_user_trades_timestamps.json");
+        let instrument = test_perpetual_instrument();
+        let account_id = AccountId::from("DERIBIT-001");
+        let ts_init = UnixNanos::new(1_590_484_255_887_000_000);
+
+        let fill = parse_user_trade_msg(&last, &instrument, account_id, ts_init).unwrap();
+        let error = parse_user_trade_msg(&overflow, &instrument, account_id, ts_init).unwrap_err();
+
+        assert_eq!(fill.ts_event, UnixNanos::new(18_446_744_073_709_000_000));
+        assert_eq!(fill.ts_init, ts_init);
+        assert_eq!(
+            error.to_string(),
+            "Deribit fill timestamp overflows nanoseconds"
         );
     }
 

@@ -132,6 +132,9 @@ skip = [
   { crate = "darling_core:<0.24" },
   { crate = "darling_macro:<0.24" },
 
+  # dydx-proto uses prost-build and tonic-build 0.13, which still require prettyplease 0.2
+  { crate = "prettyplease:=0.2.37" },
+
   # syn 1 and strsim 0.10 - transitive via madsim -> darling 0.14 (dev-only simulator)
   { crate = "syn:<3" },
   { crate = "strsim:<0.11" },

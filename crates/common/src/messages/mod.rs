@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -22,7 +22,8 @@
 use nautilus_model::{
     data::{CustomData, Data},
     events::{
-        AccountState, OrderAcceptedBatch, OrderCanceledBatch, OrderEventAny, OrderSubmittedBatch,
+        AccountState, OrderAccepted, OrderAcceptedBatch, OrderCanceledBatch, OrderEventAny,
+        OrderSubmittedBatch,
     },
 };
 use strum::Display;
@@ -76,6 +77,9 @@ pub enum SystemEvent {
 pub enum ExecutionEvent {
     #[strum(transparent)]
     Order(OrderEventAny),
+    /// Applies the first valid acceptance unless the order has already triggered or filled.
+    #[strum(transparent)]
+    OrderAcknowledged(OrderAccepted),
     #[strum(transparent)]
     OrderSubmittedBatch(OrderSubmittedBatch),
     #[strum(transparent)]
@@ -134,6 +138,7 @@ mod tests {
     #[rstest]
     fn execution_events_delegate_display_to_inner() {
         let order = OrderEventAny::Initialized(OrderInitialized::default());
+        let acknowledgement = OrderAccepted::default();
         let submitted_batch = OrderSubmittedBatch::new(Vec::new());
         let accepted_batch = OrderAcceptedBatch::new(Vec::new());
         let canceled_batch = OrderCanceledBatch::new(Vec::new());
@@ -159,6 +164,10 @@ mod tests {
 
         let cases = [
             (ExecutionEvent::Order(order.clone()), order.to_string()),
+            (
+                ExecutionEvent::OrderAcknowledged(acknowledgement),
+                acknowledgement.to_string(),
+            ),
             (
                 ExecutionEvent::OrderSubmittedBatch(submitted_batch.clone()),
                 submitted_batch.to_string(),

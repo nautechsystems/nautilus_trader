@@ -111,6 +111,18 @@ Historical bar requests require the `LAST` price type. The adapter rejects unsup
 before sending a request to Bybit. The [Bybit trade kline endpoint](https://bybit-exchange.github.io/docs/v5/market/kline)
 returns aggregated candles over a time range for Spot, Linear, and Inverse.
 
+The data client and the HTTP client return completed bars in chronological order and keep the
+most recent matches when you set a `limit`.
+
+- The **data client** selects bars by close time (`ts_init`), including bars that close exactly
+  at `start` or `end`.
+- **Direct HTTP requests** through `BybitHttpClient.request_bars` send `start` and `end` to Bybit
+  as millisecond bounds on candle open times. A bar can therefore close after `end`.
+- **Historical timestamps** use the close time for `ts_init`. A historical monthly bar closes at
+  midnight UTC on the first day of the next month. To use the open time for `ts_event` only,
+  set `bars_timestamp_on_close=False` on the data client or pass `timestamp_on_close=False`
+  to the HTTP method.
+
 The data client completes an accepted request with its original ID. Failed instrument list,
 trade, bar, and funding rate requests can include validated rows in the failure response.
 
@@ -497,6 +509,12 @@ All the order types listed below can be used as *either* entries or exits.
 At submission, the adapter denies an unsupported order type locally with an `UNSUPPORTED_ORDER_TYPE` reason.
 It does not send the order to the venue.
 
+The adapter sets `orderFilter=StopOrder` for Spot stop and if-touched orders in both
+[single](https://bybit-exchange.github.io/docs/v5/order/create-order) and
+[batch](https://bybit-exchange.github.io/docs/v5/order/batch-place) requests.
+While these orders wait for the trigger, you can amend the trigger price or cancel the orders
+individually or in a batch.
+
 ### Execution instructions
 
 | Instruction   | Spot | Linear | Inverse | Option | Notes                                                             |
@@ -556,18 +574,23 @@ For venue-wide cancel-all (`strategy_only=False`) without an `order_side` filter
 cached orders only after the venue confirms cancellation. Fills use the execution stream and
 reconciliation.
 
-- After a successful cancel request, the adapter reads the first page of filtered terminal history
-  on Mainnet and Testnet, then reads the first page of ordinary history in every environment.
-  It applies confirmations as each page arrives, then checks unresolved orders individually,
-  including after a history read fails.
-- The cancel request, history reads, and individual checks share one `http_timeout_secs` deadline.
-  The adapter waits `retry_delay_initial_ms` (at least 1 ms) between polling rounds.
-- If an individual check fails, the adapter continues checking the other orders. Unconfirmed orders
-  stay open locally until a later update or reconciliation confirms closure.
+- **Spot requests** cover waiting stops first and active orders second.
+  A stop can trigger or fill between requests. If the first request fails, the adapter still attempts
+  the second while time remains.
+- The **`http_timeout_secs` deadline** applies to all cancel requests, history reads, and individual checks.
+  The first Spot request can use up to half the remaining time.
+- **Confirmation checks** run after successful requests and even after a Spot request fails.
+  The adapter reads the first page of filtered terminal history on Mainnet and Testnet, then the
+  first page of ordinary history in every environment. It applies confirmations as each page arrives,
+  then checks unresolved orders individually, including after a history read fails.
+- **Unconfirmed orders** stay open locally until a later update or reconciliation confirms closure.
+  If an individual check fails, the adapter continues checking the other orders. It waits
+  `retry_delay_initial_ms` between polling rounds.
 
-Direct HTTP cancel-all returns a snapshot of order history after Bybit accepts the request. The
-snapshot may omit recent cancellations. Use order updates or query the order to confirm its status.
-The call can return a history error after Bybit accepts the cancel request.
+Direct HTTP cancel-all returns an order history snapshot after Bybit accepts the cancel requests.
+The call returns an error if either Spot request fails, even if the other succeeds. A history error
+can also occur after Bybit accepts the requests. The snapshot may omit recent cancellations.
+Use order updates or query the order to confirm its status.
 
 With an `order_side` filter, the adapter uses batch cancel for matching orders.
 See [Cancel-all routing](../concepts/execution/index.md#cancel-all-routing) for command routing.
@@ -580,6 +603,12 @@ them. The node accepts an order collection before finalization updates order ide
 thread. If an order collection expires or is canceled, Bybit retains the existing identities
 needed for pending cancel and amend rejections. Startup mass status and direct asynchronous order
 report methods collect and finalize in one call.
+
+Bulk Spot order reports deduplicate waiting stops by venue order ID and include the trigger price
+and `ACCEPTED` status. When Bybit reports a trigger direction of zero, the adapter uses the order
+side and compares the trigger price with the price at order creation to distinguish stops from
+if-touched orders. It cannot infer the direction if either price is missing or zero, or if the
+prices are equal.
 
 HTTP order reports keep a venue `rejectReason` on `cancel_reason`, except `EC_NoError`. When a
 rejected order has an empty `rejectReason`, the reason is `venue omitted rejectReason` rather than
@@ -1283,7 +1312,8 @@ The UID limiter includes the documented lower-rate account and user routes, 50-r
 routes, product-specific order routes, cancel-all limits, and weighted batch operations. Within one
 process, transaction-log requests to the same REST host with the same API key share one
 25-request-per-second quota across category filters. Withdrawal history allows 300 requests
-per rolling minute. Each withdrawal-history attempt budgets one extra minute for a quota wait. HTTP
+per rolling minute. Each withdrawal-history attempt
+[budgets one extra minute](#rest-timeouts-and-retries) for a quota wait. HTTP
 and trade WebSocket responses update the configured UID limit from `X-Bapi-Limit`, track
 `X-Bapi-Limit-Status`, and honor a future `X-Bapi-Limit-Reset-Timestamp` when the remaining count
 reaches zero.
@@ -1457,6 +1487,38 @@ config constructors and Rust client constructors reject duplicate product types 
 the fast execution restrictions below. The Python execution config constructor validates the
 `smp_type` string as well.
 
+The same constructors reject these connection settings, with an error that names the field:
+
+- **Both clients**: a zero `http_timeout_secs`, `retry_delay_initial_ms`, or
+  `heartbeat_interval_secs`; a `retry_delay_max_ms` below `retry_delay_initial_ms`; or a blank
+  `proxy_url` or endpoint override that the client uses.
+- **Execution client**: a zero `auth_timeout_secs` or `recv_window_ms`, or a blank `api_key` or
+  `api_secret`. Client construction also rejects a blank credential from the environment.
+
+### REST timeouts and retries
+
+These limits apply to every REST request:
+
+- **Request**: `http_timeout_secs` covers sending the request and reading the response. It starts
+  after any wait for local rate-limit quota.
+- **Attempt**: the quota wait and the request share 60 seconds, or `http_timeout_secs` when longer.
+  Withdrawal history adds 60 seconds to this limit. A quota wait shortens the request when less than
+  `http_timeout_secs` remains. At 60 seconds or more, any wait does so. Withdrawal history first
+  absorbs a wait of up to 60 seconds.
+- **Operation**: all attempts and retry delays share 180 seconds, or the attempt limit when longer.
+  A retry gets only the time that remains.
+
+Only reads retry, up to `max_retries` times. The adapter makes one attempt for each write. The HTTP
+transport may resend a request that the server refused without processing it. A write that times out
+may still have reached Bybit.
+
+### WebSocket heartbeats
+
+`heartbeat_interval_secs` accepts any positive value. Bybit
+[recommends a ping every 20 seconds](https://bybit-exchange.github.io/docs/v5/ws/connect#how-to-send-the-heartbeat-packet),
+which is the default. In general, it closes a connection after 10 minutes without a ping or stream
+data, so a longer interval can drop a quiet connection.
+
 ### Data client configuration options
 
 The data client uses public WebSockets and unsigned REST market requests. It can run without
@@ -1472,7 +1534,7 @@ API credentials.
 | `base_url_ws_public`               | `None`     | Override for the public WebSocket URL.                                                                          |
 | `base_url_ws_private`              | `None`     | Unused by the data client.                                                                                      |
 | `proxy_url`                        | `None`     | Optional proxy URL for HTTP and WebSocket transports.                                                           |
-| `http_timeout_secs`                | `60`       | Timeout (seconds) for REST requests.                                                                            |
+| `http_timeout_secs`                | `60`       | Timeout (seconds) for each REST request. See [REST timeouts and retries](#rest-timeouts-and-retries).           |
 | `max_retries`                      | `3`        | Maximum retry attempts for REST reads.                                                                          |
 | `retry_delay_initial_ms`           | `1,000`    | Initial retry delay for REST reads (milliseconds).                                                              |
 | `retry_delay_max_ms`               | `10,000`   | Maximum retry delay for REST reads (milliseconds).                                                              |
@@ -1496,7 +1558,7 @@ API credentials.
 | `base_url_ws_private`       | `None`     | Override for the private WebSocket base URL.                                                                                 |
 | `base_url_ws_trade`         | `None`     | Trade WebSocket URL override for Mainnet and Testnet.                                                                        |
 | `proxy_url`                 | `None`     | Optional proxy URL for HTTP and WebSocket transports.                                                                        |
-| `http_timeout_secs`         | `60`       | REST request timeout and total cancel-all confirmation deadline (seconds).                                                   |
+| `http_timeout_secs`         | `60`       | Timeout (seconds) for each [REST request](#rest-timeouts-and-retries) and for cancel-all with its confirmation.              |
 | `max_retries`               | `3`        | Maximum retry attempts for REST reads.                                                                                       |
 | `retry_delay_initial_ms`    | `1,000`    | Initial REST read retry delay and cancel-all polling interval (milliseconds).                                                |
 | `retry_delay_max_ms`        | `10,000`   | Maximum REST read retry delay (milliseconds).                                                                                |

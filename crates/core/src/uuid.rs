@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -235,7 +235,7 @@ impl From<&str> for UUID4 {
 
 impl From<String> for UUID4 {
     fn from(value: String) -> Self {
-        Self::from_str(&value).expect("Invalid UUID4 string")
+        Self::from(value.as_str())
     }
 }
 

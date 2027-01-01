@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -81,7 +81,7 @@ use nautilus_model::{
         OrderBookDeltas, OrderBookDepth,
     },
     enums::{AssetClass, BookAction, BookType, MarketStatusAction, RecordFlag},
-    identifiers::{ClientId, InstrumentId, Symbol, TraderId},
+    identifiers::{ActorId, ClientId, InstrumentId, Symbol, TraderId},
     instruments::{BinaryOption, Instrument, InstrumentAny},
     types::{Currency, Price, Quantity},
 };
@@ -110,8 +110,8 @@ use crate::{
     config::{HyperliquidBookFeed, HyperliquidDataClientConfig},
     data::{HyperliquidDataClient, MarketDataChannel},
     data_types::{
-        HyperliquidAllDexsAssetCtxs, HyperliquidOpenInterest, HyperliquidPublicTrade,
-        HyperliquidTwapHistory, HyperliquidTwapSliceFill,
+        HyperliquidAllDexsAssetCtxs, HyperliquidAllMids, HyperliquidOpenInterest,
+        HyperliquidPublicTrade, HyperliquidTwapHistory, HyperliquidTwapSliceFill,
     },
     factories::HyperliquidDataClientFactory,
     http::{
@@ -137,6 +137,10 @@ struct TestServerState {
     funding_history: Option<Arc<InterruptedFundingHistory>>,
     subscriptions: Arc<tokio::sync::Mutex<Vec<Value>>>,
     unsubscriptions: Arc<tokio::sync::Mutex<Vec<Value>>>,
+    // Drops the connection that waits on it, so the client reconnects and replays
+    disconnects: Arc<tokio::sync::Notify>,
+    // Sends one `allMids` frame for each feed subscribed on the connection
+    all_mids_updates: Arc<tokio::sync::Notify>,
     asset_context_updates: Arc<tokio::sync::Notify>,
     bbo_updates: Arc<tokio::sync::Notify>,
     compact_updates: Arc<tokio::sync::Notify>,
@@ -692,9 +696,19 @@ async fn handle_ws_upgrade(ws: WebSocketUpgrade, State(state): State<TestServerS
 }
 
 async fn handle_ws_socket(mut socket: WebSocket, state: TestServerState) {
+    let mut all_mids = Vec::new();
+
     loop {
         let message = tokio::select! {
             message = socket.next() => message,
+            () = state.disconnects.notified() => break,
+            () = state.all_mids_updates.notified() => {
+                for subscription in &all_mids {
+                    let message = all_mids_message(subscription);
+                    socket.send(Message::Text(message.to_string().into())).await.unwrap();
+                }
+                continue;
+            }
             () = state.asset_context_updates.notified() => {
                 if socket
                     .send(Message::Text(active_asset_ctx_message().to_string().into()))
@@ -819,6 +833,10 @@ async fn handle_ws_socket(mut socket: WebSocket, state: TestServerState) {
                                             )
                                         }
                                     }
+                                    "allMids" => {
+                                        all_mids.push(subscription.clone());
+                                        Some(all_mids_message(subscription))
+                                    }
                                     "activeAssetCtx" => Some(active_asset_ctx_message()),
                                     "allDexsAssetCtxs" => {
                                         Some(load_json("ws_all_dexs_asset_ctxs.json"))
@@ -849,6 +867,8 @@ async fn handle_ws_socket(mut socket: WebSocket, state: TestServerState) {
                                     .lock()
                                     .await
                                     .push(subscription.clone());
+                                all_mids.retain(|active| active != subscription);
+
                                 if subscription["type"] == "l2" {
                                     let ack = json!({"channel":"subscriptionResponse", "data":{
                                         "method":"unsubscribe", "subscription":subscription,
@@ -875,6 +895,14 @@ async fn handle_ws_socket(mut socket: WebSocket, state: TestServerState) {
             _ => {}
         }
     }
+}
+
+fn all_mids_message(subscription: &Value) -> Value {
+    load_json(match subscription["dex"].as_str() {
+        None => "ws_allmids.json",
+        Some("xyz") => "ws_allmids_xyz.json",
+        Some(dex) => panic!("unexpected test DEX {dex}"),
+    })
 }
 
 fn active_asset_ctx_message() -> Value {
@@ -1014,6 +1042,38 @@ fn create_data_client_config(addr: SocketAddr) -> HyperliquidDataClientConfig {
         environment: HyperliquidEnvironment::Mainnet,
         ..HyperliquidDataClientConfig::default()
     }
+}
+
+fn all_mids_data_type(metadata: Option<Value>, identifier: Option<&str>) -> DataType {
+    DataType::new(
+        "HyperliquidAllMids",
+        metadata.map(|metadata| serde_json::from_value(metadata).unwrap()),
+        identifier.map(ToString::to_string),
+    )
+}
+
+fn custom_data_subscription(data_type: DataType) -> SubscribeCustomData {
+    SubscribeCustomData::new(
+        Some(*HYPERLIQUID_CLIENT_ID),
+        None,
+        data_type,
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+    )
+}
+
+fn custom_data_unsubscription(data_type: DataType) -> UnsubscribeCustomData {
+    UnsubscribeCustomData::new(
+        Some(*HYPERLIQUID_CLIENT_ID),
+        None,
+        data_type,
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+    )
 }
 
 fn open_interest_data_type(instrument_id: InstrumentId) -> DataType {
@@ -2497,6 +2557,404 @@ async fn test_data_client_subscribe_unsubscribe_twap_slice_fills() {
     .await;
 
     client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::empty(json!({"dex": ""}), None, "metadata['dex'] must not be empty, omit it for the default feed")]
+#[case::whitespace_only(json!({"dex": " \t"}), None, "metadata['dex'] must not contain surrounding whitespace")]
+#[case::leading_whitespace(json!({"dex": " xyz"}), None, "metadata['dex'] must not contain surrounding whitespace")]
+#[case::trailing_whitespace(json!({"dex": "xyz\n"}), None, "metadata['dex'] must not contain surrounding whitespace")]
+#[case::number(json!({"dex": 1}), None, "metadata['dex'] must be a string")]
+#[case::null(json!({"dex": null}), None, "metadata['dex'] must be a string")]
+#[case::list(json!({"dex": ["xyz"]}), None, "metadata['dex'] must be a string")]
+#[case::other_key(json!({"user": "xyz"}), None, "HyperliquidAllMids supports only metadata['dex'] and no identifier")]
+#[case::dex_and_other_key(json!({"dex": "xyz", "user": "a"}), None, "HyperliquidAllMids supports only metadata['dex'] and no identifier")]
+#[case::identifier(json!({}), Some("xyz"), "HyperliquidAllMids supports only metadata['dex'] and no identifier")]
+#[case::dex_and_identifier(json!({"dex": "xyz"}), Some("xyz"), "HyperliquidAllMids supports only metadata['dex'] and no identifier")]
+#[tokio::test]
+async fn test_data_client_refuses_undeliverable_all_mids_data_type(
+    #[case] metadata: Value,
+    #[case] identifier: Option<&str>,
+    #[case] expected: &str,
+) {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
+    set_data_event_sender(tx);
+
+    let config = create_data_client_config(addr);
+    let mut client = HyperliquidDataClient::new(*HYPERLIQUID_CLIENT_ID, config).unwrap();
+    client.connect().await.unwrap();
+    drain_initial_events(&mut rx).await;
+
+    let refused = all_mids_data_type(Some(metadata), identifier);
+    let subscribed = client.subscribe(custom_data_subscription(refused.clone()));
+    let unsubscribed = client.unsubscribe(&custom_data_unsubscription(refused));
+
+    // Each command runs in its own task, so wait for one before sending the next
+    let sent_later = twap_history_data_type("0xabc");
+    let has_sent_later = |sent: &[Value]| sent.iter().any(|sent| sent["type"] == "userTwapHistory");
+    client
+        .subscribe(custom_data_subscription(sent_later.clone()))
+        .unwrap();
+    wait_until_async(
+        || async { has_sent_later(&state.subscriptions.lock().await) },
+        Duration::from_secs(5),
+    )
+    .await;
+    client
+        .unsubscribe(&custom_data_unsubscription(sent_later))
+        .unwrap();
+    wait_until_async(
+        || async { has_sent_later(&state.unsubscriptions.lock().await) },
+        Duration::from_secs(5),
+    )
+    .await;
+
+    client.disconnect().await.unwrap();
+
+    let sent = [json!({"type": "userTwapHistory", "user": "0xabc"})];
+    assert_eq!(*state.subscriptions.lock().await, sent);
+    assert_eq!(*state.unsubscriptions.lock().await, sent);
+    assert_eq!(subscribed.unwrap_err().to_string(), expected);
+    assert_eq!(unsubscribed.unwrap_err().to_string(), expected);
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_data_client_all_mids_empty_metadata_selects_default_feed() {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
+    set_data_event_sender(tx);
+
+    let config = create_data_client_config(addr);
+    let mut client = HyperliquidDataClient::new(*HYPERLIQUID_CLIENT_ID, config).unwrap();
+    client.connect().await.unwrap();
+    drain_initial_events(&mut rx).await;
+
+    let data_type = all_mids_data_type(Some(json!({})), None);
+    client
+        .subscribe(custom_data_subscription(data_type.clone()))
+        .unwrap();
+    let (delivered, _) = recv_all_mids(&mut rx).await;
+    client
+        .unsubscribe(&custom_data_unsubscription(data_type.clone()))
+        .unwrap();
+    wait_for_unsubscriptions(&state, 1).await;
+    client.disconnect().await.unwrap();
+
+    let sent = [json!({"type": "allMids"})];
+    assert_eq!(delivered, data_type);
+    assert_eq!(*state.subscriptions.lock().await, sent);
+    assert_eq!(*state.unsubscriptions.lock().await, sent);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum AllMidsOwner {
+    Default,
+    Builder,
+    Refused,
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_data_client_all_mids_feeds_survive_refused_data_type(
+    #[values("", " xyz")] refused_dex: &str,
+    #[values(
+        [AllMidsOwner::Refused, AllMidsOwner::Default, AllMidsOwner::Builder],
+        [AllMidsOwner::Default, AllMidsOwner::Builder, AllMidsOwner::Refused]
+    )]
+    subscribe_order: [AllMidsOwner; 3],
+    #[values(
+        [AllMidsOwner::Refused, AllMidsOwner::Default, AllMidsOwner::Builder],
+        [AllMidsOwner::Refused, AllMidsOwner::Builder, AllMidsOwner::Default],
+        [AllMidsOwner::Default, AllMidsOwner::Refused, AllMidsOwner::Builder],
+        [AllMidsOwner::Default, AllMidsOwner::Builder, AllMidsOwner::Refused],
+        [AllMidsOwner::Builder, AllMidsOwner::Refused, AllMidsOwner::Default],
+        [AllMidsOwner::Builder, AllMidsOwner::Default, AllMidsOwner::Refused]
+    )]
+    release_order: [AllMidsOwner; 3],
+) {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
+    set_data_event_sender(tx);
+
+    let config = create_data_client_config(addr);
+    let mut client = HyperliquidDataClient::new(*HYPERLIQUID_CLIENT_ID, config).unwrap();
+    client.connect().await.unwrap();
+    drain_initial_events(&mut rx).await;
+
+    let data_type = |owner| match owner {
+        AllMidsOwner::Default => all_mids_data_type(None, None),
+        AllMidsOwner::Builder => all_mids_data_type(Some(json!({"dex": "xyz"})), None),
+        AllMidsOwner::Refused => all_mids_data_type(Some(json!({"dex": refused_dex})), None),
+    };
+
+    let default_ids = ["BTC-USD-PERP", "ETH-USD-PERP", "PURR-USDC-SPOT"];
+
+    let builder_ids = [
+        "xyz:NVDA-USD-PERP",
+        "xyz:TSLA-USD-PERP",
+        "xyz:XYZ100-USD-PERP",
+    ];
+
+    let default_mids = (
+        data_type(AllMidsOwner::Default),
+        default_ids.map(all_mids_id),
+    );
+
+    let builder_mids = (
+        data_type(AllMidsOwner::Builder),
+        builder_ids.map(all_mids_id),
+    );
+
+    let default_sent = json!({"type": "allMids"});
+    let builder_sent = json!({"type": "allMids", "dex": "xyz"});
+
+    for owner in subscribe_order {
+        let result = client.subscribe(custom_data_subscription(data_type(owner)));
+        assert_eq!(result.is_err(), owner == AllMidsOwner::Refused);
+
+        // Each command runs in its own task, so wait for one feed before opening the next
+        match owner {
+            AllMidsOwner::Default => assert_eq!(recv_all_mids(&mut rx).await, default_mids),
+            AllMidsOwner::Builder => assert_eq!(recv_all_mids(&mut rx).await, builder_mids),
+            AllMidsOwner::Refused => {}
+        }
+    }
+
+    let refused = custom_data_unsubscription(data_type(AllMidsOwner::Refused));
+    client.unsubscribe(&refused).unwrap_err();
+    state.all_mids_updates.notify_one();
+    assert_eq!(recv_all_mids(&mut rx).await, default_mids);
+    assert_eq!(recv_all_mids(&mut rx).await, builder_mids);
+
+    state.disconnects.notify_one();
+    assert_eq!(recv_all_mids(&mut rx).await, default_mids);
+    assert_eq!(recv_all_mids(&mut rx).await, builder_mids);
+
+    let mut remaining = vec![AllMidsOwner::Default, AllMidsOwner::Builder];
+    let mut released = Vec::new();
+
+    for owner in release_order {
+        let result = client.unsubscribe(&custom_data_unsubscription(data_type(owner)));
+        assert_eq!(result.is_err(), owner == AllMidsOwner::Refused);
+        remaining.retain(|remaining| *remaining != owner);
+
+        match owner {
+            AllMidsOwner::Default => released.push(default_sent.clone()),
+            AllMidsOwner::Builder => released.push(builder_sent.clone()),
+            AllMidsOwner::Refused => {}
+        }
+
+        wait_for_unsubscriptions(&state, released.len()).await;
+        state.all_mids_updates.notify_one();
+
+        for owner in &remaining {
+            let expected = match owner {
+                AllMidsOwner::Default => &default_mids,
+                _ => &builder_mids,
+            };
+
+            assert_eq!(recv_all_mids(&mut rx).await, *expected);
+        }
+    }
+
+    client.disconnect().await.unwrap();
+
+    while let Ok(event) = rx.try_recv() {
+        assert!(!matches!(event, DataEvent::Data(Data::Custom(_))));
+    }
+
+    // The second pair is the replay after the reconnect
+    assert_eq!(
+        *state.subscriptions.lock().await,
+        [
+            default_sent.clone(),
+            builder_sent.clone(),
+            default_sent,
+            builder_sent
+        ]
+    );
+    assert_eq!(*state.unsubscriptions.lock().await, released);
+}
+
+fn all_mids_id(symbol: &str) -> InstrumentId {
+    InstrumentId::from(format!("{symbol}.HYPERLIQUID").as_str())
+}
+
+async fn recv_all_mids(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
+) -> (DataType, [InstrumentId; 3]) {
+    let custom = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if let DataEvent::Data(Data::Custom(custom)) = rx.recv().await.unwrap() {
+                break custom;
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for all mids");
+
+    let all_mids = custom
+        .data
+        .as_any()
+        .downcast_ref::<HyperliquidAllMids>()
+        .unwrap();
+    let mut ids = all_mids.mids.keys().copied().collect::<Vec<_>>();
+    ids.sort_unstable();
+    (custom.data_type.clone(), ids.try_into().unwrap())
+}
+
+async fn wait_for_unsubscriptions(state: &TestServerState, count: usize) {
+    wait_until_async(
+        || async { state.unsubscriptions.lock().await.len() >= count },
+        Duration::from_secs(5),
+    )
+    .await;
+}
+
+#[derive(Debug)]
+struct AllMidsActor {
+    core: DataActorCore,
+    data_types: Vec<DataType>,
+    release_after: usize,
+    received: Rc<RefCell<Vec<DataType>>>,
+}
+
+nautilus_actor!(AllMidsActor);
+
+impl DataActor for AllMidsActor {
+    fn on_start(&mut self) -> anyhow::Result<()> {
+        for data_type in self.data_types.clone() {
+            self.subscribe_data(data_type, Some(*HYPERLIQUID_CLIENT_ID), None);
+        }
+
+        Ok(())
+    }
+
+    fn on_data(&mut self, data: &CustomData) -> anyhow::Result<()> {
+        self.received.borrow_mut().push(data.data_type.clone());
+
+        if self.received.borrow().len() == self.release_after {
+            for data_type in self.data_types.clone() {
+                self.unsubscribe_data(data_type, Some(*HYPERLIQUID_CLIENT_ID), None);
+            }
+        }
+
+        Ok(())
+    }
+}
+
+async fn wait_for_received(received: &RefCell<Vec<DataType>>, count: usize) {
+    wait_until_async(
+        || async { received.borrow().len() >= count },
+        Duration::from_secs(15),
+    )
+    .await;
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_all_mids_feeds_close_with_last_valid_owner() {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let mut node = LiveNode::builder(TraderId::from("TESTER-001"), Environment::Live)
+        .unwrap()
+        .with_name("HyperliquidAllMidsOwners")
+        .with_reconciliation(false)
+        .with_delay_post_stop_secs(0)
+        .add_data_client(
+            None,
+            Box::new(HyperliquidDataClientFactory::new()),
+            Box::new(create_data_client_config(addr)),
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+
+    let default = all_mids_data_type(None, None);
+    let builder = all_mids_data_type(Some(json!({"dex": "xyz"})), None);
+    let refused = [json!(""), json!(" xyz"), json!(1)]
+        .map(|dex| all_mids_data_type(Some(json!({"dex": dex})), None));
+    let mut mixed = refused.to_vec();
+    mixed.extend([default.clone(), builder.clone()]);
+
+    // The first actor also holds the refused data types, and releases all of them early
+    let received = [
+        ("MIXED-001", mixed, 2),
+        ("VALID-001", vec![default.clone(), builder.clone()], 6),
+    ]
+    .map(|(actor_id, data_types, release_after)| {
+        let received = Rc::new(RefCell::new(Vec::new()));
+        node.add_actor(AllMidsActor {
+            core: DataActorCore::new(DataActorConfig {
+                actor_id: Some(ActorId::from(actor_id)),
+                ..DataActorConfig::default()
+            }),
+            data_types,
+            release_after,
+            received: received.clone(),
+        })
+        .unwrap();
+
+        received
+    });
+
+    let handle = node.handle();
+    let last_owner = received[1].clone();
+    let drive = async {
+        wait_for_received(&last_owner, 2).await;
+        state.all_mids_updates.notify_one();
+        wait_for_received(&last_owner, 4).await;
+        let early = state.unsubscriptions.lock().await.clone();
+        state.disconnects.notify_one();
+        wait_for_received(&last_owner, 6).await;
+        wait_for_unsubscriptions(&state, 2).await;
+        handle.stop();
+        early
+    };
+
+    let (result, early) = tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::join!(node.run(), drive)
+    })
+    .await
+    .expect("feeds must close");
+
+    result.unwrap();
+
+    let sent = [
+        json!({"type": "allMids"}),
+        json!({"type": "allMids", "dex": "xyz"}),
+    ];
+
+    // Each actor opens and closes both feeds at once, and those commands can run in either order
+    let sorted = |sent: &[Value]| {
+        let mut sent = sent.to_vec();
+        sent.sort_by_key(ToString::to_string);
+        sent
+    };
+
+    for received in &received {
+        received
+            .borrow_mut()
+            .sort_by_key(|data_type| data_type.topic().to_string());
+    }
+
+    let feeds = [default, builder];
+    assert_eq!(*received[0].borrow(), feeds);
+    assert_eq!(
+        *received[1].borrow(),
+        feeds.each_ref().map(|feed| vec![feed.clone(); 3]).concat()
+    );
+    assert_eq!(early, Vec::<Value>::new());
+    assert_eq!(
+        sorted(&state.subscriptions.lock().await),
+        sorted(&[&sent[..], &sent].concat())
+    );
+    assert_eq!(sorted(&state.unsubscriptions.lock().await), sorted(&sent));
 }
 
 #[rstest]

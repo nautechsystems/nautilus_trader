@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -------------------------------------------------------------------------------------------------
-#  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+#  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 #  https://nautechsystems.io
 #
 #  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -114,7 +114,6 @@ async def main() -> None:
                 instrument_ids=[instrument.id],
                 request_instruments=True,
                 subscribe_quotes=True,
-                stats_interval_secs=0,
                 log_data=True,
             ),
         ),

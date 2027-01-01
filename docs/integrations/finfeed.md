@@ -1,8 +1,8 @@
 # FinFeed
 
 [FinFeedAPI Prediction Markets API](https://www.finfeedapi.com/products/prediction-markets-api?ref=nautilus)
-by [API Bricks](https://www.apibricks.io/?ref=nautilus) supplies REST metadata, activity, books, and OHLCV.
-The NautilusTrader adapter supports **Polymarket and Kalshi binary Yes/No instruments** through requests and polling.
+by [API Bricks](https://www.apibricks.io/?ref=nautilus) supplies REST metadata, WebSocket quotes and trades, books, and OHLCV.
+The NautilusTrader adapter supports **Polymarket and Kalshi binary Yes/No instruments** through requests, WebSocket streaming, and polling.
 
 **Data only**: Client ID `FINFEED`; no execution client, account operations, or order routing.
 FinFeed's currencies, stock, SEC, MCP, and JSON-RPC products are outside scope.
@@ -12,40 +12,41 @@ FinFeed's currencies, stock, SEC, MCP, and JSON-RPC products are outside scope.
 The Rust adapter includes Python bindings and needs no external FinFeed library.
 `nautilus_trader.adapters.finfeed` exports:
 
-| Export                         | Purpose                                             |
-| ------------------------------ | --------------------------------------------------- |
-| `FinFeedDataClientConfig`      | Startup selections, HTTP controls, polling.         |
-| `FinFeedInstrumentSelection`   | Exact outcome IDs from one exchange.                |
-| `FinFeedDataClientFactory`     | `LiveNode` factory registration.                    |
-| `FinFeedDataLoader`            | Cached definitions and standalone Nautilus history. |
-| `FinFeedHttpClient`            | Async read-only REST queries and typed results.     |
-| `FINFEED`, `FINFEED_CLIENT_ID` | Default client name and routing ID.                 |
+| Export                         | Purpose                                                    |
+| ------------------------------ | ---------------------------------------------------------- |
+| `FinFeedDataClientConfig`      | Startup selections, HTTP, WebSocket, and polling controls. |
+| `FinFeedInstrumentSelection`   | Exact outcome IDs from one exchange.                       |
+| `FinFeedDataClientFactory`     | `LiveNode` factory registration.                           |
+| `FinFeedDataLoader`            | Cached definitions and standalone Nautilus history.        |
+| `FinFeedHttpClient`            | Async read-only REST queries and typed results.            |
+| `FINFEED`, `FINFEED_CLIENT_ID` | Default client name and routing ID.                        |
 
 Start with [Python configuration](#python-configuration) or the [examples](#examples).
 
 ## Supported capabilities
 
-| Capability                 | Interface            | Support / limit                                             |
-| -------------------------- | -------------------- | ----------------------------------------------------------- |
-| Discovery / metadata       | REST                 | Raw listings; native Polymarket/Kalshi binary definitions.  |
-| Quote / trade ticks        | Polling              | Sampled activity; bounded deduplication, no gap recovery.   |
-| L2 deltas                  | Polling              | Full replacement of supplied levels.                        |
-| L2 depth                   | Polling              | Snapshots, locally limited depth.                           |
-| Current book               | REST                 | L2 market-by-price (MBP).                                   |
-| Historical quotes / trades | REST                 | Covering UTC hours; whole-hour cursor pagination.           |
-| Historical bars            | REST                 | Per-market external `LAST` OHLCV.                           |
-| Flat-file OHLCV            | Raw Rust/Python REST | Explicit source; no native conversion.                      |
-| Exchange-wide OHLCV        | Raw Rust/Python REST | Up to 24 hours; no definition loading or native conversion. |
-| Closed bars                | Polling              | Completed per-market periods.                               |
-| Resolution                 | Metadata refresh     | Closed/resolved ends polling; no settlement event.          |
-| Historical books           | REST                 | L2 deltas, depth, point snapshots; seed required.           |
-| L3 books                   | Unsupported          | No order-level replay.                                      |
-| Execution                  | Unsupported          | No accounts or order routing.                               |
+| Capability                 | Interface            | Support / limit                                                                |
+| -------------------------- | -------------------- | ------------------------------------------------------------------------------ |
+| Discovery / metadata       | REST                 | Raw listings; native Polymarket/Kalshi binary definitions.                     |
+| Quote / trade ticks        | WebSocket            | Per-venue live streams (Polymarket, Kalshi); no automatic REST seed or replay. |
+| L2 deltas                  | Polling              | Full replacement of supplied levels.                                           |
+| L2 depth                   | Polling              | Snapshots, locally limited depth.                                              |
+| Current book               | REST                 | L2 market-by-price (MBP).                                                      |
+| Historical quotes / trades | REST                 | Covering UTC hours; whole-hour cursor pagination.                              |
+| Historical bars            | REST                 | Per-market external `LAST` OHLCV.                                              |
+| Flat-file OHLCV            | Raw Rust/Python REST | Explicit source; no native conversion.                                         |
+| Exchange-wide OHLCV        | Raw Rust/Python REST | Up to 24 hours; no definition loading or native conversion.                    |
+| Closed bars                | Polling              | Completed per-market periods.                                                  |
+| Resolution                 | Metadata refresh     | Closed/resolved ends subscriptions; no settlement event.                       |
+| Historical books           | REST                 | L2 deltas, depth, point snapshots; seed required.                              |
+| L3 books                   | Unsupported          | No order-level replay.                                                         |
+| Execution                  | Unsupported          | No accounts or order routing.                                                  |
 
 ## Integrator attribution
 
-- **API requests**: Every managed FinFeed attempt, including retries and reconnects, sends
-  `X-Referrer: nautilus`. This fixed header has no override and contains no credential or account data.
+- **API requests**: Every managed FinFeed HTTP request and WebSocket upgrade, including retries
+  and reconnects, sends `X-Referrer: nautilus`. This fixed header has no override and contains no
+  credential or account data.
 - **Signup**: Open an [API Bricks referral link](https://www.apibricks.io/?ref=nautilus) before creating
   an account in the same browser. Signup and request attribution are separate;
   see the [referral documentation](https://www.apibricks.io/platform/docs/general/referral?ref=nautilus).
@@ -90,7 +91,8 @@ examples register the factory with `LiveNode` and route `DataTester` through `FI
 | Managed allowance | Eight attempts; no application retries.                   |
 | Cadence           | 10-second shared pacing; 60-second poll delay.            |
 
-No orders, bars, or history requests run. Bootstrap costs two attempts; initial activity/book polls cost one each.
+No orders, bars, or history requests run. Bootstrap costs two REST attempts and the initial L2 book poll costs one;
+live quotes and trades stream over WebSocket without consuming REST attempts.
 For longer runs, [size the allowance](#request-cost-and-retries).
 
 ### Selecting an outcome
@@ -187,6 +189,7 @@ Larger selections need exact IDs and room for latency and account-wide quota.
 ## FinFeed documentation
 
 - [Prediction Markets API reference](https://www.finfeedapi.com/products/prediction-markets-api/docs?ref=nautilus).
+- [WebSocket API](https://www.finfeedapi.com/products/prediction-markets-api/docs/websocket?ref=nautilus).
 - [Authentication](https://www.finfeedapi.com/products/prediction-markets-api/docs/authentication?ref=nautilus).
 
 ## Instruments and symbology
@@ -257,7 +260,7 @@ selected-leg fields must be absent or empty. Unsupported contracts fail without 
 - **Currency and size**: `USD`, two decimal places, and a `0.01` contract increment and minimum quantity.
 - **Lifecycle**: `open_time` supplies activation; `latest_expiration_time` supplies expiry. The separate
   `close_time` stays in instrument metadata. Kalshi `closed`, `determined`, `disputed`, and `amended`
-  map to `Closed`; `finalized` maps to `Resolved`. Terminal status from FinFeed or Kalshi ends polling.
+  map to `Closed`; `finalized` maps to `Resolved`. Terminal status from FinFeed or Kalshi ends subscriptions.
 - **Metadata**: `event_id` is the public event ticker. Instrument info retains the decoded public market/event
   fields and `finfeed_status`; it does not retain the complete public responses.
   Retained `info.market.price_ranges` are the source Yes bands; use the instrument's tick scheme for No navigation.
@@ -316,7 +319,7 @@ Catalog writes require any named scheme to be registered in the writing process.
 ## Python REST access
 
 `FinFeedHttpClient(config)` uses `FinFeedDataClientConfig` credentials, endpoint, proxy, HTTP limits,
-and retries. Selections, bootstrap deadlines, and polling settings do not apply. Construction resolves
+and retries. Selections, bootstrap deadlines, WebSocket, and polling settings do not apply. Construction resolves
 credentials without sending requests; the client keeps no instrument metadata cache.
 
 **Selectors and validation**:
@@ -557,55 +560,84 @@ Funding, custom data, and option-chain reference-price requests are unsupported.
 Validation errors return immediately. **Asynchronous failures log an error and emit no response**:
 set a caller response timeout. Disconnect cancels admitted work and prevents stale publication.
 
+## WebSocket streaming
+
+Live quote and trade subscriptions stream over FinFeed's per-venue prediction-market WebSocket endpoints
+(`KALSHI` and `POLYMARKET`); see [endpoint and proxy defaults](#endpoint-and-proxy).
+
+### Connections and subscriptions
+
+- **Lazy connections**: A venue socket opens on its first active quote or trade subscription and closes
+  asynchronously when the last quote or trade subscription on that venue is removed or deactivated.
+- **Upgrade authentication**: Each connection and reconnect sends `Authorization` and
+  `X-Referrer: nautilus` as HTTP upgrade headers. Credentials are never sent inside JSON frames.
+- **Declarative `hello` handshake**: After connecting or reconnecting, the client sends a `hello` command
+  with `heartbeat: true`, `subscribe_data_type`, `subscribe_filter_exchange_id`, and sorted
+  `subscribe_filter_market_id`. Adding or removing subscriptions on a live venue sends a replacement
+  `hello` only when the venue's combined `subscribe_data_type` or `subscribe_filter_market_id` changes;
+  other changes update local per-instrument filtering only.
+- **Capacity**: At most 128 outcomes across venues can retain WebSocket subscription intent.
+
+### Ticks and validation
+
+WebSocket subscriptions emit live events only; the client does not automatically seed quotes or trades
+from REST on subscribe or reconnect, and provides no gap recovery.
+
+- **Timestamps**: Quote and trade `ts_event` use the venue `timestamp`; `ts_init` is stamped from the
+  adapter clock when the tick is received. Provider receipt timestamps (`time_received`, `time_finfeed`)
+  remain on the raw wire models.
+- **Quotes**: Prices and sizes decode as exact `Decimal` values. One-sided quotes with a zero size on the
+  absent side are accepted; two-sided crossed quotes (`bid > ask` with both sizes positive) are logged
+  and dropped.
+- **Trades**: Trades always emit `NO_AGGRESSOR`. Unknown provider side labels log a warning without
+  inferring an aggressor side.
+- **Frame checks**: Frames with an exchange mismatch, invalid market ID, outcome mismatch, or decoding
+  error are logged and dropped without closing the stream.
+
+### Heartbeats, reconnects, and errors
+
+| Condition                                                                                                                                                                       | Effect                                                                                  |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
+| `heartbeat` frame                                                                                                                                                               | Confirms liveness during quiet periods; no market data emitted.                         |
+| `reconnect` notice, `hello` send/ack timeout, heartbeat timeout, or socket drop                                                                                                 | Reconnects with fresh upgrade headers and resends the current `hello`.                  |
+| Transient `error` frame (for example `QueueOverflow`)                                                                                                                           | Logs the error and reconnects.                                                          |
+| Permanent `error` frame (for example `InvalidFilter`, `ApiKeyNotAllowed`) or non-retryable HTTP upgrade/proxy `CONNECT` status (such as 3xx or 4xx other than 408, 425, or 429) | Logs the error and suspends that venue until subscriptions change or client reconnects. |
+
 ## Polling subscriptions
+
+L2 order books and external `LAST` bars use REST polling.
 
 ### Shared requests and cadence
 
-| Scope                           | Shared request                                   |
-| ------------------------------- | ------------------------------------------------ |
-| Quotes + trades for one outcome | Latest activity.                                 |
-| Deltas + depth for one outcome  | Current book.                                    |
-| Each bar type                   | Period lookup, then separate latest-OHLCV polls. |
+| Scope                          | Shared request                                   |
+| ------------------------------ | ------------------------------------------------ |
+| Deltas + depth for one outcome | Current book.                                    |
+| Each bar type                  | Period lookup, then separate latest-OHLCV polls. |
 
-One scheduler polls scopes serially. `poll_interval_ms` is the delay after each endpoint poll completes;
-pacing, other outcomes, response time, and retries add delay. Raising HTTP concurrency does not parallelize
-polling. With all three scope types, 10-second pacing alone gives each at least 30 seconds between starts
-in a saturated cycle.
+One scheduler polls book and bar scopes serially. `poll_interval_ms` is the delay after each endpoint poll
+completes; pacing, other outcomes, response time, and retries add delay. Raising HTTP concurrency does not
+parallelize polling. With both book and bar scopes, 10-second pacing alone gives each at least 20 seconds
+between starts in a saturated cycle.
 
 :::warning
-REST subscriptions sample data. There is no WebSocket stream, continuity, automatic backfill, or completeness guarantee.
+REST book and bar subscriptions sample data. Polling provides no continuity, automatic backfill, or
+completeness guarantee.
 :::
 
-Activity and OHLCV polls report counts and limits. The first full result in a series logs at `WARN`.
-Other results log at `DEBUG`. A full response signals possible truncation. The adapter relies on overlapping
-responses to deduplicate records, so saturation alone cannot establish a gap or trigger recovery.
-
-### Timestamps and deduplication
-
-Quotes and trades use the [same clocks as history](#time-windows-and-limits). Each poll sorts its
-quote and trade lists separately by `ts_init` and preserves response order for ties. Later polls
-can publish unseen ticks with earlier `ts_init`.
-**Provider timestamps do not measure local arrival or polling latency.**
-
-- **Retention**: FIFO caches hold 2048 identities for `poll_limit` in `[1, 1024]`, or 20000 for `[1025, 10000]`.
-  Each subscribed quote/trade list allocates its full tier independently, so memory jumps above 1024.
-  Unsubscribing releases that list's cache.
-- **Duplicates**: Duplicate records do not refresh retention; eviction can allow old events to publish again.
-- **Trade identity**: The adapter uses the first present of `trade_id_exch_guid`,
-  `trade_id_exch_int_inc`, and `id`. It omits trades without a valid ID and keeps the first
-  valid record for each retained ID, omitting later corrections.
+OHLCV polls report counts and limits. The first full result in a series logs at `WARN`.
+Other results log at `DEBUG`. A full response signals possible truncation and cannot establish a gap or
+trigger recovery.
 
 ### Polling errors
 
 | Condition                                                         | Effect                         |
 | ----------------------------------------------------------------- | ------------------------------ |
-| Invalid activity record, including a bid above its ask            | Log and omit the record.       |
 | Wire-decoding failure                                             | Reject the response.           |
 | Empty list                                                        | Publish nothing.               |
 | Exhausted transient retries, decode failure, or HTTP 404          | Allow a later scheduled poll.  |
 | Budget/configuration failure or other permanent HTTP client error | Suspend the affected endpoint. |
 
-HTTP 408 and 429 remain eligible for later polls. See [resuming polls](#changing-subscriptions-and-resuming-polls).
+HTTP 408 and 429 remain eligible for later polls. See [resuming subscriptions](#changing-subscriptions-and-resuming).
 For an exhausted allowance, follow [exhaustion and deliberate resume](#exhaustion-and-deliberate-resume).
 
 ### Book snapshots
@@ -681,10 +713,10 @@ Connect publishes all selected definitions before readiness; invalid or unavaila
 Only explicit definition refreshes apply lifecycle changes. An absent active ID or expired `EndDateIso`
 alone does not prove resolution.
 
-| Refreshed status               | Polling behavior                                          |
-| ------------------------------ | --------------------------------------------------------- |
-| `Closed`, `Resolved`           | End subscriptions; reject new ones, including at startup. |
-| `Open`, `Suspended`, `Unknown` | Keep polling; no venue trading constraints inferred.      |
+| Refreshed status               | Subscription behavior                                      |
+| ------------------------------ | ---------------------------------------------------------- |
+| `Closed`, `Resolved`           | End subscriptions; reject new ones, including at startup.  |
+| `Open`, `Suspended`, `Unknown` | Keep subscriptions; no venue trading constraints inferred. |
 
 Loaded terminal definitions remain available for explicit data requests, subject to provider availability.
 
@@ -694,9 +726,12 @@ cutoff; this does not establish real venue closure or payout.
 
 ### Unsubscribe and disconnect
 
-Unsubscribe blocks further publication before returning and signals cancellation; the scheduler drops
-the request when next run, without refunding an admitted attempt.
-Disconnect closes admission, cancels polling/requests, and drains owned tasks.
+Unsubscribe blocks further publication before returning. For quotes and trades, it updates local
+filtering atomically under the publication lock, sends a replacement `hello` only when the venue's
+combined filter changes, and cancels a pending upgrade or closes the socket asynchronously when no
+subscriptions remain on that venue. For books and bars, it signals polling cancellation without
+refunding an admitted attempt.
+Disconnect closes admission, disconnects venue WebSockets, cancels polling/requests, and drains owned tasks.
 
 ### Reconnect
 
@@ -705,32 +740,36 @@ Reconnect reuses the resolved credential with a fresh local allowance:
 - **Definitions**: Reload startup selections and outcomes with retained intent before restoring subscriptions.
 - **Ad hoc outcomes**: Re-request non-startup outcomes without active subscriptions before history/book requests,
   including terminal outcomes.
-- **Retained state**: Keep activity identities and bar watermarks; publish the next valid book afresh.
-  No cached data is replayed.
+- **Retained state**: Keep WebSocket subscription intent and bar watermarks; publish the next valid book
+  afresh. No cached data is replayed.
 
-### Changing subscriptions and resuming polls
+### Changing subscriptions and resuming
 
 After fixing a non-budget suspension, unsubscribe/subscribe or reconnect.
 An [exhausted allowance](#exhaustion-and-deliberate-resume) requires a new connection generation.
 
-- **Runtime changes**: Unsubscribe before changing depth or resubscribing after terminal metadata becomes
-  nonterminal; duplicate active subscriptions are suppressed.
-- **State reset**: Unsubscribe clears that activity type's identities or bar watermark; reset clears all intent.
+- **Runtime changes**: Through `LiveNode` / `DataEngine`, unsubscribe before resubscribing to an
+  instrument after a terminal refresh or when changing book depth; the shared data-client wrapper
+  suppresses already-active subscription keys until unsubscribed. Direct Rust `FinFeedDataClient`
+  callers can subscribe again once refreshed metadata becomes nonterminal.
+- **State reset**: Unsubscribe clears that bar watermark or WebSocket feed intent; reset clears all intent.
 - **Definition refresh**: Nonterminal updates invalidate in-flight polls and request fresh samples of active scopes.
 
 ## Limitations
 
 | Area       | Limit                                                                                                           |
 | ---------- | --------------------------------------------------------------------------------------------------------------- |
-| Polling    | Samples can miss events; no stream or automatic gap recovery.                                                   |
+| WebSocket  | Live quotes and trades only; no automatic REST seed or gap backfill.                                            |
+| Polling    | Book and bar samples can miss events; no automatic gap recovery.                                                |
 | History    | Outcome/date/retention dependent; [cursor pagination](#coverage-and-truncation) cannot prove complete coverage. |
 | Books      | Returned records and a seed only; no guaranteed full venue state.                                               |
 | Bars       | No trade-only/final-price guarantee; late revisions behind the watermark are omitted.                           |
-| Resolution | Metadata controls polling; no authoritative settlement or payout.                                               |
+| Resolution | Metadata controls subscriptions; no authoritative settlement or payout.                                         |
 
 ## Configuration
 
-Rust uses `FinFeedDataClientConfig`, nested `http: FinFeedHttpConfig`, and `http.retry: RetryConfig`.
+Rust uses `FinFeedDataClientConfig`, nested `http: FinFeedHttpConfig`, `http.retry: RetryConfig`, and
+`ws: FinFeedWsConfig`.
 Python uses flat keywords; omitted or `None` values keep Rust defaults.
 
 - **Config construction**: No connection or credential reads; Python rejects unknown keywords and wrong types.
@@ -743,7 +782,7 @@ Python uses flat keywords; omitted or `None` values keep Rust defaults.
 Use a Prediction Markets API key via explicit `api_key` or `FINFEED_API_KEY` in the launched process.
 The client reads it once at construction and reuses it on reconnect. `COINAPI_API_KEY` is not a fallback.
 
-Read-only GETs send the key directly in `Authorization`. No trading account, private key, or JWT is needed;
+Read-only GETs and WebSocket upgrades send the key directly in `Authorization`. No trading account, private key, or JWT is needed;
 the provider's [JWT instructions](https://www.finfeedapi.com/products/prediction-markets-api/docs/authentication?ref=nautilus)
 cover unsupported trading/market-creation operations.
 
@@ -752,11 +791,16 @@ not plaintext getters.
 
 #### Endpoint and proxy
 
-Default: `https://api.prediction-markets.finfeedapi.com/v1/` (production).
+REST default: `https://api.prediction-markets.finfeedapi.com/v1/` (production).
+WebSocket defaults: `wss://ws-kalshi.prediction-markets.finfeedapi.com/` and
+`wss://ws-polymarket.prediction-markets.finfeedapi.com/`.
 
-- Redirects are rejected; ambient proxies are disabled. Set `proxy_url` for an explicit HTTP(S) proxy.
-- Use HTTPS for `base_url_http`. To use HTTP with a trusted local listener, specify a canonical
-  loopback IP such as `127.0.0.1` or `[::1]` and leave `proxy_url` unset.
+- Redirects are rejected; ambient proxies are disabled. Set `proxy_url` for an explicit HTTP(S) proxy
+  shared across REST and WebSocket connections.
+- Use HTTPS for `base_url_http` and WSS for WebSocket endpoints. Plaintext HTTP or WS is accepted only
+  for a direct canonical loopback IP such as `127.0.0.1` or `[::1]` with `proxy_url` unset. Both
+  WebSocket URLs are validated at client construction (even if a venue is unused) and reject user info,
+  embedded API keys, query strings, and fragments.
 
 ### Python configuration
 
@@ -820,19 +864,31 @@ Use `POLYMARKET` or `KALSHI` and exact binary Yes/No outcome IDs; see [supported
 Request timeouts and pacing are positive and limited to one day. `connect_timeout_secs` accepts `[1, 86400]`;
 concurrency and attempt allowance must be positive.
 
+#### WebSocket
+
+| Python keyword              | Rust field                  | Default                                                  | Meaning                                                                                          |
+| --------------------------- | --------------------------- | -------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
+| `kalshi_ws_url`             | `ws.kalshi_url`             | `wss://ws-kalshi.prediction-markets.finfeedapi.com/`     | Kalshi WebSocket endpoint (`wss://`, or direct canonical loopback `ws://`).                      |
+| `polymarket_ws_url`         | `ws.polymarket_url`         | `wss://ws-polymarket.prediction-markets.finfeedapi.com/` | Polymarket WebSocket endpoint (`wss://`, or direct canonical loopback `ws://`).                  |
+| `ws_timeout_secs`           | `ws.timeout_secs`           | `30`                                                     | Timeout applied separately to connect, sending `hello`, and waiting for `hello` ack, in seconds. |
+| `ws_heartbeat_timeout_secs` | `ws.heartbeat_timeout_secs` | `15`                                                     | Maximum quiet interval before a silent connection reconnects, in seconds.                        |
+
+WebSocket timeouts accept `[1, 86400]` seconds. Debug output redacts both WebSocket URLs.
+
 #### Polling
 
-| Python keyword     | Rust field         | Default | Meaning                                                     |
-| ------------------ | ------------------ | ------- | ----------------------------------------------------------- |
-| `poll_interval_ms` | `poll_interval_ms` | `10000` | Interval (milliseconds) after each endpoint poll completes. |
-| `poll_limit`       | `poll_limit`       | `100`   | Maximum latest quotes and trades per list.                  |
+| Python keyword     | Rust field         | Default | Meaning                                                                                      |
+| ------------------ | ------------------ | ------- | -------------------------------------------------------------------------------------------- |
+| `poll_interval_ms` | `poll_interval_ms` | `10000` | Interval (milliseconds) after each book or bar poll completes.                               |
+| `poll_limit`       | `poll_limit`       | `100`   | Base row limit for OHLCV polls; requests ask for `poll_limit + 1` rows for a running period. |
 
 Polling accepts `[100, 86400000]` milliseconds and a `poll_limit` in `[1, 10000]`.
-OHLCV requests use `poll_limit + 1` rows for a running period: at most 10001, within the market
-endpoint's 100000-row limit.
+OHLCV requests ask for `poll_limit + 1` rows (at most 10001, within the market endpoint's 100000-row
+limit) so a running period fits alongside closed periods; every closed, valid row beyond the watermark
+can publish.
 
-At most 128 outcomes and 128 distinct bar types across them can retain intent. Books have no
-`poll_limit`; apply depth only after validating the full snapshot.
+At most 128 outcomes can retain book or bar polling intent and 128 distinct bar types across them.
+Books have no `poll_limit`; apply depth only after validating the full snapshot.
 
 #### Retries
 
@@ -889,16 +945,16 @@ For unchanged subscriptions and no refreshes:
   scopes immediately due. Each operation can use up to `1 + max_retries` attempts, subject to deadlines.
 
 These Polymarket-only 24-hour examples use 10-second pacing and HTTP timeouts, no retries, bars, or explicit requests;
-allowances reserve extra room:
+allowances reserve extra room. Live quote and trade WebSocket streams do not consume `attempt_budget`:
 
 | Outcomes | Polling scopes per outcome | Poll delay | Bootstrap attempts | Total attempt ceiling | Explicit allowance | Adapter / node connection timeout |
 | -------- | -------------------------- | ---------- | ------------------ | --------------------- | ------------------ | --------------------------------- |
-| 1        | Activity and book          | 60 s       | 2                  | 2884                  | 3200               | 45 s / 60 s                       |
-| 12       | Activity                   | 600 s      | 13                 | 1753                  | 2000               | 300 s / 330 s                     |
-| 128      | Activity                   | 3600 s     | 129                | 3329                  | 4000               | 1500 s / 1560 s                   |
+| 1        | Book                       | 60 s       | 2                  | 1443                  | 1600               | 45 s / 60 s                       |
+| 12       | Book                       | 600 s      | 13                 | 1753                  | 2000               | 300 s / 330 s                     |
+| 128      | Book                       | 3600 s     | 129                | 3329                  | 4000               | 1500 s / 1560 s                   |
 
 For the first row, retain the [tester](#defaults-and-request-cost) selection and subscriptions, set
-`attempt_budget=3200`, and keep `poll_interval_ms=60000`, `http_timeout_secs=10`,
+`attempt_budget=1600`, and keep `poll_interval_ms=60000`, `http_timeout_secs=10`,
 `max_concurrent_requests=1`, `max_retries=0`, `connect_timeout_secs=45`, and node
 `.with_timeout_connection_secs(60)`. Set `RUN_SECONDS` to 86400 plus allowed startup time: its timer includes startup.
 
@@ -907,8 +963,8 @@ chosen row. See [public controls](#public-controls-and-defaults) for equivalent 
 
 #### Shared pacing and deadlines
 
-**Pacing is per client**, across all managed attempts. At 10 seconds, 128 activity scopes need at least
-1280 seconds per sweep, or 2560 with 128 book scopes, before latency. A 60-second poll delay cannot make
+**Pacing is per client**, across all managed REST attempts. At 10 seconds, 128 book scopes need at least
+1280 seconds per sweep, or 2560 with 128 bar scopes, before latency. A 60-second poll delay cannot make
 those scopes update once per minute; reduce selections or increase the delay.
 
 `max_concurrent_requests` bounds requests in flight. Attempts wait for pacing before taking a slot.
@@ -980,20 +1036,20 @@ and usage before raising the allowance or reducing pacing.
 
 ## Troubleshooting
 
-| Symptom / log                                                         | Action                                                                                                              |
-| --------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
-| `set api_key or FINFEED_API_KEY`, HTTP 401/403                        | Set `FINFEED_API_KEY` in the launched process; check Prediction Markets entitlement.                                |
-| `FinFeed bootstrap timed out` / bootstrap failure                     | Check exact binary outcome IDs, metadata, availability, budget, pacing, and both connection deadlines.              |
-| No fresh data                                                         | Check activity/timestamps, pacing, suspension, and refreshed status; inactive markets may yield no ticks.           |
-| Local attempt budget exhausted                                        | [Size the allowance](#sizing-a-bounded-collection), then [restart deliberately](#exhaustion-and-deliberate-resume). |
-| HTTP 429                                                              | Stop; follow provider retry/reset guidance.                                                                         |
-| Request error, no response                                            | Inspect the log; set a caller timeout for asynchronous failures.                                                    |
-| Inexact data / invalid book                                           | Preserve the error; check metadata. Do not round data or substitute native definitions.                             |
-| Empty history / bars                                                  | Check UTC bounds, complete periods, caps, availability. Empty does not establish resolution.                        |
-| `is inactive or resolved`                                             | Choose a supported active outcome; terminal metadata blocks subscriptions.                                          |
-| `invalid X-Next-Time-Start header` / `X-Next-Time-Start must advance` | The cursor must be a later UTC hour boundary before the wire end. See [pagination](#coverage-and-truncation).       |
-| OHLCV history `cannot advance`                                        | Check the [historical bar rules](#historical-bars) for repeated or overlapping periods.                             |
-| `FinFeed has no matching OHLCV period`                                | Select a catalog duration; see [historical bars](#historical-bars).                                                 |
+| Symptom / log                                                         | Action                                                                                                                        |
+| --------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| `set api_key or FINFEED_API_KEY`, HTTP 401/403                        | Set `FINFEED_API_KEY` in the launched process; check Prediction Markets entitlement.                                          |
+| `FinFeed bootstrap timed out` / bootstrap failure                     | Check exact binary outcome IDs, metadata, availability, budget, pacing, and both connection deadlines.                        |
+| No fresh data                                                         | Check WebSocket errors/heartbeats, timestamps, pacing, suspension, and refreshed status; inactive markets may yield no ticks. |
+| Local attempt budget exhausted                                        | [Size the allowance](#sizing-a-bounded-collection), then [restart deliberately](#exhaustion-and-deliberate-resume).           |
+| HTTP 429                                                              | Stop; follow provider retry/reset guidance.                                                                                   |
+| Request error, no response                                            | Inspect the log; set a caller timeout for asynchronous failures.                                                              |
+| Inexact data / invalid book                                           | Preserve the error; check metadata. Do not round data or substitute native definitions.                                       |
+| Empty history / bars                                                  | Check UTC bounds, complete periods, caps, availability. Empty does not establish resolution.                                  |
+| `is inactive or resolved`                                             | Choose a supported active outcome; terminal metadata blocks subscriptions.                                                    |
+| `invalid X-Next-Time-Start header` / `X-Next-Time-Start must advance` | The cursor must be a later UTC hour boundary before the wire end. See [pagination](#coverage-and-truncation).                 |
+| OHLCV history `cannot advance`                                        | Check the [historical bar rules](#historical-bars) for repeated or overlapping periods.                                       |
+| `FinFeed has no matching OHLCV period`                                | Select a catalog duration; see [historical bars](#historical-bars).                                                           |
 
 ## Contributing
 

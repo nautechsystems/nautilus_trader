@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -2346,8 +2346,8 @@ impl BinanceFuturesHttpClient {
     /// Non-trading symbols are skipped with a debug log unless explicitly
     /// selected via `load_ids` or the `symbols` filter.
     ///
-    /// Account-wide Futures VIP rates provide the fallback when credentials are
-    /// present. Exact per-symbol commission queries are opt-in.
+    /// Instrument loading does not query account commission rates, even when
+    /// `query_commission_rates` is enabled.
     ///
     /// # Errors
     ///

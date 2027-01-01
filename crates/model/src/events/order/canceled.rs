@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -90,6 +90,7 @@ impl OrderCanceled {
         venue_order_id: Option<VenueOrderId>,
         account_id: Option<AccountId>,
         reason: Option<Ustr>,
+        causation_id: Option<UUID4>,
     ) -> Self {
         Self {
             trader_id,
@@ -103,7 +104,7 @@ impl OrderCanceled {
             venue_order_id,
             account_id,
             reason,
-            causation_id: None,
+            causation_id,
         }
     }
 }

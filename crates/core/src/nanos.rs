@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -577,13 +577,16 @@ impl UnixNanos {
             return Ok(Self(int_value));
         }
 
-        // If the string is composed solely of digits but didn't fit in a u64 we
-        // treat that as an overflow error rather than attempting to interpret
-        // it as seconds in floating-point form. This avoids the surprising
-        // situation where a caller provides nanoseconds but gets an out-of-
-        // range float interpretation instead.
-        if !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()) {
-            return Err("Unix timestamp is out of range".into());
+        // Only 20 or more decimal digits can overflow u64
+        if s.len() >= 20 {
+            // The RFC 3339 hour-minute separator rules out a numeric timestamp
+            if s.as_bytes()[13] == b':' {
+                return Self::parse_iso8601(s);
+            }
+
+            if s.chars().all(|c| c.is_ascii_digit()) {
+                return Err("Unix timestamp is out of range".into());
+            }
         }
 
         // Try parsing as a floating point number (seconds)
@@ -918,9 +921,7 @@ impl From<&str> for UnixNanos {
 /// a [`Result`].
 impl From<String> for UnixNanos {
     fn from(value: String) -> Self {
-        value
-            .parse()
-            .unwrap_or_else(|e| panic!("Failed to parse string '{value}' into UnixNanos: {e}. Use str::parse() for non-panicking error handling."))
+        Self::from(value.as_str())
     }
 }
 
@@ -2545,6 +2546,7 @@ mod tests {
     #[rstest]
     #[case("1.500000000000000", 1_500_000_000)]
     #[case("00000000000015e-1", 1_500_000_000)]
+    #[case("+0000000000000015e-1", 1_500_000_000)]
     #[case("+000000000000123", 123)]
     #[case("18446744073709551615", u64::MAX)]
     #[case("1970-1-2", 86_400_000_000_000)]

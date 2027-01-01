@@ -1,0 +1,20 @@
+{
+  "error_response": {
+    "error": "INVALID_LIMIT_PRICE_POST_ONLY",
+    "error_details": "",
+    "message": "Invalid limit price for post-only order",
+    "preview_failure_reason": "PREVIEW_INVALID_LIMIT_PRICE_POST_ONLY"
+  },
+  "order_configuration": {
+    "limit_limit_gtc": {
+      "base_size": "0.00004000",
+      "currency_size": null,
+      "limit_price": "48109.90",
+      "oco_ref": "",
+      "post_only": true,
+      "reduce_only": false,
+      "rfq_disabled": false
+    }
+  },
+  "success": false
+}

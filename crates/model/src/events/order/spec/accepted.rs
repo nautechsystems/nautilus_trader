@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -49,6 +49,7 @@ pub struct OrderAcceptedSpec {
     pub ts_init: UnixNanos,
     #[builder(default = false)]
     pub reconciliation: bool,
+    pub causation_id: Option<UUID4>,
 }
 
 impl<S: order_accepted_spec_builder::IsComplete> OrderAcceptedSpecBuilder<S> {
@@ -68,6 +69,7 @@ impl<S: order_accepted_spec_builder::IsComplete> OrderAcceptedSpecBuilder<S> {
             spec.ts_event,
             spec.ts_init,
             spec.reconciliation,
+            spec.causation_id,
         )
     }
 }

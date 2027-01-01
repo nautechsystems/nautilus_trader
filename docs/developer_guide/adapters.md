@@ -525,6 +525,14 @@ redaction or zeroization conventions.
 - Treat serialization as plaintext. `SecretString` uses the underlying string for wire-format
   compatibility, so never serialize a config, credential, or authentication model for diagnostics.
 - Do not use ordinary `SecretString` equality to verify attacker-controlled secrets. It is not constant-time.
+- Do not move secrets into `Box<str>` or `Box<[u8]>`. Shrinking spare capacity can reallocate the buffer
+  and leave an unzeroized copy in freed memory. Use `SecretString` or `Zeroizing<Vec<u8>>`. The
+  [Nautilus conventions hook](https://github.com/nautechsystems/nautilus_trader/blob/develop/.pre-commit-hooks/check_nautilus_conventions.sh)
+  rejects these types in adapters. If the value is not a secret, or its buffer cannot shrink, add
+  `// box-ok: <reason>` to the line, or alone on the line above.
+- Before you build or decode a secret, allocate a zeroizing buffer with enough capacity for the full
+  value. Growth can leave a partial copy in freed memory, and a decoder that returns its own buffer
+  can drop partial output when it fails.
 - Borrow plaintext through `expose_secret()` only at the signing, encoding, or transport boundary
   that needs it.
 - Consume with `into_inner()` only to transfer ownership. If the receiving API requires `String`, create the
@@ -811,6 +819,26 @@ Adapters use these patterns in different combinations. Keep the collection behin
 invariant instead of sharing it merely to avoid passing a message. Use `Ustr` for repeated protocol strings
 when interning reduces allocation or comparison cost. Keep unique request IDs and short-lived payload text in
 their natural types.
+
+#### Common state names
+
+Use these field names when adding or changing state with the corresponding role. Choose adapter-owned
+collections according to the rules above and use shared types where the [shared baseline](#shared-baseline)
+requires them. Qualify narrower roles, such as `pending_subscription_requests` for wire requests limited
+to subscription changes. Use `pending_commands` when tracking one outstanding operation per order.
+
+| Preferred name     | Tracks                                                                           | Key                               | Lifetime                                                                        |
+| ------------------ | -------------------------------------------------------------------------------- | --------------------------------- | ------------------------------------------------------------------------------- |
+| `book_sync`        | Snapshot acceptance, sequencing, and recovery in `BookSyncTracker`.              | Book, market, or venue stream ID. | While the book, market, or stream is tracked, including across reconnects.      |
+| `subscriptions`    | Topic intent, confirmation, and reference counts in `SubscriptionState`.         | Stable topic key.                 | While desired or pending unsubscribe. Reconnect clears pending unsubscriptions. |
+| `pending_requests` | Wire request metadata used to correlate a response.                              | Protocol request ID.              | Until the response is handled or the request is retired.                        |
+| `pending_commands` | An outstanding order operation that can span several wire requests or updates.   | `ClientOrderId`.                  | Until the operation resolves.                                                   |
+| `order_identities` | Stable routing fields for tracked orders (`OrderIdentity`).                      | `ClientOrderId`.                  | While the order can produce owned updates.                                      |
+| `order_contexts`   | Order identity and submitted fields used to build later events (`OrderContext`). | Order ID used for lookup.         | While the order can produce owned updates.                                      |
+
+See [Order book recovery](#order-book-recovery-ownership),
+[Subscription management](#subscription-management), and
+[Tracked and external execution updates](#tracked-and-external-execution-updates) for the lifecycle rules.
 
 ### Connection lifecycle (`connect`)
 
@@ -1231,9 +1259,9 @@ Venue rules determine how each adapter replaces a book and which snapshots it ac
   existing socket. See
   [Deribit sequence gap recovery](../integrations/deribit.md#sequence-gap-recovery) for timer
   defaults and live validation.
-- **Kraken**: replaces subscriptions with an unsubscribe/subscribe pair. Spot matches
-  acknowledgements by request ID and queues all book commands and replay in connection order.
-  A confirmed replay can satisfy an in-flight recovery. Futures matches by feed and product,
+- **Kraken**: replaces subscriptions with an unsubscribe/subscribe pair. Spot and live Futures match
+  acknowledgements by request ID and queue all book commands and replay in connection order.
+  A confirmed replay can satisfy an in-flight recovery. Demo Futures matches by feed and product,
   binds writes to the observed connection, and confirms each transition before proceeding. See
   [Kraken order book recovery](../integrations/kraken.md#order-book-recovery) for defaults and validation.
 
@@ -2710,8 +2738,11 @@ report.
 Data tests cover each advertised request and subscription, plus:
 
 - Instrument identity, precision, and freshness.
-- Exactly one completion per request after success, an empty result, failure, and shutdown.
-- Snapshot and incremental order-book boundaries.
+- Exactly one completion with the original request ID after success, an empty result, failure, and shutdown.
+  Test a provider error separately from a successful empty result. If a later page fails, check that
+  `DataEvent::RequestFailed` includes any usable rows and the adapter does not certify source coverage.
+- Snapshot and incremental order-book boundaries. If the venue supplies a snapshot sequence number
+  or generation time, check each available field against the venue payload, even for an empty snapshot.
 - Multiple symbols or product families sharing a connection.
 - Acknowledgement, rejection, unsubscribe, reconnect, and resubscribe behavior.
 - Malformed or unknown messages without loss of subsequent valid data.
@@ -2743,6 +2774,28 @@ Keep adapter tests focused on adapter behavior. The
 [execution testing specification](spec_exec_testing.md) define the shared scenario catalogs and
 skip rules. Link to them instead of copying partial lists into an adapter README.
 
+#### Historical request boundaries
+
+Use a fixed set of venue rows to check the outgoing queries, the adapter's response, and the rows the
+actor receives. When the rows implement `HasTsInit`, the data engine trims the batch to the inclusive
+bounds on `ts_init` before delivery. This can hide a filtering error in the adapter.
+
+Exercise each supported combination of `start`, `end`, and `limit`, including requests with no time bounds.
+
+- Test limits at and just above the page size. For example, if the venue returns 100 trades per page
+  and the adapter supports pagination, provide at least 101 trades and request 100, then 101.
+  Check the second page's cursor and the ordered trade IDs. Include distinct trades with the same
+  timestamp across the page boundary.
+- Place bounds at a row's `ts_init` and just to either side. If the venue accepts only millisecond
+  timestamps, start one microsecond after a trade's `ts_init` and check that the adapter excludes it.
+- If recent and historical endpoints overlap, test windows on either side of the cutoff and across it.
+  Include an empty recent page for which the history endpoint still has rows. Check for missing or
+  duplicate rows where the adapter switches endpoints.
+
+Check [request completion](#request-completion) separately from source coverage. For example, if a
+single response reaches the limit before the adapter verifies the whole range, expect a plain
+`DataEvent::Response`. The actor still receives a completed envelope.
+
 ### Acceptance testing
 
 Run acceptance tests only after deterministic tests pass. Use testnet or a controlled account and
@@ -2757,6 +2810,8 @@ record:
 Acceptance tests must verify events and venue state, not only the absence of errors. Clean up open
 orders and positions according to the test plan, and never infer production support from one happy
 path.
+
+For historical requests, [compare the full result with venue data](spec_data_testing.md#historical-request-validation).
 
 Provide the applicable tester entry points:
 

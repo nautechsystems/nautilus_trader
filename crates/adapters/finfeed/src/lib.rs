@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -17,15 +17,16 @@
 //! [FinFeedAPI Prediction Markets API](https://www.finfeedapi.com/products/prediction-markets-api?ref=nautilus),
 //! provided by API Bricks.
 //!
-//! This crate provides authenticated REST access, checked Polymarket and Kalshi binary Yes/No instrument
-//! definitions, historical data requests, and book, quote, trade, and closed-bar polling.
-//! Order execution is unsupported.
+//! This crate provides authenticated REST and WebSocket access, checked Polymarket and Kalshi
+//! binary Yes/No instrument definitions, historical data requests, WebSocket quote and trade
+//! streaming, and L2 book and closed-bar polling. Order execution is unsupported.
 //! Importing the Python package neither reads credentials nor connects.
 //!
 //! [`http::client::FinFeedHttpClient`] returns typed provider results.
-//! [`data::FinFeedDataClient`] uses explicit instrument selections and shares a finite request
-//! allowance across bootstrap, history, polling, and retries. Polling provides no completeness or
-//! automatic backfill guarantee. Historical L2 market-by-price (MBP) replay requires a returned
+//! [`data::FinFeedDataClient`] uses explicit instrument selections, streams live quotes and trades
+//! over per-venue FinFeed WebSocket connections, and shares a finite REST request allowance across
+//! bootstrap, history, book/bar polling, and retries. Neither WebSocket streams nor polling
+//! guarantee automatic backfill. Historical L2 market-by-price (MBP) replay requires a returned
 //! snapshot seed and relies on source action and continuity assumptions. OHLCV `LAST` does not
 //! establish trade-only prices, and no authoritative settlement event is inferred.
 //!
@@ -54,13 +55,14 @@
 //!   to use 128-bit value types.
 //! - `python`: Enables Python bindings for identity, configuration, factories, the standalone data
 //!   loader, and read-only REST access with typed queries and results through [PyO3](https://pyo3.rs).
-//! - `simulation`: Routes time and HTTP transport through deterministic simulation with `cfg(madsim)`.
-//!   Simulated transport supports plaintext local peers; HTTPS and explicit proxies require native tests.
+//! - `simulation`: Routes time, HTTP, and WebSocket transport through deterministic simulation with
+//!   `cfg(madsim)`. Simulated transport supports plaintext local peers; HTTPS/WSS and explicit proxies
+//!   require native tests.
 //!
 //! # Integrator Attribution
 //!
-//! FinFeed REST requests send `X-Referrer: nautilus` for API Bricks usage attribution.
-//! The fixed header contains no credential or account data.
+//! FinFeed REST requests and WebSocket upgrades send `X-Referrer: nautilus` for API Bricks usage
+//! attribution. The fixed header contains no credential or account data.
 //!
 //! See [attribution details](https://nautilustrader.io/docs/nightly/integrations/finfeed/#integrator-attribution).
 //!
@@ -85,6 +87,7 @@ pub mod factories;
 pub mod http;
 pub mod instruments;
 pub mod loaders;
+pub mod websocket;
 
 mod book;
 mod history;

@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -89,7 +89,7 @@ fn order_inner(
     let ts_last = timestamp(&value.last_update_time)?;
     anyhow::ensure!(ts_last >= ts_accepted, "order timestamps out of sequence");
     let venue_order_id = VenueOrderId::new_checked(&value.order_id)?;
-    let client_order_id = client_id(&value.client_order_id)?;
+    let client_order_id = client_order_id(&value.client_order_id)?;
     let total = value
         .fill_count_fp
         .0
@@ -280,7 +280,7 @@ pub fn fill(
     let ts_event = timestamp(&value.created_time)?;
     let venue_order_id = VenueOrderId::new_checked(&value.order_id)?;
     let trade_id = TradeId::new_checked(&value.fill_id)?;
-    let client_order_id = client_id(&order.client_order_id)?;
+    let client_order_id = client_order_id(&order.client_order_id)?;
 
     let liquidity = if value.is_taker {
         LiquiditySide::Taker
@@ -381,7 +381,7 @@ pub(super) fn complementary(yes: FixedPoint, no: FixedPoint) -> anyhow::Result<(
     Ok(())
 }
 
-fn client_id(value: &str) -> anyhow::Result<Option<ClientOrderId>> {
+pub(super) fn client_order_id(value: &str) -> anyhow::Result<Option<ClientOrderId>> {
     if value.is_empty() {
         Ok(None)
     } else {
@@ -826,6 +826,7 @@ mod tests {
                 timestamp(&value.created_time).unwrap(),
                 UnixNanos::from(123),
                 false,
+                None,
             )))
             .unwrap();
         cached
@@ -840,6 +841,7 @@ mod tests {
                 false,
                 Some(venue),
                 Some(account),
+                None,
                 None,
             )))
             .unwrap();
@@ -881,6 +883,7 @@ mod tests {
                 UUID4::new(),
                 submitted_at,
                 submitted_at,
+                None,
             )))
             .unwrap();
         cached
@@ -896,6 +899,7 @@ mod tests {
                 rejected_at,
                 false,
                 true,
+                None,
             )))
             .unwrap();
 

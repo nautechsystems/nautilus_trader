@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -62,7 +62,7 @@ use nautilus_live::{
 };
 use nautilus_model::{
     accounts::AccountAny,
-    enums::{AccountType, OmsType, OrderType, PositionSide, TimeInForce},
+    enums::{AccountType, OmsType, OrderSide, OrderType, PositionSide, TimeInForce},
     events::{AccountState, OrderDenied, OrderDeniedReason, OrderEventAny},
     identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, Venue, VenueOrderId},
     instruments::{CryptoOption, Instrument, InstrumentAny},
@@ -74,6 +74,7 @@ use nautilus_model::{
     types::{AccountBalance, MarginBalance, Quantity},
 };
 use parking_lot::Mutex;
+use rust_decimal::Decimal;
 use serde::Serialize;
 
 use crate::{
@@ -102,6 +103,8 @@ use crate::{
 const ACCOUNT_REGISTRATION_TIMEOUT: Duration = Duration::from_secs(10);
 const ACCOUNT_INSTRUMENT_TIMEOUT: Duration = Duration::from_secs(5);
 const ORDER_HISTORY_RETENTION: DurationNanos = DurationNanos::from_mins(30);
+const FILL_LOOKUP_MARGIN: DurationNanos = DurationNanos::from_mins(1);
+const ORDER_LOOKUP_CLOCK_SKEW: DurationNanos = DurationNanos::from_secs(5);
 
 /// Deribit live execution client.
 ///
@@ -370,7 +373,9 @@ impl DeribitExecutionClient {
         }
         .to_string();
 
-        let time_in_force = if is_market_style_order(order.order_type()) {
+        let time_in_force = if is_market_style_order(order.order_type())
+            && order.time_in_force() != TimeInForce::Gtd
+        {
             None
         } else {
             Some(
@@ -440,6 +445,7 @@ impl DeribitExecutionClient {
         order: &OrderAny,
         params: DeribitOrderParams,
         task_name: &'static str,
+        causation_id: Option<UUID4>,
     ) {
         let client_order_id = order.client_order_id();
         let trader_id = order.trader_id();
@@ -460,6 +466,7 @@ impl DeribitExecutionClient {
             trader_id,
             strategy_id,
             instrument_id,
+            causation_id,
         );
 
         let dispatch = if order.is_reduce_only() {
@@ -504,6 +511,7 @@ impl DeribitExecutionClient {
                         reason,
                         clock.get_time_ns(),
                         false,
+                        causation_id,
                     );
                 });
             }
@@ -520,8 +528,36 @@ impl DeribitExecutionClient {
                 REASON_NOT_STARTED,
                 self.clock.get_time_ns(),
                 false,
+                causation_id,
             );
         }
+    }
+
+    fn query_order_by_client_order_id(&self, cmd: &QueryOrder) {
+        let http_client = self.http_client.clone();
+        let ws_client = self.ws_client.clone();
+        let account_id = self.core.account_id;
+        let instrument_id = cmd.instrument_id;
+        let client_order_id = cmd.client_order_id;
+
+        let cached = self.core.cache().order(&client_order_id).map(|order| {
+            let ts_submitted = order.ts_submitted().unwrap_or(order.ts_init());
+            (order.instrument_id(), order.order_side(), ts_submitted)
+        });
+
+        self.spawn_task("query_order", async move {
+            let context = || format!("failed to query order {client_order_id}");
+            let (report, fills) = collect_order_with_fills(
+                http_client,
+                account_id,
+                instrument_id,
+                client_order_id,
+                cached,
+            )
+            .await
+            .with_context(context)?;
+            ws_client.report_order(report, fills).with_context(context)
+        });
     }
 
     /// Spawns a stream handler to dispatch WebSocket messages to the execution engine.
@@ -1402,15 +1438,13 @@ impl ExecutionClient for DeribitExecutionClient {
     }
 
     fn query_order(&self, cmd: QueryOrder) -> anyhow::Result<()> {
-        let ws_client = self.ws_client.clone();
-
         // Extract venue order ID (Deribit's order_id)
-        let order_id = cmd
-            .venue_order_id
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("venue_order_id required for query_order"))?
-            .to_string();
+        let Some(order_id) = cmd.venue_order_id.map(|id| id.to_string()) else {
+            self.query_order_by_client_order_id(&cmd);
+            return Ok(());
+        };
 
+        let ws_client = self.ws_client.clone();
         let client_order_id = cmd.client_order_id;
         let trader_id = cmd.trader_id;
         let strategy_id = cmd.strategy_id;
@@ -1449,12 +1483,19 @@ impl ExecutionClient for DeribitExecutionClient {
             Err(e) => {
                 let reason = e.downcast::<OrderDeniedReason>()?.to_string();
 
-                return try_emit_order_denied(&self.emitter, self.clock, &order, &reason);
+                return try_emit_order_denied(
+                    &self.emitter,
+                    self.clock,
+                    &order,
+                    &reason,
+                    Some(cmd.command_id),
+                );
             }
         };
 
-        self.emitter.try_emit_order_submitted(&order)?;
-        self.spawn_order_submit(&order, params, "submit_order");
+        self.emitter
+            .try_emit_order_submitted(&order, Some(cmd.command_id))?;
+        self.spawn_order_submit(&order, params, "submit_order", Some(cmd.command_id));
         Ok(())
     }
 
@@ -1503,7 +1544,13 @@ impl ExecutionClient for DeribitExecutionClient {
                         &list_reason
                     };
 
-                    try_emit_order_denied(&self.emitter, self.clock, order, reason)?;
+                    try_emit_order_denied(
+                        &self.emitter,
+                        self.clock,
+                        order,
+                        reason,
+                        Some(cmd.command_id),
+                    )?;
                 }
 
                 return Ok(());
@@ -1511,7 +1558,8 @@ impl ExecutionClient for DeribitExecutionClient {
         };
 
         for order in &orders {
-            self.emitter.try_emit_order_submitted(order)?;
+            self.emitter
+                .try_emit_order_submitted(order, Some(cmd.command_id))?;
         }
 
         log::debug!(
@@ -1522,7 +1570,12 @@ impl ExecutionClient for DeribitExecutionClient {
         );
 
         for (order, params) in orders.iter().zip(params) {
-            self.spawn_order_submit(order, params, "submit_order_list_item");
+            self.spawn_order_submit(
+                order,
+                params,
+                "submit_order_list_item",
+                Some(cmd.command_id),
+            );
         }
 
         Ok(())
@@ -1797,6 +1850,8 @@ impl ExecutionClient for DeribitExecutionClient {
                 .collect()
         };
 
+        let cancel_all_id = cmd.causation_id.unwrap_or(cmd.command_id);
+
         let orders_to_cancel: Vec<_> = open_orders
             .into_iter()
             .filter_map(|order| {
@@ -1805,7 +1860,7 @@ impl ExecutionClient for DeribitExecutionClient {
                         &order,
                         "venue_order_id required for cancel_order",
                         self.clock.get_time_ns(),
-                        Some(cmd.command_id),
+                        Some(cancel_all_id),
                     );
                     return None;
                 };
@@ -1844,7 +1899,7 @@ impl ExecutionClient for DeribitExecutionClient {
             let ws_client = self.ws_client.clone();
             let emitter = self.emitter.clone();
             let clock = self.clock;
-            let cause = cmd.command_id;
+            let cause = cancel_all_id;
             let venue_order_id_for_task = venue_order_id_str.clone();
 
             let future = async move {
@@ -2061,6 +2116,78 @@ async fn collect_order_status_report(
     );
 
     Ok(Some(report))
+}
+
+async fn collect_order_with_fills(
+    http_client: DeribitHttpClient,
+    account_id: AccountId,
+    instrument_id: InstrumentId,
+    client_order_id: ClientOrderId,
+    cached: Option<(InstrumentId, OrderSide, UnixNanos)>,
+) -> anyhow::Result<(OrderStatusReport, Vec<FillReport>)> {
+    // The command names its instrument, so `load_ids` must not hide the order
+    let scope = ReconciliationScope::unrestricted();
+    let start = cached.map(|(_, _, ts)| ts.saturating_sub(ORDER_LOOKUP_CLOCK_SKEW));
+    let mut read = http_client
+        .request_order_status_reports_in_scope(
+            account_id,
+            Some(instrument_id),
+            Some(client_order_id),
+            start,
+            None,
+            false,
+            scope.clone(),
+        )
+        .await?;
+
+    if let Some(e) = read.historical_parse_error {
+        return Err(e);
+    }
+
+    // Deribit does not require unique labels: an order on another instrument or side, or created
+    // clearly before the submission, is another order that uses the client order ID
+    read.reports.retain(|report| {
+        cached.is_none_or(|(id, side, _)| {
+            report.instrument_id == id && report.order_side == Some(side)
+        }) && start.is_none_or(|start| report.ts_accepted >= start)
+    });
+
+    let [report] = <[_; 1]>::try_from(read.reports)
+        .map_err(|reports| anyhow::anyhow!("found {} matching orders", reports.len()))?;
+
+    if report.filled_qty.is_zero() {
+        return Ok((report, Vec::new()));
+    }
+
+    // Deribit can stamp a trade before its order's creation time
+    let start = report.ts_accepted.saturating_sub(FILL_LOOKUP_MARGIN);
+
+    // The local clock can be behind the trades that the report counts
+    let end = report.ts_last.saturating_add(FILL_LOOKUP_MARGIN);
+
+    let cmd = GenerateFillReports::new(
+        UUID4::new(),
+        report.ts_init,
+        Some(report.instrument_id),
+        Some(report.venue_order_id),
+        Some(start),
+        Some(end),
+        None,
+        None,
+        None,
+    );
+
+    let fills = collect_fill_reports(http_client, account_id, cmd, scope).await?;
+    let filled_qty: Decimal = fills.iter().map(|fill| fill.last_qty.as_decimal()).sum();
+    anyhow::ensure!(
+        (report.filled_qty.as_decimal()..=report.quantity.as_decimal()).contains(&filled_qty),
+        "fills cover {filled_qty}, expected [{}, {}] for {}",
+        report.filled_qty,
+        report.quantity,
+        report.venue_order_id
+    );
+
+    Ok((report, fills))
 }
 
 async fn collect_order_status_reports(
@@ -2572,6 +2699,7 @@ fn try_emit_order_denied(
     clock: &AtomicTime,
     order: &OrderAny,
     reason: &str,
+    causation_id: Option<UUID4>,
 ) -> anyhow::Result<()> {
     let ts_init = clock.get_time_ns();
 
@@ -2584,6 +2712,7 @@ fn try_emit_order_denied(
         UUID4::new(),
         ts_init,
         ts_init,
+        causation_id,
     );
 
     emitter.try_send_order_event(OrderEventAny::Denied(event))
@@ -2664,6 +2793,7 @@ mod tests {
         types::{Currency, Money, Price, Quantity},
     };
     use rstest::rstest;
+    use rust_decimal_macros::dec;
 
     use super::*;
     use crate::{
@@ -2950,16 +3080,77 @@ mod tests {
     }
 
     #[rstest]
+    #[case::native_limit_if_touched(
+        (native_spot_instrument(), dec!(46000), dec!(45000)),
+        OrderType::LimitIfTouched,
+        TimeInForce::Ioc,
+        TriggerType::MarkPrice,
+        "take_limit",
+        "immediate_or_cancel",
+        "mark_price"
+    )]
+    #[case::routed_stop_limit(
+        (routed_spot_instrument(), dec!(46000.50), dec!(45000.25)),
+        OrderType::StopLimit,
+        TimeInForce::Gtc,
+        TriggerType::Default,
+        "stop_limit",
+        "good_til_cancelled",
+        "last_price"
+    )]
+    fn spot_conditional_limit_order_params(
+        #[case] fixture: (InstrumentAny, Decimal, Decimal),
+        #[case] order_type: OrderType,
+        #[case] tif: TimeInForce,
+        #[case] trigger_type: TriggerType,
+        #[case] expected_order_type: &str,
+        #[case] expected_tif: &str,
+        #[case] expected_trigger: &str,
+    ) {
+        let (client, _, _) = submission_test_rig(TimeInForce::Gtc);
+        let (instrument, price, trigger_price) = fixture;
+        let instrument_id = instrument.id();
+        client.http_client.cache_instruments(&[instrument]);
+        let order = OrderTestBuilder::new(order_type)
+            .instrument_id(instrument_id)
+            .quantity(Quantity::from("0.0042"))
+            .price(Price::from_decimal(price).unwrap())
+            .trigger_price(Price::from_decimal(trigger_price).unwrap())
+            .trigger_type(trigger_type)
+            .time_in_force(tif)
+            .build();
+        let params = client.build_order_params(&order).unwrap();
+        let wire = serde_json::to_value(&params).unwrap();
+        let wire_price = wire["price"].as_number().unwrap().to_string();
+        let wire_trigger_price = wire["trigger_price"].as_number().unwrap().to_string();
+
+        assert_eq!(wire["type"], expected_order_type);
+        assert_eq!(wire["time_in_force"], expected_tif);
+        assert_eq!(wire["trigger"], expected_trigger);
+        assert_eq!(Decimal::from_str_exact(&wire_price).unwrap(), price);
+        assert_eq!(
+            Decimal::from_str_exact(&wire_trigger_price).unwrap(),
+            trigger_price
+        );
+    }
+
+    #[rstest]
     #[case(true)]
     #[case(false)]
-    fn all_spot_rejects_gtd(#[case] routed: bool) {
+    fn all_spot_rejects_gtd(
+        #[case] routed: bool,
+        #[values(OrderType::Limit, OrderType::StopMarket, OrderType::MarketIfTouched)]
+        order_type: OrderType,
+    ) {
         let (client, _, _) = submission_test_rig(TimeInForce::Gtc);
         let instrument = spot_instrument(routed);
         client.http_client.cache_instruments(&[instrument]);
-        let order = OrderTestBuilder::new(OrderType::Limit)
+        let order = OrderTestBuilder::new(order_type)
             .instrument_id(InstrumentId::from("BTC_USDC.DERIBIT"))
             .quantity(Quantity::from("0.0042"))
             .price(Price::from("45000.25"))
+            .trigger_price(Price::from("46000.50"))
+            .trigger_type(TriggerType::LastPrice)
             .time_in_force(TimeInForce::Gtd)
             .expire_time(UnixNanos::from(1_800_000_000_000_000_000))
             .build();
@@ -2986,11 +3177,15 @@ mod tests {
     }
 
     #[rstest]
-    #[case(OrderType::Market, None)]
-    #[case(OrderType::StopMarket, None)]
-    #[case(OrderType::MarketIfTouched, None)]
-    #[case(OrderType::Limit, Some("fill_or_kill"))]
-    fn derivatives_preserve_order_params(#[case] order_type: OrderType, #[case] tif: Option<&str>) {
+    #[case(OrderType::Market, TimeInForce::Gtc, None)]
+    #[case(OrderType::StopMarket, TimeInForce::Gtc, None)]
+    #[case(OrderType::MarketIfTouched, TimeInForce::Gtc, None)]
+    #[case(OrderType::Limit, TimeInForce::Fok, Some("fill_or_kill"))]
+    fn derivatives_preserve_order_params(
+        #[case] order_type: OrderType,
+        #[case] tif: TimeInForce,
+        #[case] expected_tif: Option<&str>,
+    ) {
         let (client, _, _) = submission_test_rig(TimeInForce::Gtc);
         let order = OrderTestBuilder::new(order_type)
             .instrument_id(InstrumentId::from("BTC-PERPETUAL.DERIBIT"))
@@ -2998,7 +3193,7 @@ mod tests {
             .price(Price::from("51000"))
             .trigger_price(Price::from("52000"))
             .trigger_type(TriggerType::LastPrice)
-            .time_in_force(TimeInForce::Fok)
+            .time_in_force(tif)
             .reduce_only(true)
             .build();
         let params = client.build_order_params(&order).unwrap();
@@ -3006,7 +3201,7 @@ mod tests {
 
         assert_eq!(
             wire.get("time_in_force").cloned(),
-            tif.map(serde_json::Value::from)
+            expected_tif.map(serde_json::Value::from)
         );
         assert_eq!(wire["reduce_only"], true);
     }
@@ -3140,6 +3335,27 @@ mod tests {
         false,
         "UNSUPPORTED_TIME_IN_FORCE: FOK"
     )]
+    #[case::ordinary_market_at_the_open(
+        spot_instrument(false),
+        OrderType::Market,
+        TimeInForce::AtTheOpen,
+        false,
+        "UNSUPPORTED_TIME_IN_FORCE: AT_THE_OPEN"
+    )]
+    #[case::ordinary_stop_market_at_the_close(
+        spot_instrument(false),
+        OrderType::StopMarket,
+        TimeInForce::AtTheClose,
+        false,
+        "UNSUPPORTED_TIME_IN_FORCE: AT_THE_CLOSE"
+    )]
+    #[case::ordinary_market_if_touched_day(
+        spot_instrument(false),
+        OrderType::MarketIfTouched,
+        TimeInForce::Day,
+        false,
+        "UNSUPPORTED_TIME_IN_FORCE: DAY"
+    )]
     #[case::routed_market_fok(
         spot_instrument(true),
         OrderType::Market,
@@ -3154,12 +3370,54 @@ mod tests {
         true,
         "UNSUPPORTED_REDUCE_ONLY"
     )]
+    #[case::ordinary_market_reduce_only(
+        spot_instrument(false),
+        OrderType::Market,
+        TimeInForce::Gtc,
+        true,
+        "UNSUPPORTED_REDUCE_ONLY"
+    )]
+    #[case::ordinary_market_ioc_reduce_only(
+        spot_instrument(false),
+        OrderType::Market,
+        TimeInForce::Ioc,
+        true,
+        "UNSUPPORTED_REDUCE_ONLY"
+    )]
+    #[case::ordinary_market_day_reduce_only(
+        spot_instrument(false),
+        OrderType::Market,
+        TimeInForce::Day,
+        true,
+        "UNSUPPORTED_TIME_IN_FORCE: DAY"
+    )]
     #[case::routed_reduce_only(
         spot_instrument(true),
         OrderType::Limit,
         TimeInForce::Gtc,
         true,
         "UNSUPPORTED_REDUCE_ONLY"
+    )]
+    #[case::perpetual_market_ioc(
+        perpetual_instrument(),
+        OrderType::Market,
+        TimeInForce::Ioc,
+        false,
+        "UNSUPPORTED_TIME_IN_FORCE: IOC"
+    )]
+    #[case::perpetual_stop_market_fok(
+        perpetual_instrument(),
+        OrderType::StopMarket,
+        TimeInForce::Fok,
+        false,
+        "UNSUPPORTED_TIME_IN_FORCE: FOK"
+    )]
+    #[case::perpetual_market_if_touched_day(
+        perpetual_instrument(),
+        OrderType::MarketIfTouched,
+        TimeInForce::Day,
+        false,
+        "UNSUPPORTED_TIME_IN_FORCE: DAY"
     )]
     #[case::option_stop_market(crypto_option_btc_deribit::default().into(), OrderType::StopMarket, TimeInForce::Gtc, false, "UNSUPPORTED_ORDER_TYPE: STOP_MARKET")]
     #[case::option_stop_limit(crypto_option_btc_deribit::default().into(), OrderType::StopLimit, TimeInForce::Gtc, false, "UNSUPPORTED_ORDER_TYPE: STOP_LIMIT")]
@@ -3281,11 +3539,33 @@ mod tests {
         instrument
     }
 
-    fn option_combo_instrument() -> InstrumentAny {
-        let response: DeribitJsonRpcResponse<Vec<DeribitInstrument>> = serde_json::from_str(
-            include_str!("../test_data/http_get_instruments_option_combo.json"),
+    fn native_spot_instrument() -> InstrumentAny {
+        let response: DeribitJsonRpcResponse<DeribitInstrument> =
+            serde_json::from_str(include_str!("../test_data/http_get_instrument_spot.json"))
+                .unwrap();
+
+        parse_deribit_instrument_any(
+            &response.result.unwrap(),
+            UnixNanos::default(),
+            UnixNanos::default(),
         )
-        .unwrap();
+        .unwrap()
+        .unwrap()
+    }
+
+    fn perpetual_instrument() -> InstrumentAny {
+        first_instrument(include_str!("../test_data/http_get_instruments.json"))
+    }
+
+    fn option_combo_instrument() -> InstrumentAny {
+        first_instrument(include_str!(
+            "../test_data/http_get_instruments_option_combo.json"
+        ))
+    }
+
+    fn first_instrument(json: &str) -> InstrumentAny {
+        let response: DeribitJsonRpcResponse<Vec<DeribitInstrument>> =
+            serde_json::from_str(json).unwrap();
 
         parse_deribit_instrument_any(
             &response.result.unwrap()[0],
@@ -3536,6 +3816,7 @@ mod tests {
                 UnixNanos::default(),
                 None,
                 None,
+                None,
             );
 
             let error = deny_modify_command(&emitter, clock, &command, "not sent", Some(&order))
@@ -3551,6 +3832,7 @@ mod tests {
                 Some(command_venue_id),
                 command_id,
                 UnixNanos::default(),
+                None,
                 None,
                 None,
             );
@@ -3645,6 +3927,7 @@ mod tests {
             false,
             None,
             Some(report.commission),
+            None,
             None,
         );
 
@@ -3838,6 +4121,7 @@ mod tests {
                 UnixNanos::default(),
                 None,
                 None,
+                None,
             ))
             .unwrap();
 
@@ -3874,6 +4158,7 @@ mod tests {
                 Some(VenueOrderId::from("DERIBIT-ORDER-1")),
                 UUID4::new(),
                 UnixNanos::default(),
+                None,
                 None,
                 None,
             ))
@@ -3922,6 +4207,7 @@ mod tests {
                     UnixNanos::default(),
                     None,
                     None,
+                    None,
                 ))
                 .unwrap();
         } else {
@@ -3935,6 +4221,7 @@ mod tests {
                     Some(venue_order_id),
                     UUID4::new(),
                     UnixNanos::default(),
+                    None,
                     None,
                     None,
                 ))
@@ -3986,9 +4273,11 @@ mod tests {
                     UnixNanos::default(),
                     None,
                     None,
+                    None,
                 )],
                 UUID4::new(),
                 UnixNanos::default(),
+                None,
                 None,
                 None,
             ))
@@ -4033,6 +4322,7 @@ mod tests {
                 UnixNanos::default(),
                 None,
                 None,
+                None,
             ))
             .unwrap();
 
@@ -4067,6 +4357,7 @@ mod tests {
                 UUID4::new(),
                 UnixNanos::from(1),
                 UnixNanos::from(2),
+                None,
             );
 
             cache
@@ -4078,7 +4369,8 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ExecutionEvent>();
         client.emitter.set_sender(tx);
 
-        submit_test_orders(&client, &orders, batch).unwrap();
+        let command_id = submit_test_orders(&client, &orders, batch).unwrap();
+
         let expected = if close_first {
             &orders[1..]
         } else if batch {
@@ -4102,6 +4394,7 @@ mod tests {
             match event {
                 ExecutionEvent::Order(OrderEventAny::Rejected(event)) => {
                     assert_eq!(event.reason.as_str(), "not authenticated");
+                    assert_eq!(event.causation_id, Some(command_id));
                     rejected.push(event.client_order_id);
                 }
                 other => panic!("Unexpected submission result: {other:?}"),
@@ -4120,7 +4413,7 @@ mod tests {
             assert_eq!(event.client_order_id, order.client_order_id());
             assert_eq!(event.account_id, client.core.account_id);
             assert_eq!(event.ts_event, event.ts_init);
-            assert_eq!(event.causation_id, None);
+            assert_eq!(event.causation_id, Some(command_id));
         }
     }
 
@@ -4243,6 +4536,7 @@ mod tests {
             order.trader_id(),
             order.strategy_id(),
             order.instrument_id(),
+            None,
         );
         DeferredSubmit::new(
             client.core,
@@ -4317,8 +4611,9 @@ mod tests {
         client: &DeribitExecutionClient,
         orders: &[OrderAny],
         batch: bool,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<UUID4> {
         let first = &orders[0];
+        let command_id = UUID4::new();
 
         if batch {
             let order_list = OrderList::new(
@@ -4341,10 +4636,11 @@ mod tests {
                 None,
                 None,
                 None,
-                UUID4::new(),
+                command_id,
                 UnixNanos::default(),
                 None,
-            ))
+                None,
+            ))?;
         } else {
             client.submit_order(SubmitOrder::new(
                 first.trader_id(),
@@ -4356,10 +4652,13 @@ mod tests {
                 None,
                 None,
                 None,
-                UUID4::new(),
+                command_id,
                 UnixNanos::default(),
                 None,
-            ))
+                None,
+            ))?;
         }
+
+        Ok(command_id)
     }
 }

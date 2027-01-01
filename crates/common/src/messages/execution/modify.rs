@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -71,6 +71,7 @@ impl ModifyOrder {
         ts_init: UnixNanos,
         params: Option<Params>,
         correlation_id: Option<UUID4>,
+        causation_id: Option<UUID4>,
     ) -> Self {
         Self {
             trader_id,
@@ -86,7 +87,7 @@ impl ModifyOrder {
             ts_init,
             params,
             correlation_id,
-            causation_id: None,
+            causation_id,
         }
     }
 }
@@ -151,6 +152,7 @@ impl BatchModifyOrders {
         ts_init: UnixNanos,
         params: Option<Params>,
         correlation_id: Option<UUID4>,
+        causation_id: Option<UUID4>,
     ) -> Self {
         Self {
             trader_id,
@@ -162,7 +164,7 @@ impl BatchModifyOrders {
             ts_init,
             params,
             correlation_id,
-            causation_id: None,
+            causation_id,
         }
     }
 }

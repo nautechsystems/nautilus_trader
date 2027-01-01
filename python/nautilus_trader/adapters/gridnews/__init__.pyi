@@ -59,6 +59,25 @@ class GridNewsEvent:
     def ts_event(self) -> int: ...
     @property
     def ts_init(self) -> int: ...
+    @property
+    def withheld(self) -> bool: ...
+    def __new__(
+        cls,
+        id: str,
+        kind: str,
+        title: str,
+        symbols: typing.Sequence[str],
+        ts_event: int,
+        ts_init: int,
+        description: str | None = None,
+        source_url: str | None = None,
+        source: GridNewsSource | None = None,
+        published_at: int | None = None,
+        published_at_basis: str | None = None,
+        detected_at: int | None = None,
+        cataloged_at: int | None = None,
+        withheld: bool = False,
+    ) -> GridNewsEvent: ...
 
 @typing.final
 class GridNewsSource:
@@ -66,3 +85,4 @@ class GridNewsSource:
     def id(self) -> str | None: ...
     @property
     def name(self) -> str | None: ...
+    def __new__(cls, id: str | None = None, name: str | None = None) -> GridNewsSource: ...

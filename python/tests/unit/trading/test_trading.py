@@ -1,5 +1,5 @@
 # -------------------------------------------------------------------------------------------------
-#  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+#  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 #  https://nautechsystems.io
 #
 #  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -29,7 +29,10 @@ import nautilus_trader.model
 from nautilus_trader.backtest import BacktestEngine
 from nautilus_trader.backtest import BacktestEngineConfig
 from nautilus_trader.common import ComponentState
+from nautilus_trader.common import ComponentStateChanged
 from nautilus_trader.common import CustomData
+from nautilus_trader.common import DataActor
+from nautilus_trader.common import DataActorConfig
 from nautilus_trader.common import QueueCondition
 from nautilus_trader.common import QueueState
 from nautilus_trader.common import QueueStateChanged
@@ -42,6 +45,7 @@ from nautilus_trader.core import UUID4
 from nautilus_trader.execution import MakerTakerFeeModel
 from nautilus_trader.model import AccountId
 from nautilus_trader.model import AccountType
+from nautilus_trader.model import ActorId
 from nautilus_trader.model import AggressorSide
 from nautilus_trader.model import Bar
 from nautilus_trader.model import BarType
@@ -50,6 +54,7 @@ from nautilus_trader.model import BookOrder
 from nautilus_trader.model import BookType
 from nautilus_trader.model import ClientId
 from nautilus_trader.model import ClientOrderId
+from nautilus_trader.model import ComponentId
 from nautilus_trader.model import Currency
 from nautilus_trader.model import DataType
 from nautilus_trader.model import FundingRateUpdate
@@ -1605,8 +1610,10 @@ PUBLISH_DATA_PARAMETERS = ("data_type", "data")
 PUBLISH_SIGNAL_PARAMETERS = ("name", "value", "ts_event")
 SIGNAL_SUBSCRIPTION_PARAMETERS = ("name", "priority")
 SIGNAL_UNSUBSCRIBE_PARAMETERS = ("name",)
+COMPONENT_STATE_SUBSCRIPTION_PARAMETERS = ("component_id", "priority")
 QUEUE_STATE_SUBSCRIPTION_PARAMETERS = ("channel", "priority")
 SOCKET_STATE_SUBSCRIPTION_PARAMETERS = ("client_id", "endpoint", "priority")
+COMPONENT_STATE_UNSUBSCRIBE_PARAMETERS = ("component_id",)
 QUEUE_STATE_UNSUBSCRIBE_PARAMETERS = ("channel",)
 SOCKET_STATE_UNSUBSCRIBE_PARAMETERS = ("client_id", "endpoint")
 SYNTHETIC_PARAMETERS = ("synthetic",)
@@ -1618,6 +1625,7 @@ DATA_SURFACE_SIGNATURES = [
     ("update_synthetic", SYNTHETIC_PARAMETERS),
     ("subscribe_data", DATA_SUBSCRIPTION_PARAMETERS),
     ("subscribe_signal", SIGNAL_SUBSCRIPTION_PARAMETERS),
+    ("subscribe_component_state", COMPONENT_STATE_SUBSCRIPTION_PARAMETERS),
     ("subscribe_queue_state", QUEUE_STATE_SUBSCRIPTION_PARAMETERS),
     ("subscribe_socket_state", SOCKET_STATE_SUBSCRIPTION_PARAMETERS),
     ("subscribe_instruments", VENUE_SUBSCRIPTION_PARAMETERS),
@@ -1637,6 +1645,7 @@ DATA_SURFACE_SIGNATURES = [
     ("subscribe_option_chain", OPTION_CHAIN_SUBSCRIPTION_PARAMETERS),
     ("unsubscribe_data", DATA_SUBSCRIPTION_PARAMETERS),
     ("unsubscribe_signal", SIGNAL_UNSUBSCRIBE_PARAMETERS),
+    ("unsubscribe_component_state", COMPONENT_STATE_UNSUBSCRIBE_PARAMETERS),
     ("unsubscribe_queue_state", QUEUE_STATE_UNSUBSCRIBE_PARAMETERS),
     ("unsubscribe_socket_state", SOCKET_STATE_UNSUBSCRIBE_PARAMETERS),
     ("unsubscribe_instruments", VENUE_SUBSCRIPTION_PARAMETERS),
@@ -1715,6 +1724,7 @@ DATA_CALLBACK_SIGNATURES = [
     ("on_time_event", EVENT_PARAMETERS),
     ("on_data", ("data",)),
     ("on_signal", ("signal",)),
+    ("on_component_state", EVENT_PARAMETERS),
     ("on_queue_state", EVENT_PARAMETERS),
     ("on_socket_state", EVENT_PARAMETERS),
     ("on_instrument", ("instrument",)),
@@ -1830,7 +1840,10 @@ def test_strategy_data_surface_methods_expose_expected_signatures(
     assert tuple(signature.parameters) == parameter_names
 
 
-@pytest.mark.parametrize("method_name", ["subscribe_queue_state", "subscribe_socket_state"])
+@pytest.mark.parametrize(
+    "method_name",
+    ["subscribe_component_state", "subscribe_queue_state", "subscribe_socket_state"],
+)
 def test_strategy_state_subscription_priority_defaults_to_none(method_name: str) -> None:
     """
     Test strategy state subscription priority defaults to none.
@@ -1870,6 +1883,7 @@ def _subscription_registration_cases() -> object:
     return [
         ("subscribe_data", (DataType("TestData"),)),
         ("subscribe_signal", ("risk",)),
+        ("subscribe_component_state", ()),
         ("subscribe_queue_state", ()),
         ("subscribe_socket_state", ()),
         ("subscribe_instruments", (Venue("SIM"),)),
@@ -1889,6 +1903,7 @@ def _subscription_registration_cases() -> object:
         ("subscribe_option_chain", (series_id, strike_range)),
         ("unsubscribe_data", (DataType("TestData"),)),
         ("unsubscribe_signal", ("risk",)),
+        ("unsubscribe_component_state", ()),
         ("unsubscribe_queue_state", ()),
         ("unsubscribe_socket_state", ()),
         ("unsubscribe_instruments", (Venue("SIM"),)),
@@ -2356,6 +2371,7 @@ DATA_CALLBACKS = [
     ("on_time_event", "time_event"),
     ("on_data", "custom_data"),
     ("on_signal", "signal"),
+    ("on_component_state", "component_state_changed"),
     ("on_queue_state", "queue_state_changed"),
     ("on_socket_state", "socket_state_changed"),
     ("on_instrument", "instrument"),
@@ -2466,6 +2482,17 @@ def strategy_sample_objects() -> object:
     custom_data = CustomData(DataType("X"), [1, 2], 3, 4)
     signal = Signal("sig", "value", 1, 2)
 
+    component_state_changed = ComponentStateChanged(
+        TraderId("TRADER-001"),
+        ComponentId("MyStrategy-001"),
+        "MyStrategy",
+        ComponentState.RUNNING,
+        {},
+        UUID4(),
+        7,
+        8,
+    )
+
     queue_state_changed = QueueStateChanged(
         TraderId("TRADER-001"),
         SystemChannel.EXEC_COMMANDS,
@@ -2509,6 +2536,7 @@ def strategy_sample_objects() -> object:
         "time_event": time_event,
         "custom_data": custom_data,
         "signal": signal,
+        "component_state_changed": component_state_changed,
         "queue_state_changed": queue_state_changed,
         "socket_state_changed": socket_state_changed,
         "instrument": instrument,
@@ -2958,6 +2986,113 @@ def test_position_opened_exposes_realized_pnl() -> None:
     events = _make_position_events(TestInstrumentProvider.audusd_sim())
 
     assert events["position_opened"].realized_pnl == Money.from_str("-2.00 USD")
+
+
+def test_python_strategy_component_state_events_in_backtest_engine() -> None:
+    """
+    Test Python observer receives strategy ComponentStateChanged events in order.
+    """
+    observed: list[ComponentStateChanged] = []
+    strategy_id = StrategyId("ObservedPyStrategy-001")
+
+    class ObserverActor(DataActor):
+        def on_start(self) -> None:
+            self.subscribe_component_state(component_id=strategy_id)
+
+        def on_component_state(self, event: ComponentStateChanged) -> None:
+            observed.append(event)
+
+    class TrackedStrategy(Strategy):
+        def on_start(self) -> None:
+            pass
+
+        def on_stop(self) -> None:
+            pass
+
+        def on_resume(self) -> None:
+            pass
+
+    engine = BacktestEngine(BacktestEngineConfig(trader_id=TraderId("TRADER-001")))
+    observer = ObserverActor(DataActorConfig(actor_id=ActorId("Observer-001")))
+    strategy = TrackedStrategy(StrategyConfig(strategy_id=strategy_id))
+
+    engine.add_actor(observer)
+    engine.add_strategy(strategy)
+    engine.run()
+
+    assert [event.state for event in observed] == [
+        ComponentState.STARTING,
+        ComponentState.RUNNING,
+    ]
+    assert all(event.trader_id == TraderId("TRADER-001") for event in observed)
+    assert all(event.component_id == ComponentId("ObservedPyStrategy-001") for event in observed)
+    assert all(event.component_type == "TrackedStrategy" for event in observed)
+    assert all(event.ts_event == event.ts_init for event in observed)
+    assert len({event.event_id for event in observed}) == len(observed)
+
+    engine.dispose()
+
+
+def test_python_strategy_stop_resume_and_reentrant_stop_component_state_events() -> None:
+    """
+    Test Python strategy stop, resume, failure, and reentrant stop transitions.
+    """
+    observed: list[ComponentStateChanged] = []
+    strategy_id = StrategyId("ReentrantPyStrategy-001")
+
+    class ObserverActor(DataActor):
+        def on_start(self) -> None:
+            self.subscribe_component_state(component_id=strategy_id)
+
+        def on_component_state(self, event: ComponentStateChanged) -> None:
+            observed.append(event)
+
+    class LifecycleStrategy(Strategy):
+        def __init__(self, config: StrategyConfig) -> None:
+            super().__init__(config)
+            self.stop_in_resume = False
+
+        def on_start(self) -> None:
+            pass
+
+        def on_stop(self) -> None:
+            pass
+
+        def on_resume(self) -> None:
+            if self.stop_in_resume:
+                self.stop()
+
+    engine = BacktestEngine(BacktestEngineConfig(trader_id=TraderId("TRADER-001")))
+    observer = ObserverActor(DataActorConfig(actor_id=ActorId("Observer-002")))
+    strategy = LifecycleStrategy(StrategyConfig(strategy_id=strategy_id))
+
+    engine.add_actor(observer)
+    engine.add_strategy(strategy)
+    engine.run()
+
+    # Engine stopped components at run end; resume observer to track subsequent transitions
+    observer.resume()
+    strategy.resume()
+    strategy.stop()
+
+    strategy.stop_in_resume = True
+    with pytest.raises(RuntimeError, match="STOPPED -> RESUME_COMPLETED"):
+        strategy.resume()
+
+    assert [event.state for event in observed] == [
+        ComponentState.STARTING,
+        ComponentState.RUNNING,
+        ComponentState.RESUMING,
+        ComponentState.RUNNING,
+        ComponentState.STOPPING,
+        ComponentState.STOPPED,
+        ComponentState.RESUMING,
+        ComponentState.STOPPING,
+        ComponentState.STOPPED,
+    ]
+    assert all(event.component_type == "LifecycleStrategy" for event in observed)
+
+    engine.dispose()
 
 
 def _make_order_filled_event(

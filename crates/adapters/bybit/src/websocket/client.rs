@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -76,8 +76,8 @@ use crate::{
         },
         instruments::{option_definition_is_stale, validate_cached_option_price},
         parse::{
-            extract_base_coin, extract_raw_symbol, live_bar_type_to_bybit_interval,
-            map_time_in_force, spot_leverage, spot_market_unit, trigger_direction,
+            extract_base_coin, extract_raw_symbol, live_bar_type_to_bybit_interval, map_order_type,
+            map_time_in_force, order_trigger_params, spot_leverage, spot_market_unit,
         },
         rate_limit::{
             BYBIT_OPTION_SUBSCRIPTION_LIMIT, BybitRateLimiter, batch_send_limit, batch_weight,
@@ -353,10 +353,7 @@ impl BybitWebSocketClient {
         }
 
         let api_key = self.credential.as_ref().map(Credential::api_key);
-        let api_secret = self
-            .credential
-            .as_ref()
-            .and_then(Credential::api_secret_str);
+        let api_secret = self.credential.as_ref().map(Credential::api_secret_str);
         diagnostic_origin(self.url.expose(), api_key, api_secret)
     }
 
@@ -1485,15 +1482,17 @@ impl BybitWebSocketClient {
         self.unsubscribe(vec![ticker_topic(instrument_id)]).await
     }
 
-    pub(crate) fn queue_option_ticker_subscription(
+    pub(crate) fn queue_ticker_subscription(
         &self,
         instrument_id: InstrumentId,
         subscribe: bool,
-        publish: impl FnOnce(),
+        publish: impl Fn(bool),
     ) -> BybitWsResult<()> {
-        let topic = ticker_topic(instrument_id);
-        let sender = self.subscription_sender()?;
-        self.update_option_subscription(&sender, &topic, subscribe, publish)
+        self.queue_data_subscription(&ticker_topic(instrument_id), subscribe, publish)
+    }
+
+    pub(crate) fn ensure_subscription_admission(&self) -> BybitWsResult<()> {
+        self.ensure_subscription_sender(&*self.subscription_sender()?)
     }
 
     fn subscription_sender(
@@ -2156,6 +2155,7 @@ impl BybitWebSocketClient {
                 position_idx: order.position_idx,
                 bbo_side_type: order.bbo_side_type,
                 bbo_level: order.bbo_level,
+                order_filter: order.order_filter,
             })
             .collect();
 
@@ -2521,17 +2521,9 @@ impl BybitWebSocketClient {
             OrderSide::Sell => BybitOrderSide::Sell,
         };
 
-        let (bybit_order_type, is_stop_order) = match order_type {
-            OrderType::Market => (BybitOrderType::Market, false),
-            OrderType::Limit => (BybitOrderType::Limit, false),
-            OrderType::StopMarket | OrderType::MarketIfTouched => (BybitOrderType::Market, true),
-            OrderType::StopLimit | OrderType::LimitIfTouched => (BybitOrderType::Limit, true),
-            _ => {
-                return Err(BybitWsError::ClientError(format!(
-                    "Unsupported order type: {order_type:?}"
-                )));
-            }
-        };
+        let (bybit_order_type, is_stop_order) = map_order_type(order_type).map_err(|_| {
+            BybitWsError::ClientError(format!("Unsupported order type: {order_type:?}"))
+        })?;
 
         let bybit_tif =
             map_time_in_force(bybit_order_type, time_in_force, post_only).map_err(|tif| {
@@ -2539,95 +2531,53 @@ impl BybitWebSocketClient {
             })?;
         let market_unit = spot_market_unit(product_type, bybit_order_type, is_quote_quantity);
         let is_leverage_value = spot_leverage(product_type, is_leverage);
-        let trigger_dir =
-            trigger_direction(order_type, order_side, is_stop_order).map(|d| d as i32);
+        let (order_filter, trigger_dir) =
+            order_trigger_params(product_type, order_type, order_side, is_stop_order);
 
-        let params = if is_stop_order {
-            BybitWsPlaceOrderParams {
-                category: product_type,
-                symbol: raw_symbol,
-                side: bybit_side,
-                order_type: bybit_order_type,
-                qty: quantity.to_string(),
-                is_leverage: is_leverage_value,
-                market_unit,
-                price: if bbo_side_type.is_some() {
-                    None
-                } else {
-                    price.map(|p| p.to_string())
-                },
-                time_in_force: bybit_tif,
-                order_link_id: Some(client_order_id.to_string()),
-                reduce_only: reduce_only.filter(|&r| r),
-                close_on_trigger: None,
-                trigger_price: trigger_price.map(|p| p.to_string()),
-                trigger_by: Some(resolve_trigger_type(trigger_type)),
-                trigger_direction: trigger_dir,
-                tpsl_mode: if take_profit.is_some() || stop_loss.is_some() {
-                    Some(BybitTpSlMode::Full)
-                } else {
-                    None
-                },
-                take_profit: take_profit.map(|p| p.to_string()),
-                stop_loss: stop_loss.map(|p| p.to_string()),
-                tp_trigger_by: take_profit.map(|_| resolve_trigger_type(trigger_type)),
-                sl_trigger_by: stop_loss.map(|_| resolve_trigger_type(trigger_type)),
-                sl_trigger_price: None,
-                tp_trigger_price: None,
-                sl_order_type: None,
-                tp_order_type: None,
-                sl_limit_price: None,
-                tp_limit_price: None,
-                order_iv: None,
-                smp_type,
-                mmp: None,
-                position_idx,
-                bbo_side_type,
-                bbo_level,
-            }
-        } else {
-            BybitWsPlaceOrderParams {
-                category: product_type,
-                symbol: raw_symbol,
-                side: bybit_side,
-                order_type: bybit_order_type,
-                qty: quantity.to_string(),
-                is_leverage: is_leverage_value,
-                market_unit,
-                price: if bbo_side_type.is_some() {
-                    None
-                } else {
-                    price.map(|p| p.to_string())
-                },
-                time_in_force: bybit_tif,
-                order_link_id: Some(client_order_id.to_string()),
-                reduce_only: reduce_only.filter(|&r| r),
-                close_on_trigger: None,
-                trigger_price: None,
-                trigger_by: None,
-                trigger_direction: None,
-                tpsl_mode: if take_profit.is_some() || stop_loss.is_some() {
-                    Some(BybitTpSlMode::Full)
-                } else {
-                    None
-                },
-                take_profit: take_profit.map(|p| p.to_string()),
-                stop_loss: stop_loss.map(|p| p.to_string()),
-                tp_trigger_by: take_profit.map(|_| resolve_trigger_type(trigger_type)),
-                sl_trigger_by: stop_loss.map(|_| resolve_trigger_type(trigger_type)),
-                sl_trigger_price: None,
-                tp_trigger_price: None,
-                sl_order_type: None,
-                tp_order_type: None,
-                sl_limit_price: None,
-                tp_limit_price: None,
-                order_iv: None,
-                smp_type,
-                mmp: None,
-                position_idx,
-                bbo_side_type,
-                bbo_level,
-            }
+        let params = BybitWsPlaceOrderParams {
+            category: product_type,
+            symbol: raw_symbol,
+            side: bybit_side,
+            order_type: bybit_order_type,
+            qty: quantity.to_string(),
+            is_leverage: is_leverage_value,
+            market_unit,
+            price: if bbo_side_type.is_some() {
+                None
+            } else {
+                price.map(|p| p.to_string())
+            },
+            time_in_force: bybit_tif,
+            order_link_id: Some(client_order_id.to_string()),
+            reduce_only: reduce_only.filter(|&r| r),
+            close_on_trigger: None,
+            trigger_price: trigger_price
+                .filter(|_| is_stop_order)
+                .map(|p| p.to_string()),
+            trigger_by: trigger_dir.map(|_| resolve_trigger_type(trigger_type)),
+            trigger_direction: trigger_dir.map(|d| d as i32),
+            tpsl_mode: if take_profit.is_some() || stop_loss.is_some() {
+                Some(BybitTpSlMode::Full)
+            } else {
+                None
+            },
+            take_profit: take_profit.map(|p| p.to_string()),
+            stop_loss: stop_loss.map(|p| p.to_string()),
+            tp_trigger_by: take_profit.map(|_| resolve_trigger_type(trigger_type)),
+            sl_trigger_by: stop_loss.map(|_| resolve_trigger_type(trigger_type)),
+            sl_trigger_price: None,
+            tp_trigger_price: None,
+            sl_order_type: None,
+            tp_order_type: None,
+            sl_limit_price: None,
+            tp_limit_price: None,
+            order_iv: None,
+            smp_type,
+            mmp: None,
+            position_idx,
+            bbo_side_type,
+            bbo_level,
+            order_filter,
         };
 
         Ok(params)
@@ -3570,6 +3520,23 @@ pub(crate) mod tests {
         assert!(debug.contains("url: \"<redacted>\""));
         assert!(!debug.contains("secret99"));
         assert_eq!(client.url.expose(), url);
+    }
+
+    #[rstest]
+    fn test_debug_redacts_origin_containing_api_secret() {
+        let client = BybitWebSocketClient::new_private(
+            BybitEnvironment::Testnet,
+            Some("test-key".to_string()),
+            Some("secret99".to_string()),
+            Some("wss://secret99.example.com/v5/private".to_string()),
+            30,
+            TransportBackend::default(),
+            None,
+        );
+        let debug = format!("{client:?}");
+
+        assert!(debug.contains("url: \"<redacted>\""));
+        assert!(!debug.contains("secret99"));
     }
 
     #[tokio::test]
@@ -4648,7 +4615,7 @@ pub(crate) mod tests {
         let replacement_topic = "tickers.BYBIT-REPLAY-CAPACITY-NEW";
 
         let error = ws_client
-            .queue_option_ticker_subscription(replacement, true, || {
+            .queue_ticker_subscription(replacement, true, |_| {
                 panic!("Refused demand cannot be published");
             })
             .unwrap_err();
@@ -4660,7 +4627,7 @@ pub(crate) mod tests {
         assert_eq!(subscriptions.get_reference_count(replacement_topic), 0);
 
         ws_client
-            .queue_option_ticker_subscription(instrument_id, false, || ())
+            .queue_ticker_subscription(instrument_id, false, |_| ())
             .unwrap();
         assert_eq!(subscriptions.get_reference_count(topic), 0);
         assert!(subscriptions.pending_subscribe_topics().is_empty());
@@ -4671,7 +4638,7 @@ pub(crate) mod tests {
         ));
 
         ws_client
-            .queue_option_ticker_subscription(replacement, true, || ())
+            .queue_ticker_subscription(replacement, true, |_| ())
             .unwrap();
         assert_eq!(subscriptions.get_reference_count(replacement_topic), 1);
         assert_eq!(
@@ -4918,6 +4885,7 @@ pub(crate) mod tests {
             position_idx: None,
             bbo_side_type: None,
             bbo_level: None,
+            order_filter: None,
         };
         let place_order_link_ids = (0..6)
             .map(|index| format!("option-place-{index}"))
@@ -5149,6 +5117,64 @@ pub(crate) mod tests {
 
         for (item, (_, expected)) in items.iter().zip(expectations) {
             assert_eq!(item.get("smpType").and_then(Value::as_str), expected);
+            assert!(item.get("orderFilter").is_none());
+        }
+    }
+
+    #[rstest]
+    fn batch_place_command_carries_spot_order_filter_per_order() {
+        let client = BybitWebSocketClient::new_public(None, 20);
+        let orders = [
+            (OrderType::Limit, "plain", None),
+            (
+                OrderType::LimitIfTouched,
+                "touched",
+                Some(Price::from("2080.35")),
+            ),
+        ]
+        .map(|(order_type, cid, trigger)| {
+            client
+                .build_place_order_params(
+                    BybitProductType::Spot,
+                    InstrumentId::from("ETHUSDT-SPOT.BYBIT"),
+                    ClientOrderId::from(cid),
+                    OrderSide::Buy,
+                    order_type,
+                    Quantity::from("1.0"),
+                    false,
+                    Some(TimeInForce::Gtc),
+                    Some(Price::from("2000.50")),
+                    trigger,
+                    None,
+                    None,
+                    None,
+                    false,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+        });
+
+        let command = client
+            .build_batch_place_command(orders.into(), "req-spot-batch".to_string(), true, None)
+            .unwrap();
+        let items = batch_nested_items(&command);
+
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["orderLinkId"], "plain");
+        assert!(items[0].get("orderFilter").is_none());
+        assert!(items[0].get("triggerPrice").is_none());
+        assert_eq!(items[1]["orderLinkId"], "touched");
+        assert_eq!(items[1]["orderFilter"], "StopOrder");
+        assert_eq!(items[1]["triggerPrice"], "2080.35");
+
+        for item in items {
+            assert!(item.get("triggerBy").is_none());
+            assert!(item.get("triggerDirection").is_none());
         }
     }
 

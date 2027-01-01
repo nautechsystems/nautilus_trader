@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -511,44 +511,25 @@ impl OwnOrderBook {
     pub fn audit_open_orders(&mut self, open_order_ids: &AHashSet<ClientOrderId>) {
         log::debug!("Auditing {self}");
 
-        // Audit bids
-        let bids_to_remove: Vec<ClientOrderId> = self
-            .bids
-            .cache
-            .keys()
-            .filter(|&key| !open_order_ids.contains(key))
-            .copied()
-            .collect();
+        for ladder in [&mut self.bids, &mut self.asks] {
+            let stale_ids: Vec<ClientOrderId> = ladder
+                .cache
+                .keys()
+                .filter(|&client_order_id| !open_order_ids.contains(client_order_id))
+                .copied()
+                .collect();
 
-        // Audit asks
-        let asks_to_remove: Vec<ClientOrderId> = self
-            .asks
-            .cache
-            .keys()
-            .filter(|&key| !open_order_ids.contains(key))
-            .copied()
-            .collect();
+            for client_order_id in stale_ids {
+                log::warn!(
+                    "Audit removing {client_order_id} from own book, absent from valid order IDs"
+                );
 
-        for client_order_id in bids_to_remove {
-            log_audit_removal(&client_order_id);
-
-            if let Err(e) = self.bids.remove(&client_order_id) {
-                log::error!("{e}");
-            }
-        }
-
-        for client_order_id in asks_to_remove {
-            log_audit_removal(&client_order_id);
-
-            if let Err(e) = self.asks.remove(&client_order_id) {
-                log::error!("{e}");
+                if let Err(e) = ladder.remove(&client_order_id) {
+                    log::error!("{e}");
+                }
             }
         }
     }
-}
-
-fn log_audit_removal(client_order_id: &ClientOrderId) {
-    log::warn!("Audit removing {client_order_id} from own book, absent from valid order IDs");
 }
 
 fn transform_opposite_order(order: OwnBookOrder, side: OrderSide) -> OwnBookOrder {

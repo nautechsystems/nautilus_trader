@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -42,6 +42,7 @@ use nautilus_model::{
     enums::OrderSide,
     identifiers::{AccountId, ClientOrderId, InstrumentId, StrategyId, TraderId},
     instruments::{Instrument, InstrumentAny},
+    reports::{FillReport, OrderStatusReport},
 };
 use nautilus_network::{
     ConnectionUrl,
@@ -1207,6 +1208,10 @@ impl DeribitWebSocketClient {
     }
 
     async fn send_subscribe(&self, channels: Vec<String>) -> DeribitWsResult<()> {
+        self.queue_subscribe(channels)
+    }
+
+    fn queue_subscribe(&self, channels: Vec<String>) -> DeribitWsResult<()> {
         let _guard = self.subscriptions_lock.lock();
         self.validate_book_intervals(&channels)?;
         let mut channels_to_subscribe = Vec::new();
@@ -1275,6 +1280,10 @@ impl DeribitWebSocketClient {
     }
 
     async fn send_unsubscribe(&self, channels: Vec<String>) -> DeribitWsResult<()> {
+        self.queue_unsubscribe(channels)
+    }
+
+    pub(crate) fn queue_unsubscribe(&self, channels: Vec<String>) -> DeribitWsResult<()> {
         let _guard = self.subscriptions_lock.lock();
         let mut channels_to_unsubscribe = Vec::new();
 
@@ -1450,6 +1459,23 @@ impl DeribitWebSocketClient {
     ) -> DeribitWsResult<()> {
         let channel = grouped_book_channel(instrument_id, group, depth, interval);
         self.send_unsubscribe(vec![channel]).await
+    }
+
+    pub(crate) fn queue_subscribe_book_deltas(&self, channel: &str) -> DeribitWsResult<()> {
+        self.check_channel_auth_requirement(channel)?;
+        self.queue_subscribe(vec![channel.to_owned()])
+    }
+
+    pub(crate) fn check_channel_auth_requirement(&self, channel: &str) -> DeribitWsResult<()> {
+        if DeribitWsChannel::requires_auth(channel) {
+            self.check_auth_requirement(DeribitUpdateInterval::Raw)?;
+        }
+
+        Ok(())
+    }
+
+    pub(crate) fn has_subscription_reference(&self, channel: &str) -> bool {
+        self.subscriptions_state.get_reference_count(channel) > 0
     }
 
     pub(crate) async fn unsubscribe_book_depth(
@@ -1843,6 +1869,7 @@ impl DeribitWebSocketClient {
             trader_id,
             strategy_id,
             instrument_id,
+            None,
         );
         self.send_order_command(command, None)
     }
@@ -2184,6 +2211,33 @@ impl DeribitWebSocketClient {
         Ok(())
     }
 
+    /// Queues an order found by an HTTP lookup for the task that handles private messages and
+    /// command replies.
+    ///
+    /// `fills` must belong to the order in `report` and total at least its filled quantity and at most
+    /// its quantity. The client drops recent fills that it already reported. For an order that it
+    /// submitted, it also drops:
+    ///
+    /// - A working `report` and its `fills`, if the client already knows that the order was accepted or
+    ///   closed.
+    /// - Any `report` and its `fills`, if only one of the two order IDs in `report` matches the order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the command fails to send.
+    pub fn report_order(
+        &self,
+        report: OrderStatusReport,
+        fills: Vec<FillReport>,
+    ) -> DeribitWsResult<()> {
+        self.command_sender()
+            .send(HandlerCommand::ReportOrder {
+                report: Box::new(report),
+                fills,
+            })
+            .map_err(|e| DeribitWsError::Send(e.to_string()))
+    }
+
     fn command_sender(&self) -> RwLockReadGuard<'_, CommandSender> {
         self.cmd_tx.read()
     }
@@ -2196,6 +2250,7 @@ pub(crate) fn order_command(
     trader_id: TraderId,
     strategy_id: StrategyId,
     instrument_id: InstrumentId,
+    causation_id: Option<UUID4>,
 ) -> HandlerCommand {
     log::debug!(
         "Preparing {} order: instrument={}, amount={}, price={:?}, client_order_id={}",
@@ -2208,6 +2263,7 @@ pub(crate) fn order_command(
 
     match order_side {
         OrderSide::Buy => HandlerCommand::Buy {
+            causation_id,
             params,
             client_order_id,
             trader_id,
@@ -2215,6 +2271,7 @@ pub(crate) fn order_command(
             instrument_id,
         },
         OrderSide::Sell => HandlerCommand::Sell {
+            causation_id,
             params,
             client_order_id,
             trader_id,
@@ -2230,7 +2287,7 @@ fn non_grouped_book_instrument(channel: &str) -> Option<&str> {
         .then_some(instrument)
 }
 
-fn grouped_book_channel(
+pub(crate) fn grouped_book_channel(
     instrument_id: InstrumentId,
     group: &str,
     depth: u32,
@@ -3072,6 +3129,7 @@ mod tests {
                 TraderId::from("TESTER-001"),
                 StrategyId::from("S-001"),
                 InstrumentId::from("BTC-PERPETUAL.DERIBIT"),
+                None,
             )
         };
 

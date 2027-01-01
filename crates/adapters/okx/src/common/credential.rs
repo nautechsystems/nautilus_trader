@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -21,7 +21,10 @@ use std::fmt::Debug;
 
 use aws_lc_rs::hmac;
 use base64::prelude::*;
-use nautilus_core::{env::get_or_env_var_opt, string::secret::REDACTED};
+use nautilus_core::{
+    env::get_or_env_var_opt,
+    string::secret::{REDACTED, SecretString},
+};
 use zeroize::ZeroizeOnDrop;
 
 /// Returns the environment variable names for API credentials.
@@ -40,9 +43,9 @@ pub fn credential_env_vars() -> (&'static str, &'static str, &'static str) {
     reason = "fields mirror the OKX API credential naming (api_key, api_passphrase, api_secret)"
 )]
 pub struct Credential {
-    api_key: Box<str>,
-    api_passphrase: Box<str>,
-    api_secret: Box<[u8]>,
+    api_key: SecretString,
+    api_passphrase: SecretString,
+    api_secret: SecretString,
 }
 
 impl Debug for Credential {
@@ -60,9 +63,9 @@ impl Credential {
     #[must_use]
     pub fn new(api_key: String, api_secret: String, api_passphrase: String) -> Self {
         Self {
-            api_key: api_key.into_boxed_str(),
-            api_passphrase: api_passphrase.into_boxed_str(),
-            api_secret: api_secret.into_bytes().into_boxed_slice(),
+            api_key: api_key.into(),
+            api_passphrase: api_passphrase.into(),
+            api_secret: api_secret.into(),
         }
     }
 
@@ -107,13 +110,13 @@ impl Credential {
     /// Returns the API key.
     #[must_use]
     pub fn api_key(&self) -> &str {
-        &self.api_key
+        self.api_key.expose_secret()
     }
 
     /// Returns the API passphrase.
     #[must_use]
     pub fn api_passphrase(&self) -> &str {
-        &self.api_passphrase
+        self.api_passphrase.expose_secret()
     }
 
     /// Signs a request message according to the OKX authentication scheme.
@@ -144,7 +147,11 @@ impl Credential {
             message.extend_from_slice(b);
         }
 
-        let key = hmac::Key::new(hmac::HMAC_SHA256, &self.api_secret[..]);
+        let key = hmac::Key::new(
+            hmac::HMAC_SHA256,
+            self.api_secret.expose_secret().as_bytes(),
+        );
+
         let tag = hmac::sign(&key, &message);
         BASE64_STANDARD.encode(tag.as_ref())
     }
@@ -155,7 +162,7 @@ impl Credential {
     /// For keys shorter than 8 characters, shows asterisks only.
     #[must_use]
     pub fn api_key_masked(&self) -> String {
-        nautilus_core::string::secret::mask_api_key(&self.api_key)
+        nautilus_core::string::secret::mask_api_key(self.api_key())
     }
 }
 
@@ -247,6 +254,34 @@ mod tests {
     }
 
     #[rstest]
+    fn test_credential_retains_secret_allocations() {
+        let values = ["test-api-key", "test-api-secret", "test-api-passphrase"];
+
+        let secrets = values.map(|value| {
+            let mut secret = String::with_capacity(256);
+            secret.push_str(value);
+            secret
+        });
+
+        let allocations = secrets.each_ref().map(|s| (s.as_ptr(), s.capacity()));
+        let [api_key, api_secret, api_passphrase] = secrets;
+
+        let mut credential = Credential::new(api_key, api_secret, api_passphrase);
+        let retained = [
+            &mut credential.api_key,
+            &mut credential.api_secret,
+            &mut credential.api_passphrase,
+        ]
+        .map(|secret| std::mem::take(secret).into_inner());
+
+        assert_eq!(retained, values);
+        assert_eq!(
+            retained.each_ref().map(|s| (s.as_ptr(), s.capacity())),
+            allocations
+        );
+    }
+
+    #[rstest]
     fn test_debug_redacts_secrets() {
         let credential = Credential::new(
             API_KEY.to_string(),
@@ -313,7 +348,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(credential.api_key(), api_key);
-        assert_eq!(credential.api_secret.as_ref(), api_secret.as_bytes());
+        assert_eq!(credential.api_secret.expose_secret(), api_secret);
         assert_eq!(credential.api_passphrase(), api_passphrase);
     }
 

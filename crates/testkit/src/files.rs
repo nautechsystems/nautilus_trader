@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -20,7 +20,6 @@ use std::{
     fs::{File, remove_file},
     io::{BufReader, BufWriter, Read, Write},
     path::{Path, PathBuf},
-    sync::OnceLock,
     thread::sleep,
     time::Duration,
 };
@@ -36,11 +35,7 @@ use parking_lot::Mutex;
 use rand::{RngExt, rng};
 use serde_json::Value;
 
-static LARGE_CHECKSUMS_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-
-fn lock_large_checksums() -> parking_lot::MutexGuard<'static, ()> {
-    LARGE_CHECKSUMS_LOCK.get_or_init(|| Mutex::new(())).lock()
-}
+static LARGE_CHECKSUMS_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Debug)]
 enum DownloadError {
@@ -88,9 +83,10 @@ fn prepare_test_data_file(filepath: &Path, url: &str, checksums: &Path) -> anyho
         remove_file(filepath)?;
     }
 
-    download_file(filepath, url, 30, None)?;
-    if !verify_sha256_checksum(filepath, checksums)? {
-        remove_file(filepath)?;
+    if matches!(
+        download_and_verify_file(filepath, url, checksums, 30, None)?,
+        DownloadVerification::Mismatch(_)
+    ) {
         anyhow::bail!("Checksum mismatch for {}", filepath.display());
     }
     Ok(())
@@ -104,11 +100,13 @@ fn prepare_test_data_file(filepath: &Path, url: &str, checksums: &Path) -> anyho
 /// hash for the existing file without redownloading it.
 ///
 /// If the file does not exist, it downloads the file from the specified `url`. When a
-/// `checksums` file is provided, the download must match its entry for the file (retried once on
-/// mismatch), and a missing entry counts as a mismatch. Downloads never update the checksums file.
+/// `checksums` file is provided, the download is verified before moving it to `filepath`, and a
+/// missing entry counts as a mismatch. On a checksum mismatch, it retries the download once.
+/// A download that fails verification or errors never reaches `filepath`, and downloads never
+/// update the checksums file.
 ///
-/// The `timeout_secs` parameter specifies the timeout in seconds for the HTTP request.
-/// If `None` is provided, a default timeout of 30 seconds will be used.
+/// The `timeout_secs` parameter sets the timeout in seconds for response headers and each body
+/// read (defaults to 30 seconds when `None`).
 ///
 /// # Errors
 ///
@@ -134,6 +132,8 @@ pub fn ensure_file_exists_or_download_http(
 
 /// Ensures that a file exists at the specified path by downloading it if necessary, with a custom timeout.
 ///
+/// See [`ensure_file_exists_or_download_http`] for local-file and download checksum behavior.
+///
 /// # Errors
 ///
 /// Returns an error if:
@@ -158,6 +158,8 @@ pub fn ensure_file_exists_or_download_http_with_timeout(
 
 /// Ensures that a file exists at the specified path by downloading it if necessary,
 /// with custom timeout, retry config, and initial jitter delay.
+///
+/// See [`ensure_file_exists_or_download_http`] for local-file and download checksum behavior.
 ///
 /// # Parameters
 ///
@@ -189,64 +191,62 @@ pub fn ensure_file_exists_or_download_http_with_config(
     if filepath.exists() {
         println!("File already exists (local/cached): {}", filepath.display());
 
-        if let Some(checksums_file) = checksums {
-            let _guard = lock_large_checksums();
+        let Some(checksums_file) = checksums else {
+            return Ok(());
+        };
 
-            if verify_sha256_checksum(filepath, checksums_file)? {
-                println!("Checksum verified");
-                return Ok(());
-            }
+        let _guard = LARGE_CHECKSUMS_LOCK.lock();
 
-            let new_checksum = calculate_sha256(filepath)?;
-            println!("Updating checksum for local file: {new_checksum}");
-            update_sha256_checksums(filepath, checksums_file, &new_checksum)?;
+        if verify_sha256_checksum(filepath, checksums_file)? {
+            println!("Checksum verified");
             return Ok(());
         }
-        return Ok(());
+
+        let new_checksum = calculate_sha256(filepath)?;
+        println!("Updating checksum for local file: {new_checksum}");
+        return update_sha256_checksums(filepath, checksums_file, &new_checksum);
     }
 
     // Add a small random delay to avoid bursting the remote server when
     // many downloads start concurrently. Can be disabled by passing Some(0).
-    if let Some(jitter_ms) = initial_jitter_ms {
-        if jitter_ms > 0 {
-            sleep(Duration::from_millis(jitter_ms));
-        }
-    } else {
-        let jitter_delay = {
-            let mut r = rng();
-            Duration::from_millis(r.random_range(100..=600))
-        };
-        sleep(jitter_delay);
+    let jitter_ms = initial_jitter_ms.unwrap_or_else(|| rng().random_range(100..=600));
+    if jitter_ms > 0 {
+        sleep(Duration::from_millis(jitter_ms));
     }
 
-    download_file(filepath, url, timeout_secs, retry_config.clone())?;
+    let Some(checksums_file) = checksums else {
+        return download_file(filepath, url, timeout_secs, retry_config);
+    };
 
-    // Verify checksum after download, retry once on mismatch (corrupt download)
-    if let Some(checksums_file) = checksums {
-        let guard = lock_large_checksums();
+    // Verify checksum on the staged file before publishing to `filepath`; retry once on mismatch
+    let DownloadVerification::Mismatch(actual) = download_and_verify_file(
+        filepath,
+        url,
+        checksums_file,
+        timeout_secs,
+        retry_config.clone(),
+    )?
+    else {
+        return Ok(());
+    };
 
-        if !verify_sha256_checksum(filepath, checksums_file)? {
-            let actual = calculate_sha256(filepath)?;
-            println!("Checksum mismatch after download (calculated {actual}), retrying...");
-            remove_file(filepath)?;
-            drop(guard);
+    println!("Checksum mismatch after download (calculated {actual}), retrying...");
 
-            download_file(filepath, url, timeout_secs, retry_config)?;
-
-            let _guard = lock_large_checksums();
-
-            if !verify_sha256_checksum(filepath, checksums_file)? {
-                let actual = calculate_sha256(filepath)?;
-                remove_file(filepath)?;
-                anyhow::bail!(
-                    "Checksum mismatch after retry for {} (calculated {actual})",
-                    filepath.file_name().unwrap_or_default().display(),
-                );
-            }
-        }
+    if let DownloadVerification::Mismatch(actual) =
+        download_and_verify_file(filepath, url, checksums_file, timeout_secs, retry_config)?
+    {
+        anyhow::bail!(
+            "Checksum mismatch after retry for {} (calculated {actual})",
+            filepath.file_name().unwrap_or_default().display(),
+        );
     }
 
     Ok(())
+}
+
+enum DownloadVerification {
+    Verified,
+    Mismatch(String),
 }
 
 fn download_file(
@@ -255,6 +255,64 @@ fn download_file(
     timeout_secs: u64,
     retry_config: Option<RetryConfig>,
 ) -> anyhow::Result<()> {
+    let partial_path = download_to_partial(filepath, url, timeout_secs, retry_config)?;
+    publish_partial(&partial_path, filepath)
+}
+
+fn download_and_verify_file(
+    filepath: &Path,
+    url: &str,
+    checksums: &Path,
+    timeout_secs: u64,
+    retry_config: Option<RetryConfig>,
+) -> anyhow::Result<DownloadVerification> {
+    let partial_path = download_to_partial(filepath, url, timeout_secs, retry_config)?;
+    let result = verify_and_publish_partial(&partial_path, filepath, checksums);
+
+    if !matches!(result, Ok(DownloadVerification::Verified)) {
+        let _ = remove_file(&partial_path);
+    }
+
+    result
+}
+
+fn verify_and_publish_partial(
+    partial_path: &Path,
+    filepath: &Path,
+    checksums: &Path,
+) -> anyhow::Result<DownloadVerification> {
+    let _guard = LARGE_CHECKSUMS_LOCK.lock();
+
+    let expected_hash = expected_sha256_checksum(filepath, checksums)?;
+    let actual = calculate_sha256(partial_path)?;
+    if expected_hash.as_deref() == Some(actual.as_str()) {
+        publish_partial(partial_path, filepath)?;
+        return Ok(DownloadVerification::Verified);
+    }
+
+    Ok(DownloadVerification::Mismatch(actual))
+}
+
+fn publish_partial(partial_path: &Path, filepath: &Path) -> anyhow::Result<()> {
+    if let Err(e) = std::fs::rename(partial_path, filepath) {
+        let _ = remove_file(partial_path);
+        anyhow::bail!(
+            "rename {} -> {} failed: {e}",
+            partial_path.display(),
+            filepath.display(),
+        );
+    }
+
+    println!("File downloaded to {}", filepath.display());
+    Ok(())
+}
+
+fn download_to_partial(
+    filepath: &Path,
+    url: &str,
+    timeout_secs: u64,
+    retry_config: Option<RetryConfig>,
+) -> anyhow::Result<PathBuf> {
     // Validate HTTPS for security in production builds,
     // HTTP is intentionally allowed in test builds for local test servers (127.0.0.1),
     // CodeQL flags this as "non-https-url" but it's a deliberate design choice for testkit.
@@ -305,7 +363,7 @@ fn download_file(
             Ok(mut response) => {
                 let status = response.status();
                 if status.is_success() {
-                    store_response_body(&mut response, timeout, &partial_path, filepath).await
+                    store_response_body(&mut response, timeout, &partial_path).await
                 } else if status.is_server_error()
                     || status.as_u16() == 429
                     || status.as_u16() == 408
@@ -338,11 +396,12 @@ fn download_file(
             .execute(),
     );
 
-    if result.is_err() {
+    if let Err(e) = result {
         let _ = remove_file(&partial_path);
+        anyhow::bail!("{e}");
     }
 
-    result.map_err(|e| anyhow::anyhow!(e.to_string()))
+    Ok(partial_path)
 }
 
 // Stream errors are transient (Retryable), local write errors like disk full are not
@@ -350,7 +409,6 @@ async fn store_response_body(
     response: &mut HttpResponseStream,
     timeout: Duration,
     partial_path: &Path,
-    filepath: &Path,
 ) -> Result<(), DownloadError> {
     let mut out =
         File::create(partial_path).map_err(|e| DownloadError::NonRetryable(e.to_string()))?;
@@ -380,16 +438,6 @@ async fn store_response_body(
         return Err(e);
     }
 
-    if let Err(e) = std::fs::rename(partial_path, filepath) {
-        let _ = remove_file(partial_path);
-        return Err(DownloadError::NonRetryable(format!(
-            "rename {} -> {} failed: {e}",
-            partial_path.display(),
-            filepath.display(),
-        )));
-    }
-
-    println!("File downloaded to {}", filepath.display());
     Ok(())
 }
 
@@ -487,29 +535,34 @@ fn calculate_sha256(filepath: &Path) -> anyhow::Result<String> {
 }
 
 fn verify_sha256_checksum(filepath: &Path, checksums: &Path) -> anyhow::Result<bool> {
-    let file = File::open(checksums)?;
-    let reader = BufReader::new(file);
-    let manifest: Value = serde_json::from_reader(reader)?;
+    let Some(expected_hash) = expected_sha256_checksum(filepath, checksums)? else {
+        return Ok(false);
+    };
+
+    let calculated_checksum = calculate_sha256(filepath)?;
+    Ok(expected_hash == calculated_checksum)
+}
+
+fn expected_sha256_checksum(filepath: &Path, checksums: &Path) -> anyhow::Result<Option<String>> {
+    let manifest = read_checksums_manifest(checksums)?;
 
     let filename = checksum_key(filepath)?;
-    if let Some(expected_checksum) = manifest.get(filename) {
-        let expected_checksum_str = expected_checksum.as_str().with_context(|| {
-            format!(
-                "checksum for {filename} in {} is not a string",
-                checksums.display()
-            )
-        })?;
 
-        let expected_hash = expected_checksum_str
-            .strip_prefix("sha256:")
-            .unwrap_or(expected_checksum_str);
-        let calculated_checksum = calculate_sha256(filepath)?;
-        if expected_hash == calculated_checksum {
-            return Ok(true);
-        }
-    }
+    let Some(expected_checksum) = manifest.get(filename) else {
+        return Ok(None);
+    };
 
-    Ok(false)
+    let expected_checksum_str = expected_checksum.as_str().with_context(|| {
+        format!(
+            "checksum for {filename} in {} is not a string",
+            checksums.display()
+        )
+    })?;
+
+    let expected_hash = expected_checksum_str
+        .strip_prefix("sha256:")
+        .unwrap_or(expected_checksum_str);
+    Ok(Some(expected_hash.to_owned()))
 }
 
 fn update_sha256_checksums(
@@ -518,15 +571,7 @@ fn update_sha256_checksums(
     new_checksum: &str,
 ) -> anyhow::Result<()> {
     let mut checksums_map = if checksums_file.exists() {
-        let file = File::open(checksums_file)?;
-        let reader = BufReader::new(file);
-        match serde_json::from_reader(reader)? {
-            Value::Object(map) => map,
-            _ => anyhow::bail!(
-                "checksums file {} is not a JSON object",
-                checksums_file.display()
-            ),
-        }
+        read_checksums_manifest(checksums_file)?
     } else {
         serde_json::Map::new()
     };
@@ -546,6 +591,18 @@ fn update_sha256_checksums(
     }
 
     result
+}
+
+fn read_checksums_manifest(checksums: &Path) -> anyhow::Result<serde_json::Map<String, Value>> {
+    let file = File::open(checksums)?;
+    let reader = BufReader::new(file);
+    match serde_json::from_reader(reader)? {
+        Value::Object(map) => Ok(map),
+        _ => anyhow::bail!(
+            "checksums file {} is not a JSON object",
+            checksums.display()
+        ),
+    }
 }
 
 fn write_checksums(path: &Path, checksums: &Value) -> anyhow::Result<()> {
@@ -584,6 +641,8 @@ mod tests {
     use rstest::*;
     use serde_json::{json, to_writer};
     use tempfile::TempDir;
+    #[cfg(unix)]
+    use tokio::net::unix::pipe;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
@@ -688,6 +747,7 @@ mod tests {
                 format!("Checksum mismatch for {}", filepath.display()),
             );
             assert!(!filepath.exists());
+            assert_eq!(count_partial_siblings(&filepath), 0);
         }
         assert_eq!(fs::read(&checksums).unwrap(), manifest);
     }
@@ -704,6 +764,29 @@ mod tests {
         assert!(result.is_ok());
         let content = fs::read_to_string(&file_path).unwrap();
         assert_eq!(content, "Existing file content");
+    }
+
+    #[rstest]
+    fn test_existing_file_updates_stale_checksum() {
+        let temp_dir = TempDir::new().unwrap();
+        let file_path = temp_dir.path().join("testfile.txt");
+        let checksums_path = temp_dir.path().join("checksums.json");
+        fs::write(&file_path, "Regenerated content").unwrap();
+        fs::write(&checksums_path, r#"{"testfile.txt": "sha256:stale"}"#).unwrap();
+
+        ensure_file_exists_or_download_http(
+            &file_path,
+            "http://example.com/testfile.txt",
+            Some(&checksums_path),
+            Some(5),
+        )
+        .unwrap();
+
+        assert_eq!(
+            fs::read_to_string(&file_path).unwrap(),
+            "Regenerated content"
+        );
+        assert!(verify_sha256_checksum(&file_path, &checksums_path).unwrap());
     }
 
     #[tokio::test]
@@ -1070,6 +1153,387 @@ mod tests {
             "should download exactly twice"
         );
         assert!(!filepath.exists(), "corrupt file should be cleaned up");
+        assert_eq!(count_partial_siblings(&filepath), 0);
+    }
+
+    #[tokio::test]
+    async fn test_invalid_manifest_download_does_not_trust_unverified_file() {
+        let temp_dir = TempDir::new().unwrap();
+        let filepath = temp_dir.path().join("testfile.txt");
+        let checksums_path = temp_dir.path().join("checksums.json");
+        fs::write(&checksums_path, "{invalid json").unwrap();
+
+        let addr = setup_test_server(Some("corrupt download".to_string()), StatusCode::OK).await;
+        let url = format!("http://{addr}/testfile.txt");
+
+        let filepath_clone = filepath.clone();
+        let checksums_clone = checksums_path.clone();
+        let url_clone = url.clone();
+
+        let first_result = tokio::task::spawn_blocking(move || {
+            ensure_file_exists_or_download_http_with_config(
+                &filepath_clone,
+                &url_clone,
+                Some(&checksums_clone),
+                5,
+                Some(test_retry_config()),
+                Some(0),
+            )
+        })
+        .await
+        .unwrap();
+
+        let first_err = first_result.unwrap_err().to_string();
+        assert!(
+            first_err.contains("key must be a string"),
+            "Unexpected error message: {first_err}",
+        );
+        assert!(!filepath.exists());
+        assert_eq!(count_partial_siblings(&filepath), 0);
+
+        let expected_hash = calculate_sha256_bytes(b"expected content");
+        let valid_manifest =
+            serde_json::to_string(&json!({"testfile.txt": format!("sha256:{expected_hash}")}))
+                .unwrap();
+        fs::write(&checksums_path, &valid_manifest).unwrap();
+
+        let filepath_clone = filepath.clone();
+        let checksums_clone = checksums_path.clone();
+
+        let second_result = tokio::task::spawn_blocking(move || {
+            ensure_file_exists_or_download_http_with_config(
+                &filepath_clone,
+                &url,
+                Some(&checksums_clone),
+                5,
+                Some(test_retry_config()),
+                Some(0),
+            )
+        })
+        .await
+        .unwrap();
+
+        let second_err = second_result.unwrap_err().to_string();
+        assert!(
+            second_err.contains("Checksum mismatch after retry"),
+            "Unexpected error message: {second_err}",
+        );
+        assert!(!filepath.exists());
+        assert_eq!(count_partial_siblings(&filepath), 0);
+        assert_eq!(fs::read_to_string(&checksums_path).unwrap(), valid_manifest);
+    }
+
+    #[tokio::test]
+    async fn test_invalid_manifest_after_retry_download_does_not_trust_unverified_file() {
+        let temp_dir = TempDir::new().unwrap();
+        let filepath = temp_dir.path().join("testfile.txt");
+        let checksums_path = temp_dir.path().join("checksums.json");
+        let expected_hash = calculate_sha256_bytes(b"expected content");
+        let valid_manifest =
+            serde_json::to_string(&json!({"testfile.txt": format!("sha256:{expected_hash}")}))
+                .unwrap();
+        fs::write(&checksums_path, &valid_manifest).unwrap();
+
+        let counter = Arc::new(AtomicUsize::new(0));
+        let counter_clone = counter.clone();
+        let checksums_for_server = checksums_path.clone();
+
+        let app = Router::new().route(
+            "/testfile.txt",
+            get(move || {
+                let c = counter_clone.clone();
+                let checksums_for_server = checksums_for_server.clone();
+
+                async move {
+                    let n = c.fetch_add(1, Ordering::SeqCst);
+                    if n == 1 {
+                        // Corrupt the manifest right before the retry verification runs
+                        fs::write(&checksums_for_server, "{invalid json").unwrap();
+                    }
+
+                    (StatusCode::OK, "corrupt download")
+                }
+            }),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = serve(listener, app);
+
+        task::spawn(async move {
+            let _ = server.await;
+        });
+
+        let url = format!("http://{addr}/testfile.txt");
+        let filepath_clone = filepath.clone();
+        let checksums_clone = checksums_path.clone();
+        let url_clone = url.clone();
+
+        let first_result = tokio::task::spawn_blocking(move || {
+            ensure_file_exists_or_download_http_with_config(
+                &filepath_clone,
+                &url_clone,
+                Some(&checksums_clone),
+                5,
+                Some(test_retry_config()),
+                Some(0),
+            )
+        })
+        .await
+        .unwrap();
+
+        let first_err = first_result.unwrap_err().to_string();
+        assert!(
+            first_err.contains("key must be a string"),
+            "Unexpected error message: {first_err}",
+        );
+        assert_eq!(counter.load(Ordering::SeqCst), 2);
+        assert!(!filepath.exists());
+        assert_eq!(count_partial_siblings(&filepath), 0);
+
+        // Restoring the manifest must not accept the failed retry download or overwrite the hash
+        fs::write(&checksums_path, &valid_manifest).unwrap();
+
+        let filepath_clone = filepath.clone();
+        let checksums_clone = checksums_path.clone();
+
+        let second_result = tokio::task::spawn_blocking(move || {
+            ensure_file_exists_or_download_http_with_config(
+                &filepath_clone,
+                &url,
+                Some(&checksums_clone),
+                5,
+                Some(test_retry_config()),
+                Some(0),
+            )
+        })
+        .await
+        .unwrap();
+
+        let second_err = second_result.unwrap_err().to_string();
+        assert!(
+            second_err.contains("Checksum mismatch after retry"),
+            "Unexpected error message: {second_err}",
+        );
+        assert!(!filepath.exists());
+        assert_eq!(count_partial_siblings(&filepath), 0);
+        assert_eq!(fs::read_to_string(&checksums_path).unwrap(), valid_manifest);
+    }
+
+    #[tokio::test]
+    async fn test_interrupted_download_partial_is_not_trusted_on_next_call() {
+        let temp_dir = TempDir::new().unwrap();
+        let filepath = temp_dir.path().join("testfile.txt");
+        let checksums_path = temp_dir.path().join("checksums.json");
+        let expected_hash = calculate_sha256_bytes(b"expected content");
+        let valid_manifest =
+            serde_json::to_string(&json!({"testfile.txt": format!("sha256:{expected_hash}")}))
+                .unwrap();
+        fs::write(&checksums_path, &valid_manifest).unwrap();
+
+        let addr = setup_test_server(Some("corrupt download".to_string()), StatusCode::OK).await;
+        let url = format!("http://{addr}/testfile.txt");
+
+        // Stop right after staging the download, before verification or publish runs
+        let filepath_clone = filepath.clone();
+        let url_clone = url.clone();
+
+        let partial_path = tokio::task::spawn_blocking(move || {
+            download_to_partial(&filepath_clone, &url_clone, 5, Some(test_retry_config()))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert!(partial_path.exists());
+        assert!(!filepath.exists());
+
+        let filepath_clone = filepath.clone();
+        let checksums_clone = checksums_path.clone();
+
+        let result = tokio::task::spawn_blocking(move || {
+            ensure_file_exists_or_download_http_with_config(
+                &filepath_clone,
+                &url,
+                Some(&checksums_clone),
+                5,
+                Some(test_retry_config()),
+                Some(0),
+            )
+        })
+        .await
+        .unwrap();
+
+        let err = result.unwrap_err().to_string();
+        assert!(
+            err.contains("Checksum mismatch after retry"),
+            "Unexpected error message: {err}",
+        );
+        assert!(!filepath.exists());
+        assert_eq!(fs::read_to_string(&checksums_path).unwrap(), valid_manifest);
+    }
+
+    #[cfg(unix)]
+    async fn release_fifo_and_join(
+        checksums_path: &Path,
+        download: &mut task::JoinHandle<anyhow::Result<()>>,
+    ) -> anyhow::Result<()> {
+        // Rename atomically so future opens get NotFound while any blocked reader stays reachable
+        let retired_fifo = checksums_path.with_extension("retired");
+        let _ = fs::rename(checksums_path, &retired_fifo);
+        let mut poll = tokio::time::interval(Duration::from_millis(10));
+
+        loop {
+            tokio::select! {
+                outcome = &mut *download => return outcome.unwrap(),
+                _ = poll.tick() => {
+                    let _ = pipe::OpenOptions::new().open_sender(&retired_fifo);
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_destination_stays_absent_during_checksum_verification() {
+        let temp_dir = TempDir::new().unwrap();
+        let filepath = temp_dir.path().join("testfile.txt");
+        let checksums_path = temp_dir.path().join("checksums.json");
+
+        let status = std::process::Command::new("mkfifo")
+            .arg(&checksums_path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo failed with status {status}");
+
+        let body = "verified content";
+        let expected_hash = calculate_sha256_bytes(body.as_bytes());
+        let valid_manifest =
+            serde_json::to_string(&json!({"testfile.txt": format!("sha256:{expected_hash}")}))
+                .unwrap();
+
+        let addr = setup_test_server(Some(body.to_string()), StatusCode::OK).await;
+        let url = format!("http://{addr}/testfile.txt");
+
+        let filepath_clone = filepath.clone();
+        let checksums_clone = checksums_path.clone();
+
+        let mut download = task::spawn_blocking(move || {
+            ensure_file_exists_or_download_http_with_config(
+                &filepath_clone,
+                &url,
+                Some(&checksums_clone),
+                5,
+                Some(test_retry_config()),
+                Some(0),
+            )
+        });
+
+        // Non-blocking FIFO open succeeds only once `read_checksums_manifest` opens the read end
+        let mut poll = tokio::time::interval(Duration::from_millis(10));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+
+        let mut manifest_writer = loop {
+            tokio::select! {
+                outcome = &mut download => {
+                    panic!("downloader finished before checksum verification: {outcome:?}");
+                }
+                _ = poll.tick() => {
+                    if let Ok(sender) = pipe::OpenOptions::new().open_sender(&checksums_path) {
+                        break sender;
+                    }
+
+                    if tokio::time::Instant::now() >= deadline {
+                        let outcome = release_fifo_and_join(&checksums_path, &mut download).await;
+                        panic!(
+                            "timed out waiting for downloader to open checksum manifest: {outcome:?}",
+                        );
+                    }
+                }
+            }
+        };
+
+        assert!(!filepath.exists());
+        assert_eq!(count_partial_siblings(&filepath), 1);
+
+        manifest_writer
+            .write_all(valid_manifest.as_bytes())
+            .await
+            .unwrap();
+        drop(manifest_writer);
+
+        let download_result = loop {
+            tokio::select! {
+                outcome = &mut download => break outcome.unwrap(),
+                _ = poll.tick() => {
+                    // Send EOF to unblock any unexpected retry read on the FIFO
+                    let _ = pipe::OpenOptions::new().open_sender(&checksums_path);
+
+                    if tokio::time::Instant::now() >= deadline {
+                        let outcome = release_fifo_and_join(&checksums_path, &mut download).await;
+                        panic!(
+                            "timed out waiting for downloader to complete verification: {outcome:?}",
+                        );
+                    }
+                }
+            }
+        };
+
+        download_result.unwrap();
+        assert_eq!(fs::read_to_string(&filepath).unwrap(), body);
+        assert_eq!(count_partial_siblings(&filepath), 0);
+    }
+
+    #[tokio::test]
+    async fn test_missing_manifest_entry_download_does_not_update_manifest() {
+        let temp_dir = TempDir::new().unwrap();
+        let filepath = temp_dir.path().join("testfile.txt");
+        let checksums_path = temp_dir.path().join("checksums.json");
+        fs::write(&checksums_path, "{}").unwrap();
+
+        let addr = setup_test_server(Some("downloaded content".to_string()), StatusCode::OK).await;
+        let url = format!("http://{addr}/testfile.txt");
+
+        let filepath_clone = filepath.clone();
+        let checksums_clone = checksums_path.clone();
+
+        let result = tokio::task::spawn_blocking(move || {
+            ensure_file_exists_or_download_http_with_config(
+                &filepath_clone,
+                &url,
+                Some(&checksums_clone),
+                5,
+                Some(test_retry_config()),
+                Some(0),
+            )
+        })
+        .await
+        .unwrap();
+
+        let err = result.unwrap_err().to_string();
+        assert!(
+            err.contains("Checksum mismatch after retry"),
+            "Unexpected error message: {err}",
+        );
+        assert!(!filepath.exists());
+        assert_eq!(count_partial_siblings(&filepath), 0);
+        assert_eq!(fs::read_to_string(&checksums_path).unwrap(), "{}");
+    }
+
+    #[rstest]
+    fn test_publish_partial_cleans_up_on_rename_error() {
+        let temp_dir = TempDir::new().unwrap();
+        let destination = temp_dir.path().join("existing_dir");
+        fs::create_dir(&destination).unwrap();
+        let partial_path = partial_path_for(&destination);
+        fs::write(&partial_path, b"staged bytes").unwrap();
+
+        let err = publish_partial(&partial_path, &destination)
+            .unwrap_err()
+            .to_string();
+
+        assert!(err.contains("rename "), "Unexpected error message: {err}");
+        assert!(!partial_path.exists());
     }
 
     /// First call overstates Content-Length to fail the body read mid-stream; subsequent calls succeed.
@@ -1613,6 +2077,25 @@ mod tests {
             error.to_string(),
             format!(
                 "checksum for test_file.txt in {} is not a string",
+                checksums_path.display()
+            )
+        );
+    }
+
+    #[rstest]
+    fn test_verify_sha256_checksum_rejects_non_object_manifest() {
+        let temp_dir = TempDir::new().unwrap();
+        let test_file_path = temp_dir.path().join("test_file.txt");
+        fs::write(&test_file_path, b"Hello, world!").unwrap();
+        let checksums_path = temp_dir.path().join("checksums.json");
+        fs::write(&checksums_path, "[]").unwrap();
+
+        let error = verify_sha256_checksum(&test_file_path, &checksums_path).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "checksums file {} is not a JSON object",
                 checksums_path.display()
             )
         );

@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -209,10 +209,12 @@ impl BookIntegrity {
             .filter(|_| !publisher_changed)
             .max(self.withheld.unknown_epoch_timestamp);
 
+        // Keep the reseeded sequence floor for same-timestamp snapshots without blocking post-reconnect resets
         if self
             .snapshot_timestamp_floor()
             .is_some_and(|published| timestamp < published)
             || unpositioned.is_some_and(|withheld| timestamp <= withheld)
+            || (self.reseeded_at(timestamp) && self.is_stale_position(position))
         {
             return true;
         }
@@ -339,7 +341,7 @@ impl BookIntegrity {
     pub(crate) fn reseed_tick(&self, timestamp: UnixNanos) -> Option<Decimal> {
         self.expected_tick
             .filter(|expected| {
-                expected.phase == TickCheckPhase::Reseeded && timestamp == expected.ts_event
+                expected.phase == TickCheckPhase::Reseeded && timestamp <= expected.ts_event
             })
             .map(|expected| expected.tick)
     }
@@ -355,10 +357,7 @@ impl BookIntegrity {
 
             let off_grid = |value: &str, is_missing: fn(Decimal) -> bool| {
                 parse_decimal_exact(value).map_or(true, |price| {
-                    !is_missing(price)
-                        && (price < tick
-                            || price > Decimal::ONE - tick
-                            || price_off_grid(price, tick))
+                    !is_missing(price) && invalid_book_price(price, tick)
                 })
             };
 
@@ -438,6 +437,71 @@ impl BookIntegrity {
         self.sequence_recovering = false;
     }
 
+    pub(crate) fn rejects_snapshot_tick(
+        &self,
+        tick: Decimal,
+        timestamp: UnixNanos,
+        epoch: Option<Uuid>,
+        position: Option<BookPosition>,
+    ) -> bool {
+        self.is_retired_epoch(epoch)
+            || self.is_stale_snapshot(timestamp, position, || false)
+            || (self
+                .reseed_tick(timestamp)
+                .is_some_and(|expected| expected != tick)
+                && !self.is_publisher_change(position.map(|(epoch, _)| epoch))
+                && !matches!(
+                    (self.position, position),
+                    (Some((prev_epoch, prev_seq)), Some((epoch, seq)))
+                        if epoch != prev_epoch || seq > prev_seq
+                ))
+    }
+
+    pub(crate) fn preserve_publishers(&mut self, book: &Self) {
+        self.retired_epochs.extend(&book.retired_epochs);
+
+        if let Some(epoch) = book.publisher_epoch {
+            self.observe_epoch(epoch);
+        }
+    }
+
+    pub(crate) fn record_snapshot_tick(
+        &mut self,
+        tick: Decimal,
+        timestamp: UnixNanos,
+        position: Option<BookPosition>,
+    ) {
+        if !self.reseeded_at(timestamp) {
+            let publisher_epoch = self.publisher_epoch;
+            let retired_epochs = std::mem::take(&mut self.retired_epochs);
+            *self = Self::expect_tick(tick, timestamp);
+            self.publisher_epoch = publisher_epoch;
+            self.retired_epochs = retired_epochs;
+            self.accept_snapshot(timestamp, false, position);
+            return;
+        }
+
+        if let Some(expected) = &mut self.expected_tick {
+            expected.tick = tick;
+        }
+
+        if let Some(position) = position {
+            self.record_snapshot_position(timestamp, position);
+        }
+    }
+
+    pub(crate) fn record_snapshot_position(
+        &mut self,
+        timestamp: UnixNanos,
+        position: BookPosition,
+    ) {
+        self.observe_epoch(position.0);
+
+        if self.reseeded_at(timestamp) {
+            self.position = Some(position);
+        }
+    }
+
     pub(crate) fn snapshot_verified(&self) -> bool {
         self.snapshot_verified
     }
@@ -451,16 +515,25 @@ impl BookIntegrity {
     fn tick_check_at(&self, timestamp: UnixNanos) -> Option<ExpectedTick> {
         self.expected_tick.filter(|expected| match expected.phase {
             TickCheckPhase::AwaitingSnapshot => true,
-            TickCheckPhase::Reseeded => timestamp == expected.ts_event,
+            TickCheckPhase::Reseeded => timestamp <= expected.ts_event,
             TickCheckPhase::Established => false,
         })
     }
 }
 
-fn prices_off_grid<'a>(tick: Decimal, prices: impl IntoIterator<Item = &'a str>) -> bool {
-    prices
-        .into_iter()
-        .any(|price| parse_decimal_exact(price).map_or(true, |price| price_off_grid(price, tick)))
+pub(crate) fn prices_off_grid<'a>(
+    tick: Decimal,
+    prices: impl IntoIterator<Item = &'a str>,
+) -> bool {
+    tick <= Decimal::ZERO
+        || tick > Decimal::ONE - tick
+        || prices.into_iter().any(|price| {
+            parse_decimal_exact(price).map_or(true, |price| invalid_book_price(price, tick))
+        })
+}
+
+pub(crate) fn invalid_book_price(price: Decimal, tick: Decimal) -> bool {
+    price < tick || price > Decimal::ONE - tick || price_off_grid(price, tick)
 }
 
 pub(crate) fn price_off_grid(price: Decimal, tick: Decimal) -> bool {

@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -71,6 +71,7 @@ pub use primitives::{
     parse_option_kind, parse_optional_bool, parse_order_side, parse_status_reason,
     parse_status_trading_event, precision_from_raw,
 };
+#[cfg(feature = "live")]
 pub(crate) use priority::{QueuePriorityTracker, split_update};
 
 #[cfg(test)]

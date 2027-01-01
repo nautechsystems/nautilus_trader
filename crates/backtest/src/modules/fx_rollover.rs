@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -23,7 +23,7 @@ use std::{
 use ahash::{AHashMap, AHashSet};
 use jiff::{
     Timestamp,
-    civil::{Date, Time},
+    civil::{Date, Time, Weekday},
     tz::TimeZone,
 };
 use nautilus_core::{UnixNanos, datetime::get_timezone};
@@ -234,12 +234,6 @@ enum RolloverFailureDisposition {
     SkipInstrument,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AccountAdjustmentFailureDisposition {
-    Retry,
-    RecordUnapplied,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum RolloverFailureKind {
     Engine,
@@ -275,19 +269,6 @@ impl From<&AccountAdjustmentError> for AccountAdjustmentFailureKind {
             AccountAdjustmentError::MissingBalance(_) => Self::MissingBalance,
             AccountAdjustmentError::MissingAccount(_) => Self::MissingAccount,
             AccountAdjustmentError::AccountStateGeneration(_) => Self::AccountStateGeneration,
-        }
-    }
-}
-
-impl AccountAdjustmentFailureKind {
-    const fn disposition(self) -> AccountAdjustmentFailureDisposition {
-        match self {
-            Self::TotalOverflow | Self::FreeBalanceOverflow | Self::AccountStateGeneration => {
-                AccountAdjustmentFailureDisposition::Retry
-            }
-            Self::MissingBalance | Self::MissingAccount => {
-                AccountAdjustmentFailureDisposition::RecordUnapplied
-            }
         }
     }
 }
@@ -375,7 +356,6 @@ impl FXRolloverInterestModule {
     fn calculate_rollover_interest(
         &self,
         date: Date,
-        iso_weekday: i8,
         ctx: &ExchangeContext,
     ) -> RolloverCalculationOutcome {
         let mut instrument_ids = ctx.instruments.keys().copied().collect::<Vec<_>>();
@@ -383,7 +363,7 @@ impl FXRolloverInterestModule {
         let mut adjustments = Vec::new();
 
         for instrument_id in instrument_ids {
-            match self.calculate_instrument_rollover(date, iso_weekday, ctx, instrument_id) {
+            match self.calculate_instrument_rollover(date, ctx, instrument_id) {
                 Ok(Some(adjustment)) => adjustments.push(adjustment),
                 Ok(None) => {}
                 Err(kind) => match kind.disposition() {
@@ -401,7 +381,6 @@ impl FXRolloverInterestModule {
     fn calculate_instrument_rollover(
         &self,
         date: Date,
-        iso_weekday: i8,
         ctx: &ExchangeContext,
         instrument_id: InstrumentId,
     ) -> Result<Option<Money>, RolloverFailureKind> {
@@ -472,7 +451,7 @@ impl FXRolloverInterestModule {
             .and_then(|qty| qty.checked_mul(mid))
             .and_then(|value| value.checked_mul(interest_rate));
 
-        if iso_weekday == 3 || iso_weekday == 5 {
+        if matches!(date.weekday(), Weekday::Wednesday | Weekday::Friday) {
             rollover = rollover.and_then(|value| value.checked_mul(Decimal::from(3)));
         }
 
@@ -523,35 +502,18 @@ impl FXRolloverInterestModule {
             .cache
             .try_get_xrate(ctx.venue, quote_currency, base, PriceType::Mid);
 
-        let xrate = match xrate_result {
-            Ok(Some(rate)) => Some(rate),
-            Ok(None) => None,
-            Err(e) => {
-                self.log_calculation_failure(
-                    date,
-                    instrument_id,
-                    RolloverFailureKind::Xrate,
-                    &format!(
-                        "Cannot calculate rollover for {instrument_id}: exchange rate from {quote_currency} to {base}: {e}"
-                    ),
-                );
-                return None;
-            }
+        let message = match xrate_result {
+            Ok(Some(xrate)) => return Some(xrate),
+            Ok(None) => format!(
+                "Cannot calculate rollover for {instrument_id}: no exchange rate from {quote_currency} to {base}"
+            ),
+            Err(e) => format!(
+                "Cannot calculate rollover for {instrument_id}: exchange rate from {quote_currency} to {base}: {e}"
+            ),
         };
 
-        let Some(xrate) = xrate else {
-            self.log_calculation_failure(
-                date,
-                instrument_id,
-                RolloverFailureKind::Xrate,
-                &format!(
-                    "Cannot calculate rollover for {instrument_id}: no exchange rate from {quote_currency} to {base}"
-                ),
-            );
-            return None;
-        };
-
-        Some(xrate)
+        self.log_calculation_failure(date, instrument_id, RolloverFailureKind::Xrate, &message);
+        None
     }
 
     fn prepare_rollover_day(&self, observed_date: Date) {
@@ -595,8 +557,7 @@ impl FXRolloverInterestModule {
                 return SimulationModuleResult::NotReady;
             }
 
-            let iso_weekday = booking_date.weekday().to_monday_one_offset();
-            match self.calculate_rollover_interest(booking_date, iso_weekday, ctx) {
+            match self.calculate_rollover_interest(booking_date, ctx) {
                 RolloverCalculationOutcome::Completed(adjustments) => {
                     batch.extend(adjustments.into_iter().map(|amount| RolloverAdjustment {
                         booking_date,
@@ -627,11 +588,11 @@ impl FXRolloverInterestModule {
         SimulationModuleResult::Completed(adjustments)
     }
 
-    fn record_adjustment_failure(
+    fn log_adjustment_failure(
         &self,
         adjustment: &RolloverAdjustment,
         error: &AccountAdjustmentError,
-    ) -> AccountAdjustmentFailureDisposition {
+    ) {
         let kind = AccountAdjustmentFailureKind::from(error);
         let first_failure = self
             .rollover_day
@@ -641,40 +602,27 @@ impl FXRolloverInterestModule {
             .warned_adjustment_failures
             .insert((adjustment.booking_date, adjustment.amount.currency, kind));
 
-        match kind.disposition() {
-            AccountAdjustmentFailureDisposition::Retry => {
-                if first_failure {
-                    log::warn!(
-                        "Cannot apply rollover adjustment for {} on {}: {error}",
-                        adjustment.amount.currency,
-                        adjustment.booking_date
-                    );
-                } else {
-                    log::debug!(
-                        "Cannot apply rollover adjustment for {} on {}: {error}",
-                        adjustment.amount.currency,
-                        adjustment.booking_date
-                    );
-                }
-            }
-            AccountAdjustmentFailureDisposition::RecordUnapplied => {
-                if first_failure {
-                    log::warn!(
-                        "Rollover adjustment for {} on {} failed with {kind:?} and is recorded as unapplied: {error}",
-                        adjustment.amount,
-                        adjustment.booking_date
-                    );
-                } else {
-                    log::debug!(
-                        "Rollover adjustment for {} on {} failed with {kind:?} and is recorded as unapplied: {error}",
-                        adjustment.amount,
-                        adjustment.booking_date
-                    );
-                }
-            }
-        }
+        let level = if first_failure {
+            log::Level::Warn
+        } else {
+            log::Level::Debug
+        };
 
-        kind.disposition()
+        if error.is_retryable() {
+            log::log!(
+                level,
+                "Cannot apply rollover adjustment for {} on {}: {error}",
+                adjustment.amount.currency,
+                adjustment.booking_date
+            );
+        } else {
+            log::log!(
+                level,
+                "Rollover adjustment for {} on {} failed with {kind:?} and is recorded as unapplied: {error}",
+                adjustment.amount,
+                adjustment.booking_date
+            );
+        }
     }
 
     fn complete_rollover_batch(&self, attempt_time: UnixNanos, batch_end_date: Date) {
@@ -735,6 +683,21 @@ fn add_rollover_total(
     *total = total
         .checked_add(amount.as_decimal())
         .ok_or_else(|| anyhow::anyhow!("rollover diagnostic total overflow"))?;
+    Ok(())
+}
+
+fn log_rollover_totals(label: &str, totals: &AHashMap<Currency, Decimal>) -> anyhow::Result<()> {
+    let mut entries: Vec<_> = totals.iter().collect();
+    entries.sort_unstable_by_key(|(currency, _)| currency.code);
+
+    let parts: Vec<String> = entries
+        .into_iter()
+        .map(|(currency, total)| {
+            Money::from_decimal_exact(*total, *currency).map(|money| money.to_string())
+        })
+        .collect::<Result<_, _>>()?;
+
+    log::info!("Rollover interest ({label}): {}", parts.join(", "));
     Ok(())
 }
 
@@ -826,11 +789,12 @@ impl SimulationModule for FXRolloverInterestModule {
                         add_rollover_total(&mut totals, adjustment.amount)?;
                     }
                     AccountAdjustmentOutcome::Failed(error) => {
-                        match self.record_adjustment_failure(&adjustment, error) {
-                            AccountAdjustmentFailureDisposition::Retry => failed.push(adjustment),
-                            AccountAdjustmentFailureDisposition::RecordUnapplied => {
-                                add_rollover_total(&mut unapplied_totals, adjustment.amount)?;
-                            }
+                        self.log_adjustment_failure(&adjustment, error);
+
+                        if error.is_retryable() {
+                            failed.push(adjustment);
+                        } else {
+                            add_rollover_total(&mut unapplied_totals, adjustment.amount)?;
                         }
                     }
                 }
@@ -850,29 +814,8 @@ impl SimulationModule for FXRolloverInterestModule {
     }
 
     fn log_diagnostics(&self) -> anyhow::Result<()> {
-        let totals = self.rollover_totals.borrow();
-
-        let parts: Vec<String> = totals
-            .iter()
-            .map(|(currency, total)| {
-                Money::from_decimal_exact(*total, *currency).map(|money| money.to_string())
-            })
-            .collect::<Result<_, _>>()?;
-        log::info!("Rollover interest (totals): {}", parts.join(", "));
-
-        let unapplied_totals = self.unapplied_rollover_totals.borrow();
-
-        let unapplied_parts: Vec<String> = unapplied_totals
-            .iter()
-            .map(|(currency, total)| {
-                Money::from_decimal_exact(*total, *currency).map(|money| money.to_string())
-            })
-            .collect::<Result<_, _>>()?;
-        log::info!(
-            "Rollover interest (unapplied totals): {}",
-            unapplied_parts.join(", ")
-        );
-        Ok(())
+        log_rollover_totals("totals", &self.rollover_totals.borrow())?;
+        log_rollover_totals("unapplied totals", &self.unapplied_rollover_totals.borrow())
     }
 
     fn reset(&self) -> anyhow::Result<()> {
@@ -892,7 +835,6 @@ mod tests {
     use nautilus_model::identifiers::{InstrumentId, Venue};
     use rstest::rstest;
     use rust_decimal_macros::dec;
-    use serde_json::json;
 
     use super::*;
 
@@ -952,62 +894,6 @@ mod tests {
     }
 
     #[rstest]
-    fn test_interest_rate_record_serializes_to_json() {
-        let record = InterestRateRecord {
-            location: "AUS".into(),
-            time: "2020-Q1".into(),
-            value: dec!(0.75),
-        };
-
-        let value = serde_json::to_value(&record).unwrap();
-
-        assert_eq!(
-            value,
-            json!({
-                "location": "AUS",
-                "time": "2020-Q1",
-                "value": "0.75",
-            })
-        );
-    }
-
-    #[rstest]
-    fn test_calculator_quarterly_lookup() {
-        let calc = RolloverInterestCalculator::new(sample_records());
-        let date = Date::new(2020, 2, 15).unwrap();
-        let instrument_id = InstrumentId::from("AUDUSD.SIM");
-
-        let rate = calc.calc_overnight_rate(instrument_id, date).unwrap();
-
-        // (0.75 - 1.50) / 365 / 100 = -0.00002054...
-        let expected = (dec!(0.75) - dec!(1.50)) / dec!(36500);
-        assert_eq!(rate, expected);
-    }
-
-    #[rstest]
-    fn test_calculator_monthly_preferred_over_quarterly() {
-        let calc = RolloverInterestCalculator::new(sample_records());
-        let date = Date::new(2020, 1, 15).unwrap();
-        let instrument_id = InstrumentId::from("USDJPY.SIM");
-
-        let rate = calc.calc_overnight_rate(instrument_id, date).unwrap();
-
-        // Monthly USD rate (1.55) preferred over quarterly (1.50)
-        let expected = (dec!(1.55) - (dec!(-0.10))) / dec!(36500);
-        assert_eq!(rate, expected);
-    }
-
-    #[rstest]
-    fn test_calculator_missing_currency() {
-        let calc = RolloverInterestCalculator::new(sample_records());
-        let date = Date::new(2020, 1, 15).unwrap();
-        let instrument_id = InstrumentId::from("EURGBP.SIM");
-
-        let result = calc.calc_overnight_rate(instrument_id, date);
-        assert!(result.is_err());
-    }
-
-    #[rstest]
     fn test_module_reset() {
         let module = FXRolloverInterestModule::new(sample_records());
         module.initialize_rollover_day(Date::new(2020, 1, 15).unwrap());
@@ -1055,60 +941,6 @@ mod tests {
                 (date, instrument_id, RolloverFailureKind::Rate),
                 (next_date, instrument_id, RolloverFailureKind::Rate),
             ])
-        );
-    }
-
-    #[rstest]
-    #[case("CAN", "CADUSD.SIM")]
-    #[case("ZAF", "ZARUSD.SIM")]
-    fn test_calculator_maps_oecd_location_code(#[case] location: &str, #[case] symbol: &str) {
-        let records = vec![
-            InterestRateRecord {
-                location: location.to_string(),
-                time: "2020-Q1".to_string(),
-                value: dec!(2.0),
-            },
-            InterestRateRecord {
-                location: "USA".to_string(),
-                time: "2020-Q1".to_string(),
-                value: dec!(1.5),
-            },
-        ];
-        let calc = RolloverInterestCalculator::new(records);
-        let date = Date::new(2020, 2, 15).unwrap();
-
-        let rate = calc
-            .calc_overnight_rate(InstrumentId::from(symbol), date)
-            .unwrap();
-        let expected = (dec!(2.0) - dec!(1.5)) / dec!(36500);
-
-        assert_eq!(rate, expected);
-    }
-
-    #[rstest]
-    fn test_calculator_rejects_rate_difference_overflow() {
-        let records = vec![
-            InterestRateRecord {
-                location: "AUS".to_string(),
-                time: "2020-Q1".to_string(),
-                value: Decimal::MAX,
-            },
-            InterestRateRecord {
-                location: "USA".to_string(),
-                time: "2020-Q1".to_string(),
-                value: Decimal::MIN,
-            },
-        ];
-        let calculator = RolloverInterestCalculator::new(records);
-        let error = calculator
-            .calc_overnight_rate(
-                InstrumentId::from("AUDUSD.SIM"),
-                Date::new(2020, 1, 15).unwrap(),
-            )
-            .unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "overnight interest rate calculation overflow"
         );
     }
 

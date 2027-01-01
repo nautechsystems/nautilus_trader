@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -166,6 +166,8 @@ impl DataSubscriptions {
         self.last_quotes.remove(&instrument_id);
 
         let mut state = self.instrument_update_state.lock();
+        // Snapshots recheck the routing and commit under this lock, so none can add the entry back
+        self.last_snapshot_ticks.remove(&instrument_id);
 
         if let Some(token_id) = token_id {
             let token_id = Ustr::from(token_id.as_str());
@@ -600,6 +602,10 @@ mod tests {
             .lock()
             .entry(instrument_id)
             .or_default();
+        subscriptions
+            .last_snapshot_ticks
+            .entry(instrument_id)
+            .or_default();
         let retained_id = InstrumentId::from("0xACTIVE-0xTOKEN_ACTIVE.POLYMARKET");
         subscriptions.active_delta_subs.insert(retained_id);
         subscriptions
@@ -645,6 +651,7 @@ mod tests {
         assert!(!subscriptions.token_meta.contains_key(&token_id));
         assert!(!subscriptions.order_books.contains_key(&instrument_id));
         assert!(!subscriptions.last_quotes.contains_key(&instrument_id));
+        assert!(subscriptions.last_snapshot_ticks.is_empty());
         assert!(!subscriptions.active_quote_subs.contains(&instrument_id));
         assert!(!subscriptions.active_delta_subs.contains(&instrument_id));
         assert!(!subscriptions.active_trade_subs.contains(&instrument_id));

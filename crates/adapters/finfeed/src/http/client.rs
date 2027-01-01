@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -240,6 +240,10 @@ impl FinFeedHttpClient {
     pub fn cancel(&self) {
         let _schedule = self.schedule.lock();
         self.cancellation.cancel();
+    }
+
+    pub(crate) fn api_key(&self) -> SecretString {
+        self.api_key.clone()
     }
 
     /// Returns the remaining local managed attempt allowance.
@@ -1020,7 +1024,7 @@ fn endpoint_url(endpoint: &SecretString, api_key: &SecretString) -> Result<Url, 
     Ok(base_url)
 }
 
-fn is_canonical_loopback(endpoint: &str, url: &Url) -> bool {
+pub(crate) fn is_canonical_loopback(endpoint: &str, url: &Url) -> bool {
     let loopback = match url.host() {
         Some(Host::Ipv4(ip)) => ip.is_loopback(),
         Some(Host::Ipv6(ip)) => ip.is_loopback(),

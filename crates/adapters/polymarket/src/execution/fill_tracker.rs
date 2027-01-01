@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -795,6 +795,7 @@ mod tests {
             None,
             Some(report.commission),
             None,
+            None,
         );
 
         let was_emitted = Cell::new(false);
@@ -1338,6 +1339,7 @@ mod tests {
             false,
             None,
             Some(report.commission),
+            None,
             None,
         );
 

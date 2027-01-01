@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -2162,29 +2162,36 @@ mod tests {
     use std::{
         borrow::Borrow,
         cell::Cell,
+        fs,
         sync::{Arc, Barrier, Once, TryLockError, mpsc},
         thread,
         time::Duration,
     };
 
-    use arrow::{datatypes::Schema, error::ArrowError, record_batch::RecordBatch};
-    use nautilus_core::Params;
+    use arrow::{
+        datatypes::{DataType as ArrowDataType, Schema},
+        error::ArrowError,
+        record_batch::RecordBatch,
+    };
+    use nautilus_core::{Params, UUID4};
     use nautilus_model::{
         custom_data,
         data::{
             BookOrder, CustomData, CustomDataTrait, DataType, NautilusRecordType,
             ensure_custom_data_json_registered, register_arrow,
         },
-        enums::{BookAction, LiquiditySide, OrderSide},
+        enums::{AccountType, BookAction, LiquiditySide, OrderSide},
+        events::AccountState,
         identifiers::{AccountId, InstrumentId, TradeId, VenueOrderId},
         python::data::{PyNautilusDataType, PyNautilusRecordType},
         reports::FillReport,
-        types::{Money, Price, Quantity},
+        types::{AccountBalance, Currency, Money, Price, Quantity},
     };
     use nautilus_serialization::{
         arrow::{ArrowSchemaProvider, DecodeDataFromRecordBatch, EncodingError},
         arrow_custom_data,
     };
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
     use rstest::rstest;
     use rust_decimal::Decimal;
     use tempfile::TempDir;
@@ -2319,6 +2326,81 @@ mod tests {
         reports.sort_by_key(|report| report.is_settlement);
 
         assert_eq!(reports, vec![older, later]);
+    }
+
+    #[rstest]
+    fn test_write_record_arrow_bytes_stores_exported_records_like_native_ones() {
+        Python::initialize();
+        let directories = [TempDir::new().unwrap(), TempDir::new().unwrap()];
+
+        let [mut source, mut target] = directories.each_ref().map(|directory| {
+            PyParquetDataCatalog::py_new(directory.path().to_str().unwrap(), None, None, None, None)
+                .unwrap()
+        });
+
+        let state = |base_currency, ts_init: u64| {
+            AccountState::new(
+                AccountId::from("SIM-001"),
+                AccountType::Margin,
+                vec![AccountBalance::new(
+                    Money::from("1000.00 USD"),
+                    Money::from("200.00 USD"),
+                    Money::from("800.00 USD"),
+                )],
+                vec![],
+                true,
+                UUID4::new(),
+                17.into(),
+                ts_init.into(),
+                base_currency,
+            )
+        };
+
+        let states = [state(None, 23), state(Some(Currency::USD()), 29)];
+
+        let native = AccountState::encode_batch(&states[0].metadata(), &states).unwrap();
+        CatalogWriter::write_records(
+            &mut source.inner,
+            NautilusRecordType::AccountState,
+            std::slice::from_ref(&native),
+            None,
+        )
+        .unwrap();
+
+        let exported = Python::attach(|py| {
+            let record_type = PyNautilusRecordType::new(NautilusRecordType::AccountState);
+            let record_type = Bound::new(py, record_type).unwrap().into_any();
+            let bytes = source
+                .query_record_arrow_bytes(py, &record_type, None, None, None, None, false, None)
+                .unwrap();
+            let bytes = bytes.as_bytes(py).to_vec();
+            target
+                .write_record_arrow_bytes(py, &record_type, bytes.clone(), None, None)
+                .unwrap();
+            arrow_record_batches_from_pybytes(bytes).unwrap()
+        });
+
+        let files: Vec<_> = fs::read_dir(directories[1].path().join("data/account_state"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        let reader =
+            ParquetRecordBatchReaderBuilder::try_new(fs::File::open(&files[0]).unwrap()).unwrap();
+        let schema = reader.schema().clone();
+        let batches: Vec<_> = reader.build().unwrap().map(Result::unwrap).collect();
+
+        assert_eq!(
+            exported[0]
+                .schema()
+                .field_with_name("base_currency")
+                .unwrap()
+                .data_type(),
+            &ArrowDataType::Utf8View
+        );
+        assert_eq!(files.len(), 1);
+        assert_eq!(schema, native.schema());
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].columns(), native.columns());
     }
 
     #[rstest]

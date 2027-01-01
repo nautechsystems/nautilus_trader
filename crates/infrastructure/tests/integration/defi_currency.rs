@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -1874,6 +1874,7 @@ mod postgres_tests {
             UUID4::new(),
             1.into(),
             1.into(),
+            None,
         );
 
         let release_id = release.event_id.to_string();
@@ -1918,6 +1919,7 @@ mod postgres_tests {
                 2.into(),
                 2.into(),
                 false,
+                None,
                 None,
                 None,
                 None,

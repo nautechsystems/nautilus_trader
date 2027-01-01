@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -199,6 +199,7 @@ async fn test_exec_client_scoped_spot_position_reports_follow_config(
         None,
         None,
         None,
+        None,
     );
 
     let inline = client
@@ -258,6 +259,7 @@ async fn test_exec_client_mixed_unscoped_position_reports_omit_spot() {
         .generate_position_status_reports(&GeneratePositionStatusReports::new(
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
             None,
@@ -402,6 +404,7 @@ async fn test_reconciliation_instrument_miss_log_level(
         None,
         None,
         None,
+        None,
     );
 
     let result = if owned {
@@ -450,6 +453,7 @@ async fn test_exec_client_commission_failure_and_recovery(#[case] mass_status: b
         UnixNanos::default(),
         Some(instrument_id),
         Some(venue_order_id),
+        None,
         None,
         None,
         None,
@@ -1009,6 +1013,7 @@ async fn test_exec_client_reconnect_installs_repay_sender_before_execution_subsc
             UUID4::new(),
             UnixNanos::default(),
             None,
+            None,
         ))
         .unwrap();
     wait_until_async(
@@ -1065,6 +1070,72 @@ async fn test_exec_client_reconnect_installs_repay_sender_before_execution_subsc
 
 #[rstest]
 #[tokio::test]
+async fn test_generate_order_status_reports_spot_stop_once_across_filters() {
+    let (addr, state) = start_test_server().await.unwrap();
+    let mut config = create_test_demo_exec_config(addr);
+    config.product_types = vec![BybitProductType::Spot];
+    let (mut client, _rx, cache) = create_test_execution_client_with_config(config);
+    let account_id = AccountId::from("BYBIT-001");
+    add_test_account_to_cache(&cache, account_id);
+    client.connect().await.unwrap();
+    let mut response = load_test_data("http_get_orders_realtime.json");
+    let orders = response["result"]["list"].as_array_mut().unwrap();
+    orders.truncate(1);
+    let order = &mut orders[0];
+    order["symbol"] = json!("BTCUSDT");
+    order["orderStatus"] = json!("Untriggered");
+    order["stopOrderType"] = json!("Stop");
+    order["triggerPrice"] = json!("51234.5");
+    order["triggerBy"] = json!("");
+    order["lastPriceOnCreated"] = json!("");
+    order["basePrice"] = json!("49000.1");
+    order["price"] = json!("50100.2");
+    let empty = load_test_data("http_get_orders_history_empty.json");
+    state.order_query_responses.lock().await.insert(
+        String::new(),
+        VecDeque::from([response.clone(), response, empty.clone(), empty]),
+    );
+
+    let instrument_id = InstrumentId::from("BTCUSDT-SPOT.BYBIT");
+
+    let command = GenerateOrderStatusReports::new(
+        UUID4::new(),
+        UnixNanos::default(),
+        true,
+        Some(instrument_id),
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+
+    let reports = client
+        .generate_order_status_reports(&command)
+        .await
+        .unwrap();
+
+    assert_eq!(reports.len(), 1);
+    let report = &reports[0];
+    assert_eq!(report.account_id, account_id);
+    assert_eq!(report.instrument_id, instrument_id);
+    assert_eq!(report.venue_order_id, VenueOrderId::from("open-order-1"));
+    assert_eq!(
+        report.client_order_id,
+        Some(ClientOrderId::from("client-open-1"))
+    );
+    assert_eq!(report.order_type, OrderType::StopLimit);
+    assert_eq!(report.order_status, OrderStatus::Accepted);
+    assert_eq!(report.trigger_price, Some(Price::from("51234.5")));
+    assert_eq!(report.trigger_type, Some(TriggerType::Default));
+    assert_eq!(report.price, Some(Price::from("50100.2")));
+    assert_eq!(report.quantity, Quantity::from("0.010"));
+    assert_eq!(report.filled_qty, Quantity::from("0.000"));
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
 async fn test_generate_order_status_reports_open_only_retains_recent_closed() {
     let (addr, state) = start_test_server().await.unwrap();
     let (mut client, _rx, cache) = create_test_execution_client(addr);
@@ -1080,6 +1151,7 @@ async fn test_generate_order_status_reports_open_only_retains_recent_closed() {
         UnixNanos::default(),
         true,
         Some(InstrumentId::from("ETHUSDT-LINEAR.BYBIT")),
+        None,
         None,
         None,
         None,
@@ -1588,6 +1660,7 @@ async fn test_exec_client_query_order() {
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
 
     client.query_order(cmd).unwrap();
@@ -1696,6 +1769,7 @@ async fn test_exec_client_submit_order_sends_configured_smp_type(
         UUID4::new(),
         UnixNanos::default(),
         None,
+        None,
     );
 
     client.submit_order(command).unwrap();
@@ -1717,8 +1791,154 @@ async fn test_exec_client_submit_order_sends_configured_smp_type(
         Some(client_order_id.as_str())
     );
     assert_eq!(order_args.get("smpType").and_then(Value::as_str), expected);
+    assert!(order_args.get("orderFilter").is_none());
 
     drop(payloads);
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::stop_market(OrderType::StopMarket, "Market", "51000.25")]
+#[case::stop_limit(OrderType::StopLimit, "Limit", "51000.25")]
+#[case::market_if_touched(OrderType::MarketIfTouched, "Market", "49000.75")]
+#[case::limit_if_touched(OrderType::LimitIfTouched, "Limit", "49000.75")]
+#[tokio::test]
+async fn test_exec_client_submit_spot_conditional_order(
+    #[case] order_type: OrderType,
+    #[case] wire_type: &str,
+    #[case] trigger: &str,
+    #[values(false, true)] demo: bool,
+    #[values(false, true)] batch: bool,
+) {
+    let (addr, state) = start_test_server().await.unwrap();
+    let mut config = if demo {
+        create_test_demo_exec_config(addr)
+    } else {
+        create_test_exec_config(addr)
+    };
+
+    config.product_types = vec![BybitProductType::Spot];
+    let (mut client, _rx, cache) = create_test_execution_client_with_config(config);
+    add_test_account_to_cache(&cache, AccountId::from("BYBIT-001"));
+    client.start().unwrap();
+    client.connect().await.unwrap();
+
+    let trader_id = TraderId::from("TESTER-001");
+    let strategy_id = StrategyId::from("S-001");
+    let client_id = *BYBIT_CLIENT_ID;
+    let instrument_id = InstrumentId::from("BTCUSDT-SPOT.BYBIT");
+    let cid = ClientOrderId::from("spot-stop");
+    let order = OrderTestBuilder::new(order_type)
+        .trader_id(trader_id)
+        .strategy_id(strategy_id)
+        .instrument_id(instrument_id)
+        .client_order_id(cid)
+        .quantity(Quantity::from("0.02"))
+        .side(OrderSide::Buy)
+        .price(Price::from("50000.50"))
+        .trigger_price(Price::from(trigger))
+        .trigger_type(TriggerType::LastPrice)
+        .build();
+    let init = order.init_event().clone();
+    cache
+        .borrow_mut()
+        .add_order(order, None, Some(client_id), false)
+        .unwrap();
+    let ts = client.clock.get_time_ns();
+
+    if batch {
+        let list = OrderList::new(
+            OrderListId::from("spot-stop-list"),
+            instrument_id,
+            strategy_id,
+            vec![cid],
+            ts,
+        );
+
+        let cmd = SubmitOrderList::new(
+            trader_id,
+            Some(client_id),
+            strategy_id,
+            list,
+            vec![init],
+            None,
+            None,
+            None,
+            UUID4::new(),
+            ts,
+            None,
+            None,
+        );
+
+        client.submit_order_list(cmd).unwrap();
+    } else {
+        let cmd = SubmitOrder::new(
+            trader_id,
+            Some(client_id),
+            strategy_id,
+            instrument_id,
+            cid,
+            init,
+            None,
+            None,
+            None,
+            UUID4::new(),
+            ts,
+            None,
+            None,
+        );
+
+        client.submit_order(cmd).unwrap();
+    }
+
+    let requests = if demo {
+        &state.place_order_payloads
+    } else {
+        &state.trade_order_payloads
+    };
+
+    wait_until_async(
+        || async { !requests.lock().await.is_empty() },
+        Duration::from_secs(5),
+    )
+    .await;
+    let requests = requests.lock().await;
+    assert_eq!(requests.len(), 1);
+    let request = &requests[0];
+    let args = if demo { request } else { &request["args"][0] };
+    assert_eq!(args["category"], "spot");
+
+    let payload = if batch && !demo {
+        assert_eq!(request["op"], "order.create-batch");
+        assert_eq!(args["request"].as_array().unwrap().len(), 1);
+        &args["request"][0]
+    } else {
+        if !demo {
+            assert_eq!(request["op"], "order.create");
+        }
+
+        args
+    };
+
+    assert_eq!(payload["symbol"], "BTCUSDT");
+    assert_eq!(payload["orderLinkId"], cid.as_str());
+    assert_eq!(payload["orderType"], wire_type);
+    assert_eq!(payload["side"], "Buy");
+    assert_eq!(payload["qty"], "0.02");
+    assert_eq!(payload["triggerPrice"], trigger);
+    assert_eq!(payload["orderFilter"], "StopOrder");
+    assert!(payload.get("triggerBy").is_none());
+    assert!(payload.get("triggerDirection").is_none());
+
+    if wire_type == "Limit" {
+        assert_eq!(payload["price"], "50000.50");
+        assert!(payload.get("marketUnit").is_none());
+    } else {
+        assert_eq!(payload["marketUnit"], "baseCoin");
+        assert!(payload.get("price").is_none());
+    }
+
+    drop(requests);
     client.disconnect().await.unwrap();
 }
 
@@ -1797,6 +2017,7 @@ async fn test_exec_client_option_submit_uses_price_steps(
             UUID4::new(),
             ts,
             None,
+            None,
         );
 
         client.submit_order_list(cmd).unwrap();
@@ -1813,6 +2034,7 @@ async fn test_exec_client_option_submit_uses_price_steps(
             params,
             UUID4::new(),
             ts,
+            None,
             None,
         );
 
@@ -1951,6 +2173,7 @@ async fn test_exec_client_trade_rate_limit_emits_no_terminal_rejection() {
         UUID4::new(),
         UnixNanos::default(),
         None,
+        None,
     );
 
     client.submit_order(command).unwrap();
@@ -2031,6 +2254,7 @@ async fn test_query_account_does_not_block_within_runtime() {
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
 
     client.query_account(cmd).unwrap();
@@ -2057,6 +2281,7 @@ fn margin_query_account(params: Params) -> QueryAccount {
         UnixNanos::default(),
         Some(params),
         None, // correlation_id
+        None, // causation_id
     )
 }
 
@@ -2454,6 +2679,7 @@ async fn test_submit_order_list_correlates_rejection_in_split_rebate_batch() {
             UUID4::new(),
             UnixNanos::default(),
             None,
+            None,
         ))
         .unwrap();
 
@@ -2630,6 +2856,7 @@ async fn test_exec_client_submit_order_list_demo() {
         UUID4::new(),
         UnixNanos::default(),
         None, // correlation_id
+        None, // causation_id
     );
 
     client.submit_order_list(cmd).unwrap();
@@ -2651,6 +2878,87 @@ async fn test_exec_client_submit_order_list_demo() {
 
     assert_eq!(submitted_count, 2, "Expected 2 OrderSubmitted events");
 
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_exec_client_spot_cancel_payload(
+    #[values(false, true)] batch: bool,
+    #[values(false, true)] link_only: bool,
+) {
+    let (addr, state) = start_test_server().await.unwrap();
+    let mut config = create_test_exec_config(addr);
+    config.product_types = vec![BybitProductType::Spot];
+    let (mut client, _rx, cache) = create_test_execution_client_with_config(config);
+    add_test_account_to_cache(&cache, AccountId::from("BYBIT-001"));
+    client.start().unwrap();
+    client.connect().await.unwrap();
+
+    let trader_id = TraderId::from("TESTER-001");
+    let strategy_id = StrategyId::from("S-001");
+    let instrument_id = InstrumentId::from("BTCUSDT-SPOT.BYBIT");
+    let venue_order_id = (!link_only).then(|| VenueOrderId::from("spot-venue"));
+
+    let cancel = CancelOrder::new(
+        trader_id,
+        Some(*BYBIT_CLIENT_ID),
+        strategy_id,
+        instrument_id,
+        ClientOrderId::from("spot-stop"),
+        venue_order_id,
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+        None,
+    );
+
+    if batch {
+        client
+            .batch_cancel_orders(BatchCancelOrders::new(
+                trader_id,
+                Some(*BYBIT_CLIENT_ID),
+                strategy_id,
+                instrument_id,
+                vec![cancel],
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+                None,
+                None,
+            ))
+            .unwrap();
+    } else {
+        client.cancel_order(cancel).unwrap();
+    }
+
+    wait_until_async(
+        || async { !state.trade_order_payloads.lock().await.is_empty() },
+        Duration::from_secs(5),
+    )
+    .await;
+    let requests = state.trade_order_payloads.lock().await;
+    let mut entry = json!({"symbol":"BTCUSDT", "orderLinkId":"spot-stop"});
+    if !link_only {
+        entry["orderId"] = json!("spot-venue");
+    }
+
+    assert_eq!(requests.len(), 1);
+
+    if batch {
+        assert_eq!(requests[0]["op"], "order.cancel-batch");
+        assert_eq!(
+            requests[0]["args"],
+            json!([{"category":"spot", "request":[entry]}])
+        );
+    } else {
+        entry["category"] = json!("spot");
+        assert_eq!(requests[0]["op"], "order.cancel");
+        assert_eq!(requests[0]["args"], json!([entry]));
+    }
+
+    drop(requests);
     client.disconnect().await.unwrap();
 }
 
@@ -2734,6 +3042,7 @@ async fn test_exec_client_demo_cancel_confirms_without_order_stream(
             UnixNanos::default(),
             None,
             None,
+            None,
         ));
     }
 
@@ -2749,6 +3058,7 @@ async fn test_exec_client_demo_cancel_confirms_without_order_stream(
                 cancels.clone(),
                 UUID4::new(),
                 UnixNanos::default(),
+                None,
                 None,
                 None,
             ))
@@ -2786,6 +3096,7 @@ async fn test_exec_client_demo_cancel_confirms_without_order_stream(
             false,
             cmd.venue_order_id,
             Some(account_id),
+            None,
             None,
         );
         assert_eq!(*event, expected);
@@ -2932,6 +3243,7 @@ async fn test_exec_client_demo_cancel_filled_confirmation_emits_no_event() {
             UnixNanos::default(),
             None,
             None,
+            None,
         ))
         .unwrap();
     wait_until_async(
@@ -2983,6 +3295,7 @@ async fn test_exec_client_demo_batch_cancel_failure_preserves_owning_strategies(
                 UnixNanos::default(),
                 None,
                 None,
+                None,
             )
         })
         .collect();
@@ -2996,6 +3309,7 @@ async fn test_exec_client_demo_batch_cancel_failure_preserves_owning_strategies(
             cancels.clone(),
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         ))
@@ -3069,6 +3383,7 @@ async fn test_exec_client_demo_sided_cancel_all_with_empty_cache_sends_nothing()
             Some(OrderSide::Buy),
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         ))
@@ -3153,6 +3468,7 @@ async fn test_exec_client_cancel_all_confirms_cancellations(
         .cancel_all_partial_fills
         .store(partial_fill, Ordering::Relaxed);
     state.cancel_all_history.store(history, Ordering::Relaxed);
+    let cancel_all_command_id = UUID4::new();
     client
         .cancel_all_orders(CancelAllOrders::new(
             TraderId::from("TESTER-001"),
@@ -3160,8 +3476,9 @@ async fn test_exec_client_cancel_all_confirms_cancellations(
             StrategyId::from("S-1"),
             instrument_id,
             None,
-            UUID4::new(),
+            cancel_all_command_id,
             UnixNanos::default(),
+            None,
             None,
             None,
         ))
@@ -3197,6 +3514,7 @@ async fn test_exec_client_cancel_all_confirms_cancellations(
             false,
             Some(VenueOrderId::from(format!("open-order-{}", index + 1))),
             Some(account_id),
+            None,
             None,
         );
 
@@ -3252,17 +3570,35 @@ async fn test_exec_client_cancel_all_confirms_cancellations(
 #[tokio::test]
 async fn test_exec_client_modify_order_payload(
     #[values(true, false)] demo: bool,
+    #[values(false, true)] spot: bool,
     #[case] quantity: Option<&str>,
     #[case] price: Option<&str>,
     #[case] trigger_price: Option<&str>,
 ) {
     let (addr, state) = start_test_server().await.unwrap();
-    let config = if demo {
+    let mut config = if demo {
         create_test_demo_exec_config(addr)
     } else {
         create_test_exec_config(addr)
     };
 
+    let (product, category, symbol, instrument_id) = if spot {
+        (
+            BybitProductType::Spot,
+            "spot",
+            "BTCUSDT",
+            InstrumentId::from("BTCUSDT-SPOT.BYBIT"),
+        )
+    } else {
+        (
+            BybitProductType::Linear,
+            "linear",
+            "ETHUSDT",
+            InstrumentId::from("ETHUSDT-LINEAR.BYBIT"),
+        )
+    };
+
+    config.product_types = vec![product];
     let (mut client, mut rx, cache) = create_test_execution_client_with_config(config);
     add_test_account_to_cache(&cache, AccountId::from("BYBIT-001"));
     client.connect().await.unwrap();
@@ -3273,7 +3609,7 @@ async fn test_exec_client_modify_order_payload(
         TraderId::from("TESTER-001"),
         Some(*BYBIT_CLIENT_ID),
         StrategyId::from("S-001"),
-        InstrumentId::from("ETHUSDT-LINEAR.BYBIT"),
+        instrument_id,
         ClientOrderId::from("test-amend-trigger"),
         Some(VenueOrderId::from("open-order-1")),
         quantity.map(Quantity::from),
@@ -3281,6 +3617,7 @@ async fn test_exec_client_modify_order_payload(
         trigger_price.map(Price::from),
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
         None,
     );
@@ -3299,8 +3636,8 @@ async fn test_exec_client_modify_order_payload(
     .await;
 
     let mut expected = json!({
-        "category": "linear",
-        "symbol": "ETHUSDT",
+        "category": category,
+        "symbol": symbol,
         "orderId": "open-order-1",
     });
 
@@ -3385,6 +3722,7 @@ async fn test_exec_client_option_amends_use_price_steps(
             ts,
             params,
             None,
+            None,
         )
     };
 
@@ -3413,6 +3751,7 @@ async fn test_exec_client_option_amends_use_price_steps(
             vec![invalid, valid],
             UUID4::new(),
             ts,
+            None,
             None,
             None,
         );
@@ -3526,6 +3865,7 @@ async fn test_exec_client_batch_modify_orders_payload(#[values(true, false)] dem
                 UnixNanos::default(),
                 params,
                 None,
+                None,
             )
         },
     )
@@ -3540,6 +3880,7 @@ async fn test_exec_client_batch_modify_orders_payload(#[values(true, false)] dem
             modifies,
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         ))
@@ -3685,6 +4026,7 @@ async fn test_exec_client_batch_modify_venue_rejection_uses_amend_correlation() 
                 UUID4::new(),
                 UnixNanos::default(),
                 None,
+                None,
             ))
             .unwrap();
     }
@@ -3725,6 +4067,7 @@ async fn test_exec_client_batch_modify_venue_rejection_uses_amend_correlation() 
                 UnixNanos::default(),
                 None,
                 None,
+                None,
             )
         })
         .collect::<Vec<_>>();
@@ -3738,6 +4081,7 @@ async fn test_exec_client_batch_modify_venue_rejection_uses_amend_correlation() 
             modifies.clone(),
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
             None,
         ))
@@ -3830,6 +4174,7 @@ async fn test_exec_client_demo_modify_whole_http_failure_does_not_reject() {
         UnixNanos::default(),
         None,
         None,
+        None,
     );
 
     client.modify_order(cmd).unwrap();
@@ -3886,6 +4231,7 @@ async fn test_exec_client_demo_option_amend_report_parse_failure_stays_in_flight
         None,
         UUID4::new(),
         ts,
+        None,
         None,
         None,
     );
@@ -4009,6 +4355,7 @@ async fn test_exec_client_demo_submit_post_lookup_failure_does_not_reject() {
         UUID4::new(),
         UnixNanos::default(),
         None, // correlation_id
+        None, // causation_id
     );
 
     client.submit_order(cmd).unwrap();
@@ -4141,6 +4488,7 @@ async fn test_exec_client_demo_submit_tp_trigger_price_emits_order_denied() {
         UUID4::new(),
         UnixNanos::default(),
         None, // correlation_id
+        None, // causation_id
     );
 
     client.submit_order(cmd).unwrap();
@@ -4256,6 +4604,7 @@ async fn test_exec_client_demo_submit_confirmed_rejection_emits_order_rejected()
         UUID4::new(),
         UnixNanos::default(),
         None, // correlation_id
+        None, // causation_id
     );
 
     client.submit_order(cmd).unwrap();
@@ -4451,6 +4800,7 @@ async fn test_exec_client_submit_order_list_denies_all_on_invalid_leg() {
         UUID4::new(),
         UnixNanos::default(),
         None, // correlation_id
+        None, // causation_id
     );
 
     client.submit_order_list(cmd).unwrap();
@@ -4593,6 +4943,7 @@ async fn test_exec_client_submit_order_unsupported_order_type_emits_order_denied
         UUID4::new(),
         UnixNanos::default(),
         None, // correlation_id
+        None, // causation_id
     );
 
     client.submit_order(cmd).unwrap();
@@ -4799,6 +5150,7 @@ async fn test_exec_client_submit_conditional_order_on_option_denied() {
             UUID4::new(),
             UnixNanos::default(),
             None, // correlation_id
+            None, // causation_id
         );
 
         client.submit_order(cmd).unwrap();
@@ -4955,6 +5307,7 @@ async fn test_exec_client_submit_order_list_denies_conditional_leg_on_option() {
         UUID4::new(),
         UnixNanos::default(),
         None, // correlation_id
+        None, // causation_id
     );
 
     client.submit_order_list(cmd).unwrap();
@@ -5122,6 +5475,7 @@ async fn test_exec_client_submit_order_list_denies_incomplete_when_leg_missing()
         UUID4::new(),
         UnixNanos::default(),
         None, // correlation_id
+        None, // causation_id
     );
 
     client.submit_order_list(cmd).unwrap();
@@ -5250,6 +5604,7 @@ async fn test_exec_client_submit_order_list_denies_closed_leg() {
             UUID4::new(),
             UnixNanos::default(),
             UnixNanos::default(),
+            None,
         )))
         .unwrap();
 
@@ -5282,6 +5637,7 @@ async fn test_exec_client_submit_order_list_denies_closed_leg() {
         UUID4::new(),
         UnixNanos::default(),
         None, // correlation_id
+        None, // causation_id
     );
 
     client.submit_order_list(cmd).unwrap();

@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -122,9 +122,7 @@ struct BinarySearchState {
     iterations: u32,
     /// Number of times the upper bound was expanded.
     expansions: u32,
-    /// Whether the search converged successfully.
-    converged: bool,
-    /// Final slippage in bps (if calculated during search).
+    /// Slippage in bps at the converged size, or `None` if the search did not converge.
     final_slippage_bps: Option<u32>,
 }
 
@@ -165,17 +163,10 @@ pub fn estimate_max_size_for_impact(
     };
 
     // 2x safety factor, clamp to reasonable range
-    let doubled = base * U256::from(2);
     let min_val = U256::from(1_000_000);
     let max_val = U256::from(1_000_000_000_000_000_000_000_000_000_000_u128);
 
-    if doubled < min_val {
-        min_val
-    } else if doubled > max_val {
-        max_val
-    } else {
-        doubled
-    }
+    (base * U256::from(2)).clamp(min_val, max_val)
 }
 
 /// Calculates the slippage for a given trade size, where 10,000 basis points is 100%.
@@ -202,12 +193,7 @@ pub fn slippage_for_size_bps(
 
     let mut quote = profiler.swap_exact_in(size, zero_for_one, None)?;
     quote.calculate_trade_info(&profiler.pool.token0, &profiler.pool.token1)?;
-    let trade_info = quote
-        .trade_info
-        .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("Trade info not initialized"))?;
-
-    trade_info.get_slippage_bps()
+    quote.get_slippage_bps()
 }
 
 fn binary_search_for_size(
@@ -234,7 +220,6 @@ fn binary_search_for_size(
 
     let mut iterations = 0;
     let mut expansions = 0;
-    let mut converged = false;
     let mut final_slippage_bps = None;
 
     // Binary search with optional adaptive expansion
@@ -248,9 +233,7 @@ fn binary_search_for_size(
         }
 
         // Calculate slippage at midpoint
-        let slippage_mid = if let Ok(s) = slippage_for_size_bps(profiler, mid, zero_for_one) {
-            s
-        } else {
+        let Ok(slippage_mid) = slippage_for_size_bps(profiler, mid, zero_for_one) else {
             // Swap failed, mid too large
             high = mid;
             continue;
@@ -261,7 +244,6 @@ fn binary_search_for_size(
         if diff_bps <= config.tolerance_bps {
             low = mid;
             final_slippage_bps = Some(slippage_mid);
-            converged = true;
             break;
         }
 
@@ -301,7 +283,6 @@ fn binary_search_for_size(
         initial_high,
         iterations,
         expansions,
-        converged,
         final_slippage_bps,
     })
 }
@@ -371,7 +352,7 @@ pub fn size_for_impact_bps_detailed(
         actual_impact_bps: actual_impact,
         zero_for_one,
         iterations: state.iterations,
-        converged: state.converged,
+        converged: state.final_slippage_bps.is_some(),
         expansion_count: state.expansions,
         initial_high: state.initial_high,
         final_low: state.low,

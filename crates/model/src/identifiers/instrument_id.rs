@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -167,46 +167,32 @@ impl FromStr for InstrumentId {
                 source: Box::new(source),
             })?;
 
-        let symbol = {
-            #[cfg(feature = "defi")]
-            if venue.is_dex() {
-                let validated_symbol = if symbol_part.len() == 66 {
-                    PoolIdentifier::new_checked(symbol_part)
-                        .map(|pool_id| pool_id.to_string())
-                        .map_err(|e| InstrumentIdError::InvalidAddress {
-                            value: s.to_string(),
-                            reason: e.to_string(),
-                        })?
-                } else {
-                    validate_address(symbol_part)
-                        .map(|address| address.to_string())
-                        .map_err(|e| InstrumentIdError::InvalidAddress {
-                            value: s.to_string(),
-                            reason: e.to_string(),
-                        })?
-                };
-
-                Symbol::new_checked(validated_symbol).map_err(|source| {
-                    InstrumentIdError::InvalidSymbol {
-                        value: s.to_string(),
-                        source: Box::new(source),
-                    }
-                })?
+        #[cfg(feature = "defi")]
+        let address = if venue.is_dex() {
+            let address = if symbol_part.len() == 66 {
+                PoolIdentifier::new_checked(symbol_part).map(|pool_id| pool_id.to_string())
             } else {
-                Symbol::new_checked(symbol_part).map_err(|source| {
-                    InstrumentIdError::InvalidSymbol {
-                        value: s.to_string(),
-                        source: Box::new(source),
-                    }
-                })?
+                validate_address(symbol_part).map(|address| address.to_string())
             }
+            .map_err(|e| InstrumentIdError::InvalidAddress {
+                value: s.to_string(),
+                reason: e.to_string(),
+            })?;
 
-            #[cfg(not(feature = "defi"))]
-            Symbol::new_checked(symbol_part).map_err(|source| InstrumentIdError::InvalidSymbol {
+            Some(address)
+        } else {
+            None
+        };
+
+        #[cfg(feature = "defi")]
+        let symbol_part = address.as_deref().unwrap_or(symbol_part);
+
+        let symbol = Symbol::new_checked(symbol_part).map_err(|source| {
+            InstrumentIdError::InvalidSymbol {
                 value: s.to_string(),
                 source: Box::new(source),
-            })?
-        };
+            }
+        })?;
 
         Ok(Self { symbol, venue })
     }

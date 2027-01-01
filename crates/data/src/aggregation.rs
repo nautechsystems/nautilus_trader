@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -31,7 +31,9 @@ use ahash::AHashMap;
 use anyhow::Context;
 use jiff::{SignedDuration, civil::Date, tz::TimeZone};
 use nautilus_common::{
+    cache::Cache,
     clock::{Clock, VirtualClock},
+    greeks::{GreeksCalculator, InstrumentGreeksParams},
     timer::{TimeEvent, TimeEventCallback, TimerSchedule},
 };
 use nautilus_core::{
@@ -49,7 +51,7 @@ use nautilus_model::{
         ContinuousFutureAdjustmentType, OrderSide, PriceType,
     },
     identifiers::InstrumentId,
-    instruments::{FixedTickScheme, tick_scheme::price_limit_raw},
+    instruments::{FixedTickScheme, TickScheme, TickSchemeRule, TieredTickScheme},
     types::{
         Price, Quantity,
         fixed::{
@@ -60,6 +62,8 @@ use nautilus_model::{
         quantity::QuantityRaw,
     },
 };
+use num_bigint::{BigInt, BigUint};
+use num_integer::Integer;
 use rust_decimal::{Decimal, prelude::ToPrimitive};
 
 pub(crate) const TIME_BAR_TIMER_PREFIX: &str = "TIME_BAR_";
@@ -2628,6 +2632,33 @@ impl VegaProvider for MapVegaProvider {
     }
 }
 
+/// Leg vegas from cached Greeks when the cache holds them for every leg, otherwise calculated for
+/// every leg, so one quote never mixes their units.
+pub(crate) struct GreeksVegaProvider {
+    pub(crate) calculator: GreeksCalculator,
+    pub(crate) cache: Rc<RefCell<Cache>>,
+    pub(crate) leg_ids: Vec<InstrumentId>,
+}
+
+impl VegaProvider for GreeksVegaProvider {
+    fn vega_for_leg(&self, instrument_id: InstrumentId) -> Option<f64> {
+        let use_cached = {
+            let cache = self.cache.borrow();
+            self.leg_ids.iter().all(|id| cache.greeks(id).is_some())
+        };
+
+        InstrumentGreeksParams::builder()
+            .instrument_id(instrument_id)
+            .use_cached_greeks(use_cached)
+            .percent_greeks(true)
+            .vega_time_weight_base(30)
+            .build()
+            .calculate(&self.calculator)
+            .ok()
+            .map(|greeks| greeks.vega)
+    }
+}
+
 /// Rounder that uses a fixed tick size, including for negative prices.
 ///
 /// Rejects a requested output precision different from its construction precision.
@@ -2669,8 +2700,178 @@ impl SpreadPriceRounder for FixedTickSchemeRounder {
     }
 }
 
-// Bounds the relative rounding error of vega pricing across the leg count of a spread.
-const VEGA_PRICE_ERROR_ULPS: f64 = 16.0;
+/// Rounds spread prices on the ticks of a scheme that the spread price precision can represent.
+/// A scheme without negative ticks is mirrored around zero.
+pub(crate) enum TickSchemePriceRounder {
+    Fixed(i128),
+    Tiered {
+        ticks: Vec<PriceRaw>,
+        mirrored: bool,
+    },
+    SignificantFigures,
+}
+
+impl TickSchemePriceRounder {
+    pub(crate) fn new(scheme: &TickScheme, precision: u8) -> anyhow::Result<Self> {
+        let unit = spread_price_step(precision).context("unsupported spread price precision")?;
+        Ok(match scheme {
+            TickScheme::Fixed(fixed) => Self::fixed(fixed.tick(), unit),
+            TickScheme::Crypto => {
+                let tick = scheme
+                    .next_price_from_decimal(OrderSide::Sell, Decimal::ZERO, 1, FIXED_PRECISION)
+                    .context("missing crypto tick")?;
+                Self::fixed(tick, unit)
+            }
+            TickScheme::Tiered(tiered) => Self::tiered(tiered, unit),
+            TickScheme::Betfair => Self::tiered(&TieredTickScheme::betfair(), unit),
+            TickScheme::SignificantFigures => Self::SignificantFigures,
+        })
+    }
+
+    fn fixed(tick: Price, unit: i128) -> Self {
+        #[allow(clippy::useless_conversion, reason = "PriceRaw can be i64 or i128")]
+        let tick = i128::from(tick.raw());
+
+        // Eligible ticks are multiples of the least common multiple. Only zero fits if it overflows.
+        Self::Fixed((tick / tick.gcd(&unit)).saturating_mul(unit))
+    }
+
+    fn tiered(scheme: &TieredTickScheme, unit: i128) -> Self {
+        let mirrored = !scheme.min_price().is_negative();
+
+        let ticks = scheme
+            .ticks()
+            .into_iter()
+            .map(|price| price.raw())
+            .filter(|&raw| {
+                #[allow(clippy::useless_conversion, reason = "PriceRaw can be i64 or i128")]
+                let aligned = i128::from(raw) % unit == 0;
+                aligned && (PRICE_RAW_MIN..=PRICE_RAW_MAX).contains(&raw)
+            })
+            .collect();
+
+        Self::Tiered { ticks, mirrored }
+    }
+
+    fn scheme_price(
+        &self,
+        raw: i128,
+        precision: u8,
+        side: OrderSide,
+    ) -> anyhow::Result<Option<Price>> {
+        match self {
+            Self::Fixed(step) => Ok(Some(round_raw_spread_price(raw, *step, precision, side)?)),
+            Self::Tiered { ticks, .. } => {
+                #[allow(clippy::useless_conversion, reason = "PriceRaw can be i64 or i128")]
+                let tick = match side {
+                    OrderSide::Buy => {
+                        ticks[..ticks.partition_point(|&tick| i128::from(tick) <= raw)].last()
+                    }
+                    OrderSide::Sell => {
+                        ticks.get(ticks.partition_point(|&tick| i128::from(tick) < raw))
+                    }
+                };
+
+                Ok(tick.map(|&tick| Price::from_raw(tick, precision)))
+            }
+            Self::SignificantFigures => {
+                #[allow(clippy::useless_conversion, reason = "PriceRaw can be i64 or i128")]
+                let max = i128::from(PRICE_RAW_MAX);
+                anyhow::ensure!(raw <= max, "spread price exceeds price range");
+
+                // Beyond Decimal's mantissa this scheme only admits integer prices
+                let limit = match Decimal::try_from_i128_with_scale(raw, u32::from(FIXED_PRECISION))
+                {
+                    Ok(limit) => limit,
+                    Err(_) => {
+                        round_raw_spread_price(raw, 10, FIXED_PRECISION - 1, side)?.as_decimal()
+                    }
+                };
+
+                Ok(TickScheme::SignificantFigures
+                    .next_price_from_decimal(side, limit, 0, precision))
+            }
+        }
+    }
+
+    fn round_price(&self, raw: i128, precision: u8, side: OrderSide) -> anyhow::Result<Price> {
+        const NO_TICK: &str = "spread price has no eligible tick on registered scheme";
+
+        if matches!(
+            self,
+            Self::Fixed(_)
+                | Self::Tiered {
+                    mirrored: false,
+                    ..
+                }
+        ) {
+            return self.scheme_price(raw, precision, side)?.context(NO_TICK);
+        }
+
+        let negative = raw < 0;
+        let magnitude = raw
+            .checked_abs()
+            .context("spread price rounding overflow")?;
+        let signed = |price: Price| if negative { -price } else { price };
+
+        // Rounding away from zero stays on the same side of it
+        if (side == OrderSide::Sell) != negative {
+            return self
+                .scheme_price(magnitude, precision, OrderSide::Sell)?
+                .map(signed)
+                .context(NO_TICK);
+        }
+
+        if let Some(price) = self.scheme_price(magnitude, precision, OrderSide::Buy)? {
+            return Ok(signed(price));
+        }
+
+        // No tick lies between zero and the price, so the next one is across zero
+        self.scheme_price(0, precision, OrderSide::Sell)?
+            .map(|price| -signed(price))
+            .context(NO_TICK)
+    }
+}
+
+impl SpreadPriceRounder for TickSchemePriceRounder {
+    fn round_prices(
+        &self,
+        raw_bid: i128,
+        raw_ask: i128,
+        precision: u8,
+    ) -> anyhow::Result<(Price, Price)> {
+        Ok((
+            self.round_price(raw_bid, precision, OrderSide::Buy)?,
+            self.round_price(raw_ask, precision, OrderSide::Sell)?,
+        ))
+    }
+}
+
+/// Rounds spread prices on an instrument's grid and rejects those outside its price limits.
+pub(crate) struct InstrumentPriceRounder {
+    pub(crate) grid: Box<dyn SpreadPriceRounder>,
+    pub(crate) min_price: Option<Price>,
+    pub(crate) max_price: Option<Price>,
+}
+
+impl SpreadPriceRounder for InstrumentPriceRounder {
+    fn round_prices(
+        &self,
+        raw_bid: i128,
+        raw_ask: i128,
+        precision: u8,
+    ) -> anyhow::Result<(Price, Price)> {
+        let (bid, ask) = self.grid.round_prices(raw_bid, raw_ask, precision)?;
+        anyhow::ensure!(
+            [bid, ask].into_iter().all(|price| {
+                self.min_price.is_none_or(|min| price >= min)
+                    && self.max_price.is_none_or(|max| price <= max)
+            }),
+            "spread price is outside the instrument price limits"
+        );
+        Ok((bid, ask))
+    }
+}
 
 fn round_raw_spread_price(
     raw: i128,
@@ -2699,6 +2900,18 @@ fn round_raw_spread_price(
     #[allow(clippy::useless_conversion, reason = "PriceRaw can be i64 or i128")]
     let raw = PriceRaw::try_from(rounded).context("spread price exceeds price range")?;
     Ok(Price::from_raw_checked(raw, precision)?)
+}
+
+fn spread_price_step(precision: u8) -> Option<i128> {
+    FIXED_PRECISION
+        .checked_sub(precision)
+        .map(|digits| 10_i128.pow(u32::from(digits)))
+}
+
+fn spread_size_step(precision: u8) -> Option<QuantityRaw> {
+    FIXED_PRECISION
+        .checked_sub(precision)
+        .map(|digits| QuantityRaw::pow(10, u32::from(digits)))
 }
 
 /// Spread quote aggregator: builds synthetic quotes from leg quotes.
@@ -2778,9 +2991,8 @@ impl SpreadQuoteAggregator {
                 SpreadLeg {
                     instrument_id,
                     ratio,
-                    mid_price: 0.0,
-                    bid_ask_spread: 0.0,
-                    vega: 0.0,
+                    bid_ask_spread_raw: 0,
+                    vega: Decimal::ZERO,
                 }
             })
             .collect();
@@ -2810,14 +3022,26 @@ impl SpreadQuoteAggregator {
             vega_pricing_timeout_deadline: UnixNanos::default(),
             price_precision,
             size_precision,
-            price_step: FIXED_PRECISION
-                .checked_sub(price_precision)
-                .map(|digits| 10_i128.pow(u32::from(digits))),
-            size_step: FIXED_PRECISION
-                .checked_sub(size_precision)
-                .map(|digits| QuantityRaw::pow(10, u32::from(digits))),
+            price_step: spread_price_step(price_precision),
+            size_step: spread_size_step(size_precision),
             price_rounder,
         }
+    }
+
+    // Replaces the grid of an updated spread instrument, keeping the leg quotes
+    pub(crate) fn set_instrument_grid(
+        &mut self,
+        price_precision: u8,
+        size_precision: u8,
+        price_rounder: Option<Box<dyn SpreadPriceRounder>>,
+    ) {
+        self.price_precision = price_precision;
+        self.size_precision = size_precision;
+        self.size_step = spread_size_step(size_precision);
+
+        // An invalid instrument grid must not fall back to precision-only rounding
+        self.price_step = None;
+        self.price_rounder = price_rounder;
     }
 
     /// Sets the inclusive maximum leg quote age in nanoseconds at build time.
@@ -3076,7 +3300,7 @@ impl SpreadQuoteAggregator {
                     .vega_provider
                     .as_ref()
                     .and_then(|vp| vp.vega_for_leg(leg.instrument_id))
-                    .filter(|vega| vega.is_finite())
+                    .and_then(|vega| Decimal::try_from(vega).ok())
                     .unwrap_or_default();
             }
         }
@@ -3134,10 +3358,11 @@ impl SpreadQuoteAggregator {
             ask_size = ask_size.min(leg_ask_size);
 
             if !self.is_futures_spread {
-                let ask_price = tick.ask_price.as_f64();
-                let bid_price = tick.bid_price.as_f64();
-                leg.mid_price = f64::midpoint(ask_price, bid_price);
-                leg.bid_ask_spread = ask_price - bid_price;
+                // The raw difference keeps a width that the two prices as doubles can lose
+                #[allow(clippy::useless_conversion, reason = "PriceRaw can be i64 or i128")]
+                let width = i128::from(tick.ask_price.raw())
+                    .saturating_sub(i128::from(tick.bid_price.raw()));
+                leg.bid_ask_spread_raw = width.unsigned_abs();
             }
         }
 
@@ -3148,93 +3373,75 @@ impl SpreadQuoteAggregator {
         &mut self,
         ts_event: UnixNanos,
     ) -> anyhow::Result<(Price, Price)> {
-        if self.legs.iter().any(|leg| leg.vega == 0.0) {
+        let mut scale = 0;
+
+        for leg in &self.legs {
+            if leg.vega.is_zero() {
+                return self.fallback_vega_pricing(ts_event);
+            }
+
+            scale = scale.max(leg.vega.scale());
+        }
+
+        // A common power of ten cancels between net vega and each leg's vega.
+        // Keep the sum of width / |vega| as a fraction until all legs contribute.
+        let mut net_vega = BigInt::ZERO;
+        let mut numerator = BigUint::ZERO;
+        let mut denominator = BigUint::ONE;
+        let mut count = 0_usize;
+
+        for leg in &self.legs {
+            let vega = BigInt::from(leg.vega.mantissa()) * 10_i128.pow(scale - leg.vega.scale());
+            net_vega += &vega * leg.ratio;
+
+            if leg.bid_ask_spread_raw != 0 {
+                numerator = numerator * vega.magnitude() + &denominator * leg.bid_ask_spread_raw;
+                denominator *= vega.magnitude();
+                count += 1;
+            }
+        }
+
+        if count == 0 {
             return self.fallback_vega_pricing(ts_event);
         }
 
-        let (vega_multiplier_sum, mid_multiplier_sum, vega_multiplier_count) = self
-            .legs
-            .iter()
-            .filter_map(|leg| {
-                let multiplier = leg.bid_ask_spread / leg.vega;
-                (multiplier != 0.0).then(|| {
-                    let mid_multiplier = leg.mid_price / leg.vega;
-                    (multiplier.abs(), mid_multiplier.abs())
-                })
-            })
-            .fold(
-                (0.0, 0.0, 0_usize),
-                |(sum, mid_sum, count), (multiplier, mid_multiplier)| {
-                    (sum + multiplier, mid_sum + mid_multiplier, count + 1)
-                },
-            );
+        numerator *= net_vega.magnitude();
+        denominator *= count;
 
-        if vega_multiplier_count == 0 {
-            return self.fallback_vega_pricing(ts_event);
-        }
-        let vega_multiplier = vega_multiplier_sum / vega_multiplier_count as f64;
-        let spread_vega = self
-            .legs
-            .iter()
-            .map(|leg| leg.vega * leg.ratio as f64)
-            .sum::<f64>()
-            .abs();
-        let bid_ask_spread = spread_vega * vega_multiplier;
-        let spread_mid_price: f64 = self
-            .legs
-            .iter()
-            .map(|leg| leg.mid_price * leg.ratio as f64)
-            .sum();
-        let bid = spread_mid_price - bid_ask_spread * 0.5;
-        let ask = spread_mid_price + bid_ask_spread * 0.5;
-        if !bid.is_finite() || !ask.is_finite() {
-            return self.fallback_vega_pricing(ts_event);
-        }
-
-        // Floating-point error in the sums above must not move an on-grid price by a tick.
-        // The error of a leg's `ask - bid` scales with its mid price and is divided by its vega.
-        let gross_price: f64 = self
-            .legs
-            .iter()
-            .map(|leg| (leg.mid_price * leg.ratio as f64).abs())
-            .sum();
-        let gross_vega: f64 = self
-            .legs
-            .iter()
-            .map(|leg| (leg.vega * leg.ratio as f64).abs())
-            .sum();
-        let mid_multiplier = mid_multiplier_sum / vega_multiplier_count as f64;
-        let error_scale = gross_price + gross_vega * (vega_multiplier + mid_multiplier);
-
-        self.round_vega_prices(bid, ask, error_scale)
+        // Twice the midpoint is integral, so rounding the full width up here is
+        // equivalent to rounding each exact endpoint outward to a raw unit.
+        let width = numerator
+            .div_ceil(&denominator)
+            .to_i128()
+            .context("vega width exceeds raw range")?;
+        self.round_vega_prices(self.spread_mid_sum_raw()?, width)
     }
 
-    fn round_vega_prices(
-        &self,
-        bid: f64,
-        ask: f64,
-        error_scale: f64,
-    ) -> anyhow::Result<(Price, Price)> {
-        // An allowance of at most a quarter step keeps float spacing within 1/64 of the step, so
-        // adding it cannot cross the rounded bid and ask. A larger allowance is not applied.
-        let price_step = 10_f64.powi(-i32::from(self.price_precision));
-        let allowance = VEGA_PRICE_ERROR_ULPS * f64::EPSILON * error_scale;
-        let allowance = if allowance <= price_step * 0.25 {
-            allowance
-        } else {
-            0.0
-        };
-        // Retry without the allowance when it alone moves the price out of range
-        let limit_raw = |side, price: f64, allowance: f64| {
-            price_limit_raw(side, price + allowance, self.price_precision)
-                .or_else(|| price_limit_raw(side, price, self.price_precision))
-        };
-        let raw_bid =
-            limit_raw(OrderSide::Buy, bid, allowance).context("vega bid exceeds price range")?;
-        let raw_ask =
-            limit_raw(OrderSide::Sell, ask, -allowance).context("vega ask exceeds price range")?;
+    // Keep twice the midpoint so a half raw unit survives until the width is applied
+    fn spread_mid_sum_raw(&self) -> anyhow::Result<i128> {
+        let mut sum = NetPriceSum::default();
+
+        for leg in &self.legs {
+            let quote = &self.last_quotes[&leg.instrument_id];
+            sum.add(quote.bid_price.raw(), leg.ratio)
+                .and_then(|()| sum.add(quote.ask_price.raw(), leg.ratio))
+                .context("net mid exceeds accumulator range")?;
+        }
+
+        sum.raw().context("net mid exceeds raw range")
+    }
+
+    fn round_vega_prices(&self, mid_sum: i128, width: i128) -> anyhow::Result<(Price, Price)> {
+        let raw_bid = mid_sum.saturating_sub(width).div_euclid(2);
+        let raw_ask = mid_sum
+            .saturating_add(width)
+            .saturating_add(1)
+            .div_euclid(2);
         #[allow(clippy::useless_conversion, reason = "PriceRaw can be i64 or i128")]
-        let (bid, ask) = self.round_prices(i128::from(raw_bid), i128::from(raw_ask))?;
+        let (min_raw, max_raw) = (i128::from(PRICE_RAW_MIN), i128::from(PRICE_RAW_MAX));
+        anyhow::ensure!(raw_bid >= min_raw, "vega bid exceeds price range");
+        anyhow::ensure!(raw_ask <= max_raw, "vega ask exceeds price range");
+        let (bid, ask) = self.round_prices(raw_bid, raw_ask)?;
         if bid.raw() == ask.raw() {
             // Move just above the locked grid price so the rounder selects the next ask tick.
             #[allow(clippy::useless_conversion, reason = "PriceRaw can be i64 or i128")]
@@ -3342,9 +3549,8 @@ impl SpreadQuoteAggregator {
 struct SpreadLeg {
     instrument_id: InstrumentId,
     ratio: i64,
-    mid_price: f64,
-    bid_ask_spread: f64,
-    vega: f64,
+    bid_ask_spread_raw: u128,
+    vega: Decimal,
 }
 
 // Accumulate raw products directly, splitting only when an intermediate product or sum
@@ -3411,11 +3617,16 @@ mod tests {
     use nautilus_core::UnixNanos;
     #[cfg(feature = "defi")]
     use nautilus_model::identifiers::TradeId;
+    #[cfg(feature = "high-precision")]
+    use nautilus_model::types::price::PRICE_MAX;
     use nautilus_model::{
         data::{BarSpecification, BarType, QuoteTick},
         enums::{AggregationSource, AggressorSide, BarAggregation, PriceType},
         identifiers::InstrumentId,
-        instruments::{CurrencyPair, Equity, Instrument, InstrumentAny, stubs::*},
+        instruments::{
+            CurrencyPair, Equity, Instrument, InstrumentAny, TickScheme, TieredTickScheme,
+            stubs::*, tick_scheme::price_limit_raw,
+        },
         types::{Price, Quantity, price::PRICE_RAW_MAX, quantity::QUANTITY_UNDEF},
     };
     use parking_lot::Mutex;
@@ -6059,6 +6270,130 @@ mod tests {
 
         assert!(handler.lock().is_empty());
         assert_eq!(agg.quote_build_error.as_deref(), Some(expected_error));
+    }
+
+    #[rstest]
+    fn test_spread_significant_figures_rejects_out_of_range_instead_of_crossing_zero() {
+        let rounder = TickSchemePriceRounder::new(&TickScheme::SignificantFigures, 2).unwrap();
+        #[allow(clippy::useless_conversion, reason = "PriceRaw can be i64 or i128")]
+        let outside = i128::from(PRICE_RAW_MAX) + NetPriceSum::SCALE;
+
+        assert!(rounder.round_prices(outside, 0, 2).is_err());
+        assert!(rounder.round_prices(0, -outside, 2).is_err());
+    }
+
+    #[cfg(feature = "high-precision")]
+    #[rstest]
+    fn test_spread_tiered_rejects_expanded_tick_above_price_max() {
+        let max = PRICE_MAX;
+        let scheme = TieredTickScheme::new(&[(max - 1.0, f64::INFINITY, 1.0)], 5, 2).unwrap();
+        let rounder = TickSchemePriceRounder::new(&TickScheme::Tiered(scheme), 5).unwrap();
+
+        assert!(
+            rounder
+                .round_prices(PRICE_RAW_MAX, PRICE_RAW_MAX, 5)
+                .is_err()
+        );
+    }
+
+    #[cfg(feature = "high-precision")]
+    #[rstest]
+    fn test_registered_spread_rounder_preserves_raw_ticks_beyond_decimal_mantissa() {
+        let raw = 10_i128.pow(29);
+        let ticks = [1, 3, 5].map(|offset| Price::from_raw(raw + offset, FIXED_PRECISION));
+        let scheme = TieredTickScheme::from_ticks(ticks.to_vec(), FIXED_PRECISION).unwrap();
+        let rounder =
+            TickSchemePriceRounder::new(&TickScheme::Tiered(scheme), FIXED_PRECISION).unwrap();
+
+        assert_eq!(
+            rounder
+                .round_prices(raw + 2, raw + 4, FIXED_PRECISION)
+                .unwrap(),
+            (ticks[0], ticks[2])
+        );
+        assert_eq!(
+            rounder
+                .round_prices(raw + 3, raw + 3, FIXED_PRECISION)
+                .unwrap(),
+            (ticks[1], ticks[1])
+        );
+        assert_eq!(
+            rounder
+                .round_prices(-raw - 4, -raw - 2, FIXED_PRECISION)
+                .unwrap(),
+            (-ticks[2], -ticks[0])
+        );
+    }
+
+    // The legs lock vega pricing at -0.05, and widening must reach the first tick above zero
+    #[rstest]
+    fn test_registered_spread_rounder_widens_locked_vega_quote_across_zero() {
+        let leg1 = InstrumentId::from("CALL.XNAS");
+        let leg2 = InstrumentId::from("PUT.XNAS");
+        let spread_id = InstrumentId::from("SPREAD.XNAS");
+        let (handler, record) = recording_handler();
+        let mut provider = MapVegaProvider::new();
+        provider.insert(leg1, 0.5);
+        provider.insert(leg2, 0.5);
+        let scheme = TieredTickScheme::new(&[(0.05, 10.0, 0.05)], 2, 1_000).unwrap();
+        let rounder = TickSchemePriceRounder::new(&TickScheme::Tiered(scheme), 2).unwrap();
+
+        let mut agg = SpreadQuoteAggregator::new(
+            spread_id,
+            &[(leg1, 1), (leg2, -1)],
+            false,
+            2,
+            0,
+            Box::new(record),
+            Rc::new(RefCell::new(VirtualClock::new())),
+            false,
+            None,
+            0,
+            false,
+            60,
+            Some(Box::new(provider)),
+            Some(Box::new(rounder)),
+        );
+
+        let ts = UnixNanos::from(1);
+        let size = Quantity::from(100);
+
+        for (leg, bid, ask) in [(leg1, "0.95", "1.05"), (leg2, "1.00", "1.10")] {
+            let bid = Price::from(bid);
+            let ask = Price::from(ask);
+            agg.handle_quote_tick(QuoteTick::new(leg, bid, ask, size, size, ts, ts));
+        }
+
+        let expected = QuoteTick::new(
+            spread_id,
+            Price::from("-0.05"),
+            Price::from("0.05"),
+            size,
+            size,
+            ts,
+            ts,
+        );
+        assert_eq!(*handler.lock(), vec![expected]);
+    }
+
+    #[rstest]
+    fn test_instrument_price_rounder_rejects_locked_price_widened_past_max_price() {
+        let rounder = InstrumentPriceRounder {
+            grid: Box::new(FixedTickSchemeRounder::new(Price::from("0.05"), 2).unwrap()),
+            min_price: None,
+            max_price: Some(Price::from("1.00")),
+        };
+        #[allow(clippy::useless_conversion, reason = "PriceRaw can be i64 or i128")]
+        let raw = i128::from(Price::from("1.00").raw());
+
+        let locked = rounder.round_prices(raw, raw, 2).unwrap();
+        let widened = rounder.round_prices(raw, raw + 1, 2).unwrap_err();
+
+        assert_eq!(locked, (Price::from("1.00"), Price::from("1.00")));
+        assert_eq!(
+            widened.to_string(),
+            "spread price is outside the instrument price limits"
+        );
     }
 
     #[rstest]

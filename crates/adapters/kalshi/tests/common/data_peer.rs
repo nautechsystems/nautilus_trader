@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -34,6 +34,7 @@ pub(super) struct Peer {
     pub(super) config: KalshiDataClientConfig,
     pub(super) revision: Arc<AtomicUsize>,
     pub(super) market: Arc<Mutex<Option<Value>>>,
+    catalog: Arc<Mutex<Catalog>>,
     pub(super) requests: Arc<AtomicUsize>,
     pub(super) fail_requests: Arc<AtomicUsize>,
     pub(super) fail_status: Arc<AtomicU16>,
@@ -52,6 +53,35 @@ pub(super) struct Peer {
 pub(super) struct RequestGate {
     pub(super) path: String,
     pub(super) permits: Arc<tokio::sync::Semaphore>,
+}
+
+#[derive(Clone, Default)]
+struct Catalog {
+    events: HashMap<String, String>,
+    series: HashMap<String, String>,
+    replies: HashMap<String, (u16, Value)>,
+}
+
+impl Catalog {
+    fn market(&self, fixture: &Value, ticker: &str) -> Value {
+        let mut market = fixture.clone();
+        market["ticker"] = ticker.into();
+
+        if let Some(event) = self.events.get(ticker) {
+            market["event_ticker"] = event.as_str().into();
+        }
+
+        market
+    }
+
+    fn list(&self, fixture: &Value, tickers: &str) -> Value {
+        let markets: Vec<_> = tickers
+            .split(',')
+            .filter(|ticker| !self.replies.contains_key(&format!("markets/{ticker}")))
+            .map(|ticker| self.market(fixture, ticker))
+            .collect();
+        serde_json::json!({"markets": markets, "cursor": ""})
+    }
 }
 
 impl Peer {
@@ -76,6 +106,8 @@ impl Peer {
         let revision = Arc::new(AtomicUsize::new(0));
         let market = Arc::new(Mutex::new(None::<Value>));
         let definition = Arc::clone(&market);
+        let catalog = Arc::new(Mutex::new(Catalog::default()));
+        let served_catalog = Arc::clone(&catalog);
         let requests = Arc::new(AtomicUsize::new(0));
         let fail_requests = Arc::new(AtomicUsize::new(0));
         let failing = Arc::clone(&fail_requests);
@@ -107,6 +139,7 @@ impl Peer {
                         let (mut stream, _) = connection.unwrap();
                         let paths = Arc::clone(&paths);
                         let definition = Arc::clone(&definition);
+                        let catalog = Arc::clone(&served_catalog);
                         let version = Arc::clone(&version);
                         let count = Arc::clone(&count);
                         let failing = Arc::clone(&failing);
@@ -184,21 +217,42 @@ impl Peer {
                                 event["collateral_return_type"] = "DIRECNET".into();
                             }
 
-                            let body = if path.contains("/orderbook?") {
+                            let (route, query) = path.split_once('?').unwrap_or((path, ""));
+                            let route = route.strip_prefix("/trade-api/v2/").unwrap_or(route);
+                            let record = route.rsplit('/').next().unwrap();
+                            let catalog = catalog.lock().unwrap().clone();
+                            let mut status = 200;
+
+                            let body = if let Some((code, reply)) = catalog.replies.get(route) {
+                                status = *code;
+                                reply.clone()
+                            } else if path.contains("/orderbook?") {
                                 let fixture: Value =
                                     serde_json::from_str(include_str!("../../test_data/books.json")).unwrap();
                                 serde_json::json!({"orderbook_fp":fixture["rest"]})
                             } else if path.contains("/markets?") {
-                                let mut second = market.clone();
-                                second["ticker"] = "MARKET-B".into();
-                                serde_json::json!({"markets": [market, second], "cursor": ""})
+                                let query: HashMap<String, String> = serde_urlencoded::from_str(query).unwrap();
+
+                                if let Some(tickers) = query.get("tickers") {
+                                    catalog.list(&market, tickers)
+                                } else {
+                                    let mut second = market.clone();
+                                    second["ticker"] = "MARKET-B".into();
+                                    serde_json::json!({"markets": [market, second], "cursor": ""})
+                                }
                             } else if path.contains("/markets/") {
-                                market["ticker"] = path.rsplit('/').next().unwrap().into();
-                                serde_json::json!({"market": market})
+                                serde_json::json!({"market": catalog.market(&market, record)})
                             } else if path.contains("/events/") {
+                                event["event_ticker"] = record.into();
+                                if let Some(series) = catalog.series.get(record) {
+                                    event["series_ticker"] = series.as_str().into();
+                                }
+
                                 serde_json::json!({"event": event, "markets": []})
                             } else if path.contains("/series/") {
-                                fixtures["series"].clone()
+                                let mut series = fixtures["series"].clone();
+                                series["series"]["ticker"] = record.into();
+                                series
                             } else {
                                 panic!("unexpected path {path}");
                             };
@@ -207,7 +261,7 @@ impl Peer {
                             let _ = stream
                                 .write_all(
                                     format!(
-                                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                        "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                                         body.len()
                                     )
                                     .as_bytes(),
@@ -391,6 +445,7 @@ impl Peer {
             config,
             revision,
             market,
+            catalog,
             requests,
             fail_requests,
             fail_status,
@@ -417,6 +472,22 @@ impl Peer {
         }
 
         self.actions.send((channel.into(), value)).unwrap();
+    }
+
+    pub(super) fn set_event(&self, market: &str, event: &str) {
+        let mut catalog = self.catalog.lock().unwrap();
+        catalog.events.insert(market.into(), event.into());
+    }
+
+    pub(super) fn set_series(&self, event: &str, series: &str) {
+        let mut catalog = self.catalog.lock().unwrap();
+        catalog.series.insert(event.into(), series.into());
+    }
+
+    // The route is relative to `/trade-api/v2/`; a market with a reply is also left out of lists
+    pub(super) fn set_reply(&self, route: &str, status: u16, body: Value) {
+        let mut catalog = self.catalog.lock().unwrap();
+        catalog.replies.insert(route.into(), (status, body));
     }
 
     pub(super) async fn wait_requests(&self, count: usize) {

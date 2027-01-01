@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -75,6 +75,10 @@ impl AccountLedger {
     pub(super) fn release(&mut self, client_order_id: ClientOrderId) {
         self.reservations
             .remove(&ReservationId::Client(client_order_id));
+    }
+
+    pub(super) fn client_reservation(&self, id: ClientOrderId) -> Option<Decimal> {
+        self.reservations.get(&ReservationId::Client(id)).copied()
     }
 
     pub(super) fn has_external(&self, venue_order_id: VenueOrderId) -> bool {

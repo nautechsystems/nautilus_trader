@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -65,7 +65,7 @@ pub use nautilus_core::serialization::{
     serialize_vec_decimal_as_str,
 };
 use nautilus_core::{
-    UnixNanos,
+    Params, UnixNanos,
     datetime::{NANOSECONDS_IN_MILLISECOND, try_datetime_to_unix_nanos},
 };
 use nautilus_model::{
@@ -74,7 +74,7 @@ use nautilus_model::{
         AggregationSource, BarAggregation, ContingencyType, OrderSide, OrderStatus, OrderType,
         PriceType, TimeInForce,
     },
-    events::OrderDeniedReason,
+    events::{OrderDeniedReason, account::state::BALANCES_ARE_EQUITY_INFO_KEY},
     identifiers::{ClientOrderId, TradeId},
     instruments::tick_scheme::SIGNIFICANT_FIGURES_TICK_SCHEME_DIGITS,
     orders::{Order, any::OrderAny},
@@ -511,6 +511,65 @@ pub(crate) fn validate_market_order_time_in_force(
     Ok(())
 }
 
+pub(crate) fn validate_order_instructions(order: &OrderAny) -> Result<(), OrderDeniedReason> {
+    validate_order_display_qty(order.display_qty())?;
+    validate_order_type_instructions(
+        order.order_type(),
+        order.time_in_force(),
+        order.is_post_only(),
+    )
+}
+
+pub(crate) fn validate_order_display_qty(
+    display_qty: Option<Quantity>,
+) -> Result<(), OrderDeniedReason> {
+    if display_qty.is_some() {
+        return Err(OrderDeniedReason::ValidationFailed {
+            detail: "Hyperliquid does not support display_qty iceberg instructions".to_string(),
+        });
+    }
+
+    Ok(())
+}
+
+// Trigger requests carry no TIF, so a trigger-limit order rests as GTC once triggered
+pub(crate) fn validate_order_type_instructions(
+    order_type: OrderType,
+    time_in_force: TimeInForce,
+    is_post_only: bool,
+) -> Result<(), OrderDeniedReason> {
+    let is_supported = match order_type {
+        OrderType::Limit if is_post_only => time_in_force == TimeInForce::Gtc,
+        OrderType::Market
+        | OrderType::Limit
+        | OrderType::StopMarket
+        | OrderType::MarketIfTouched => {
+            matches!(time_in_force, TimeInForce::Gtc | TimeInForce::Ioc)
+        }
+        OrderType::StopLimit | OrderType::LimitIfTouched => time_in_force == TimeInForce::Gtc,
+        _ => true, // Unsupported order types fail their own check
+    };
+
+    if !is_supported {
+        return Err(OrderDeniedReason::UnsupportedTimeInForce(time_in_force));
+    }
+
+    if is_post_only
+        && matches!(
+            order_type,
+            OrderType::Market
+                | OrderType::StopMarket
+                | OrderType::MarketIfTouched
+                | OrderType::StopLimit
+                | OrderType::LimitIfTouched
+        )
+    {
+        return Err(OrderDeniedReason::unsupported_post_only());
+    }
+
+    Ok(())
+}
+
 fn determine_tpsl_type(
     order_type: OrderType,
     order_side: OrderSide,
@@ -614,7 +673,7 @@ pub fn bar_type_to_interval(bar_type: &BarType) -> anyhow::Result<HyperliquidBar
 ///
 /// # Errors
 ///
-/// Returns an error if a `Market`, `StopMarket`, or `MarketIfTouched` order uses `Fok`.
+/// Returns an error if conversion fails. See [`order_to_hyperliquid_request_with_asset_and_cloid`].
 pub fn order_to_hyperliquid_request_with_asset(
     order: &OrderAny,
     asset: u32,
@@ -636,7 +695,9 @@ pub fn order_to_hyperliquid_request_with_asset(
 ///
 /// # Errors
 ///
-/// Returns an error if a `Market`, `StopMarket`, or `MarketIfTouched` order uses `Fok`.
+/// Returns an error if the order has a display quantity, uses an unsupported time in force or
+/// order type, requests a post-only trigger limit, or has a missing or invalid price. Invalid
+/// prices include slippage-derived limit prices outside venue constraints.
 pub fn order_to_hyperliquid_request_with_asset_and_cloid(
     order: &OrderAny,
     asset: u32,
@@ -645,15 +706,22 @@ pub fn order_to_hyperliquid_request_with_asset_and_cloid(
     slippage_bps: u32,
     cloid: Option<Cloid>,
 ) -> anyhow::Result<HyperliquidExchangePlaceOrderRequest> {
-    validate_market_order_time_in_force(order.order_type(), order.time_in_force())?;
-    order_to_hyperliquid_request_with_optional_decimals(
+    validate_order_instructions(order)?;
+    let request = order_to_hyperliquid_request_with_optional_decimals(
         order,
         asset,
         Some(price_decimals),
         should_normalize_prices,
         slippage_bps,
         cloid,
-    )
+    )?;
+
+    // A market order has a zero placeholder until the caller prices it from a quote
+    if order.order_type() != OrderType::Market {
+        validate_derived_price(order.order_type(), request.price)?;
+    }
+
+    Ok(request)
 }
 
 /// Converts a Nautilus order to Hyperliquid request when the instrument
@@ -822,6 +890,26 @@ pub(crate) fn derive_trigger_limit_price(
 ) -> Decimal {
     let derived = derive_limit_from_trigger(reference, is_buy, slippage_bps);
     clamp_price_to_precision(round_order_price(derived), price_decimals, is_buy).normalize()
+}
+
+pub(crate) fn validate_derived_price(
+    order_type: OrderType,
+    price: Decimal,
+) -> Result<(), OrderDeniedReason> {
+    let is_derived = matches!(
+        order_type,
+        OrderType::Market | OrderType::StopMarket | OrderType::MarketIfTouched
+    );
+
+    if is_derived && price <= Decimal::ZERO {
+        return Err(OrderDeniedReason::ValidationFailed {
+            detail: format!(
+                "derived limit price must be positive after slippage and rounding, was {price}"
+            ),
+        });
+    }
+
+    Ok(())
 }
 
 /// Derives a limit price from a trigger price with a configurable
@@ -1250,6 +1338,11 @@ pub fn parse_combined_account_balances_and_margins(
     }
 
     Ok((balances, margins))
+}
+
+pub(crate) fn account_state_info(abstraction: HyperliquidAccountAbstraction) -> Option<Params> {
+    (abstraction == HyperliquidAccountAbstraction::UnifiedAccount)
+        .then(|| Params::new([(BALANCES_ARE_EQUITY_INFO_KEY.to_string(), true.into())].into()))
 }
 
 // Account updates keep any currency an update omits, so a balance that reached zero must still be
@@ -2346,6 +2439,20 @@ mod tests {
         assert!(wide > tight);
     }
 
+    // The standard-precision price range is smaller
+    #[cfg(feature = "high-precision")]
+    #[rstest]
+    fn test_derived_prices_do_not_overflow_at_maximum_price_and_slippage() {
+        let max_price = "17014118346046";
+        let quote = make_quote(max_price, max_price);
+
+        let market = derive_market_order_price(&quote, true, 8, u32::MAX);
+        let trigger = derive_trigger_limit_price(quote.ask_price.as_decimal(), true, 8, u32::MAX);
+
+        assert_eq!(market, dec!(7307500000000000000));
+        assert_eq!(trigger, dec!(7307525199071052303));
+    }
+
     // Locks in the field-selection invariant; diverging from it would silently
     // disagree with the HTTP parser whenever `account_value != total_raw_usd`
     // or the nested and top-level `withdrawable` values differ.
@@ -2774,6 +2881,41 @@ mod tests {
         assert_eq!(margins.len(), 1);
         assert_eq!(margins[0].initial.as_decimal(), dec!(420.0));
         assert_eq!(margins[0].maintenance.as_decimal(), dec!(420.0));
+    }
+
+    #[rstest]
+    #[case::loss(dec!(400), dec!(380), dec!(20))]
+    #[case::hold_exceeds_total(dec!(300), dec!(300), dec!(0))]
+    fn test_parse_combined_unified_account_loss_preserves_spot_usdc(
+        #[case] total: Decimal,
+        #[case] locked: Decimal,
+        #[case] free: Decimal,
+    ) {
+        let mut perp_state: ClearinghouseState = serde_json::from_str(include_str!(
+            "../../test_data/http_clearinghouse_state_unified_open_positions.json"
+        ))
+        .unwrap();
+        perp_state.asset_positions[0].position.unrealized_pnl = dec!(-100);
+        let mut spot_state: SpotClearinghouseState = serde_json::from_str(include_str!(
+            "../../test_data/http_spot_clearinghouse_state_unified_open_positions.json"
+        ))
+        .unwrap();
+        spot_state.balances[0].total = total;
+        spot_state.balances[0].hold = dec!(380);
+
+        let (balances, margins) = parse_combined_account_balances_and_margins(
+            &perp_state,
+            &spot_state,
+            HyperliquidAccountAbstraction::UnifiedAccount,
+        )
+        .unwrap();
+
+        assert_eq!(balances[0].currency, Currency::USDC());
+        assert_eq!(balances[0].total.as_decimal(), total);
+        assert_eq!(balances[0].locked.as_decimal(), locked);
+        assert_eq!(balances[0].free.as_decimal(), free);
+        assert_eq!(margins[0].initial.as_decimal(), dec!(380));
+        assert_eq!(margins[0].maintenance.as_decimal(), dec!(380));
     }
 
     #[rstest]

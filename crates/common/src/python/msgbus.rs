@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -46,14 +46,8 @@ use crate::{
         try_get_message_bus,
         typed_handler::{Handler, ShareableMessageHandler, TypedHandler},
     },
-    python::{
-        config_error_to_pyvalue_err,
-        factory::{FactoryExtractor, FactoryRegistry},
-    },
+    python::{config_error_to_pyvalue_err, factory::FactoryRegistry},
 };
-
-/// Function type for extracting a Python object into a boxed message bus backing factory.
-pub type MessageBusFactoryExtractor = FactoryExtractor<dyn MessageBusBackingFactory>;
 
 /// Registry for Python message bus backing factory extractors.
 #[derive(Debug)]
@@ -73,14 +67,19 @@ impl MessageBusFactoryRegistry {
     // panics-doc-ok (transitive via FactoryRegistry mutex locking)
     /// Registers an extractor for a Python factory type name.
     ///
+    /// Registering the same extractor again succeeds without change. Pass the function itself, see
+    /// [`extractor_type_id`](crate::python::factory::extractor_type_id).
+    ///
     /// # Errors
     ///
     /// Returns an error if a different extractor is already registered for the type name.
-    pub fn register(
-        &self,
-        type_name: String,
-        extractor: MessageBusFactoryExtractor,
-    ) -> anyhow::Result<()> {
+    pub fn register<F>(&self, type_name: String, extractor: F) -> anyhow::Result<()>
+    where
+        F: Fn(Python<'_>, Py<PyAny>) -> PyResult<Box<dyn MessageBusBackingFactory>>
+            + Send
+            + Sync
+            + 'static,
+    {
         self.inner.register(type_name, extractor)
     }
 

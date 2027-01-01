@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -91,6 +91,7 @@ impl OrderPendingUpdate {
         reconciliation: bool,
         venue_order_id: Option<VenueOrderId>,
         quantity: Option<Quantity>,
+        causation_id: Option<UUID4>,
     ) -> Self {
         Self {
             trader_id,
@@ -103,16 +104,9 @@ impl OrderPendingUpdate {
             ts_init,
             reconciliation,
             venue_order_id,
+            causation_id,
             quantity,
-            causation_id: None,
         }
-    }
-
-    /// Returns this event with the given causation ID.
-    #[must_use]
-    pub const fn with_causation_id(mut self, causation_id: Option<UUID4>) -> Self {
-        self.causation_id = causation_id;
-        self
     }
 }
 

@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -17,13 +17,15 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Arc, atomic::Ordering},
+    sync::{Arc, Weak, atomic::Ordering},
     time::Duration,
 };
 
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use nautilus_common::live::dst::time;
-use nautilus_network::{RECONNECTED, transport::Message, websocket::WebSocketClient};
+use nautilus_network::{
+    RECONNECTED, error::SendError, transport::Message, websocket::WebSocketClient,
+};
 use tokio_util::sync::CancellationToken;
 
 use super::{
@@ -143,9 +145,9 @@ impl KalshiWsHandler {
         self.expire_pending();
 
         let closed = self.ws_client.is_closed();
-        if closed && report_disconnect {
+        if closed {
             // The disconnect command can arrive after the expiry drain sampled the queue
-            self.forward_disconnect();
+            self.forward_disconnect(report_disconnect);
         }
         closed
     }
@@ -155,7 +157,7 @@ impl KalshiWsHandler {
             pending.book_cancel.is_none() && pending.deadline <= time::Instant::now()
         }) {
             self.error("Kalshi WebSocket command acknowledgement timed out");
-            self.recover();
+            self.recover(None);
         }
     }
 
@@ -171,7 +173,9 @@ impl KalshiWsHandler {
 
         match command {
             HandlerCommand::Reconcile => self.reconcile().await,
-            HandlerCommand::Disconnected => self.forward_disconnect(),
+            HandlerCommand::Disconnected { report_disconnect } => {
+                self.forward_disconnect(report_disconnect);
+            }
             HandlerCommand::Snapshot { topic, markets } => self.snapshot(topic, markets).await,
             HandlerCommand::BookSnapshot {
                 topic,
@@ -187,13 +191,27 @@ impl KalshiWsHandler {
         }
     }
 
-    fn forward_disconnect(&self) {
+    fn forward_disconnect(&mut self, report_disconnect: bool) {
+        if self.cancellation.is_cancelled() || !self.owns_connection() {
+            return;
+        }
+
         // Stop and handler-initiated reconnect clear readiness before closing the socket
-        if !self.cancellation.is_cancelled()
-            && self.owns_connection()
-            && self.shared.ready.swap(false, Ordering::AcqRel)
-        {
+        if report_disconnect && self.shared.ready.swap(false, Ordering::AcqRel) {
             self.error("Kalshi WebSocket transport disconnected");
+        }
+
+        let state = self
+            .shared
+            .state
+            .lock()
+            .expect("client state lock is not poisoned");
+
+        if !self.ws_client.is_active() && state.disconnect_notify.upgrade().is_some() {
+            // The inactive writer cannot confirm its startup subscriptions
+            self.pending.retain(|_, pending| {
+                !matches!(pending.operation, KalshiOperation::Subscribe { .. })
+            });
         }
     }
 
@@ -315,20 +333,23 @@ impl KalshiWsHandler {
             },
         );
 
-        if !matches!(
-            time::timeout(
-                timeout,
-                self.ws_client
-                    .send_text_on_connection(wire, None, self.epoch)
-            )
-            .await,
-            Ok(Ok(()))
-        ) {
+        let result = time::timeout(
+            timeout,
+            self.ws_client
+                .send_text_on_connection(wire, None, self.epoch),
+        )
+        .await;
+
+        if !matches!(result, Ok(Ok(()))) {
             if self.owns_connection() {
                 self.error("Kalshi WebSocket command send failed");
             }
 
-            self.recover();
+            let send_error = match &result {
+                Ok(Err(e)) => Some(e),
+                _ => None,
+            };
+            self.recover(send_error);
             return false;
         }
 
@@ -362,32 +383,7 @@ impl KalshiWsHandler {
         if let Message::Text(text) = &message
             && text.as_ref() == RECONNECTED.as_bytes()
         {
-            if epoch <= self.epoch
-                || epoch
-                    != self
-                        .ws_client
-                        .connection_epoch_atomic()
-                        .load(Ordering::Acquire)
-            {
-                return;
-            }
-
-            self.epoch = epoch;
-            self.generation = self.shared.generation.fetch_add(1, Ordering::AcqRel);
-            self.active.clear();
-            self.pending.clear();
-            self.blocked.clear();
-            self.sequences.clear();
-            self.shared.ready.store(false, Ordering::Release);
-            self.shared.subscriptions.reset_after_reconnect();
-            self.shared.auth.succeed();
-            self.reconcile().await;
-
-            for pending in self.pending.values_mut() {
-                if matches!(pending.operation, KalshiOperation::Subscribe { .. }) {
-                    pending.replayed_subscribe = true;
-                }
-            }
+            self.reconnected(epoch).await;
             return;
         }
 
@@ -431,6 +427,35 @@ impl KalshiWsHandler {
         }
     }
 
+    async fn reconnected(&mut self, epoch: u64) {
+        if epoch <= self.epoch
+            || epoch
+                != self
+                    .ws_client
+                    .connection_epoch_atomic()
+                    .load(Ordering::Acquire)
+        {
+            return;
+        }
+
+        self.epoch = epoch;
+        self.generation = self.shared.generation.fetch_add(1, Ordering::AcqRel);
+        self.active.clear();
+        self.pending.clear();
+        self.blocked.clear();
+        self.sequences.clear();
+        self.shared.ready.store(false, Ordering::Release);
+        self.shared.subscriptions.reset_after_reconnect();
+        self.shared.auth.succeed();
+        self.reconcile().await;
+
+        for pending in self.pending.values_mut() {
+            if matches!(pending.operation, KalshiOperation::Subscribe { .. }) {
+                pending.replayed_subscribe = true;
+            }
+        }
+    }
+
     async fn dispatch_data(&mut self, decoded: KalshiWsMessage) {
         let snapshot_completed = match &decoded {
             KalshiWsMessage::OrderbookSnapshot(data) if data.id.is_some() => {
@@ -449,13 +474,7 @@ impl KalshiWsHandler {
             });
 
             if let Some(topic) = topic
-                && self
-                    .shared
-                    .state
-                    .lock()
-                    .expect("client state lock is not poisoned")
-                    .desired
-                    .contains_key(topic)
+                && self.shared.is_desired(topic)
             {
                 let _ = self.shared.events.send(KalshiWsEvent::Message {
                     generation: self.generation,
@@ -488,7 +507,7 @@ impl KalshiWsHandler {
 
         let Some(active) = self.active.get(&topic) else {
             if self.blocked.contains_key(&topic) {
-                self.recover();
+                self.recover(None);
             }
 
             return Err(KalshiWsError::Client(
@@ -609,10 +628,7 @@ impl KalshiWsHandler {
             return None;
         }
 
-        let market = data
-            .msg
-            .get("market_ticker")
-            .and_then(serde_json::Value::as_str)?;
+        let market = data.market_ticker()?;
 
         if !market_tickers.iter().any(|ticker| ticker == market) {
             return None;
@@ -660,17 +676,7 @@ impl KalshiWsHandler {
 
         let pending = self.pending.remove(id).expect("pending command exists");
         let args = pending.desired.expect("subscribe retains arguments");
-        if self
-            .shared
-            .state
-            .lock()
-            .expect("client state lock is not poisoned")
-            .desired
-            .get(&pending.topic)
-            == Some(&args)
-        {
-            self.shared.subscriptions.confirm_subscribe(&pending.topic);
-        }
+        self.shared.confirm_desired(&pending.topic, &args);
 
         self.active
             .insert(pending.topic, ActiveSubscription { sid: msg.sid, args });
@@ -725,7 +731,7 @@ impl KalshiWsHandler {
             return false;
         };
 
-        if sid != expected || *action == KalshiUpdateAction::GetSnapshot {
+        if sid != expected {
             return false;
         }
 
@@ -733,45 +739,33 @@ impl KalshiWsHandler {
             return false;
         };
 
-        if *action != KalshiUpdateAction::GetSnapshot {
-            let mut updated = active.args.market_tickers.clone();
-            match action {
-                KalshiUpdateAction::AddMarkets => updated.extend(market_tickers.iter().cloned()),
-                KalshiUpdateAction::DeleteMarkets => {
-                    updated.retain(|market| !market_tickers.contains(market));
-                }
-                KalshiUpdateAction::GetSnapshot => unreachable!(),
+        let mut updated = active.args.market_tickers.clone();
+        match action {
+            KalshiUpdateAction::AddMarkets => updated.extend(market_tickers.iter().cloned()),
+            KalshiUpdateAction::DeleteMarkets => {
+                updated.retain(|market| !market_tickers.contains(market));
             }
-
-            updated.sort();
-            updated.dedup();
-
-            let Some(msg) = msg else {
-                return false;
-            };
-
-            let mut confirmed = msg.market_tickers.clone();
-            confirmed.sort();
-            if confirmed != updated {
-                return false;
-            }
-
-            active.args.market_tickers = updated;
+            KalshiUpdateAction::GetSnapshot => return false,
         }
+
+        updated.sort();
+        updated.dedup();
+
+        let Some(msg) = msg else {
+            return false;
+        };
+
+        let mut confirmed = msg.market_tickers.clone();
+        confirmed.sort();
+
+        if confirmed != updated {
+            return false;
+        }
+
+        active.args.market_tickers = updated;
 
         let pending = self.pending.remove(id).expect("pending command exists");
-        if self
-            .shared
-            .state
-            .lock()
-            .expect("client state lock is not poisoned")
-            .desired
-            .get(&pending.topic)
-            == Some(&active.args)
-        {
-            self.shared.subscriptions.confirm_subscribe(&pending.topic);
-        }
-
+        self.shared.confirm_desired(&pending.topic, &active.args);
         true
     }
 
@@ -781,27 +775,11 @@ impl KalshiWsHandler {
         sid: &Option<u64>,
         msg: &super::messages::KalshiServerError,
     ) -> bool {
-        let pending = id.and_then(|id| self.pending.get(&id));
-        if id.is_some() && pending.is_none() {
+        if !self.owns_error(*id, *sid) {
             return false;
         }
 
-        let expected_sid = pending.and_then(|pending| match pending.operation {
-            KalshiOperation::Subscribe { .. } => None,
-            KalshiOperation::Unsubscribe { sids } => Some(sids[0]),
-            KalshiOperation::UpdateSubscription { sid, .. } => Some(sid),
-        });
-
-        if let Some(sid) = sid {
-            if id.is_some() {
-                if expected_sid != Some(*sid) {
-                    return false;
-                }
-            } else if !self.active.values().any(|active| active.sid == *sid) {
-                return false;
-            }
-        }
-
+        let pending = id.and_then(|id| self.pending.get(&id));
         let code = KalshiWsErrorCode::from_repr(msg.code);
         let terminal = matches!(
             code,
@@ -818,20 +796,7 @@ impl KalshiWsHandler {
             return true;
         }
 
-        let retry_replay = matches!(
-            code,
-            Some(KalshiWsErrorCode::CommandTimeout | KalshiWsErrorCode::TooManyRequests)
-        ) && pending.is_some_and(|pending| {
-            pending.replayed_subscribe
-                && self
-                    .shared
-                    .state
-                    .lock()
-                    .expect("client state lock is not poisoned")
-                    .desired
-                    .contains_key(&pending.topic)
-        });
-
+        let retry_replay = pending.is_some_and(|pending| self.retries_replay(pending, code));
         if retry_replay
             && (!self.owns_connection()
                 || self.cancellation.is_cancelled()
@@ -862,7 +827,7 @@ impl KalshiWsHandler {
         }
 
         if terminal {
-            self.recover();
+            self.recover(None);
             return true;
         }
 
@@ -874,20 +839,45 @@ impl KalshiWsHandler {
         self.shared.subscriptions.mark_failure(&pending.topic);
 
         if retry_replay {
-            self.recover();
+            self.recover(None);
         } else {
             self.blocked.insert(pending.topic, pending.desired);
         }
         true
     }
 
-    fn recover(&mut self) {
+    fn owns_error(&self, id: Option<u64>, sid: Option<u64>) -> bool {
+        let Some(id) = id else {
+            return sid.is_none_or(|sid| self.active.values().any(|active| active.sid == sid));
+        };
+
+        self.pending
+            .get(&id)
+            .is_some_and(|pending| sid.is_none() || pending.operation.sid() == sid)
+    }
+
+    fn retries_replay(&self, pending: &PendingCommand, code: Option<KalshiWsErrorCode>) -> bool {
+        pending.replayed_subscribe
+            && matches!(
+                code,
+                Some(KalshiWsErrorCode::CommandTimeout | KalshiWsErrorCode::TooManyRequests)
+            )
+            && self.shared.is_desired(&pending.topic)
+    }
+
+    fn recover(&mut self, send_error: Option<&SendError>) {
         self.shared.ready.store(false, Ordering::Release);
         self.shared.auth.invalidate();
         self.pending.clear();
 
+        let state = self
+            .shared
+            .state
+            .lock()
+            .expect("client state lock is not poisoned");
+
         if self.owns_connection() {
-            let _ = self.ws_client.request_reconnect();
+            state.request_reconnect(&self.ws_client, send_error);
         }
     }
 
@@ -900,7 +890,7 @@ impl KalshiWsHandler {
     }
 
     fn publish_ready(&self) {
-        let state = self
+        let mut state = self
             .shared
             .state
             .lock()
@@ -918,6 +908,7 @@ impl KalshiWsHandler {
             });
 
         if ready && !self.shared.ready.swap(true, Ordering::AcqRel) {
+            state.disconnect_notify = Weak::new();
             let _ = self.shared.events.send(KalshiWsEvent::Ready {
                 generation: self.generation,
             });
@@ -938,7 +929,9 @@ impl KalshiWsHandler {
 
 pub(super) enum HandlerCommand {
     Reconcile,
-    Disconnected,
+    Disconnected {
+        report_disconnect: bool,
+    },
     Snapshot {
         topic: String,
         markets: Vec<String>,
@@ -1060,7 +1053,11 @@ mod expiry_tests {
                     .epoch_handler(Arc::new(|_, _| {}))
                     .state_sink(SocketStateSink::new(move |state| {
                         if state == SocketState::Disconnected {
-                            sender.send(HandlerCommand::Disconnected).unwrap();
+                            sender
+                                .send(HandlerCommand::Disconnected {
+                                    report_disconnect: true,
+                                })
+                                .unwrap();
                         }
                     }))
                     .connect()
@@ -1079,7 +1076,7 @@ mod expiry_tests {
             let before_close = handler.receiver.len();
             assert!(ws_client.request_reconnect());
             while !ws_client.is_closed() {
-                task::yield_now().await;
+                time::sleep(Duration::from_millis(1)).await;
             }
             assert_eq!(handler.receiver.len(), 1);
 

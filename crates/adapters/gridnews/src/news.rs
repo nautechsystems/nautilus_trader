@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -22,18 +22,27 @@ use nautilus_core::{UnixNanos, datetime::try_datetime_to_unix_nanos};
 #[cfg(feature = "python")]
 use nautilus_model::data::custom::clone_pyclass_to_pyobject;
 use nautilus_model::data::{CustomData, CustomDataTrait, HasTsInit};
+use nautilus_serialization::arrow_custom_data;
 #[cfg(feature = "python")]
 use pyo3::prelude::*;
 use serde::{Deserialize, Deserializer, Serialize, de};
 use serde_json::Value;
+use strum::{Display, EnumString};
 
 const BASIS_PUBLISHER: &str = "publisher";
 
 /// A news item, such as an article or press release, carried as Nautilus custom data.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[arrow_custom_data]
 #[cfg_attr(
     feature = "python",
-    pyo3::pyclass(module = "nautilus_trader.adapters.gridnews", frozen, from_py_object)
+    pyo3::pyclass(
+        module = "nautilus_trader.adapters.gridnews",
+        frozen,
+        eq,
+        hash,
+        from_py_object
+    )
 )]
 #[cfg_attr(
     feature = "python",
@@ -43,6 +52,7 @@ pub struct GridNewsEvent {
     /// The provider's item identifier.
     pub id: String,
     /// Whether the item is an article, a press release, or another provider kind.
+    #[custom_data_field(native_enum)]
     pub kind: GridNewsKind,
     /// The item headline.
     pub title: String,
@@ -51,8 +61,10 @@ pub struct GridNewsEvent {
     /// The original item's URL, when supplied.
     pub source_url: Option<String>,
     /// The provider's original source metadata, when supplied.
+    #[custom_data_field(serde)]
     pub source: Option<GridNewsSource>,
     /// Provider symbol tags, in the order supplied.
+    #[custom_data_field(serde)]
     pub symbols: Vec<String>,
     /// The provider's ordering time, which can be an estimate.
     pub published_at: Option<UnixNanos>,
@@ -66,6 +78,9 @@ pub struct GridNewsEvent {
     pub ts_event: UnixNanos,
     /// Local observation time for the live item or historical response.
     pub ts_init: UnixNanos,
+    /// Whether the provider marks the item as withheld from its stream.
+    #[serde(default)]
+    pub withheld: bool,
 }
 
 impl GridNewsEvent {
@@ -143,8 +158,11 @@ impl From<GridNewsEvent> for CustomData {
 }
 
 /// The kind of news item supplied by the provider.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Display, EnumString, Serialize, Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
 pub enum GridNewsKind {
     /// A news article.
     #[default]
@@ -169,10 +187,16 @@ impl GridNewsKind {
 }
 
 /// The original source reported by the provider.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(
     feature = "python",
-    pyo3::pyclass(module = "nautilus_trader.adapters.gridnews", frozen, from_py_object)
+    pyo3::pyclass(
+        module = "nautilus_trader.adapters.gridnews",
+        frozen,
+        eq,
+        hash,
+        from_py_object
+    )
 )]
 #[cfg_attr(
     feature = "python",
@@ -216,12 +240,9 @@ impl GridNewsItem {
     ///
     /// Returns an error if the provider's item ID or title is blank.
     pub fn into_event(self, observed_at: UnixNanos) -> anyhow::Result<GridNewsEvent> {
-        anyhow::ensure!(!self.id.trim().is_empty(), "GridNews item ID is blank");
-        anyhow::ensure!(
-            !self.title.trim().is_empty(),
-            "GridNews item title is blank"
-        );
+        check_required_text(&self.id, &self.title)?;
 
+        let withheld = self.is_withheld();
         let timestamp = self.timestamp.unwrap_or_default();
         let publisher_time = timestamp
             .published_at
@@ -246,8 +267,15 @@ impl GridNewsItem {
             cataloged_at: timestamp.cataloged_at,
             ts_event,
             ts_init: observed_at,
+            withheld,
         })
     }
+}
+
+pub(crate) fn check_required_text(id: &str, title: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(!id.trim().is_empty(), "GridNews item ID is blank");
+    anyhow::ensure!(!title.trim().is_empty(), "GridNews item title is blank");
+    Ok(())
 }
 
 #[derive(Debug, Deserialize)]
@@ -278,7 +306,8 @@ fn deserialize_timestamp<'de, D: Deserializer<'de>>(
 
 #[cfg(test)]
 mod tests {
-    use nautilus_model::data::ensure_custom_data_json_registered;
+    use nautilus_model::data::{Data, ensure_custom_data_json_registered};
+    use nautilus_serialization::arrow::{DecodeDataFromRecordBatch, EncodeToRecordBatch};
     use rstest::rstest;
 
     use super::*;
@@ -305,6 +334,7 @@ mod tests {
             cataloged_at: Some(UnixNanos::new(1_795_096_805_456_000_000)),
             ts_event: UnixNanos::new(1_795_096_800_123_000_000),
             ts_init: OBSERVED_AT,
+            withheld: false,
         }
     )]
     #[case::press_release(
@@ -326,6 +356,7 @@ mod tests {
             cataloged_at: Some(UnixNanos::new(1_795_100_966_800_000_000)),
             ts_event: UnixNanos::new(1_795_100_965_600_000_000),
             ts_init: OBSERVED_AT,
+            withheld: false,
         }
     )]
     #[case::missing_metadata(
@@ -344,6 +375,7 @@ mod tests {
             cataloged_at: None,
             ts_event: OBSERVED_AT,
             ts_init: OBSERVED_AT,
+            withheld: false,
         }
     )]
     fn test_news_conversion(#[case] json: &str, #[case] expected: GridNewsEvent) {
@@ -411,11 +443,36 @@ mod tests {
     }
 
     #[rstest]
+    fn test_marks_item_withheld_from_stream() {
+        let mut json: Value =
+            serde_json::from_str(include_str!("../test_data/article.json")).unwrap();
+        json["stream"] =
+            serde_json::json!({"broadcast": false, "reason": "below_quality_threshold"});
+        let item: GridNewsItem = serde_json::from_value(json).unwrap();
+        let event = item.into_event(OBSERVED_AT).unwrap();
+
+        assert!(event.withheld);
+    }
+
+    #[rstest]
+    fn test_decodes_event_json_without_withheld() {
+        let item: GridNewsItem =
+            serde_json::from_str(include_str!("../test_data/article.json")).unwrap();
+        let event = item.into_event(OBSERVED_AT).unwrap();
+        let mut json = serde_json::to_value(&event).unwrap();
+        json.as_object_mut().unwrap().remove("withheld").unwrap();
+        let decoded: GridNewsEvent = serde_json::from_value(json).unwrap();
+
+        assert_eq!(decoded, event);
+    }
+
+    #[rstest]
     fn test_custom_data_json_roundtrip() {
         ensure_custom_data_json_registered::<GridNewsEvent>().unwrap();
         let item: GridNewsItem =
             serde_json::from_str(include_str!("../test_data/article.json")).unwrap();
-        let event = item.into_event(OBSERVED_AT).unwrap();
+        let mut event = item.into_event(OBSERVED_AT).unwrap();
+        event.withheld = true;
         let original = CustomData::from(event);
         let json = serde_json::to_vec(&original).unwrap();
         let decoded = CustomData::from_json_bytes(&json).unwrap();
@@ -423,6 +480,19 @@ mod tests {
 
         assert_eq!(decoded, original);
         assert_eq!(cloned, original);
+    }
+
+    #[rstest]
+    #[case::press_release(include_str!("../test_data/press_release.json"))]
+    #[case::missing_metadata(include_str!("../test_data/article_minimal.json"))]
+    fn test_arrow_roundtrip(#[case] json: &str) {
+        let item: GridNewsItem = serde_json::from_str(json).unwrap();
+        let event = item.into_event(OBSERVED_AT).unwrap();
+        let metadata = event.metadata();
+        let batch = GridNewsEvent::encode_batch(&metadata, std::slice::from_ref(&event)).unwrap();
+        let decoded = GridNewsEvent::decode_data_batch(&metadata, batch).unwrap();
+
+        assert_eq!(decoded, vec![Data::Custom(CustomData::from(event))]);
     }
 
     #[rstest]
@@ -448,6 +518,8 @@ mod tests {
     #[case::other(GridNewsKind::Other, "other")]
     fn test_kind_name_matches_serialization(#[case] kind: GridNewsKind, #[case] expected: &str) {
         assert_eq!(kind.as_str(), expected);
+        assert_eq!(kind.to_string(), expected);
+        assert_eq!(expected.parse::<GridNewsKind>().unwrap(), kind);
         assert_eq!(
             serde_json::to_value(kind).unwrap(),
             Value::String(expected.to_owned())

@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -116,7 +116,7 @@ pub const ARROW_TIMESTAMP_NANOSECOND: &str = "Timestamp(Nanosecond, Some(\"UTC\"
 ///
 /// Not recommended for storing large amounts of data, as the largest variant is significantly
 /// larger (~10x) than the smallest.
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Data {
     Custom(CustomData),
     Instrument(Box<InstrumentAny>),
@@ -199,10 +199,13 @@ impl FromStr for NautilusDataType {
     type Err = anyhow::Error;
 
     fn from_str(s: &str) -> anyhow::Result<Self> {
+        if let Some(type_name) = s.strip_prefix("Custom:") {
+            return Ok(Self::Custom {
+                type_name: type_name.to_string(),
+            });
+        }
+
         match s {
-            custom if custom.starts_with("Custom:") => Ok(Self::Custom {
-                type_name: custom.trim_start_matches("Custom:").to_string(),
-            }),
             "Instrument" | "instruments" | "instrument" => Ok(Self::Instrument),
             "QuoteTick" | "quotes" | "quote" | "quote_tick" => Ok(Self::QuoteTick),
             "TradeTick" | "trades" | "trade" | "trade_tick" => Ok(Self::TradeTick),
@@ -311,13 +314,7 @@ impl DataRef<'_> {
                 .data_type
                 .identifier()
                 .and_then(|s| InstrumentId::from_str(s).ok())
-                .or_else(|| {
-                    custom
-                        .data_type
-                        .metadata()
-                        .and_then(|m| m.get_str("instrument_id"))
-                        .and_then(|s| InstrumentId::from_str(s).ok())
-                })
+                .or_else(|| custom.data_type.instrument_id().ok().flatten())
                 .unwrap_or_else(|| InstrumentId::from("NULL.NULL")),
             Self::Instrument(instrument) => instrument.id(),
             Self::BookDelta(delta) => delta.instrument_id,
@@ -547,44 +544,27 @@ macro_rules! data_batch_from_data_vec {
         $(($variant:ident, $type:ident, $data:ident, $batch:ident, $prefix:literal)),+ $(,)?
     ) => {
         match $data_type {
-            NautilusDataType::Custom { .. } => {
-                let expected_len = $input.len();
-                let custom = $input
-                    .into_iter()
-                    .filter_map(|item| match item {
-                        Data::Custom(custom) => Some(custom),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>();
-                anyhow::ensure!(
-                    custom.len() == expected_len,
-                    "catalog query for {} returned rows with another data type",
-                    $data_type,
-                );
-                Ok(Self::Custom(custom.into()))
-            }
+            NautilusDataType::Custom { .. } => Ok(Self::Custom(
+                collect_batch_rows($data_type, $input, |item| match item {
+                    Data::Custom(custom) => Some(custom),
+                    _ => None,
+                })?
+                .into(),
+            )),
             $(
                 NautilusDataType::$variant => Ok(Self::$batch(
-                    to_variant_for_batch::<$type>($data_type, $input)?.into(),
+                    collect_batch_rows($data_type, $input, |item| $type::try_from(item).ok())?
+                        .into(),
                 )),
             )+
             #[cfg(feature = "defi")]
-            NautilusDataType::Defi => {
-                let expected_len = $input.len();
-                let defi = $input
-                    .into_iter()
-                    .filter_map(|item| match item {
-                        Data::Defi(defi) => Some(*defi),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>();
-                anyhow::ensure!(
-                    defi.len() == expected_len,
-                    "catalog query for {} returned rows with another data type",
-                    $data_type,
-                );
-                Ok(Self::Defi(defi.into()))
-            }
+            NautilusDataType::Defi => Ok(Self::Defi(
+                collect_batch_rows($data_type, $input, |item| match item {
+                    Data::Defi(defi) => Some(*defi),
+                    _ => None,
+                })?
+                .into(),
+            )),
         }
     };
 }
@@ -606,7 +586,8 @@ impl DataBatch {
             && matches!(data.first(), Some(Data::BookDeltas(_)))
         {
             return Ok(Self::BookDeltas(
-                to_variant_for_batch::<OrderBookDeltas>(data_type, data)?.into(),
+                collect_batch_rows(data_type, data, |item| OrderBookDeltas::try_from(item).ok())?
+                    .into(),
             ));
         }
 
@@ -1036,53 +1017,6 @@ impl<'de> Deserialize<'de> for Data {
     }
 }
 
-impl Clone for Data {
-    fn clone(&self) -> Self {
-        match self {
-            Self::Custom(x) => Self::Custom(x.clone()),
-            Self::Instrument(x) => Self::Instrument(x.clone()),
-            Self::BookDelta(x) => Self::BookDelta(*x),
-            Self::BookDeltas(x) => Self::BookDeltas(x.clone()),
-            Self::BookDepth(x) => Self::BookDepth(x.clone()),
-            Self::Quote(x) => Self::Quote(*x),
-            Self::Trade(x) => Self::Trade(*x),
-            Self::Bar(x) => Self::Bar(*x),
-            Self::MarkPrice(x) => Self::MarkPrice(*x),
-            Self::IndexPrice(x) => Self::IndexPrice(*x),
-            Self::FundingRate(x) => Self::FundingRate(*x),
-            Self::OptionGreeks(x) => Self::OptionGreeks(*x),
-            Self::InstrumentStatus(x) => Self::InstrumentStatus(*x),
-            Self::InstrumentClose(x) => Self::InstrumentClose(*x),
-            #[cfg(feature = "defi")]
-            Self::Defi(x) => Self::Defi(x.clone()),
-        }
-    }
-}
-
-impl PartialEq for Data {
-    fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Custom(a), Self::Custom(b)) => a == b,
-            (Self::Instrument(a), Self::Instrument(b)) => a == b,
-            (Self::BookDelta(a), Self::BookDelta(b)) => a == b,
-            (Self::BookDeltas(a), Self::BookDeltas(b)) => a == b,
-            (Self::BookDepth(a), Self::BookDepth(b)) => a == b,
-            (Self::Quote(a), Self::Quote(b)) => a == b,
-            (Self::Trade(a), Self::Trade(b)) => a == b,
-            (Self::Bar(a), Self::Bar(b)) => a == b,
-            (Self::MarkPrice(a), Self::MarkPrice(b)) => a == b,
-            (Self::IndexPrice(a), Self::IndexPrice(b)) => a == b,
-            (Self::FundingRate(a), Self::FundingRate(b)) => a == b,
-            (Self::OptionGreeks(a), Self::OptionGreeks(b)) => a == b,
-            (Self::InstrumentStatus(a), Self::InstrumentStatus(b)) => a == b,
-            (Self::InstrumentClose(a), Self::InstrumentClose(b)) => a == b,
-            #[cfg(feature = "defi")]
-            (Self::Defi(a), Self::Defi(b)) => a == b,
-            _ => false,
-        }
-    }
-}
-
 impl Serialize for Data {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
     where
@@ -1191,17 +1125,18 @@ pub fn to_variant<T: TryFrom<Data>>(data: Vec<Data>) -> Vec<T> {
         .collect()
 }
 
-fn to_variant_for_batch<T: TryFrom<Data>>(
+fn collect_batch_rows<T>(
     data_type: &NautilusDataType,
     data: Vec<Data>,
+    extract: impl FnMut(Data) -> Option<T>,
 ) -> anyhow::Result<Vec<T>> {
     let expected_len = data.len();
-    let converted = to_variant(data);
+    let rows = data.into_iter().filter_map(extract).collect::<Vec<_>>();
     anyhow::ensure!(
-        converted.len() == expected_len,
+        rows.len() == expected_len,
         "catalog query for {data_type} returned rows with another data type",
     );
-    Ok(converted)
+    Ok(rows)
 }
 
 impl Data {
@@ -1270,14 +1205,14 @@ impl From<DefiData> for Data {
 /// Invokes a macro with every built-in typed data family.
 ///
 /// Each tuple contains the canonical family name, concrete type, `Data` variant,
-/// `DataBatch` variant, and catalog path prefix. The first four fields use the same name whenever
-/// the family has one concrete representation. Custom and DeFi data have no single built-in
-/// concrete type; `Deltas` and `Data` are aggregate compatibility batches. Consumers handle
-/// those variants explicitly.
+/// `DataBatch` variant, and catalog path prefix. Custom and DeFi data have no single built-in
+/// concrete type, and `BookDeltas` is an aggregate batch of the `OrderBookDelta` family.
+/// Consumers handle those variants explicitly.
 #[macro_export]
 macro_rules! for_each_data_type {
-    ($macro:ident) => {
+    (@rows $macro:ident, $($prefix:tt)*) => {
         $macro! {
+            $($prefix)*
             (Instrument, InstrumentAny, Instrument, Instrument, "instruments"),
             (QuoteTick, QuoteTick, Quote, Quote, "quotes"),
             (TradeTick, TradeTick, Trade, Trade, "trades"),
@@ -1292,22 +1227,11 @@ macro_rules! for_each_data_type {
             (InstrumentClose, InstrumentClose, InstrumentClose, InstrumentClose, "instrument_closes"),
         }
     };
+    ($macro:ident) => {
+        $crate::for_each_data_type! { @rows $macro, }
+    };
     ($macro:ident, $($args:tt)*) => {
-        $macro! {
-            ($($args)*);
-            (Instrument, InstrumentAny, Instrument, Instrument, "instruments"),
-            (QuoteTick, QuoteTick, Quote, Quote, "quotes"),
-            (TradeTick, TradeTick, Trade, Trade, "trades"),
-            (Bar, Bar, Bar, Bar, "bars"),
-            (OrderBookDelta, OrderBookDelta, BookDelta, BookDelta, "order_book_deltas"),
-            (OrderBookDepth, OrderBookDepth, BookDepth, BookDepth, "order_book_depths"),
-            (MarkPriceUpdate, MarkPriceUpdate, MarkPrice, MarkPrice, "mark_prices"),
-            (IndexPriceUpdate, IndexPriceUpdate, IndexPrice, IndexPrice, "index_prices"),
-            (FundingRateUpdate, FundingRateUpdate, FundingRate, FundingRate, "funding_rates"),
-            (InstrumentStatus, InstrumentStatus, InstrumentStatus, InstrumentStatus, "instrument_status"),
-            (OptionGreeks, OptionGreeks, OptionGreeks, OptionGreeks, "option_greeks"),
-            (InstrumentClose, InstrumentClose, InstrumentClose, InstrumentClose, "instrument_closes"),
-        }
+        $crate::for_each_data_type! { @rows $macro, ($($args)*); }
     };
 }
 
@@ -1367,6 +1291,12 @@ mod tests {
             type_name: "Example".to_string()
         },
         "Custom:Example"
+    )]
+    #[case(
+        NautilusDataType::Custom {
+            type_name: "Custom:Foo".to_string()
+        },
+        "Custom:Custom:Foo"
     )]
     fn nautilus_data_type_display_from_str_roundtrips(
         #[case] nautilus_data_type: NautilusDataType,
@@ -1475,6 +1405,29 @@ mod tests {
         assert!(
             matches!(&batches[0], DataBatch::BookDeltas(rows) if rows.len() == 1 && rows[0].deltas == vec![delta])
         );
+    }
+
+    #[rstest]
+    #[case::generic_family(
+        NautilusDataType::QuoteTick,
+        Data::Quote(QuoteTick::default()),
+        "catalog query for QuoteTick returned rows with another data type"
+    )]
+    #[case::custom(
+        NautilusDataType::Custom { type_name: "GreeksData".to_string() },
+        Data::Custom(CustomData::from_arc(Arc::new(GreeksData::default()))),
+        "catalog query for Custom:GreeksData returned rows with another data type"
+    )]
+    fn test_from_data_vec_for_type_rejects_mismatched_row(
+        #[case] data_type: NautilusDataType,
+        #[case] matching: Data,
+        #[case] expected: &str,
+    ) {
+        let data = vec![matching, Data::Trade(TradeTick::default())];
+
+        let error = DataBatch::from_data_vec_for_type(&data_type, data).unwrap_err();
+
+        assert_eq!(error.to_string(), expected);
     }
 
     #[rstest]

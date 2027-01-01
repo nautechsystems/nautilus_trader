@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -4536,6 +4536,7 @@ bus.subscribe('dispatch.*', raw, priority=100)
             "SIM-002".into(),
             UUID4::from(format!("00000000-0000-4000-8000-{id:012}").as_str()),
             u64::from(id).into(),
+            None,
             None,
             None,
         ))

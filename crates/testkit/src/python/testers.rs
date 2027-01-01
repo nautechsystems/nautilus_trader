@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -102,7 +102,6 @@ impl DataTesterConfig {
         book_levels_to_print = None,
         manage_book = None,
         log_data = None,
-        stats_interval_secs = None,
         log_events = None,
         log_commands = None,
         request_start = None,
@@ -141,7 +140,6 @@ impl DataTesterConfig {
         book_levels_to_print: Option<usize>,
         manage_book: Option<bool>,
         log_data: Option<bool>,
-        stats_interval_secs: Option<u64>,
         log_events: Option<bool>,
         log_commands: Option<bool>,
         request_start: Option<Timestamp>,
@@ -194,7 +192,6 @@ impl DataTesterConfig {
             book_levels_to_print: book_levels_to_print.unwrap_or(defaults.book_levels_to_print),
             manage_book: manage_book.unwrap_or(defaults.manage_book),
             log_data: log_data.unwrap_or(defaults.log_data),
-            stats_interval_secs: stats_interval_secs.unwrap_or(defaults.stats_interval_secs),
             request_start,
             request_end,
             request_limit,
@@ -384,12 +381,6 @@ impl DataTesterConfig {
     }
 
     #[getter]
-    #[pyo3(name = "stats_interval_secs")]
-    const fn py_stats_interval_secs(&self) -> u64 {
-        self.stats_interval_secs
-    }
-
-    #[getter]
     #[pyo3(name = "request_start")]
     const fn py_request_start(&self) -> Option<Timestamp> {
         self.request_start
@@ -507,6 +498,7 @@ impl ExecTesterConfig {
         log_commands = None,
         bracket_contingency_type = None,
         bracket_tp_order_type = None,
+        bracket_exit_reduce_only = None,
     ))]
     fn py_new(
         py: Python<'_>,
@@ -575,6 +567,7 @@ impl ExecTesterConfig {
         log_commands: Option<bool>,
         bracket_contingency_type: Option<ContingencyType>,
         bracket_tp_order_type: Option<OrderType>,
+        bracket_exit_reduce_only: Option<bool>,
     ) -> PyResult<Self> {
         let defaults = Self::default();
         let order_params = match order_params {
@@ -669,6 +662,8 @@ impl ExecTesterConfig {
             bracket_contingency_type: bracket_contingency_type
                 .unwrap_or(defaults.bracket_contingency_type),
             bracket_tp_order_type: bracket_tp_order_type.unwrap_or(defaults.bracket_tp_order_type),
+            bracket_exit_reduce_only: bracket_exit_reduce_only
+                .unwrap_or(defaults.bracket_exit_reduce_only),
         };
         config.validate().map_err(config_error_to_pyvalue_err)?;
         Ok(config)
@@ -909,6 +904,12 @@ impl ExecTesterConfig {
     #[pyo3(name = "bracket_tp_order_type")]
     const fn py_bracket_tp_order_type(&self) -> OrderType {
         self.bracket_tp_order_type
+    }
+
+    #[getter]
+    #[pyo3(name = "bracket_exit_reduce_only")]
+    const fn py_bracket_exit_reduce_only(&self) -> bool {
+        self.bracket_exit_reduce_only
     }
 
     #[getter]

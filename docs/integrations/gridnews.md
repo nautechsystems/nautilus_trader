@@ -231,8 +231,6 @@ After a connection ends or fails to open, the client waits before it reconnects:
   remaining quota. A wait longer than the remaining budget fails the page.
 - **Stream messages**: Up to 4 MiB per WebSocket message.
 - **Recent item IDs**: The client deduplicates within the last 16,384 item IDs.
-- **Persistence**: `GridNewsEvent` has no Arrow encoding. Writing it to a Parquet data catalog or a
-  feather stream fails with an error that names the type.
 
 ## Troubleshoot
 
@@ -267,6 +265,10 @@ The decoder treats an item with no kind marker as an article. Press releases car
 An item can include a description or full release text, an original URL, and the source ID and name.
 Symbol tags retain the provider's strings and default to an empty list when absent.
 
+GridNews withholds some items from its stream, such as those below its quality threshold. Historical
+search returns them with `withheld` set to `true`. Filter them out to match what the stream sends.
+[Query API reference](https://www.gridnews.io/docs/query-api/endpoint?ref=nautilus)
+
 ## Timestamps and replay
 
 All event clocks use Unix nanoseconds.
@@ -289,6 +291,64 @@ point-in-time backtests, choose the time to use in `ts_init` before adding the i
 - **Captured live data**: Retain the recorded observation time of the captured version.
 - **Historical search**: Model availability at `cataloged_at` or later. Exclude items without a
   catalog time or evidence that the fields your strategy uses were available at the modeled time.
+
+### Backtest replay and persistence
+
+To download news, backtest on it, and run the same actor live, follow
+[Detect NVDA News Bursts (GridNews)](../tutorials/nvda_news_burst_gridnews.md).
+
+`BacktestEngine` delivers each event at its `ts_init`. In Python, `GridNewsEvent` is immutable, so
+construct a copy to change that time. This function sets `ts_init` to the catalog time. It drops
+items without one and items withheld from the stream. Pass it only items whose fields your strategy
+could have used at that time:
+
+```python
+from nautilus_trader.adapters.gridnews import GridNewsEvent
+from nautilus_trader.model import CustomData
+from nautilus_trader.model import DataType
+
+
+def model_availability(items: list[CustomData]) -> list[CustomData]:
+    data_type = DataType(GridNewsEvent.__name__)
+    events = [
+        item.data for item in items if item.data.cataloged_at is not None and not item.data.withheld
+    ]
+    events.sort(key=lambda event: event.cataloged_at)
+    return [
+        CustomData(
+            data_type,
+            GridNewsEvent(
+                id=event.id,
+                kind=event.kind,
+                title=event.title,
+                symbols=event.symbols,
+                ts_event=event.ts_event,
+                ts_init=event.cataloged_at,
+                description=event.description,
+                source_url=event.source_url,
+                source=event.source,
+                published_at=event.published_at,
+                published_at_basis=event.published_at_basis,
+                detected_at=event.detected_at,
+                cataloged_at=event.cataloged_at,
+            ),
+        )
+        for event in events
+    ]
+```
+
+- **Constructors**: `GridNewsEvent` raises `ValueError` for a blank `id` or `title`, or a `kind`
+  outside the values in [News event fields](#news-event-fields). To set source metadata, pass
+  `source=GridNewsSource(id=..., name=...)`.
+- **Direct replay**: Pass the result to `BacktestEngine.add_data`, which rejects an empty list.
+- **Catalog replay**: Save the result with `ParquetDataCatalog.write_custom_data`, then load it with
+  `query_custom_data(NautilusDataType.Custom(GridNewsEvent.__name__))`. The query returns every
+  stored `GridNewsEvent` unless you set `start` and `end`.
+- **Subscription**: In the actor, call `subscribe_data(DataType(GridNewsEvent.__name__))` without a
+  client ID or parameters. The actor receives news for all symbols, so filter on `event.symbols`.
+- **Registration**: Importing `nautilus_trader` registers `GridNewsEvent` for the Parquet data catalog
+  and Feather streams. In Rust, call
+  `nautilus_serialization::ensure_custom_data_registered::<GridNewsEvent>()` before writing or reading.
 
 ## Run the data tester
 
@@ -320,7 +380,7 @@ uv run --project python --no-sync python examples/live/gridnews/data_tester.py
 
 ## Capability matrix
 
-The deterministic tests use local HTTP and WebSocket peers. The production check used a scoped
+The deterministic network tests use local HTTP and WebSocket peers. The production check used a scoped
 Enterprise key on the default endpoints with the `NVDA` filter.
 
 | Capability                  | Native and deterministic evidence                                                                                                 | Production evidence                                                              |
@@ -331,6 +391,7 @@ Enterprise key on the default endpoints with the `NVDA` filter.
 | Cursor replay               | Replay order, duplicate suppression, incomplete and stalled replay, rate limits, and expired cursors.                             | One missed article recovered within log retention.                               |
 | Catalog backfill            | Late discovery, drop before the first item, withheld and invalid rows, incomplete coverage, and failed-backfill cursor retention. | After `replay_gap`, 60 rows delivered once each and 5 withheld rows skipped.     |
 | Python live node            | Built extension, typed callbacks, request failures, and wire unsubscribe.                                                         | Ten typed items from history, matching live news, and acknowledged filter clear. |
+| Python backtest replay      | Constructed events, value equality, rejected fields, catalog round trip, and delivery at `ts_init`.                               | Twenty `NVDA` items replayed through a catalog at their catalog times.           |
 
 The local peers check
 [custom subscription parameters](../developer_guide/spec_data_testing.md#tc-d71-custom-subscribe-params)

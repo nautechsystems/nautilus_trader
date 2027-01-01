@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -900,6 +900,11 @@ fn test_rust_consolidate_overlapping_files_spans_min_start_to_max_end() {
         .write_to_parquet(&[create_bar(2), create_bar(3)], None, None, Some(true))
         .unwrap();
     let bar_type = create_bar(1).bar_type.to_string();
+
+    let last_ts = catalog
+        .query_last_timestamp(&NautilusDataType::Bar.into(), Some(&bar_type))
+        .unwrap();
+    assert_eq!(last_ts, Some(10));
 
     catalog
         .consolidate_data(

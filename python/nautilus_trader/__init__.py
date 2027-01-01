@@ -1,5 +1,5 @@
 # -------------------------------------------------------------------------------------------------
-#  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+#  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 #  https://nautechsystems.io
 #
 #  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -21,9 +21,12 @@ for strategy logic, configuration, and orchestration.
 
 """
 
+import importlib as _importlib
 import importlib.metadata as _metadata
+from types import ModuleType as _ModuleType
 
 from nautilus_trader._libnautilus import *  # noqa: F403 (undefined-local-with-import-star)
+from nautilus_trader._libnautilus import _lazy_adapter_modules
 
 
 # Derive the version from installed distribution metadata so it always matches the built
@@ -34,3 +37,13 @@ try:
     __version__ = _metadata.version("nautilus-trader")
 except _metadata.PackageNotFoundError:  # pragma: no cover
     __version__ = "unknown"
+
+
+def __getattr__(name: str) -> _ModuleType:
+    if name in _lazy_adapter_modules:
+        module = _importlib.import_module(f"nautilus_trader._libnautilus.{name}")
+        globals()[name] = module
+        return module
+
+    msg = f"module {__name__!r} has no attribute {name!r}"
+    raise AttributeError(msg)

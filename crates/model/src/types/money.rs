@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -87,7 +87,7 @@ use crate::{
         Currency, Quantity,
         fixed::{
             FIXED_PRECISION, FIXED_SCALAR, canonical_raw, check_fixed_precision,
-            check_fixed_raw_i128, check_fixed_raw_u128, compare_raw_signed, format_scaled_i128,
+            check_fixed_raw_i128, compare_raw_signed, format_scaled_i128,
             mantissa_exponent_to_fixed_i128, mantissa_exponent_to_raw_checked,
             parse_decimal_mantissa, raw_scales_match, remove_underscores, scaled_raw_to_decimal,
         },
@@ -474,11 +474,6 @@ impl Money {
     pub fn from_quantity(quantity: Quantity, currency: Currency) -> CorrectnessResult<Self> {
         check_predicate_false(quantity.is_undefined(), "quantity was undefined")?;
         Quantity::from_raw_checked(quantity.raw, quantity.precision)?;
-        check_fixed_raw_u128(u128::from(quantity.raw), quantity.precision).map_err(|e| {
-            CorrectnessError::PredicateViolation {
-                message: e.to_string(),
-            }
-        })?;
 
         let raw = i128::try_from(u128::from(quantity.raw)).map_err(|_| {
             CorrectnessError::PredicateViolation {

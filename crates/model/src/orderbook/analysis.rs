@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -175,11 +175,7 @@ pub fn get_worst_px_for_quantity(
         }
     }
 
-    if cumulative_size_raw == 0 {
-        None
-    } else {
-        worst_price
-    }
+    worst_price
 }
 
 /// Calculates the estimated average price for a specified exposure from a set of
@@ -239,26 +235,22 @@ pub fn get_avg_px_qty_for_exposure(
 ///
 /// Returns an error if a book integrity check fails.
 pub fn book_check_integrity(book: &OrderBook) -> Result<(), BookIntegrityError> {
-    match book.book_type {
-        BookType::L1_MBP => {
-            for (side, ladder) in [(OrderSide::Buy, &book.bids), (OrderSide::Sell, &book.asks)] {
-                let level_count = ladder.len();
-                if level_count > 1 {
-                    return Err(BookIntegrityError::TooManyLevels(side, level_count));
+    for (side, ladder) in [(OrderSide::Buy, &book.bids), (OrderSide::Sell, &book.asks)] {
+        match book.book_type {
+            BookType::L1_MBP => {
+                if ladder.len() > 1 {
+                    return Err(BookIntegrityError::TooManyLevels(side, ladder.len()));
                 }
             }
-        }
-        BookType::L2_MBP => {
-            for (side, ladder) in [(OrderSide::Buy, &book.bids), (OrderSide::Sell, &book.asks)] {
+            BookType::L2_MBP => {
                 for level in ladder.levels.values() {
-                    let order_count = level.orders.len();
-                    if order_count > 1 {
-                        return Err(BookIntegrityError::TooManyOrders(side, order_count));
+                    if level.len() > 1 {
+                        return Err(BookIntegrityError::TooManyOrders(side, level.len()));
                     }
                 }
             }
+            BookType::L3_MBO => {}
         }
-        BookType::L3_MBO => {}
     }
 
     if let (Some(top_bid_level), Some(top_ask_level)) = (book.bids.top(), book.asks.top()) {

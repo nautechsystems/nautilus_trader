@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -18,17 +18,28 @@
 use super::enums::KalshiEnvironment;
 
 const KALSHI_PRODUCTION_HTTP_URL: &str = "https://external-api.kalshi.com/trade-api/v2";
+const KALSHI_PRODUCTION_HTTP_READ_URL: &str = "https://external-api-read.kalshi.com/trade-api/v2";
 const KALSHI_PRODUCTION_WS_URL: &str = "wss://external-api-ws.kalshi.com/trade-api/ws/v2";
 
 const KALSHI_DEMO_HTTP_URL: &str = "https://external-api.demo.kalshi.co/trade-api/v2";
+const KALSHI_DEMO_HTTP_READ_URL: &str = "https://external-api-read.demo.kalshi.co/trade-api/v2";
 const KALSHI_DEMO_WS_URL: &str = "wss://external-api-ws.demo.kalshi.co/trade-api/ws/v2";
 
-/// Returns the REST base URL for the given environment.
+/// Returns the trading REST base URL for the given environment.
 #[must_use]
 pub const fn kalshi_http_base_url(environment: KalshiEnvironment) -> &'static str {
     match environment {
         KalshiEnvironment::Production => KALSHI_PRODUCTION_HTTP_URL,
         KalshiEnvironment::Demo => KALSHI_DEMO_HTTP_URL,
+    }
+}
+
+/// Returns the REST base URL for GET requests in the given environment.
+#[must_use]
+pub const fn kalshi_http_read_base_url(environment: KalshiEnvironment) -> &'static str {
+    match environment {
+        KalshiEnvironment::Production => KALSHI_PRODUCTION_HTTP_READ_URL,
+        KalshiEnvironment::Demo => KALSHI_DEMO_HTTP_READ_URL,
     }
 }
 

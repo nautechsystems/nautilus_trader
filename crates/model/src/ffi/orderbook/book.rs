@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -23,6 +23,7 @@ use crate::{
     ffi::{
         data::{delta::OrderBookDeltaFfi, depth::OrderBookDepth10Ffi, order::BookOrderFfi},
         enums::OrderSideOptional,
+        orderbook::level::level_clone,
     },
     identifiers::InstrumentId,
     orderbook::{BookLevel, OrderBook, analysis::book_check_integrity, ladder::BookPrice},
@@ -191,7 +192,7 @@ pub extern "C" fn orderbook_bids(book: &mut OrderBook) -> CVec {
     book.bids
         .levels
         .values()
-        .map(|level| Box::into_raw(Box::new(level.clone())))
+        .map(level_clone)
         .collect::<Vec<*mut BookLevel>>()
         .into()
 }
@@ -201,7 +202,7 @@ pub extern "C" fn orderbook_asks(book: &mut OrderBook) -> CVec {
     book.asks
         .levels
         .values()
-        .map(|level| Box::into_raw(Box::new(level.clone())))
+        .map(level_clone)
         .collect::<Vec<*mut BookLevel>>()
         .into()
 }
@@ -218,7 +219,7 @@ pub extern "C" fn orderbook_bids_down_to(
     book.bids
         .levels
         .range(..=bound)
-        .map(|(_, level)| Box::into_raw(Box::new(level.clone())))
+        .map(|(_, level)| level_clone(level))
         .collect::<Vec<*mut BookLevel>>()
         .into()
 }
@@ -235,7 +236,7 @@ pub extern "C" fn orderbook_asks_up_to(
     book.asks
         .levels
         .range(..=bound)
-        .map(|(_, level)| Box::into_raw(Box::new(level.clone())))
+        .map(|(_, level)| level_clone(level))
         .collect::<Vec<*mut BookLevel>>()
         .into()
 }
@@ -575,5 +576,54 @@ mod tests {
     #[rstest]
     fn test_empty_fills_drop_returns_without_panic() {
         unsafe { vec_drop_fills(CVec::empty()) };
+    }
+
+    #[rstest]
+    fn test_level_exports_return_owned_levels_in_book_order() {
+        let mut book = OrderBook::new(InstrumentId::from("AAPL.XNAS"), BookType::L3_MBO);
+        for (id, side, price) in [
+            (1, OrderSide::Buy, "98"),
+            (2, OrderSide::Buy, "100"),
+            (3, OrderSide::Buy, "99"),
+            (4, OrderSide::Sell, "103"),
+            (5, OrderSide::Sell, "101"),
+            (6, OrderSide::Sell, "102"),
+        ] {
+            book.add(
+                BookOrder::new(side, Price::from(price), Quantity::from(id), id),
+                0,
+                id,
+                id.into(),
+            );
+        }
+
+        let bid_bound = Price::from("99");
+        let ask_bound = Price::from("102");
+
+        let exports = [
+            orderbook_bids(&mut book),
+            orderbook_asks(&mut book),
+            orderbook_bids_down_to(&mut book, bid_bound.raw(), bid_bound.precision),
+            orderbook_asks_up_to(&mut book, ask_bound.raw(), ask_bound.precision),
+        ];
+
+        book.reset();
+
+        let order_ids = exports.map(|levels| {
+            // SAFETY: Each export transfers a vector of uniquely owned level pointers
+            unsafe { levels.into_vec::<*mut BookLevel>() }
+                .into_iter()
+                .map(|level| {
+                    // SAFETY: `level_clone` allocated the pointer and nothing else holds it
+                    let level = unsafe { Box::from_raw(level) };
+                    level.first().unwrap().order_id
+                })
+                .collect::<Vec<_>>()
+        });
+
+        assert_eq!(
+            order_ids,
+            [vec![2, 3, 1], vec![5, 6, 4], vec![2, 3], vec![5, 6]]
+        );
     }
 }

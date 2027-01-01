@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -37,6 +37,7 @@ use nautilus_finfeed::{
     factories::FinFeedDataClientFactory,
     http::client::FinFeedHttpConfig,
     instruments::FinFeedInstrumentSelection,
+    websocket::client::FinFeedWsConfig,
 };
 use nautilus_live::node::{LiveNode, NodeState};
 use nautilus_model::{
@@ -52,15 +53,51 @@ use nautilus_network::{
 use nautilus_testkit::testers::{DataTester, DataTesterConfig};
 use tokio::io::AsyncWriteExt;
 
-use super::dst::{assert_request, bind_peer, read_request};
+use super::{
+    dst::{assert_request, bind_peer, read_request},
+    websocket::WsPeerServer,
+};
 
 const MARKET_ID: &str = "TEST-OUTCOME_NO";
 
 #[tokio::test]
 async fn data_tester_routes_quotes_and_managed_books_and_stops() {
     let (listener, address) = bind_peer().await;
-    let attempts = 4;
+    let attempts = 3;
     let (stopped, shutdown) = tokio::sync::oneshot::channel();
+    let mut ws_peer = WsPeerServer::start().await;
+    let ws_url = ws_peer.url.clone();
+
+    let ws_task = task::spawn(async move {
+        let mut conn = ws_peer.accept().await;
+        let hello = conn.recv_hello().await;
+        conn.ack_hello(&hello).await;
+        conn.send_json(&serde_json::json!({
+            "type": "quote",
+            "exchange_id": "POLYMARKET",
+            "market_id": MARKET_ID,
+            "bid": 0.30,
+            "ask": 0.40,
+            "bid_size": 3.000003,
+            "ask_size": 4.000004,
+            "timestamp": "2026-10-11T00:00:01Z",
+            "time_received": "2026-10-11T00:00:02Z"
+        }))
+        .await;
+        conn.send_json(&serde_json::json!({
+            "type": "quote",
+            "exchange_id": "POLYMARKET",
+            "market_id": MARKET_ID,
+            "bid": 0.31,
+            "ask": 0.41,
+            "bid_size": 7.000007,
+            "ask_size": 8.000008,
+            "timestamp": "2026-10-11T00:00:01Z",
+            "time_received": "2026-10-11T00:00:02Z"
+        }))
+        .await;
+        conn.wait_closed().await;
+    });
 
     let peer = task::spawn(async move {
         let mut requests = Vec::new();
@@ -74,8 +111,6 @@ async fn data_tester_routes_quotes_and_managed_books_and_stops() {
                 include_str!("../../test_data/exchanges.json")
             } else if target == format!("/v1/markets/POLYMARKET/{MARKET_ID}") {
                 include_str!("../../test_data/polymarket-market.json")
-            } else if target == format!("/v1/activity/POLYMARKET/{MARKET_ID}/latest?limit=3") {
-                include_str!("../../test_data/poll-activity.json")
             } else if target == format!("/v1/orderbook/POLYMARKET/{MARKET_ID}/current") {
                 include_str!("../../test_data/poll-book.json")
             } else {
@@ -113,6 +148,10 @@ async fn data_tester_routes_quotes_and_managed_books_and_stops() {
     let config = FinFeedDataClientConfig {
         api_key: Some(SecretString::from("test-api-key")),
         http: http.clone(),
+        ws: FinFeedWsConfig {
+            polymarket_url: ws_url.into(),
+            ..Default::default()
+        },
         instruments: vec![FinFeedInstrumentSelection {
             exchange_id: "POLYMARKET".into(),
             market_ids: vec![MARKET_ID.into()],
@@ -155,6 +194,7 @@ async fn data_tester_routes_quotes_and_managed_books_and_stops() {
     observed.unwrap();
     assert_eq!(handle.state(), NodeState::Stopped);
     stopped.send(()).unwrap();
+    ws_task.await.unwrap();
     let requests = time::timeout(Duration::from_secs(5), peer)
         .await
         .unwrap()
@@ -172,7 +212,10 @@ async fn data_tester_routes_quotes_and_managed_books_and_stops() {
     assert_eq!(quote.bid_size.as_decimal(), "7.000007".parse().unwrap());
     assert_eq!(quote.ask_size.as_decimal(), "8.000008".parse().unwrap());
     assert_eq!(quote.ts_event, UnixNanos::from(1_791_676_801_000_000_000));
-    assert_eq!(quote.ts_init, UnixNanos::from(1_791_676_802_000_000_000));
+    assert!(
+        quote.ts_init > UnixNanos::default()
+            && quote.ts_init <= get_atomic_clock_realtime().get_time_ns()
+    );
     assert_eq!(book.instrument_id, instrument_id);
     assert_eq!(book.book_type, BookType::L2_MBP);
     assert_eq!(book.sequence, 0);
@@ -390,7 +433,6 @@ fn data_tester_node(config: FinFeedDataClientConfig) -> LiveNode {
         .instrument_ids(vec![instrument_id])
         .subscribe_quotes(true)
         .subscribe_book_deltas(true)
-        .stats_interval_secs(0)
         .build()
         .unwrap();
     node.add_actor(DataTester::new(tester)).unwrap();

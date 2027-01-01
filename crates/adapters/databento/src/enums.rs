@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -76,29 +76,7 @@ pub enum DatabentoStatisticType {
 
 impl FromU8 for DatabentoStatisticType {
     fn from_u8(value: u8) -> Option<Self> {
-        match value {
-            1 => Some(Self::OpeningPrice),
-            2 => Some(Self::IndicativeOpeningPrice),
-            3 => Some(Self::SettlementPrice),
-            4 => Some(Self::TradingSessionLowPrice),
-            5 => Some(Self::TradingSessionHighPrice),
-            6 => Some(Self::ClearedVolume),
-            7 => Some(Self::LowestOffer),
-            8 => Some(Self::HighestBid),
-            9 => Some(Self::OpenInterest),
-            10 => Some(Self::FixingPrice),
-            11 => Some(Self::ClosePrice),
-            12 => Some(Self::NetChange),
-            13 => Some(Self::Vwap),
-            14 => Some(Self::Volatility),
-            15 => Some(Self::Delta),
-            16 => Some(Self::UncrossingPrice),
-            17 => Some(Self::UpperPriceLimit),
-            18 => Some(Self::LowerPriceLimit),
-            19 => Some(Self::BlockVolume),
-            20 => Some(Self::IndicativeClosePrice),
-            _ => None,
-        }
+        Self::from_repr(usize::from(value))
     }
 }
 
@@ -142,13 +120,45 @@ pub enum DatabentoStatisticUpdateAction {
 
 impl FromU8 for DatabentoStatisticUpdateAction {
     fn from_u8(value: u8) -> Option<Self> {
-        match value {
-            1 => Some(Self::Added),
-            2 => Some(Self::Deleted),
-            _ => None,
-        }
+        Self::from_repr(usize::from(value))
     }
 }
 
 enum_strum_serde!(DatabentoStatisticType);
 enum_strum_serde!(DatabentoStatisticUpdateAction);
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+    use strum::IntoEnumIterator;
+
+    use super::*;
+
+    #[rstest]
+    fn test_statistic_type_from_u8() {
+        for variant in DatabentoStatisticType::iter() {
+            assert_eq!(
+                DatabentoStatisticType::from_u8(variant as u8),
+                Some(variant)
+            );
+        }
+
+        assert_eq!(DatabentoStatisticType::from_u8(0), None);
+        assert_eq!(DatabentoStatisticType::from_u8(21), None);
+        assert_eq!(DatabentoStatisticType::from_u8(u8::MAX), None);
+    }
+
+    #[rstest]
+    fn test_statistic_update_action_from_u8() {
+        for variant in DatabentoStatisticUpdateAction::iter() {
+            assert_eq!(
+                DatabentoStatisticUpdateAction::from_u8(variant as u8),
+                Some(variant)
+            );
+        }
+
+        assert_eq!(DatabentoStatisticUpdateAction::from_u8(0), None);
+        assert_eq!(DatabentoStatisticUpdateAction::from_u8(3), None);
+        assert_eq!(DatabentoStatisticUpdateAction::from_u8(u8::MAX), None);
+    }
+}

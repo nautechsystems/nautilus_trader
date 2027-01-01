@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -310,8 +310,8 @@ impl FromStr for OptionSeriesId {
                 source: Box::new(source),
             })?;
 
-        let (instrument, settlement, expiration) = parse_reference(rest);
-        let instrument = match instrument {
+        let parsed = parse_reference(rest);
+        let instrument = match parsed.and_then(|(reference, _, _)| reference) {
             Some(instrument) => InstrumentId::from_str(instrument).map_err(|e| {
                 OptionSeriesIdError::InvalidUnderlyingInstrument {
                     value: s.to_string(),
@@ -322,7 +322,7 @@ impl FromStr for OptionSeriesId {
             None => derived_instrument(venue, underlying, s)?,
         };
 
-        let (Some(settlement), Some(expiration)) = (settlement, expiration) else {
+        let Some((_, settlement, expiration)) = parsed else {
             return Err(OptionSeriesIdError::InvalidFormat {
                 value: s.to_string(),
             });
@@ -365,12 +365,15 @@ impl<'de> Deserialize<'de> for OptionSeriesId {
     }
 }
 
-fn parse_reference(rest: &str) -> (Option<&str>, Option<&str>, Option<&str>) {
-    let legacy = rest.split_once(':');
-    if let Some((settlement, expiration)) = legacy
+fn parse_reference(rest: &str) -> Option<(Option<&str>, &str, &str)> {
+    let legacy = rest
+        .split_once(':')
+        .map(|(settlement, expiration)| (None, settlement, expiration));
+
+    if let Some((_, _, expiration)) = legacy
         && UnixNanos::from_str(expiration).is_ok()
     {
-        return (None, Some(settlement), Some(expiration));
+        return legacy;
     }
 
     let mut extended = None;
@@ -385,17 +388,14 @@ fn parse_reference(rest: &str) -> (Option<&str>, Option<&str>, Option<&str>) {
             continue;
         };
 
-        extended = Some((Some(reference), Some(settlement), Some(expiration)));
+        extended = Some((Some(reference), settlement, expiration));
 
         if UnixNanos::from_str(expiration).is_ok() {
             break;
         }
     }
 
-    extended.unwrap_or(match legacy {
-        Some((settlement, expiration)) => (None, Some(settlement), Some(expiration)),
-        None => (None, None, None),
-    })
+    extended.or(legacy)
 }
 
 fn derived_instrument(

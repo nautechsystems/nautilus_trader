@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -18,9 +18,13 @@ use std::{cell::RefCell, rc::Rc, time::Duration};
 use nautilus_common::{
     cache::Cache,
     clients::ExecutionClient,
-    messages::execution::{
-        GenerateFillReports, GenerateOrderStatusReport, GenerateOrderStatusReports,
-        GeneratePositionStatusReports, QueryOrder,
+    live::runner::replace_data_event_sender,
+    messages::{
+        DataEvent,
+        execution::{
+            GenerateFillReports, GenerateOrderStatusReport, GenerateOrderStatusReports,
+            GeneratePositionStatusReports, QueryOrder,
+        },
     },
 };
 use nautilus_core::{UUID4, UnixNanos, params::Params, time::get_atomic_clock_realtime};
@@ -37,6 +41,7 @@ use nautilus_kalshi::{
 };
 use nautilus_live::ExecutionClientCore;
 use nautilus_model::{
+    data::Data,
     enums::{AccountType, LiquiditySide, OmsType, OrderSide, OrderStatus, OrderType, TimeInForce},
     events::{OrderAccepted, OrderCanceled, OrderEventAny},
     identifiers::{
@@ -555,6 +560,7 @@ async fn targeted_report_direct_get(#[case] mode: &str, #[case] error: &str) {
             (!matches!(mode, "cached_client_only" | "cached_order_venue_id")).then_some(order_a),
             None,
             None,
+            None,
         );
 
         let result = client.generate_order_status_report(&command).await;
@@ -669,6 +675,7 @@ async fn targeted_report_bounded_fallback(#[case] mode: &str, #[case] error: &st
             direct.then(|| "order-a".into()),
             Some(Params::new([("max_pages".into(), 1.into())].into())),
             None,
+            None,
         );
 
         let result = client.generate_order_status_report(&command).await;
@@ -716,6 +723,7 @@ async fn targeted_report_rejects_conflicting_cache_before_http(
         Some(instrument.id),
         Some(client_order_id),
         Some(venue_id.into()),
+        None,
         None,
         None,
     );
@@ -767,6 +775,7 @@ async fn targeted_report_rejects_conflicting_cache_scope_before_http(
         venue_order_id,
         None,
         None,
+        None,
     );
     http::assert_no_connection(&listener, address, async {
         let e = client
@@ -801,6 +810,7 @@ async fn targeted_report_propagates_transport_failure() {
             Some(instrument.id),
             None,
             Some("order-a".into()),
+            None,
             None,
             None,
         );
@@ -844,6 +854,7 @@ fn set_cached_report_venue(
         UnixNanos::from(2),
         UnixNanos::from(3),
         false,
+        None,
     );
     order.apply(OrderEventAny::Accepted(accepted)).unwrap();
 }
@@ -1060,6 +1071,7 @@ async fn aggregate_reports_omit_unfilled_external_orders(
                     None,
                     None,
                     None,
+                    None,
                 ))
                 .await
                 .unwrap()
@@ -1183,6 +1195,7 @@ async fn aggregate_reports_reject_unproven_external_omissions(
                 None,
                 None,
                 None,
+                None,
             ))
             .await
             .unwrap_err();
@@ -1252,6 +1265,7 @@ async fn aggregate_reports_keep_authority_without_cache_bindings(
                     UnixNanos::from(2),
                     UnixNanos::from(3),
                     false,
+                    None,
                 )))
                 .unwrap();
             order
@@ -1266,6 +1280,7 @@ async fn aggregate_reports_keep_authority_without_cache_bindings(
                     false,
                     Some(venue_order_id),
                     Some(client.account_id()),
+                    None,
                     None,
                 )))
                 .unwrap();
@@ -1293,6 +1308,7 @@ async fn aggregate_reports_keep_authority_without_cache_bindings(
                 UnixNanos::from(6),
                 None,
                 None,
+                None,
             );
 
             let error = client.query_order(query).unwrap_err();
@@ -1314,6 +1330,7 @@ async fn aggregate_reports_keep_authority_without_cache_bindings(
             UUID4::new(),
             UnixNanos::from(7),
             false,
+            None,
             None,
             None,
             None,
@@ -1383,6 +1400,7 @@ async fn external_omissions_check_archived_fills_outside_report_window(#[case] m
                     None,
                     None,
                     None,
+                    None,
                 ))
                 .await
                 .unwrap_err()
@@ -1441,6 +1459,7 @@ async fn external_omissions_require_complete_fill_evidence(
                     UUID4::new(),
                     UnixNanos::from(1),
                     true,
+                    None,
                     None,
                     None,
                     None,
@@ -1564,6 +1583,7 @@ async fn bulk_order_filters_keep_open_orders_without_history_bounds() {
                 None,
                 None,
                 None,
+                None,
             ))
             .await
             .unwrap();
@@ -1582,6 +1602,7 @@ async fn bulk_order_filters_keep_open_orders_without_history_bounds() {
                 None,
                 None,
                 None,
+                None,
             ))
             .await
             .unwrap();
@@ -1594,6 +1615,7 @@ async fn bulk_order_filters_keep_open_orders_without_history_bounds() {
                 None,
                 None,
                 Some(UnixNanos::from(2)),
+                None,
                 None,
                 None,
             ))
@@ -1629,6 +1651,7 @@ async fn fill_command_filters_and_exact_fee_survive_http_boundary() {
             UnixNanos::from(1),
             Some(instrument.id),
             Some(VenueOrderId::from("order-a")),
+            None,
             None,
             None,
             None,
@@ -1677,6 +1700,7 @@ async fn position_filters_do_not_claim_omissions_are_flat() {
             UUID4::new(),
             UnixNanos::from(1),
             Some(instrument.id),
+            None,
             None,
             None,
             None,
@@ -1772,6 +1796,8 @@ async fn unloaded_report_definitions_resolve_or_fail_closed(#[case] mode: &'stat
             assert!(request.starts_with("GET /custom/v3/series/"));
         });
 
+        let (sender, mut output) = tokio::sync::mpsc::unbounded_channel();
+        replace_data_event_sender(sender);
         let (client, instrument, _) = report_client(address, false, false);
 
         let command = GenerateFillReports::new(
@@ -1783,10 +1809,17 @@ async fn unloaded_report_definitions_resolve_or_fail_closed(#[case] mode: &'stat
             None,
             None,
             None,
+            None,
         );
 
         let result = client.generate_fill_reports(command).await;
+
         if matches!(mode, "live" | "archive") {
+            let DataEvent::Data(data @ Data::Instrument(_)) = output.try_recv().unwrap() else {
+                panic!("expected instrument definition");
+            };
+
+            assert_eq!(data.instrument_id(), instrument.id);
             let reports = result.unwrap();
             assert_eq!(reports.len(), 1);
             assert_eq!(reports[0].instrument_id, instrument.id);
@@ -1798,6 +1831,7 @@ async fn unloaded_report_definitions_resolve_or_fail_closed(#[case] mode: &'stat
             assert!(result.is_err());
         }
 
+        assert!(output.try_recv().is_err());
         peer.await.unwrap();
     })
     .await
@@ -1839,6 +1873,7 @@ async fn malformed_report_economics_fail_the_request(#[case] kind: &str) {
                 None,
                 None,
                 None,
+                None,
             );
 
             assert!(client.generate_fill_reports(command).await.is_err());
@@ -1847,6 +1882,7 @@ async fn malformed_report_economics_fail_the_request(#[case] kind: &str) {
                 UUID4::new(),
                 UnixNanos::from(1),
                 Some(instrument.id),
+                None,
                 None,
                 None,
                 None,
@@ -2056,6 +2092,7 @@ async fn current_positions_accept_event_only_pages_without_reading_history() {
             None,
             None,
             None,
+            None,
         );
 
         let reports = client
@@ -2136,6 +2173,7 @@ async fn fill_filters_precede_definition_loading_and_cached_identity_is_retained
             end,
             None,
             None,
+            None,
         );
 
         let reports = client.generate_fill_reports(command).await.unwrap();
@@ -2193,6 +2231,7 @@ async fn closed_order_reports_apply_both_time_bounds() {
                 Some(instrument.id),
                 start,
                 end,
+                None,
                 None,
                 None,
             );
@@ -2284,6 +2323,7 @@ async fn supplied_fill_client_identity_must_agree_with_retained_evidence(#[case]
                 UnixNanos::from(2),
                 UnixNanos::from(3),
                 false,
+                None,
             )))
             .unwrap();
         cache
@@ -2299,6 +2339,7 @@ async fn supplied_fill_client_identity_must_agree_with_retained_evidence(#[case]
             UUID4::new(),
             UnixNanos::from(1),
             Some(instrument.id),
+            None,
             None,
             None,
             None,
@@ -2385,6 +2426,7 @@ async fn standalone_fills_enforce_coverage_only_for_the_requested_window(#[case]
             None,
             None,
             end,
+            None,
             None,
             None,
         );

@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -19,6 +19,9 @@
 //! file layout, durability across `RedbBackend` instances (cross-process crash recovery),
 //! and the manifest's status-driven open-time crash check.
 
+#[cfg(unix)]
+use std::os::unix::fs::symlink;
+
 use bytes::Bytes;
 use indexmap::IndexMap;
 use nautilus_common::cache::Cache;
@@ -27,7 +30,7 @@ use nautilus_event_store::{
     AppendEntry, EventStore, EventStoreEntry, EventStoreError, EventStoreReader, Headers, IndexKey,
     IndexKind, MemoryBackend, PAYLOAD_TYPE_ACCOUNT_STATE, RedbBackend, RegisteredComponents,
     RunManifest, RunStatus, ScanDirection, SnapshotAnchor, Topic,
-    capture::builtins::encode_order_event_any, compute_entry_hash, encode_account_state,
+    capture::builtins::encode_order_event_any, codec, compute_entry_hash, encode_account_state,
     replay_cache_snapshot_tail,
 };
 use nautilus_model::{
@@ -1748,4 +1751,324 @@ fn iter_index_keys_errors_when_no_run_open() {
         }
         other => panic!("expected Backend, was {other:?}"),
     }
+}
+
+fn assert_invalid_segment<T: std::fmt::Debug>(result: Result<T, EventStoreError>) {
+    match result {
+        Err(EventStoreError::Backend(msg)) => {
+            assert!(
+                msg.contains("single safe path segment"),
+                "expected invalid path segment error, was: {msg}",
+            );
+        }
+        other => panic!("expected invalid-segment Backend error, was {other:?}"),
+    }
+}
+
+fn overwrite_manifest_row(path: &std::path::Path, manifest: &RunManifest) {
+    let manifest_table: redb::TableDefinition<&str, &[u8]> = redb::TableDefinition::new("manifest");
+    let encoded = codec::encode_to_vec(manifest).expect("encode manifest");
+    let db = redb::Database::create(path).expect("open redb");
+    let txn = db.begin_write().expect("begin write");
+
+    {
+        let mut table = txn.open_table(manifest_table).expect("open table");
+        table
+            .insert("current", encoded.as_slice())
+            .expect("overwrite manifest");
+    }
+
+    txn.commit().expect("commit overwrite");
+}
+
+#[rstest]
+#[case::empty("")]
+#[case::dot(".")]
+#[case::dot_dot("..")]
+#[case::parent_traversal("../other")]
+#[case::nested_slash("a/b")]
+#[case::nested_backslash("a\\b")]
+#[case::unix_abs("/abs")]
+#[case::windows_abs("\\abs")]
+#[case::drive_relative("C:run")]
+#[case::drive_slash("C:/run")]
+#[case::drive_backslash("C:\\run")]
+#[case::unc("\\\\server\\share")]
+#[case::colon("run:stream")]
+#[case::nul_byte("run\0id")]
+#[case::windows_nul("NUL")]
+#[case::windows_con("con")]
+#[case::windows_com1("COM1")]
+#[case::windows_lpt9("lpt9")]
+#[case::windows_com_sup1("COM\u{00B9}")]
+#[case::windows_lpt_sup2("lpt\u{00B2}")]
+#[case::windows_conin("CONIN$")]
+#[case::windows_conout("conout$")]
+#[case::trailing_dot("alias.")]
+#[case::trailing_space("alias ")]
+fn redb_entry_points_reject_unsafe_instance_and_run_ids(#[case] invalid: &str) {
+    let tmp = TempDir::new().expect("tempdir");
+    let base = tmp.path().join("store");
+    let backend = RedbBackend::new(&base);
+
+    assert_invalid_segment(backend.run_dir(invalid));
+    assert_invalid_segment(backend.run_path(invalid, "run-1"));
+    assert_invalid_segment(backend.run_path(INSTANCE_ID, invalid));
+    assert_invalid_segment(RedbBackend::list_runs(&base, invalid));
+    assert_invalid_segment(RedbBackend::open_sealed(&base, invalid, "run-1"));
+    assert_invalid_segment(RedbBackend::open_sealed(&base, INSTANCE_ID, invalid));
+
+    let mut bad_instance = manifest("run-1");
+    bad_instance.instance_id = invalid.to_string();
+    let mut writer = RedbBackend::new(&base);
+    assert_invalid_segment(writer.open_run(bad_instance));
+
+    let bad_run = manifest(invalid);
+    assert_invalid_segment(writer.open_run(bad_run));
+    assert!(
+        !base.exists(),
+        "invalid IDs must be rejected before creating any directories",
+    );
+}
+
+#[rstest]
+fn redb_entry_points_reject_traversal_and_absolute_paths_to_existing_runs() {
+    let tmp = TempDir::new().expect("tempdir");
+    let mut other_manifest = manifest("victim");
+    other_manifest.instance_id = "other-instance".to_string();
+
+    let victim_path = {
+        let mut backend = RedbBackend::new(tmp.path());
+        backend.open_run(other_manifest).expect("open victim");
+        backend.seal(RunStatus::Ended).expect("seal victim");
+        backend.current_path().expect("victim path").to_path_buf()
+    };
+
+    let victim_stem_path = victim_path.with_extension("");
+    let abs_run_id = victim_stem_path.to_string_lossy().into_owned();
+    let abs_instance_id = victim_path
+        .parent()
+        .expect("victim parent")
+        .to_string_lossy()
+        .into_owned();
+
+    for bad_run_id in ["../other-instance/victim", abs_run_id.as_str()] {
+        assert_invalid_segment(RedbBackend::open_sealed(
+            tmp.path(),
+            INSTANCE_ID,
+            bad_run_id,
+        ));
+        let mut writer = RedbBackend::new(tmp.path());
+        assert_invalid_segment(writer.open_run(manifest(bad_run_id)));
+    }
+
+    for bad_instance_id in ["../other-instance", abs_instance_id.as_str()] {
+        assert_invalid_segment(RedbBackend::list_runs(tmp.path(), bad_instance_id));
+        assert_invalid_segment(RedbBackend::open_sealed(
+            tmp.path(),
+            bad_instance_id,
+            "victim",
+        ));
+    }
+}
+
+#[rstest]
+fn list_runs_skips_mismatched_and_traversal_manifest_identities() {
+    let tmp = TempDir::new().expect("tempdir");
+
+    let mut good = RedbBackend::new(tmp.path());
+    good.open_run(manifest("run-good")).expect("open good");
+    good.seal(RunStatus::Ended).expect("seal good");
+    drop(good);
+
+    // Invalid filename stems (`..redb` -> ".", `...redb` -> "..") must be skipped before opening
+    let instance_dir = tmp.path().join(INSTANCE_ID);
+    create_pre_codec_run_file(&instance_dir.join("..redb"));
+    create_pre_codec_run_file(&instance_dir.join("...redb"));
+
+    let cases = [
+        ("tampered-rel", INSTANCE_ID, "../other-instance/victim"),
+        ("tampered-abs", INSTANCE_ID, "/tmp/other-instance/victim"),
+        ("tampered-stem", INSTANCE_ID, "different-run-id"),
+        ("tampered-instance", "other-instance", "tampered-instance"),
+    ];
+
+    for (file_stem, manifest_instance_id, manifest_run_id) in cases {
+        let mut backend = RedbBackend::new(tmp.path());
+        backend.open_run(manifest(file_stem)).expect("open seed");
+        backend.seal(RunStatus::Ended).expect("seal seed");
+        let path = backend.current_path().expect("path").to_path_buf();
+        drop(backend);
+
+        let mut forged = manifest(manifest_run_id);
+        forged.instance_id = manifest_instance_id.to_string();
+        forged.status = RunStatus::Ended;
+        overwrite_manifest_row(&path, &forged);
+    }
+
+    let listed = RedbBackend::list_runs(tmp.path(), INSTANCE_ID).expect("list runs");
+    let run_ids: Vec<&str> = listed.iter().map(|m| m.run_id.as_str()).collect();
+    assert_eq!(run_ids, vec!["run-good"]);
+
+    let err = RedbBackend::open_sealed(tmp.path(), INSTANCE_ID, "tampered-stem")
+        .expect_err("open_sealed must reject mismatched manifest run_id");
+    assert!(matches!(err, EventStoreError::Corrupted(_)));
+}
+
+#[rstest]
+fn open_run_rejects_existing_file_with_mismatched_manifest_identity() {
+    let tmp = TempDir::new().expect("tempdir");
+
+    let path = {
+        let mut backend = RedbBackend::new(tmp.path());
+        backend.open_run(manifest("run-unsealed")).expect("open");
+        backend.current_path().expect("path").to_path_buf()
+    };
+
+    let forged = manifest("../other-instance/victim");
+    overwrite_manifest_row(&path, &forged);
+
+    let mut reopen = RedbBackend::new(tmp.path());
+    assert_invalid_segment(reopen.open_run(manifest("run-unsealed")));
+
+    let forged_stem = manifest("different-run-id");
+    overwrite_manifest_row(&path, &forged_stem);
+    let err = reopen
+        .open_run(manifest("run-unsealed"))
+        .expect_err("open_run must reject mismatched on-disk run_id");
+    assert!(matches!(err, EventStoreError::Corrupted(_)));
+}
+
+#[rstest]
+fn redb_entry_points_reject_non_dir_instance_and_non_file_run_paths() {
+    let tmp = TempDir::new().expect("tempdir");
+    let base = tmp.path().join("base");
+    std::fs::create_dir_all(&base).expect("create base");
+
+    // Regular file occupying `<base_dir>/<instance_id>`
+    std::fs::write(base.join("file-instance"), b"not-a-dir").expect("write file instance");
+    let mut writer = RedbBackend::new(&base);
+    assert!(writer.run_dir("file-instance").is_err());
+    assert!(writer.run_path("file-instance", "run-1").is_err());
+    assert!(RedbBackend::list_runs(&base, "file-instance").is_err());
+    assert!(RedbBackend::open_sealed(&base, "file-instance", "run-1").is_err());
+    let mut file_instance_manifest = manifest("run-1");
+    file_instance_manifest.instance_id = "file-instance".to_string();
+    assert!(writer.open_run(file_instance_manifest).is_err());
+
+    // Directory occupying `<base_dir>/<instance_id>/<run_id>.redb`
+    let mut good = RedbBackend::new(&base);
+    good.open_run(manifest("run-good")).expect("open good");
+    good.seal(RunStatus::Ended).expect("seal good");
+    drop(good);
+
+    let dir_run_path = base.join(INSTANCE_ID).join("dir-run.redb");
+    std::fs::create_dir_all(&dir_run_path).expect("create dir at run path");
+
+    let listed = RedbBackend::list_runs(&base, INSTANCE_ID).expect("list runs");
+    let run_ids: Vec<&str> = listed.iter().map(|m| m.run_id.as_str()).collect();
+    assert_eq!(run_ids, vec!["run-good"]);
+
+    assert!(writer.run_path(INSTANCE_ID, "dir-run").is_err());
+    assert!(RedbBackend::open_sealed(&base, INSTANCE_ID, "dir-run").is_err());
+    assert!(writer.open_run(manifest("dir-run")).is_err());
+}
+
+#[cfg(unix)]
+#[rstest]
+fn redb_entry_points_reject_symlink_escapes() {
+    let tmp = TempDir::new().expect("tempdir");
+    let base = tmp.path().join("base");
+    let outside = tmp.path().join("outside");
+    std::fs::create_dir_all(&base).expect("create base");
+
+    // Seed an outside sealed run that matches INSTANCE_ID so only containment stops it
+    let outside_run = {
+        let mut backend = RedbBackend::new(&outside);
+        backend.open_run(manifest("victim")).expect("open outside");
+        backend.seal(RunStatus::Ended).expect("seal outside");
+        backend.current_path().expect("path").to_path_buf()
+    };
+
+    let outside_pre_codec = outside.join("pre-codec.redb");
+    create_pre_codec_run_file(&outside_pre_codec);
+
+    let escaping_instance = base.join("symlink-instance");
+    symlink(outside.join(INSTANCE_ID), &escaping_instance).expect("symlink instance dir");
+    let mut writer = RedbBackend::new(&base);
+    assert!(writer.run_dir("symlink-instance").is_err());
+    assert!(writer.run_path("symlink-instance", "victim").is_err());
+    assert!(RedbBackend::list_runs(&base, "symlink-instance").is_err());
+    assert!(RedbBackend::open_sealed(&base, "symlink-instance", "victim").is_err());
+    let mut symlink_manifest = manifest("new-run");
+    symlink_manifest.instance_id = "symlink-instance".to_string();
+    assert!(writer.open_run(symlink_manifest).is_err());
+    assert!(!outside.join(INSTANCE_ID).join("new-run.redb").exists());
+
+    let dangling_instance = base.join("dangling-instance");
+    symlink(tmp.path().join("does-not-exist"), &dangling_instance).expect("dangling dir symlink");
+    assert!(writer.run_dir("dangling-instance").is_err());
+    assert!(writer.run_path("dangling-instance", "new-run").is_err());
+    assert!(RedbBackend::list_runs(&base, "dangling-instance").is_err());
+    let mut dangling_manifest = manifest("new-run");
+    dangling_manifest.instance_id = "dangling-instance".to_string();
+    assert!(writer.open_run(dangling_manifest).is_err());
+    assert!(!tmp.path().join("does-not-exist").exists());
+
+    let mut good = RedbBackend::new(&base);
+    good.open_run(manifest("run-good")).expect("open good");
+    good.seal(RunStatus::Ended).expect("seal good");
+    drop(good);
+
+    let real_instance_dir = base.join(INSTANCE_ID);
+    symlink(&real_instance_dir, base.join("alias-instance")).expect("sibling dir symlink");
+    assert!(writer.run_dir("alias-instance").is_err());
+    assert!(writer.run_path("alias-instance", "run-good").is_err());
+    assert!(RedbBackend::list_runs(&base, "alias-instance").is_err());
+    assert!(RedbBackend::open_sealed(&base, "alias-instance", "run-good").is_err());
+
+    symlink(&outside_run, real_instance_dir.join("victim.redb")).expect("symlink run file");
+    // Symlink to an outside pre-codec file must be skipped before opening or format verification
+    symlink(&outside_pre_codec, real_instance_dir.join("pre-codec.redb"))
+        .expect("symlink pre-codec run file");
+    let dangling_target = tmp.path().join("outside-created.redb");
+    symlink(&dangling_target, real_instance_dir.join("dangling.redb"))
+        .expect("dangling file symlink");
+
+    let listed = RedbBackend::list_runs(&base, INSTANCE_ID).expect("list runs");
+    let run_ids: Vec<&str> = listed.iter().map(|m| m.run_id.as_str()).collect();
+    assert_eq!(run_ids, vec!["run-good"]);
+
+    assert!(writer.run_path(INSTANCE_ID, "victim").is_err());
+    assert!(writer.run_path(INSTANCE_ID, "dangling").is_err());
+    assert!(RedbBackend::open_sealed(&base, INSTANCE_ID, "victim").is_err());
+    assert!(writer.open_run(manifest("victim")).is_err());
+    assert!(writer.open_run(manifest("dangling")).is_err());
+    assert!(
+        !dangling_target.exists(),
+        "open_run must not create files through a dangling symlink",
+    );
+}
+
+#[cfg(unix)]
+#[rstest]
+fn redb_entry_points_allow_symlinked_base_dir() {
+    let tmp = TempDir::new().expect("tempdir");
+    let real_base = tmp.path().join("real-base");
+    std::fs::create_dir_all(&real_base).expect("create real base");
+    let linked_base = tmp.path().join("linked-base");
+    symlink(&real_base, &linked_base).expect("symlink base_dir");
+
+    let mut backend = RedbBackend::new(&linked_base);
+    backend.open_run(manifest("run-1")).expect("open run");
+    backend.seal(RunStatus::Ended).expect("seal run");
+    drop(backend);
+
+    let listed = RedbBackend::list_runs(&linked_base, INSTANCE_ID).expect("list runs");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].run_id, "run-1");
+
+    let sealed = RedbBackend::open_sealed(&linked_base, INSTANCE_ID, "run-1")
+        .expect("open sealed through symlinked base_dir");
+    assert_eq!(sealed.manifest().expect("manifest").run_id, "run-1");
 }

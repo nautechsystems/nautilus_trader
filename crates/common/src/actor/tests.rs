@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -47,8 +47,8 @@ use nautilus_model::{
         BookAction, BookType, GreeksConvention, OrderSide, OrderType, PositionSide, PriceType,
     },
     identifiers::{
-        AccountId, ActorId, ClientId, ClientOrderId, ExecAlgorithmId, InstrumentId, OptionSeriesId,
-        OrderListId, PositionId, StrategyId, Symbol, TraderId, Venue, VenueOrderId,
+        AccountId, ActorId, ClientId, ClientOrderId, ComponentId, ExecAlgorithmId, InstrumentId,
+        OptionSeriesId, OrderListId, PositionId, StrategyId, Symbol, TraderId, Venue, VenueOrderId,
     },
     instruments::{CurrencyPair, Instrument, InstrumentAny, SyntheticInstrument, stubs::*},
     orderbook::{OrderBook, own::OwnOrderBook},
@@ -79,10 +79,18 @@ use super::{
     data_actor::DataActorConfig, indicators::ActorIndicator,
 };
 use crate::{
-    actor::registry::{ActorRef, deregister_actor, get_actor, get_actor_unchecked, register_actor},
+    actor::{
+        QueuedCallbackScope, callback_failure, drain_callbacks,
+        registry::{
+            ActorEntry, ActorRef, deregister_actor, get_actor, get_actor_unchecked, register_actor,
+        },
+    },
     cache::Cache,
     clock::{Clock, VirtualClock},
-    component::{Component, ComponentAccessError},
+    component::{
+        Component, ComponentAccessError, register_component_actor, start_component, stop_component,
+    },
+    enums::ComponentState,
     logging::{
         arm_shutdown_on_error, disarm_shutdown_on_error, logger::LogGuard, logging_is_initialized,
         take_shutdown_on_error_trigger,
@@ -94,7 +102,10 @@ use crate::{
             InstrumentResponse, InstrumentsResponse, PARAMS_IS_PARENT, QuotesResponse,
             RequestCommand, SubscribeCommand, TradesResponse, UnsubscribeCommand,
         },
-        system::{QueueCondition, QueueState, QueueStateChanged, SocketState, SocketStateChanged},
+        system::{
+            ComponentStateChanged, QueueCondition, QueueState, QueueStateChanged, SocketState,
+            SocketStateChanged,
+        },
     },
     msgbus::{
         self, MessageBus, ShareableMessageHandler, TypedHandler, TypedIntoHandler, get_message_bus,
@@ -366,6 +377,7 @@ struct TestDataActor {
     pub received_greeks: Vec<OptionGreeks>,
     pub received_chain_slices: Vec<OptionChainSlice>,
     pub received_signals: Vec<Signal>,
+    pub received_component_state_changes: Vec<ComponentStateChanged>,
     pub received_queue_state_changes: Vec<QueueStateChanged>,
     pub received_socket_state_changes: Vec<SocketStateChanged>,
     pub received_custom_data: Vec<CustomData>,
@@ -480,6 +492,11 @@ impl DataActor for TestDataActor {
 
     fn on_signal(&mut self, signal: &Signal) -> anyhow::Result<()> {
         self.received_signals.push(signal.clone());
+        Ok(())
+    }
+
+    fn on_component_state(&mut self, event: &ComponentStateChanged) -> anyhow::Result<()> {
+        self.received_component_state_changes.push(event.clone());
         Ok(())
     }
 
@@ -678,6 +695,7 @@ impl TestDataActor {
             received_greeks: Vec::new(),
             received_chain_slices: Vec::new(),
             received_signals: Vec::new(),
+            received_component_state_changes: Vec::new(),
             received_queue_state_changes: Vec::new(),
             received_socket_state_changes: Vec::new(),
             received_custom_data: Vec::new(),
@@ -7145,6 +7163,20 @@ fn test_unsubscribe_signal_panics_when_unregistered() {
 
 #[rstest]
 #[should_panic(expected = "Actor has not been registered")]
+fn test_subscribe_component_state_panics_when_unregistered() {
+    let mut actor = TestDataActor::new(DataActorConfig::default());
+    actor.subscribe_component_state(None, None);
+}
+
+#[rstest]
+#[should_panic(expected = "Actor has not been registered")]
+fn test_unsubscribe_component_state_panics_when_unregistered() {
+    let mut actor = TestDataActor::new(DataActorConfig::default());
+    actor.unsubscribe_component_state(None);
+}
+
+#[rstest]
+#[should_panic(expected = "Actor has not been registered")]
 fn test_subscribe_queue_state_panics_when_unregistered() {
     let mut actor = TestDataActor::new(DataActorConfig::default());
     actor.subscribe_queue_state(None, None);
@@ -7779,6 +7811,990 @@ fn test_subscribe_queue_state_resubscribe_does_not_update_priority(
     let subscriptions = get_message_bus().borrow_mut().matching_subscriptions(topic);
     assert_eq!(subscriptions.len(), 1);
     assert_eq!(subscriptions[0].priority, 10);
+}
+
+fn make_component_state_changed(
+    trader_id: TraderId,
+    component_id: &str,
+    state: ComponentState,
+    ts: u64,
+) -> ComponentStateChanged {
+    ComponentStateChanged::new(
+        trader_id,
+        Ustr::from(component_id),
+        Ustr::from("TestStrategy"),
+        state,
+        IndexMap::new(),
+        UUID4::new(),
+        UnixNanos::from(ts),
+        UnixNanos::from(ts),
+    )
+}
+
+#[rstest]
+#[case(None, vec![0, 1, 2])]
+#[case(Some("Strategy.A-001"), vec![0])]
+#[case(Some("Strategy*-002"), vec![1])]
+fn test_component_state_filters_route_matching_events(
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+    trader_id: TraderId,
+    #[case] filter: Option<&str>,
+    #[case] expected: Vec<usize>,
+) {
+    let actor_id = register_data_actor(clock, cache, trader_id);
+    let mut actor = get_actor_unchecked::<TestDataActor>(&actor_id);
+    actor.start().unwrap();
+    actor.subscribe_component_state(filter.map(ComponentId::from), Some(50));
+    drop(actor);
+
+    let mut events = Vec::new();
+
+    for (idx, component_id) in ["Strategy.A-001", "Strategy*-002", "StrategyB-003"]
+        .into_iter()
+        .enumerate()
+    {
+        let event = make_component_state_changed(
+            trader_id,
+            component_id,
+            ComponentState::Running,
+            (idx as u64) + 10,
+        );
+        msgbus::publish_any(
+            MessagingSwitchboard::component_state_changed_topic(ComponentId::from(component_id)),
+            &event,
+        );
+        events.push(event);
+    }
+
+    let actor = get_actor_unchecked::<TestDataActor>(&actor_id);
+    assert_eq!(
+        actor.received_component_state_changes,
+        expected
+            .into_iter()
+            .map(|i| events[i].clone())
+            .collect::<Vec<_>>()
+    );
+}
+
+#[rstest]
+fn test_component_state_unsubscribe_preserves_other_filters(
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+    trader_id: TraderId,
+) {
+    let actor_id = register_data_actor(clock, cache, trader_id);
+    let mut actor = get_actor_unchecked::<TestDataActor>(&actor_id);
+    actor.start().unwrap();
+    let first = ComponentId::from("Strategy-001");
+    let second = ComponentId::from("Strategy-002");
+    actor.subscribe_component_state(Some(first), None);
+    actor.subscribe_component_state(Some(second), None);
+    actor.subscribe_component_state(None, None);
+    actor.unsubscribe_component_state(None);
+    actor.unsubscribe_component_state(Some(first));
+    drop(actor);
+
+    let first_event =
+        make_component_state_changed(trader_id, first.as_str(), ComponentState::Running, 10);
+    let second_event =
+        make_component_state_changed(trader_id, second.as_str(), ComponentState::Stopped, 20);
+    msgbus::publish_any(
+        MessagingSwitchboard::component_state_changed_topic(first),
+        &first_event,
+    );
+    msgbus::publish_any(
+        MessagingSwitchboard::component_state_changed_topic(second),
+        &second_event,
+    );
+
+    let actor = get_actor_unchecked::<TestDataActor>(&actor_id);
+    assert_eq!(actor.received_component_state_changes, vec![second_event]);
+}
+
+#[rstest]
+fn test_subscribe_component_state_dispatches_in_priority_order(
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+    trader_id: TraderId,
+) {
+    set_data_cmd_sender(Arc::new(SyncDataCommandSender));
+    *get_message_bus().borrow_mut() = MessageBus::default();
+
+    let mut actor_high = TestDataActor::new(DataActorConfig {
+        actor_id: Some(ActorId::new("HIGH-COMP")),
+        ..DataActorConfig::default()
+    });
+
+    actor_high
+        .register(trader_id, clock.clone(), cache.clone())
+        .unwrap();
+    let high_id = actor_high.actor_id().inner();
+    register_actor(actor_high);
+
+    let mut actor_low = TestDataActor::new(DataActorConfig {
+        actor_id: Some(ActorId::new("LOW-COMP")),
+        ..DataActorConfig::default()
+    });
+
+    actor_low.register(trader_id, clock, cache).unwrap();
+    let low_id = actor_low.actor_id().inner();
+    register_actor(actor_low);
+
+    let mut high = get_actor_unchecked::<TestDataActor>(&high_id);
+    high.start().unwrap();
+    drop(high);
+
+    let mut low = get_actor_unchecked::<TestDataActor>(&low_id);
+    low.start().unwrap();
+    drop(low);
+
+    let mut high = get_actor_unchecked::<TestDataActor>(&high_id);
+    high.subscribe_component_state(None, Some(100));
+    drop(high);
+
+    let mut low = get_actor_unchecked::<TestDataActor>(&low_id);
+    low.subscribe_component_state(None, Some(10));
+    drop(low);
+
+    let target = ComponentId::from("Observed-001");
+    let topic = MessagingSwitchboard::component_state_changed_topic(target);
+    let subscriptions = get_message_bus().borrow_mut().matching_subscriptions(topic);
+    assert_eq!(subscriptions.len(), 2);
+    assert_eq!(subscriptions[0].priority, 100);
+    assert_eq!(subscriptions[1].priority, 10);
+
+    let event =
+        make_component_state_changed(trader_id, target.as_str(), ComponentState::Running, 42);
+    msgbus::publish_any(topic, &event);
+
+    let high = get_actor_unchecked::<TestDataActor>(&high_id);
+    let low = get_actor_unchecked::<TestDataActor>(&low_id);
+    assert_eq!(high.received_component_state_changes, vec![event.clone()]);
+    assert_eq!(low.received_component_state_changes, vec![event]);
+}
+
+#[rstest]
+#[case(false, false)]
+#[case(false, true)]
+#[case(true, false)]
+#[case(true, true)]
+fn test_subscribe_component_state_does_not_deliver_to_replacement_actor(
+    #[case] use_queued: bool,
+    #[case] subscribe_before_register: bool,
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+    trader_id: TraderId,
+) {
+    set_data_cmd_sender(Arc::new(SyncDataCommandSender));
+    *get_message_bus().borrow_mut() = MessageBus::default();
+
+    let observer_id = ActorId::new("REPLACE-OBS-001");
+
+    let mut original = TestDataActor::new(DataActorConfig {
+        actor_id: Some(observer_id),
+        ..DataActorConfig::default()
+    });
+
+    original
+        .register(trader_id, clock.clone(), cache.clone())
+        .unwrap();
+    let actor_id = original.actor_id().inner();
+
+    if subscribe_before_register {
+        original.subscribe_component_state(None, Some(10));
+    }
+
+    register_actor(original);
+
+    {
+        let mut actor = get_actor_unchecked::<TestDataActor>(&actor_id);
+        actor.start().unwrap();
+
+        if !subscribe_before_register {
+            actor.subscribe_component_state(None, Some(10));
+        }
+    }
+
+    let replacement_clock = clock;
+    let replacement_cache = cache;
+    let replaced = Rc::new(Cell::new(false));
+    let replaced_flag = replaced.clone();
+    msgbus::subscribe_any(
+        MessagingSwitchboard::component_state_changed_pattern(None),
+        ShareableMessageHandler::from_typed(move |_event: &ComponentStateChanged| {
+            if replaced_flag.replace(true) {
+                return;
+            }
+
+            deregister_actor(&actor_id);
+
+            let mut replacement = TestDataActor::new(DataActorConfig {
+                actor_id: Some(observer_id),
+                ..DataActorConfig::default()
+            });
+
+            replacement
+                .register(
+                    trader_id,
+                    replacement_clock.clone(),
+                    replacement_cache.clone(),
+                )
+                .unwrap();
+            register_actor(replacement);
+
+            let mut actor = get_actor_unchecked::<TestDataActor>(&actor_id);
+            actor.start().unwrap();
+        }),
+        Some(100),
+    );
+
+    let target = ComponentId::from("Observed-001");
+    let topic = MessagingSwitchboard::component_state_changed_topic(target);
+    let event =
+        make_component_state_changed(trader_id, target.as_str(), ComponentState::Running, 42);
+
+    if use_queued {
+        let _scope = QueuedCallbackScope::enter();
+        msgbus::publish_any(topic, &event);
+        drain_callbacks(10).unwrap();
+    } else {
+        msgbus::publish_any(topic, &event);
+    }
+
+    assert!(replaced.get());
+    let replacement = get_actor_unchecked::<TestDataActor>(&actor_id);
+    assert!(replacement.received_component_state_changes.is_empty());
+}
+
+#[rstest]
+fn test_subscribe_component_state_stale_live_actor_fails_closed_under_queued_delivery(
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+    trader_id: TraderId,
+) {
+    #[derive(Debug)]
+    struct AlternateActor {
+        core: DataActorCore,
+    }
+
+    nautilus_actor!(AlternateActor);
+
+    impl DataActor for AlternateActor {}
+
+    set_data_cmd_sender(Arc::new(SyncDataCommandSender));
+    *get_message_bus().borrow_mut() = MessageBus::default();
+
+    let shared_id = ActorId::new("STALE-LIVE-001");
+    let shared_ustr = shared_id.inner();
+
+    // Case 1: live actor A subscribed before register_actor while same-type busy B starts
+    let mut live_a = TestDataActor::new(DataActorConfig {
+        actor_id: Some(shared_id),
+        ..DataActorConfig::default()
+    });
+
+    live_a
+        .register(trader_id, clock.clone(), cache.clone())
+        .unwrap();
+    live_a.subscribe_component_state(None, Some(10));
+
+    let mut replacement_b = TestDataActor::new(DataActorConfig {
+        actor_id: Some(shared_id),
+        ..DataActorConfig::default()
+    });
+
+    replacement_b
+        .register(trader_id, clock.clone(), cache.clone())
+        .unwrap();
+    register_actor(replacement_b);
+
+    {
+        let _scope = QueuedCallbackScope::enter();
+        let entry = ActorEntry::<TestDataActor>::find(&shared_ustr).unwrap();
+        entry.step(|actor| actor.start()).unwrap().unwrap();
+        drain_callbacks(10).unwrap();
+    }
+
+    assert!(
+        get_actor_unchecked::<TestDataActor>(&shared_ustr)
+            .received_component_state_changes
+            .is_empty()
+    );
+    assert!(callback_failure().is_none());
+
+    // Case 2: live actor A (including after dispose) calling subscribe while different-type B
+    // occupies shared_id must neither bind to B nor latch InvalidDestination on drain
+    live_a.dispose().unwrap();
+    deregister_actor(&shared_ustr);
+
+    let mut alt_b = AlternateActor {
+        core: DataActorCore::new(DataActorConfig {
+            actor_id: Some(shared_id),
+            ..DataActorConfig::default()
+        }),
+    };
+
+    alt_b.register(trader_id, clock, cache).unwrap();
+    register_actor(alt_b);
+
+    live_a.subscribe_component_state(Some(ComponentId::from("Observed-001")), Some(10));
+
+    let target = ComponentId::from("Observed-001");
+    let topic = MessagingSwitchboard::component_state_changed_topic(target);
+    let event =
+        make_component_state_changed(trader_id, target.as_str(), ComponentState::Running, 42);
+
+    {
+        let _scope = QueuedCallbackScope::enter();
+        msgbus::publish_any(topic, &event);
+        drain_callbacks(10).unwrap();
+    }
+
+    assert!(callback_failure().is_none());
+    drop(live_a);
+}
+
+#[rstest]
+fn test_subscribe_component_state_resubscribe_does_not_update_priority(
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+    trader_id: TraderId,
+) {
+    let actor_id = register_data_actor(clock, cache, trader_id);
+    let mut actor = get_actor_unchecked::<TestDataActor>(&actor_id);
+    actor.start().unwrap();
+    actor.subscribe_component_state(None, Some(10));
+    actor.subscribe_component_state(None, Some(100));
+    drop(actor);
+
+    let topic =
+        MessagingSwitchboard::component_state_changed_topic(ComponentId::from("Observed-001"));
+    let subscriptions = get_message_bus().borrow_mut().matching_subscriptions(topic);
+    assert_eq!(subscriptions.len(), 1);
+    assert_eq!(subscriptions[0].priority, 10);
+}
+
+#[rstest]
+fn test_component_state_publishes_actual_transitions_in_order_and_skips_invalid(
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+    trader_id: TraderId,
+) {
+    *get_message_bus().borrow_mut() = MessageBus::default();
+    let received: Rc<RefCell<Vec<ComponentStateChanged>>> = Rc::new(RefCell::new(Vec::new()));
+    let sink = received.clone();
+    msgbus::subscribe_any(
+        MessagingSwitchboard::component_state_changed_pattern(None),
+        ShareableMessageHandler::from_typed(move |event: &ComponentStateChanged| {
+            sink.borrow_mut().push(event.clone());
+        }),
+        None,
+    );
+
+    clock.borrow_mut().set_time(UnixNanos::from(100));
+
+    let mut actor = TestDataActor::new(DataActorConfig {
+        actor_id: Some(ActorId::new("LIFE-ACTOR")),
+        ..DataActorConfig::default()
+    });
+
+    actor.register(trader_id, clock.clone(), cache).unwrap();
+    let actor_id = actor.actor_id().inner();
+    register_actor(actor);
+    let mut actor = get_actor_unchecked::<TestDataActor>(&actor_id);
+
+    clock.borrow_mut().set_time(UnixNanos::from(200));
+    assert!(actor.stop().is_err());
+
+    clock.borrow_mut().set_time(UnixNanos::from(300));
+    actor.start().unwrap();
+    assert!(actor.resume().is_err());
+
+    clock.borrow_mut().set_time(UnixNanos::from(400));
+    actor.stop().unwrap();
+
+    clock.borrow_mut().set_time(UnixNanos::from(500));
+    actor.resume().unwrap();
+
+    clock.borrow_mut().set_time(UnixNanos::from(600));
+    actor.degrade().unwrap();
+
+    clock.borrow_mut().set_time(UnixNanos::from(700));
+    actor.fault().unwrap();
+
+    let events = received.borrow();
+    let states: Vec<ComponentState> = events.iter().map(|e| e.state).collect();
+    let timestamps: Vec<u64> = events.iter().map(|e| e.ts_event.as_u64()).collect();
+    assert_eq!(
+        states,
+        vec![
+            ComponentState::Ready,
+            ComponentState::Starting,
+            ComponentState::Running,
+            ComponentState::Stopping,
+            ComponentState::Stopped,
+            ComponentState::Resuming,
+            ComponentState::Running,
+            ComponentState::Degrading,
+            ComponentState::Degraded,
+            ComponentState::Faulting,
+            ComponentState::Faulted,
+        ]
+    );
+    assert_eq!(
+        timestamps,
+        vec![100, 300, 300, 400, 400, 500, 500, 600, 600, 700, 700]
+    );
+    let mut unique_ids = AHashSet::new();
+
+    for event in events.iter() {
+        assert_eq!(event.trader_id, trader_id);
+        assert_eq!(event.component_id, actor_id);
+        assert_eq!(event.component_type, Ustr::from("TestDataActor"));
+        assert_eq!(event.ts_event, event.ts_init);
+        assert!(unique_ids.insert(event.event_id));
+    }
+}
+
+#[rstest]
+fn test_component_state_skips_unregistered_and_synchronous_self_reentry(
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+    trader_id: TraderId,
+) {
+    #[derive(Debug)]
+    struct SelfSubscribingActor {
+        core: DataActorCore,
+        observed: Vec<ComponentState>,
+    }
+
+    nautilus_actor!(SelfSubscribingActor);
+
+    impl DataActor for SelfSubscribingActor {
+        fn on_start(&mut self) -> anyhow::Result<()> {
+            self.subscribe_component_state(None, None);
+            Ok(())
+        }
+
+        fn on_component_state(&mut self, event: &ComponentStateChanged) -> anyhow::Result<()> {
+            self.observed.push(event.state);
+            Ok(())
+        }
+    }
+
+    *get_message_bus().borrow_mut() = MessageBus::default();
+    let bus_events: Rc<RefCell<Vec<ComponentState>>> = Rc::new(RefCell::new(Vec::new()));
+    let sink = bus_events.clone();
+    msgbus::subscribe_any(
+        MessagingSwitchboard::component_state_changed_pattern(None),
+        ShareableMessageHandler::from_typed(move |event: &ComponentStateChanged| {
+            sink.borrow_mut().push(event.state);
+        }),
+        None,
+    );
+
+    // Unregistered transition must not panic or publish
+    let mut unregistered = TestDataActor::new(DataActorConfig::default());
+    unregistered.initialize().unwrap();
+    assert!(bus_events.borrow().is_empty());
+
+    // Synchronous self-subscription skips self-delivery while transitioning to prevent aliasing
+    let sync_id = ActorId::new("SELF-SUB-SYNC");
+
+    let mut sync_actor = SelfSubscribingActor {
+        core: DataActorCore::new(DataActorConfig {
+            actor_id: Some(sync_id),
+            ..Default::default()
+        }),
+        observed: Vec::new(),
+    };
+
+    sync_actor
+        .register(trader_id, clock.clone(), cache.clone())
+        .unwrap();
+    register_actor(sync_actor);
+    get_actor_unchecked::<SelfSubscribingActor>(&sync_id.inner())
+        .start()
+        .unwrap();
+    assert!(
+        get_actor_unchecked::<SelfSubscribingActor>(&sync_id.inner())
+            .observed
+            .is_empty()
+    );
+    assert_eq!(
+        *bus_events.borrow(),
+        vec![
+            ComponentState::Ready,
+            ComponentState::Starting,
+            ComponentState::Running,
+        ]
+    );
+
+    // Queued delivery safely delivers self Running at the callback drain boundary
+    let _queued = super::QueuedCallbackScope::enter();
+    let queued_id = ActorId::new("SELF-SUB-QUEUED");
+
+    let mut queued_actor = SelfSubscribingActor {
+        core: DataActorCore::new(DataActorConfig {
+            actor_id: Some(queued_id),
+            ..Default::default()
+        }),
+        observed: Vec::new(),
+    };
+
+    queued_actor.register(trader_id, clock, cache).unwrap();
+    register_actor(queued_actor);
+    get_actor_unchecked::<SelfSubscribingActor>(&queued_id.inner())
+        .start()
+        .unwrap();
+    super::drain_callbacks(16).unwrap();
+    assert_eq!(
+        get_actor_unchecked::<SelfSubscribingActor>(&queued_id.inner()).observed,
+        vec![ComponentState::Running]
+    );
+}
+
+#[rstest]
+fn test_component_state_sync_observer_preserves_fifo_order_and_blocks_reentry(
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+    trader_id: TraderId,
+) {
+    #[derive(Debug)]
+    struct PeerStartingObserver {
+        core: DataActorCore,
+        peer_to_start: Option<Ustr>,
+        stop_self_result: Option<bool>,
+        self_signal_count: usize,
+        observed: Vec<(Ustr, ComponentState)>,
+    }
+
+    nautilus_actor!(PeerStartingObserver);
+
+    impl DataActor for PeerStartingObserver {
+        fn on_start(&mut self) -> anyhow::Result<()> {
+            self.subscribe_signal("self-sig", None);
+            self.subscribe_component_state(None, Some(100));
+            Ok(())
+        }
+
+        fn on_signal(&mut self, _signal: &Signal) -> anyhow::Result<()> {
+            self.self_signal_count += 1;
+            Ok(())
+        }
+
+        fn on_component_state(&mut self, event: &ComponentStateChanged) -> anyhow::Result<()> {
+            self.observed.push((event.component_id, event.state));
+            self.publish_signal("self-sig", "1".to_string(), UnixNanos::default());
+
+            if self.stop_self_result.is_none() {
+                let id = self.actor_id().inner();
+                self.stop_self_result = Some(stop_component(&id).is_err());
+            }
+
+            if event.state == ComponentState::Running
+                && let Some(peer_id) = self.peer_to_start.take()
+            {
+                get_actor_unchecked::<TestDataActor>(&peer_id)
+                    .start()
+                    .unwrap();
+            }
+
+            Ok(())
+        }
+    }
+
+    #[derive(Debug)]
+    struct SignalStartingObserver {
+        core: DataActorCore,
+        peer_to_start: Option<Ustr>,
+        signal_count: usize,
+        observed: Vec<(Ustr, ComponentState)>,
+    }
+
+    nautilus_actor!(SignalStartingObserver);
+
+    impl DataActor for SignalStartingObserver {
+        fn on_start(&mut self) -> anyhow::Result<()> {
+            self.subscribe_signal("kick", None);
+            self.subscribe_signal("echo", None);
+            self.subscribe_component_state(None, None);
+            Ok(())
+        }
+
+        fn on_signal(&mut self, _signal: &Signal) -> anyhow::Result<()> {
+            self.signal_count += 1;
+
+            if let Some(peer_id) = self.peer_to_start.take() {
+                get_actor_unchecked::<TestDataActor>(&peer_id)
+                    .start()
+                    .unwrap();
+            }
+
+            Ok(())
+        }
+
+        fn on_component_state(&mut self, event: &ComponentStateChanged) -> anyhow::Result<()> {
+            self.observed.push((event.component_id, event.state));
+            Ok(())
+        }
+    }
+
+    #[derive(Debug)]
+    struct StartPeerOnStartActor {
+        core: DataActorCore,
+        peer_id: Ustr,
+        signals: usize,
+    }
+
+    nautilus_actor!(StartPeerOnStartActor);
+
+    impl DataActor for StartPeerOnStartActor {
+        fn on_start(&mut self) -> anyhow::Result<()> {
+            self.subscribe_signal("during-start", None);
+            start_component(&self.peer_id)?;
+            Ok(())
+        }
+
+        fn on_signal(&mut self, _signal: &Signal) -> anyhow::Result<()> {
+            self.signals += 1;
+            Ok(())
+        }
+    }
+
+    *get_message_bus().borrow_mut() = MessageBus::default();
+
+    let peer_b_id = ActorId::new("PEER-B");
+    let peer_c_id = ActorId::new("PEER-C");
+    let peer_d_id = ActorId::new("PEER-D");
+    let observer_id = ActorId::new("OBS-REENTRY");
+    let low_observer_id = ActorId::new("OBS-LOW");
+    let signal_observer_id = ActorId::new("OBS-SIGNAL");
+
+    for id in [peer_b_id, peer_c_id, peer_d_id] {
+        let mut peer = TestDataActor::new(DataActorConfig {
+            actor_id: Some(id),
+            ..Default::default()
+        });
+
+        peer.register(trader_id, clock.clone(), cache.clone())
+            .unwrap();
+        register_actor(peer);
+    }
+
+    let mut low_observer = TestDataActor::new(DataActorConfig {
+        actor_id: Some(low_observer_id),
+        ..Default::default()
+    });
+
+    low_observer
+        .register(trader_id, clock.clone(), cache.clone())
+        .unwrap();
+    register_actor(low_observer);
+
+    {
+        let mut low = get_actor_unchecked::<TestDataActor>(&low_observer_id.inner());
+        low.start().unwrap();
+        low.subscribe_component_state(None, Some(10));
+    }
+
+    let mut observer = PeerStartingObserver {
+        core: DataActorCore::new(DataActorConfig {
+            actor_id: Some(observer_id),
+            ..Default::default()
+        }),
+        peer_to_start: Some(peer_c_id.inner()),
+        stop_self_result: None,
+        self_signal_count: 0,
+        observed: Vec::new(),
+    };
+
+    observer
+        .register(trader_id, clock.clone(), cache.clone())
+        .unwrap();
+    register_component_actor(observer);
+    start_component(&observer_id.inner()).unwrap();
+
+    get_actor_unchecked::<TestDataActor>(&peer_b_id.inner())
+        .start()
+        .unwrap();
+
+    assert_eq!(
+        get_actor_unchecked::<TestDataActor>(&peer_c_id.inner()).state(),
+        ComponentState::Running
+    );
+
+    let expected_order = vec![
+        (peer_b_id.inner(), ComponentState::Starting),
+        (peer_b_id.inner(), ComponentState::Running),
+        (peer_c_id.inner(), ComponentState::Starting),
+        (peer_c_id.inner(), ComponentState::Running),
+    ];
+
+    {
+        let high = get_actor_unchecked::<PeerStartingObserver>(&observer_id.inner());
+        assert_eq!(high.stop_self_result, Some(true));
+        assert_eq!(high.self_signal_count, 0);
+        assert_eq!(high.observed, expected_order);
+    }
+
+    let low_events: Vec<(Ustr, ComponentState)> =
+        get_actor_unchecked::<TestDataActor>(&low_observer_id.inner())
+            .received_component_state_changes
+            .iter()
+            .filter(|e| e.component_id == peer_b_id.inner() || e.component_id == peer_c_id.inner())
+            .map(|e| (e.component_id, e.state))
+            .collect();
+    assert_eq!(low_events, expected_order);
+
+    // Starting a peer from on_signal must not reenter the active signal handler mutably,
+    // and a peer Starting subscriber calling stop_component on the active signal handler must fail
+    let mut signal_observer = SignalStartingObserver {
+        core: DataActorCore::new(DataActorConfig {
+            actor_id: Some(signal_observer_id),
+            ..Default::default()
+        }),
+        peer_to_start: Some(peer_d_id.inner()),
+        signal_count: 0,
+        observed: Vec::new(),
+    };
+
+    signal_observer
+        .register(trader_id, clock.clone(), cache.clone())
+        .unwrap();
+    register_component_actor(signal_observer);
+    start_component(&signal_observer_id.inner()).unwrap();
+
+    let stop_signal_obs_err: Rc<RefCell<Option<bool>>> = Rc::new(RefCell::new(None));
+    let stop_signal_obs_sink = stop_signal_obs_err.clone();
+    let entry_busy_err: Rc<RefCell<Option<bool>>> = Rc::new(RefCell::new(None));
+    let entry_busy_sink = entry_busy_err.clone();
+    let echo_publisher_id = low_observer_id.inner();
+    msgbus::subscribe_any(
+        MessagingSwitchboard::component_state_changed_pattern(Some(ComponentId::from(peer_d_id))),
+        ShareableMessageHandler::from_typed(move |event: &ComponentStateChanged| {
+            if event.state == ComponentState::Starting {
+                *stop_signal_obs_sink.borrow_mut() =
+                    Some(stop_component(&signal_observer_id.inner()).is_err());
+                let entry = super::registry::ActorEntry::<SignalStartingObserver>::find(
+                    &signal_observer_id.inner(),
+                )
+                .unwrap();
+                *entry_busy_sink.borrow_mut() = Some(matches!(
+                    entry.step(|_| ()),
+                    Err(super::registry::ActorAccessError::Busy)
+                ));
+                get_actor_unchecked::<TestDataActor>(&echo_publisher_id).publish_signal(
+                    "echo",
+                    "1".to_string(),
+                    UnixNanos::default(),
+                );
+            }
+        }),
+        None,
+    );
+
+    get_actor_unchecked::<TestDataActor>(&low_observer_id.inner()).publish_signal(
+        "kick",
+        "1".to_string(),
+        UnixNanos::default(),
+    );
+
+    assert_eq!(
+        get_actor_unchecked::<TestDataActor>(&peer_d_id.inner()).state(),
+        ComponentState::Running
+    );
+    assert_eq!(*stop_signal_obs_err.borrow(), Some(true));
+    assert_eq!(*entry_busy_err.borrow(), Some(true));
+
+    {
+        let obs = get_actor_unchecked::<SignalStartingObserver>(&signal_observer_id.inner());
+        assert_eq!(obs.signal_count, 1);
+        assert!(obs.observed.is_empty());
+    }
+
+    // Observer publishing a signal back to the transitioning component during sync transition_state
+    // must not reenter the transitioning component while `&mut self` is live
+    let target_id = ActorId::new("SIG-TARGET");
+
+    let mut target = TestDataActor::new(DataActorConfig {
+        actor_id: Some(target_id),
+        ..Default::default()
+    });
+
+    target
+        .register(trader_id, clock.clone(), cache.clone())
+        .unwrap();
+    register_actor(target);
+
+    {
+        let mut target_ref = get_actor_unchecked::<TestDataActor>(&target_id.inner());
+        target_ref.start().unwrap();
+        target_ref.subscribe_signal("reenter-target", None);
+        target_ref.stop().unwrap();
+    }
+
+    let publisher_id = low_observer_id.inner();
+    msgbus::subscribe_any(
+        MessagingSwitchboard::component_state_changed_pattern(Some(ComponentId::from(target_id))),
+        ShareableMessageHandler::from_typed(move |event: &ComponentStateChanged| {
+            if event.state == ComponentState::Running {
+                get_actor_unchecked::<TestDataActor>(&publisher_id).publish_signal(
+                    "reenter-target",
+                    "1".to_string(),
+                    UnixNanos::default(),
+                );
+            }
+        }),
+        None,
+    );
+
+    get_actor_unchecked::<TestDataActor>(&target_id.inner())
+        .resume()
+        .unwrap();
+    assert!(
+        get_actor_unchecked::<TestDataActor>(&target_id.inner())
+            .received_signals
+            .is_empty()
+    );
+
+    // Native on_start running via start_component -> detach -> component::step must mark the
+    // actor active so a peer state subscriber cannot deliver signals back into it
+    let peer_e_id = ActorId::new("PEER-E");
+    let starter_id = ActorId::new("STARTER-ON-START");
+
+    let mut peer_e = TestDataActor::new(DataActorConfig {
+        actor_id: Some(peer_e_id),
+        ..Default::default()
+    });
+
+    peer_e
+        .register(trader_id, clock.clone(), cache.clone())
+        .unwrap();
+    register_component_actor(peer_e);
+
+    let mut starter = StartPeerOnStartActor {
+        core: DataActorCore::new(DataActorConfig {
+            actor_id: Some(starter_id),
+            ..Default::default()
+        }),
+        peer_id: peer_e_id.inner(),
+        signals: 0,
+    };
+
+    starter.register(trader_id, clock, cache).unwrap();
+    register_component_actor(starter);
+
+    let starter_busy_in_peer_event: Rc<RefCell<Option<bool>>> = Rc::new(RefCell::new(None));
+    let starter_busy_sink = starter_busy_in_peer_event.clone();
+    let pub_id = low_observer_id.inner();
+    msgbus::subscribe_any(
+        MessagingSwitchboard::component_state_changed_pattern(Some(ComponentId::from(peer_e_id))),
+        ShareableMessageHandler::from_typed(move |event: &ComponentStateChanged| {
+            if event.state == ComponentState::Starting {
+                let entry =
+                    super::registry::ActorEntry::<StartPeerOnStartActor>::find(&starter_id.inner())
+                        .unwrap();
+                *starter_busy_sink.borrow_mut() = Some(matches!(
+                    entry.step(|_| ()),
+                    Err(super::registry::ActorAccessError::Busy)
+                ));
+                get_actor_unchecked::<TestDataActor>(&pub_id).publish_signal(
+                    "during-start",
+                    "1".to_string(),
+                    UnixNanos::default(),
+                );
+            }
+        }),
+        None,
+    );
+
+    start_component(&starter_id.inner()).unwrap();
+    assert_eq!(*starter_busy_in_peer_event.borrow(), Some(true));
+    assert_eq!(
+        get_actor_unchecked::<StartPeerOnStartActor>(&starter_id.inner()).signals,
+        0
+    );
+}
+
+#[rstest]
+fn test_component_state_fails_without_mutating_when_clock_or_bus_borrowed(
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+    trader_id: TraderId,
+) {
+    *get_message_bus().borrow_mut() = MessageBus::default();
+    let received: Rc<RefCell<Vec<ComponentState>>> = Rc::new(RefCell::new(Vec::new()));
+    let sink = received.clone();
+    msgbus::subscribe_any(
+        MessagingSwitchboard::component_state_changed_pattern(None),
+        ShareableMessageHandler::from_typed(move |event: &ComponentStateChanged| {
+            sink.borrow_mut().push(event.state);
+        }),
+        None,
+    );
+
+    let actor_id = ActorId::new("BORROW-GUARD-ACTOR");
+
+    let mut actor = TestDataActor::new(DataActorConfig {
+        actor_id: Some(actor_id),
+        ..Default::default()
+    });
+
+    // Failed registration under borrowed bus or shared clock borrow must remain retryable
+    {
+        let bus = get_message_bus();
+        let _bus_guard = bus.borrow();
+        assert!(
+            actor
+                .register(trader_id, clock.clone(), cache.clone())
+                .is_err()
+        );
+    }
+
+    assert_eq!(actor.state(), ComponentState::PreInitialized);
+    assert!(received.borrow().is_empty());
+
+    {
+        let _clock_ref = clock.borrow();
+        assert!(
+            actor
+                .register(trader_id, clock.clone(), cache.clone())
+                .is_err()
+        );
+    }
+
+    assert_eq!(actor.state(), ComponentState::PreInitialized);
+    assert!(received.borrow().is_empty());
+
+    actor.register(trader_id, clock.clone(), cache).unwrap();
+    assert_eq!(*received.borrow(), vec![ComponentState::Ready]);
+    received.borrow_mut().clear();
+
+    {
+        let _clock_guard = clock.borrow_mut();
+        assert!(actor.start().is_err());
+    }
+
+    assert_eq!(actor.state(), ComponentState::Ready);
+    assert!(received.borrow().is_empty());
+
+    {
+        let bus = get_message_bus();
+        let _bus_guard = bus.borrow();
+        assert!(actor.start().is_err());
+    }
+
+    assert_eq!(actor.state(), ComponentState::Ready);
+    assert!(received.borrow().is_empty());
+
+    actor.start().unwrap();
+    assert_eq!(actor.state(), ComponentState::Running);
+    assert_eq!(
+        *received.borrow(),
+        vec![ComponentState::Starting, ComponentState::Running]
+    );
 }
 
 #[rstest]
@@ -11249,4 +12265,401 @@ fn test_update_subscriptions_bar_replay_cannot_revive_cleared_callbacks(
         *log.borrow(),
         [completed(None), completed(None), live(5)].concat()
     );
+}
+
+#[rstest]
+#[case::run_lifecycle(false)]
+#[case::actor_entry_step(true)]
+fn test_sync_terminal_response_during_resuming_completes_after_lifecycle_step(
+    #[case] via_entry_step: bool,
+) {
+    use crate::{
+        actor::registry::ActorEntry,
+        component::{Lifecycle, get_component, register_component_actor, run_lifecycle},
+    };
+
+    set_data_cmd_sender(Arc::new(SyncDataCommandSender));
+    *get_message_bus().borrow_mut() = MessageBus::default();
+    let bar_type = warmup_time_bar_type();
+    let log = WarmupLog::default();
+
+    let mut actor = BarWarmupActor {
+        core: DataActorCore::new(DataActorConfig::default()),
+        log: log.clone(),
+        unsubscribe_on_response: None,
+        respond_on_completion: None,
+        publish_on_history: None,
+        republish: None,
+        record_running: false,
+        group_on_bar: None,
+        unsubscribe_on_bar: None,
+        rewarm_on_bar: None,
+    };
+
+    actor.register(trader_id(), clock(), cache()).unwrap();
+    let actor_id = actor.actor_id().inner();
+    register_component_actor(actor);
+    start_component(&actor_id).unwrap();
+
+    let request_id = request_warmup_bars(&actor_id, bar_type, true);
+
+    assert!(
+        get_actor_unchecked::<BarWarmupActor>(&actor_id)
+            .core()
+            .is_pending_request(&request_id)
+    );
+
+    stop_component(&actor_id).unwrap();
+
+    let delivered_during_resume = Rc::new(Cell::new(false));
+    let delivered_cb = delivered_during_resume.clone();
+    msgbus::subscribe_any(
+        MessagingSwitchboard::component_state_changed_pattern(Some(ComponentId::from(
+            actor_id.as_str(),
+        ))),
+        ShareableMessageHandler::from_typed(move |event: &ComponentStateChanged| {
+            if event.state == ComponentState::Resuming {
+                delivered_cb.set(true);
+                msgbus::send_response_envelope(&DataResponseEnvelope::terminal(request_id, None));
+            }
+        }),
+        None,
+    );
+
+    if via_entry_step {
+        ActorEntry::<BarWarmupActor>::find(&actor_id)
+            .unwrap()
+            .step(Component::resume)
+            .unwrap()
+            .unwrap();
+    } else {
+        let component = get_component(&actor_id).unwrap();
+        // SAFETY: No overlapping reference to the component is held
+        unsafe { run_lifecycle(&component, Lifecycle::Resume) }.unwrap();
+    }
+
+    assert!(delivered_during_resume.get());
+    assert!(
+        !get_actor_unchecked::<BarWarmupActor>(&actor_id)
+            .core()
+            .is_pending_request(&request_id)
+    );
+    assert_eq!(*log.borrow(), completed(None));
+}
+
+#[rstest]
+fn test_sync_native_component_state_observer_completes_own_pending_response_on_ready() {
+    use indexmap::IndexMap;
+
+    use crate::component::{publish_component_state_changed, register_component_actor};
+
+    #[derive(Debug)]
+    struct ReadyResponseObserverActor {
+        core: DataActorCore,
+        target_component_id: ComponentId,
+        observed_ready: Rc<Cell<bool>>,
+        completed_responses: Rc<RefCell<Vec<UUID4>>>,
+        first_request_id: Option<UUID4>,
+        nested_request_id: Option<UUID4>,
+    }
+
+    nautilus_actor!(ReadyResponseObserverActor);
+
+    impl DataActor for ReadyResponseObserverActor {
+        fn on_component_state(&mut self, event: &ComponentStateChanged) -> anyhow::Result<()> {
+            if event.component_id == self.target_component_id.inner()
+                && event.state == ComponentState::Ready
+            {
+                self.observed_ready.set(true);
+
+                if let Some(request_id) = self.first_request_id.take() {
+                    msgbus::send_response_envelope(&DataResponseEnvelope::terminal(
+                        request_id, None,
+                    ));
+                }
+            }
+
+            Ok(())
+        }
+
+        fn on_data_response(&mut self, response: &DataResponseEnvelope) -> anyhow::Result<()> {
+            if response.completed() {
+                self.completed_responses
+                    .borrow_mut()
+                    .push(*response.correlation_id());
+
+                if let Some(nested_id) = self.nested_request_id.take() {
+                    msgbus::send_response_envelope(&DataResponseEnvelope::terminal(
+                        nested_id, None,
+                    ));
+                }
+            }
+
+            Ok(())
+        }
+    }
+
+    set_data_cmd_sender(Arc::new(SyncDataCommandSender));
+    *get_message_bus().borrow_mut() = MessageBus::default();
+    let bar_type = warmup_time_bar_type();
+    let target_component_id = ComponentId::from("ObservedTarget-001");
+    let observed_ready = Rc::new(Cell::new(false));
+    let completed_responses = Rc::new(RefCell::new(Vec::new()));
+
+    let mut actor = ReadyResponseObserverActor {
+        core: DataActorCore::new(DataActorConfig::default()),
+        target_component_id,
+        observed_ready: observed_ready.clone(),
+        completed_responses: completed_responses.clone(),
+        first_request_id: None,
+        nested_request_id: None,
+    };
+
+    actor.register(trader_id(), clock(), cache()).unwrap();
+    let actor_id = actor.actor_id().inner();
+    register_component_actor(actor);
+    start_component(&actor_id).unwrap();
+
+    let (first_request_id, nested_request_id) = {
+        let mut actor = get_actor_unchecked::<ReadyResponseObserverActor>(&actor_id);
+        actor.subscribe_component_state(Some(target_component_id), None);
+        let first_request_id = actor
+            .request_bars(
+                bar_type,
+                None,
+                None,
+                None,
+                None,
+                Some(update_subscriptions_params(true)),
+            )
+            .unwrap();
+        let nested_request_id = actor
+            .request_bars(
+                warmup_other_bar_type(),
+                None,
+                None,
+                None,
+                None,
+                Some(update_subscriptions_params(false)),
+            )
+            .unwrap();
+        actor.first_request_id = Some(first_request_id);
+        actor.nested_request_id = Some(nested_request_id);
+        (first_request_id, nested_request_id)
+    };
+
+    {
+        let actor = get_actor_unchecked::<ReadyResponseObserverActor>(&actor_id);
+        assert!(actor.core().is_pending_request(&first_request_id));
+        assert!(actor.core().is_pending_request(&nested_request_id));
+    }
+
+    let event = ComponentStateChanged::new(
+        trader_id(),
+        target_component_id.inner(),
+        Ustr::from("TestDataActor"),
+        ComponentState::Ready,
+        IndexMap::new(),
+        UUID4::new(),
+        UnixNanos::default(),
+        UnixNanos::default(),
+    );
+
+    publish_component_state_changed(&event);
+
+    assert!(observed_ready.get());
+    assert_eq!(
+        *completed_responses.borrow(),
+        vec![first_request_id, nested_request_id]
+    );
+    let actor = get_actor_unchecked::<ReadyResponseObserverActor>(&actor_id);
+    assert!(!actor.core().is_pending_request(&first_request_id));
+    assert!(!actor.core().is_pending_request(&nested_request_id));
+}
+
+#[rstest]
+fn test_sync_deliver_peer_lifecycle_defers_outer_actor_response_until_deliver_returns() {
+    use crate::component::register_component_actor;
+
+    #[derive(Debug)]
+    struct PeerStartOnBarActor {
+        core: DataActorCore,
+        peer_id: Ustr,
+        in_on_bar: Rc<Cell<bool>>,
+        reentered_during_on_bar: Rc<Cell<bool>>,
+        completed_count: Rc<Cell<usize>>,
+    }
+
+    nautilus_actor!(PeerStartOnBarActor);
+
+    impl DataActor for PeerStartOnBarActor {
+        fn on_bar(&mut self, _bar: &Bar) -> anyhow::Result<()> {
+            self.in_on_bar.set(true);
+            start_component(&self.peer_id)?;
+            self.in_on_bar.set(false);
+            Ok(())
+        }
+
+        fn on_data_response(&mut self, response: &DataResponseEnvelope) -> anyhow::Result<()> {
+            if response.completed() {
+                if self.in_on_bar.get() {
+                    self.reentered_during_on_bar.set(true);
+                }
+
+                self.completed_count.set(self.completed_count.get() + 1);
+            }
+
+            Ok(())
+        }
+    }
+
+    set_data_cmd_sender(Arc::new(SyncDataCommandSender));
+    *get_message_bus().borrow_mut() = MessageBus::default();
+    let bar_type = warmup_time_bar_type();
+
+    let mut peer = TestDataActor::new(DataActorConfig {
+        actor_id: Some(ActorId::from("SyncDeliverPeer-001")),
+        ..Default::default()
+    });
+
+    peer.register(trader_id(), clock(), cache()).unwrap();
+    let peer_id = peer.actor_id().inner();
+    register_component_actor(peer);
+
+    let in_on_bar = Rc::new(Cell::new(false));
+    let reentered_during_on_bar = Rc::new(Cell::new(false));
+    let completed_count = Rc::new(Cell::new(0));
+
+    let mut outer = PeerStartOnBarActor {
+        core: DataActorCore::new(DataActorConfig {
+            actor_id: Some(ActorId::from("SyncDeliverOuter-001")),
+            ..Default::default()
+        }),
+        peer_id,
+        in_on_bar,
+        reentered_during_on_bar: reentered_during_on_bar.clone(),
+        completed_count: completed_count.clone(),
+    };
+
+    outer.register(trader_id(), clock(), cache()).unwrap();
+    let outer_id = outer.actor_id().inner();
+    register_component_actor(outer);
+    start_component(&outer_id).unwrap();
+
+    let request_id = {
+        let mut actor = get_actor_unchecked::<PeerStartOnBarActor>(&outer_id);
+        actor.subscribe_bars(bar_type, None, None);
+        actor
+            .request_bars(
+                warmup_other_bar_type(),
+                None,
+                None,
+                None,
+                None,
+                Some(update_subscriptions_params(false)),
+            )
+            .unwrap()
+    };
+
+    msgbus::subscribe_any(
+        MessagingSwitchboard::component_state_changed_pattern(Some(ComponentId::from(
+            peer_id.as_str(),
+        ))),
+        ShareableMessageHandler::from_typed(move |event: &ComponentStateChanged| {
+            if event.state == ComponentState::Starting {
+                msgbus::send_response_envelope(&DataResponseEnvelope::terminal(request_id, None));
+            }
+        }),
+        None,
+    );
+
+    publish_warmup_bar(bar_type, 1);
+
+    assert!(!reentered_during_on_bar.get());
+    assert_eq!(completed_count.get(), 1);
+    assert!(
+        !get_actor_unchecked::<PeerStartOnBarActor>(&outer_id)
+            .core()
+            .is_pending_request(&request_id)
+    );
+}
+
+#[rstest]
+fn test_sync_deliver_direct_self_stop_completes_pending_response_after_deliver() {
+    use crate::component::register_component_actor;
+
+    #[derive(Debug)]
+    struct SelfStopOnBarActor {
+        core: DataActorCore,
+        completed_count: Rc<Cell<usize>>,
+    }
+
+    nautilus_actor!(SelfStopOnBarActor);
+
+    impl DataActor for SelfStopOnBarActor {
+        fn on_bar(&mut self, _bar: &Bar) -> anyhow::Result<()> {
+            self.stop()?;
+            Ok(())
+        }
+
+        fn on_data_response(&mut self, response: &DataResponseEnvelope) -> anyhow::Result<()> {
+            if response.completed() {
+                self.completed_count.set(self.completed_count.get() + 1);
+            }
+
+            Ok(())
+        }
+    }
+
+    set_data_cmd_sender(Arc::new(SyncDataCommandSender));
+    *get_message_bus().borrow_mut() = MessageBus::default();
+    let bar_type = warmup_time_bar_type();
+    let completed_count = Rc::new(Cell::new(0));
+
+    let mut actor = SelfStopOnBarActor {
+        core: DataActorCore::new(DataActorConfig {
+            actor_id: Some(ActorId::from("SyncSelfStop-001")),
+            ..Default::default()
+        }),
+        completed_count: completed_count.clone(),
+    };
+
+    actor.register(trader_id(), clock(), cache()).unwrap();
+    let actor_id = actor.actor_id().inner();
+    register_component_actor(actor);
+    start_component(&actor_id).unwrap();
+
+    let request_id = {
+        let mut actor = get_actor_unchecked::<SelfStopOnBarActor>(&actor_id);
+        actor.subscribe_bars(bar_type, None, None);
+        actor
+            .request_bars(
+                warmup_other_bar_type(),
+                None,
+                None,
+                None,
+                None,
+                Some(update_subscriptions_params(false)),
+            )
+            .unwrap()
+    };
+
+    msgbus::subscribe_any(
+        MessagingSwitchboard::component_state_changed_pattern(Some(ComponentId::from(
+            actor_id.as_str(),
+        ))),
+        ShareableMessageHandler::from_typed(move |event: &ComponentStateChanged| {
+            if event.state == ComponentState::Stopping {
+                msgbus::send_response_envelope(&DataResponseEnvelope::terminal(request_id, None));
+            }
+        }),
+        None,
+    );
+
+    publish_warmup_bar(bar_type, 1);
+
+    let actor = get_actor_unchecked::<SelfStopOnBarActor>(&actor_id);
+    assert_eq!(actor.state(), ComponentState::Stopped);
+    assert_eq!(completed_count.get(), 1);
+    assert!(!actor.core().is_pending_request(&request_id));
 }

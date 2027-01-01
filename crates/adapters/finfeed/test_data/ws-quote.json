@@ -1,0 +1,11 @@
+{
+  "type": "quote",
+  "exchange_id": "KALSHI",
+  "market_id": "WILL-IT-RAIN_YES",
+  "ask": 0.66,
+  "bid": 0.64,
+  "ask_size": 500,
+  "bid_size": 300,
+  "timestamp": "2026-06-23T12:34:56.7890000Z",
+  "time_received": "2026-06-23T12:34:56.8010000Z"
+}

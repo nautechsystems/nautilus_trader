@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -162,7 +162,7 @@ impl KalshiHttpClient {
                 .await
             {
                 Ok(candles) => records = Some(candles),
-                Err(e) if settled.is_some() && missing(&e) => {}
+                Err(e) if settled.is_some() && e.is_not_found() => {}
                 Err(e) => return Err(e),
             }
         }
@@ -173,7 +173,7 @@ impl KalshiHttpClient {
                 .await
             {
                 Ok(candles) => records.get_or_insert_with(Vec::new).extend(candles),
-                Err(e) if records.is_some() && missing(&e) => {}
+                Err(e) if records.is_some() && e.is_not_found() => {}
                 Err(e) => return Err(e),
             }
         }
@@ -236,15 +236,6 @@ fn merge_trade(
     }
 
     Ok(())
-}
-
-fn missing(error: &KalshiHttpError) -> bool {
-    matches!(
-        error,
-        KalshiHttpError::Http { status: 404, .. }
-            | KalshiHttpError::Venue { status: 404, .. }
-            | KalshiHttpError::Status(404)
-    )
 }
 
 fn merge_candles(

@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -25,6 +25,9 @@ mod defi_currency;
 
 #[cfg(all(target_os = "linux", any(feature = "redis", feature = "postgres")))]
 mod order_list_restart;
+
+#[cfg(all(target_os = "linux", any(feature = "redis", feature = "postgres")))]
+mod position_archive_restart;
 
 #[cfg(all(target_os = "linux", any(feature = "redis", feature = "postgres")))]
 mod position_flip;

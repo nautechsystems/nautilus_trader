@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -201,7 +201,7 @@ impl ParquetDataCatalog {
     ) -> anyhow::Result<Option<u64>> {
         let intervals = self.get_intervals(data_type, identifier)?;
 
-        Ok(intervals.last().map(|interval| interval.1))
+        Ok(intervals.into_iter().map(|(_, end)| end).max())
     }
 
     /// Gets the time intervals covered by Parquet files for a specific data type and identifier.

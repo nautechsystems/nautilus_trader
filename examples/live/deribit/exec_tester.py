@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -------------------------------------------------------------------------------------------------
-#  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+#  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 #  https://nautechsystems.io
 #
 #  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -17,9 +17,9 @@
 Test Deribit execution with the built-in ExecTester strategy.
 
 This example connects to the Deribit testnet and places live testnet orders. On start it
-opens a position with an IOC order, then maintains post-only limit quotes on both sides
-of the book. On stop it cancels all orders and closes all positions. The strategy has no
-alpha advantage whatsoever and is not intended for production trading.
+opens a position with a market order, then maintains post-only limit quotes on both
+sides of the book. On stop it cancels all orders and closes all positions. The strategy
+has no alpha advantage whatsoever and is not intended for production trading.
 
 """
 
@@ -41,7 +41,6 @@ from nautilus_trader.model import ClientId
 from nautilus_trader.model import InstrumentId
 from nautilus_trader.model import Quantity
 from nautilus_trader.model import StrategyId
-from nautilus_trader.model import TimeInForce
 from nautilus_trader.model import TraderId
 from nautilus_trader.testkit import ExecTester
 from nautilus_trader.testkit import ExecTesterConfig
@@ -100,7 +99,6 @@ def main() -> None:
                 subscribe_trades=True,
                 open_position_on_start_qty=Decimal(ORDER_QTY),
                 open_position_on_first_quote=True,
-                open_position_time_in_force=TimeInForce.IOC,
                 enable_limit_buys=True,
                 enable_limit_sells=True,
                 tob_offset_ticks=TOB_OFFSET_TICKS,

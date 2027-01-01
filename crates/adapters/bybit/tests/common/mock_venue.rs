@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -881,7 +881,7 @@ pub(super) async fn handle_text_message(
         Some("subscribe") => handle_subscription_message(socket, state, &value).await,
         Some(
             "order.create" | "order.create-batch" | "order.amend" | "order.cancel"
-            | "order.amend-batch",
+            | "order.amend-batch" | "order.cancel-batch",
         ) => handle_order_message(socket, state, op.unwrap(), &value).await,
         _ => true,
     }

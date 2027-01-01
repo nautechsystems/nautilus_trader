@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -31,20 +31,11 @@ use serde::{Deserialize, Deserializer};
 /// - The hexadecimal value is too large to fit in a u64.
 /// - The hex string is longer than 16 characters (excluding 0x prefix).
 pub fn from_str_hex_to_u64(hex_string: &str) -> Result<u64, std::num::ParseIntError> {
-    let without_prefix = if hex_string.starts_with("0x") || hex_string.starts_with("0X") {
-        &hex_string[2..]
-    } else {
-        hex_string
-    };
+    let without_prefix = strip_hex_prefix(hex_string);
 
-    // A `u64` can hold 16 full hex characters (0xffff_ffff_ffff_ffff). Anything longer is a
-    // guaranteed overflow so we proactively short-circuit with the same error type that the
-    // native parser would return. We build this error once via an intentionally-overflowing
-    // parse call and reuse it whenever necessary (this avoids the `unwrap_err()` call in hot
-    // paths).
+    // Reject more than 16 digits, including zero-padded values that would fit in a `u64`
     if without_prefix.len() > 16 {
-        // Force-generate the standard overflow error and return it. This keeps the public API
-        // identical to the branch that would have overflowed inside `from_str_radix`.
+        // `ParseIntError` has no public constructor, so force the standard overflow error
         return Err(u64::from_str_radix("ffffffffffffffffffffffff", 16).unwrap_err());
     }
 
@@ -102,18 +93,16 @@ where
     let opt = Option::<String>::deserialize(deserializer)?;
     match opt {
         None => Ok(None),
-        Some(hex_string) => {
-            let without_prefix = if hex_string.starts_with("0x") || hex_string.starts_with("0X") {
-                &hex_string[2..]
-            } else {
-                hex_string.as_str()
-            };
-
-            U256::from_str_radix(without_prefix, 16)
-                .map(Some)
-                .map_err(serde::de::Error::custom)
-        }
+        Some(hex_string) => U256::from_str_radix(strip_hex_prefix(&hex_string), 16)
+            .map(Some)
+            .map_err(serde::de::Error::custom),
     }
+}
+
+fn strip_hex_prefix(s: &str) -> &str {
+    s.strip_prefix("0x")
+        .or_else(|| s.strip_prefix("0X"))
+        .unwrap_or(s)
 }
 
 /// Custom deserializer function for hex timestamps to convert hex seconds to `UnixNanos`.

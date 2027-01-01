@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -4142,6 +4142,61 @@ mod tests {
             }
             other => panic!("expected a failed request, was {other:?}"),
         }
+    }
+
+    // A request whose start equals its end asks for the bar that closes then, as the old contract
+    // of a continuous future is asked at the roll
+    #[rstest]
+    #[tokio::test]
+    async fn test_request_bars_with_start_at_end_returns_the_bar_closing_then() {
+        use nautilus_model::instruments::stubs::equity_aapl;
+
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        nautilus_common::live::runner::replace_data_event_sender(sender);
+        let config = InteractiveBrokersDataClientConfig::default();
+        let provider = Arc::new(
+            InteractiveBrokersInstrumentProvider::new(config.instrument_provider.clone()).unwrap(),
+        );
+        provider.insert_test_instrument(equity_aapl().into(), 265_598, 1);
+        let mut client =
+            InteractiveBrokersDataClient::new(*IB_CLIENT_ID, config, provider).unwrap();
+        // The handshake and one page, whose bars open at 12:15 and 12:35
+        let mut exchanges: Vec<IbExchange> = serde_json::from_str(include_str!(
+            "../../test_data/historical_bar_responses.json"
+        ))
+        .unwrap();
+        exchanges.truncate(2);
+        let (ib, done_tx, server) = instrument_replay_connection(exchanges).await;
+        client.ib_client = Some(ib);
+        let bar_type = BarType::from("AAPL.XNAS-1-MINUTE-LAST-EXTERNAL");
+        let close = "2026-09-24T12:16:00Z".parse::<jiff::Timestamp>().unwrap();
+
+        client
+            .request_bars(RequestBars::new(
+                bar_type,
+                Some(close),
+                Some(close),
+                None,
+                Some(*IB_CLIENT_ID),
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+            ))
+            .unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let DataEvent::Response(DataResponse::Bars(response)) = event else {
+            panic!("expected a bars response, was {event:?}");
+        };
+        let times: Vec<_> = response.data.iter().map(|bar| bar.ts_event).collect();
+        assert_eq!(times, vec![datetime_to_unix_nanos(close)]);
+
+        client.ib_client.as_ref().unwrap().disconnect().await;
+        done_tx.send(()).unwrap();
+        server.await.unwrap();
     }
 
     #[rstest]

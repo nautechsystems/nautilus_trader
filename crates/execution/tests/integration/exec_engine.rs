@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -40,7 +40,8 @@ use nautilus_common::{
         },
     },
     msgbus::{
-        self, MessageBus, MessagingSwitchboard, TypedHandler, TypedIntoHandler,
+        self, MessageBus, MessagingSwitchboard, TypedHandler, TypedIntoHandler, get_message_bus,
+        set_message_bus,
         stubs::{
             TypedIntoMessageSavingHandler, get_any_saving_handler,
             get_typed_into_message_saving_handler,
@@ -68,9 +69,9 @@ use nautilus_model::{
         OrderSide, OrderStatus, OrderType, PositionSide, TimeInForce, TriggerType,
     },
     events::{
-        AccountState, OrderCancelRejected, OrderCanceled, OrderEventAny, OrderExpired, OrderFilled,
-        OrderModifyRejected, OrderPendingCancel, OrderPendingUpdate, OrderRejected, OrderUpdated,
-        PositionEvent, PositionOpened,
+        AccountState, OrderCancelRejected, OrderCanceled, OrderEventAny, OrderEventType,
+        OrderExpired, OrderFillVoided, OrderFilled, OrderModifyRejected, OrderPendingCancel,
+        OrderPendingUpdate, OrderRejected, OrderUpdated, PositionEvent, PositionOpened,
         order::spec::{
             OrderCancelDeniedSpec, OrderCancelRejectedSpec, OrderCanceledSpec, OrderDeniedSpec,
             OrderExpiredSpec, OrderFillVoidedSpec, OrderFilledSpec, OrderModifyDeniedSpec,
@@ -1712,6 +1713,7 @@ fn test_external_client_command_publishes_to_client_topic_and_skips_local_routin
         UnixNanos::default(),
         None,
         None,
+        None,
     );
     execution_engine.execute(TradingCommand::CancelAllOrders(command.clone()));
 
@@ -1764,6 +1766,7 @@ fn test_external_client_submit_order_publishes_only_while_eligible() {
         None,
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
     );
     let topic = format!("commands.trading.{external_client_id}");
@@ -1945,6 +1948,7 @@ fn test_cancel_all_orders_fans_out_with_one_resolved_client_and_shared_lineage()
         UnixNanos::default(),
         Some(params.clone()),
         Some(correlation_id),
+        None,
     )));
 
     let selected_cancel_all = selected_cancel_all.borrow();
@@ -2034,6 +2038,7 @@ fn test_batch_modify_orders_routes_to_client_batch_modify_orders(
                 ts_init,
                 None,
                 None,
+                None,
             ),
             ModifyOrder::new(
                 TraderId::test_default(),
@@ -2049,10 +2054,12 @@ fn test_batch_modify_orders_routes_to_client_batch_modify_orders(
                 ts_init,
                 None,
                 None,
+                None,
             ),
         ],
         UUID4::new(),
         ts_init,
+        None,
         None,
         None,
     );
@@ -2060,6 +2067,318 @@ fn test_batch_modify_orders_routes_to_client_batch_modify_orders(
     execution_engine.execute(TradingCommand::ModifyOrders(command));
 
     assert_eq!(modified_order_ids.borrow().as_slice(), &[order1, order2]);
+}
+
+#[rstest]
+#[case::submitted(OrderStatus::Submitted, OrderEventType::Submitted, true, true)]
+#[case::updated(OrderStatus::Submitted, OrderEventType::Updated, true, true)]
+#[case::pending_cancel_after_update(
+    OrderStatus::PendingCancel,
+    OrderEventType::Updated,
+    true,
+    false
+)]
+#[case::pending_update_after_update(
+    OrderStatus::PendingUpdate,
+    OrderEventType::Updated,
+    true,
+    false
+)]
+#[case::accepted(OrderStatus::Accepted, OrderEventType::Accepted, true, false)]
+#[case::pending_cancel_before_acceptance(
+    OrderStatus::PendingCancel,
+    OrderEventType::Submitted,
+    true,
+    true
+)]
+#[case::pending_cancel_after_acceptance(
+    OrderStatus::PendingCancel,
+    OrderEventType::Accepted,
+    true,
+    false
+)]
+#[case::pending_update_before_acceptance(
+    OrderStatus::PendingUpdate,
+    OrderEventType::Submitted,
+    true,
+    true
+)]
+#[case::pending_update_after_acceptance(
+    OrderStatus::PendingUpdate,
+    OrderEventType::Accepted,
+    true,
+    false
+)]
+#[case::partially_filled_without_acceptance(
+    OrderStatus::PartiallyFilled,
+    OrderEventType::Submitted,
+    true,
+    false
+)]
+#[case::reconciliation_pending_cancel(
+    OrderStatus::PendingCancel,
+    OrderEventType::Accepted,
+    false,
+    true
+)]
+fn test_process_conditional_order_acceptance(
+    mut execution_engine: ExecutionEngine,
+    #[case] initial_status: OrderStatus,
+    #[case] prior_event: OrderEventType,
+    #[case] first_acceptance_only: bool,
+    #[case] applied: bool,
+) {
+    let (instrument, order) = prepare_initialized_market_order_with_account(
+        &execution_engine,
+        CashAccount::default().into(),
+    );
+    let account_id = AccountId::test_default();
+    let venue_order_id = VenueOrderId::test_default();
+    execution_engine.process(&TestOrderEventStubs::submitted(&order, account_id));
+
+    match prior_event {
+        OrderEventType::Submitted => {}
+        OrderEventType::Accepted => execution_engine.process(&TestOrderEventStubs::accepted(
+            &order,
+            account_id,
+            venue_order_id,
+        )),
+        OrderEventType::Updated => execution_engine.process(&OrderEventAny::Updated(
+            OrderUpdatedSpec::builder()
+                .trader_id(order.trader_id())
+                .strategy_id(order.strategy_id())
+                .instrument_id(order.instrument_id())
+                .client_order_id(order.client_order_id())
+                .account_id(account_id)
+                .venue_order_id(venue_order_id)
+                .quantity(order.quantity())
+                .build(),
+        )),
+        _ => unreachable!(),
+    }
+
+    let pending_venue_order_id = cached_order_or(&execution_engine, &order).venue_order_id();
+
+    match initial_status {
+        OrderStatus::PendingCancel | OrderStatus::PartiallyFilled => {
+            execution_engine.process(&OrderEventAny::PendingCancel(build_order_pending_cancel(
+                order.trader_id(),
+                order.strategy_id(),
+                order.instrument_id(),
+                order.client_order_id(),
+                account_id,
+                pending_venue_order_id,
+            )));
+        }
+        OrderStatus::PendingUpdate => {
+            execution_engine.process(&OrderEventAny::PendingUpdate(build_order_pending_update(
+                order.trader_id(),
+                order.strategy_id(),
+                order.instrument_id(),
+                order.client_order_id(),
+                account_id,
+                pending_venue_order_id,
+            )));
+        }
+        _ => {}
+    }
+
+    if initial_status == OrderStatus::PartiallyFilled {
+        let fill = OrderFilledTestBuilder::new(&order, &instrument)
+            .last_qty(Quantity::from(40_000))
+            .ts_event(UnixNanos::from(41))
+            .build();
+        execution_engine.process(&fill);
+        execution_engine.process(&OrderEventAny::CancelRejected(build_order_cancel_rejected(
+            order.trader_id(),
+            order.strategy_id(),
+            order.instrument_id(),
+            order.client_order_id(),
+            account_id,
+            Some(venue_order_id),
+        )));
+    }
+
+    let before = cached_order_or(&execution_engine, &order);
+    assert_eq!(before.status(), initial_status);
+    let event_count = execution_engine.event_count();
+
+    let OrderEventAny::Accepted(mut accepted) =
+        TestOrderEventStubs::accepted(&order, account_id, venue_order_id)
+    else {
+        unreachable!()
+    };
+
+    accepted.ts_event = UnixNanos::from(53);
+    accepted.reconciliation = !first_acceptance_only;
+
+    let resolved = if first_acceptance_only {
+        execution_engine.resolve_order_acknowledgement(accepted)
+    } else {
+        Some(accepted)
+    };
+
+    assert_eq!(resolved, applied.then_some(accepted));
+
+    if let Some(event) = resolved {
+        execution_engine.process(&OrderEventAny::Accepted(event));
+    }
+
+    let after = cached_order_or(&execution_engine, &order);
+    let expected = OrderEventAny::Accepted(accepted);
+    let mut expected_events = before.events();
+    if applied {
+        expected_events.push(&expected);
+    }
+
+    assert_eq!(after.events(), expected_events);
+    assert_eq!(
+        execution_engine.event_count(),
+        event_count + u64::from(applied)
+    );
+    assert_eq!(
+        after.status(),
+        if applied {
+            OrderStatus::Accepted
+        } else {
+            initial_status
+        },
+    );
+    assert_eq!(
+        after.ts_accepted(),
+        if applied {
+            Some(accepted.ts_event)
+        } else {
+            before.ts_accepted()
+        },
+    );
+}
+
+#[rstest]
+fn test_order_acknowledgement_checks_routed_account_before_submission(
+    execution_engine: ExecutionEngine,
+) {
+    let (_, order) = prepare_initialized_market_order_with_account(
+        &execution_engine,
+        CashAccount::default().into(),
+    );
+    let account_id = AccountId::test_default();
+    execution_engine
+        .cache()
+        .borrow_mut()
+        .add_client_account(ClientId::from("STUB"), account_id);
+
+    let OrderEventAny::Accepted(mut event) = TestOrderEventStubs::accepted(
+        &order,
+        AccountId::from("OTHER-001"),
+        VenueOrderId::test_default(),
+    ) else {
+        unreachable!()
+    };
+
+    assert_eq!(execution_engine.resolve_order_acknowledgement(event), None);
+    event.account_id = account_id;
+    assert_eq!(
+        execution_engine.resolve_order_acknowledgement(event),
+        Some(event)
+    );
+}
+
+#[rstest]
+#[case::venue_owner("owner")]
+#[case::venue_order("venue")]
+#[case::trader("trader")]
+#[case::strategy("strategy")]
+#[case::instrument("instrument")]
+#[case::account("account")]
+fn test_order_acknowledgement_rejects_conflicting_identity(
+    mut execution_engine: ExecutionEngine,
+    #[case] field: &str,
+) {
+    let (_, order) = prepare_initialized_market_order_with_account(
+        &execution_engine,
+        CashAccount::default().into(),
+    );
+    let account_id = AccountId::test_default();
+    let venue_order_id = VenueOrderId::test_default();
+    execution_engine.process(&TestOrderEventStubs::submitted(&order, account_id));
+
+    let OrderEventAny::Accepted(mut event) =
+        TestOrderEventStubs::accepted(&order, account_id, venue_order_id)
+    else {
+        unreachable!()
+    };
+
+    match field {
+        "owner" => execution_engine
+            .cache()
+            .borrow_mut()
+            .add_venue_order_id(&ClientOrderId::from("O-OTHER"), &venue_order_id, false)
+            .unwrap(),
+        "venue" => execution_engine
+            .cache()
+            .borrow_mut()
+            .add_venue_order_id(
+                &order.client_order_id(),
+                &VenueOrderId::from("V-OTHER"),
+                false,
+            )
+            .unwrap(),
+        "trader" => event.trader_id = TraderId::from("OTHER-001"),
+        "strategy" => event.strategy_id = StrategyId::from("OTHER-001"),
+        "instrument" => event.instrument_id = InstrumentId::from("GBP/USD.SIM"),
+        "account" => event.account_id = AccountId::from("OTHER-001"),
+        _ => unreachable!(),
+    }
+
+    assert_eq!(execution_engine.resolve_order_acknowledgement(event), None);
+}
+
+#[rstest]
+#[case::missing("V-MISSING", false)]
+#[case::matched_by_venue_id("V-CACHED", true)]
+fn test_order_acknowledgement_resolves_venue_id_or_logs_missing_order(
+    mut execution_engine: ExecutionEngine,
+    #[case] incoming_venue_id: &str,
+    #[case] matched: bool,
+) {
+    capture_reconciliation_logs();
+    let (_, order) = prepare_initialized_market_order_with_account(
+        &execution_engine,
+        CashAccount::default().into(),
+    );
+    let account_id = AccountId::test_default();
+    execution_engine.process(&TestOrderEventStubs::submitted(&order, account_id));
+    execution_engine.process(&TestOrderEventStubs::accepted(
+        &order,
+        account_id,
+        VenueOrderId::from("V-CACHED"),
+    ));
+
+    let OrderEventAny::Accepted(mut event) =
+        TestOrderEventStubs::accepted(&order, account_id, VenueOrderId::from(incoming_venue_id))
+    else {
+        unreachable!()
+    };
+
+    event.client_order_id = ClientOrderId::from("O-MISSING");
+
+    assert_eq!(execution_engine.resolve_order_acknowledgement(event), None);
+
+    let logs = take_reconciliation_logs();
+
+    if matched {
+        assert_eq!(logs, []);
+    } else {
+        assert_eq!(
+            logs,
+            [(
+                Level::Error,
+                "Cannot apply event to any order: O-MISSING and V-MISSING not found in the cache"
+                    .to_string()
+            )],
+        );
+    }
 }
 
 #[rstest]
@@ -2079,6 +2398,7 @@ fn test_counters_increment_and_reset(mut execution_engine: ExecutionEngine) {
         UnixNanos::default(),
         None,
         None, // correlation_id
+        None, // causation_id
     );
     execution_engine.execute(TradingCommand::CancelAllOrders(command));
 
@@ -3327,6 +3647,7 @@ fn test_external_client_dispatch_preserves_order_in_later_submit_commands() {
         UUID4::new(),
         UnixNanos::default(),
         None,
+        None,
     );
     let fresh = OrderTestBuilder::new(OrderType::Limit)
         .instrument_id(instrument.id)
@@ -3353,6 +3674,7 @@ fn test_external_client_dispatch_preserves_order_in_later_submit_commands() {
         None,
         UUID4::new(),
         UnixNanos::default(),
+        None,
         None,
     );
     let topic = format!("commands.trading.{external_client_id}");
@@ -12153,6 +12475,7 @@ fn test_submit_order_with_scoped_external_netting_position(
             None,
             UUID4::new(),
             UnixNanos::default(),
+            None,
             None,
         ))
     } else {
@@ -24014,6 +24337,7 @@ fn test_modify_order_routes_by_account_issuer_before_instrument_venue(
         UnixNanos::default(),
         None,
         None,
+        None,
     );
 
     execution_engine.execute(TradingCommand::ModifyOrder(modify_order));
@@ -24187,6 +24511,7 @@ fn test_command_with_no_client_denies_without_synthetic_pending(
             19.into(),
             None,
             None,
+            None,
         );
 
         if batch {
@@ -24198,6 +24523,7 @@ fn test_command_with_no_client_denies_without_synthetic_pending(
                 vec![command],
                 UUID4::new(),
                 23.into(),
+                None,
                 None,
                 None,
             ))
@@ -24216,6 +24542,7 @@ fn test_command_with_no_client_denies_without_synthetic_pending(
             19.into(),
             None,
             None,
+            None,
         );
 
         if batch {
@@ -24227,6 +24554,7 @@ fn test_command_with_no_client_denies_without_synthetic_pending(
                 vec![command],
                 UUID4::new(),
                 23.into(),
+                None,
                 None,
                 None,
             ))
@@ -27384,6 +27712,10 @@ fn run_netting_reopen(execution_engine: &mut ExecutionEngine) -> PositionId {
     let instrument = audusd_sim();
     let position_id = PositionId::new(format!("{}-{strategy_id}", instrument.id));
     setup_netting_snapshot_engine(execution_engine, &instrument);
+    let prior_snapshots = execution_engine
+        .cache()
+        .borrow()
+        .position_snapshot_count(&position_id);
 
     for (client_order_id, venue_order_id, trade_id, side) in [
         (
@@ -27429,7 +27761,10 @@ fn run_netting_reopen(execution_engine: &mut ExecutionEngine) -> PositionId {
     );
     assert_eq!(position.side, PositionSide::Long);
     assert_eq!(position.quantity, Quantity::from(100_000));
-    assert_eq!(cache.position_snapshot_count(&position_id), 1);
+    assert_eq!(
+        cache.position_snapshot_count(&position_id),
+        prior_snapshots + 1
+    );
 
     position_id
 }
@@ -27706,7 +28041,7 @@ fn test_prior_cycle_fill_void_rejected_without_carried_replay(
 }
 
 #[rstest]
-fn test_prior_cycle_fill_void_applied_with_carried_replay() {
+fn test_fill_void_reopening_archived_cycle_removes_only_its_snapshot() {
     let clock = Rc::new(RefCell::new(VirtualClock::new()));
     let cache = Rc::new(RefCell::new(Cache::default()));
     let config = ExecutionEngineConfig {
@@ -27714,8 +28049,84 @@ fn test_prior_cycle_fill_void_applied_with_carried_replay() {
         ..Default::default()
     };
     let mut execution_engine = ExecutionEngine::new(clock, cache, Some(config));
+    let position_id = run_netting_reopen(&mut execution_engine);
+    process_filled_order(
+        &mut execution_engine,
+        TraderId::test_default(),
+        StrategyId::test_default(),
+        &audusd_sim(),
+        "O-ARCHIVED-CLOSE",
+        "V-ARCHIVED-CLOSE",
+        "T-ARCHIVED-CLOSE",
+        OrderSide::Sell,
+        100_000,
+        position_id,
+    );
+    let voided = build_fill_void_from_cached_fill(
+        &execution_engine,
+        "O-ARCHIVED-CLOSE",
+        "T-ARCHIVED-CLOSE",
+        Quantity::from(100_000),
+    );
+
+    // An interrupted reopen leaves the closed cycle both archived and cached
+    let archived = {
+        let mut cache = execution_engine.cache().borrow_mut();
+        let closed = cache.position_owned(&position_id).unwrap();
+        cache.snapshot_position(&closed).unwrap();
+        cache.position_snapshot_bytes(&position_id).unwrap()
+    };
+
+    execution_engine.process(&voided);
+
+    let cache = execution_engine.cache().borrow();
+    let position = cache.position(&position_id).unwrap();
+    assert_eq!(archived.len(), 2);
+    assert_eq!(position.side, PositionSide::Long);
+    assert_eq!(position.quantity, Quantity::from(100_000));
+    assert_eq!(
+        cache.position_snapshot_bytes(&position_id),
+        Some(archived[..1].to_vec())
+    );
+}
+
+#[rstest]
+fn test_prior_cycle_fill_void_applied_with_carried_replay(
+    #[values(false, true)] restore_earlier_cycle: bool,
+) {
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
+    let cache = Rc::new(RefCell::new(Cache::default()));
+
+    let config = ExecutionEngineConfig {
+        carry_replay_events_on_reopen: true,
+        ..Default::default()
+    };
+
+    let mut execution_engine = ExecutionEngine::new(clock.clone(), cache, Some(config));
+
+    if restore_earlier_cycle {
+        let earlier_cache = Rc::new(RefCell::new(Cache::default()));
+        let mut earlier_engine = ExecutionEngine::new(clock, Rc::clone(&earlier_cache), None);
+        let position_id = run_netting_reopen(&mut earlier_engine);
+        let blob_ref = format!("{}{position_id}/0", CacheSnapshotRef::POSITION_PREFIX);
+        let blob = earlier_cache
+            .borrow_mut()
+            .load_snapshot_blob(&blob_ref)
+            .unwrap()
+            .unwrap();
+        execution_engine
+            .cache()
+            .borrow_mut()
+            .restore_snapshot_blob(&blob_ref, blob)
+            .unwrap();
+    }
 
     let position_id = run_netting_reopen(&mut execution_engine);
+    let archived = execution_engine
+        .cache()
+        .borrow()
+        .position_snapshot_bytes(&position_id)
+        .unwrap();
     let voided = build_fill_void_from_cached_fill(
         &execution_engine,
         REOPEN_ENTRY_ORDER_ID,
@@ -27740,8 +28151,12 @@ fn test_prior_cycle_fill_void_applied_with_carried_replay() {
     assert_eq!(position.side, PositionSide::Long);
     assert_eq!(position.quantity, Quantity::from(60_000));
     assert_eq!(position.replay_events.len(), 3);
-    // The rebuild spans both cycles, so the archived cycle it absorbed is dropped
-    assert_eq!(cache.position_snapshot_count(&position_id), 0);
+    // The rebuild spans both logged cycles, so only a cycle from before the log stays archived
+    assert_eq!(archived.len(), 1 + usize::from(restore_earlier_cycle));
+    assert_eq!(
+        cache.position_snapshot_bytes(&position_id),
+        restore_earlier_cycle.then(|| archived[..1].to_vec())
+    );
 }
 
 #[rstest]
@@ -28063,6 +28478,65 @@ fn test_reconciliation_requires_authoritative_fills(
             );
         }
     }
+}
+
+#[rstest]
+fn test_reconciliation_initialized_order_requires_authoritative_fills(
+    mut execution_engine: ExecutionEngine,
+) {
+    let client_id = ClientId::from("SYN");
+    let account_id = AccountId::from("SYN-001");
+    execution_engine
+        .register_client(Box::new(LifecycleExecutionClient {
+            client_id,
+            error_message: None,
+            calls: Rc::new(RefCell::new(Vec::new())),
+            connected: true,
+            requires_authoritative_fills: true,
+        }))
+        .unwrap();
+
+    let mut instrument = audusd_sim();
+    instrument.id = InstrumentId::from("AUD/USD.SYN");
+    execution_engine
+        .cache()
+        .borrow_mut()
+        .add_instrument(instrument.clone().into())
+        .unwrap();
+
+    let client_order_id = ClientOrderId::from("O-INIT-AUTH-FILLS");
+    let venue_order_id = VenueOrderId::from("V-INIT-AUTH-FILLS");
+    let order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(instrument.id())
+        .client_order_id(client_order_id)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from(100_000))
+        .price(Price::from("1.00000"))
+        .build();
+    execution_engine
+        .cache()
+        .borrow_mut()
+        .add_order(order, None, Some(client_id), false)
+        .unwrap();
+
+    let mut report = create_order_status_report(
+        Some(client_order_id),
+        venue_order_id,
+        instrument.id(),
+        OrderStatus::Filled,
+        Quantity::from(100_000),
+        Quantity::from(100_000),
+    );
+    report.account_id = account_id;
+
+    execution_engine.reconcile_order_status_report(&report);
+
+    let cache = execution_engine.cache().borrow();
+    let order = cache.order(&client_order_id).unwrap();
+    assert_eq!(order.status(), OrderStatus::Accepted);
+    assert_eq!(order.account_id(), Some(account_id));
+    assert_eq!(order.venue_order_id(), Some(venue_order_id));
+    assert_eq!(order.filled_qty(), Quantity::from(0));
 }
 
 #[rstest]
@@ -28514,6 +28988,7 @@ fn test_execution_command_logging(
         ts_init,
         None,
         None,
+        None,
     );
 
     let cancel = CancelOrder::new(
@@ -28525,6 +29000,7 @@ fn test_execution_command_logging(
         None,
         command_id,
         ts_init,
+        None,
         None,
         None,
     );
@@ -28544,6 +29020,7 @@ fn test_execution_command_logging(
                 vec![modify],
                 command_id,
                 ts_init,
+                None,
                 None,
                 None,
             )),
@@ -28566,6 +29043,7 @@ fn test_execution_command_logging(
                 ts_init,
                 None,
                 None,
+                None,
             )),
             "canceling all orders",
             Level::Error,
@@ -28581,6 +29059,7 @@ fn test_execution_command_logging(
                 ts_init,
                 None,
                 None,
+                None,
             )),
             "batch canceling orders",
             Level::Error,
@@ -28592,6 +29071,7 @@ fn test_execution_command_logging(
                 AccountId::from("SYN-001"),
                 command_id,
                 ts_init,
+                None,
                 None,
                 None,
             )),
@@ -28608,6 +29088,7 @@ fn test_execution_command_logging(
                 None,
                 command_id,
                 ts_init,
+                None,
                 None,
                 None,
             )),
@@ -29015,4 +29496,323 @@ fn test_amendment_fill_report_reconciliation_does_not_synthetically_raise_pendin
     assert_eq!(cached_order.filled_qty(), Quantity::from(125_000));
     assert_eq!(cached_order.leaves_qty(), Quantity::from(75_000));
     assert_eq!(cached_order.overfill_qty(), Quantity::zero(0));
+}
+
+#[rstest]
+#[case::fill_only(false, 20)]
+#[case::bundled(true, 10)]
+fn external_order_acceptance_uses_source_timestamp(
+    #[case] bundled: bool,
+    #[case] expected_ts: u64,
+) {
+    set_message_bus(Rc::new(RefCell::new(MessageBus::default())));
+    let instrument = InstrumentAny::CurrencyPair(audusd_sim());
+    let mut cache = Cache::default();
+    cache.add_instrument(instrument.clone()).unwrap();
+    cache.add_account(CashAccount::default().into()).unwrap();
+    let mut clock = VirtualClock::new();
+    clock.advance_time(UnixNanos::from(50), true);
+
+    let mut engine = ExecutionEngine::new(
+        Rc::new(RefCell::new(clock)),
+        Rc::new(RefCell::new(cache)),
+        None,
+    );
+
+    let client_order_id = ClientOrderId::from("O-EXTERNAL");
+
+    let fill = FillReport::new(
+        AccountId::from("SIM-001"),
+        instrument.id(),
+        VenueOrderId::from("V-EXTERNAL"),
+        TradeId::from("T-EXTERNAL"),
+        OrderSide::Buy,
+        Quantity::from(1),
+        Price::from("1.5"),
+        Money::zero(instrument.quote_currency()),
+        LiquiditySide::Taker,
+        Some(client_order_id),
+        None,
+        UnixNanos::from(20),
+        UnixNanos::from(30),
+        None,
+    );
+
+    if bundled {
+        let report = OrderStatusReport::new(
+            fill.account_id,
+            fill.instrument_id,
+            fill.client_order_id,
+            fill.venue_order_id,
+            Some(fill.order_side),
+            OrderType::Market,
+            TimeInForce::Ioc,
+            OrderStatus::Filled,
+            fill.last_qty,
+            fill.last_qty,
+            UnixNanos::from(10),
+            fill.ts_event,
+            UnixNanos::from(40),
+            None,
+        );
+
+        engine.reconcile_order_with_fills(&report, std::slice::from_ref(&fill));
+    } else {
+        engine.reconcile_fill_report(&fill);
+    }
+
+    let cache = engine.cache().borrow();
+    let order = cache.order(&client_order_id).unwrap();
+
+    let [
+        OrderEventAny::Initialized(_),
+        OrderEventAny::Accepted(accepted),
+        OrderEventAny::Filled(_),
+    ] = order.events_ref()
+    else {
+        panic!("Unexpected external order events: {:?}", order.events_ref());
+    };
+
+    assert_eq!(accepted.client_order_id, client_order_id);
+    assert_eq!(accepted.venue_order_id, fill.venue_order_id);
+    assert_eq!(accepted.account_id, fill.account_id);
+    assert_eq!(accepted.instrument_id, fill.instrument_id);
+    assert_eq!(accepted.strategy_id, StrategyId::external());
+    assert_eq!(accepted.trader_id, get_message_bus().borrow().trader_id);
+    assert_eq!(accepted.ts_event, UnixNanos::from(expected_ts));
+    assert_eq!(accepted.ts_init, UnixNanos::from(50));
+    assert!(accepted.reconciliation);
+}
+
+#[rstest]
+#[case(OrderStatus::Canceled)]
+#[case(OrderStatus::Rejected)]
+#[case(OrderStatus::Expired)]
+fn bundled_fills_exclude_external_price_placeholder(#[case] status: OrderStatus) {
+    set_message_bus(Rc::new(RefCell::new(MessageBus::default())));
+    let instrument = InstrumentAny::CurrencyPair(audusd_sim());
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    cache
+        .borrow_mut()
+        .add_instrument(instrument.clone())
+        .unwrap();
+
+    let mut engine = ExecutionEngine::new(
+        Rc::new(RefCell::new(VirtualClock::new())),
+        Rc::clone(&cache),
+        None,
+    );
+
+    let report = OrderStatusReport::new(
+        AccountId::from("SIM-001"),
+        instrument.id(),
+        Some(ClientOrderId::from("O-BUNDLED-PRICE-UNKNOWN")),
+        VenueOrderId::from("V-BUNDLED-PRICE-UNKNOWN"),
+        Some(OrderSide::Buy),
+        OrderType::Limit,
+        TimeInForce::Gtc,
+        status,
+        Quantity::from(10),
+        Quantity::zero(0),
+        UnixNanos::default(),
+        UnixNanos::default(),
+        UnixNanos::default(),
+        None,
+    );
+
+    let fill = FillReport::new(
+        report.account_id,
+        instrument.id(),
+        report.venue_order_id,
+        TradeId::from("T-BUNDLED-PRICE-UNKNOWN"),
+        OrderSide::Buy,
+        Quantity::from(1),
+        Price::from("1.5"),
+        Money::zero(instrument.quote_currency()),
+        LiquiditySide::Taker,
+        report.client_order_id,
+        None,
+        UnixNanos::default(),
+        UnixNanos::default(),
+        None,
+    );
+
+    engine.reconcile_order_with_fills(&report, &[fill]);
+
+    assert_eq!(cache.borrow().order(&report.client_order_id.unwrap()), None);
+}
+
+#[rstest]
+fn declined_fill_and_void_publish_negative_acknowledgment() {
+    let (mut engine, instrument, nacks) = nack_engine();
+    let overfill = nack_order_fill(&instrument, "T-OVERFILL", Quantity::from(200));
+    let valid = nack_order_fill(&instrument, "T-VALID", Quantity::from(50));
+    let zero_void = nack_order_fill_void(&valid, Quantity::from(0));
+
+    engine.process(&OrderEventAny::Filled(overfill.clone()));
+    engine.process(&OrderEventAny::Filled(valid.clone()));
+    // A declined reconciliation projection is not an enqueued client event, so no NACK
+    engine.project_reconciliation_fill(&valid);
+    engine.process(&OrderEventAny::FillVoided(zero_void.clone()));
+
+    assert_eq!(
+        *nacks.borrow(),
+        vec![
+            OrderEventAny::Filled(overfill),
+            OrderEventAny::FillVoided(zero_void),
+        ]
+    );
+}
+
+#[derive(Clone, Copy, Debug)]
+enum DeclineCase {
+    ZeroQuantityFill,
+    DuplicateFill,
+    DuplicateVoid,
+    UnknownOrderFill,
+    UnknownOrderCancel,
+}
+
+#[rstest]
+#[case::zero_quantity_fill(DeclineCase::ZeroQuantityFill)]
+#[case::duplicate_fill(DeclineCase::DuplicateFill)]
+#[case::duplicate_void(DeclineCase::DuplicateVoid)]
+#[case::unknown_order_fill(DeclineCase::UnknownOrderFill)]
+#[case::unknown_order_cancel(DeclineCase::UnknownOrderCancel)]
+fn declined_order_event_negative_acknowledgment(#[case] case: DeclineCase) {
+    let (mut engine, instrument, nacks) = nack_engine();
+    let fill = nack_order_fill(&instrument, "T-CASE", Quantity::from(50));
+
+    let (events, expected) = match case {
+        DeclineCase::ZeroQuantityFill => {
+            let zero =
+                OrderEventAny::Filled(nack_order_fill(&instrument, "T-ZERO", Quantity::from(0)));
+            (vec![zero.clone()], vec![zero])
+        }
+        DeclineCase::DuplicateFill => {
+            let filled = OrderEventAny::Filled(fill);
+            (vec![filled.clone(), filled.clone()], vec![filled])
+        }
+        DeclineCase::DuplicateVoid => {
+            let voided = OrderEventAny::FillVoided(nack_order_fill_void(&fill, fill.last_qty));
+
+            (
+                vec![OrderEventAny::Filled(fill), voided.clone(), voided.clone()],
+                vec![voided],
+            )
+        }
+        DeclineCase::UnknownOrderFill => {
+            let mut unknown = fill;
+            unknown.client_order_id = ClientOrderId::from("O-UNKNOWN");
+            unknown.venue_order_id = VenueOrderId::from("V-UNKNOWN");
+            let filled = OrderEventAny::Filled(unknown);
+            (vec![filled.clone()], vec![filled])
+        }
+        // Only fills and voids are awaited by clients, so other declined events never NACK
+        DeclineCase::UnknownOrderCancel => {
+            let canceled = OrderCanceledSpec::builder()
+                .instrument_id(instrument.id())
+                .client_order_id(ClientOrderId::from("O-UNKNOWN"))
+                .venue_order_id(VenueOrderId::from("V-UNKNOWN"))
+                .account_id(fill.account_id)
+                .build();
+            (vec![OrderEventAny::Canceled(canceled)], Vec::new())
+        }
+    };
+
+    for event in &events {
+        engine.process(event);
+    }
+
+    assert_eq!(*nacks.borrow(), expected);
+}
+
+// Engine holding one accepted BUY 100 limit order O-NACK (venue V-NACK), with a recorder of
+// every event republished on the fill-declined topics
+fn nack_engine() -> (
+    ExecutionEngine,
+    InstrumentAny,
+    Rc<RefCell<Vec<OrderEventAny>>>,
+) {
+    let instrument = InstrumentAny::CurrencyPair(audusd_sim());
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    cache
+        .borrow_mut()
+        .add_instrument(instrument.clone())
+        .unwrap();
+    cache
+        .borrow_mut()
+        .add_account(CashAccount::default().into())
+        .unwrap();
+
+    let engine = ExecutionEngine::new(
+        Rc::new(RefCell::new(VirtualClock::new())),
+        Rc::clone(&cache),
+        None,
+    );
+
+    set_message_bus(Rc::new(RefCell::new(MessageBus::default())));
+
+    let order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(instrument.id())
+        .client_order_id(ClientOrderId::from("O-NACK"))
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from(100))
+        .price(Price::from("1.00000"))
+        .build();
+    cache
+        .borrow_mut()
+        .add_order(order.clone(), None, None, false)
+        .unwrap();
+    let account_id = AccountId::from("SIM-001");
+    let submitted = TestOrderEventStubs::submitted(&order, account_id);
+    cache.borrow_mut().update_order(&submitted).unwrap();
+    let accepted = TestOrderEventStubs::accepted(&order, account_id, VenueOrderId::from("V-NACK"));
+    cache.borrow_mut().update_order(&accepted).unwrap();
+
+    let nacks: Rc<RefCell<Vec<OrderEventAny>>> = Rc::new(RefCell::new(Vec::new()));
+    let capture = Rc::clone(&nacks);
+    msgbus::subscribe_order_events(
+        "events.order_fill_declined.*".into(),
+        TypedHandler::from(move |event: &OrderEventAny| {
+            capture.borrow_mut().push(event.clone());
+        }),
+        None,
+    );
+
+    (engine, instrument, nacks)
+}
+
+fn nack_order_fill(instrument: &InstrumentAny, trade_id: &str, last_qty: Quantity) -> OrderFilled {
+    OrderFilledSpec::builder()
+        .instrument_id(instrument.id())
+        .client_order_id(ClientOrderId::from("O-NACK"))
+        .venue_order_id(VenueOrderId::from("V-NACK"))
+        .account_id(AccountId::from("SIM-001"))
+        .trade_id(TradeId::from(trade_id))
+        .order_side(OrderSide::Buy)
+        .order_type(OrderType::Limit)
+        .last_qty(last_qty)
+        .last_px(Price::from("1.00000"))
+        .currency(instrument.quote_currency())
+        .liquidity_side(LiquiditySide::Taker)
+        .build()
+}
+
+fn nack_order_fill_void(fill: &OrderFilled, voided_qty: Quantity) -> OrderFillVoided {
+    OrderFillVoidedSpec::builder()
+        .trader_id(fill.trader_id)
+        .strategy_id(fill.strategy_id)
+        .instrument_id(fill.instrument_id)
+        .client_order_id(fill.client_order_id)
+        .venue_order_id(fill.venue_order_id)
+        .account_id(fill.account_id)
+        .trade_id(fill.trade_id)
+        .voided_qty(voided_qty)
+        .order_side(fill.order_side)
+        .order_type(fill.order_type)
+        .last_px(fill.last_px)
+        .currency(fill.currency)
+        .liquidity_side(fill.liquidity_side)
+        .build()
 }

@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -864,6 +864,7 @@ async fn test_order_command_send_failure_emits_one_rejection() {
     let handle = tokio::spawn(async move { handler.next().await });
     cmd_tx
         .send(HandlerCommand::Buy {
+            causation_id: None,
             params: DeribitOrderParams {
                 instrument_name: "BTC-PERPETUAL".to_string(),
                 amount: Decimal::new(1, 0),

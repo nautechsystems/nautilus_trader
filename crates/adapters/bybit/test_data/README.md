@@ -53,6 +53,13 @@ fixtures come from `GET /v5/position/list` with a symbol filter and clear the pa
 The private `position` updates replace their envelope IDs. The REST rows and the option update
 preserve empty `positionIM` and `positionMM` values. The linear update preserves `"0"` for both.
 
+## Spot order without a trigger price
+
+[`ws_account_order_spot.json`](ws_account_order_spot.json) is a private `order` update from Bybit
+mainnet, captured on 2026-12-28 after an XRPUSDC limit order was accepted. The fixture replaces the
+envelope `id`, `orderId`, and `orderLinkId` and preserves the remaining venue values, including
+the `"0.0000"` in `triggerPrice`, `takeProfit`, and `stopLoss`.
+
 ## Unified account transaction log
 
 [`http_get_transaction_log.json`](http_get_transaction_log.json) and

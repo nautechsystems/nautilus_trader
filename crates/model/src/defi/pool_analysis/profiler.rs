@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -34,7 +34,7 @@ use crate::defi::{
         position::PoolPosition,
         quote::SwapQuote,
         size_estimator,
-        snapshot::{PROTOCOL_FEE_BASIS_POINTS_DENOMINATOR, PoolAnalytics, PoolSnapshot, PoolState},
+        snapshot::{PoolAnalytics, PoolSnapshot, PoolState},
         swap_math::{SwapStepResult, compute_swap_step},
     },
     reporting::{BlockchainSyncReportItems, BlockchainSyncReporter},
@@ -237,30 +237,36 @@ impl PoolProfiler {
             DexPoolData::Flash(flash) => self.process_flash(flash)?,
         }
 
-        self.update_reporter_if_enabled(event.block_number());
-
         Ok(())
     }
 
     // Checks if we need to skip events at or before the last processed event to prevent double-processing.
     fn check_if_already_processed(&self, block: u64, tx_idx: u32, log_idx: u32) -> bool {
-        if let Some(last_event) = &self.last_processed_event {
-            let should_skip = block < last_event.number
-                || (block == last_event.number && tx_idx < last_event.transaction_index)
-                || (block == last_event.number
-                    && tx_idx == last_event.transaction_index
-                    && log_idx <= last_event.log_index);
+        let Some(last_event) = &self.last_processed_event else {
+            return false;
+        };
 
-            if should_skip {
-                log::debug!(
-                    "Skipping already processed event at block {block} tx {tx_idx} log {log_idx}"
-                );
-            }
+        let should_skip = (block, tx_idx, log_idx)
+            <= (
+                last_event.number,
+                last_event.transaction_index,
+                last_event.log_index,
+            );
 
-            return should_skip;
+        if should_skip {
+            log::debug!(
+                "Skipping already processed event at block {block} tx {tx_idx} log {log_idx}"
+            );
         }
 
-        false
+        should_skip
+    }
+
+    fn record_processed_event(&mut self, position: BlockPosition, ts_event: UnixNanos) {
+        let block = position.number;
+        self.last_processed_event = Some(position);
+        self.last_processed_ts = Some(ts_event);
+        self.update_reporter_if_enabled(block);
     }
 
     /// Auto-updates reporter if it's enabled.
@@ -740,7 +746,7 @@ impl PoolProfiler {
         .map_err(|e| Self::wrap_liquidity_error(e, location))?;
 
         self.analytics.total_mints += 1;
-        self.last_processed_event = Some(
+        self.record_processed_event(
             BlockPosition::new(
                 update.block,
                 update.transaction_hash.clone(),
@@ -748,9 +754,8 @@ impl PoolProfiler {
                 update.log_index,
             )
             .with_block_hash(update.block_hash.clone()),
+            update.ts_event,
         );
-        self.last_processed_ts = Some(update.ts_event);
-        self.update_reporter_if_enabled(update.block);
         self.update_liquidity_analytics();
 
         Ok(())
@@ -870,30 +875,24 @@ impl PoolProfiler {
 
         self.validate_ticks(update.tick_lower, update.tick_upper)?;
 
-        // Update the position with a negative liquidity delta for the burn
-        let liquidity_delta = i128::try_from(update.position_liquidity).map_err(|_| {
-            anyhow::anyhow!("Liquidity {} exceeds i128::MAX", update.position_liquidity)
-        })?;
-
         let location = self.event_location(
             PoolEventKind::Burn,
             update.block,
             update.transaction_index,
             update.log_index,
         );
-
-        self.update_position(
+        self.remove_liquidity(
             &update.owner,
             update.tick_lower,
             update.tick_upper,
-            -liquidity_delta,
+            update.position_liquidity,
             update.amount0,
             update.amount1,
         )
         .map_err(|e| Self::wrap_liquidity_error(e, location))?;
 
         self.analytics.total_burns += 1;
-        self.last_processed_event = Some(
+        self.record_processed_event(
             BlockPosition::new(
                 update.block,
                 update.transaction_hash.clone(),
@@ -901,12 +900,32 @@ impl PoolProfiler {
                 update.log_index,
             )
             .with_block_hash(update.block_hash.clone()),
+            update.ts_event,
         );
-        self.last_processed_ts = Some(update.ts_event);
-        self.update_reporter_if_enabled(update.block);
         self.update_liquidity_analytics();
 
         Ok(())
+    }
+
+    fn remove_liquidity(
+        &mut self,
+        owner: &Address,
+        tick_lower: i32,
+        tick_upper: i32,
+        liquidity: u128,
+        amount0: U256,
+        amount1: U256,
+    ) -> anyhow::Result<()> {
+        let liquidity_delta = i128::try_from(liquidity)
+            .map_err(|_| anyhow::anyhow!("Liquidity {liquidity} exceeds i128::MAX"))?;
+        self.update_position(
+            owner,
+            tick_lower,
+            tick_upper,
+            -liquidity_delta,
+            amount0,
+            amount1,
+        )
     }
 
     /// Executes a simulated burn (liquidity removal) operation.
@@ -940,16 +959,8 @@ impl PoolProfiler {
             false,
         );
 
-        // Update the position with a negative liquidity delta for the burn
-        let liquidity_delta = i128::try_from(liquidity)
-            .map_err(|_| anyhow::anyhow!("Liquidity {liquidity} exceeds i128::MAX"))?;
-        self.update_position(
-            &recipient,
-            tick_lower,
-            tick_upper,
-            -liquidity_delta,
-            amount0,
-            amount1,
+        self.remove_liquidity(
+            &recipient, tick_lower, tick_upper, liquidity, amount0, amount1,
         )?;
 
         self.analytics.total_burns += 1;
@@ -1014,7 +1025,7 @@ impl PoolProfiler {
         self.analytics.total_amount1_collected += U256::from(collect.amount1);
 
         self.analytics.total_fee_collects += 1;
-        self.last_processed_event = Some(
+        self.record_processed_event(
             BlockPosition::new(
                 collect.block,
                 collect.transaction_hash.clone(),
@@ -1022,9 +1033,8 @@ impl PoolProfiler {
                 collect.log_index,
             )
             .with_block_hash(collect.block_hash.clone()),
+            collect.ts_event,
         );
-        self.last_processed_ts = Some(collect.ts_event);
-        self.update_reporter_if_enabled(collect.block);
         self.update_liquidity_analytics();
 
         Ok(())
@@ -1058,7 +1068,7 @@ impl PoolProfiler {
             self.state.set_uniswap_v3_fee_protocol(fee_protocol);
         }
 
-        self.last_processed_event = Some(
+        self.record_processed_event(
             BlockPosition::new(
                 update.block,
                 update.transaction_hash.clone(),
@@ -1066,9 +1076,8 @@ impl PoolProfiler {
                 update.log_index,
             )
             .with_block_hash(update.block_hash.clone()),
+            update.ts_event,
         );
-        self.last_processed_ts = Some(update.ts_event);
-        self.update_reporter_if_enabled(update.block);
 
         Ok(())
     }
@@ -1107,7 +1116,7 @@ impl PoolProfiler {
             .protocol_fees_token1
             .saturating_sub(U256::from(collect.amount1));
 
-        self.last_processed_event = Some(
+        self.record_processed_event(
             BlockPosition::new(
                 collect.block,
                 collect.transaction_hash.clone(),
@@ -1115,9 +1124,8 @@ impl PoolProfiler {
                 collect.log_index,
             )
             .with_block_hash(collect.block_hash.clone()),
+            collect.ts_event,
         );
-        self.last_processed_ts = Some(collect.ts_event);
-        self.update_reporter_if_enabled(collect.block);
 
         Ok(())
     }
@@ -1139,7 +1147,7 @@ impl PoolProfiler {
         self.update_flash_state(flash.paid0, flash.paid1)?;
 
         self.analytics.total_flashes += 1;
-        self.last_processed_event = Some(
+        self.record_processed_event(
             BlockPosition::new(
                 flash.block,
                 flash.transaction_hash.clone(),
@@ -1147,9 +1155,8 @@ impl PoolProfiler {
                 flash.log_index,
             )
             .with_block_hash(flash.block_hash.clone()),
+            flash.ts_event,
         );
-        self.last_processed_ts = Some(flash.ts_event);
-        self.update_reporter_if_enabled(flash.block);
         self.update_liquidity_analytics();
 
         Ok(())
@@ -1179,18 +1186,17 @@ impl PoolProfiler {
 
         let fee_tier = self.pool.fee.expect("Pool fee should be initialized");
 
-        // Calculate fees or paid0/paid1
-        let paid0 = if amount0 > U256::ZERO {
-            FullMath::mul_div_rounding_up(amount0, U256::from(fee_tier), U256::from(1_000_000))?
-        } else {
-            U256::ZERO
+        // A flash often borrows one token, so skip the wide arithmetic for the other
+        let flash_fee = |amount: U256| {
+            if amount.is_zero() {
+                Ok(U256::ZERO)
+            } else {
+                FullMath::mul_div_rounding_up(amount, U256::from(fee_tier), U256::from(1_000_000))
+            }
         };
 
-        let paid1 = if amount1 > U256::ZERO {
-            FullMath::mul_div_rounding_up(amount1, U256::from(fee_tier), U256::from(1_000_000))?
-        } else {
-            U256::ZERO
-        };
+        let paid0 = flash_fee(amount0)?;
+        let paid1 = flash_fee(amount1)?;
 
         self.update_flash_state(paid0, paid1)?;
         self.analytics.total_flashes += 1;
@@ -1230,19 +1236,10 @@ impl PoolProfiler {
             anyhow::bail!("No liquidity")
         }
 
-        let fee_protocol_0 = self.state.uniswap_v3_fee_protocol(true);
-        let fee_protocol_1 = self.state.uniswap_v3_fee_protocol(false);
-        let fee_protocol0_basis_points = self.state.fee_protocol_basis_points(true);
-        let fee_protocol1_basis_points = self.state.fee_protocol_basis_points(false);
-
         // Process token0 fees
         if paid0 > U256::ZERO {
-            let protocol_fee_0 =
-                Self::protocol_fee_delta(paid0, fee_protocol_0, fee_protocol0_basis_points)?;
-
-            if protocol_fee_0 > U256::ZERO {
-                self.state.protocol_fees_token0 += protocol_fee_0;
-            }
+            let protocol_fee_0 = self.state.protocol_fee(paid0, true)?;
+            self.state.protocol_fees_token0 += protocol_fee_0;
 
             let lp_fee_0 = paid0 - protocol_fee_0;
             let delta = FullMath::mul_div(lp_fee_0, Q128, U256::from(liquidity))?;
@@ -1251,12 +1248,8 @@ impl PoolProfiler {
 
         // Process token1 fees
         if paid1 > U256::ZERO {
-            let protocol_fee_1 =
-                Self::protocol_fee_delta(paid1, fee_protocol_1, fee_protocol1_basis_points)?;
-
-            if protocol_fee_1 > U256::ZERO {
-                self.state.protocol_fees_token1 += protocol_fee_1;
-            }
+            let protocol_fee_1 = self.state.protocol_fee(paid1, false)?;
+            self.state.protocol_fees_token1 += protocol_fee_1;
 
             let lp_fee_1 = paid1 - protocol_fee_1;
             let delta = FullMath::mul_div(lp_fee_1, Q128, U256::from(liquidity))?;
@@ -1264,26 +1257,6 @@ impl PoolProfiler {
         }
 
         Ok(())
-    }
-
-    fn protocol_fee_delta(
-        fee_amount: U256,
-        uniswap_v3_fee_protocol: u8,
-        fee_protocol_basis_points: Option<u32>,
-    ) -> anyhow::Result<U256> {
-        if let Some(basis_points) = fee_protocol_basis_points {
-            return FullMath::mul_div(
-                fee_amount,
-                U256::from(basis_points),
-                U256::from(PROTOCOL_FEE_BASIS_POINTS_DENOMINATOR),
-            );
-        }
-
-        if uniswap_v3_fee_protocol > 0 {
-            Ok(fee_amount / U256::from(uniswap_v3_fee_protocol))
-        } else {
-            Ok(U256::ZERO)
-        }
     }
 
     /// Updates position state and tick maps when liquidity changes.
@@ -1456,13 +1429,7 @@ impl PoolProfiler {
     /// tick map value, this method performs a fresh calculation from position data.
     #[must_use]
     pub fn get_total_liquidity_from_active_positions(&self) -> u128 {
-        self.positions
-            .values()
-            .filter(|position| {
-                position.liquidity > 0
-                    && position.tick_lower <= self.state.current_tick
-                    && self.state.current_tick < position.tick_upper
-            })
+        self.active_positions()
             .map(|position| position.liquidity)
             .sum()
     }
@@ -1481,30 +1448,25 @@ impl PoolProfiler {
     /// This method allows resuming profiling from a previously saved state,
     /// enabling incremental processing without reprocessing all historical events.
     ///
-    /// # Errors
-    ///
-    /// Returns an error if:
-    /// - Tick insertion into the tick map fails.
+    /// This function does not return an error; the `Result` is part of the public signature.
     ///
     /// # Panics
     ///
-    /// Panics if the pool's tick spacing is not set.
+    /// Panics if:
+    /// - The pool's tick spacing is not set or is zero.
+    /// - An initialized tick in the snapshot is not a multiple of the pool's tick spacing.
+    #[allow(
+        clippy::missing_errors_doc,
+        reason = "restoring a snapshot only updates in-memory state"
+    )]
     pub fn restore_from_snapshot(&mut self, snapshot: PoolSnapshot) -> anyhow::Result<()> {
         let liquidity = snapshot.state.liquidity;
 
         // Restore state
         self.state = snapshot.state;
 
-        // Restore analytics (skip duration fields as they're debug-only)
-        self.analytics.total_amount0_deposited = snapshot.analytics.total_amount0_deposited;
-        self.analytics.total_amount1_deposited = snapshot.analytics.total_amount1_deposited;
-        self.analytics.total_amount0_collected = snapshot.analytics.total_amount0_collected;
-        self.analytics.total_amount1_collected = snapshot.analytics.total_amount1_collected;
-        self.analytics.total_swaps = snapshot.analytics.total_swaps;
-        self.analytics.total_mints = snapshot.analytics.total_mints;
-        self.analytics.total_burns = snapshot.analytics.total_burns;
-        self.analytics.total_fee_collects = snapshot.analytics.total_fee_collects;
-        self.analytics.total_flashes = snapshot.analytics.total_flashes;
+        // Restore analytics
+        self.analytics = snapshot.analytics;
 
         // Rebuild positions AHashMap
         self.positions.clear();
@@ -1621,15 +1583,7 @@ impl PoolProfiler {
     /// A vector of references to active [`PoolPosition`] objects.
     #[must_use]
     pub fn get_active_positions(&self) -> Vec<&PoolPosition> {
-        self.positions
-            .values()
-            .filter(|position| {
-                let current_tick = self.get_current_tick();
-                position.liquidity > 0
-                    && position.tick_lower <= current_tick
-                    && current_tick < position.tick_upper
-            })
-            .collect()
+        self.active_positions().collect()
     }
 
     /// Returns a list of all positions tracked by the profiler.
@@ -1648,8 +1602,8 @@ impl PoolProfiler {
     /// Returns position keys for all tracked positions.
     #[must_use]
     pub fn get_all_position_keys(&self) -> Vec<(Address, i32, i32)> {
-        self.get_all_positions()
-            .iter()
+        self.positions
+            .values()
             .map(|position| (position.owner, position.tick_lower, position.tick_upper))
             .collect()
     }
@@ -1695,15 +1649,16 @@ impl PoolProfiler {
     /// includes the current pool tick (meaning they have tokens in the pool).
     #[must_use]
     pub fn get_total_active_positions(&self) -> usize {
-        self.positions
-            .iter()
-            .filter(|(_, position)| {
-                let current_tick = self.get_current_tick();
-                position.liquidity > 0
-                    && position.tick_lower <= current_tick
-                    && current_tick < position.tick_upper
-            })
-            .count()
+        self.active_positions().count()
+    }
+
+    fn active_positions(&self) -> impl Iterator<Item = &PoolPosition> {
+        let current_tick = self.state.current_tick;
+        self.positions.values().filter(move |position| {
+            position.liquidity > 0
+                && position.tick_lower <= current_tick
+                && current_tick < position.tick_upper
+        })
     }
 
     /// Gets the count of positions that are currently inactive.
@@ -1734,46 +1689,34 @@ impl PoolProfiler {
                 continue;
             }
 
-            if position.tick_lower > current_tick {
+            let sqrt_ratio_lower = if position.tick_lower > current_tick {
                 // Position is above current price - all token0
-                let sqrt_ratio_a = get_sqrt_ratio_at_tick(position.tick_lower);
-                let sqrt_ratio_b = get_sqrt_ratio_at_tick(position.tick_upper);
-                let amount0 =
-                    get_amount0_delta(sqrt_ratio_a, sqrt_ratio_b, position.liquidity, true);
-                total_amount0 += amount0;
+                get_sqrt_ratio_at_tick(position.tick_lower)
             } else {
                 // Position is active - token0 from current price to upper tick
-                let sqrt_ratio_upper = get_sqrt_ratio_at_tick(position.tick_upper);
-                let amount0 = get_amount0_delta(
-                    current_sqrt_price,
-                    sqrt_ratio_upper,
-                    position.liquidity,
-                    true,
-                );
-                total_amount0 += amount0;
-            }
+                current_sqrt_price
+            };
+
+            let sqrt_ratio_upper = get_sqrt_ratio_at_tick(position.tick_upper);
+
+            total_amount0 +=
+                get_amount0_delta(sqrt_ratio_lower, sqrt_ratio_upper, position.liquidity, true);
         }
 
         // 2. Add accumulated swap fees (fee_growth_global represents total fees accumulated)
         // Note: In a real pool, fees are distributed as liquidity, but for balance estimation
         // we can use a simplified approach by converting fee growth to token amounts
-        let fee_growth_0 = self.state.fee_growth_global_0;
-        if fee_growth_0 > U256::ZERO {
-            // Convert fee growth to actual token amount using FullMath for precision
-            // Fee growth is in Q128.128 format, so we need to scale it properly
-            let active_liquidity = self.get_active_liquidity();
-            if active_liquidity > 0 {
-                // fee_growth_global is fees per unit of liquidity in Q128.128
-                // To get total fees: mul_div(fee_growth, liquidity, 2^128)
-                if let Ok(total_fees_0) =
-                    FullMath::mul_div(fee_growth_0, U256::from(active_liquidity), Q128)
-                {
-                    total_amount0 += total_fees_0;
-                }
-            }
+        // Fee growth is per unit of liquidity in Q128.128: mul_div(fee_growth, liquidity, 2^128)
+        if !self.state.fee_growth_global_0.is_zero() {
+            total_amount0 += FullMath::mul_div(
+                self.state.fee_growth_global_0,
+                U256::from(self.get_active_liquidity()),
+                Q128,
+            )
+            .unwrap_or(U256::ZERO);
         }
 
-        // 4. Add protocol fees
+        // 3. Add protocol fees
         total_amount0 += self.state.protocol_fees_token0;
 
         total_amount0
@@ -1798,41 +1741,31 @@ impl PoolProfiler {
                 continue;
             }
 
-            if position.tick_upper <= current_tick {
+            let sqrt_ratio_lower = get_sqrt_ratio_at_tick(position.tick_lower);
+
+            let sqrt_ratio_upper = if position.tick_upper <= current_tick {
                 // Position is below current price - all token1
-                let sqrt_ratio_a = get_sqrt_ratio_at_tick(position.tick_lower);
-                let sqrt_ratio_b = get_sqrt_ratio_at_tick(position.tick_upper);
-                let amount1 =
-                    get_amount1_delta(sqrt_ratio_a, sqrt_ratio_b, position.liquidity, true);
-                total_amount1 += amount1;
+                get_sqrt_ratio_at_tick(position.tick_upper)
             } else {
                 // Position is active - token1 from lower tick to current price
-                let sqrt_ratio_lower = get_sqrt_ratio_at_tick(position.tick_lower);
-                let amount1 = get_amount1_delta(
-                    sqrt_ratio_lower,
-                    current_sqrt_price,
-                    position.liquidity,
-                    true,
-                );
-                total_amount1 += amount1;
-            }
+                current_sqrt_price
+            };
+
+            total_amount1 +=
+                get_amount1_delta(sqrt_ratio_lower, sqrt_ratio_upper, position.liquidity, true);
         }
 
         // 2. Add accumulated swap fees for token1
-        let fee_growth_1 = self.state.fee_growth_global_1;
-        if fee_growth_1 > U256::ZERO {
-            let active_liquidity = self.get_active_liquidity();
-            if active_liquidity > 0 {
-                // Convert fee growth to actual token amount using FullMath
-                if let Ok(total_fees_1) =
-                    FullMath::mul_div(fee_growth_1, U256::from(active_liquidity), Q128)
-                {
-                    total_amount1 += total_fees_1;
-                }
-            }
+        if !self.state.fee_growth_global_1.is_zero() {
+            total_amount1 += FullMath::mul_div(
+                self.state.fee_growth_global_1,
+                U256::from(self.get_active_liquidity()),
+                Q128,
+            )
+            .unwrap_or(U256::ZERO);
         }
 
-        // 4. Add protocol fees
+        // 3. Add protocol fees
         total_amount1 += self.state.protocol_fees_token1;
 
         total_amount1
@@ -1932,13 +1865,10 @@ impl PoolProfiler {
     }
 
     fn apply_swap_event(&mut self, swap: &PoolSwap, swap_quote: &SwapQuote) {
-        let tick_mismatch = swap.tick != swap_quote.tick_after;
-        let liquidity_mismatch = swap.liquidity != swap_quote.liquidity_after;
-        let sqrt_mismatch = swap.sqrt_price_x96 != swap_quote.sqrt_price_after_x96;
         self.apply_swap_quote(swap_quote);
 
         // Verify simulation against event data - correct with event values if mismatch detected
-        if tick_mismatch {
+        if swap.tick != swap_quote.tick_after {
             log::warn!(
                 "Inconsistency in swap processing: Current tick mismatch: simulated {}, event {} on block {}",
                 swap_quote.tick_after,
@@ -1947,11 +1877,9 @@ impl PoolProfiler {
             );
         }
 
-        if swap.tick != self.state.current_tick {
-            self.state.current_tick = swap.tick;
-        }
+        self.state.current_tick = swap.tick;
 
-        if liquidity_mismatch {
+        if swap.liquidity != swap_quote.liquidity_after {
             log::warn!(
                 "Inconsistency in swap processing: Active liquidity mismatch: simulated {}, event {} on block {}",
                 swap_quote.liquidity_after,
@@ -1960,11 +1888,9 @@ impl PoolProfiler {
             );
         }
 
-        if swap.liquidity != self.tick_map.liquidity {
-            self.tick_map.liquidity = swap.liquidity;
-        }
+        self.tick_map.liquidity = swap.liquidity;
 
-        if sqrt_mismatch {
+        if swap.sqrt_price_x96 != swap_quote.sqrt_price_after_x96 {
             log::warn!(
                 "Inconsistency in swap processing: Sqrt price mismatch: simulated {}, event {} on block {}",
                 swap_quote.sqrt_price_after_x96,
@@ -1973,11 +1899,9 @@ impl PoolProfiler {
             );
         }
 
-        if swap.sqrt_price_x96 != self.state.price_sqrt_ratio_x96 {
-            self.state.price_sqrt_ratio_x96 = swap.sqrt_price_x96;
-        }
+        self.state.price_sqrt_ratio_x96 = swap.sqrt_price_x96;
 
-        self.last_processed_event = Some(
+        self.record_processed_event(
             BlockPosition::new(
                 swap.block,
                 swap.transaction_hash.clone(),
@@ -1985,9 +1909,8 @@ impl PoolProfiler {
                 swap.log_index,
             )
             .with_block_hash(swap.block_hash.clone()),
+            swap.ts_event,
         );
-        self.last_processed_ts = Some(swap.ts_event);
-        self.update_reporter_if_enabled(swap.block);
         self.update_liquidity_analytics();
     }
 
@@ -2051,8 +1974,6 @@ struct SwapSimulation<'a> {
     traverse_empty_ranges: bool,
     exact_input: bool,
     fee_tier: u32,
-    fee_protocol: u8,
-    fee_protocol_basis_points: Option<u32>,
     current_sqrt_price: U160,
     current_tick: i32,
     current_active_liquidity: u128,
@@ -2074,6 +1995,7 @@ impl<'a> SwapSimulation<'a> {
     ) -> Self {
         let exact_input = amount_specified.is_positive();
         let fee_tier = profiler.pool.fee.expect("Pool fee should be initialized");
+
         Self {
             profiler,
             amount_specified,
@@ -2082,8 +2004,6 @@ impl<'a> SwapSimulation<'a> {
             traverse_empty_ranges,
             exact_input,
             fee_tier,
-            fee_protocol: profiler.state.uniswap_v3_fee_protocol(zero_for_one),
-            fee_protocol_basis_points: profiler.state.fee_protocol_basis_points(zero_for_one),
             current_sqrt_price: profiler.state.price_sqrt_ratio_x96,
             current_tick: profiler.state.current_tick,
             current_active_liquidity: profiler.tick_map.liquidity,
@@ -2216,29 +2136,18 @@ impl<'a> SwapSimulation<'a> {
     }
 
     fn accrue_fees(&mut self, fee_amount: U256) -> anyhow::Result<()> {
-        // Calculate protocol fee if enabled
-        let mut step_fee_amount = fee_amount;
-
-        if self.fee_protocol > 0 || self.fee_protocol_basis_points.is_some() {
-            let protocol_fee_delta = PoolProfiler::protocol_fee_delta(
-                fee_amount,
-                self.fee_protocol,
-                self.fee_protocol_basis_points,
-            )?;
-            step_fee_amount -= protocol_fee_delta;
-            self.protocol_fee += protocol_fee_delta;
-        }
-
-        // Accumulate LP fee (protocol fee is already deducted if it exists).
-        self.lp_fee += step_fee_amount;
+        let protocol_fee = self
+            .profiler
+            .state
+            .protocol_fee(fee_amount, self.zero_for_one)?;
+        let lp_fee = fee_amount - protocol_fee;
+        self.protocol_fee += protocol_fee;
+        self.lp_fee += lp_fee;
 
         // Update global fee tracker
         if self.current_active_liquidity > 0 {
-            let fee_growth_delta = FullMath::mul_div(
-                step_fee_amount,
-                Q128,
-                U256::from(self.current_active_liquidity),
-            )?;
+            let fee_growth_delta =
+                FullMath::mul_div(lp_fee, Q128, U256::from(self.current_active_liquidity))?;
             self.current_fee_growth_global += fee_growth_delta;
         }
 

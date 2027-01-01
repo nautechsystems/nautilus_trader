@@ -105,6 +105,8 @@ class ExecutionEngineConfig:
     @property
     def allow_overfills(self) -> bool: ...
     @property
+    def filter_unclaimed_external_orders(self) -> bool: ...
+    @property
     def external_clients(self) -> list[model.ClientId] | None: ...
     @property
     def purge_closed_orders_interval_mins(self) -> int | None: ...
@@ -140,6 +142,7 @@ class ExecutionEngineConfig:
         purge_account_events_lookback_mins: int | None = None,
         purge_from_database: bool | None = None,
         debug: bool | None = None,
+        filter_unclaimed_external_orders: bool | None = None,
     ) -> ExecutionEngineConfig: ...
 
 class FeeModel:

@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -299,6 +299,7 @@ impl ExecutionHarness {
             UnixNanos::default(),
             None,
             None,
+            None,
         );
 
         msgbus::send_trading_command(
@@ -326,6 +327,7 @@ impl ExecutionHarness {
             venue_order_id,
             command_id,
             UnixNanos::default(),
+            None,
             None,
             None,
         );
@@ -402,7 +404,7 @@ impl ExecutionHarness {
         let cached = self.cached_order(order);
         let ts_now = self.clock.borrow().timestamp_ns();
 
-        let mut pending = OrderPendingCancel::new(
+        let pending = OrderPendingCancel::new(
             cached.trader_id(),
             cached.strategy_id(),
             cached.instrument_id(),
@@ -413,9 +415,9 @@ impl ExecutionHarness {
             ts_now,
             false,
             cached.venue_order_id(),
+            causation_id,
         );
 
-        pending.causation_id = causation_id;
         self.apply_pending_event(&OrderEventAny::PendingCancel(pending));
     }
 
@@ -454,8 +456,9 @@ impl ExecutionHarness {
             false,
             cached.venue_order_id(),
             cached.pending_update_quantity(quantity),
-        )
-        .with_causation_id(Some(command_id));
+            Some(command_id),
+        );
+
         self.apply_pending_event(&OrderEventAny::PendingUpdate(pending));
     }
 

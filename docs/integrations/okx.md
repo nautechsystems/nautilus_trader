@@ -111,6 +111,17 @@ list, the client caches and publishes WebSocket event contract definitions only 
 list. The client delivers instrument status independently of this filter, including when the series
 is unknown.
 
+`SPOT` and `MARGIN` share two-part symbols such as `BTC-USDT`. For these symbols,
+`OKXDataClientConfig.instrument_types` determines the `instType` for single-instrument REST requests
+and individual definition and status subscriptions on the public `instruments` channel.
+
+- **Margin only** (`instrument_types=[OKXInstrumentType.MARGIN]`) selects `MARGIN`.
+- **All other configurations** select `SPOT`, including the default and mixed-product selections.
+
+For either selection, the REST row for the requested symbol must report the selected `instType`.
+If the types differ or the configuration excludes the selected product, the data client emits one
+`DataRequestFailed` with the original request ID. It preserves cached definitions and metadata and publishes no definition.
+
 For a single-instrument request, the data client adds the `.OKX` suffix to the returned instrument or spread
 ID and checks it against the requested ID. For an event contract with non-empty `instrument_families`, the
 client searches the configured series listings for an `EVENTS` definition with the requested ID and the
@@ -141,6 +152,23 @@ See [Historical requests](#historical-requests) for the effect of setting `end`.
 - Instruments that disappear from a REST response are retained in the cache. They may still back open
   subscriptions. Suspension, expiry, and delisting arrive as `InstrumentStatus` events through the instruments
   channel.
+
+## REST order book snapshots
+
+REST snapshots preserve OKX's sequence ID (`seqId`) and book generation time (`ts`, converted from
+milliseconds to nanoseconds), even when the book is empty.
+
+- **Order books** from `request_book_snapshot` expose these values as `OrderBook.sequence` and `ts_last`.
+  This applies to standard and [RPI](#rpi-market-data) requests, including direct calls to the Rust
+  HTTP client's `request_book_snapshot` and `request_rpi_book_snapshot`.
+- **Standard snapshot deltas** from `OKXHttpClient.request_orderbook_snapshot` share the same `sequence`,
+  `ts_event`, and `ts_init` across the `OrderBookDeltas` batch, its leading `Clear`, and all `Add` deltas.
+
+If a standard snapshot omits `seqId`, both the book and the deltas use zero.
+Serializing the raw `OKXOrderBookSnapshot` includes `seqId` even when its value is zero.
+
+In Rust, set `seq_id` in `OKXOrderBookSnapshot` literals. Use `0` if the sequence is unknown.
+Include `seq_id` in exhaustive patterns or use `..` to ignore it.
 
 ## Order book subscriptions
 
@@ -495,8 +523,9 @@ authoritative instrument and account rules. Use `rpi_px_round` or handle the ven
 
 ### RPI execution
 
-Pass RPI controls through the `submit_order`, `submit_order_list`, or `modify_order` command
-`params`. These controls work with HTTP and private WebSocket execution:
+Pass RPI controls through `params` on `submit_order_with` / `submit_order_list_with` (Rust),
+`submit_order` / `submit_order_list`, or `modify_order`. These controls work with HTTP and private
+WebSocket execution:
 
 | Parameter          | Type   | Operations                    | Behavior                                                        |
 | ------------------ | ------ | ----------------------------- | --------------------------------------------------------------- |
@@ -731,26 +760,32 @@ See [chase trigger orders](#chase-trigger-orders) for futures and swaps.
 ### Spread orders
 
 OKX spread instruments use a separate spread trading order book and API family. The
-execution client routes spread orders by spread instrument ID, for example
+execution client routes spread orders by spread instrument ID, such as the historical symbol
 `ETH-USD-SWAP_ETH-USD-261225.OKX`, through the HTTP `/api/v5/sprd/*` endpoints.
 
 The adapter uses OKX's spread REST endpoints for submit, cancel, mass cancel, order
 status, and trade reports. With `load_spreads=True`, the execution client subscribes to the business WebSocket
 [`sprd-orders` channel](https://www.okx.com/docs-v5/en/#spread-trading-websocket-private-channel-order-channel)
-and includes spreads in order status and fill report requests that omit the instrument ID. Startup
-reconciliation uses these requests. See [Execution client](#execution-client) for configuration.
+and includes spreads in order status and fill report requests that omit the instrument ID.
+See [Execution client](#execution-client) for configuration.
 
-OKX `sprd-orders` WebSocket updates do not include fee fields. The adapter fails closed and discards the whole
-update, so it emits neither a fill event nor an order-state update. Startup reconciliation recovers the order
-from REST. Set `open_check_interval_secs` to poll open orders continuously. Historical and reconciliation fill
-reports from the REST
-[`sprd/trades` endpoint](https://www.okx.com/docs-v5/en/#spread-trading-rest-api-get-trades-last-7-days) include OKX fee
-data.
+The `sprd-orders` WebSocket channel omits fees. The adapter discards `filled` and `partially_filled`
+updates that report a new fill. Cancellation updates can still produce a cancellation event.
+Startup reconciliation recovers spread orders and fills from REST. For periodic open-order checks,
+set `LiveExecutionEngineConfig.open_check_interval_secs`. See [Reconciliation](#reconciliation).
+
+The adapter skips rejected trades from the REST
+[`GET /api/v5/sprd/trades`](https://www.okx.com/docs-v5/en/#spread-trading-rest-api-get-trades-last-7-days)
+response. It combines both legs' fees and rebates into one commission in the reported currency.
+
+The fill report request fails if a required fill has missing or invalid leg fee data, fees in different
+currencies, or a total that the adapter cannot represent exactly. During startup, this prevents reconciliation.
 
 Supported spread order instructions:
 
 - `LIMIT` with GTC time-in-force.
-- `LIMIT` with IOC time-in-force.
+- `LIMIT` with IOC time-in-force. A priced IOC appears as `LIMIT` in order status reports, including at
+  zero or a negative price.
 - `LIMIT` with post-only execution.
 
 Spread order lists, conditional orders, FOK time-in-force, and modify requests are not
@@ -760,7 +795,6 @@ Relevant OKX docs:
 
 - [Spread order placement](https://www.okx.com/docs-v5/en/#spread-trading-rest-api-place-order).
 - [Spread order details](https://www.okx.com/docs-v5/en/#spread-trading-rest-api-get-order-details).
-- [Spread order channel](https://www.okx.com/docs-v5/en/#spread-trading-websocket-private-channel-order-channel).
 
 ### Execution instructions
 
@@ -997,16 +1031,21 @@ Spot orders funded by cash use these trade modes (`tdMode`):
 | Multi-currency margin | `3`      | `cross`       |
 | Portfolio margin      | `4`      | `cross`       |
 
-Spot market buys and sells use `quote_quantity=False` for base units and `True` for quote units.
-Single and batch submissions map this intent to the same quantity units.
-Base-sized sells use OKX's default base units; other explicit sizing requests use `tgtCcy`.
-Select the trade mode for the account from the table above; selecting quantity units does not change
-the trade mode.
+:::warning[Futures-mode spot margin]
+OKX blocks opening or increasing cross or isolated spot margin positions in Futures mode
+(`acctLv=2`). You can still add or remove margin and manually close existing positions.
+See [OKX's Futures mode notice](https://www.okx.com/help/okx-to-discontinue-spot-margin-trading-in-futures-mode).
+:::
 
-Both units work for cash-funded spot in Spot and Futures account modes and for spot orders in
-Multi-currency margin mode (`acctLv=3`) with `tdMode=cross`.
-In Futures mode, spot orders with `tdMode=cross` or `isolated` are native `MARGIN` orders.
-Market buys use quote units and market sells use base units. OKX rejects the opposite units with `59110`.
+For cash-funded spot in Spot and Futures account modes (`tdMode=cash`) and spot orders in
+Multi-currency margin mode (`acctLv=3`, `tdMode=cross`), market buys and sells use
+`quote_quantity=False` for base units and `True` for quote units. Single and batch submissions use the
+same units. Base-sized sells use OKX's default base units. Other explicit sizing requests use
+`tgtCcy`. Select the trade mode for the account independently of the quantity units.
+
+In Futures mode, OKX treats spot orders with `tdMode=cross` or `isolated` as native `MARGIN` orders.
+For permitted orders on existing positions, market buys use quote units and market sells use base
+units. OKX rejects the opposite units with `59110`.
 Portfolio margin, borrowing-enabled Spot mode, and `spot_isolated` sizing require separate venue
 validation before use.
 
@@ -1015,8 +1054,13 @@ require quote units for market buys and base units for market sells. Other expli
 locally. This rule applies to that low-level argument, not the execution config's `instrument_types`.
 See OKX's [market order quantity units](https://www.okx.com/docs-v5/en/#order-book-trading-trade-post-place-order).
 
-For native Futures-mode margin orders over HTTP, use `place_order` with `ccy` set to the margin
-currency. `place_order_with_domain_types` omits `ccy`; requests with native quantity units reject with `50014`.
+For permitted regular HTTP orders in isolated `MARGIN` or Futures-mode cross `MARGIN`, set `ccy` to
+the margin currency with Rust `OKXHttpClient::place_order`. Leave `tgt_ccy` unset in that request
+for native `MARGIN` market orders. The execution client's WebSocket route sends `tgtCcy` for spot
+market buys, including buys in `cross` and `isolated`.
+
+Rust `place_order_with_domain_types` and Python `OKXHttpClient.place_order` omit `ccy`.
+OKX rejects the request with `50014` when `ccy` is required.
 
 Keep auto-borrow off in modes 3 and 4 to prevent borrowing beyond the cash balance.
 
@@ -1033,7 +1077,8 @@ for alternatives.
 
 #### Trade modes overview
 
-The Python execution config selects trade modes as follows:
+The Python execution config selects trade modes as follows. OKX applies the account-mode
+restrictions above to the selected trade mode.
 
 | Instrument         | Trade mode | Configuration                                                         |
 | ------------------ | ---------- | --------------------------------------------------------------------- |
@@ -1058,8 +1103,11 @@ exec_config = OKXExecutionClientConfig(
 )
 ```
 
-Cash spot requires Spot or Futures account mode. For Multi-currency or Portfolio margin, enable spot
-margin and select `CROSS`; `None` defaults to `ISOLATED`, which these account modes do not support.
+`tdMode=cash` requires Spot or Futures account mode. For spot orders in Multi-currency or Portfolio
+margin mode, enable spot margin and select `CROSS`. An unset `margin_mode` selects `ISOLATED`, which
+OKX rejects for spot margin in these account modes.
+See the [OKX API changelog](https://www.okx.com/docs-v5/log_en/#2025-07-30).
+
 Selecting `MARGIN` or setting `use_spot_margin=True` applies `margin_mode` to spot orders throughout that
 client and selects Nautilus margin accounting. Use separate clients if cash and margin spot orders need
 different defaults. The factory derives the Nautilus account type for accounting; it does not change OKX's
@@ -1068,8 +1116,8 @@ different defaults. The factory derives the Nautilus account type for accounting
 :::warning
 **Manual trade mode override**: You can override the trade mode per order with
 `params={"td_mode": "..."}`. This bypasses adapter selection and can lead to order
-rejection when the value does not match the account or instrument, such as `isolated` in
-Multi-currency or Portfolio margin mode.
+rejection when the value does not match the account or instrument, such as `isolated` for spot margin
+in Multi-currency or Portfolio margin mode.
 
 Only use manual override for requirements that cannot be met through configuration.
 For long/short derivative orders, the override must match the configured margin mode.
@@ -1144,21 +1192,21 @@ original client order ID for fills and cancellation.
 Use decimal strings for the chase values. In this example, the working price follows the best bid
 or ask with a 0.2% offset.
 
-```python
-self.submit_order(
-    order,
-    params={"chase_params": {"chase_type": "ratio", "chase_val": "0.002"}},
-)
-```
-
-```rust
+```rust tab="Rust"
 use nautilus_core::params::Params;
 use serde_json::json;
 
 let params: Params = serde_json::from_value(json!({
     "chase_params": {"chase_type": "ratio", "chase_val": "0.002"},
 }))?;
-self.submit_order(order, None, None, Some(params))?;
+self.submit_order_with(order).params(params).call()?;
+```
+
+```python tab="Python"
+self.submit_order(
+    order,
+    params={"chase_params": {"chase_type": "ratio", "chase_val": "0.002"}},
+)
 ```
 
 Set `chase_val` to `"0"` to follow the best bid or ask directly. The default `chase_type` is
@@ -1193,8 +1241,10 @@ Derivative algo orders require contract quantity; quote quantity is denied local
 These algo rules do not restrict ordinary market orders.
 Ordinary spot market orders also support quote-sized sells.
 Neither size unit guarantees a full fill. OKX documents balance-based size reduction for `trigger` orders.
-For Futures-mode spot-margin `STOP_MARKET` and `MARKET_IF_TOUCHED` buys, use quote quantity:
-OKX rejects `base_ccy` with `59110`. Use `tdMode=cash` in Futures mode for base-sized buys.
+OKX rejects strategy orders that would open or increase a Futures-mode spot margin position when
+they trigger or execute. The native sizing rule for Futures-mode spot margin `STOP_MARKET` and
+`MARKET_IF_TOUCHED` buys requires quote quantity. OKX rejects `base_ccy` with `59110`.
+In Futures mode, cash spot supports base-sized buys with `tdMode=cash`.
 
 Execution-client orders use `quote_quantity` and emit `OrderDenied` when local validation fails.
 Rust `OKXHttpClient::place_algo_order_with_domain_types` requires the flag. Python
@@ -1239,9 +1289,9 @@ that context emit `OrderModifyDenied` locally. Trailing-stop algo amendments als
 
 The adapter denies feeds other than default, last, mark, and index before submission. It also denies
 mark/index on cash-spot and trailing orders. For other spot orders in `cross` or `isolated`, it forwards
-mark/index to OKX. Futures-mode spot-margin `STOP_MARKET`/`MARKET_IF_TOUCHED` buys and derivative
-stop/touched orders support them. OKX rejects them for Multi-currency spot buys and documents Last only
-for `SPOT` `trigger` orders.
+mark/index to OKX. Eligible Futures-mode spot margin `STOP_MARKET` and `MARKET_IF_TOUCHED` buys and
+derivative stop/touched orders support them. OKX rejects them for Multi-currency spot buys and
+documents Last only for `SPOT` `trigger` orders.
 
 Stop and touched orders use these sources where the account, instrument, and order type support them:
 
@@ -1445,6 +1495,20 @@ Each actor can then filter on `greeks.convention`. [Option chains](../concepts/o
 validate the parameter and select one convention for the slice. A chain that opens the shared feed
 uses the client's default coverage of both conventions.
 :::
+
+### Option chain reference price
+
+For a [dynamic strike range](../concepts/options.md#bootstrap-and-rebalancing) with the default ATM source,
+the data engine requests a reference price when it finds an eligible cached option. The OKX data client
+looks up that option's forward price (`fwdPx`) in the
+[option summary](https://www.okx.com/docs-v5/en/#public-data-rest-api-get-option-market-data).
+The engine uses the price to select the initial strikes.
+
+- **No price.** If no row matches or the forward price is empty or non-positive, the request succeeds
+  without a price. The engine starts the live Greeks fallback immediately.
+- **Failed request.** If the lookup fails, the client emits `DataRequestFailed` with the original request
+  ID and reason. This includes a non-empty `fwdPx` that fails decimal parsing or a positive value that
+  cannot fit in a `Price`. A pending chain starts the live Greeks fallback 30 seconds after the request starts.
 
 ### Position Greeks
 
@@ -1659,25 +1723,34 @@ one currency, or leave it unset to retrieve the full mapping. For example, the `
 
 ## Historical requests
 
-Bar, trade, and funding rate requests report whether OKX returned the whole requested window. The data
-client turns this coverage into one of three events:
+The OKX data client can return trades, bars, or funding rates without certifying that the source
+covers the requested window.
 
-| Coverage   | Condition                                                  | Event                                      |
-| ---------- | ---------------------------------------------------------- | ------------------------------------------ |
-| Complete   | Pagination reached `start`.                                | Completed `DataResponseEnvelope`.          |
-| Truncated  | The page cap stopped pagination before `start` or `limit`. | `DataRequestFailed` with the rows fetched. |
-| Unverified | Any other result.                                          | Plain `DataResponse`.                      |
+| Coverage   | Condition                                            | Event                                      |
+| ---------- | ---------------------------------------------------- | ------------------------------------------ |
+| Complete   | The source meets the checks for the data type below. | Completed `DataResponseEnvelope`.          |
+| Truncated  | A page cap cut the request short.                    | `DataRequestFailed` with the rows fetched. |
+| Unverified | Any other successful fetch.                          | Plain `DataResponse`.                      |
 
-A window the page cap did not stop is unverified when the request has no `start`, met its `limit`, or OKX
-returned no rows back to `start`.
+Without `start`, coverage stays unverified unless the page cap truncates the request.
 
 Only a complete window is written back to a catalog when the request sets `params={"update_catalog": True}`.
 The data engine rejects a request that sets both `update_catalog` and `limit` before it reaches OKX, so set
 `start` and leave `limit` unset. See [catalog write-back](../concepts/data/catalog.md#reading-data).
 
-A truncated request fails with the reason `OKX page limit reached before the start of the window`. For bars
-and funding rates, request the window again in smaller parts with both `start` and `end` set. An HTTP error,
-or a bar or funding rate that fails to parse, fails the request with the error as the reason and without rows.
+The data client emits one `DataRequestFailed` with the original request ID and cause for each failed
+history request. A failure never certifies source coverage or writes rows to the catalog.
+
+- **Truncation** fails the request with the reason `OKX page limit reached before the start of the window`.
+  The failure includes a response even if no rows match. For bars and funding rates, split the window
+  within the available history and set both `start` and `end`.
+- **HTTP, OKX, and parsing errors** fail the request. The client parses bars and funding rates before
+  it applies the time bounds. See [Trade history](#trade-history) for out-of-window trades.
+- **Partial results** include usable rows from earlier pages and valid rows from a malformed page
+  if OKX reported success for that page. The client keeps the most recent `limit` rows within the
+  requested bounds and returns them oldest first. On an error or cancellation, `response` is absent
+  if no usable rows remain.
+- **Empty results** are successful when the client fetches the data and no rows match the request.
 
 The data client emits a completed `DataResponseEnvelope` for successful instrument requests. The `update_catalog`
 option writes definitions the catalog does not hold yet. A failed fetch of an instrument type, family, or the
@@ -1696,25 +1769,123 @@ request ID and cancellation reason. The client returns an error for new requests
 reconnects, and the data engine completes them as failed.
 
 A canceled `request_instruments` call can include definitions it already fetched when a valid `start` or
-`end` sets a response time bound. A canceled history request can include in-window rows if the fetch
-returns data before the client handles cancellation.
+`end` sets a response time bound. If shutdown cancels a history request, the failure includes any
+usable rows the client already collected, even if a later page is still pending.
 
-Each data type has its own page limits:
+### Trade history
 
-- **Trades**: `GET /api/v5/market/history-trades` returns up to 100 trades a page. The adapter walks back
-  from the newest trade by trade ID and requests at most 500 pages, including pages newer than `end`. A
-  request therefore reaches at most the 50,000 most recent trades. A window older than that stays
-  truncated, and splitting it does not help. A trade that fails to parse makes an otherwise complete
-  window unverified.
-- **Bars**: the adapter walks back from `end`, or from the current time when `end` is not set. Pages less
-  than two hours old use `GET /api/v5/market/candles` with up to 300 bars a page. Older pages use
-  `GET /api/v5/market/history-candles` with up to 100 bars a page. The adapter requests at most 500 pages.
-  A window is complete when its oldest bar closes in the first bar slot at or after `start`. Monthly bars
-  and windows that hold an unconfirmed candle are never reported complete.
-- **Funding rates**: the adapter requests one page of `GET /api/v5/public/funding-rate-history`, up to
-  400 records, which is the OKX maximum and default. The window is complete when the page holds at least
-  two records and its oldest record is within one funding interval of `start`. A full page whose oldest
-  record is still after `start` is truncated. Any `limit` leaves the window unverified.
+[`GET /api/v5/market/history-trades`](https://www.okx.com/docs-v5/en/#order-book-trading-market-data-get-trades-history)
+covers the last three months. The default and maximum page size is 100 trades. Without time bounds,
+the adapter requests one page unless `limit` exceeds 100. With only `end`, it seeks 100 matching trades
+by default.
+
+The adapter walks back from the newest trade by trade ID for up to 500 pages, including pages newer
+than `end`. A request can reach at most the 50,000 most recent trades. Splitting an older window
+does not prevent truncation.
+
+The adapter returns trades oldest first. It compares the millisecond trade timestamps against inclusive
+bounds at nanosecond precision. If you set both bounds, `start` must precede `end`. The adapter caps
+a future `end` at the current time.
+
+**Coverage** requires a trade strictly earlier than `start`. If the adapter reaches `limit` before
+it finds such a trade, it stops and leaves coverage unverified.
+
+Both clients fail the request on a page decoding error. After decoding a page, they handle conversion
+errors differently.
+
+- The **data client** fails the request on a blank or zero timestamp or an in-window trade that fails
+  conversion to `TradeTick`. It skips a trade that fails conversion if its nonzero timestamp falls
+  outside the window. A skipped trade prevents the client from certifying coverage.
+- The **standalone HTTP client** skips trades that fail conversion even inside the window. If the call
+  fails, it returns an error without rows.
+
+### Bar history
+
+OKX defaults to 100 candles and allows up to 300 per request on both endpoints. The adapter pages
+backward. For each page, the adapter measures the cursor's age relative to the time the request began.
+A page can span the two-hour boundary.
+
+- For a cursor less than two hours old, the adapter normally requests up to 300 bars from
+  [`GET /api/v5/market/candles`](https://www.okx.com/docs-v5/en/#order-book-trading-market-data-get-candlesticks),
+  which covers the latest 1,440 candles (24 minutes for one-second bars).
+- For a cursor at least two hours old, or after a bounded one-second request switches to history,
+  the adapter requests up to 100 bars from
+  [`GET /api/v5/market/history-candles`](https://www.okx.com/docs-v5/en/#order-book-trading-market-data-get-candlesticks-history).
+
+During pagination, the adapter caps each page at the remaining `limit`. Its 500-page budget counts
+non-empty replies, including repeats. Empty replies can raise the HTTP request count above 500.
+Pagination stops after three consecutive attempts that add no bars. Adding bars resets the count.
+
+**Latest bars** use neither time bound. The adapter starts without a cursor. After each page that adds
+bars, it sets `after` to the oldest candle's open time in milliseconds. If pages overlap, the data
+client keeps distinct opens. The standalone HTTP client keeps only earlier opens on the next page.
+
+- An **empty first page** triggers a request for up to 100 historical bars without a cursor.
+  If both replies are empty, the adapter stops immediately.
+- An **empty later page from the recent endpoint** triggers a history request with the same `after`
+  and page size, up to 300. Two empty replies count as one attempt without progress, as does a repeated
+  page. The adapter retries at the same cursor.
+- An **empty page requested directly from history** stops pagination immediately.
+
+**Time bounds** apply to the bar close (`ts_init`) and are inclusive. If you set both bounds, `start`
+must precede `end`. The HTTP client returns no bars for a future `start` and caps a future `end`
+at the request time. `DataActor.request_bars` rejects a future `start` or `end`.
+
+With both bounds, pagination starts at `end`. With only `start`, it starts at the request time.
+
+The `after` cursor is an exclusive upper bound on candle open times in milliseconds. With **only `end`**,
+the adapter sets the initial cursor based on the bar interval and the age of the capped `end`.
+
+- **By default**, the adapter sets the cursor 1 ms before the capped `end`, then moves it back if needed
+  to keep a buffer of at least one bar or one minute behind the request time, whichever is longer.
+- **For one-second bars**, the adapter skips the buffer on all products if the capped `end` is less than
+  60 seconds old at millisecond precision. It sets the cursor 1 ms before the last whole second at or
+  before the capped `end` to include the latest eligible close.
+- **For monthly bars**, the adapter skips the buffer if the capped `end` is less than 30 days old
+  for `1M` or 90 days old for `3M` at millisecond precision. It sets the cursor to the last UTC+8
+  month or quarter boundary at or before the capped `end`. This keeps the latest eligible bar
+  on the first page even with `limit=1`. If the capped `end` is at or before the cutoff, the
+  adapter sets the cursor 1 ms before it.
+
+The newest bar's close price can still change until OKX confirms the candle.
+
+OKX documents [one-second history](https://www.okx.com/docs-v5/en/#order-book-trading-market-data-get-candlesticks-history)
+for the last three months on spot, margin, swaps, and futures, excluding options.
+On those four products only, an empty recent page triggers the **history fallback** for one-second
+requests with `start`, `end`, or both. The adapter keeps the bars already returned, retries at the same
+cursor, and uses history for the rest of pagination. Other empty pages stop bounded pagination.
+
+For a bounded request that uses only history, 500 full pages hold 50,000 one-second bars.
+Allow for short or repeated pages when splitting the window.
+
+If you set **both bounds** and pagination finds **no matching bars**, the adapter makes one final
+request for 300 candles with `before` set to `end`. It uses history only if `end` is at least 101 days old.
+Otherwise it uses the recent endpoint. With `before` alone, OKX returns the latest candles.
+The adapter still filters by close time and applies `limit`.
+
+**Coverage** requires the oldest returned bar to close in `[start, start + bar duration)`.
+The adapter never certifies coverage for monthly bars or for results that include an unconfirmed
+bar or reach `limit`. The data client also leaves coverage unverified if it has to reorder bars.
+
+### Funding rate history
+
+OKX documents up to three months of history for
+[`GET /api/v5/public/funding-rate-history`](https://www.okx.com/docs-v5/en/#public-data-rest-api-get-funding-rate-history).
+The endpoint can return older records, but do not rely on their availability. The adapter requests
+one page of up to 400 records, the OKX maximum and default. Any explicit `limit` leaves coverage unverified.
+
+The adapter reads `fundingRate` for each settlement. If a row fails to decode or settlement times
+are invalid or out of order, the data client returns usable rates in the failure with `interval`
+unset. With valid, ordered timestamps, it keeps the intervals it can calculate even if a rate fails
+to parse. If an interval exceeds the range of `u16` minutes, the request fails and the client keeps
+that settlement with `interval` unset.
+
+The adapter checks **coverage** when you set `start` and omit `limit`. A full page whose oldest record
+falls after `start` indicates truncation. Otherwise, coverage requires at least two source records and an
+oldest timestamp strictly earlier than `start` plus the interval between the two oldest records.
+
+The adapter widens the millisecond query bounds by 1 ms to include settlements at either bound. It
+checks coverage before trimming any record just before a `start` with sub-millisecond precision.
 
 ## Rate limiting
 
@@ -1840,6 +2011,15 @@ For `/api/v5/trade/fills` and `/api/v5/trade/fills-history`, `begin` and `end` f
 generation time (`ts`). Reports from these endpoints use the execution time (`fillTime`) for
 `ts_event`, or use `ts` when `fillTime` is absent. The adapter converts either value from Unix
 milliseconds to nanoseconds. A report's `ts_event` can fall outside the requested window.
+
+Both fill endpoints return empty `ordId` and `clOrdId` for block trades. The adapter skips an in-scope
+fill in the requested window if `ordId` is empty and logs its instrument and trade ID. Skipping such
+a fill marks the whole bounded startup history incomplete.
+
+Startup still reconciles explicit position reports. For instruments without a position report to apply,
+the remaining bounded fills can update only order state. A cached spot or margin position can therefore
+remain open after it closes at OKX while the node is offline. See
+[Bounded history safety](../concepts/execution/reconciliation.md#bounded-history-safety).
 
 Order reconciliation, including startup, does not infer executions from order status. Executions retain
 the venue trade IDs and fees provided by private updates or fill reports. Queries do not request

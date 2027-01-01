@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -20,9 +20,17 @@
 //! - **Strategies without a native core** implement the traits required by the facade methods they
 //!   use. A binding can delegate to the same facade method on a native strategy.
 //!
-//! A delegated operation calls the native strategy's own methods. For example, closing a position
-//! submits the order through the native `submit_order`, so an override of `submit_order` on the
-//! delegating strategy does not apply to that order.
+//! Method override semantics match across native and delegating strategies:
+//!
+//! - **Facade overrides**: Overriding a facade method applies only to direct calls to that method.
+//! - **Internal and runtime operations**: Bulk cancellation, position closing, contingent order
+//!   management, GTD expiry, startup cancellation, market exit, managed stop, and forced shutdown
+//!   call the canonical binding or runtime implementations directly.
+//! - **Author callbacks**: Bypassing facade overrides still invokes author callbacks when their
+//!   lifecycle or event conditions hold (`on_market_exit` when an exit starts, `post_market_exit`
+//!   when an exit finishes without cancellation or forced shutdown, and order or position hooks
+//!   when framework maintenance admits the event).
+//! - **Order limits**: Enforce order limits in the risk engine rather than in facade overrides.
 //!
 //! [`StrategyMarketExitBinding`] splits market exit and managed stop into steps. The facade calls
 //! `on_market_exit` between them on the strategy that received the call. A binding must therefore
@@ -48,6 +56,8 @@ use nautilus_model::{
 };
 use ustr::Ustr;
 
+#[doc(hidden)]
+pub use super::api::{OrderApiBackend, PortfolioApiBackend};
 use super::{BatchModifyOrder, ExitOrders, OrderApi, PortfolioApi, StopStep};
 
 #[doc(hidden)]

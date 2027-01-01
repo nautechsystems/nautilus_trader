@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -100,6 +100,7 @@ pub enum CoinbaseOrderType {
     RollClose,
     Liquidation,
     Scaled,
+    TakeProfitStopLoss,
 }
 
 /// Coinbase order status.
@@ -154,12 +155,12 @@ pub enum CoinbaseTimeInForce {
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
 pub enum CoinbaseTriggerStatus {
-    #[serde(rename = "UNKNOWN_TRIGGER_STATUS")]
-    #[strum(serialize = "UNKNOWN_TRIGGER_STATUS")]
-    Unknown,
     InvalidOrderType,
     StopPending,
     StopTriggered,
+    #[serde(other, rename = "UNKNOWN_TRIGGER_STATUS")]
+    #[strum(serialize = "UNKNOWN_TRIGGER_STATUS")]
+    Unknown,
 }
 
 /// Coinbase order placement source.
@@ -167,11 +168,11 @@ pub enum CoinbaseTriggerStatus {
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
 pub enum CoinbaseOrderPlacementSource {
-    #[serde(rename = "UNKNOWN_PLACEMENT_SOURCE")]
-    #[strum(serialize = "UNKNOWN_PLACEMENT_SOURCE")]
-    Unknown,
     RetailSimple,
     RetailAdvanced,
+    #[serde(other, rename = "UNKNOWN_PLACEMENT_SOURCE")]
+    #[strum(serialize = "UNKNOWN_PLACEMENT_SOURCE")]
+    Unknown,
 }
 
 /// Coinbase order margin type.
@@ -374,6 +375,8 @@ pub enum CoinbaseFuturesAssetType {
 pub enum CoinbaseLiquidityIndicator {
     Maker,
     Taker,
+    #[serde(other)]
+    #[strum(to_string = "UNKNOWN", serialize = "UNKNOWN_LIQUIDITY_INDICATOR")]
     Unknown,
 }
 
@@ -577,6 +580,42 @@ mod tests {
         let expiry_type: CoinbaseContractExpiryType =
             serde_json::from_str("\"UNKNOWN_CONTRACT_EXPIRY\"").unwrap();
         assert_eq!(expiry_type, CoinbaseContractExpiryType::Unknown);
+    }
+
+    #[rstest]
+    fn test_take_profit_stop_loss_round_trips_wire_name() {
+        let value = "TAKE_PROFIT_STOP_LOSS";
+        let order_type: CoinbaseOrderType = serde_json::from_value(value.into()).unwrap();
+
+        assert_eq!(order_type, CoinbaseOrderType::TakeProfitStopLoss);
+        assert_eq!(serde_json::to_value(order_type).unwrap(), value);
+        assert_eq!(order_type.to_string(), value);
+        assert_eq!(order_type.as_ref(), value);
+        assert_eq!(value.parse::<CoinbaseOrderType>().unwrap(), order_type);
+    }
+
+    #[rstest]
+    #[case("UNKNOWN")]
+    #[case("UNKNOWN_LIQUIDITY_INDICATOR")]
+    fn test_unknown_liquidity_indicator_accepts_both_names(#[case] value: &str) {
+        let indicator: CoinbaseLiquidityIndicator = serde_json::from_value(value.into()).unwrap();
+
+        assert_eq!(indicator, CoinbaseLiquidityIndicator::Unknown);
+        assert_eq!(
+            value.parse::<CoinbaseLiquidityIndicator>().unwrap(),
+            indicator
+        );
+        assert_eq!(serde_json::to_value(indicator).unwrap(), "UNKNOWN");
+        assert_eq!(indicator.to_string(), "UNKNOWN");
+    }
+
+    #[rstest]
+    fn test_order_classifications_reject_unrecognized_values() {
+        let value = "\"NEW_VALUE\"";
+
+        assert!(serde_json::from_str::<CoinbaseOrderStatus>(value).is_err());
+        assert!(serde_json::from_str::<CoinbaseOrderType>(value).is_err());
+        assert!(serde_json::from_str::<CoinbaseTimeInForce>(value).is_err());
     }
 
     #[rstest]

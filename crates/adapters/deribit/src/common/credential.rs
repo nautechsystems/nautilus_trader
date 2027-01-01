@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -24,7 +24,10 @@ use std::{
 
 use aws_lc_rs::hmac;
 use nautilus_core::{
-    UUID4, env::resolve_env_var_pair, hex, string::secret::REDACTED,
+    UUID4,
+    env::resolve_env_var_pair,
+    hex,
+    string::secret::{REDACTED, SecretString},
     time::get_atomic_clock_realtime,
 };
 use thiserror::Error;
@@ -59,8 +62,8 @@ pub fn credential_env_vars(environment: DeribitEnvironment) -> (&'static str, &'
 /// Secrets are automatically zeroized on drop for security.
 #[derive(Clone, ZeroizeOnDrop)]
 pub struct Credential {
-    api_key: Box<str>,
-    api_secret: Box<[u8]>,
+    api_key: SecretString,
+    api_secret: SecretString,
 }
 
 impl Debug for Credential {
@@ -77,8 +80,8 @@ impl Credential {
     #[must_use]
     pub fn new(api_key: String, api_secret: String) -> Self {
         Self {
-            api_key: api_key.into_boxed_str(),
-            api_secret: api_secret.into_bytes().into_boxed_slice(),
+            api_key: api_key.into(),
+            api_secret: api_secret.into(),
         }
     }
 
@@ -139,7 +142,7 @@ impl Credential {
     /// Returns the API key associated with this credential.
     #[must_use]
     pub fn api_key(&self) -> &str {
-        &self.api_key
+        self.api_key.expose_secret()
     }
 
     /// Returns a masked version of the API key for logging purposes.
@@ -148,7 +151,7 @@ impl Credential {
     /// For keys shorter than 8 characters, shows asterisks only.
     #[must_use]
     pub fn api_key_masked(&self) -> String {
-        nautilus_core::string::secret::mask_api_key(&self.api_key)
+        nautilus_core::string::secret::mask_api_key(self.api_key())
     }
 
     /// Signs a WebSocket authentication request according to Deribit specification.
@@ -177,7 +180,12 @@ impl Credential {
     #[must_use]
     fn sign_message(&self, timestamp: impl Display, nonce: &str, data: &str) -> String {
         let string_to_sign = format!("{timestamp}\n{nonce}\n{data}");
-        let key = hmac::Key::new(hmac::HMAC_SHA256, &self.api_secret[..]);
+
+        let key = hmac::Key::new(
+            hmac::HMAC_SHA256,
+            self.api_secret.expose_secret().as_bytes(),
+        );
+
         let tag = hmac::sign(&key, string_to_sign.as_bytes());
         hex::encode(tag.as_ref())
     }
@@ -249,6 +257,30 @@ mod tests {
         let credential = Credential::new(api_key.to_string(), api_secret.to_string());
 
         assert_eq!(credential.api_key(), api_key);
+    }
+
+    #[rstest]
+    fn test_credential_retains_secret_allocations() {
+        let values = ["test-api-key", "test-api-secret"];
+
+        let secrets = values.map(|value| {
+            let mut secret = String::with_capacity(256);
+            secret.push_str(value);
+            secret
+        });
+
+        let allocations = secrets.each_ref().map(|s| (s.as_ptr(), s.capacity()));
+        let [api_key, api_secret] = secrets;
+
+        let mut credential = Credential::new(api_key, api_secret);
+        let retained = [&mut credential.api_key, &mut credential.api_secret]
+            .map(|secret| std::mem::take(secret).into_inner());
+
+        assert_eq!(retained, values);
+        assert_eq!(
+            retained.each_ref().map(|s| (s.as_ptr(), s.capacity())),
+            allocations
+        );
     }
 
     #[rstest]

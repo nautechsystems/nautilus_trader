@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -15,14 +15,14 @@
 
 //! REST client for the Derive API using the shared HTTP transport.
 //!
-//! [`DeriveHttpClient`] exposes typed `send_public` / `send_private`
-//! dispatchers plus thin wrappers for the two endpoints that establish the
-//! plumbing this crate needs to grow against: `public/get_all_instruments` and
-//! `private/order`. Authenticated requests inject the EIP-191 session-key
-//! headers built by [`crate::signing::auth`].
+//! [`DeriveHttpClient`] exposes typed `send_public`, `send_private`, and
+//! `send_private_once` dispatchers along with typed wrappers for Derive's
+//! public market-data and private trading/account endpoints. Authenticated
+//! requests inject the EIP-191 session-key headers built by
+//! [`crate::signing::auth`].
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fmt::Debug,
     sync::{
         Arc,
@@ -30,9 +30,12 @@ use std::{
     },
 };
 
-use ahash::AHashMap;
 use alloy::signers::local::PrivateKeySigner;
-use nautilus_core::string::secret::{REDACTED, SecretString, zeroize_json_value};
+use nautilus_core::{
+    UnixNanos,
+    string::secret::{REDACTED, SecretString, zeroize_json_value},
+    time::nanos_since_unix_epoch,
+};
 use nautilus_network::{
     ConnectionUrl,
     http::{
@@ -115,11 +118,10 @@ impl Debug for DeriveCredentials {
 
 /// HTTP client for the Derive REST API.
 ///
-/// The client carries an atomic `id` counter so every request frame has a
-/// unique correlator; the REST transport ships only `params` on the wire but
-/// the id is preserved for logs and reused by the upcoming WebSocket client.
-/// Each call routes through a [`RetryManager`] that re-signs auth headers on
-/// every attempt, so retries never replay a stale `X-DeriveTimestamp`.
+/// The client carries an atomic `id` counter so every request carries a unique
+/// correlator for logs and response matching. Each call routes through a
+/// [`RetryManager`] that re-signs auth headers on every attempt, so retries
+/// never replay a stale `X-DeriveTimestamp`.
 #[derive(Clone, Debug)]
 pub struct DeriveHttpClient {
     client: HttpClient,
@@ -225,8 +227,7 @@ impl DeriveHttpClient {
         P: Serialize + ?Sized,
         R: DeserializeOwned,
     {
-        let id = self.next_id();
-        self.dispatch(method, params, id, false, true, None).await
+        self.dispatch(method, params, DispatchMode::Public).await
     }
 
     /// Sends an authenticated idempotent request (private reads).
@@ -244,14 +245,8 @@ impl DeriveHttpClient {
         P: Serialize + ?Sized,
         R: DeserializeOwned,
     {
-        if self.credentials.is_none() {
-            return Err(DeriveHttpError::MissingCredentials {
-                method: method.to_owned(),
-            });
-        }
-
-        let id = self.next_id();
-        self.dispatch(method, params, id, true, true, None).await
+        self.dispatch(method, params, DispatchMode::PrivateRead)
+            .await
     }
 
     /// Sends an authenticated request exactly once (no retry).
@@ -279,36 +274,7 @@ impl DeriveHttpClient {
         P: Serialize + ?Sized,
         R: DeserializeOwned,
     {
-        if self.credentials.is_none() {
-            return Err(DeriveHttpError::MissingCredentials {
-                method: method.to_owned(),
-            });
-        }
-
-        let id = self.next_id();
-        self.dispatch(method, params, id, true, false, None).await
-    }
-
-    /// Sends an authenticated matching-engine write exactly once, pacing it
-    /// against both the wallet and per-instrument allowances.
-    async fn send_private_write<P, R>(
-        &self,
-        method: &str,
-        params: &P,
-        instrument_name: Ustr,
-    ) -> Result<R>
-    where
-        P: Serialize + ?Sized,
-        R: DeserializeOwned,
-    {
-        if self.credentials.is_none() {
-            return Err(DeriveHttpError::MissingCredentials {
-                method: method.to_owned(),
-            });
-        }
-
-        let id = self.next_id();
-        self.dispatch(method, params, id, true, false, Some(instrument_name))
+        self.dispatch(method, params, DispatchMode::PrivateWrite(None))
             .await
     }
 
@@ -570,7 +536,11 @@ impl DeriveHttpClient {
     /// errors.
     pub async fn submit_order(&self, params: &DeriveOrderParams) -> Result<DeriveOrder> {
         let result: DeriveOrderResult = self
-            .send_private_write("private/order", params, params.instrument_name)
+            .dispatch(
+                "private/order",
+                params,
+                DispatchMode::PrivateWrite(Some(params.instrument_name)),
+            )
             .await?;
         Ok(result.order)
     }
@@ -582,8 +552,12 @@ impl DeriveHttpClient {
     /// Returns an error if no credentials were installed; otherwise propagates transport and venue
     /// errors.
     pub async fn cancel_order(&self, params: &DeriveCancelParams) -> Result<DeriveEmptyResult> {
-        self.send_private_write("private/cancel", params, params.instrument_name)
-            .await
+        self.dispatch(
+            "private/cancel",
+            params,
+            DispatchMode::PrivateWrite(Some(params.instrument_name)),
+        )
+        .await
     }
 
     /// Cancels every open order on the subaccount, optionally scoped to an
@@ -625,7 +599,11 @@ impl DeriveHttpClient {
         params: &DeriveReplaceParams,
     ) -> Result<DeriveReplaceOutcome> {
         let result: DeriveReplaceResult = self
-            .send_private_write("private/replace", params, params.order.instrument_name)
+            .dispatch(
+                "private/replace",
+                params,
+                DispatchMode::PrivateWrite(Some(params.order.instrument_name)),
+            )
             .await?;
         result
             .into_outcome(
@@ -760,26 +738,26 @@ impl DeriveHttpClient {
         Ok(result)
     }
 
-    async fn dispatch<P, R>(
-        &self,
-        method: &str,
-        params: &P,
-        id: u64,
-        authenticate: bool,
-        retry: bool,
-        instrument_name: Option<Ustr>,
-    ) -> Result<R>
+    async fn dispatch<P, R>(&self, method: &str, params: &P, mode: DispatchMode) -> Result<R>
     where
         P: Serialize + ?Sized,
         R: DeserializeOwned,
     {
+        let authenticate = mode.authenticate();
+        if authenticate && self.credentials.is_none() {
+            return Err(DeriveHttpError::MissingCredentials {
+                method: method.to_owned(),
+            });
+        }
+
+        let id = self.next_id();
         let (base, suffix) = split_url_suffix(self.base_url.expose());
         let method_path = method.trim_start_matches('/');
         let url = format!("{base}/{method_path}{suffix}");
         let mut body_value = serde_json::to_value(params).map_err(DeriveHttpError::from)?;
         let body = serde_json::to_string(&body_value).map_err(DeriveHttpError::from);
 
-        let instrument_name = instrument_name.or_else(|| {
+        let instrument_name = mode.instrument_name().or_else(|| {
             body_value
                 .get("instrument_name")
                 .and_then(Value::as_str)
@@ -805,18 +783,7 @@ impl DeriveHttpClient {
                 self.rate_limiter.await_public_ready().await;
             }
 
-            let mut headers: AHashMap<String, String> = AHashMap::with_capacity(4);
-            headers.insert("Content-Type".to_string(), "application/json".to_string());
-
-            if authenticate {
-                let auth = self.build_auth_headers(method)?;
-                headers.insert(HEADER_DERIVE_WALLET.to_string(), auth.wallet);
-                headers.insert(HEADER_DERIVE_TIMESTAMP.to_string(), auth.timestamp);
-                headers.insert(
-                    HEADER_DERIVE_SIGNATURE.to_string(),
-                    auth.signature.into_inner(),
-                );
-            }
+            let headers = self.build_request_headers(method, authenticate)?;
 
             let response = self
                 .client
@@ -824,7 +791,7 @@ impl DeriveHttpClient {
                     Method::POST,
                     url.clone(),
                     None,
-                    Some(headers.into_iter().collect()),
+                    Some(headers),
                     body.clone(),
                     Some(self.timeout_secs),
                     None,
@@ -835,7 +802,7 @@ impl DeriveHttpClient {
             decode_envelope(method, id, response)
         };
 
-        if retry {
+        if mode.retry() {
             self.retry_manager
                 .invocation(
                     method,
@@ -852,6 +819,27 @@ impl DeriveHttpClient {
         }
     }
 
+    fn build_request_headers(
+        &self,
+        method: &str,
+        authenticate: bool,
+    ) -> Result<HashMap<String, String>> {
+        let mut headers = HashMap::with_capacity(4);
+        headers.insert("Content-Type".to_string(), "application/json".to_string());
+
+        if authenticate {
+            let auth = self.build_auth_headers(method)?;
+            headers.insert(HEADER_DERIVE_WALLET.to_string(), auth.wallet);
+            headers.insert(HEADER_DERIVE_TIMESTAMP.to_string(), auth.timestamp);
+            headers.insert(
+                HEADER_DERIVE_SIGNATURE.to_string(),
+                auth.signature.into_inner(),
+            );
+        }
+
+        Ok(headers)
+    }
+
     fn build_auth_headers(&self, method: &str) -> Result<AuthHeaders> {
         let credentials =
             self.credentials
@@ -862,6 +850,30 @@ impl DeriveHttpClient {
 
         let auth = build_rest_auth_headers(&credentials.wallet_address, &credentials.signer)?;
         Ok(auth)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum DispatchMode {
+    Public,
+    PrivateRead,
+    PrivateWrite(Option<Ustr>),
+}
+
+impl DispatchMode {
+    const fn authenticate(self) -> bool {
+        !matches!(self, Self::Public)
+    }
+
+    const fn retry(self) -> bool {
+        !matches!(self, Self::PrivateWrite(_))
+    }
+
+    const fn instrument_name(self) -> Option<Ustr> {
+        match self {
+            Self::PrivateWrite(instrument_name) => instrument_name,
+            Self::Public | Self::PrivateRead => None,
+        }
     }
 }
 
@@ -920,8 +932,7 @@ fn decode_envelope<R: DeserializeOwned>(
         .and_then(|value| {
             parse_retry_after(
                 value,
-                nautilus_core::UnixNanos::from(nautilus_core::time::nanos_since_unix_epoch())
-                    .to_datetime_utc(),
+                UnixNanos::from(nanos_since_unix_epoch()).to_datetime_utc(),
             )
         });
 
@@ -987,10 +998,7 @@ fn truncate(s: String, max: usize) -> String {
         return s;
     }
 
-    let mut cutoff = max;
-    while cutoff > 0 && !s.is_char_boundary(cutoff) {
-        cutoff -= 1;
-    }
+    let cutoff = s.floor_char_boundary(max);
 
     let mut out = String::with_capacity(cutoff + 3);
     out.push_str(&s[..cutoff]);
@@ -1245,14 +1253,11 @@ mod tests {
     #[rstest]
     fn test_truncate_handles_multi_byte_char_at_boundary() {
         // "Ω" is two bytes (0xCE 0xA9). Truncating to a length that lands mid-glyph
-        // must not panic; we step back to the prior char boundary.
+        // must step back to the prior char boundary without panicking.
         let s = "ΩΩΩΩΩΩΩΩΩΩ".to_string();
         assert_eq!(s.len(), 20);
-        let out = truncate(s, 5);
-        assert!(out.ends_with("..."));
-        let prefix = out.trim_end_matches("...");
-        assert!(prefix.is_char_boundary(prefix.len()));
-        assert!(prefix.chars().all(|c| c == 'Ω'));
+        assert_eq!(truncate(s, 5), "ΩΩ...");
+        assert_eq!(truncate("ΩΩΩ".to_string(), 1), "...");
     }
 
     #[rstest]

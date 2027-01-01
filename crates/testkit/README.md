@@ -8,11 +8,11 @@
 
 Test utilities and data management for [NautilusTrader](https://nautilustrader.io).
 
-The `nautilus-testkit` crate provides testing utilities including test data management,
-file handling, and common testing patterns. This crate supports testing workflows
-across the entire NautilusTrader ecosystem with automated data downloads and validation:
+The `nautilus-testkit` crate supports NautilusTrader testing workflows with explicit large-fixture
+preparation and local-only loading:
 
-- **Test data management**: Automated downloading and caching of test datasets.
+- **Test data management**: Prepare and cache large test datasets before running tests that use
+  them with `cargo run --locked -p nautilus-testkit --bin prepare-test-data`.
 - **File utilities**: File integrity verification with SHA-256 checksums.
 - **Path resolution**: Platform-agnostic test data path management.
 - **Precision handling**: Support for both 64-bit and 128-bit precision test data.
@@ -59,4 +59,4 @@ Use of this software is subject to the [Disclaimer](https://nautilustrader.io/le
 
 <img src="https://github.com/nautechsystems/nautilus_trader/raw/develop/assets/nautilus-logo-white.png" alt="logo" width="300" height="auto"/>
 
-© 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+© 2015-2027 Nautech Systems Pty Ltd. All rights reserved.

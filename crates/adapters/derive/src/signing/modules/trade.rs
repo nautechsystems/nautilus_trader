@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -125,6 +125,7 @@ mod tests {
     use rust_decimal_macros::dec;
 
     use super::*;
+    use crate::common::consts::DECIMAL_SCALE;
 
     fn sample() -> TradeModuleData {
         TradeModuleData {
@@ -161,10 +162,10 @@ mod tests {
         assert_eq!(&bytes[0..12], &[0_u8; 12]);
         assert_eq!(
             &bytes[12..32],
-            &hex_literal(&[
+            &[
                 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
                 0x00, 0x00, 0x00, 0x00, 0xab, 0xcd,
-            ])
+            ],
         );
     }
 
@@ -232,9 +233,7 @@ mod tests {
         // two's-complement of (1e18); the high bytes will all be 0xff with
         // the low 64 bits encoding -1e18.
         let word = &bytes[96..128];
-        let expected = (U256::MAX - U256::from(crate::common::consts::DECIMAL_SCALE)
-            + U256::from(1))
-        .to_be_bytes::<32>();
+        let expected = (U256::MAX - U256::from(DECIMAL_SCALE) + U256::from(1)).to_be_bytes::<32>();
         assert_eq!(word, expected);
     }
 
@@ -307,11 +306,5 @@ mod tests {
             expected,
             "encoding fingerprint changed"
         );
-    }
-
-    fn hex_literal(bytes: &[u8]) -> [u8; 20] {
-        let mut out = [0_u8; 20];
-        out.copy_from_slice(bytes);
-        out
     }
 }

@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -159,6 +159,7 @@ pub(super) fn stub_trading_command_message() -> TradingCommandMessage {
             UnixNanos::default(),
             None,
             None, // correlation_id
+            None, // causation_id
         )),
     )
 }

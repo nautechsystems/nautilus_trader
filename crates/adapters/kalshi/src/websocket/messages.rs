@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -138,6 +138,16 @@ pub(crate) enum KalshiOperation {
     },
 }
 
+impl KalshiOperation {
+    pub(crate) fn sid(&self) -> Option<u64> {
+        match self {
+            Self::Subscribe { .. } => None,
+            Self::Unsubscribe { sids } => Some(sids[0]),
+            Self::UpdateSubscription { sid, .. } => Some(*sid),
+        }
+    }
+}
+
 /// A single decoded server frame, before domain-specific payload conversion.
 ///
 /// Data payloads retain the provider's decimal strings and optional fields unchanged.
@@ -231,6 +241,12 @@ pub struct KalshiDataMessage {
     pub seq: Option<u64>,
     pub sending_ts_ms: Option<u64>,
     pub msg: Value,
+}
+
+impl KalshiDataMessage {
+    pub(crate) fn market_ticker(&self) -> Option<&str> {
+        self.msg.get("market_ticker")?.as_str()
+    }
 }
 
 impl KalshiWsMessage {

@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -2075,6 +2075,7 @@ mod conditional_order_tests {
                 position_idx: None,
                 bbo_side_type: None,
                 bbo_level: None,
+                order_filter: None,
             }
         } else {
             BybitWsPlaceOrderParams {
@@ -2110,6 +2111,7 @@ mod conditional_order_tests {
                 position_idx: None,
                 bbo_side_type: None,
                 bbo_level: None,
+                order_filter: None,
             }
         }
     }
@@ -2637,6 +2639,7 @@ async fn test_batch_place_orders_with_cache_keys() {
         position_idx: None,
         bbo_side_type: None,
         bbo_level: None,
+        order_filter: None,
     }];
 
     let result = client.batch_place_orders(orders).await;
@@ -3182,6 +3185,7 @@ async fn test_batch_place_order_with_order_iv_and_mmp() {
         position_idx: None,
         bbo_side_type: None,
         bbo_level: None,
+        order_filter: None,
     }];
 
     let result = client.batch_place_orders(orders).await;
@@ -3265,6 +3269,7 @@ async fn test_batch_place_order_with_bbo_serializes_bbo_and_omits_price() {
         position_idx: None,
         bbo_side_type: Some(BybitBboSideType::Counterparty),
         bbo_level: Some("5".to_string()),
+        order_filter: None,
     }];
 
     let result = client.batch_place_orders(orders).await;
@@ -3347,6 +3352,7 @@ async fn test_batch_place_order_omits_order_iv_when_none() {
         position_idx: None,
         bbo_side_type: None,
         bbo_level: None,
+        order_filter: None,
     }];
 
     let result = client.batch_place_orders(orders).await;

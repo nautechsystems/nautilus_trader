@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -125,6 +125,7 @@ impl OrderFillVoided {
         ts_init: UnixNanos,
         reconciliation: bool,
         is_reopened: bool,
+        causation_id: Option<UUID4>,
     ) -> Self {
         Self {
             trader_id,
@@ -150,7 +151,7 @@ impl OrderFillVoided {
             ts_init,
             reconciliation,
             is_reopened,
-            causation_id: None,
+            causation_id,
         }
     }
 }

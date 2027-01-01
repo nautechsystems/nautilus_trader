@@ -66,8 +66,10 @@ The callbacks for the events of one venue settling pass run after that pass, whe
 every event of the pass. See [Callback Queueing](../callback_queueing.md).
 
 Timer events use the same settle mechanism, batched by timestamp. All callbacks at timestamp T execute first.
-Then venues settle for T before the clock advances to T+1. A timestamp containing only portfolio snapshot
-timers does not release older latency-deferred commands.
+Then venues settle for T before the clock advances to T+1. Portfolio snapshots alone do not release
+older latency-deferred commands. The same rule applies when a [continuous future](../continuous_futures.md)
+subscription starts exactly at a roll. The engine switches the source after the last row at that time.
+For a subscription that started earlier, the scheduled roll releases all due commands.
 
 For timers used by internally aggregated bars, see
 [internal bar aggregation timing](bar-execution.md#internal-bar-aggregation-timing).
@@ -108,6 +110,7 @@ the engine releases it:
 | ------------------------------ | -------------------------------------------------------------------------- |
 | Market data                    | Same-timestamp commands and older commands for the data's instrument.      |
 | Portfolio snapshot timers only | Same-timestamp commands.                                                   |
+| Subscription starts at a roll  | Same-timestamp commands.                                                   |
 | Other timer                    | All commands due at the timer timestamp.                                   |
 | Funding-rate settlement        | All commands due at the funding settlement timestamp.                      |
 | Shutdown drain                 | All commands due as the clock advances through the final inflight arrival. |
@@ -205,10 +208,11 @@ Stopping the client discards anything still in flight:
 
 ### Shutdown semantics
 
-`BacktestEngine::end()` is separate from the `shutdown_on_error` configuration in
-[backtest APIs and repeated runs](apis-and-runs.md#shutdown-on-error). It invokes each strategy's `on_stop`
-handler, drains and settles any commands it emits (for example, `close_all_positions`, `cancel_all_orders`),
-then stops the engines.
+During normal shutdown, `BacktestEngine::end()` settles commands already due at the final timestamp
+while strategies can still handle events. It then stops the trader, including any
+[managed market exits](../strategies.md#market-exit), and settles commands from `on_stop` such as
+`close_all_positions` and `cancel_all_orders` before stopping the engines.
+[`shutdown_on_error`](apis-and-runs.md#shutdown-on-error) requests this normal shutdown path.
 
 - `on_stop` commands use normal venue queuing and latency. They do not get priority over earlier
   inflight commands.
@@ -224,6 +228,15 @@ then stops the engines.
 - A `LatencyModel` adds its delay to trailing commands (those emitted on the final
   data tick or in `on_stop`). The shutdown path advances the engine clock to the latest inflight
   arrival timestamp so those commands still settle before the engines stop.
+
+:::warning[Aborted runs discard pending work]
+Callback dispatch failures, rejected balance updates, catalog read timeouts, funding errors, and
+terminal liquidation errors can abort a run. On abort, the engine stops the trader and discards
+queued commands, buffered order events, and pending callbacks. Do not rely on `on_stop` commands
+settling after an abort. The backtest stops the data, risk, and execution engines only once,
+even if the failure occurs during finalization.
+See [callback failures](../callback_queueing.md#limits-and-failures).
+:::
 
 ## Timer-only backtests
 

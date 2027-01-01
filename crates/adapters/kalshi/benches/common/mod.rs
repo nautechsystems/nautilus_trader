@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -411,6 +411,7 @@ fn accepted_order(
         UUID4::new(),
         UnixNanos::from(1),
         UnixNanos::from(2),
+        None,
     );
 
     order.apply(OrderEventAny::Submitted(submitted)).unwrap();
@@ -426,6 +427,7 @@ fn accepted_order(
         UnixNanos::from(3),
         UnixNanos::from(4),
         false,
+        None,
     );
 
     order.apply(OrderEventAny::Accepted(accepted)).unwrap();

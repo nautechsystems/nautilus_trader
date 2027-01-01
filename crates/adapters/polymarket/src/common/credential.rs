@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -128,14 +128,13 @@ impl Display for EvmPrivateKey {
 
 /// L2 API credential with HMAC-SHA256 signing for authenticated requests.
 ///
-/// Stores the API key as owned text and the decoded secret as `Box<[u8]>`,
-/// both zeroized on drop. The base64 secret and
-/// HMAC key are initialized once to avoid repeated setup per request.
+/// Zeroizes the API key, decoded secret, and passphrase on drop.
+/// Decodes the base64 secret and initializes the HMAC key once at construction.
 /// `aws-lc-rs` cleanses the native HMAC context when the key is dropped.
 #[derive(Clone)]
 pub struct Credential {
-    api_key: Box<str>,
-    secret_bytes: Box<[u8]>,
+    api_key: SecretString,
+    secret_bytes: Vec<u8>,
     signing_key: hmac::Key,
     passphrase: String,
 }
@@ -154,12 +153,11 @@ impl Credential {
         // Polymarket API secrets are URL-safe base64 encoded
         let secret_bytes = URL_SAFE
             .decode(api_secret.expose_secret())
-            .map_err(|e| Error::auth(format!("Invalid base64 API secret: {e}")))?
-            .into_boxed_slice();
+            .map_err(|e| Error::auth(format!("Invalid base64 API secret: {e}")))?;
         let signing_key = hmac::Key::new(hmac::HMAC_SHA256, &secret_bytes);
 
         Ok(Self {
-            api_key: api_key.into_inner().into_boxed_str(),
+            api_key,
             secret_bytes,
             signing_key,
             passphrase: passphrase.into_inner(),
@@ -167,7 +165,7 @@ impl Credential {
     }
 
     pub(crate) fn api_key_str(&self) -> &str {
-        &self.api_key
+        self.api_key.expose_secret()
     }
 
     pub fn passphrase(&self) -> &str {
@@ -179,7 +177,7 @@ impl Credential {
     /// Used for WebSocket user channel authentication which expects the raw
     /// secret (not an HMAC signature).
     pub fn api_secret(&self) -> SecretString {
-        URL_SAFE.encode(&*self.secret_bytes).into()
+        URL_SAFE.encode(&self.secret_bytes).into()
     }
 
     /// Signs a request with HMAC-SHA256 and returns the base64-encoded signature.
@@ -476,6 +474,25 @@ mod tests {
         assert_eq!(cred.passphrase(), "test_pass");
         assert_eq!(api_secret.expose_secret(), test_secret_b64());
         assert_eq!(format!("{api_secret:?}"), REDACTED);
+    }
+
+    #[rstest]
+    fn test_credential_retains_secret_allocations() {
+        let secret = test_secret_b64();
+        let decoded = URL_SAFE.decode(&secret).unwrap();
+        let mut api_key = String::with_capacity(256);
+        api_key.push_str("test-api-key");
+        let allocation = (api_key.as_ptr(), api_key.capacity());
+
+        let mut credential =
+            Credential::new(api_key.into(), secret.into(), "test_pass".into()).unwrap();
+        let retained = std::mem::take(&mut credential.api_key).into_inner();
+
+        assert_eq!(credential.secret_bytes, decoded);
+        assert_eq!(credential.secret_bytes.capacity(), decoded.capacity());
+        assert_ne!(decoded.capacity(), decoded.len());
+        assert_eq!(retained, "test-api-key");
+        assert_eq!((retained.as_ptr(), retained.capacity()), allocation);
     }
 
     #[rstest]

@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -33,6 +33,7 @@ use crate::{
         models::{BookSide, Candlestick, Field, FixedPoint, OutcomeSide, Trade},
         query::{CandlesticksQuery, TradesQuery},
     },
+    providers::{DEFAULT_MAX_PAGES, parse_max_pages},
 };
 
 pub(super) struct HistoryRange {
@@ -54,19 +55,12 @@ impl HistoryRange {
         let start = start.context("Kalshi history requires a start bound")?;
         let end = end.unwrap_or(now);
         anyhow::ensure!(start <= end, "invalid history interval");
-        let mut max_pages = 100;
+        let mut max_pages = DEFAULT_MAX_PAGES;
 
         if let Some(params) = params {
             for (key, value) in params {
                 match key.as_str() {
-                    "max_pages" => {
-                        max_pages = u32::try_from(
-                            value
-                                .as_u64()
-                                .context("max_pages must be a positive integer")?,
-                        )?;
-                        anyhow::ensure!(max_pages > 0, "max_pages must be positive");
-                    }
+                    "max_pages" => max_pages = parse_max_pages(value)?,
                     "bar_types"
                     | "update_subscriptions"
                     | "skip_first_non_full_bar"

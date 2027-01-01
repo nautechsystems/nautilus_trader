@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -108,18 +108,13 @@ impl DataActor for SpreadRoundTrip {
             _ => return Ok(()),
         };
 
-        let order = self.order().market(
-            self.spread_id,
-            side,
-            Quantity::from(3),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-        );
+        let order = self
+            .order()
+            .market()
+            .instrument_id(self.spread_id)
+            .order_side(side)
+            .quantity(Quantity::from(3))
+            .call();
         self.submit_order(order, None, None, None)
     }
 }

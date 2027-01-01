@@ -1,0 +1,8 @@
+[
+{"channel":"book","type":"update","data":[{"symbol":"PF_XBTUSD","checksum":3154181168,"timestamp":"2026-12-28T12:46:41.847876934Z","bids":[{"price":48220,"qty":1.1823}],"asks":[]}]},
+{"channel":"book","type":"update","data":[{"symbol":"PF_XBTUSD","checksum":3154181168,"timestamp":"2026-12-28T12:46:41.849774119Z","bids":[],"asks":[{"price":48286,"qty":10.6829}]}]},
+{"channel":"book","type":"update","data":[{"symbol":"PF_XBTUSD","checksum":3154181168,"timestamp":"2026-12-28T12:46:41.851064638Z","bids":[],"asks":[{"price":48287,"qty":3.2551}]}]},
+{"channel":"book","type":"update","data":[{"symbol":"PF_XBTUSD","checksum":3154181168,"timestamp":"2026-12-28T12:46:41.853389572Z","bids":[],"asks":[{"price":48296,"qty":3.8697}]}]},
+{"channel":"book","type":"update","data":[{"symbol":"PF_XBTUSD","checksum":3154181168,"timestamp":"2026-12-28T12:46:41.853674784Z","bids":[],"asks":[{"price":48268,"qty":2.4168}]}]},
+{"channel":"book","type":"update","data":[{"symbol":"PF_XBTUSD","checksum":3154181168,"timestamp":"2026-12-28T12:46:41.854989606Z","bids":[],"asks":[{"price":48267,"qty":5.0597}]}]}
+]

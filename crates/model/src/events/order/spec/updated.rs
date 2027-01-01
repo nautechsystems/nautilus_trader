@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -55,6 +55,7 @@ pub struct OrderUpdatedSpec {
     pub protection_price: Option<Price>,
     #[builder(default = false)]
     pub is_quote_quantity: bool,
+    pub causation_id: Option<UUID4>,
 }
 
 impl<S: order_updated_spec_builder::IsComplete> OrderUpdatedSpecBuilder<S> {
@@ -79,6 +80,7 @@ impl<S: order_updated_spec_builder::IsComplete> OrderUpdatedSpecBuilder<S> {
             spec.trigger_price,
             spec.protection_price,
             spec.is_quote_quantity,
+            spec.causation_id,
         )
     }
 }

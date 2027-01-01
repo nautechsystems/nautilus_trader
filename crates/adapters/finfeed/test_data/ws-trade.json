@@ -1,0 +1,11 @@
+{
+  "type": "trade",
+  "id": "f3c2a1b0-1234-4d5e-9abc-0123456789ab",
+  "market_id": "WILL-IT-RAIN_YES",
+  "price": 0.65,
+  "quantity": 100,
+  "side": "Buy",
+  "timestamp": "2026-06-23T12:34:56.7890000Z",
+  "exchange_id": "KALSHI",
+  "time_finfeed": "2026-06-23T12:34:56.8010000Z"
+}

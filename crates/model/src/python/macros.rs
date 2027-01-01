@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -30,8 +30,7 @@ macro_rules! identifier_for_python {
                 let py_tuple: &Bound<'_, PyTuple> = state.cast::<PyTuple>()?;
                 let bindings = py_tuple.get_item(0)?;
                 let value = bindings.cast::<PyString>()?.extract::<&str>()?;
-                let validated = <$ty>::new_checked(value).map_err(to_pyvalue_err)?;
-                self.set_inner(validated.as_str());
+                *self = <$ty>::new_checked(value).map_err(to_pyvalue_err)?;
                 Ok(())
             }
 
@@ -53,9 +52,6 @@ macro_rules! identifier_for_python {
                 <$ty>::new_checked("NULL-NULL").map_err(to_pyvalue_err)
             }
 
-            // Note: Cannot use into_py_any_unwrap from IntoPyObjectNautilusExt
-            // because type resolution for the trait happens after macros have
-            // been run.
             fn __richcmp__(&self, other: &Self, op: CompareOp, py: Python<'_>) -> Py<PyAny> {
                 use nautilus_core::python::IntoPyObjectNautilusExt;
 

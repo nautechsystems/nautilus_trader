@@ -605,12 +605,12 @@ The client sends one `Create Order` request per individual order that passes loc
 The adapter omits `order_placement_source` from
 [List Orders](https://docs.cdp.coinbase.com/api-reference/advanced-trade-api/rest-api/orders/list-orders).
 Coinbase defaults to `RETAIL_ADVANCED`. Even after the client reads every page, orders from other
-placement sources can be absent. This limit also applies to [cancel-all](#cancellation) and the
-[cleanup binary](#diagnostic-binaries).
+placement sources can be absent. This limit also applies to [cancel-all](#cancellation), the
+[cleanup binary](#diagnostic-binaries), and [recovery scans](#recovery-scans).
 
 If Coinbase returns `has_next: true` with an empty `cursor`, both cancellation scans stop with
 the orders collected so far. The same early stop affects lookups by client order ID alone and
-the order history scan for [fill discovery](#user-websocket-channel).
+the order history reads of [recovery scans](#recovery-scans).
 
 Within that scope, bulk order reports include working and in-flight orders regardless of when they
 were created. The creation-time window applies only to closed orders. For open-only and time-bounded
@@ -620,6 +620,36 @@ status filters. An order that changes status during the scan can fall between th
 Direct bulk reports and unbounded mass status fail if any page of a required order or fill query
 fails. The adapter rejects a page that requires a valid proof token (`proof_token_required: true`),
 even if the page is empty. See [Bounded mass status](#bounded-mass-status) for partial history.
+
+Reports show `BRACKET` and `TAKE_PROFIT_STOP_LOSS` orders as `LIMIT`.
+
+#### Unrecognized order and fill values
+
+When Coinbase returns a value that the adapter does not recognize, the result depends on the field:
+
+- **Trigger status and order placement source.** The adapter ignores the value.
+- **Fill liquidity indicator.** The adapter keeps the fill and sets its liquidity side to
+  `NO_LIQUIDITY_SIDE`, as for `UNKNOWN_LIQUIDITY_INDICATOR`.
+- **Order status, order type, and time in force.** The adapter rejects the whole REST response or
+  `user` channel message, including its valid orders. A rejected REST response counts as a failed
+  query for bulk reports, [bounded mass status](#bounded-mass-status), and
+  [live recovery](#user-websocket-channel).
+
+#### Invalid IDs
+
+An ID is invalid if it is empty, contains only whitespace, or contains a non-ASCII character. A trade ID
+is also invalid if it is longer than 36 characters or contains a NUL byte.
+
+- **Client order ID.** The adapter reports the order without the invalid ID and, unless the ID is empty,
+  logs a warning with the venue order ID. If the execution engine creates an external order from the
+  report, it uses the venue order ID as the client order ID.
+- **Venue order ID or trade ID.** The adapter logs a warning and skips the order, fill, or streamed trade.
+  A skipped order or fill in the report window makes [mass status](#bounded-mass-status) incomplete. The
+  request fails instead for:
+  - Execution client order reports that include a nonterminal order with an invalid ID.
+  - An order requested by ID.
+  - Execution client fill reports for one instrument or order.
+  - Historical trades. The failure includes any valid trades.
 
 ### Spot trading limitations
 
@@ -671,13 +701,39 @@ Nautilus order fields:
   variants, the adapter emits `OrderDenied` with `UNSUPPORTED_ORDER_TYPE` and stops submission
   before an `OrderSubmitted` event or HTTP request.
 
-On a successful HTTP create, an `OrderAccepted` is emitted carrying the
-venue order ID returned in `success_response.order_id`. On a `success=false`
-response, `OrderRejected` is emitted with the formatted venue failure reason.
-Because any submit attempt may have reached Coinbase, a transport error,
-timeout, rate-limit response, decode failure, or HTTP 5xx does not prove
-rejection. The adapter leaves the order in flight and retains its submit
-metadata until the user channel or reconciliation resolves it.
+Use a unique `client_order_id` for each order. If you reuse one,
+[Create Order](https://docs.cdp.coinbase.com/api-reference/advanced-trade-api/rest-api/orders/create-order)
+returns the existing order instead of creating a new one.
+
+The execution client does not retry Create Order. It decodes the order response only for HTTP 2xx.
+For a `success=true` response, it emits `OrderAccepted` only when all three checks pass.
+
+- `success_response` matches the submitted `client_order_id`, REST `product_id`, and `side` exactly.
+- `success_response.order_id` supplies a nonempty venue order ID that works as a single literal path
+  segment in Get Order. This excludes `.`, `..`, and IDs that contain `%` or need URL encoding.
+  The client also excludes `batch` and `fills`, which select List Orders and List Fills.
+- Any nonempty top-level `order_id` matches `success_response.order_id`.
+
+**HTTP refusal.** For HTTP 400, 401, or 403, the client removes the submit metadata and emits `OrderRejected`.
+
+**Unknown outcome.** The client leaves the order in flight if any identity check fails or it encounters
+a transport error, timeout, or response decode failure. This also applies to all other non-2xx responses,
+including HTTP 408, 409, 429 (rate limit), and 5xx.
+
+Coinbase may have received the order. A user channel update or reconciliation can resolve the outcome.
+The client retains the submit metadata for later user channel updates.
+Live recovery removes it after successfully processing a closed REST order report with the same `client_order_id`.
+Otherwise, the metadata can remain in memory for the lifetime of the client.
+
+For a `success=false` response, the client emits `OrderRejected` with the formatted venue failure
+reason. `OrderRejected.due_post_only` is `true` only if both conditions hold:
+
+- The order was submitted as post-only.
+- The response carries `INVALID_LIMIT_PRICE_POST_ONLY` or `PREVIEW_INVALID_LIMIT_PRICE_POST_ONLY`.
+
+Coinbase also returns these codes for some orders that are not post-only, such as an unfilled `LIMIT FOK`
+order, where the flag stays `false`. A strategy can react to a `true` flag by quoting again at the new top
+of book.
 
 #### Quantity units
 
@@ -737,66 +793,174 @@ It queries [order history](#order-querying) without a strategy or `OPEN` filter.
 For batch cancel and cancel-all, each request contains at most 100 IDs. The client sends
 repeated venue order IDs in separate requests to correlate each response with its command UUID.
 
-An explicit per-order failure emits `OrderCancelRejected` when the client can match it to a client
-order ID. If an HTTP failure leaves the venue outcome unknown, an order in `PENDING_CANCEL`
-stays pending until a venue update or reconciliation resolves it.
+**Responses.** For all three commands, the client matches results by venue order ID within each
+HTTP request.
+
+- **Refusal.** If one or more results match and all report `success: false`, the client emits one
+  `OrderCancelRejected` for that order when it knows the client order ID. If Coinbase explicitly
+  rejects the entire request, the client emits one rejection for each order with a known client order ID.
+- **Unknown outcome.** If no result matches, matching results disagree on `success`, or an HTTP
+  failure leaves the outcome unknown, an order in `PENDING_CANCEL` stays pending until a venue
+  update or reconciliation resolves it.
 
 ### User WebSocket channel
 
 `CoinbaseExecutionClient` subscribes to the `user` channel with no `product_ids` filter and a fresh JWT.
-For updates with nonzero cumulative filled quantity and for terminal updates, it fetches REST order details.
-For orders with reported or discovered fills, it also fetches the complete per-order fill history.
+Updates with a nonzero cumulative filled quantity or a terminal status queue the order for recovery,
+except for terminal updates that meet the [skip conditions](#applied-orders). Recovery fetches REST order
+details for each queued order and its complete fill history if it has reported or discovered fills.
 Recovery retains discovered trade IDs across failed reads and empty scans. It waits until REST reaches
 every pending user-channel target, includes every discovered trade, and each order's unique fill
-quantities sum exactly to its REST filled quantity. For an order not yet tracked from the Nautilus
-cache, recovery publishes an accepted (or rejected) order status with zero filled quantity before
-the real fill reports, then its final REST status after those fills. The preceding status establishes
-order context without inferring fills. Recovery publishes individual fills across orders in trade-time order. Known orders use native
-cancellation, expiry, and rejection events once the cache contains the recovered filled quantity.
-Known submitted orders receive native acceptance from user-channel or REST order evidence without
-waiting for fill history.
+quantities sum exactly to its REST filled quantity. An [applied order](#applied-orders) that the current
+scan skips does not hold recovery pending, unless another scan then records a new trade for it. For an
+order not yet tracked from the Nautilus cache, recovery publishes an accepted (or rejected) order status
+with zero filled quantity before the real fill reports, then its final REST status after those fills. The
+preceding status establishes order context without
+inferring fills. Within one batch, recovery publishes individual fills across orders in trade-time order.
+Known orders use native cancellation, expiry, and rejection events once the cache contains the recovered
+filled quantity. Known submitted orders receive native acceptance from user-channel or REST order evidence
+without waiting for fill history.
 
 Fills retain Coinbase's `trade_id`, per-trade price, commission, liquidity side, and trade timestamp.
 Quote-sized fills are converted to base quantity using the fill price. Terminal reports use the original
 REST order quantity even when the user channel zeroes `leaves_quantity`.
 
+**REST report time.** The client sets the last update time (`ts_last`) to the latest valid timestamp
+from `last_fill_time` and the accepted edits (`replace_accept_timestamp` in `edit_history`). It ignores
+edit times at the Unix epoch or before a known creation time. If neither source provides a valid time,
+the client uses the acceptance time (`ts_accepted`). This is the order creation time or, if missing or
+invalid, the report initialization time (`ts_init`).
+
+**Reconciled amendments.** The execution engine uses this REST time for `OrderUpdated` when it
+reconciles an amendment.
+
+**Cancellation and expiry.** Coinbase REST orders do not say when a cancellation or expiry occurred.
+`OrderCanceled`, `OrderExpired`, and the final report of a canceled or expired external order take
+their event time as follows:
+
+- **User-channel update.** The client uses the first valid `timestamp` from a non-snapshot message that
+  reports the status, or the REST time when that is later. This includes a close that polling or
+  `query_order` finds while the message waits for processing.
+- **No such message yet.** The client uses the REST time. Without fills, this is the time of the latest
+  accepted edit or the acceptance time, not the time of the close. Snapshots and messages without a
+  valid `timestamp` do not supply a time.
+- **Execution engine requests.** Startup reconciliation and open-order checks always use the REST time.
+
+When recovery corrects the quantity of a canceled or expired order, `OrderUpdated` carries the same time.
+
 Live fill delivery waits for REST visibility. Incomplete or failed reads hold the whole recovery batch
-pending for retry while connected. Polling continues even after an empty scan, so delayed fills from closed orders
-and pending queries do not require another WebSocket update. Polls have no attempt limit and run at
-intervals of `retry_delay_max_ms`. Each HTTP request uses the existing retry policy.
+pending for retry while connected. Polling continues even after an empty scan, so delayed fills from closed
+orders, missed closes, and pending queries do not require another WebSocket update. Polls have no attempt
+limit and run at intervals of `retry_delay_max_ms`. Each HTTP request uses the existing retry policy.
 Recovery publication is serialized across queries and user updates. A changed target or a REST state
 older than a previously published recovery leaves the batch pending. A slow, failing, or incomplete
 read delays all processing on the user channel, including acceptances, amendments, reconnect account
 refreshes, and futures balance updates. Those messages queue until the read completes.
 
-The user channel omits `price`, `stop_price`, `trigger_type`, and `post_only`. The client fills these
-fields from submit-time metadata for its own orders and from REST enrichment for external orders.
-For orders submitted by this client, non-snapshot user updates emit native amendments using the
+The client does not read `limit_price`, `stop_price`, `post_only`, or `end_time` from user-channel
+updates, and the channel has no trigger type field. For `GTD` limit orders, the channel sends
+`0001-01-01T00:00:00Z` as `end_time`. The client takes these values from other sources:
+
+- **Own orders.** The client uses its submission and modification metadata.
+- **External orders.** On an unfilled, non-terminal update for a limit or stop order, the client reads the
+  order over REST. It caches the result, so later updates need no further read.
+- **Unavailable values.** If that read fails, or returns an external `GTD` order without a usable `end_time`,
+  the client logs a warning and publishes no order status report for that update. It reads the order again on
+  the next unfilled, non-terminal update.
+
+For orders submitted by this client, non-snapshot user updates can emit native amendments using the
 reported quantity and captured submission or modification metadata. User-channel snapshots and fill
 recovery preserve cached limit and trigger prices. Recovery updates cached base quantity before
 fills when complete fill coverage exceeds it or a terminal `Filled` report establishes the final total.
-Quote-sized market orders wait for terminal REST totals, then normalize their quantity to base units
-before publishing fills. Order statuses `PENDING`, `QUEUED`, and `OPEN` map to `OrderStatus::Accepted`.
 
-A `submit_order` rejection carrying `INVALID_LIMIT_PRICE_POST_ONLY` (or the
-preview/new-order equivalent) is emitted with `due_post_only = true` so
-strategies can react to post-only crossings (typically by re-quoting against
-the new TOB).
+When a tracked quote-sized market order closes with fills, recovery uses the terminal REST report
+to publish an `OrderUpdated` with the base quantity and clear the quote-quantity flag before
+publishing fill reports. Recovery suppresses repeat updates for that quantity even while the first
+update waits for the engine.
 
-On reconnect, the client refreshes account state. Fill discovery runs throughout the connection.
-It uses the venue timestamp recorded before the first connection as its cutoff, with no fixed
-lookback window. Each scan checks two sources for instruments in the execution cache.
+After earlier recovery fills the cached order, a matching terminal REST report can still revise
+the base quantity if it confirms a greater filled quantity. Recovery uses the venue order ID to
+match the order when REST omits the client order ID. The quantity update leaves the order `Filled`.
+The order model declines new trades after a normal `Filled` transition.
 
-- **Orders.** The client pages through [order history](#order-querying). It selects reports with
+Order statuses `PENDING`, `QUEUED`, and `OPEN` map to `OrderStatus::Accepted`.
+
+`OrderStatusReport.cancel_reason` carries the reason that Coinbase gives for three statuses. Reports with
+any other status carry none:
+
+- **Canceled or expired.** The REST `cancel_message` or the user-channel `cancel_reason`, such as
+  `User requested cancel` or `Order expired`.
+- **Rejected.** The REST `reject_message`, or the REST `reject_reason` when the message has no usable value.
+  For the user channel, its reject reason.
+
+Blank values and `REJECT_REASON_UNSPECIFIED` set no reason. Events use the reason as follows:
+
+- **Reconciled reports.** `OrderCanceled` takes the reason when there is one. `OrderRejected` takes it, or
+  `UNKNOWN` when there is none. `OrderExpired` has no reason field.
+- **Orders the adapter tracks.** The adapter emits `OrderCanceled` without a reason. It tracks every
+  cached order for its account, including an external order that it saw open before the cancellation.
+
+On reconnect, the client refreshes account state.
+
+#### Recovery scans
+
+Recovery scans run throughout the connection. They use the venue timestamp recorded before the first
+connection as their cutoff, with no fixed lookback window. Each scan checks order history and fills for
+instruments in the execution cache.
+
+- **Orders with fills.** The client pages through [order history](#order-querying). It selects reports with
   positive filled quantity and a last fill time at or after the cutoff. A missing or invalid last
   fill time falls back to the report's acceptance time.
-- **Fills.** The client reads fills since the cutoff. If an observed fill's order is absent from
-  the selected reports, the client requests that order by venue ID.
+- **Missed closes.** From the same history, the client selects a canceled or expired order without fills
+  that it still tracks as open under that venue order ID, for example after a disconnect loses the user
+  update. The order must have a valid creation time at or after the cutoff, or Coinbase must have reported
+  it open since the first connection, in order history, on the user channel, or in an order query. Startup
+  reconciliation covers earlier closes. While a user update for the order waits for processing, scans leave
+  the close, so an earlier amendment is published first. Later scans skip the order once recovery publishes
+  the close. If a late user update repeats the close, the engine applies only the first event.
+- **Fills.** The client reads fills since the cutoff. It requests 500 fills per page and follows
+  every continuation cursor. If an observed fill's order is absent from the selected reports,
+  the client requests that order by venue ID. It logs a warning and skips a fill with an
+  [invalid ID](#invalid-ids).
 
-A closed order can hold recovery pending until its fills appear in the trade history. Each poll
-reprocesses matching orders, including already reconciled orders and orders that fill and close
-while disconnected. Pending targets and published recovery state survive disconnects of the
-same client instance. See [Rate limiting](#rate-limiting) for the cost of these reads.
+A closed order can hold recovery pending until its fills appear in the trade history. If a skipped
+fill counts toward the filled quantity of a queued order, recovery stays pending for every queued order.
+Each scan queues matching orders for recovery, including orders that fill or close while disconnected.
+
+Pending targets and published recovery state survive disconnects of the same client instance.
+See [Rate limiting](#rate-limiting) for the cost of these reads.
+
+#### Applied orders
+
+A scan does not queue an applied order that has no pending target. An order is applied when recovery has
+published its closed state and the cached order is closed, contains every discovered trade, and has at
+least the scanned filled quantity.
+
+Recovery reads a matching order with fills again, with its complete fill history, when:
+
+- The cached order is open, or recovery has not yet published its closed state. An order that startup
+  reconciliation closed is thus read until one recovery succeeds.
+- The cached order lacks a discovered trade or has less than the scanned filled quantity. This
+  includes orders with inferred fills and orders with a fill that the engine voided.
+- The engine did not apply the published reports, for example because it filtered them or the instrument
+  was missing from its cache.
+
+After a successful lookup, `query_order` queues its target even for an applied order. A terminal
+user-channel update skips queueing only when all of these conditions hold.
+
+- **Order report.** The terminal status, explicit cumulative filled quantity, and average fill price
+  match the last published REST report for the same venue order ID.
+- **Creation time.** The REST report has a valid creation time at or after the discovery cutoff.
+- **Trade history.** Recovery still holds the published trade IDs for the order, even if the set is
+  empty. It keeps these sets for up to 10,000 closed orders, evicting the oldest entry first. After
+  eviction, a terminal update queues the order again. Eviction does not change polling.
+- **Engine state.** The cached order is closed and has at least the published filled quantity. It
+  contains every trade ID from that recovery and every trade ID that discovery has retained for the order.
+- **Pending work.** The order has no pending target, and no other recovery holds the publication lock.
+
+Connect the client before you call `query_order`. The first connection sets a later cutoff than an earlier
+query uses. After a recovery succeeds, scans can miss a fill that precedes the cutoff and reaches the trade
+history late. `LiveNode` connects clients before strategies start.
 
 ### Fill deduplication
 
@@ -850,7 +1014,7 @@ Runtime open-order and position checks use separate optional intervals in `LiveE
   (`generate_order_status_report`) and a lookup for missing fills (`generate_fill_reports`).
 - If a position check finds a discrepancy, the engine can also request REST fill history to resolve it.
 
-The adapter also polls for [fills](#user-websocket-channel) independently of these checks.
+The adapter also polls for [fills and missed closes](#recovery-scans) independently of these checks.
 
 Cash reports cover spot instruments. Margin reports cover supported CFM derivatives. The client drops
 out-of-scope records with a debug log and resolves in-scope instruments from its execution cache.
@@ -877,6 +1041,11 @@ Coinbase publishes the following limits for the Advanced Trade APIs:
 | Authenticated WebSocket JWT    | 120 s; a fresh JWT must be generated for every authenticated subscribe message      | Advanced Trade WebSocket Overview    |
 | REST per-key quota             | 10,000 requests per hour per API key (Coinbase App general policy)                  | Coinbase App Rate Limiting           |
 
+Within a process, market data and user clients share one budget for all direct WebSocket connections
+and one for each proxy host and port. Each budget spaces initial connection and reconnection attempts
+at least 125 ms apart. If multiple processes or routes share an outbound IP address, coordinate their
+attempts to stay within Coinbase's WebSocket connection limit.
+
 When the REST limit is exceeded, Coinbase returns HTTP `429` with this body:
 
 ```json
@@ -890,17 +1059,45 @@ When the REST limit is exceeded, Coinbase returns HTTP `429` with this body:
 }
 ```
 
-Each recovery poll reads fills since the first connection and pages through
-[order history](#order-querying). It also reads each matching filled order
-and its complete fill history. This costs at least two discovery requests plus two requests per
-filled order, before pagination and HTTP retries.
-The default five-second interval corresponds to 720 polls per hour before delays. Raise `retry_delay_max_ms`
-to reduce this REST usage; targeted order queries and user updates can trigger additional scans.
+The counts below assume every listed product is cached and exclude HTTP retries. Each page of
+fills or orders costs one request.
 
-Against the general Coinbase App quota above, six filled orders yield at least 10,080 requests per
-hour at the default interval, before delays or other traffic. The set of scanned orders grows for
-the lifetime of the client instance. A longer interval reduces the rate but does not bound that
-history, and it also increases the maximum HTTP retry delay.
+- **Discovery.** Each scan reads fills since the first connection and
+  [order history](#order-querying).
+- **Venue ID lookups.** Each scan makes one request for every order that has discovered fills but no
+  selected order history report. This includes applied orders.
+- **Order reads.** Recovery requests order details for each queued order. If the order has reported
+  or discovered fills, recovery requests each page of its fill history.
+  Scans do not queue [applied orders](#applied-orders). A missed cancellation or expiry without fills
+  adds one order details read per scan until recovery publishes it.
+
+When each query fits on one page, a successful scan without venue ID lookups costs two requests with
+nothing queued. With one queued order, the total is four requests with fills or three without fills.
+`query_order` makes one order lookup before its scan. Each user update that queues an order triggers a scan.
+
+For terminal updates that meet the [skip conditions](#applied-orders), the cost depends on pending work.
+
+- **No requests.** Recovery has no outstanding work.
+- **Another scan.** Orders or discovered trades await recovery, or discovery failed. Only a successful
+  discovery that starts after the failure clears that retry. The scan can still look up the same order
+  or discover a new trade for it.
+
+Closed orders with fills add requests to each scan in these cases.
+
+- Orders that the engine filters or drops add two order reads.
+- Orders with inferred fills add two order reads while the scan finds their venue trades, because the
+  trade IDs do not match.
+- Orders with a fill that the engine voided add two order reads while the cached filled quantity is below
+  the scanned total.
+- Orders with discovered fills that the order history omits add one venue ID lookup, even when applied.
+
+The default five-second interval corresponds to 720 polls per hour before delays. At that interval, six
+orders that each need both order reads on every poll yield at least 10,080 requests per hour, before
+delays or other traffic. This exceeds the general Coinbase App quota above.
+
+Raise `retry_delay_max_ms` to reduce this REST usage. A longer interval also increases the maximum HTTP
+retry delay. It does not bound the fills and order history that each scan pages through, which can grow
+for the lifetime of the client instance.
 
 The adapter also throttles all REST traffic client-side at 30 requests per second. It limits subscribe and
 unsubscribe messages to 8 per second. Thus, it shapes bursts before they reach the venue.
@@ -1026,12 +1223,12 @@ The current Python examples show how to pair these configs with
 - **Position reports are always empty for Cash accounts.** Coinbase spot has
   no positions. Derivatives (CFM) position reports come from `cfm/positions`
   and appear only on Margin clients.
-- **User-channel updates omit `price`, `stop_price`, `trigger_type`, and `post_only`.** The client retains
-  submission and modification metadata for its own orders. It enriches external orders with
-  `/orders/historical/{venue_order_id}` when an unfilled, non-terminal update needs a missing price.
-  It retains that enrichment until a closed REST status is published. The lookup adds latency.
+- **External orders need a REST lookup.** The client does not take prices, trigger type, post-only flag,
+  or expiry from user-channel updates. It reads an external limit or stop order from
+  `/orders/historical/{venue_order_id}` and caches these values until a closed REST status is published.
+  The lookup adds latency.
   The metadata supplies external order status reports; known orders use native lifecycle events.
-  See [User WebSocket channel](#user-websocket-channel) for amendments and fill recovery.
+  See [User WebSocket channel](#user-websocket-channel) for amendments and live recovery.
 - **MARKET orders default to IOC.** A `MarketOrder` constructed with the Nautilus default `TimeInForce::Gtc`
   is mapped to `market_market_ioc` at the venue. Explicit `TimeInForce::Ioc` is honored. `TimeInForce::Fok`
   routes to `market_market_fok`, which Coinbase documents as perpetuals-only and rejects at runtime on spot

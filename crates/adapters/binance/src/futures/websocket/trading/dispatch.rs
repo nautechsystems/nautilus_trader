@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -111,6 +111,7 @@ pub(crate) fn dispatch_ws_trading_message(
                         ts_now,
                         false,
                         due_post_only,
+                        pending.command_id,
                     );
                     dispatch_state.cleanup_terminal(pending.client_order_id);
                     emitter.send_order_event(OrderEventAny::Rejected(rejected));
@@ -165,7 +166,7 @@ pub(crate) fn dispatch_ws_trading_message(
                 {
                     let ts_now = clock.get_time_ns();
 
-                    let mut rejected = OrderCancelRejected::new(
+                    let rejected = OrderCancelRejected::new(
                         emitter.trader_id(),
                         identity.strategy_id,
                         identity.instrument_id,
@@ -177,8 +178,9 @@ pub(crate) fn dispatch_ws_trading_message(
                         false,
                         pending.venue_order_id,
                         Some(account_id),
+                        pending.command_id,
                     );
-                    rejected.causation_id = pending.command_id;
+
                     emitter.send_order_event(OrderEventAny::CancelRejected(rejected));
                 }
             }
@@ -220,7 +222,7 @@ pub(crate) fn dispatch_ws_trading_message(
 
                 let ts_now = clock.get_time_ns();
 
-                let mut rejected = OrderModifyRejected::new(
+                let rejected = OrderModifyRejected::new(
                     emitter.trader_id(),
                     pending.strategy_id,
                     pending.instrument_id,
@@ -232,9 +234,9 @@ pub(crate) fn dispatch_ws_trading_message(
                     false,
                     pending.venue_order_id,
                     Some(account_id),
+                    Some(pending.command_id),
                 );
 
-                rejected.causation_id = Some(pending.command_id);
                 emitter.send_order_event(OrderEventAny::ModifyRejected(rejected));
             }
         }

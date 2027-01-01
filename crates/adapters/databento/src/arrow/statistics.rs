@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -369,41 +369,11 @@ mod tests {
         assert!(schema.field(2).is_nullable());
         assert!(schema.field(7).is_nullable());
         assert_eq!(schema.field(10).data_type(), &timestamp_data_type());
-    }
 
-    #[rstest]
-    fn test_encode_batch() {
-        let instrument_id = InstrumentId::from("ESM4.GLBX");
         let metadata = test_metadata();
-        let data = vec![test_statistics(instrument_id)];
-        let batch = DatabentoStatistics::encode_batch(&metadata, &data).unwrap();
-
-        assert_eq!(batch.num_rows(), 1);
-        assert_eq!(batch.num_columns(), 12);
-    }
-
-    #[rstest]
-    fn test_encode_decode_round_trip() {
-        let instrument_id = InstrumentId::from("ESM4.GLBX");
-        let metadata = test_metadata();
-        let original = vec![test_statistics(instrument_id)];
-        let batch = DatabentoStatistics::encode_batch(&metadata, &original).unwrap();
-        let decoded = decode_statistics_batch(&metadata, &batch).unwrap();
-
-        assert_eq!(decoded.len(), 1);
-        assert_eq!(decoded[0].instrument_id, instrument_id);
-        assert_eq!(decoded[0].stat_type, original[0].stat_type);
-        assert_eq!(decoded[0].update_action, original[0].update_action);
-        assert_eq!(decoded[0].price, original[0].price);
-        assert_eq!(decoded[0].quantity, original[0].quantity);
-        assert_eq!(decoded[0].channel_id, original[0].channel_id);
-        assert_eq!(decoded[0].stat_flags, original[0].stat_flags);
-        assert_eq!(decoded[0].sequence, original[0].sequence);
-        assert_eq!(decoded[0].ts_ref, original[0].ts_ref);
-        assert_eq!(decoded[0].ts_in_delta, original[0].ts_in_delta);
-        assert_eq!(decoded[0].ts_event, original[0].ts_event);
-        assert_eq!(decoded[0].ts_recv, original[0].ts_recv);
-        assert_eq!(decoded[0].ts_init, original[0].ts_init);
+        let schema_with_metadata = DatabentoStatistics::get_schema(Some(metadata.clone()));
+        assert_eq!(schema_with_metadata.metadata(), &metadata);
+        assert_eq!(schema_with_metadata.fields().len(), 12);
     }
 
     #[rstest]
@@ -536,30 +506,10 @@ mod tests {
 
         let batch = DatabentoStatistics::encode_batch(&metadata, &original).unwrap();
         assert_eq!(batch.num_rows(), 3);
+        assert_eq!(batch.num_columns(), 12);
 
         let decoded = decode_statistics_batch(&metadata, &batch).unwrap();
-        assert_eq!(decoded.len(), 3);
-        for (orig, dec) in original.iter().zip(decoded.iter()) {
-            assert_eq!(dec.instrument_id, orig.instrument_id);
-            assert_eq!(dec.stat_type, orig.stat_type);
-            assert_eq!(dec.price, orig.price);
-            assert_eq!(dec.quantity, orig.quantity);
-            assert_eq!(dec.channel_id, orig.channel_id);
-            assert_eq!(dec.sequence, orig.sequence);
-        }
-    }
-
-    #[rstest]
-    fn test_statistics_to_arrow_record_batch_round_trip() {
-        let instrument_id = InstrumentId::from("ESM4.GLBX");
-        let original = vec![test_statistics(instrument_id)];
-        let batch = statistics_to_arrow_record_batch(&original).unwrap();
-        let metadata = batch.schema_ref().metadata().into();
-        let decoded = decode_statistics_batch(&metadata, &batch).unwrap();
-
-        assert_eq!(decoded.len(), 1);
-        assert_eq!(decoded[0].price, original[0].price);
-        assert_eq!(decoded[0].quantity, original[0].quantity);
+        assert_eq!(decoded, original);
     }
 
     #[rstest]
@@ -754,16 +704,11 @@ mod tests {
         let decoded = decode_statistics_batch(&metadata, &batch).unwrap();
 
         assert_eq!(decoded.len(), 1);
-        assert_eq!(decoded[0].price.unwrap().as_f64(), price.as_f64());
-        assert_eq!(decoded[0].quantity.unwrap().as_f64(), quantity.as_f64());
-    }
-
-    #[rstest]
-    fn test_get_schema_with_metadata() {
-        let metadata = test_metadata();
-        let schema = DatabentoStatistics::get_schema(Some(metadata.clone()));
-        assert_eq!(schema.metadata(), &metadata);
-        assert_eq!(schema.fields().len(), 12);
+        assert_eq!(decoded[0].price.unwrap().as_decimal(), price.as_decimal());
+        assert_eq!(
+            decoded[0].quantity.unwrap().as_decimal(),
+            quantity.as_decimal()
+        );
     }
 
     #[rstest]
@@ -782,34 +727,6 @@ mod tests {
     fn test_statistics_to_arrow_record_batch_empty() {
         let result = statistics_to_arrow_record_batch(&[]);
         assert!(result.is_err());
-    }
-
-    #[rstest]
-    fn test_decode_data_batch_produces_custom_data() {
-        let instrument_id = InstrumentId::from("ESM4.GLBX");
-        let metadata = test_metadata();
-        let original = vec![test_statistics(instrument_id)];
-        let batch = DatabentoStatistics::encode_batch(&metadata, &original).unwrap();
-        let data_vec = DatabentoStatistics::decode_data_batch(&metadata, batch).unwrap();
-
-        assert_eq!(data_vec.len(), 1);
-        match &data_vec[0] {
-            Data::Custom(custom) => {
-                assert_eq!(custom.data.type_name(), "DatabentoStatistics");
-                let stats = custom
-                    .data
-                    .as_any()
-                    .downcast_ref::<DatabentoStatistics>()
-                    .unwrap();
-                assert_eq!(stats.instrument_id, instrument_id);
-                assert_eq!(stats.stat_type, original[0].stat_type);
-                assert_eq!(stats.price, original[0].price);
-                assert_eq!(stats.quantity, original[0].quantity);
-                assert_eq!(stats.ts_event, original[0].ts_event);
-                assert_eq!(stats.ts_init, original[0].ts_init);
-            }
-            other => panic!("Expected Data::Custom, was {other:?}"),
-        }
     }
 
     #[rstest]
@@ -839,15 +756,13 @@ mod tests {
         for (i, data) in data_vec.iter().enumerate() {
             match data {
                 Data::Custom(custom) => {
+                    assert_eq!(custom.data.type_name(), "DatabentoStatistics");
                     let stats = custom
                         .data
                         .as_any()
                         .downcast_ref::<DatabentoStatistics>()
                         .unwrap();
-                    assert_eq!(stats.instrument_id, original[i].instrument_id);
-                    assert_eq!(stats.stat_type, original[i].stat_type);
-                    assert_eq!(stats.price, original[i].price);
-                    assert_eq!(stats.quantity, original[i].quantity);
+                    assert_eq!(stats, &original[i]);
                 }
                 other => panic!("Expected Data::Custom, was {other:?}"),
             }

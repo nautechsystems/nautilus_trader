@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -230,14 +230,8 @@ pub fn get_tick_at_sqrt_ratio(sqrt_price_x96: U160) -> i32 {
     // Convert to i32 by directly casting
     // The values after >> 128 should fit in i32 range
     // For negative values, the wraparound in U256 will be preserved in the cast
-    let tick_low = i32::from(tick_low_u256.as_le_bytes()[0])
-        | (i32::from(tick_low_u256.as_le_bytes()[1]) << 8)
-        | (i32::from(tick_low_u256.as_le_bytes()[2]) << 16)
-        | (i32::from(tick_low_u256.as_le_bytes()[3]) << 24);
-    let tick_hi = i32::from(tick_hi_u256.as_le_bytes()[0])
-        | (i32::from(tick_hi_u256.as_le_bytes()[1]) << 8)
-        | (i32::from(tick_hi_u256.as_le_bytes()[2]) << 16)
-        | (i32::from(tick_hi_u256.as_le_bytes()[3]) << 24);
+    let tick_low = tick_low_u256.as_limbs()[0] as i32;
+    let tick_hi = tick_hi_u256.as_limbs()[0] as i32;
 
     // Final selection
     if tick_low == tick_hi {

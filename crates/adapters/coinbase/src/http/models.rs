@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -341,8 +341,11 @@ pub struct OrderSuccessResponse {
 /// Order creation error details.
 #[derive(Clone, Debug, Deserialize)]
 pub struct OrderErrorResponse {
+    #[serde(default)]
     pub error: String,
+    #[serde(default)]
     pub message: String,
+    #[serde(default)]
     pub error_details: String,
     #[serde(default)]
     pub preview_failure_reason: String,
@@ -481,6 +484,8 @@ pub struct Order {
     pub originating_order_id: String,
     #[serde(default)]
     pub attached_order_id: String,
+    #[serde(default)]
+    pub edit_history: Option<serde_json::Value>,
 }
 
 /// Response for `GET /api/v3/brokerage/cfm/balance_summary`.
