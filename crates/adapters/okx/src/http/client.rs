@@ -2511,6 +2511,20 @@ impl OKXHttpClient {
             )
     }
 
+    pub(crate) fn is_event_contract(&self, instrument_id: InstrumentId) -> bool {
+        self.instruments_cache
+            .load()
+            .get(&instrument_id.symbol.inner())
+            .map_or_else(
+                || {
+                    let symbol = instrument_id.symbol.as_str();
+                    okx_instrument_type_from_symbol(symbol) == OKXInstrumentType::Events
+                        && !is_okx_spread_symbol(symbol)
+                },
+                |instrument| matches!(instrument, InstrumentAny::BinaryOption(_)),
+            )
+    }
+
     /// Sets the optional SPOT `tradeQuoteCcy` override for subsequent order placement.
     pub fn set_spot_trade_quote_ccy(&self, ccy: Option<String>) {
         *self

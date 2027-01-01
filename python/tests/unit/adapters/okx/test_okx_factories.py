@@ -102,6 +102,33 @@ def test_okx_configs_accept_concrete_instrument_types() -> None:
     assert execution.instrument_types == instrument_types
 
 
+@pytest.mark.parametrize(
+    "instrument_types",
+    [
+        pytest.param([OKXInstrumentType.EVENTS], id="events"),
+        pytest.param([OKXInstrumentType.SPOT, OKXInstrumentType.EVENTS], id="mixed"),
+    ],
+)
+def test_okx_events_config_limits_selection_to_data(
+    instrument_types: list[OKXInstrumentType],
+) -> None:
+    """
+    Reject EVENTS at config construction, before building a live node.
+    """
+    assert (
+        OKXDataClientConfig(instrument_types=instrument_types).instrument_types == instrument_types
+    )
+
+    with pytest.raises(
+        ValueError,
+        match=r"^instrument_types has unsupported value: OKX EVENTS execution is disabled$",
+    ):
+        OKXExecutionClientConfig(
+            account_id=AccountId.from_str("OKX-001"),
+            instrument_types=instrument_types,
+        )
+
+
 def test_live_node_builder_accepts_okx_data_factory() -> None:
     """
     Test live node builder accepts okx data factory.

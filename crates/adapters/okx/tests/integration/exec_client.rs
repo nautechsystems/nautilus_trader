@@ -50,7 +50,11 @@ use nautilus_common::{
         execution::{
             CancelOrder, ExecutionReport as CommonExecutionReport, GeneratePositionStatusReports,
             ModifyOrder, QueryAccount, QueryOrder, SubmitOrder, SubmitOrderList, TradingCommand,
-            report::{GenerateFillReports, GenerateOrderStatusReport, GenerateOrderStatusReports},
+            report::{
+                GenerateFillReports, GenerateFillReportsBuilder, GenerateOrderStatusReport,
+                GenerateOrderStatusReports, GenerateOrderStatusReportsBuilder,
+                GeneratePositionStatusReportsBuilder,
+            },
         },
     },
     msgbus::{self, MessagingSwitchboard, ShareableMessageHandler, TypedIntoHandler},
@@ -3649,7 +3653,7 @@ fn create_test_execution_client_configured(
 #[case::unconfigured(vec![OKXInstrumentType::Spot], "BTC-USDT-SWAP.OKX", false)]
 #[case::other_derivative(vec![OKXInstrumentType::Swap], "BTC-USDT-301220.OKX", false)]
 #[case::unknown(vec![OKXInstrumentType::Swap], "UNKNOWN.OKX", false)]
-#[case::spread(vec![OKXInstrumentType::Events], "BTC-USDT-SWAP_BTC-USDT-301220.OKX", false)]
+#[case::spread(vec![OKXInstrumentType::Swap], "BTC-USDT-SWAP_BTC-USDT-301220.OKX", false)]
 fn test_bulk_position_coverage(
     #[case] instrument_types: Vec<OKXInstrumentType>,
     #[case] instrument_id: &str,
@@ -5401,6 +5405,7 @@ fn collect_order_denied_events(events: Vec<ExecutionEvent>) -> HashMap<ClientOrd
     OrderType::Limit,
     TimeInForce::Gtd,
     false,
+    None,
     "ETH-USDT-SWAP.OKX",
     "Unsupported time in force: Gtd"
 )]
@@ -5408,6 +5413,7 @@ fn collect_order_denied_events(events: Vec<ExecutionEvent>) -> HashMap<ClientOrd
     OrderType::Market,
     TimeInForce::Fok,
     false,
+    None,
     "ETH-USDT-SWAP.OKX",
     "Market orders with FOK time-in-force are not supported by OKX. Use Limit order with FOK instead."
 )]
@@ -5415,28 +5421,32 @@ fn collect_order_denied_events(events: Vec<ExecutionEvent>) -> HashMap<ClientOrd
     OrderType::Market,
     TimeInForce::Gtc,
     true,
+    None,
     "ETH-USDT-SWAP.OKX",
     "OKX RPI orders require a limit order"
 )]
-#[case::event_outcome(
+#[case::event_no(
     OrderType::Limit,
     TimeInForce::Gtc,
     false,
+    Some("no"),
     "BTC-ABOVE-DAILY-260224-1600-65000.OKX",
-    "OKX event contract orders require `outcome`"
+    "OKX EVENTS execution is disabled"
 )]
-#[case::cached_event_outcome(
+#[case::cached_event_yes(
     OrderType::Limit,
     TimeInForce::Gtc,
     false,
+    Some("yes"),
     "EVENT.OKX",
-    "OKX event contract orders require `outcome`"
+    "OKX EVENTS execution is disabled"
 )]
 #[tokio::test]
 async fn test_submit_order_denies_invalid_request_before_submitted(
     #[case] order_type: OrderType,
     #[case] time_in_force: TimeInForce,
     #[case] rpi: bool,
+    #[case] outcome: Option<&str>,
     #[case] instrument_id: &str,
     #[case] reason: &str,
 ) {
@@ -5454,13 +5464,18 @@ async fn test_submit_order_denies_invalid_request_before_submitted(
     }
 
     let client_order_id = ClientOrderId::from("OLOCALINVALID001");
+
     let order = OrderTestBuilder::new(order_type)
         .trader_id(TraderId::from("TESTER-001"))
         .strategy_id(StrategyId::from("STRATEGY-001"))
         .instrument_id(instrument_id)
         .client_order_id(client_order_id)
         .side(OrderSide::Buy)
-        .price(Price::from("2000.00"))
+        .price(Price::from(if outcome.is_some() {
+            "0.42"
+        } else {
+            "2000.00"
+        }))
         .quantity(Quantity::from("1"))
         .time_in_force(time_in_force)
         .expire_time(UnixNanos::from(1_900_000_000_000_000_000))
@@ -5477,13 +5492,16 @@ async fn test_submit_order_denies_invalid_request_before_submitted(
         UUID4::new(),
         UnixNanos::default(),
     );
-    cmd.params = Some(Params::new(
-        [
-            ("rpi".to_string(), json!(rpi)),
-            ("td_mode".to_string(), json!("isolated")),
-        ]
-        .into(),
-    ));
+    let mut params = indexmap::IndexMap::from([
+        ("rpi".to_string(), json!(rpi)),
+        ("td_mode".to_string(), json!("isolated")),
+    ]);
+
+    if let Some(outcome) = outcome {
+        params.insert("outcome".to_string(), json!(outcome));
+    }
+
+    cmd.params = Some(Params::new(params));
 
     let command_id = cmd.command_id;
     client.submit_order(cmd).unwrap();
@@ -5503,20 +5521,42 @@ async fn test_submit_order_denies_invalid_request_before_submitted(
 }
 
 #[rstest]
-#[case::rpi(false)]
-#[case::event_outcome(true)]
+#[case::rpi(None, None)]
+#[case::event_yes(Some("yes"), None)]
+#[case::event_no(Some("no"), None)]
+#[case::event_destination(Some("no"), Some("ETH-USDT-SWAP.OKX"))]
 #[tokio::test]
-async fn test_submit_order_list_denies_invalid_params_before_submitted(#[case] event: bool) {
+async fn test_submit_order_list_denies_invalid_request_before_submitted(
+    #[case] outcome: Option<&str>,
+    #[case] member_instrument_id: Option<&str>,
+) {
     let addr = start_exec_test_server().await;
     let base_url = format!("http://{addr}");
     let (mut client, mut rx, cache) = create_test_execution_client(&base_url);
     client.start().unwrap();
 
-    let instrument_id = InstrumentId::from(if event {
-        "BTC-ABOVE-DAILY-260224-1600-65000.OKX"
+    let event = outcome.is_some();
+    let (instrument_id, price, order_types, reasons) = if event {
+        (
+            "BTC-ABOVE-DAILY-260224-1600-65000.OKX",
+            "0.42",
+            [OrderType::Limit; 2],
+            ["VALIDATION_FAILED: OKX EVENTS execution is disabled"; 2],
+        )
     } else {
-        "ETH-USDT-SWAP.OKX"
-    });
+        (
+            "ETH-USDT-SWAP.OKX",
+            "2000.00",
+            [OrderType::Limit, OrderType::Market],
+            [
+                "ORDER_LIST_DENIED: OLINVALID",
+                "VALIDATION_FAILED: OKX RPI orders require a limit order",
+            ],
+        )
+    };
+
+    let member_instrument_id = InstrumentId::from(member_instrument_id.unwrap_or(instrument_id));
+    let instrument_id = InstrumentId::from(instrument_id);
 
     let trader_id = TraderId::from("TESTER-001");
     let strategy_id = StrategyId::from("STRATEGY-001");
@@ -5528,21 +5568,15 @@ async fn test_submit_order_list_denies_invalid_params_before_submitted(#[case] e
 
     let orders: Vec<_> = ids
         .iter()
-        .enumerate()
-        .map(|(index, id)| {
-            let order_type = if event || index == 0 {
-                OrderType::Limit
-            } else {
-                OrderType::Market
-            };
-
+        .zip(order_types)
+        .map(|(id, order_type)| {
             OrderTestBuilder::new(order_type)
                 .trader_id(trader_id)
                 .strategy_id(strategy_id)
-                .instrument_id(instrument_id)
+                .instrument_id(member_instrument_id)
                 .client_order_id(*id)
                 .side(OrderSide::Buy)
-                .price(Price::from("2000.00"))
+                .price(Price::from(price))
                 .quantity(Quantity::from("2"))
                 .time_in_force(TimeInForce::Gtc)
                 .build()
@@ -5564,13 +5598,14 @@ async fn test_submit_order_list_denies_invalid_params_before_submitted(#[case] e
         UnixNanos::default(),
     );
 
-    let params = Params::new(
-        [
-            ("rpi".to_string(), json!(!event)),
-            ("td_mode".to_string(), json!("isolated")),
-        ]
-        .into(),
-    );
+    let mut params = indexmap::IndexMap::from([
+        ("rpi".to_string(), json!(!event)),
+        ("td_mode".to_string(), json!("isolated")),
+    ]);
+
+    if let Some(outcome) = outcome {
+        params.insert("outcome".to_string(), json!(outcome));
+    }
 
     let cmd = SubmitOrderList::new(
         trader_id,
@@ -5580,7 +5615,7 @@ async fn test_submit_order_list_denies_invalid_params_before_submitted(#[case] e
         orders.iter().map(OrderInitialized::from).collect(),
         None,
         None,
-        Some(params),
+        Some(Params::new(params)),
         UUID4::new(),
         UnixNanos::default(),
         None,
@@ -5593,23 +5628,15 @@ async fn test_submit_order_list_denies_invalid_params_before_submitted(#[case] e
     let events = drain_events(&mut rx);
     assert_eq!(events.len(), 2);
 
-    for (index, emitted) in events.iter().enumerate() {
+    for ((emitted, client_order_id), reason) in events.iter().zip(ids).zip(reasons) {
         let ExecutionEvent::Order(OrderEventAny::Denied(denied)) = emitted else {
             panic!("Expected only OrderDenied, was {events:?}");
         };
 
-        let reason = if event {
-            "VALIDATION_FAILED: OKX event contract orders require `outcome`"
-        } else if index == 0 {
-            "ORDER_LIST_DENIED: OLINVALID"
-        } else {
-            "VALIDATION_FAILED: OKX RPI orders require a limit order"
-        };
-
         assert_eq!(denied.trader_id, trader_id);
         assert_eq!(denied.strategy_id, strategy_id);
-        assert_eq!(denied.instrument_id, instrument_id);
-        assert_eq!(denied.client_order_id, ids[index]);
+        assert_eq!(denied.instrument_id, member_instrument_id);
+        assert_eq!(denied.client_order_id, client_order_id);
         assert_eq!(denied.reason, reason);
         assert_eq!(denied.causation_id, Some(command_id));
     }
@@ -5905,32 +5932,25 @@ async fn test_submit_order_preserves_valid_limit_price_on_wire(
 }
 
 #[rstest]
-#[case::gtc("ETH-USDT-SWAP.OKX", TimeInForce::Gtc, false, None)]
-#[case::ioc("ETH-USDT-SWAP.OKX", TimeInForce::Ioc, false, None)]
-#[case::fok("ETH-USDT-SWAP.OKX", TimeInForce::Fok, false, None)]
-#[case::rpi("ETH-USDT-SWAP.OKX", TimeInForce::Gtc, true, None)]
-#[case::event(
-    "BTC-ABOVE-DAILY-260224-1600-65000.OKX",
-    TimeInForce::Gtc,
-    false,
-    Some("yes")
-)]
+#[case::gtc(TimeInForce::Gtc, false)]
+#[case::ioc(TimeInForce::Ioc, false)]
+#[case::fok(TimeInForce::Fok, false)]
+#[case::rpi(TimeInForce::Gtc, true)]
 #[tokio::test]
 async fn test_submit_order_preserves_supported_params(
-    #[case] instrument_id: &str,
     #[case] time_in_force: TimeInForce,
     #[case] rpi: bool,
-    #[case] outcome: Option<&str>,
 ) {
     let addr = start_exec_test_server().await;
     let base_url = format!("http://{addr}");
     let (mut client, mut rx, cache) = create_test_execution_client(&base_url);
     client.start().unwrap();
+    let instrument_id = InstrumentId::from("ETH-USDT-SWAP.OKX");
     let client_order_id = ClientOrderId::from("OVALIDTIF001");
     let order = OrderTestBuilder::new(OrderType::Limit)
         .trader_id(TraderId::from("TESTER-001"))
         .strategy_id(StrategyId::from("STRATEGY-001"))
-        .instrument_id(InstrumentId::from(instrument_id))
+        .instrument_id(instrument_id)
         .client_order_id(client_order_id)
         .side(OrderSide::Buy)
         .price(Price::from("2000.00"))
@@ -5950,18 +5970,13 @@ async fn test_submit_order_preserves_supported_params(
         UnixNanos::default(),
     );
 
-    let mut params: indexmap::IndexMap<String, Value> = [
-        ("rpi".to_string(), json!(rpi)),
-        ("td_mode".to_string(), json!("isolated")),
-    ]
-    .into_iter()
-    .collect();
-
-    if let Some(outcome) = outcome {
-        params.insert("outcome".to_string(), json!(outcome));
-    }
-
-    cmd.params = Some(Params::new(params));
+    cmd.params = Some(Params::new(
+        [
+            ("rpi".to_string(), json!(rpi)),
+            ("td_mode".to_string(), json!("isolated")),
+        ]
+        .into(),
+    ));
     client.submit_order(cmd).unwrap();
 
     let event = recv_order_event_matching(&mut rx, |_| true).await;
@@ -5972,7 +5987,7 @@ async fn test_submit_order_preserves_supported_params(
 
     assert_eq!(submitted.trader_id, TraderId::from("TESTER-001"));
     assert_eq!(submitted.strategy_id, StrategyId::from("STRATEGY-001"));
-    assert_eq!(submitted.instrument_id, InstrumentId::from(instrument_id));
+    assert_eq!(submitted.instrument_id, instrument_id);
     assert_eq!(submitted.client_order_id, client_order_id);
     assert_eq!(submitted.account_id, AccountId::from("OKX-001"));
 }
@@ -6219,8 +6234,12 @@ async fn test_submit_order_list_denies_every_leg_when_any_clord_id_invalid() {
 }
 
 #[rstest]
+#[case::swap("ETH-USDT-SWAP.OKX")]
+#[case::event("BTC-ABOVE-DAILY-260224-1600-65000.OKX")]
 #[tokio::test]
-async fn test_submit_order_list_errors_before_events_when_order_is_missing() {
+async fn test_submit_order_list_errors_before_events_when_order_is_missing(
+    #[case] instrument_id: &str,
+) {
     let addr = start_exec_test_server().await;
     let base_url = format!("http://{addr}");
     let (mut client, mut rx, cache) = create_test_execution_client(&base_url);
@@ -6230,7 +6249,7 @@ async fn test_submit_order_list_errors_before_events_when_order_is_missing() {
 
     let trader_id = TraderId::from("TESTER-001");
     let strategy_id = StrategyId::from("STRATEGY-001");
-    let instrument_id = InstrumentId::from("ETH-USDT-SWAP.OKX");
+    let instrument_id = InstrumentId::from(instrument_id);
     let cached_id = ClientOrderId::from("OCACHED1");
     let missing_id = ClientOrderId::from("OMISSING1");
     let cached_order = build_test_limit_order(instrument_id, cached_id);
@@ -6361,6 +6380,169 @@ fn generate_order_status_report_cmd(
         None,
         None,
     )
+}
+
+#[rstest]
+#[case::uncached("BTC-ABOVE-DAILY-260224-1600-65000.OKX", false)]
+#[case::data_instrument("EVENT.OKX", true)]
+#[tokio::test]
+async fn test_targeted_event_execution_reports_fail_before_network(
+    #[case] instrument_id: &str,
+    #[case] cached: bool,
+) {
+    async fn report_error<T: std::fmt::Debug>(task: ExecutionReportTask<T>) -> String {
+        task.collection.await;
+        (task.finish)().unwrap_err().to_string()
+    }
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+
+    let (mut client, mut rx, _) = create_test_execution_client_configured(&base_url, |config| {
+        config.http_timeout_secs = 1;
+        config.max_retries = 0;
+    });
+
+    let instrument_id = InstrumentId::from(instrument_id);
+
+    if cached {
+        let mut instrument = binary_option();
+        instrument.id = instrument_id;
+        instrument.raw_symbol = instrument_id.symbol;
+        client.on_instrument(InstrumentAny::BinaryOption(instrument));
+    }
+
+    let client_order_id = ClientOrderId::from("OEVENTACTIVE1");
+    let venue_order_id = VenueOrderId::from("VEVENTACTIVE1");
+    let command = generate_order_status_report_cmd(
+        Some(instrument_id),
+        Some(client_order_id),
+        Some(venue_order_id),
+    );
+    let orders = GenerateOrderStatusReportsBuilder::default()
+        .ts_init(UnixNanos::default())
+        .instrument_id(Some(instrument_id))
+        .open_only(false)
+        .build()
+        .unwrap();
+    let fills = GenerateFillReportsBuilder::default()
+        .ts_init(UnixNanos::default())
+        .instrument_id(Some(instrument_id))
+        .venue_order_id(Some(venue_order_id))
+        .build()
+        .unwrap();
+    let positions = GeneratePositionStatusReportsBuilder::default()
+        .ts_init(UnixNanos::default())
+        .instrument_id(Some(instrument_id))
+        .build()
+        .unwrap();
+
+    let query = QueryOrder::new(
+        TraderId::from("TESTER-001"),
+        Some(*OKX_CLIENT_ID),
+        StrategyId::from("STRATEGY-001"),
+        instrument_id,
+        client_order_id,
+        Some(venue_order_id),
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+        None,
+    );
+
+    let errors = [
+        client.query_order(query).unwrap_err().to_string(),
+        report_error(client.generate_order_status_report_task(&command).unwrap()).await,
+        report_error(client.generate_order_status_reports_task(&orders).unwrap()).await,
+        report_error(client.generate_fill_reports_task(&fills).unwrap()).await,
+        report_error(
+            client
+                .generate_position_status_reports_task(&positions)
+                .unwrap(),
+        )
+        .await,
+    ];
+
+    let expected = format!("OKX EVENTS execution is disabled: {instrument_id}");
+
+    for error in errors {
+        assert_eq!(error, expected);
+    }
+
+    assert!(!client.supports_order_status_query(instrument_id));
+    assert!(drain_events(&mut rx).is_empty());
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[rstest]
+fn test_modify_denies_event_order_and_preserves_cached_state() {
+    let (mut client, mut rx, cache) = create_test_execution_client("http://127.0.0.1:1");
+    client.start().unwrap();
+    let instrument_id = InstrumentId::from("EVENT.OKX");
+    let mut instrument = binary_option();
+    instrument.id = instrument_id;
+    instrument.raw_symbol = instrument_id.symbol;
+    client.on_instrument(InstrumentAny::BinaryOption(instrument));
+    let client_order_id = ClientOrderId::from("OEVENTACTIVE1");
+    let venue_order_id = VenueOrderId::from("VEVENTACTIVE1");
+    let order = OrderTestBuilder::new(OrderType::Limit)
+        .trader_id(TraderId::from("TESTER-001"))
+        .instrument_id(instrument_id)
+        .client_order_id(client_order_id)
+        .quantity(Quantity::from("1"))
+        .price(Price::from("0.42"))
+        .build();
+    let accepted = TestOrderEventStubs::accepted(&order, client.account_id(), venue_order_id);
+    cache
+        .borrow_mut()
+        .add_order(order.clone(), None, Some(*OKX_CLIENT_ID), false)
+        .unwrap();
+    cache.borrow_mut().update_order(&accepted).unwrap();
+
+    let command = ModifyOrder::new(
+        order.trader_id(),
+        Some(*OKX_CLIENT_ID),
+        order.strategy_id(),
+        instrument_id,
+        client_order_id,
+        Some(venue_order_id),
+        Some(Quantity::from("2")),
+        Some(Price::from("0.51")),
+        None,
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+        None,
+    );
+
+    let command_id = command.command_id;
+    client.modify_order(command).unwrap();
+
+    let events = drain_events(&mut rx);
+
+    let [ExecutionEvent::Order(OrderEventAny::ModifyDenied(denied))] = events.as_slice() else {
+        panic!("Expected only OrderModifyDenied, was {events:?}");
+    };
+
+    assert_eq!(denied.trader_id, order.trader_id());
+    assert_eq!(denied.strategy_id, order.strategy_id());
+    assert_eq!(denied.account_id, Some(client.account_id()));
+    assert_eq!(denied.instrument_id, instrument_id);
+    assert_eq!(denied.client_order_id, client_order_id);
+    assert_eq!(denied.venue_order_id, Some(venue_order_id));
+    assert_eq!(denied.causation_id, Some(command_id));
+    assert_eq!(denied.reason, "OKX EVENTS execution is disabled");
+    let cache = cache.borrow();
+    let order = cache.order(&client_order_id).unwrap();
+    assert_eq!(order.status(), OrderStatus::Accepted);
+    assert_eq!(order.quantity(), Quantity::from("1"));
+    assert_eq!(order.price(), Some(Price::from("0.42")));
 }
 
 #[rstest]
