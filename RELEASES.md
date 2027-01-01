@@ -59,6 +59,7 @@ Released on TBD (UTC).
 ### Security
 
 - Fixed `RedbBackend` accessing files outside the instance directory and retention selecting them for reclamation
+- Fixed adapter credential construction that could leave unzeroized secret copies in freed memory
 
 ### Fixes
 

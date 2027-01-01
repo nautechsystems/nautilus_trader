@@ -744,7 +744,7 @@ impl BybitRawHttpClient {
         let redact_url = Self::redact_base_url(
             &base_url,
             Some(credential.api_key()),
-            credential.api_secret_str(),
+            Some(credential.api_secret_str()),
         );
         let rate_limiter =
             BybitRateLimiter::for_http(&base_url, Some(credential.api_key()), proxy_url.as_deref());
@@ -853,10 +853,7 @@ impl BybitRawHttpClient {
         }
 
         let api_key = self.credential.as_ref().map(Credential::api_key);
-        let api_secret = self
-            .credential
-            .as_ref()
-            .and_then(Credential::api_secret_str);
+        let api_secret = self.credential.as_ref().map(Credential::api_secret_str);
         diagnostic_origin(&self.base_url, api_key, api_secret)
     }
 
@@ -7416,6 +7413,28 @@ mod tests {
             assert!(!public_debug.contains(hidden), "{hidden} in {public_debug}");
             assert!(!secret_debug.contains(hidden), "{hidden} in {secret_debug}");
         }
+    }
+
+    #[rstest]
+    fn test_debug_redacts_origin_containing_api_secret() {
+        let client = BybitRawHttpClient::with_credentials(
+            "test-key".to_string(),
+            "secret99".to_string(),
+            Some("https://secret99.example.com/v5".to_string()),
+            1,
+            0,
+            1,
+            1,
+            5_000,
+            None,
+        )
+        .unwrap();
+
+        let debug = format!("{client:?}");
+
+        assert!(client.redact_url);
+        assert!(debug.contains("base_url: \"<redacted>\""));
+        assert!(!debug.contains("secret99"));
     }
 
     #[tokio::test]

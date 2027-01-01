@@ -17,7 +17,10 @@
 
 use std::fmt::Debug;
 
-use nautilus_core::{env::get_or_env_var_opt, string::secret::REDACTED};
+use nautilus_core::{
+    env::get_or_env_var_opt,
+    string::secret::{REDACTED, SecretString},
+};
 use zeroize::ZeroizeOnDrop;
 
 use super::consts::TARDIS_API_KEY;
@@ -25,7 +28,7 @@ use super::consts::TARDIS_API_KEY;
 /// API credentials required for Tardis API requests.
 #[derive(Clone, ZeroizeOnDrop)]
 pub struct Credential {
-    api_key: Box<[u8]>,
+    api_key: SecretString,
 }
 
 impl Debug for Credential {
@@ -40,23 +43,15 @@ impl Credential {
     /// Creates a new [`Credential`] instance from the API key.
     #[must_use]
     pub fn new(api_key: impl Into<String>) -> Self {
-        let api_key_bytes = api_key.into().into_bytes();
-
         Self {
-            api_key: api_key_bytes.into_boxed_slice(),
+            api_key: SecretString::from(api_key.into()),
         }
     }
 
     /// Returns the API key associated with this credential.
-    ///
-    /// The API key is always valid UTF-8 because it is created from a `String`.
-    #[allow(
-        clippy::missing_panics_doc,
-        reason = "the API key is created from a UTF-8 String"
-    )]
     #[must_use]
     pub fn api_key(&self) -> &str {
-        std::str::from_utf8(&self.api_key).expect("API key is valid UTF-8")
+        self.api_key.expose_secret()
     }
 
     /// Returns a masked version of the API key for logging purposes.
@@ -81,6 +76,19 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    #[rstest]
+    fn test_credential_retains_secret_allocation() {
+        let mut api_key = String::with_capacity(256);
+        api_key.push_str("test-api-key");
+        let allocation = (api_key.as_ptr(), api_key.capacity());
+
+        let mut credential = Credential::new(api_key);
+        let retained = std::mem::take(&mut credential.api_key).into_inner();
+
+        assert_eq!(retained, "test-api-key");
+        assert_eq!((retained.as_ptr(), retained.capacity()), allocation);
+    }
 
     #[rstest]
     fn test_api_key_masked_short() {

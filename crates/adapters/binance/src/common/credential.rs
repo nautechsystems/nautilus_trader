@@ -150,8 +150,8 @@ fn credential_env_vars(
 /// Uses HMAC SHA256 with hexadecimal encoding, as required by Binance REST API signing.
 #[derive(Clone, ZeroizeOnDrop)]
 pub struct Credential {
-    api_key: Box<str>,
-    api_secret: Box<[u8]>,
+    api_key: SecretString,
+    api_secret: SecretString,
 }
 
 /// Binance Ed25519 credentials for WebSocket API authentication.
@@ -160,7 +160,7 @@ pub struct Credential {
 /// and SBE market data streams.
 #[derive(ZeroizeOnDrop)]
 pub struct Ed25519Credential {
-    api_key: Box<str>,
+    api_key: SecretString,
     signing_key: SigningKey,
 }
 
@@ -178,21 +178,25 @@ impl Credential {
     #[must_use]
     pub fn new(api_key: String, api_secret: String) -> Self {
         Self {
-            api_key: api_key.into_boxed_str(),
-            api_secret: api_secret.into_bytes().into_boxed_slice(),
+            api_key: api_key.into(),
+            api_secret: api_secret.into(),
         }
     }
 
     /// Returns the API key.
     #[must_use]
     pub fn api_key(&self) -> &str {
-        &self.api_key
+        self.api_key.expose_secret()
     }
 
     /// Signs a message with HMAC SHA256 and returns a lowercase hex digest.
     #[must_use]
     pub fn sign(&self, message: &str) -> String {
-        let key = hmac::Key::new(hmac::HMAC_SHA256, &self.api_secret);
+        let key = hmac::Key::new(
+            hmac::HMAC_SHA256,
+            self.api_secret.expose_secret().as_bytes(),
+        );
+
         let tag = hmac::sign(&key, message.as_bytes());
         hex::encode(tag.as_ref())
     }
@@ -228,12 +232,12 @@ impl Ed25519Credential {
     ) -> Result<Self, Ed25519CredentialError> {
         let private_key_base64 = Zeroizing::new(private_key_base64.into_inner());
 
-        // Strip PEM headers/footers if present
-        let key_data = Zeroizing::new(
+        // Strip PEM headers/footers if present, preallocating to avoid partial key copies on growth
+        let mut key_data = Zeroizing::new(String::with_capacity(private_key_base64.len()));
+        key_data.extend(
             private_key_base64
                 .lines()
-                .filter(|line| !line.starts_with("-----"))
-                .collect::<String>(),
+                .filter(|line| !line.starts_with("-----")),
         );
 
         let private_key_bytes = Zeroizing::new(
@@ -261,7 +265,7 @@ impl Ed25519Credential {
         let signing_key = signing_key.map_err(|_| Ed25519CredentialError::NotEd25519)?;
 
         Ok(Self {
-            api_key: api_key.into_inner().into_boxed_str(),
+            api_key,
             signing_key,
         })
     }
@@ -269,7 +273,7 @@ impl Ed25519Credential {
     /// Returns the API key.
     #[must_use]
     pub fn api_key(&self) -> &str {
-        &self.api_key
+        self.api_key.expose_secret()
     }
 
     /// Signs a message with Ed25519 and returns a base64-encoded signature.
@@ -683,6 +687,30 @@ mod tests {
     }
 
     #[rstest]
+    fn test_credential_retains_secret_allocations() {
+        let values = ["test-api-key", "test-api-secret"];
+
+        let secrets = values.map(|value| {
+            let mut secret = String::with_capacity(256);
+            secret.push_str(value);
+            secret
+        });
+
+        let allocations = secrets.each_ref().map(|s| (s.as_ptr(), s.capacity()));
+        let [api_key, api_secret] = secrets;
+
+        let mut credential = Credential::new(api_key, api_secret);
+        let retained = [&mut credential.api_key, &mut credential.api_secret]
+            .map(|secret| std::mem::take(secret).into_inner());
+
+        assert_eq!(retained, values);
+        assert_eq!(
+            retained.each_ref().map(|s| (s.as_ptr(), s.capacity())),
+            allocations
+        );
+    }
+
+    #[rstest]
     fn test_debug_redacts_secret() {
         let cred = Credential::new("test_key".to_string(), BINANCE_TEST_SECRET.to_string());
         let dbg_out = format!("{cred:?}");
@@ -944,6 +972,23 @@ mod tests {
         let cred = SigningCredential::new("test_key".to_string(), BINANCE_TEST_SECRET.to_string());
 
         assert!(matches!(cred, SigningCredential::Hmac(_)));
+    }
+
+    #[rstest]
+    fn test_ed25519_retains_api_key_allocation() {
+        let key_b64 = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            ED25519_PKCS8_TEST_VECTOR,
+        );
+        let mut api_key = String::with_capacity(256);
+        api_key.push_str("test-api-key");
+        let allocation = (api_key.as_ptr(), api_key.capacity());
+
+        let mut credential = Ed25519Credential::new(api_key.into(), key_b64.into()).unwrap();
+        let retained = std::mem::take(&mut credential.api_key).into_inner();
+
+        assert_eq!(retained, "test-api-key");
+        assert_eq!((retained.as_ptr(), retained.capacity()), allocation);
     }
 
     #[rstest]
