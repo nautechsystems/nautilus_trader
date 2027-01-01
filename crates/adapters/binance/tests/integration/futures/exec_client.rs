@@ -56,7 +56,7 @@ use nautilus_binance::{
     futures::{
         execution::{BINANCE_VENUE_ORDER_ID_IS_ALGO_ID_PARAM, BinanceFuturesExecutionClient},
         http::{
-            client::BinanceRawFuturesHttpClient,
+            client::{BinanceFuturesHttpClient, BinanceRawFuturesHttpClient},
             models::{BinanceFuturesCoinExchangeInfo, BinanceFuturesUsdExchangeInfo},
         },
     },
@@ -3994,6 +3994,189 @@ async fn test_submit_partial_exit_position_side_follows_reduce_only(
     assert_eq!(query.get("quantity").map(String::as_str), Some("0.001"));
     assert!(!query.contains_key("reduceOnly"));
     assert!(!query.contains_key("closePosition"));
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_submit_algo_order_preserves_time_in_force_over_http() {
+    let (addr, captured_query) = start_exec_test_server_with_algo_capture().await;
+    let client = BinanceFuturesHttpClient::new(
+        BinanceProductType::UsdM,
+        BinanceEnvironment::Testnet,
+        get_atomic_clock_realtime(),
+        Some("test_api_key".into()),
+        Some("test_api_secret".into()),
+        Some(format!("http://{addr}")),
+        None,
+        Some(5),
+        None,
+        false,
+    )
+    .unwrap();
+    client.request_instruments().await.unwrap();
+
+    client
+        .submit_algo_order(
+            AccountId::from("BINANCE-001"),
+            test_instrument_id(),
+            ClientOrderId::from("ordinary-stop"),
+            OrderSide::Sell,
+            OrderType::StopLimit,
+            Quantity::from("0.001"),
+            TimeInForce::Ioc,
+            Some(Price::from("49000.0")),
+            Some(Price::from("50000.0")),
+            true,
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let query = captured_query.lock().take().unwrap();
+    assert_eq!(query["timeInForce"], "IOC");
+    assert_eq!(query["reduceOnly"], "true");
+    assert!(!query.contains_key("closePosition"));
+}
+
+#[rstest]
+#[case::maker(true, TimeInForce::Gtc, true, "GTX")]
+#[case::ordinary(false, TimeInForce::Gtc, true, "GTC")]
+#[case::local_gtd(true, TimeInForce::Gtd, false, "GTX")]
+#[tokio::test]
+async fn test_submit_conditional_limit_time_in_force(
+    #[case] post_only: bool,
+    #[case] time_in_force: TimeInForce,
+    #[case] use_gtd: bool,
+    #[case] expected: &str,
+    #[values(BinanceProductType::UsdM, BinanceProductType::CoinM)] product: BinanceProductType,
+    #[values(OrderType::StopLimit, OrderType::LimitIfTouched)] order_type: OrderType,
+    #[values(OrderSide::Buy, OrderSide::Sell)] side: OrderSide,
+) {
+    let (instrument, symbol, qty, path) = match product {
+        BinanceProductType::UsdM => (
+            "BTCUSDT-PERP.BINANCE",
+            "BTCUSDT",
+            "0.001",
+            "/fapi/v1/algoOrder",
+        ),
+        BinanceProductType::CoinM => (
+            "BTCUSD_260925.BINANCE",
+            "BTCUSD_260925",
+            "1",
+            "/dapi/v1/algoOrder",
+        ),
+        _ => unreachable!(),
+    };
+
+    let (tx, mut requests) = tokio::sync::mpsc::unbounded_channel();
+
+    let router = create_exec_test_router().route(
+        path,
+        post(
+            move |headers: HeaderMap, Query(query): Query<HashMap<String, String>>| async move {
+                if !has_auth_headers(&headers) {
+                    return unauthorized_response();
+                }
+
+                tx.send(query).unwrap();
+                json_response(&load_fixture("algo_order_response.json"))
+            },
+        ),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    let config = BinanceExecutionClientConfig {
+        account_id: AccountId::from("BINANCE-001"),
+        product_type: product,
+        base_url_http: Some(format!("http://{addr}")),
+        base_url_ws: Some(format!("ws://{addr}/ws")),
+        use_ws_trading: false,
+        api_key: Some("test_api_key".into()),
+        api_secret: Some("test_api_secret".into()),
+        use_gtd,
+        ..Default::default()
+    };
+
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    set_exec_event_sender(tx);
+    let mut client =
+        create_test_execution_client_from_config(&config, cache.clone(), false).unwrap();
+    add_test_account_to_cache(&cache, config.account_id);
+    client.start().unwrap();
+    client.connect().await.unwrap();
+
+    let trigger = if side == OrderSide::Buy {
+        "49000.0"
+    } else {
+        "51000.0"
+    };
+
+    let mut builder = OrderTestBuilder::new(order_type);
+    builder
+        .trader_id(test_trader_id())
+        .strategy_id(test_strategy_id())
+        .instrument_id(InstrumentId::from(instrument))
+        .client_order_id(ClientOrderId::from("conditional-limit"))
+        .side(side)
+        .quantity(Quantity::from(qty))
+        .price(Price::from("50000.0"))
+        .trigger_price(Price::from(trigger))
+        .trigger_type(TriggerType::MarkPrice)
+        .time_in_force(time_in_force)
+        .post_only(post_only);
+
+    if time_in_force == TimeInForce::Gtd {
+        builder.expire_time(valid_gtd_expire_time());
+    }
+
+    let order = builder.build();
+    cache
+        .borrow_mut()
+        .add_order(order.clone(), None, None, false)
+        .unwrap();
+    let command = submit_order_command(&order);
+    let command_id = command.command_id;
+    client.submit_order(command).unwrap();
+
+    let ExecutionEvent::Order(event) = recv_until(&mut rx, is_order_or_report).await else {
+        panic!("Expected an order event");
+    };
+
+    assert_eq!(event.client_order_id(), order.client_order_id());
+    assert_eq!(event.causation_id(), Some(command_id));
+
+    assert!(matches!(event, OrderEventAny::Submitted(_)));
+    let query = tokio::time::timeout(Duration::from_secs(5), requests.recv())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let kind = if order_type == OrderType::StopLimit {
+        "STOP"
+    } else {
+        "TAKE_PROFIT"
+    };
+
+    assert_eq!(query["symbol"], symbol);
+    assert_eq!(query["side"], side.to_string());
+    assert_eq!(query["type"], kind);
+    assert_eq!(query["algoType"], "CONDITIONAL");
+    assert_eq!(query["timeInForce"], expected);
+    assert_eq!(query["quantity"], qty);
+    assert_eq!(query["price"], "50000.0");
+    assert_eq!(query["triggerPrice"], trigger);
+    assert_eq!(query["workingType"], "MARK_PRICE");
+    assert!(!query.contains_key("goodTillDate"));
 }
 
 #[rstest]

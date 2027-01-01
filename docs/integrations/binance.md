@@ -231,10 +231,14 @@ skips the minimum-notional check when the original order is reduce-only. If the 
 
 Only *limit* order types support `post_only`.
 
-| Order Type   | Spot | USDT Futures | Coin Futures | Notes                                               |
-| ------------ | ---- | ------------ | ------------ | --------------------------------------------------- |
-| `LIMIT`      | ✓    | ✓            | ✓            | Uses `LIMIT_MAKER` for Spot, `GTX` TIF for Futures. |
-| `STOP_LIMIT` | -    | ✓            | ✓            | Futures only.                                       |
+| Order Type         | Spot | USDT Futures | Coin Futures | Notes                                                                               |
+| ------------------ | ---- | ------------ | ------------ | ----------------------------------------------------------------------------------- |
+| `LIMIT`            | ✓    | ✓            | ✓            | `LIMIT_MAKER` on Spot, `GTX` on Futures, or [`RPI`](#rpi) on eligible USD-M orders. |
+| `STOP_LIMIT`       | -    | ✓            | ✓            | Futures send `STOP` with `GTX`.                                                     |
+| `LIMIT_IF_TOUCHED` | -    | ✓            | ✓            | Futures send `TAKE_PROFIT` with `GTX`.                                              |
+
+Submit each post-only Futures conditional limit separately with `GTC` or [locally managed `GTD`](#gtd-policy).
+The adapter denies `IOC`, `FOK`, and native `GTD` for these orders before submission.
 
 ### Time in force
 
@@ -269,7 +273,8 @@ order without an expiry.
 
 `use_gtd=True` is the default. It uses native USD-M GTD and rejects native GTD on Spot and COIN-M.
 Set `use_gtd=False` only when the submitting strategy has `manage_gtd_expiry=True`. The adapter
-then warns and sends `GTC`, while Nautilus cancels the order at its local expiry.
+warns when it maps `GTD` to `GTC`. For post-only Futures conditional limits, it still sends `GTX`.
+Nautilus cancels the order at its local expiry.
 
 ### Advanced order features
 
@@ -304,6 +309,8 @@ quantity for the selected leg as a standalone order.
 | Batch Submit | ✓    | ✓            | ✓            | Spot OCO or Futures `batchOrders`.      |
 | Batch Modify | -    | -            | -            | Not implemented.                        |
 | Batch Cancel | -*   | ✓            | ✓            | *Spot falls back to individual cancels. |
+
+If a Futures order list contains a conditional order, the adapter denies the entire list before submission.
 
 For individual and batch Futures cancels, the adapter checks the target venue order ID against the cache.
 If an individual cancel targets a triggered conditional order's child, the adapter checks both the

@@ -1246,6 +1246,11 @@ impl BinanceFuturesOrderType {
         false // Binance Futures doesn't have a dedicated post-only type
     }
 
+    pub(crate) fn is_post_only_algo(self, time_in_force: Option<BinanceTimeInForce>) -> bool {
+        matches!(self, Self::Stop | Self::TakeProfit)
+            && time_in_force == Some(BinanceTimeInForce::Gtx)
+    }
+
     /// Converts to Nautilus order type.
     ///
     /// # Errors
@@ -1612,6 +1617,7 @@ impl BinanceFuturesAlgoOrder {
         }
 
         report.avg_px = avg_px;
+        report.post_only = self.order_type.is_post_only_algo(self.time_in_force);
 
         if let Some(trigger_price) = trigger_price {
             report = report
@@ -1698,6 +1704,12 @@ impl BinanceFuturesAlgoOrder {
         report.avg_px = actual_report.avg_px.or(report.avg_px);
         report.expire_time = report.expire_time.or(actual_report.expire_time);
         report.ts_last = actual_report.ts_last;
+
+        if self.time_in_force.is_none() && actual.order_type == BinanceFuturesOrderType::Limit {
+            report.post_only = self
+                .order_type
+                .is_post_only_algo(Some(actual.time_in_force));
+        }
 
         Ok(report)
     }
@@ -2726,6 +2738,44 @@ mod tests {
     }
 
     #[rstest]
+    #[case::child_only(None, BinanceTimeInForce::Gtx, true)]
+    #[case::plain_child(None, BinanceTimeInForce::Gtc, false)]
+    #[case::explicit_parent(Some(BinanceTimeInForce::Gtc), BinanceTimeInForce::Gtx, false)]
+    #[case::maker_parent(Some(BinanceTimeInForce::Gtx), BinanceTimeInForce::Gtc, true)]
+    fn test_algo_order_with_actual_preserves_post_only(
+        #[case] parent_tif: Option<BinanceTimeInForce>,
+        #[case] child_tif: BinanceTimeInForce,
+        #[case] post_only: bool,
+        #[values(BinanceFuturesOrderType::Stop, BinanceFuturesOrderType::TakeProfit)]
+        order_type: BinanceFuturesOrderType,
+    ) {
+        let mut actual = order_with_price("45000.00");
+        actual.order_type = BinanceFuturesOrderType::Limit;
+        actual.side = BinanceSide::Sell;
+        actual.time_in_force = child_tif;
+        let mut algo = algo_order_with_price(Some("45000.00"));
+        algo.order_type = order_type;
+        algo.algo_status = Some(BinanceAlgoStatus::Finished);
+        algo.actual_order_id = Some(actual.order_id.to_string());
+        algo.time_in_force = parent_tif;
+
+        let report = algo
+            .to_order_status_report_with_actual(
+                &actual,
+                AccountId::from("BINANCE-FUTURES-001"),
+                InstrumentId::from("BTCUSDT-PERP.BINANCE"),
+                2,
+                3,
+                false,
+                UnixNanos::from(1_000_000_000_u64),
+            )
+            .unwrap();
+
+        assert_eq!(report.time_in_force, TimeInForce::Gtc);
+        assert_eq!(report.post_only, post_only);
+    }
+
+    #[rstest]
     fn test_close_all_algo_report_with_actual_uses_matching_engine_quantity() {
         let mut algo = algo_order_with_price(None);
         algo.order_type = BinanceFuturesOrderType::StopMarket;
@@ -3047,6 +3097,30 @@ mod tests {
         assert_eq!(report.quantity, Quantity::from("0.000"));
         assert_eq!(report.filled_qty, Quantity::from("0.000"));
         assert_eq!(report.expire_time, None);
+    }
+
+    #[rstest]
+    #[case(BinanceTimeInForce::Gtx, true)]
+    #[case(BinanceTimeInForce::Gtc, false)]
+    fn test_algo_order_to_report_preserves_post_only(
+        #[case] time_in_force: BinanceTimeInForce,
+        #[case] post_only: bool,
+        #[values(BinanceFuturesOrderType::Stop, BinanceFuturesOrderType::TakeProfit)]
+        order_type: BinanceFuturesOrderType,
+    ) {
+        let mut order = algo_order_with_price(Some("50000.00"));
+        order.order_type = order_type;
+        order.time_in_force = Some(time_in_force);
+        let account_id = AccountId::from("BINANCE-FUTURES-001");
+        let instrument_id = InstrumentId::from("BTCUSDT-PERP.BINANCE");
+        let ts_init = UnixNanos::from(1_000_000_000_u64);
+
+        let report = order
+            .to_order_status_report(account_id, instrument_id, 2, 3, ts_init)
+            .unwrap();
+
+        assert_eq!(report.time_in_force, TimeInForce::Gtc);
+        assert_eq!(report.post_only, post_only);
     }
 
     #[rstest]
