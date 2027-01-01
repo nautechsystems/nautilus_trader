@@ -482,6 +482,7 @@ Price and quantity checks can also emit these code-led reasons on `OrderModifyDe
 - `PRICE_PRECISION_EXCEEDS_MAXIMUM`
 - `PRICE_NOT_POSITIVE`
 - `QUANTITY_PRECISION_EXCEEDS_MAXIMUM`
+- `QUANTITY_NOT_MULTIPLE_OF_INCREMENT`
 - `QUANTITY_EXCEEDS_MAXIMUM`
 - `QUANTITY_BELOW_MINIMUM`
 
@@ -499,6 +500,7 @@ cross or immediately match. Other venue rejections leave it `false`.
 | `PRICE_PRECISION_EXCEEDS_MAXIMUM`                | The price precision exceeds the instrument maximum.                                   |
 | `PRICE_NOT_POSITIVE`                             | The price is not positive.                                                            |
 | `QUANTITY_PRECISION_EXCEEDS_MAXIMUM`             | The quantity precision exceeds the instrument maximum.                                |
+| `QUANTITY_NOT_MULTIPLE_OF_INCREMENT`             | The quantity is not a multiple of the instrument size increment.                      |
 | `QUANTITY_CONVERSION_FAILED`                     | The order quantity could not be converted for risk checks.                            |
 | `QUANTITY_EXCEEDS_MAXIMUM`                       | The effective order quantity exceeds the instrument maximum.                          |
 | `QUANTITY_BELOW_MINIMUM`                         | The effective order quantity is below the instrument minimum.                         |

@@ -15054,6 +15054,59 @@ fn test_submit_order_for_broker_mic_instrument_checks_broker_account(
 }
 
 #[rstest]
+#[case::fraction_of_a_share(
+    "1.0000",
+    "0.5000",
+    Some("QUANTITY_NOT_MULTIPLE_OF_INCREMENT: quantity=0.5000, size_increment=1.0000")
+)]
+#[case::whole_shares("1.0000", "2.0000", None)]
+#[case::fractional_increment("0.0001", "0.5000", None)]
+fn test_submit_equity_order_checks_size_increment(
+    #[case] size_increment: &str,
+    #[case] quantity: &str,
+    #[case] denial: Option<&str>,
+    mut equity_aapl: Equity,
+    process_order_event_handler: TypedIntoMessageSavingHandler<OrderEventAny>,
+    execute_order_event_handler: TypedIntoMessageSavingHandler<TradingCommand>,
+) {
+    equity_aapl.size_precision = 4;
+    equity_aapl.size_increment = Quantity::from(size_increment);
+    let instrument = InstrumentAny::Equity(equity_aapl);
+    let mut cache = Cache::default();
+    cache.add_instrument(instrument.clone()).unwrap();
+    cache
+        .add_account(cash_account_usd("IB-DU123456", "500 USD"))
+        .unwrap();
+    let order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(instrument.id())
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from(quantity))
+        .price(Price::from("100.00"))
+        .build();
+    cache.add_order(order.clone(), None, None, false).unwrap();
+    let mut risk_engine =
+        risk_engine_with_clients(cache, &[("IB-TEST", "IB-DU123456", "IB")], None, None);
+    let command = SubmitOrder::from_order(
+        &order,
+        order.trader_id(),
+        Some(ClientId::from("IB-TEST")),
+        None,
+        UUID4::new(),
+        UnixNanos::default(),
+    );
+
+    risk_engine.execute(TradingCommand::SubmitOrder(command.clone()));
+
+    assert_submit_result(
+        &process_order_event_handler,
+        &execute_order_event_handler,
+        &order,
+        TradingCommand::SubmitOrder(command),
+        denial,
+    );
+}
+
+#[rstest]
 #[case::explicit_alpha(Some("ALPHA"), None, None)]
 #[case::explicit_bravo(
     Some("BRAVO"),

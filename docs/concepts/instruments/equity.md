@@ -15,6 +15,8 @@ Examples include `AAPL.XNAS`, `MSFT.XNAS`, and venue-specific ETF symbols.
 | `currency`        | `Currency`         | `Currency`         | Required         | Quote and settlement currency.           |
 | `price_precision` | `u8`               | `int`              | Required         | Decimal places allowed for prices.       |
 | `price_increment` | `Price`            | `Price`            | Required         | Smallest valid price step.               |
+| `size_precision`  | `u8`               | `int`              | `0`              | Decimal places allowed for sizes.        |
+| `size_increment`  | `Quantity`         | `Quantity`         | One share        | Smallest valid order size step.          |
 | `lot_size`        | `Option<Quantity>` | `Quantity \| None` | `None`           | Board lot or whole-share lot size.       |
 | `ts_event`        | `UnixNanos`        | `int`              | Required         | Event timestamp in nanoseconds.          |
 | `ts_init`         | `UnixNanos`        | `int`              | Required         | Initialization timestamp in nanoseconds. |
@@ -33,14 +35,18 @@ Examples include `AAPL.XNAS`, `MSFT.XNAS`, and venue-specific ETF symbols.
 ## Behavior
 
 - `Equity` has asset class `Equity` and instrument class `Spot`.
-- Quantity precision is always zero, so orders use whole-share quantities.
-- The multiplier and size increment are one.
+- Size precision is zero and the size increment is one share by default, so orders use
+  whole-share quantities.
+- A size precision above zero lets market data, fills, and positions carry fractions of a share. The
+  increment stays one share unless set, and its precision must equal the size precision.
+- The multiplier is one.
 - It has no base currency, expiry, strike, option kind, or inverse costing flag.
 - Use price limits only when the venue publishes them.
 
 :::warning
-`Equity` fixes size precision at zero. The `RiskEngine` denies any order whose quantity
-precision exceeds the instrument size precision, so fractional-share quantities are rejected.
+The `RiskEngine` denies an order whose quantity has more decimal places than the size precision, or
+is not a multiple of the size increment. With a one share increment, an order therefore cannot close
+the fraction of a position. `make_qty` rounds to the size precision, not to the increment.
 :::
 
 ## Example

@@ -371,6 +371,27 @@ def test_equity_to_dict_and_from_dict_roundtrip() -> None:
     assert restored.price_precision == equity.price_precision
 
 
+def test_equity_fractional_size_roundtrip() -> None:
+    """
+    Test equity size precision and increment survive to dict and from dict.
+    """
+    equity = Equity(
+        instrument_id=InstrumentId(Symbol("AAPL"), Venue("NASDAQ")),
+        raw_symbol=Symbol("AAPL"),
+        currency=Currency.from_str("USD"),
+        price_precision=2,
+        price_increment=Price.from_str("0.01"),
+        ts_event=0,
+        ts_init=0,
+        size_precision=4,
+    )
+
+    restored = Equity.from_dict(equity.to_dict())
+
+    assert restored.size_precision == 4
+    assert restored.size_increment == Quantity.from_str("1.0000")
+
+
 def test_futures_contract_construction() -> None:
     """
     Test futures contract construction.

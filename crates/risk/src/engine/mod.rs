@@ -1879,6 +1879,16 @@ impl RiskEngine {
             return None;
         }
 
+        // The size precision of an `Equity` can be finer than the sizes its orders trade in
+        if matches!(instrument, InstrumentAny::Equity(_))
+            && instrument.try_normalize_qty(quantity_val).is_err()
+        {
+            return Some(OrderDeniedReason::QuantityNotMultipleOfIncrement {
+                quantity: quantity_val,
+                size_increment: instrument.size_increment(),
+            });
+        }
+
         // Check maximum quantity
         if let Some(max_quantity) = instrument.max_quantity()
             && quantity_val > max_quantity

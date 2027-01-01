@@ -2063,6 +2063,8 @@ class Equity:
         margin_maint: decimal.Decimal | None = None,
         tick_scheme: str | None = None,
         info: dict | None = None,
+        size_precision: int | None = None,
+        size_increment: Quantity | None = None,
     ) -> Equity: ...
     def __hash__(self) -> int: ...
     @staticmethod
