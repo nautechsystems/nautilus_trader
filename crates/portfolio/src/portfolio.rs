@@ -40,7 +40,7 @@ use nautilus_core::{DurationNanos, UUID4, UnixNanos, WeakCell, correctness::Corr
 use nautilus_model::{
     accounts::{Account, AccountAny},
     data::{Bar, MarkPriceUpdate, QuoteTick},
-    enums::{OptionPremiumStyle, OrderType, PositionSide, PriceType},
+    enums::{InstrumentClass, OptionPremiumStyle, OrderType, PositionSide, PriceType},
     events::{AccountState, OrderEventAny, PortfolioSnapshot, position::PositionEvent},
     identifiers::{AccountId, ClientOrderId, InstrumentId, PositionId, Venue},
     instruments::{Instrument, InstrumentAny},
@@ -1003,7 +1003,7 @@ impl Portfolio {
         // unrealized PnL and mark-value sums; `all_venues` extends to closed
         // positions so realized PnL on a venue with no open exposure (a
         // multi-venue account where one venue is now flat) still rolls up.
-        let (open_venues, mut valuation_instrument_ids, open_price_keys) = {
+        let (open_venues, mut valuation_instrument_ids, mut valuation_price_keys) = {
             let cache = self.cache.borrow();
             let positions = cache.positions_open(None, None, None, Some(account_id), None);
             let venues: AHashSet<Venue> = positions
@@ -1079,19 +1079,28 @@ impl Portfolio {
             track_missing_prices,
         )?;
 
-        let base_currency_equity = if self.config.convert_to_account_base_currency {
-            account
-                .base_currency()
-                .and_then(|currency| equity.get(&currency).copied())
+        let base_currency_equity = if !self.config.convert_to_account_base_currency {
+            None
+        } else if let Some(currency) = account.base_currency() {
+            equity.get(&currency).copied()
+        } else if equity.len() > 1 {
+            self.convert_equity_to_funding_currency(
+                &account,
+                &equity,
+                &mut valuation_price_keys,
+                &mut snapshot_unpriced,
+            )
         } else {
             None
         };
+        valuation_instrument_ids.extend(valuation_price_keys.iter().map(|(id, _)| *id));
+
         let (mut stale_instruments, mut stale_currencies, mut unpriced_instruments) = {
             let inner = self.inner.borrow();
             let stale_instruments = inner
                 .stale_prices
                 .iter()
-                .filter(|key| open_price_keys.contains(key))
+                .filter(|key| valuation_price_keys.contains(key))
                 .map(|(instrument_id, _)| *instrument_id)
                 .collect::<AHashSet<_>>()
                 .into_iter()
@@ -1149,6 +1158,110 @@ impl Portfolio {
             ts_now,
             ts_now,
         ))
+    }
+
+    /// Converts the equity of a cash or wallet account to the one currency it was funded with.
+    ///
+    /// A spot purchase splits account equity across two currencies, so no single entry of
+    /// `equity` is the account value. Each other currency is valued like a position in that
+    /// asset, using its spot pair into the funding currency and the usual price fallbacks.
+    ///
+    /// Returns `None` if the account was funded in several currencies, or if a held currency has
+    /// no spot pair or price. An unpriced pair is added to `unpriced`.
+    fn convert_equity_to_funding_currency(
+        &self,
+        account: &AccountAny,
+        equity: &IndexMap<Currency, Money>,
+        price_keys: &mut AHashSet<(InstrumentId, PositionSide)>,
+        unpriced: &mut AHashSet<InstrumentId>,
+    ) -> Option<Money> {
+        // Reported margin equity counts a spot holding in both its balance and unrealized PnL
+        if !matches!(account, AccountAny::Cash(_) | AccountAny::Wallet(_)) {
+            return None;
+        }
+
+        let starting_balances = account.starting_balances();
+        let mut funding = starting_balances.values().filter(|money| !money.is_zero());
+        let target = funding.next()?.currency;
+        if funding.next().is_some() {
+            return None;
+        }
+
+        // Resolve every pair first so the flagged instruments do not depend on balance order
+        let spot_pairs = self.spot_pairs(account.id().get_issuer(), target, equity);
+        let holdings = equity
+            .values()
+            .filter(|money| !money.is_zero() && money.currency != target)
+            .map(|money| Some((money, spot_pairs.get(&money.currency)?)))
+            .collect::<Option<Vec<_>>>()?;
+        let mut total = equity.get(&target)?.as_decimal();
+        let mut is_priced = true;
+
+        for (money, instrument_ids) in holdings {
+            let side = if money.is_positive() {
+                PositionSide::Long
+            } else {
+                PositionSide::Short
+            };
+
+            // Only the selected pair contributes to the snapshot's price metadata.
+            if let Some((instrument_id, price)) = instrument_ids
+                .iter()
+                .find_map(|id| self.price_for_side(id, side).map(|price| (*id, price)))
+            {
+                price_keys.insert((instrument_id, side));
+                let value = money.as_decimal().checked_mul(price.as_decimal())?;
+                total = total.checked_add(value)?;
+            } else {
+                let instrument_id = *instrument_ids.first()?;
+                price_keys.insert((instrument_id, side));
+                unpriced.insert(instrument_id);
+                is_priced = false;
+            }
+        }
+
+        if !is_priced {
+            return None;
+        }
+
+        Money::from_decimal_native(total, target).ok()
+    }
+
+    /// Returns spot instruments into `quote` for each currency in `equity`, sorted by
+    /// preference for the `account_venue`, then by instrument ID.
+    fn spot_pairs(
+        &self,
+        account_venue: Venue,
+        quote: Currency,
+        equity: &IndexMap<Currency, Money>,
+    ) -> AHashMap<Currency, Vec<InstrumentId>> {
+        let cache = self.cache.borrow();
+        let preference = |id: &InstrumentId| (id.venue != account_venue, *id);
+        let mut spot_pairs: AHashMap<Currency, Vec<InstrumentId>> = AHashMap::new();
+
+        for instrument_id in cache.instrument_ids(None) {
+            let Some(instrument) = cache.instrument(instrument_id) else {
+                continue;
+            };
+
+            if instrument.instrument_class() != InstrumentClass::Spot
+                || instrument.quote_currency() != quote
+            {
+                continue;
+            }
+
+            if let Some(base) = instrument.base_currency()
+                && equity.contains_key(&base)
+            {
+                spot_pairs.entry(base).or_default().push(*instrument_id);
+            }
+        }
+
+        for instrument_ids in spot_pairs.values_mut() {
+            instrument_ids.sort_unstable_by_key(preference);
+        }
+
+        spot_pairs
     }
 
     fn calculate_snapshot_equity(
@@ -3309,7 +3422,8 @@ impl Portfolio {
                 .instrument(instrument_id)
                 .is_some_and(Instrument::allows_negative_price)
         };
-        let is_valid = |price: &Price| price.as_decimal() > Decimal::ZERO || allows_non_positive();
+        let is_valid =
+            |price: &Price| !price.is_sentinel() && (price.is_positive() || allows_non_positive());
         let mark_price = if self.config.use_mark_prices {
             cache.mark_price(instrument_id).map(|mark| mark.value)
         } else {

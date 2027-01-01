@@ -57,8 +57,8 @@ use nautilus_model::{
         stubs::{
             audusd_sim, betting, binary_option, btcusd_bybit, commodity_gold,
             crypto_futures_spread_btc_deribit, crypto_option_btc_deribit, currency_pair_btcusdt,
-            default_fx_ccy, equity_aapl, ethusd_bybit, futures_contract_es, futures_spread_es,
-            option_contract_appl, option_spread,
+            currency_pair_ethusdt, default_fx_ccy, equity_aapl, ethusd_bybit, futures_contract_es,
+            futures_spread_es, option_contract_appl, option_spread,
         },
     },
     orders::{
@@ -68,7 +68,7 @@ use nautilus_model::{
     position::Position,
     stubs::TestDefault,
     types::{
-        AccountBalance, Currency, MarginBalance, Money, Price, Quantity,
+        AccountBalance, Currency, MarginBalance, Money, PRICE_UNDEF, Price, Quantity,
         money::{MONEY_MAX, MONEY_RAW_MAX, MoneyRaw},
     },
 };
@@ -11694,6 +11694,319 @@ fn test_build_snapshot_keeps_unpriced_flag_for_credited_cash_asset(
     assert!(snapshot.total_equity.contains(&Money::from("900.00 USD")));
 }
 
+fn update_multi_currency_account(
+    portfolio: &mut Portfolio,
+    account_id: &str,
+    account_type: AccountType,
+    balances: &[&str],
+) {
+    let balances = balances
+        .iter()
+        .map(|total| {
+            let total = Money::from(*total);
+            AccountBalance::new(total, Money::zero(total.currency), total)
+        })
+        .collect();
+    portfolio.update_account(&AccountState::new(
+        AccountId::new(account_id),
+        account_type,
+        balances,
+        vec![],
+        true,
+        UUID4::new(),
+        0.into(),
+        0.into(),
+        None,
+    ));
+}
+
+// Quotes are BTCUSDT 40,000 / 40,010 and ETHUSDT 2,000 / 2,001
+#[rstest]
+#[case::bought_with_quote_currency(&["1000 USDT"], &["600 USDT", "0.01 BTC"], Some("1000 USDT"))]
+#[case::nothing_left_in_quote_currency(&["1000 USDT"], &["0 USDT", "0.025 BTC"], Some("1000 USDT"))]
+#[case::sold_back(&["1000 USDT"], &["1100 USDT", "0 BTC"], Some("1100 USDT"))]
+#[case::two_assets(&["1000 USDT"], &["200 USDT", "0.01 BTC", "0.2 ETH"], Some("1000 USDT"))]
+#[case::funded_in_both(&["0.01 BTC", "600 USDT"], &["0.02 BTC", "210 USDT"], None)]
+#[case::restarted_with_holdings(&["600 USDT", "0.01 BTC"], &["600 USDT", "0.01 BTC"], None)]
+#[case::empty_funding_ignored(&["1000 USDT", "0 USD"], &["600 USDT", "0 USD", "0.01 BTC"], Some("1000 USDT"))]
+#[case::single_currency(&["1000 USDT"], &["1100 USDT"], None)]
+#[case::no_pair_for_asset(&["1000 USDT"], &["900 USDT", "100 USD"], None)]
+#[case::funded_in_asset(&["1 BTC"], &["0.5 BTC", "20000 USDT"], None)]
+fn test_build_snapshot_converts_equity_to_funding_currency(
+    #[case] funding: &[&str],
+    #[case] current: &[&str],
+    #[case] expected: Option<&str>,
+    #[values(AccountType::Cash, AccountType::Wallet)] account_type: AccountType,
+    mut portfolio: Portfolio,
+    currency_pair_btcusdt: CurrencyPair,
+    currency_pair_ethusdt: CurrencyPair,
+) {
+    for (pair, bid, ask) in [
+        (currency_pair_btcusdt, 40_000.0, 40_010.0),
+        (currency_pair_ethusdt, 2_000.0, 2_001.0),
+    ] {
+        let instrument = InstrumentAny::CurrencyPair(pair);
+        let quote = get_quote_tick(&instrument, bid, ask, 1.0, 1.0);
+        let cache = portfolio.cache();
+        cache.borrow_mut().add_instrument(instrument).unwrap();
+        cache.borrow_mut().add_quote(quote).unwrap();
+    }
+
+    for balances in [funding, current] {
+        update_multi_currency_account(&mut portfolio, "BINANCE-001", account_type, balances);
+    }
+
+    let snapshot = portfolio
+        .build_snapshot(&AccountId::new("BINANCE-001"))
+        .unwrap();
+
+    assert_eq!(snapshot.base_currency_equity, expected.map(Money::from));
+    assert_eq!(snapshot.total_equity.len(), current.len());
+    assert!(!snapshot.is_stale);
+}
+
+#[rstest]
+fn test_build_snapshot_funding_conversion_preserves_native_precision(
+    #[values("1", "10")] multiplier: &str,
+    #[values(AccountType::Cash, AccountType::Wallet)] account_type: AccountType,
+    mut portfolio: Portfolio,
+    mut audusd_sim: CurrencyPair,
+) {
+    audusd_sim.multiplier = Quantity::from(multiplier);
+    let mark = MarkPriceUpdate::new(audusd_sim.id(), Price::from("0.65004"), 1.into(), 1.into());
+    portfolio
+        .cache()
+        .borrow_mut()
+        .add_instrument(InstrumentAny::CurrencyPair(audusd_sim))
+        .unwrap();
+    portfolio.cache().borrow_mut().add_mark_price(mark).unwrap();
+    for balances in [&["1000 USD"][..], &["935 USD", "100 AUD"]] {
+        update_multi_currency_account(&mut portfolio, "SIM-001", account_type, balances);
+    }
+
+    let snapshot = portfolio
+        .build_snapshot(&AccountId::new("SIM-001"))
+        .unwrap();
+
+    assert_eq!(
+        snapshot.base_currency_equity,
+        Some(Money::from_str_exact("1000.004 USD").unwrap()),
+    );
+}
+
+#[rstest]
+#[case::no_mark(None)]
+#[case::undefined_mark(Some(Price::from_raw(PRICE_UNDEF, 0)))]
+fn test_build_snapshot_values_borrowed_currency_at_ask(
+    #[case] mark: Option<Price>,
+    mut portfolio: Portfolio,
+    instrument_btcusdt: InstrumentAny,
+) {
+    let account_id = AccountId::new("BINANCE-001");
+    update_multi_currency_account(
+        &mut portfolio,
+        account_id.as_str(),
+        AccountType::Cash,
+        &["1000 USDT", "0 BTC"],
+    );
+    {
+        let cache = portfolio.cache();
+        let mut cache = cache.borrow_mut();
+        let quote = get_quote_tick(&instrument_btcusdt, 40_000.0, 40_010.0, 1.0, 1.0);
+        cache.add_quote(quote).unwrap();
+
+        if let Some(price) = mark {
+            let update = MarkPriceUpdate::new(instrument_btcusdt.id(), price, 1.into(), 1.into());
+            cache.add_mark_price(update).unwrap();
+        }
+
+        let mut account = cache.account_mut(&account_id).unwrap();
+        let AccountAny::Cash(cash) = &mut *account else {
+            panic!("Expected CashAccount")
+        };
+        cash.allow_borrowing = true;
+    }
+    update_multi_currency_account(
+        &mut portfolio,
+        account_id.as_str(),
+        AccountType::Cash,
+        &["1400 USDT", "-0.01 BTC"],
+    );
+
+    let snapshot = portfolio.build_snapshot(&account_id).unwrap();
+
+    assert_eq!(
+        snapshot.base_currency_equity,
+        Some(Money::from("999.90 USDT"))
+    );
+    assert!(!snapshot.is_stale);
+    assert!(snapshot.unpriced_instruments.is_empty());
+}
+
+#[rstest]
+fn test_build_snapshot_flags_unpriced_and_stale_funding_conversion(
+    mut portfolio: Portfolio,
+    instrument_btcusdt: InstrumentAny,
+) {
+    let account_id = AccountId::new("BINANCE-001");
+    let instrument_id = instrument_btcusdt.id();
+    let set_mark = |portfolio: &Portfolio, price: &str, ts: u64| {
+        let mark = MarkPriceUpdate::new(instrument_id, Price::from(price), ts.into(), ts.into());
+        portfolio.cache().borrow_mut().add_mark_price(mark).unwrap();
+    };
+
+    for balances in [&["1000 USDT"][..], &["600 USDT", "0.01 BTC"]] {
+        update_multi_currency_account(&mut portfolio, "BINANCE-001", AccountType::Cash, balances);
+    }
+
+    let unpriced = portfolio.build_snapshot(&account_id).unwrap();
+    set_mark(&portfolio, "40000.00", 1);
+    let current = portfolio.build_snapshot(&account_id).unwrap();
+    set_mark(&portfolio, "0.00", 2);
+    let carried = portfolio.build_snapshot(&account_id).unwrap();
+
+    assert_eq!(unpriced.base_currency_equity, None);
+    assert_eq!(unpriced.unpriced_instruments, vec![instrument_id]);
+    assert!(unpriced.is_stale);
+    assert_eq!(current.base_currency_equity, Some(Money::from("1000 USDT")));
+    assert!(!current.is_stale);
+    assert_eq!(carried.base_currency_equity, Some(Money::from("1000 USDT")));
+    assert_eq!(carried.stale_instruments, vec![instrument_id]);
+    assert!(carried.unpriced_instruments.is_empty());
+}
+
+#[rstest]
+#[case("BINANCE-001", "1000 USDT")]
+#[case("KRAKEN-001", "1100 USDT")]
+fn test_build_snapshot_prefers_account_venue_for_funding_conversion(
+    #[case] account_id: &str,
+    #[case] expected: &str,
+    mut portfolio: Portfolio,
+    currency_pair_btcusdt: CurrencyPair,
+) {
+    let mut other_venue = currency_pair_btcusdt.clone();
+    other_venue.id = InstrumentId::from("BTCUSDT.KRAKEN");
+    let other_venue = InstrumentAny::CurrencyPair(other_venue);
+    let instrument = InstrumentAny::CurrencyPair(currency_pair_btcusdt);
+    {
+        let cache = portfolio.cache();
+        let mut cache = cache.borrow_mut();
+        cache.add_instrument(other_venue.clone()).unwrap();
+        cache
+            .add_quote(get_quote_tick(&instrument, 40_000.0, 40_010.0, 1.0, 1.0))
+            .unwrap();
+        cache
+            .add_quote(get_quote_tick(&other_venue, 50_000.0, 50_010.0, 1.0, 1.0))
+            .unwrap();
+    }
+
+    for balances in [&["1000 USDT"][..], &["600 USDT", "0.01 BTC"]] {
+        update_multi_currency_account(&mut portfolio, account_id, AccountType::Cash, balances);
+    }
+
+    let snapshot = portfolio
+        .build_snapshot(&AccountId::new(account_id))
+        .unwrap();
+
+    assert_eq!(snapshot.base_currency_equity, Some(Money::from(expected)));
+}
+
+#[rstest]
+#[case::fallback_other_venue("BTCUSDT.KRAKEN", false, true, Some("1100 USDT"))]
+#[case::fallback_same_venue("BTCUSDT-POOL2.BINANCE", false, true, Some("1100 USDT"))]
+#[case::both_priced_other_venue("BTCUSDT.KRAKEN", true, true, Some("1000 USDT"))]
+#[case::both_priced_same_venue("BTCUSDT-POOL2.BINANCE", true, true, Some("1000 USDT"))]
+#[case::preferred_only("BTCUSDT.KRAKEN", true, false, Some("1000 USDT"))]
+#[case::neither_priced("BTCUSDT-POOL2.BINANCE", false, false, None)]
+fn test_build_snapshot_tries_priced_funding_pairs_in_preference_order(
+    #[case] fallback_id: &str,
+    #[case] preferred_priced: bool,
+    #[case] fallback_priced: bool,
+    #[case] expected: Option<&str>,
+    #[values(AccountType::Cash, AccountType::Wallet)] account_type: AccountType,
+    mut portfolio: Portfolio,
+    currency_pair_btcusdt: CurrencyPair,
+) {
+    let mut fallback = currency_pair_btcusdt.clone();
+    fallback.id = InstrumentId::from(fallback_id);
+    let preferred = InstrumentAny::CurrencyPair(currency_pair_btcusdt);
+    let fallback = InstrumentAny::CurrencyPair(fallback);
+    {
+        let cache = portfolio.cache();
+        let mut cache = cache.borrow_mut();
+        for (instrument, priced, bid) in [
+            (&fallback, fallback_priced, 50_000.0),
+            (&preferred, preferred_priced, 40_000.0),
+        ] {
+            cache.add_instrument(instrument.clone()).unwrap();
+            if priced {
+                cache
+                    .add_quote(get_quote_tick(instrument, bid, bid + 10.0, 1.0, 1.0))
+                    .unwrap();
+            }
+        }
+    }
+
+    for balances in [&["1000 USDT"][..], &["600 USDT", "0.01 BTC"]] {
+        update_multi_currency_account(&mut portfolio, "BINANCE-001", account_type, balances);
+    }
+
+    let snapshot = portfolio
+        .build_snapshot(&AccountId::new("BINANCE-001"))
+        .unwrap();
+
+    assert_eq!(snapshot.base_currency_equity, expected.map(Money::from));
+    assert!(snapshot.stale_instruments.is_empty());
+    assert_eq!(snapshot.is_stale, expected.is_none());
+    if expected.is_some() {
+        assert!(snapshot.unpriced_instruments.is_empty());
+    } else {
+        assert_eq!(snapshot.unpriced_instruments, vec![preferred.id()]);
+    }
+}
+
+#[rstest]
+#[case(&["1000 USDT", "0.01 BTC", "5 USD"])]
+#[case(&["1000 USDT", "5 USD", "0.01 BTC"])]
+fn test_build_snapshot_funding_conversion_flags_ignore_balance_order(
+    #[case] balances: &[&str],
+    mut portfolio: Portfolio,
+) {
+    // BTCUSDT has no price, and there is no pair for USD
+    for balances in [&["1000 USDT"][..], balances] {
+        update_multi_currency_account(&mut portfolio, "BINANCE-001", AccountType::Cash, balances);
+    }
+
+    let snapshot = portfolio
+        .build_snapshot(&AccountId::new("BINANCE-001"))
+        .unwrap();
+
+    assert_eq!(snapshot.base_currency_equity, None);
+    assert!(snapshot.unpriced_instruments.is_empty());
+    assert!(!snapshot.is_stale);
+}
+
+// Reported margin equity holds a bought coin in both its balance and unrealized PnL, so a
+// converted total would count the gain twice
+#[rstest]
+fn test_build_snapshot_skips_funding_conversion_for_margin_account(
+    mut portfolio: Portfolio,
+    instrument_btcusdt: InstrumentAny,
+) {
+    let quote = get_quote_tick(&instrument_btcusdt, 40_000.0, 40_010.0, 1.0, 1.0);
+    portfolio.cache().borrow_mut().add_quote(quote).unwrap();
+    for balances in [&["1000 USDT"][..], &["600 USDT", "0.01 BTC"]] {
+        update_multi_currency_account(&mut portfolio, "BINANCE-001", AccountType::Margin, balances);
+    }
+
+    let snapshot = portfolio
+        .build_snapshot(&AccountId::new("BINANCE-001"))
+        .unwrap();
+
+    assert_eq!(snapshot.base_currency_equity, None);
+    assert_eq!(snapshot.total_equity.len(), 2);
+}
+
 #[rstest]
 fn test_build_snapshot_carries_last_valid_xrate(
     mut simple_cache: Cache,
@@ -13461,6 +13774,46 @@ fn test_build_snapshot_conversion_opt_out_has_no_headline_or_staleness(
     assert!(snapshot.unpriced_instruments.is_empty());
     assert!(snapshot.total_equity.contains(&Money::from("1000.00 EUR")));
     assert!(snapshot.total_equity.contains(&Money::from("100.00 USD")));
+}
+
+#[rstest]
+fn test_build_snapshot_conversion_opt_out_skips_funding_conversion(
+    mut simple_cache: Cache,
+    clock: VirtualClock,
+    instrument_btcusdt: InstrumentAny,
+) {
+    simple_cache
+        .add_instrument(instrument_btcusdt.clone())
+        .unwrap();
+    simple_cache
+        .add_quote(get_quote_tick(
+            &instrument_btcusdt,
+            40_000.0,
+            40_010.0,
+            1.0,
+            1.0,
+        ))
+        .unwrap();
+    let config = PortfolioConfig::builder()
+        .convert_to_account_base_currency(false)
+        .build()
+        .unwrap();
+    let mut portfolio = Portfolio::new(
+        Rc::new(RefCell::new(clock)),
+        Rc::new(RefCell::new(simple_cache)),
+        Some(config),
+    );
+
+    for balances in [&["1000 USDT"][..], &["600 USDT", "0.01 BTC"]] {
+        update_multi_currency_account(&mut portfolio, "BINANCE-001", AccountType::Cash, balances);
+    }
+
+    let snapshot = portfolio
+        .build_snapshot(&AccountId::new("BINANCE-001"))
+        .unwrap();
+
+    assert_eq!(snapshot.base_currency_equity, None);
+    assert_eq!(snapshot.total_equity.len(), 2);
 }
 
 #[rstest]

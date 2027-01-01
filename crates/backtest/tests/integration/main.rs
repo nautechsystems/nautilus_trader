@@ -24,6 +24,7 @@ mod modules;
 mod netting_fill_void;
 mod option_chain_backtest;
 mod result;
+mod spot_returns;
 mod spread_execution;
 
 #[cfg(feature = "streaming")]
