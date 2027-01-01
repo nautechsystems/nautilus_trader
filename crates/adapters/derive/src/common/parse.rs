@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -16,7 +16,10 @@
 //! Parsing utilities for the Derive adapter.
 
 use anyhow::Context;
-use nautilus_core::{UnixNanos, datetime::NANOSECONDS_IN_SECOND, params::Params};
+use nautilus_core::{
+    UnixNanos, datetime::NANOSECONDS_IN_SECOND, params::Params,
+    serialization::deserialize_optional_decimal_token,
+};
 use nautilus_model::{
     enums::{
         ExerciseStyle, OptionKind, OrderSide, OrderStatus, OrderType, SettlementType, TimeInForce,
@@ -130,11 +133,11 @@ fn salvage_decoded<T>(values: impl Iterator<Item = serde_json::Result<T>>) -> Ve
 pub(crate) fn deserialize_decimal<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Decimal, D::Error> {
-    nautilus_core::serialization::deserialize_optional_decimal_token(deserializer)
-        .map(|value| value.unwrap_or(Decimal::ZERO))
+    deserialize_optional_decimal_token(deserializer).map(|value| value.unwrap_or(Decimal::ZERO))
 }
 
 /// Maps a Nautilus order side to the Derive direction string.
+#[must_use]
 pub fn order_side_to_derive(side: OrderSide) -> DeriveOrderSide {
     match side {
         OrderSide::Buy => DeriveOrderSide::Buy,
@@ -312,11 +315,11 @@ pub fn derive_tif_to_nautilus(tif: DeriveTimeInForce) -> anyhow::Result<TimeInFo
 pub fn derive_status_to_nautilus(
     status: DeriveOrderStatus,
     filled_qty: Decimal,
-    quantity: Decimal,
+    qty: Decimal,
 ) -> anyhow::Result<OrderStatus> {
     let status = match status {
         DeriveOrderStatus::Open => {
-            if filled_qty > Decimal::ZERO && filled_qty < quantity {
+            if filled_qty > Decimal::ZERO && filled_qty < qty {
                 OrderStatus::PartiallyFilled
             } else {
                 OrderStatus::Accepted
@@ -377,6 +380,41 @@ pub fn parse_derive_instrument_any(
     }
 }
 
+struct CommonInstrumentFields {
+    instrument_id: InstrumentId,
+    raw_symbol: Symbol,
+    base_currency: Currency,
+    price_increment: Price,
+    size_increment: Quantity,
+    multiplier: Quantity,
+    max_quantity: Quantity,
+    info: Params,
+}
+
+fn parse_common_instrument_fields(
+    instrument: &DeriveInstrument,
+) -> anyhow::Result<CommonInstrumentFields> {
+    let instrument_id = format_instrument_id(instrument.instrument_name)?;
+    let raw_symbol = instrument_id.symbol;
+    let base_currency = Currency::get_or_create_crypto(instrument.base_currency);
+    let price_increment = price_from_decimal(instrument.tick_size, "tick_size")?;
+    let size_increment = qty_from_decimal(instrument.amount_step, "amount_step")?;
+    let multiplier = qty_from_decimal(Decimal::ONE, "multiplier")?;
+    let max_quantity = qty_from_decimal(instrument.maximum_amount, "maximum_amount")?;
+    let info = derive_instrument_info(instrument)?;
+
+    Ok(CommonInstrumentFields {
+        instrument_id,
+        raw_symbol,
+        base_currency,
+        price_increment,
+        size_increment,
+        multiplier,
+        max_quantity,
+        info,
+    })
+}
+
 fn parse_perp_instrument(
     instrument: &DeriveInstrument,
     ts_init: UnixNanos,
@@ -386,33 +424,25 @@ fn parse_perp_instrument(
         .as_ref()
         .context("missing perp_details for Derive perp instrument")?;
 
-    let instrument_id = format_instrument_id(instrument.instrument_name)?;
-    let raw_symbol = instrument_id.symbol;
-    let base_currency = Currency::get_or_create_crypto(instrument.base_currency);
+    let common = parse_common_instrument_fields(instrument)?;
     // Wire says "USD" but Derive settles everything in USDC
     let quote_currency = Currency::USDC();
-    let settlement_currency = quote_currency;
-    let price_increment = price_from_decimal(instrument.tick_size, "tick_size")?;
-    let size_increment = quantity_from_decimal(instrument.amount_step, "amount_step")?;
-    let multiplier = quantity_from_decimal(Decimal::ONE, "multiplier")?;
-    let max_quantity = quantity_from_decimal(instrument.maximum_amount, "maximum_amount")?;
-    let info = derive_instrument_info(instrument)?;
 
     let perp = CryptoPerpetual::builder()
-        .instrument_id(instrument_id)
-        .raw_symbol(raw_symbol)
-        .base_currency(base_currency)
+        .instrument_id(common.instrument_id)
+        .raw_symbol(common.raw_symbol)
+        .base_currency(common.base_currency)
         .quote_currency(quote_currency)
-        .settlement_currency(settlement_currency)
+        .settlement_currency(quote_currency)
         .is_inverse(false)
-        .price_precision(price_increment.precision)
-        .size_precision(size_increment.precision)
-        .price_increment(price_increment)
-        .size_increment(size_increment)
-        .multiplier(multiplier)
-        .lot_size(size_increment)
-        .max_quantity(max_quantity)
-        .info(info)
+        .price_precision(common.price_increment.precision)
+        .size_precision(common.size_increment.precision)
+        .price_increment(common.price_increment)
+        .size_increment(common.size_increment)
+        .multiplier(common.multiplier)
+        .lot_size(common.size_increment)
+        .max_quantity(common.max_quantity)
+        .info(common.info)
         .ts_event(ts_init)
         .ts_init(ts_init)
         .build()?;
@@ -429,11 +459,8 @@ fn parse_option_instrument(
         .as_ref()
         .context("missing option_details for Derive option instrument")?;
 
-    let instrument_id = format_instrument_id(instrument.instrument_name)?;
-    let raw_symbol = instrument_id.symbol;
-    let underlying = Currency::get_or_create_crypto(instrument.base_currency);
+    let common = parse_common_instrument_fields(instrument)?;
     let quote_currency = Currency::get_or_create_crypto(instrument.quote_currency);
-    let settlement_currency = quote_currency;
     let option_kind = parse_option_kind(details.option_type);
     let (_, index_quote) = details
         .index
@@ -444,32 +471,27 @@ fn parse_option_instrument(
     let activation_ns =
         timestamp_seconds_to_nanos(instrument.scheduled_activation, "scheduled_activation")?;
     let expiration_ns = timestamp_seconds_to_nanos(details.expiry, "option_details.expiry")?;
-    let price_increment = price_from_decimal(instrument.tick_size, "tick_size")?;
-    let size_increment = quantity_from_decimal(instrument.amount_step, "amount_step")?;
-    let multiplier = quantity_from_decimal(Decimal::ONE, "multiplier")?;
-    let max_quantity = quantity_from_decimal(instrument.maximum_amount, "maximum_amount")?;
-    let info = derive_instrument_info(instrument)?;
 
     let option = CryptoOption::builder()
-        .instrument_id(instrument_id)
-        .raw_symbol(raw_symbol)
-        .underlying(underlying)
+        .instrument_id(common.instrument_id)
+        .raw_symbol(common.raw_symbol)
+        .underlying(common.base_currency)
         .quote_currency(quote_currency)
         .strike_currency(strike_currency)
-        .settlement_currency(settlement_currency)
+        .settlement_currency(quote_currency)
         .is_inverse(false)
         .option_kind(option_kind)
         .strike_price(strike_price)
         .activation_ns(activation_ns)
         .expiration_ns(expiration_ns)
-        .price_precision(price_increment.precision)
-        .size_precision(size_increment.precision)
-        .price_increment(price_increment)
-        .size_increment(size_increment)
-        .multiplier(multiplier)
-        .lot_size(size_increment)
-        .max_quantity(max_quantity)
-        .info(info)
+        .price_precision(common.price_increment.precision)
+        .size_precision(common.size_increment.precision)
+        .price_increment(common.price_increment)
+        .size_increment(common.size_increment)
+        .multiplier(common.multiplier)
+        .lot_size(common.size_increment)
+        .max_quantity(common.max_quantity)
+        .info(common.info)
         .exercise_style(ExerciseStyle::European)
         .settlement_type(SettlementType::Cash)
         .ts_event(ts_init)
@@ -483,29 +505,22 @@ fn parse_spot_instrument(
     instrument: &DeriveInstrument,
     ts_init: UnixNanos,
 ) -> anyhow::Result<InstrumentAny> {
-    let instrument_id = format_instrument_id(instrument.instrument_name)?;
-    let raw_symbol = instrument_id.symbol;
-    let base_currency = Currency::get_or_create_crypto(instrument.base_currency);
+    let common = parse_common_instrument_fields(instrument)?;
     let quote_currency = Currency::get_or_create_crypto(instrument.quote_currency);
-    let price_increment = price_from_decimal(instrument.tick_size, "tick_size")?;
-    let size_increment = quantity_from_decimal(instrument.amount_step, "amount_step")?;
-    let multiplier = quantity_from_decimal(Decimal::ONE, "multiplier")?;
-    let max_quantity = quantity_from_decimal(instrument.maximum_amount, "maximum_amount")?;
-    let info = derive_instrument_info(instrument)?;
 
     let pair = CurrencyPair::builder()
-        .instrument_id(instrument_id)
-        .raw_symbol(raw_symbol)
-        .base_currency(base_currency)
+        .instrument_id(common.instrument_id)
+        .raw_symbol(common.raw_symbol)
+        .base_currency(common.base_currency)
         .quote_currency(quote_currency)
-        .price_precision(price_increment.precision)
-        .size_precision(size_increment.precision)
-        .price_increment(price_increment)
-        .size_increment(size_increment)
-        .multiplier(multiplier)
-        .lot_size(size_increment)
-        .max_quantity(max_quantity)
-        .info(info)
+        .price_precision(common.price_increment.precision)
+        .size_precision(common.size_increment.precision)
+        .price_increment(common.price_increment)
+        .size_increment(common.size_increment)
+        .multiplier(common.multiplier)
+        .lot_size(common.size_increment)
+        .max_quantity(common.max_quantity)
+        .info(common.info)
         .ts_event(ts_init)
         .ts_init(ts_init)
         .build()?;
@@ -528,10 +543,11 @@ fn derive_instrument_info(instrument: &DeriveInstrument) -> anyhow::Result<Param
 
     let value = serde_json::to_value(instrument)
         .context("failed to serialize DeriveInstrument for info field")?;
-    let object = value
-        .as_object()
-        .context("DeriveInstrument did not serialize to a JSON object")?
-        .clone();
+
+    let Value::Object(object) = value else {
+        anyhow::bail!("DeriveInstrument did not serialize to a JSON object");
+    };
+
     Ok(Params::new(object.into_iter().collect()))
 }
 
@@ -540,19 +556,15 @@ fn price_from_decimal(value: Decimal, field: &str) -> anyhow::Result<Price> {
         .with_context(|| format!("invalid Derive {field}"))
 }
 
-fn quantity_from_decimal(value: Decimal, field: &str) -> anyhow::Result<Quantity> {
+fn qty_from_decimal(value: Decimal, field: &str) -> anyhow::Result<Quantity> {
     Quantity::from_decimal_dp(value, value.scale() as u8)
         .with_context(|| format!("invalid Derive {field}"))
 }
 
 fn timestamp_seconds_to_nanos(value: i64, field: &str) -> anyhow::Result<UnixNanos> {
-    timestamp_to_nanos(value, NANOSECONDS_IN_SECOND, field)
-}
-
-fn timestamp_to_nanos(value: i64, multiplier: u64, field: &str) -> anyhow::Result<UnixNanos> {
     let value = u64::try_from(value).with_context(|| format!("negative Derive {field}"))?;
     let nanos = value
-        .checked_mul(multiplier)
+        .checked_mul(NANOSECONDS_IN_SECOND)
         .with_context(|| format!("Derive {field} overflows nanoseconds"))?;
     Ok(UnixNanos::from(nanos))
 }
@@ -1192,6 +1204,20 @@ mod tests {
         assert!(
             err.to_string()
                 .contains("negative Derive option_details.expiry")
+        );
+    }
+
+    #[rstest]
+    fn test_parse_option_instrument_rejects_overflowing_expiry() {
+        let mut instrument = option_fixture();
+        instrument.option_details.as_mut().unwrap().expiry = i64::MAX;
+
+        let err = parse_derive_instrument_any(&instrument, UnixNanos::from(123))
+            .expect_err("must reject overflowing expiry timestamp");
+
+        assert!(
+            err.to_string()
+                .contains("Derive option_details.expiry overflows nanoseconds")
         );
     }
 }

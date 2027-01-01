@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -3552,9 +3552,9 @@ impl OKXWebSocketClient {
     ///
     /// Returns an error if called: OKX does not accept this client's `order-algo` operation.
     #[expect(clippy::too_many_arguments)]
+    #[allow(clippy::unused_async_trait_impl, reason = "inherent method")]
     #[expect(
         clippy::unused_async,
-        clippy::unused_async_trait_impl,
         reason = "Preserves the published async API while rejecting an unsupported operation"
     )]
     pub async fn submit_algo_order(

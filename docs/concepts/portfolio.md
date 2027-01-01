@@ -132,14 +132,27 @@ Equity and mark-value failures depend on scope:
 
 ### Equity formula
 
-Equity starts with `balances_total` and adds open-position values per currency:
+Equity starts with `balances_total` and adds open-position values per currency. The balances stay
+exact: only the added values round.
 
-| Account type                            | Values added to the balance                              |
-| --------------------------------------- | -------------------------------------------------------- |
-| Cash without a base currency, or Wallet | Position marks, with balance exceptions below            |
-| Cash with a base currency, or betting   | All open-position marks                                  |
-| Calculated margin                       | Signed premium marks + unrealized PnL of other positions |
-| Reported margin                         | Unrealized PnL of all open positions                     |
+| Account type                            | Values added to the balance                               |
+| --------------------------------------- | --------------------------------------------------------- |
+| Cash without a base currency, or Wallet | Position marks, with balance exceptions below             |
+| Cash with a base currency, or betting   | All open-position marks                                   |
+| Calculated margin                       | Signed premium marks + unrealized PnL of other positions  |
+| Reported margin                         | Unrealized PnL of all open positions                      |
+| Reported margin with cash balances      | See [reported cash balances](#reported-cash-balances)     |
+| Reported equity balances, any type      | Nothing: see [equity balances](#reported-equity-balances) |
+
+A reported margin account with [cash balances](#reported-cash-balances) covers its whole account:
+`equity()` takes its open positions on every venue, so you can query it at the account venue or at the
+venue of any open position. Every other account takes the positions on the queried venue.
+
+Without `account_id`, `equity()` takes the account issued under the venue. If there is none, it takes
+the account of a position on the venue: an open position before a closed one, and among open ones an
+account that reports cash or equity balances first, the lowest account ID when several do. The sum for
+an account without cash or equity balances covers every account's positions on the venue, so pass
+`account_id` where accounts share a venue.
 
 #### Cash and Wallet valuation
 
@@ -161,12 +174,53 @@ Their signed marks represent assets or liabilities. Futures and perpetuals excha
 and use the unrealized PnL pipeline.
 
 :::note
-Venue totals may represent cash or include position value. Portfolio uses them without normalization,
-so reported-account equity may differ from venue equity.
+Venue totals may represent cash or include position value. Unless the account state marks them as
+cash or equity, Portfolio takes them as they are and adds position values, so reported-account equity
+may differ from venue equity.
 :::
 
 - Snapshots report unrealized PnL separately for all positions, including options.
 - Spread combos create no portfolio positions and do not update calculated balances. Legs carry their value.
+
+#### Reported cash balances
+
+An adapter sets `balances_are_cash: true` in `AccountState.info` when each balance total is the cash
+held in that currency. The total excludes the market value of holdings paid for with cash and
+includes the unsettled variation of open futures. The last account state decides, so each state must
+carry the key.
+
+For a reported margin account with the key, equity adds these values for each of its open positions.
+When another account's sum includes them, a margin account adds their unrealized PnL and any other
+account their mark value.
+
+| Position                                                          | Value added                                    |
+| ----------------------------------------------------------------- | ---------------------------------------------- |
+| Stock, bond, spot commodity, or tokenized asset                   | Signed mark value                              |
+| Currency pair with a non-fiat base or quote currency              | Signed mark value                              |
+| Warrant, binary option, or option without a futures-style premium | Signed mark value                              |
+| Pair of two fiat currencies                                       | Nothing: the two cash balances already hold it |
+| Future, futures spread, or option with a futures-style premium    | Nothing: the cash balance holds the variation  |
+| Any other                                                         | Unrealized PnL                                 |
+
+A position that takes a mark value and has no price adds nothing, so equity then lacks the whole
+value of the holding.
+
+Interest and dividends that have accrued but are not yet cash go under `balances_accrued`, as a map
+from currency code to decimal string. For an account with cash balances, equity adds each amount in
+its own currency. Balance totals and free balances do not include them.
+
+#### Reported equity balances
+
+An adapter sets `balances_are_equity: true` in `AccountState.info` when each balance total is the
+account's equity, such as a net liquidation value that already holds every holding, the open profit or
+loss, and the accrued amounts. The last account state decides, so each state must carry the key. Set
+it or `balances_are_cash`, not both.
+
+For a reported account with the key, `equity()` and `total_equity` in snapshots are the balance totals.
+No position is added, so a holding without a price does not change these totals. The figure is as of the
+venue's last update. Snapshots still report unrealized PnL, and list the positions they cannot price in
+`unpriced_instruments`. [Portfolio returns](#returns-position-vs-portfolio) skip a snapshot that lists
+one, also for these accounts.
 
 ### Price fallback
 
@@ -206,12 +260,36 @@ If no current xrate is available for a required conversion, the Portfolio carrie
 lists its source currency in `stale_currencies`. If no valid rate has ever been available, the position is
 unpriceable and flagged through the missing-price tracker. It is not silently valued at a 1.0 rate.
 
+### Funding currency conversion
+
+A spot purchase splits the equity of a cash account over two currencies, and a backtest cash account that
+trades spot pairs cannot set a base currency. When a snapshot of a Cash or Wallet account holds more than one
+currency and conversion is enabled, `base_currency_equity` is the whole account valued in its funding currency:
+
+- The funding currency is the only currency with a non-zero starting balance. An account funded with USDT that
+  buys BTC is valued in USDT.
+- Each other balance is valued through its spot pair into the funding currency, such as `BTCUSDT`, with the
+  [price fallback](#price-fallback) for a long or short position according to the sign of the balance. A pair on
+  the account's own venue takes precedence.
+- If the account has no single funding currency or any other non-zero balance lacks a direct pair, the
+  snapshot leaves `base_currency_equity` as `None` and skips price checks for funding conversion.
+- Otherwise, if no matching pair has a usable price for a holding, the snapshot lists its preferred pair in
+  `unpriced_instruments` and leaves `base_currency_equity` as `None`.
+
+`total_equity` always keeps the native amounts.
+
+In live trading, starting balances come from the first account state used to initialize the account,
+not necessarily from its original funding. If a node restarts while the account holds both BTC and USDT,
+and that state contains both non-zero balances, the funding currency can no longer be inferred. The snapshot
+may then have no resolved total, even if it had one before the restart.
+
 ### Snapshot valuation metadata
 
 `PortfolioSnapshot.total_equity` always provides the per-currency MTM breakdown.
 When base-currency conversion is enabled and the account has a base currency,
-`base_currency_equity` provides the headline scalar in that currency. It is `None`
-when conversion is disabled or the account has no base currency.
+`base_currency_equity` provides the headline scalar in that currency. An account without a base currency
+follows the [funding currency](#funding-currency-conversion) rules. The value is `None` when conversion is
+disabled.
 
 `is_stale` is true when the snapshot uses a carried price or xrate, or excludes a
 position that has never had all required valuation inputs. The related fields identify
@@ -220,7 +298,8 @@ the cause:
 - `stale_instruments`: Instruments valued with carried prices.
 - `stale_currencies`: Source currencies converted with carried xrates.
 - `unpriced_instruments`: Instruments excluded because no complete valid valuation has
-  ever been available.
+  ever been available. For an account with [equity balances](#reported-equity-balances), the
+  total already holds them.
 
 Call `build_snapshot(account_id)` for an on-demand sample. Call `snapshots(account_id)` to read the bounded
 recorded sequence. The methods are available from the Rust Portfolio and Strategy API and from the Python
@@ -245,7 +324,12 @@ the account has an open position.
 
 The tracker keeps the latest missing set for each account-filtered query scope and the unfiltered venue scope.
 `missing_price_instruments(venue)` returns their venue-wide union. Pass `account_id` to return only that
-account's current set.
+account's current set. For an account with cash balances, `equity()` also records under the queried
+venue what it cannot value on other venues. `mark_values()` does not value those positions, so it
+leaves the record.
+Without `account_id`, an `equity()` query that takes a margin account with cash balances records under
+that account, so the record of another account's instrument stays. For an account with equity balances,
+`equity()` values no position and records nothing.
 
 Each observation stays authoritative until the same scope runs again. A filtered result does not declare an
 earlier unfiltered result resolved. The tracker has two observable behaviors:
@@ -387,6 +471,7 @@ Daily sampling follows these rules:
 - A snapshot emitted exactly at UTC midnight closes the preceding date, keeping the daily tier consistent with
   fine-grained samples.
 - The first valid registration sample anchors the opening value for a partial first date.
+- A snapshot that lists an unpriced instrument is skipped, also for an account with equity balances.
 - Missing or unpriced account dates are forward-filled after each account has an initial valid sample.
 - Multiple snapshots on the same date count as one date, so intra-day trading alone does not produce portfolio
   returns.
@@ -399,10 +484,17 @@ when present, position returns otherwise.
 
 ### Multi-currency accounts
 
-Portfolio returns require each account's snapshot equity to resolve to one common currency. Base-currency
-conversion normally provides that scalar. When snapshots expose multiple currencies or accounts resolve to
-different currencies, the analyzer falls back to position returns. An explicit tearsheet currency can select
-matching per-currency equity where available.
+Portfolio returns require each account's snapshot equity to resolve to one common currency. Conversion to the
+base currency, or to the [funding currency](#funding-currency-conversion) of an account without one, normally
+provides that scalar. When a snapshot does not resolve or accounts resolve to different currencies, the
+analyzer falls back to position returns. An explicit tearsheet currency can select matching per-currency
+equity where available.
+
+:::warning
+Annualized statistics based on position returns describe closed positions, not daily changes in account equity.
+The Sharpe ratio compounds returns within each UTC day and defaults to 252 days per year, even when the
+series includes weekends.
+:::
 
 For multi-currency portfolio returns, convert balances to a common currency first. Then calculate percentage
 changes externally.

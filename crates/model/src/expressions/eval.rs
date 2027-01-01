@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -98,8 +98,7 @@ impl CompiledExpression {
                 }
                 Instruction::PushBool(v) => {
                     debug_assert!(sp < MAX_STACK, "stack overflow at pc={pc}");
-
-                    stack[sp] = if *v { 1.0 } else { 0.0 };
+                    stack[sp] = f64::from(*v);
                     sp += 1;
                 }
                 Instruction::LoadInput(slot) => {
@@ -215,37 +214,13 @@ enum Instruction {
     LoadLocal(usize),
     StoreLocal(usize),
     Pop,
-    Unary(UnaryInstruction),
-    Binary(BinaryInstruction),
+    Unary(UnaryOp),
+    Binary(BinaryOp),
     Jump(usize),
     JumpIfFalse(usize),
     JumpIfFalsePeek(usize),
     JumpIfTruePeek(usize),
     Call { builtin: Builtin, argc: usize },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum UnaryInstruction {
-    Neg,
-    Not,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BinaryInstruction {
-    Add,
-    Sub,
-    Mul,
-    Div,
-    Mod,
-    Pow,
-    Eq,
-    Neq,
-    Lt,
-    Le,
-    Gt,
-    Ge,
-    And,
-    Or,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -331,10 +306,6 @@ impl<'a> Compiler<'a> {
                     let slot = self.local_slot(name, expr_type)?;
                     self.code.push(Instruction::StoreLocal(slot));
                     self.pop_n(1);
-
-                    if is_value_position(index) {
-                        result_type = ValueType::Empty;
-                    }
                 }
                 Statement::Expr(expr) => {
                     let expr_type = self.compile_expr(expr)?;
@@ -532,12 +503,12 @@ impl<'a> Compiler<'a> {
         match op {
             UnaryOp::Neg => {
                 ensure_type(expr_type, ValueType::Number, "unary `-`")?;
-                self.code.push(Instruction::Unary(UnaryInstruction::Neg));
+                self.code.push(Instruction::Unary(op));
                 Ok(ValueType::Number)
             }
             UnaryOp::Not => {
                 ensure_type(expr_type, ValueType::Bool, "unary `!`")?;
-                self.code.push(Instruction::Unary(UnaryInstruction::Not));
+                self.code.push(Instruction::Unary(op));
                 Ok(ValueType::Bool)
             }
         }
@@ -555,8 +526,7 @@ impl<'a> Compiler<'a> {
                 let right_type = self.compile_expr(right)?;
                 ensure_type(left_type, ValueType::Number, op_context(op))?;
                 ensure_type(right_type, ValueType::Number, op_context(op))?;
-                self.code
-                    .push(Instruction::Binary(to_binary_instruction(op)));
+                self.code.push(Instruction::Binary(op));
                 self.pop_n(1); // Pops 2, pushes 1
                 Ok(ValueType::Number)
             }
@@ -565,8 +535,7 @@ impl<'a> Compiler<'a> {
                 let right_type = self.compile_expr(right)?;
                 ensure_type(left_type, ValueType::Number, op_context(op))?;
                 ensure_type(right_type, ValueType::Number, op_context(op))?;
-                self.code
-                    .push(Instruction::Binary(to_binary_instruction(op)));
+                self.code.push(Instruction::Binary(op));
                 self.pop_n(1);
                 Ok(ValueType::Bool)
             }
@@ -581,26 +550,21 @@ impl<'a> Compiler<'a> {
                     });
                 }
 
-                self.code
-                    .push(Instruction::Binary(to_binary_instruction(op)));
+                self.code.push(Instruction::Binary(op));
                 self.pop_n(1);
                 Ok(ValueType::Bool)
             }
-            BinaryOp::And => {
+            BinaryOp::And | BinaryOp::Or => {
                 let left_type = self.compile_expr(left)?;
                 ensure_type(left_type, ValueType::Bool, op_context(op))?;
-                let jump_index = self.emit_jump(Instruction::JumpIfFalsePeek(usize::MAX));
-                self.code.push(Instruction::Pop);
-                self.pop_n(1);
-                let right_type = self.compile_expr(right)?;
-                ensure_type(right_type, ValueType::Bool, op_context(op))?;
-                self.patch_jump_target(jump_index, self.code.len());
-                Ok(ValueType::Bool)
-            }
-            BinaryOp::Or => {
-                let left_type = self.compile_expr(left)?;
-                ensure_type(left_type, ValueType::Bool, op_context(op))?;
-                let jump_index = self.emit_jump(Instruction::JumpIfTruePeek(usize::MAX));
+
+                let jump = if op == BinaryOp::And {
+                    Instruction::JumpIfFalsePeek(usize::MAX)
+                } else {
+                    Instruction::JumpIfTruePeek(usize::MAX)
+                };
+
+                let jump_index = self.emit_jump(jump);
                 self.code.push(Instruction::Pop);
                 self.pop_n(1);
                 let right_type = self.compile_expr(right)?;
@@ -802,104 +766,31 @@ fn op_context(op: BinaryOp) -> &'static str {
     }
 }
 
-fn to_binary_instruction(op: BinaryOp) -> BinaryInstruction {
+#[inline(always)]
+fn eval_unary_fast(op: UnaryOp, value: f64) -> f64 {
     match op {
-        BinaryOp::Add => BinaryInstruction::Add,
-        BinaryOp::Sub => BinaryInstruction::Sub,
-        BinaryOp::Mul => BinaryInstruction::Mul,
-        BinaryOp::Div => BinaryInstruction::Div,
-        BinaryOp::Mod => BinaryInstruction::Mod,
-        BinaryOp::Pow => BinaryInstruction::Pow,
-        BinaryOp::Eq => BinaryInstruction::Eq,
-        BinaryOp::Neq => BinaryInstruction::Neq,
-        BinaryOp::Lt => BinaryInstruction::Lt,
-        BinaryOp::Le => BinaryInstruction::Le,
-        BinaryOp::Gt => BinaryInstruction::Gt,
-        BinaryOp::Ge => BinaryInstruction::Ge,
-        BinaryOp::And => BinaryInstruction::And,
-        BinaryOp::Or => BinaryInstruction::Or,
+        UnaryOp::Neg => -value,
+        UnaryOp::Not => f64::from(value == 0.0),
     }
 }
 
 #[inline(always)]
-fn eval_unary_fast(op: UnaryInstruction, value: f64) -> f64 {
+fn eval_binary_fast(op: BinaryOp, left: f64, right: f64) -> f64 {
     match op {
-        UnaryInstruction::Neg => -value,
-        UnaryInstruction::Not => {
-            if value == 0.0 {
-                1.0
-            } else {
-                0.0
-            }
-        }
-    }
-}
-
-#[inline(always)]
-fn eval_binary_fast(op: BinaryInstruction, left: f64, right: f64) -> f64 {
-    match op {
-        BinaryInstruction::Add => left + right,
-        BinaryInstruction::Sub => left - right,
-        BinaryInstruction::Mul => left * right,
-        BinaryInstruction::Div => left / right,
-        BinaryInstruction::Mod => left % right,
-        BinaryInstruction::Pow => left.powf(right),
-        BinaryInstruction::Eq => {
-            if left == right {
-                1.0
-            } else {
-                0.0
-            }
-        }
-        BinaryInstruction::Neq => {
-            if left == right {
-                0.0
-            } else {
-                1.0
-            }
-        }
-        BinaryInstruction::Lt => {
-            if left < right {
-                1.0
-            } else {
-                0.0
-            }
-        }
-        BinaryInstruction::Le => {
-            if left <= right {
-                1.0
-            } else {
-                0.0
-            }
-        }
-        BinaryInstruction::Gt => {
-            if left > right {
-                1.0
-            } else {
-                0.0
-            }
-        }
-        BinaryInstruction::Ge => {
-            if left >= right {
-                1.0
-            } else {
-                0.0
-            }
-        }
-        BinaryInstruction::And => {
-            if left != 0.0 && right != 0.0 {
-                1.0
-            } else {
-                0.0
-            }
-        }
-        BinaryInstruction::Or => {
-            if left != 0.0 || right != 0.0 {
-                1.0
-            } else {
-                0.0
-            }
-        }
+        BinaryOp::Add => left + right,
+        BinaryOp::Sub => left - right,
+        BinaryOp::Mul => left * right,
+        BinaryOp::Div => left / right,
+        BinaryOp::Mod => left % right,
+        BinaryOp::Pow => left.powf(right),
+        BinaryOp::Eq => f64::from(left == right),
+        BinaryOp::Neq => f64::from(left != right),
+        BinaryOp::Lt => f64::from(left < right),
+        BinaryOp::Le => f64::from(left <= right),
+        BinaryOp::Gt => f64::from(left > right),
+        BinaryOp::Ge => f64::from(left >= right),
+        BinaryOp::And => f64::from(left != 0.0 && right != 0.0),
+        BinaryOp::Or => f64::from(left != 0.0 || right != 0.0),
     }
 }
 
@@ -1080,6 +971,15 @@ mod tests {
                 actual: ValueType::Bool,
             }
         );
+    }
+
+    #[rstest]
+    fn test_eval_rejects_program_ending_in_assignment() {
+        let compiled = compile("x + 1; total = x", &bindings()).unwrap();
+        let error = compiled.eval_number(&[2.0, 6.0]).unwrap_err();
+
+        assert_eq!(compiled.result_type(), ValueType::Empty);
+        assert_eq!(error, ExpressionError::EmptyResult);
     }
 
     #[rstest]

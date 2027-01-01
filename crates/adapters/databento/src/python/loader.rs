@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -22,12 +22,13 @@ use jiff::civil::Time;
 use nautilus_core::python::{IntoPyObjectNautilusExt, to_pyvalue_err};
 use nautilus_model::{
     data::{Bar, InstrumentStatus, OrderBookDelta, OrderBookDepth, QuoteTick, TradeTick},
-    identifiers::{InstrumentId, Symbol, Venue, futures::FuturesYearDigits},
+    identifiers::{InstrumentId, Symbol, Venue},
     python::instruments::instrument_any_to_pyobject,
 };
 use pyo3::{prelude::*, types::PyList};
 use ustr::Ustr;
 
+use super::parse_futures_year_digits;
 use crate::{
     decode::DatabentoDecodeConfig,
     loader::DatabentoDataLoader,
@@ -72,11 +73,7 @@ impl DatabentoDataLoader {
         futures_year_digits: Option<u8>,
         share_class_space: bool,
     ) -> PyResult<Self> {
-        let futures_year_digits = futures_year_digits
-            .map(FuturesYearDigits::try_from)
-            .transpose()
-            .map_err(to_pyvalue_err)?
-            .unwrap_or_default();
+        let futures_year_digits = parse_futures_year_digits(futures_year_digits)?;
 
         Self::new(publishers_filepath)
             .map(|loader| {
@@ -173,7 +170,7 @@ impl DatabentoDataLoader {
         expiration_overrides: Option<HashMap<String, HashMap<String, String>>>,
     ) -> PyResult<Py<PyAny>> {
         let decode_config = build_decode_config(expiration_overrides)?;
-        let iter = self
+        let instruments = self
             .load_instruments(
                 &filepath,
                 use_exchange_as_venue,
@@ -182,19 +179,16 @@ impl DatabentoDataLoader {
             )
             .map_err(to_pyvalue_err)?;
 
-        let mut data = Vec::new();
-
-        for instrument in iter {
-            let py_object = instrument_any_to_pyobject(py, instrument)?;
-            data.push(py_object);
-        }
+        let data = instruments
+            .into_iter()
+            .map(|instrument| instrument_any_to_pyobject(py, instrument))
+            .collect::<PyResult<Vec<_>>>()?;
 
         let list = PyList::new(py, &data)?;
 
         Ok(list.into_py_any_unwrap(py))
     }
 
-    // Cannot include trades
     /// Loads order book delta messages from a DBN MBO schema file.
     ///
     /// Cannot include trades.
@@ -380,20 +374,10 @@ impl DatabentoDataLoader {
         filepath: PathBuf,
         instrument_id: Option<InstrumentId>,
     ) -> PyResult<Vec<InstrumentStatus>> {
-        let iter = self
-            .load_status_records::<dbn::StatusMsg>(&filepath, instrument_id)
-            .map_err(to_pyvalue_err)?;
-
-        let mut data = Vec::new();
-
-        for result in iter {
-            match result {
-                Ok(item) => data.push(item),
-                Err(e) => return Err(to_pyvalue_err(e)),
-            }
-        }
-
-        Ok(data)
+        self.load_status_records::<dbn::StatusMsg>(&filepath, instrument_id)
+            .map_err(to_pyvalue_err)?
+            .collect::<anyhow::Result<Vec<_>>>()
+            .map_err(to_pyvalue_err)
     }
 
     #[pyo3(name = "load_imbalance")]
@@ -404,20 +388,10 @@ impl DatabentoDataLoader {
         instrument_id: Option<InstrumentId>,
         price_precision: Option<u8>,
     ) -> PyResult<Vec<DatabentoImbalance>> {
-        let iter = self
-            .read_imbalance_records::<dbn::ImbalanceMsg>(&filepath, instrument_id, price_precision)
-            .map_err(to_pyvalue_err)?;
-
-        let mut data = Vec::new();
-
-        for result in iter {
-            match result {
-                Ok(item) => data.push(item),
-                Err(e) => return Err(to_pyvalue_err(e)),
-            }
-        }
-
-        Ok(data)
+        self.read_imbalance_records::<dbn::ImbalanceMsg>(&filepath, instrument_id, price_precision)
+            .map_err(to_pyvalue_err)?
+            .collect::<anyhow::Result<Vec<_>>>()
+            .map_err(to_pyvalue_err)
     }
 
     #[pyo3(name = "load_statistics")]
@@ -428,20 +402,10 @@ impl DatabentoDataLoader {
         instrument_id: Option<InstrumentId>,
         price_precision: Option<u8>,
     ) -> PyResult<Vec<DatabentoStatistics>> {
-        let iter = self
-            .read_statistics_records::<dbn::StatMsg>(&filepath, instrument_id, price_precision)
-            .map_err(to_pyvalue_err)?;
-
-        let mut data = Vec::new();
-
-        for result in iter {
-            match result {
-                Ok(item) => data.push(item),
-                Err(e) => return Err(to_pyvalue_err(e)),
-            }
-        }
-
-        Ok(data)
+        self.read_statistics_records::<dbn::StatMsg>(&filepath, instrument_id, price_precision)
+            .map_err(to_pyvalue_err)?
+            .collect::<anyhow::Result<Vec<_>>>()
+            .map_err(to_pyvalue_err)
     }
 }
 

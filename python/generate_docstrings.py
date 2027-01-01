@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -------------------------------------------------------------------------------------------------
-#  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+#  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 #  https://nautechsystems.io
 #
 #  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -156,6 +156,13 @@ METHOD_DOC_SOURCES = {
         "immediate_first",
     ),
     ("FinFeedDataClientConfig", "retry_max_elapsed_ms"): ("FinFeedHttpConfig", "retry"),
+    ("FinFeedDataClientConfig", "kalshi_ws_url"): ("FinFeedWsConfig", "kalshi_url"),
+    ("FinFeedDataClientConfig", "polymarket_ws_url"): ("FinFeedWsConfig", "polymarket_url"),
+    ("FinFeedDataClientConfig", "ws_timeout_secs"): ("FinFeedWsConfig", "timeout_secs"),
+    ("FinFeedDataClientConfig", "ws_heartbeat_timeout_secs"): (
+        "FinFeedWsConfig",
+        "heartbeat_timeout_secs",
+    ),
     ("PyCache", "quote"): ("Cache", "quote_at_index"),
     ("PyCache", "trade"): ("Cache", "trade_at_index"),
     ("PyCache", "bar"): ("Cache", "bar_at_index"),

@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -70,28 +70,6 @@ pub extern "C" fn instrument_id_hash(instrument_id: &InstrumentId) -> u64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn instrument_id_is_synthetic(instrument_id: &InstrumentId) -> u8 {
     u8::from(instrument_id.is_synthetic())
-}
-
-#[cfg(test)]
-pub mod stubs {
-    use std::str::FromStr;
-
-    use rstest::fixture;
-
-    use crate::identifiers::{InstrumentId, Symbol, Venue, stubs::*};
-
-    #[fixture]
-    pub fn btc_usdt_perp_binance() -> InstrumentId {
-        InstrumentId::from_str("BTCUSDT-PERP.BINANCE").unwrap()
-    }
-
-    #[fixture]
-    pub fn audusd_sim(symbol_aud_usd: Symbol, venue_sim: Venue) -> InstrumentId {
-        InstrumentId {
-            symbol: symbol_aud_usd,
-            venue: venue_sim,
-        }
-    }
 }
 
 #[cfg(test)]

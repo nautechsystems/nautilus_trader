@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -29,12 +29,19 @@ use nautilus_common::{
 use nautilus_core::{DurationNanos, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_live::ExecutionClientCore;
 use nautilus_model::{
-    enums::{AccountType, LiquiditySide, OmsType, OrderSide, OrderStatus, PositionSide},
-    identifiers::{AccountId, ClientId, ClientOrderId, InstrumentId, TraderId, VenueOrderId},
+    enums::{
+        AccountType, LiquiditySide, OmsType, OrderSide, OrderStatus, OrderType, PositionSide,
+        TimeInForce,
+    },
+    identifiers::{
+        AccountId, ClientId, ClientOrderId, InstrumentId, TradeId, TraderId, VenueOrderId,
+    },
+    reports::{FillReport, OrderStatusReport},
     types::{Money, Price, Quantity},
 };
 use parking_lot::Mutex;
 use rstest::rstest;
+use rust_decimal_macros::dec;
 use serde_json::{Value, json};
 use tokio::task::JoinHandle;
 use url::form_urlencoded;
@@ -53,7 +60,7 @@ use crate::{
 };
 
 pub(super) const CASH_PRODUCT: &str = "BTC-USD";
-const CFM_PRODUCT: &str = "BIP-20DEC30-CDE";
+pub(super) const CFM_PRODUCT: &str = "BIP-20DEC30-CDE";
 const UNSUPPORTED_PRODUCT: &str = "STOCKS-20DEC30-CDE";
 pub(super) const ORDER_ID: &str = "venue-order-1";
 const CLIENT_ORDER_ID: &str = "client-order-1";
@@ -68,7 +75,7 @@ const ACTIVE_ORDER_PATHS: [&str; 5] = [
 pub(super) struct ReportsVenue {
     pub(super) client: CoinbaseExecutionClient,
     responses: Arc<Mutex<AHashMap<String, Value>>>,
-    requests: Arc<Mutex<Vec<String>>>,
+    pub(super) requests: Arc<Mutex<Vec<String>>>,
     server: JoinHandle<()>,
 }
 
@@ -150,6 +157,14 @@ impl ReportsVenue {
 
     pub(super) fn load_spot(&mut self) {
         let product = serde_json::from_str(&load_test_fixture("http_product.json")).unwrap();
+        self.client
+            .on_instrument(parse_instrument(&product, UnixNanos::default()).unwrap());
+    }
+
+    pub(super) fn load_future(&mut self) {
+        let products: Value =
+            serde_json::from_str(&load_test_fixture("http_products_future.json")).unwrap();
+        let product = serde_json::from_value(products["products"][0].clone()).unwrap();
         self.client
             .on_instrument(parse_instrument(&product, UnixNanos::default()).unwrap());
     }
@@ -370,6 +385,411 @@ async fn test_targeted_client_order_id_skips_sibling_before_selecting_report() {
     );
     assert_eq!(report.order_status, OrderStatus::Accepted);
     assert_eq!(*venue.requests.lock(), ["/orders/historical/batch"]);
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_sandbox_order_history_reports_every_row() {
+    let page = serde_json::from_str(&load_test_fixture("http_orders_sandbox.json")).unwrap();
+    let mut venue =
+        ReportsVenue::new(AccountType::Cash, [("/orders/historical/batch", page)]).await;
+    venue.load_spot();
+    let account_id = venue.client.account_id();
+
+    let reports = venue
+        .client
+        .http_client
+        .request_order_status_reports(account_id, None, false, None, None, None)
+        .await
+        .unwrap();
+
+    let expected = [
+        (
+            "spot_order_1",
+            "aa934bbb-1261-4d9f-8556-f7273aa0f5b3",
+            OrderSide::Sell,
+            OrderStatus::Canceled,
+            ("1.00000000", "0.00000000"),
+            ("70000.44", None),
+            ("2024-07-18T19:06:32.135980Z", "2024-07-18T19:06:32.135980Z"),
+            Some("User requested cancel"),
+        ),
+        (
+            "spot_order_2",
+            "ff6e8dad-22c4-422d-bbf2-3c55b70e42d2",
+            OrderSide::Sell,
+            OrderStatus::Accepted,
+            ("1.00000000", "0.00000000"),
+            ("70000.44", None),
+            ("2024-06-28T15:16:47.696748Z", "2024-06-28T15:16:47.696748Z"),
+            None,
+        ),
+        (
+            "originating_order",
+            "c6981abf-a8b4-4209-b33f-2aa6ee8cd72f",
+            OrderSide::Buy,
+            OrderStatus::PartiallyFilled,
+            ("0.05000000", "0.01000000"),
+            ("99900.83", Some(dec!(99900.83))),
+            ("2024-12-11T18:36:12.323813Z", "2024-12-11T18:36:14.410774Z"),
+            None,
+        ),
+        (
+            "attached_order",
+            "3daff354-c513-4c9d-869e-6ebf223364f4",
+            OrderSide::Sell,
+            OrderStatus::Filled,
+            ("0.05000000", "0.05000000"),
+            ("99990.00", Some(dec!(99990))),
+            ("2024-12-11T18:36:18.184309Z", "2024-12-11T18:36:23.430757Z"),
+            None,
+        ),
+    ];
+
+    assert_eq!(reports.len(), expected.len());
+
+    for (report, row) in reports.into_iter().zip(expected) {
+        let (client_order_id, venue_order_id, side, status, sizes, prices, times, reason) = row;
+        let mut expected = OrderStatusReport::new(
+            account_id,
+            instrument_id(CASH_PRODUCT),
+            Some(ClientOrderId::from(client_order_id)),
+            VenueOrderId::from(venue_order_id),
+            Some(side),
+            OrderType::Limit,
+            TimeInForce::Gtc,
+            status,
+            Quantity::from(sizes.0),
+            Quantity::from(sizes.1),
+            parse_rfc3339_timestamp(times.0).unwrap(),
+            parse_rfc3339_timestamp(times.1).unwrap(),
+            report.ts_init,
+            Some(report.report_id),
+        )
+        .with_price(Price::from(prices.0));
+        expected.avg_px = prices.1;
+        expected.cancel_reason = reason.map(ToString::to_string);
+
+        assert_eq!(report, expected);
+    }
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_sandbox_fill_history_reports_every_row() {
+    let page = serde_json::from_str(&load_test_fixture("http_fills_sandbox.json")).unwrap();
+    let mut venue =
+        ReportsVenue::new(AccountType::Cash, [("/orders/historical/fills", page)]).await;
+    venue.load_spot();
+    let account_id = venue.client.account_id();
+
+    let reports = venue
+        .client
+        .http_client
+        .request_fill_reports(account_id, None, None, None, None, None)
+        .await
+        .unwrap();
+
+    let expected = [
+        (
+            "37f17b89-cd9e-41eb-9187-2df6aa72f895",
+            "d006d1e0-cf64-4cdf-8fe1-8441221cd96f",
+            OrderSide::Sell,
+            ("0.00137199", "70000.44", "0.38 USD"),
+            LiquiditySide::Maker,
+            "2024-06-27T20:32:06.568973Z",
+        ),
+        (
+            "439e8aa4-47ab-48f6-bb44-33907960e92f",
+            "0b639999-60d1-4b9c-bf2e-90b3b5f48dfd",
+            OrderSide::Buy,
+            ("1.00000000", "60000.44", "480.00 USD"),
+            LiquiditySide::NoLiquiditySide,
+            "2024-06-18T19:59:10.102220957Z",
+        ),
+        (
+            "48c3142a-3601-40b0-bb42-ac88872fe40a",
+            "2a013f5a-f8e1-4f73-b15b-336fcf4d88d6",
+            OrderSide::Buy,
+            ("1.00000000", "61000.44", "488.00 USD"),
+            LiquiditySide::NoLiquiditySide,
+            "2024-06-18T19:58:42.263681859Z",
+        ),
+    ];
+
+    assert_eq!(reports.len(), expected.len());
+
+    for (report, row) in reports.into_iter().zip(expected) {
+        let (venue_order_id, trade_id, side, (qty, px, commission), liquidity_side, time) = row;
+
+        let expected = FillReport::new(
+            account_id,
+            instrument_id(CASH_PRODUCT),
+            VenueOrderId::from(venue_order_id),
+            TradeId::from(trade_id),
+            side,
+            Quantity::from(qty),
+            Price::from(px),
+            Money::from(commission),
+            liquidity_side,
+            None,
+            None,
+            parse_rfc3339_timestamp(time).unwrap(),
+            report.ts_init,
+            Some(report.report_id),
+        );
+
+        assert_eq!(report, expected);
+    }
+}
+
+#[rstest]
+#[case::trigger_status("trigger_status")]
+#[case::placement_source("order_placement_source")]
+#[tokio::test]
+async fn test_order_history_ignores_unrecognized_annotation(
+    #[case] field: &str,
+    #[values(AccountType::Cash, AccountType::Margin)] account_type: AccountType,
+) {
+    let (product_id, product_type) = match account_type {
+        AccountType::Margin => (CFM_PRODUCT, "FUTURE"),
+        _ => (CASH_PRODUCT, "SPOT"),
+    };
+
+    let supported = order(product_id, product_type, "OPEN", ORDER_ID);
+    let sibling = order(product_id, product_type, "CANCELLED", "sibling");
+    let mut unrecognized = supported.clone();
+    unrecognized[field] = json!("NEW_VALUE");
+    let mut pages = Vec::new();
+
+    for row in [supported, unrecognized] {
+        let page = json!({"orders": [row, sibling.clone()]});
+        let mut venue = ReportsVenue::new(account_type, [("/orders/historical/batch", page)]).await;
+        venue.load_spot();
+        venue.load_future();
+        let reports = venue
+            .client
+            .http_client
+            .request_order_status_reports(venue.client.account_id(), None, false, None, None, None)
+            .await
+            .unwrap();
+        pages.push(reports);
+    }
+
+    let mut expected = pages.remove(0);
+    let reports = pages.remove(0);
+    for (expected, report) in expected.iter_mut().zip(&reports) {
+        expected.report_id = report.report_id;
+        expected.ts_init = report.ts_init;
+    }
+
+    assert_eq!(expected.len(), 2);
+    assert_eq!(reports, expected);
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_order_history_isolates_invalid_order_ids(
+    #[values(AccountType::Cash, AccountType::Margin)] account_type: AccountType,
+) {
+    let (product_id, product_type) = match account_type {
+        AccountType::Margin => (CFM_PRODUCT, "FUTURE"),
+        _ => (CASH_PRODUCT, "SPOT"),
+    };
+
+    let mut external = order(product_id, product_type, "OPEN", "external");
+    external["client_order_id"] = json!("client-é");
+    let page = json!({"orders": [
+        order(product_id, product_type, "FILLED", ""),
+        external,
+        order(product_id, product_type, "OPEN", ORDER_ID),
+    ]});
+    let mut venue = ReportsVenue::new(account_type, [("/orders/historical/batch", page)]).await;
+    venue.load_spot();
+    venue.load_future();
+    let cmd = GenerateOrderStatusReportsBuilder::default()
+        .open_only(false)
+        .ts_init(UnixNanos::default())
+        .build()
+        .unwrap();
+
+    let requested = venue
+        .client
+        .http_client
+        .request_order_status_reports(venue.client.account_id(), None, false, None, None, None)
+        .await
+        .unwrap();
+    let generated = venue
+        .client
+        .generate_order_status_reports(&cmd)
+        .await
+        .unwrap();
+
+    for reports in [requested, generated] {
+        let ids: Vec<_> = reports
+            .iter()
+            .map(|report| (report.venue_order_id, report.client_order_id))
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                (VenueOrderId::from("external"), None),
+                (
+                    VenueOrderId::from(ORDER_ID),
+                    Some(ClientOrderId::from(CLIENT_ORDER_ID))
+                ),
+            ]
+        );
+    }
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_targeted_order_report_omits_invalid_client_order_id() {
+    let mut row = order(CASH_PRODUCT, "SPOT", "OPEN", ORDER_ID);
+    let mut reports = Vec::new();
+
+    for client_order_id in [CLIENT_ORDER_ID, " "] {
+        row["client_order_id"] = json!(client_order_id);
+        let response = json!({"order": row});
+
+        let mut venue = ReportsVenue::new(
+            AccountType::Cash,
+            [("/orders/historical/venue-order-1", response)],
+        )
+        .await;
+
+        venue.load_spot();
+        let cmd = GenerateOrderStatusReportBuilder::default()
+            .venue_order_id(Some(VenueOrderId::from(ORDER_ID)))
+            .ts_init(UnixNanos::default())
+            .build()
+            .unwrap();
+        let report = venue
+            .client
+            .generate_order_status_report(&cmd)
+            .await
+            .unwrap()
+            .unwrap();
+        reports.push(report);
+    }
+
+    let [mut expected, report] = <[OrderStatusReport; 2]>::try_from(reports).unwrap();
+    expected.client_order_id = None;
+    expected.report_id = report.report_id;
+    expected.ts_init = report.ts_init;
+    assert_eq!(report, expected);
+}
+
+#[rstest]
+#[case::order_id("order_id", "")]
+#[case::trade_id("trade_id", "1111111111111111111111111111111111111")]
+#[tokio::test]
+async fn test_fill_history_skips_invalid_id(
+    #[case] field: &str,
+    #[case] value: &str,
+    #[values(AccountType::Cash, AccountType::Margin)] account_type: AccountType,
+) {
+    let (product_id, product_type) = match account_type {
+        AccountType::Margin => (CFM_PRODUCT, "FUTURE"),
+        _ => (CASH_PRODUCT, "SPOT"),
+    };
+
+    let now = get_atomic_clock_realtime().get_time_ns();
+    let mut page: Value = serde_json::from_str(&load_test_fixture("http_fills.json")).unwrap();
+    for fill in page["fills"].as_array_mut().unwrap() {
+        fill["order_id"] = json!(ORDER_ID);
+        fill["product_id"] = json!(product_id);
+        fill["side"] = json!("BUY");
+        fill["size"] = json!("3");
+        fill["price"] = json!("45125");
+        fill["trade_time"] = json!(now.to_datetime_utc().to_string());
+    }
+
+    page["fills"][0][field] = json!(value);
+    let row = order(product_id, product_type, "OPEN", ORDER_ID);
+    let responses = [
+        ("/orders/historical/batch", json!({"orders": []})),
+        ("/orders/historical/fills", page),
+        ("/cfm/positions", json!({"positions": []})),
+    ]
+    .into_iter()
+    .chain(active_order_pages(json!({"orders": [row]})));
+    let mut venue = ReportsVenue::new(account_type, responses).await;
+    venue.load_spot();
+    venue.load_future();
+
+    let reports = venue
+        .client
+        .http_client
+        .request_fill_reports(venue.client.account_id(), None, None, None, None, None)
+        .await
+        .unwrap();
+    let status = venue
+        .client
+        .generate_mass_status(Some(60))
+        .await
+        .unwrap()
+        .unwrap();
+
+    let trade_id = TradeId::from("1111-11111-111112");
+    let requested: Vec<_> = reports.iter().map(|fill| fill.trade_id).collect();
+    let fills = status.fill_reports();
+    let generated: Vec<_> = fills.values().flatten().map(|fill| fill.trade_id).collect();
+    assert_eq!(requested, [trade_id]);
+    assert_eq!(generated, [trade_id]);
+    assert!(!status.reports_complete());
+}
+
+#[rstest]
+#[case::documented("UNKNOWN_LIQUIDITY_INDICATOR")]
+#[case::existing("UNKNOWN")]
+#[case::unrecognized("NEW_VALUE")]
+#[tokio::test]
+async fn test_fill_history_keeps_fill_without_liquidity_side(
+    #[case] indicator: &str,
+    #[values(AccountType::Cash, AccountType::Margin)] account_type: AccountType,
+) {
+    let product_id = match account_type {
+        AccountType::Margin => CFM_PRODUCT,
+        _ => CASH_PRODUCT,
+    };
+
+    let mut supported: Value = serde_json::from_str(&load_test_fixture("http_fills.json")).unwrap();
+    for fill in supported["fills"].as_array_mut().unwrap() {
+        fill["product_id"] = json!(product_id);
+        fill["size"] = json!("3");
+        fill["price"] = json!("45125");
+    }
+
+    let mut changed = supported.clone();
+    changed["fills"][0]["liquidity_indicator"] = json!(indicator);
+    let mut pages = Vec::new();
+
+    for page in [supported, changed] {
+        let mut venue = ReportsVenue::new(account_type, [("/orders/historical/fills", page)]).await;
+        venue.load_spot();
+        venue.load_future();
+        let reports = venue
+            .client
+            .http_client
+            .request_fill_reports(venue.client.account_id(), None, None, None, None, None)
+            .await
+            .unwrap();
+        pages.push(reports);
+    }
+
+    let mut expected = pages.remove(0);
+    let reports = pages.remove(0);
+    for (expected, report) in expected.iter_mut().zip(&reports) {
+        expected.report_id = report.report_id;
+        expected.ts_init = report.ts_init;
+    }
+
+    assert_eq!(expected.len(), 2);
+    assert_eq!(expected[0].liquidity_side, LiquiditySide::Maker);
+    expected[0].liquidity_side = LiquiditySide::NoLiquiditySide;
+    assert_eq!(reports, expected);
 }
 
 #[rstest]
@@ -675,6 +1095,10 @@ async fn test_bulk_order_reports_prefer_confirmed_terminal_status(
         Some(json!({"orders": [order]}))
     },
     "Failed to parse Coinbase order venue-order-1 for BTC-USD"
+)]
+#[case::invalid_order_id(
+    Some(json!({"orders": [order(CASH_PRODUCT, "SPOT", "EDIT_QUEUED", "")]})),
+    "Failed to parse Coinbase order  for BTC-USD"
 )]
 #[tokio::test]
 async fn test_bulk_order_reports_fail_when_active_coverage_is_unavailable(

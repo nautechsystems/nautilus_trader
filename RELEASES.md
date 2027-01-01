@@ -6,32 +6,59 @@ Released on TBD (UTC).
 
 - Added `DataActor` streaming data subscriptions and unsubscriptions without a native core
 - Added support for `Strategy` order, position, query, portfolio, and market exit calls without a native core
+- Added `ExecutionAlgorithm::submit_params` and spawn, order, and subscription calls without a native core
 - Added Python `SplitAlgorithm` and `TwapAlgorithm` for `add_exec_algorithm` on engines and nodes
 - Added `SplitAlgorithm` pacing and bounded retries for local rate limit denials of child orders
 - Added Python classes for the bundled example strategies, `DataTester`, and `ExecTester`
 - Added `StrategyConfig.cancel_algo_orders_on_start` to request cancellation of algorithm orders on start
 - Added `Strategy::submit_order_with` and `submit_order_list_with` builders for order submission options
 - Added risk `initial_trading_state` and `LiveNodeHandle.set_trading_state` (#5556), thanks for reporting @raphaelnz
+- Added `ComponentStateChanged` lifecycle events and subscriptions for actors, strategies, execution algorithms, `Controller`, and `Trader`
 - Added optional `max_quote_age_ns` for aggregated spread leg quotes (#6004), thanks @faysou
+- Added an option to disable reduce-only for `ExecTester` bracket exits (#6080), thanks @faysou
 - Added support for Binance Global Spot order book snapshots up to 7,500 levels per side
+- Added FinFeed WebSocket streaming for live Polymarket and Kalshi quotes and trades
+- Added Parquet catalog support and Python constructors for `GridNewsEvent` and `GridNewsSource`
+- Added `GridNewsEvent.withheld` to mark historical items that GridNews withholds from its stream
+- Added value equality, hashing, and `repr` for Python `GridNewsEvent` and `GridNewsSource`
+- Added a dedicated default host for Kalshi REST `GET` requests (#6065), thanks @wangschien
 
 ### Breaking Changes
 
 - Removed Python `add_builtin_actor`; pass a constructed `DataTester` to `LiveNode.add_actor`
 - Removed Python `add_builtin_strategy`; pass a constructed strategy to `add_strategy`
 - Removed Python `add_native_exec_algorithm`; pass a constructed `TwapAlgorithm` to `add_exec_algorithm`
+- Removed `BacktestExecutionClient::drain_queued_events`; `BacktestEngine` drains events internally
+- Removed unused `frozen_account` parameter from `BacktestExecutionClient::new`
+- Removed unused `cache` parameter from `BacktestDataClient::new`
+- Removed unused `DataTesterConfig.stats_interval_secs`; drop it and pass later Python arguments by keyword
 - Replaced `Position::inverse_entry_notional_closed` with `entry_value_closed`, which excludes the multiplier
 - Replaced positional `OrderFactory` and `OrderApi` order methods with `bon` builders finalized with `.call()`
 - Renamed `Position::inverse_gross_pnl_closed` to `gross_pnl_closed`
 - Changed position `realized_return` to divide total closing PnL by the entry value of the closed quantity
 - Changed order, fill, and mass-status Arrow columns; migrate catalogs before filtering on new columns
+- Changed `Strategy` facade, timer, denial, and pending-marker overrides to direct calls; enforce limits in risk engine
+- Changed `ExecutionAlgorithm` command routing to bypass `execute` overrides; implement `on_order` or `on_order_list`
+- Changed `ExecutionAlgorithm` facade and event-generation overrides to direct calls; use command or event hooks
 - Changed Python `StrategyConfig` argument order after `market_exit_reduce_only`; pass later arguments by keyword
 - Changed exhaustive `RiskEngineConfig`/`LiveRiskEngineConfig` literals to require `initial_trading_state` (`Active`)
 - Changed Python `FillReport` and `OrderStatusReport` `to_dict()["avg_px"]` to `str | None`. Parse `str` with `Decimal`
 - Changed Python `ExecutionMassStatus.to_dict()` to encode nested `avg_px` values as strings when set
 - Changed Python `@customdataclass` `to_dict()` to encode set `Decimal` fields as `str`; parse `str` with `Decimal`
+- Changed `RedbBackend::run_dir` and `run_path` to return `Result`; handle `EventStoreError`
+- Changed exhaustive `ExecTesterConfig` literals to require `bracket_exit_reduce_only` (`true`) (#6080), thanks @faysou
+- Changed exhaustive `FinFeedDataClientConfig` literals to require `ws` (use `..Default::default()`)
+- Changed exhaustive `GridNewsEvent` literals to require `withheld`
+- Changed exhaustive Kalshi client config literals to require `base_url_http_read` (`None`) (#6065), thanks @wangschien
+- Changed live Kraken Futures to Unified WebSocket. Remove v1 `ws_public_url` overrides (#6056), thanks @zhaow-de
+- Changed `KrakenWsChannelParams` literals to require `asset_class`. Use `None` for Spot (#6056), thanks @zhaow-de
+- Changed live Kraken Futures `TradeTick.trade_id` to use numeric feed IDs (#6056), thanks @zhaow-de
+- Changed exhaustive matches to cover `KrakenAssetClass::Derivatives` (#6056), thanks @zhaow-de
+- Changed exhaustive matches to cover `KrakenSpotWsMessage::DerivativesTicker` (#6056), thanks @zhaow-de
 
 ### Security
+
+- Fixed `RedbBackend` accessing files outside the instance directory and retention selecting them for reclamation
 
 ### Fixes
 
@@ -52,8 +79,24 @@ Released on TBD (UTC).
 - Fixed Parquet consolidation and migration rejecting Arrow records written back from a catalog query
 - Fixed Python `LiveNode` runs omitting the underlying cause of reconciliation and component startup failures
 - Fixed Python `@customdataclass` JSON, Arrow, and Parquet catalog round trips for `Decimal` fields
+- Fixed Python `OrderTriggered` and `OrderModifyRejected` `to_dict()` encoding unset IDs as `"None"`
+- Fixed Python `AccountState` `to_dict()` encoding unset `base_currency` as `"None"`; `from_dict()` accepts both
+- Fixed Python `InstrumentClose.__repr__` returning `InstrumentStatus` instead of `InstrumentClose`
 - Fixed recurring calendar time bar schedules drifting off the calendar grid (#6002), thanks @faysou
+- Fixed continuous futures to keep the old contract at the roll timestamp (#6032), thanks @faysou
 - Fixed reconciliation replacing valid fills after position flips (#6003), thanks @yutianjiang39
+- Fixed `next_bid_price` and `next_ask_price` to return `None` on decimal overflow without a tick scheme
+- Fixed `SyntheticInstrument` to return a validation error for `price_precision` 128 without `defi`
+- Fixed `AccountState::has_same_balances_and_margins` to compare all values and counts per key
+- Fixed `NautilusDataType` round trips for custom type names beginning with `Custom:`
+- Fixed FFI `quote_tick_eq` aborting on unequal quotes instead of returning `0`
+- Fixed `StopOrderAny::stop_px` returning `activation_price` after trailing stop activation
+- Fixed `nautilus-testkit` placing downloaded files at the target path before checksum verification
+- Fixed `ExecTester` panicking on batched limit pairs by capping `order_display_qty` at the order quantity
+- Fixed `DataTester` to send venue instrument requests in the configured order
+- Fixed `DataTester` to log errors from instrument and book snapshot requests
+- Fixed duplicate client and engine shutdown when backtests abort during startup or finalization
+- Fixed `FXRolloverInterestModule` to log rollover totals sorted by currency code
 - Fixed Binance Spot sending `icebergQty` when `display_qty` is not below the order quantity
 - Fixed Binance book snapshot and bulk instrument requests hanging on failure or cancellation
 - Fixed Binance trade, bar, and open interest requests hanging on failure or cancellation
@@ -64,6 +107,10 @@ Released on TBD (UTC).
 - Fixed Binance historical trades to use the venue trade time for `ts_init`
 - Fixed Binance historical bars becoming available for replay before the candle closed
 - Fixed Binance Futures accepting oversized order book depths for snapshots and delta subscriptions
+- Fixed Binance Futures `QueryOrder` to recover missed fills with venue trade IDs and commissions
+- Fixed Binance Futures WebSocket `LIMIT` updates to use transaction time (`T`) for `OrderUpdated.ts_event`
+- Fixed Binance Futures orders staying `SUBMITTED` when reconciliation found fills before stream acknowledgment
+- Fixed Binance Futures cancels targeting a venue order ID that belongs to another cached order
 - Fixed Bybit execution startup to wait for authentication on all required WebSocket connections
 - Fixed Bybit clients accepting official endpoints for the wrong environment, product, or stream
 - Fixed `bybit-flatten` falling back to Mainnet on invalid network flags or a malformed `.env` file
@@ -96,6 +143,7 @@ Released on TBD (UTC).
 - Fixed OKX event contracts losing their series on partial WebSocket updates and REST lookups by ID
 - Fixed Polymarket session authorizations reusing a failed batch nonce (#6039), thanks @imbolc
 - Fixed Polymarket reporting empty Relayer status lookups as submit errors (#6049), thanks @imbolc
+- Fixed Polymarket ignoring tick size corrections in book snapshots (#6054), thanks @imbolc
 - Fixed Polymarket position wait panicking on large timeouts (#6061), thanks @imbolc
 
 ### Internal Improvements
@@ -103,6 +151,12 @@ Released on TBD (UTC).
 - Replaced Taplo with Tombi v1.12.2 for TOML formatting
 - Replaced `ArrayDeque` with `VecDeque` in indicators and removed the `arraydeque` dependency
 - Optimized memory use when encoding small batches of records from JSON to Arrow
+- Refined order, position, order book, account, and DeFi pool internals in the domain model
+- Refined `DataTester` subscriptions, `ExecTester` order handling, and download checksum checks
+- Refined backtest engine, simulated exchange, and simulation module internals
+- Improved the Tokio usage check to recognize split test modules (#6076), thanks @faysou
+- Improved stub formatting for symlinked `TMPDIR` and Ruff outside `PATH` (#6079), thanks @faysou
+- Refined Databento live session handling, historical range queries, and DBN record dispatch
 - Improved test coverage for Hyperliquid compact `l2` depth-only stream recovery
 - Improved Kalshi resting order recovery query reuse and test coverage (#6046), thanks @wangschien
 - Added deterministic simulation tests for Lighter market data and order execution
@@ -111,11 +165,14 @@ Released on TBD (UTC).
 - Optimized queue position updates in L1 backtests with queue tracking enabled
 - Optimized `OrderBook::get_avg_px_for_quantity` when the `defi` feature is disabled
 - Optimized raw value validation in `Quantity::from_raw_checked`
+- Optimized order fill voids and fill price restatements
+- Optimized `SimulatedExchange` liquidation checks to avoid cloning cached account and positions
 - Upgraded Rust (MSRV) to 1.101.0
 - Upgraded `cargo-binstall` tool to v1.31.0
 - Upgraded `cargo-codspeed` tool to v6.2.0
 - Upgraded `cargo-nextest` tool to v0.9.154
 - Upgraded `cargo-vet` tool to v0.10.5
+- Upgraded `lychee` tool to v0.25.0
 - Upgraded `osv-scanner` tool to v2.8.1
 - Upgraded `prek` tool to v0.6.2
 - Upgraded `uv` tool to v0.14.0
@@ -125,16 +182,23 @@ Released on TBD (UTC).
 - Upgraded `shellcheck-py` pre-commit hook to v0.12.0.1
 - Upgraded `uv` pre-commit hook to v0.14.0
 - Upgraded `alloy` crate to v2.9.1
+- Upgraded `arrow` and `parquet` crates to v60.3.0
 - Upgraded `async-trait` crate to v0.1.95
+- Upgraded `bon` crate to v3.11.0
 - Upgraded `codspeed-criterion-compat` crate to v6.2.0
 - Upgraded `databento` crate to v0.66.0
+- Upgraded `datafusion` crate to v56.1.0
+- Upgraded `flate2` crate to v1.2.0
 - Upgraded `libc` crate to v0.2.192
 - Upgraded `object_store` crate to v0.14.3
+- Upgraded `proc-macro2` crate to v1.0.113
+- Upgraded `redis` crate to v1.8.6
 - Upgraded `thiserror` crate to v2.0.24
-- Upgraded `tokio` crate to v1.55.0
+- Upgraded `tokio` crate to v1.55.1
 - Upgraded `uuid` crate to v1.30.0
 - Upgraded `linkify-it-py` package (dev) to v2.2.3
 - Upgraded `myst-parser` package (dev) to v5.2.1
+- Upgraded `plotly` package to v7.3.0
 - Upgraded `pyarrow` package (test) to v27.0.0
 - Upgraded `ruff` package (dev) and pre-commit hook to v0.17.8
 - Upgraded `ty` package (dev) to v1.5.0
@@ -142,8 +206,10 @@ Released on TBD (UTC).
 
 ### Documentation Updates
 
+- Clarified when the data engine warns about skipped catalog write-back (#6078), thanks @faysou
 - Documented Binance snapshot weights, historical request limits, and replay timestamps
 - Added Bybit guidance on endpoint overrides and network selection for `bybit-flatten`
+- Added a GridNews tutorial for detecting NVDA news bursts in a backtest and on the live stream
 - Clarified how Hyperliquid recovers stale depth-only streams on `l2` and `l2Book`
 - Corrected Hyperliquid WebSocket message limit and reconnect documentation (#6041), thanks @imbolc
 - Clarified how OKX data and execution clients use `load_spreads` for discovery and order reporting

@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -177,26 +177,13 @@ impl FullMath {
     ///
     /// # Errors
     ///
-    /// Returns an error if `b` is zero or if the rounded quotient would overflow `U256`.
+    /// Returns an error if `b` is zero.
     pub fn div_rounding_up(a: U256, b: U256) -> anyhow::Result<U256> {
         if b.is_zero() {
             anyhow::bail!("Cannot divide by zero");
         }
 
-        let quotient = a / b;
-        let remainder = a % b;
-
-        // Add 1 if there's a remainder (equivalent to gt(mod(x, y), 0) in assembly)
-        if remainder > U256::ZERO {
-            // Check for overflow before incrementing
-            if quotient == U256::MAX {
-                anyhow::bail!("Result would overflow 256 bits");
-            }
-
-            Ok(quotient + U256::from(1))
-        } else {
-            Ok(quotient)
-        }
+        Ok(a.div_ceil(b))
     }
 
     /// Computes the integer square root of a 256-bit unsigned integer using the Babylonian method
@@ -204,10 +191,6 @@ impl FullMath {
     pub fn sqrt(x: U256) -> U256 {
         if x.is_zero() {
             return U256::ZERO;
-        }
-
-        if x == U256::from(1_u128) {
-            return U256::from(1_u128);
         }
 
         let mut z = x;

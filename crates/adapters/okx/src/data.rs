@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -1220,7 +1220,11 @@ impl OKXDataClient {
                 funding_cache.clear();
 
                 book_sync.reset_sequences(book_channels, book_channel_scope);
-                if !snapshot_timeout.is_zero() {
+
+                // Without a transport to recover on, books stay unowned and ask on their next frame
+                if let Some(ws_client) = recovery_ws
+                    && !snapshot_timeout.is_zero()
+                {
                     let pending_count = book_sync.seed_pending_snapshots(
                         book_channels,
                         book_channel_scope,
@@ -1231,7 +1235,7 @@ impl OKXDataClient {
                     if pending_count > 0 {
                         spawn_recovery_monitor(
                             book_sync.clone(),
-                            recovery_ws.cloned(),
+                            ws_client.clone(),
                             Arc::clone(book_channels),
                             book_channel_scope,
                             snapshot_timeout,
@@ -3992,7 +3996,13 @@ mod tests {
         let tracker = BookSyncTracker::default();
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         let ws_client = OKXWebSocketClient::default();
-        let mut handle = book_handler(&channels, &tracker, sender.into(), Some(ws_client));
+        let mut handle = book_handler(
+            &channels,
+            &tracker,
+            sender.into(),
+            Some(ws_client),
+            Duration::ZERO,
+        );
         let now = Instant::now();
         channels.insert(id, previous);
         let retired = tracker.record_subscription(id, now, SnapshotGate::default());
@@ -4108,7 +4118,13 @@ mod tests {
         let timeout = Duration::from_secs(3);
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         let ws_client = OKXWebSocketClient::default();
-        let mut handle = book_handler(&channels, &tracker, sender.into(), Some(ws_client));
+        let mut handle = book_handler(
+            &channels,
+            &tracker,
+            sender.into(),
+            Some(ws_client),
+            Duration::ZERO,
+        );
 
         let wait = tracker.record_subscription(id, now, SnapshotGate::default());
         handle(book_frame(channel, true, "7"));
@@ -4135,8 +4151,12 @@ mod tests {
         handle(frame);
 
         assert!(receiver.is_empty());
+        let expired = tracker.claim_expired_snapshot_recoveries(&channels, scope, now + timeout);
         assert_eq!(
-            tracker.take_expired_snapshots(&channels, scope, now + timeout),
+            expired
+                .iter()
+                .map(|(signal, ..)| *signal)
+                .collect::<Vec<_>>(),
             [BookSyncSignal {
                 instrument_id: id,
                 kind: BookSyncSignalKind::SnapshotMissing
@@ -4172,6 +4192,7 @@ mod tests {
         book_sync: &BookSyncTracker,
         sender: EventSender<DataEvent>,
         recovery_ws: Option<OKXWebSocketClient>,
+        snapshot_timeout: Duration,
     ) -> impl FnMut(OKXWsMessage) {
         let instrument_id = InstrumentId::from("OMI-USD.OKX");
         let mut pair = currency_pair_btcusdt();
@@ -4218,7 +4239,7 @@ mod tests {
                 &index_ticker_map,
                 &option_greeks_subs,
                 BookChannelScope::Public,
-                Duration::ZERO,
+                snapshot_timeout,
                 &tasks,
                 &clock,
             );
@@ -4226,14 +4247,24 @@ mod tests {
     }
 
     #[rstest]
-    fn rpi_missing_recovery_transport_restores_on_next_snapshot() {
+    #[case::disabled_deadline(Duration::ZERO)]
+    #[case::normal_deadline(Duration::from_secs(3))]
+    fn rpi_missing_recovery_transport_restores_on_next_snapshot(
+        #[case] snapshot_timeout: Duration,
+    ) {
         let instrument_id = InstrumentId::from("OMI-USD.OKX");
         let book_channels = Arc::new(AtomicMap::new());
         book_channels.insert(instrument_id, OKXBookChannel::BooksRpi);
         let book_sync = BookSyncTracker::default();
         book_sync.record_subscription(instrument_id, Instant::now(), SnapshotGate::default());
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
-        let mut handle = book_handler(&book_channels, &book_sync, sender.into(), None);
+        let mut handle = book_handler(
+            &book_channels,
+            &book_sync,
+            sender.into(),
+            None,
+            snapshot_timeout,
+        );
         let snapshot = rpi_book_message("ws_books_rpi_snapshot.json");
         let update = rpi_book_message("ws_books_rpi_update.json");
         let mut gap = rpi_book_message("ws_books_rpi_update.json");
@@ -4273,6 +4304,15 @@ mod tests {
         ));
 
         handle(OKXWsMessage::Reconnected);
+        assert!(
+            book_sync
+                .claim_expired_snapshot_recoveries(
+                    &book_channels,
+                    BookChannelScope::Public,
+                    Instant::now() + snapshot_timeout
+                )
+                .is_empty()
+        );
         handle(recovered_snapshot);
         assert!(matches!(receiver.try_recv(), Ok(DataEvent::Data(_))));
         assert!(matches!(

@@ -9,10 +9,21 @@
       "clOrdId": "O-spread-entry",
       "fillPx": "1.20",
       "fillSz": "5",
+      "state": "filled",
       "side": "buy",
       "execType": "T",
-      "feeCcy": "USDT",
-      "fee": "-0.01",
+      "legs": [
+        {
+          "instId": "ETH-USD-SWAP",
+          "fee": "-0.00000152",
+          "feeCcy": "ETH"
+        },
+        {
+          "instId": "ETH-USD-231229",
+          "fee": "-0.00000152",
+          "feeCcy": "ETH"
+        }
+      ],
       "ts": "1700000001000"
     }
   ]

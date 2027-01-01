@@ -34,15 +34,22 @@ simulation = [
   "nautilus-network/simulation",
 ]
 
+[package.metadata.cargo-machete]
+ignored = [
+  "arrow", # Used by code that `arrow_custom_data` generates
+]
+
 [dependencies]
 nautilus-common = { workspace = true, features = ["live"] }
 nautilus-core = { workspace = true }
 nautilus-live = { workspace = true }
 nautilus-model = { workspace = true }
 nautilus-network = { workspace = true, features = ["transport-sockudo"] }
+nautilus-serialization = { workspace = true, features = ["arrow"] }
 nautilus-system = { workspace = true, optional = true }
 
 anyhow = { workspace = true }
+arrow = { workspace = true }
 async-trait = { workspace = true }
 bon = { workspace = true }
 futures-util = { workspace = true }
@@ -51,6 +58,7 @@ log = { workspace = true }
 parking_lot = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+strum = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 url = { workspace = true }

@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -18,11 +18,7 @@ use nautilus_core::{
     UUID4, UnixNanos,
     python::{IntoPyObjectNautilusExt, serialization::from_dict_pyo3, to_pyvalue_err},
 };
-use pyo3::{
-    basic::CompareOp,
-    prelude::*,
-    types::{PyDict, PyList},
-};
+use pyo3::{basic::CompareOp, prelude::*, types::PyDict};
 use rust_decimal::Decimal;
 use ustr::Ustr;
 
@@ -387,141 +383,55 @@ impl OrderInitialized {
         dict.set_item("event_id", self.event_id.to_string())?;
         dict.set_item("ts_event", self.ts_event.as_u64())?;
         dict.set_item("ts_init", self.ts_init.as_u64())?;
-        match self.price {
-            Some(price) => dict.set_item("price", price.to_string())?,
-            None => dict.set_item("price", py.None())?,
-        }
-
-        match self.activation_price {
-            Some(activation_price) => {
-                dict.set_item("activation_price", activation_price.to_string())?;
-            }
-            None => dict.set_item("activation_price", py.None())?,
-        }
-
-        match self.trigger_price {
-            Some(trigger_price) => dict.set_item("trigger_price", trigger_price.to_string())?,
-            None => dict.set_item("trigger_price", py.None())?,
-        }
-
-        match self.trigger_type {
-            Some(trigger_type) => dict.set_item("trigger_type", trigger_type.to_string())?,
-            None => dict.set_item("trigger_type", py.None())?,
-        }
-
-        match self.limit_offset {
-            Some(limit_offset) => dict.set_item("limit_offset", limit_offset.to_string())?,
-            None => dict.set_item("limit_offset", py.None())?,
-        }
-
-        match self.trailing_offset {
-            Some(trailing_offset) => {
-                dict.set_item("trailing_offset", trailing_offset.to_string())?;
-            }
-            None => dict.set_item("trailing_offset", py.None())?,
-        }
-
-        match self.trailing_offset_type {
-            Some(trailing_offset_type) => {
-                dict.set_item("trailing_offset_type", trailing_offset_type.to_string())?;
-            }
-            None => dict.set_item("trailing_offset_type", py.None())?,
-        }
-
-        match self.expire_time {
-            Some(expire_time) => dict.set_item("expire_time", expire_time.as_u64())?,
-            None => dict.set_item("expire_time", py.None())?,
-        }
-
-        match self.display_qty {
-            Some(display_qty) => dict.set_item("display_qty", display_qty.to_string())?,
-            None => dict.set_item("display_qty", py.None())?,
-        }
-
-        match self.emulation_trigger {
-            Some(emulation_trigger) => {
-                dict.set_item("emulation_trigger", emulation_trigger.to_string())?;
-            }
-            None => dict.set_item("emulation_trigger", py.None())?,
-        }
-
-        match self.trigger_instrument_id {
-            Some(trigger_instrument_id) => {
-                dict.set_item("trigger_instrument_id", trigger_instrument_id.to_string())?;
-            }
-            None => dict.set_item("trigger_instrument_id", py.None())?,
-        }
-
-        match self.contingency_type {
-            Some(contingency_type) => {
-                dict.set_item("contingency_type", contingency_type.to_string())?;
-            }
-            None => dict.set_item("contingency_type", py.None())?,
-        }
-
-        match self.order_list_id {
-            Some(order_list_id) => dict.set_item("order_list_id", order_list_id.to_string())?,
-            None => dict.set_item("order_list_id", py.None())?,
-        }
-
-        match &self.linked_order_ids {
-            Some(linked_order_ids) => {
-                let py_linked_order_ids = PyList::empty(py);
-                for linked_order_id in linked_order_ids {
-                    py_linked_order_ids.append(linked_order_id.to_string())?;
-                }
-
-                dict.set_item("linked_order_ids", py_linked_order_ids)?;
-            }
-            None => dict.set_item("linked_order_ids", py.None())?,
-        }
-
-        match self.parent_order_id {
-            Some(parent_order_id) => {
-                dict.set_item("parent_order_id", parent_order_id.to_string())?;
-            }
-            None => dict.set_item("parent_order_id", py.None())?,
-        }
-
-        match self.exec_algorithm_id {
-            Some(exec_algorithm_id) => {
-                dict.set_item("exec_algorithm_id", exec_algorithm_id.to_string())?;
-            }
-            None => dict.set_item("exec_algorithm_id", py.None())?,
-        }
-
-        match &self.exec_algorithm_params {
-            Some(exec_algorithm_params) => {
-                let py_exec_algorithm_params = PyDict::new(py);
-                for (key, value) in exec_algorithm_params {
-                    py_exec_algorithm_params.set_item(key.to_string(), value.to_string())?;
-                }
-
-                dict.set_item("exec_algorithm_params", py_exec_algorithm_params)?;
-            }
-            None => dict.set_item("exec_algorithm_params", py.None())?,
-        }
-
-        match self.exec_spawn_id {
-            Some(exec_spawn_id) => dict.set_item("exec_spawn_id", exec_spawn_id.to_string())?,
-            None => dict.set_item("exec_spawn_id", py.None())?,
-        }
-
-        match &self.tags {
-            Some(tags) => dict.set_item(
-                "tags",
-                tags.iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<String>>(),
-            )?,
-            None => dict.set_item("tags", py.None())?,
-        }
-
-        match self.causation_id {
-            Some(causation_id) => dict.set_item("causation_id", causation_id.to_string())?,
-            None => dict.set_item("causation_id", py.None())?,
-        }
-
+        dict.set_item("price", self.price.map(|x| x.to_string()))?;
+        dict.set_item(
+            "activation_price",
+            self.activation_price.map(|x| x.to_string()),
+        )?;
+        dict.set_item("trigger_price", self.trigger_price.map(|x| x.to_string()))?;
+        dict.set_item("trigger_type", self.trigger_type.map(|x| x.to_string()))?;
+        dict.set_item("limit_offset", self.limit_offset.map(|x| x.to_string()))?;
+        dict.set_item(
+            "trailing_offset",
+            self.trailing_offset.map(|x| x.to_string()),
+        )?;
+        dict.set_item(
+            "trailing_offset_type",
+            self.trailing_offset_type.map(|x| x.to_string()),
+        )?;
+        dict.set_item("expire_time", self.expire_time.map(|x| x.as_u64()))?;
+        dict.set_item("display_qty", self.display_qty.map(|x| x.to_string()))?;
+        dict.set_item(
+            "emulation_trigger",
+            self.emulation_trigger.map(|x| x.to_string()),
+        )?;
+        dict.set_item(
+            "trigger_instrument_id",
+            self.trigger_instrument_id.map(|x| x.to_string()),
+        )?;
+        dict.set_item(
+            "contingency_type",
+            self.contingency_type.map(|x| x.to_string()),
+        )?;
+        dict.set_item("order_list_id", self.order_list_id.map(|x| x.to_string()))?;
+        dict.set_item(
+            "linked_order_ids",
+            self.linked_order_ids
+                .as_ref()
+                .map(|x| x.iter().map(ToString::to_string).collect::<Vec<String>>()),
+        )?;
+        dict.set_item(
+            "parent_order_id",
+            self.parent_order_id.map(|x| x.to_string()),
+        )?;
+        dict.set_item(
+            "exec_algorithm_id",
+            self.exec_algorithm_id.map(|x| x.to_string()),
+        )?;
+        dict.set_item("exec_algorithm_params", self.py_exec_algorithm_params())?;
+        dict.set_item("exec_spawn_id", self.exec_spawn_id.map(|x| x.to_string()))?;
+        dict.set_item("tags", self.py_tags())?;
+        dict.set_item("causation_id", self.causation_id.map(|x| x.to_string()))?;
         Ok(dict.into())
     }
 }

@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -118,30 +118,35 @@ impl BacktestEngineConfig {
     ) -> PyResult<Self> {
         let defaults = Self::default();
 
-        let timeout_connection = match timeout_connection_secs {
-            Some(secs) => duration_from_secs_f64("timeout_connection_secs", secs)?,
-            None => defaults.timeout_connection,
-        };
+        let timeout_connection = duration_from_secs_f64(
+            "timeout_connection_secs",
+            timeout_connection_secs,
+            defaults.timeout_connection,
+        )?;
 
-        let timeout_reconciliation = match timeout_reconciliation_secs {
-            Some(secs) => duration_from_secs_f64("timeout_reconciliation_secs", secs)?,
-            None => defaults.timeout_reconciliation,
-        };
+        let timeout_reconciliation = duration_from_secs_f64(
+            "timeout_reconciliation_secs",
+            timeout_reconciliation_secs,
+            defaults.timeout_reconciliation,
+        )?;
 
-        let timeout_portfolio = match timeout_portfolio_secs {
-            Some(secs) => duration_from_secs_f64("timeout_portfolio_secs", secs)?,
-            None => defaults.timeout_portfolio,
-        };
+        let timeout_portfolio = duration_from_secs_f64(
+            "timeout_portfolio_secs",
+            timeout_portfolio_secs,
+            defaults.timeout_portfolio,
+        )?;
 
-        let timeout_disconnection = match timeout_disconnection_secs {
-            Some(secs) => duration_from_secs_f64("timeout_disconnection_secs", secs)?,
-            None => defaults.timeout_disconnection,
-        };
+        let timeout_disconnection = duration_from_secs_f64(
+            "timeout_disconnection_secs",
+            timeout_disconnection_secs,
+            defaults.timeout_disconnection,
+        )?;
 
-        let delay_post_stop = match delay_post_stop_secs {
-            Some(secs) => duration_from_secs_f64("delay_post_stop_secs", secs)?,
-            None => defaults.delay_post_stop,
-        };
+        let delay_post_stop = duration_from_secs_f64(
+            "delay_post_stop_secs",
+            delay_post_stop_secs,
+            defaults.delay_post_stop,
+        )?;
 
         Ok(Self {
             environment: Environment::Backtest,
@@ -1013,7 +1018,15 @@ impl BacktestRunConfig {
     }
 }
 
-fn duration_from_secs_f64(field: &str, value: f64) -> PyResult<Duration> {
+fn duration_from_secs_f64(
+    field: &str,
+    value: Option<f64>,
+    default: Duration,
+) -> PyResult<Duration> {
+    let Some(value) = value else {
+        return Ok(default);
+    };
+
     if !value.is_finite() || value < 0.0 {
         return Err(config_error_to_pyvalue_err(ConfigError::range(
             field,
@@ -1058,171 +1071,4 @@ where
         .extract::<String>()?
         .parse::<E>()
         .map_err(to_pyvalue_err)
-}
-
-#[cfg(test)]
-mod tests {
-    use ahash::AHashMap;
-    use nautilus_core::string::secret::SecretString;
-    use nautilus_model::data::NautilusDataType;
-    use rstest::rstest;
-
-    use super::*;
-
-    #[rstest]
-    fn test_data_config_py_new_keeps_catalog_storage_option_values() {
-        Python::initialize();
-
-        let config = Python::attach(|py| {
-            let data_type =
-                Bound::new(py, PyNautilusDataType::new(NautilusDataType::QuoteTick)).unwrap();
-            BacktestDataConfig::py_new(
-                data_type.as_any(),
-                DataCatalogConfig::new("bucket/catalog".to_string(), Some("s3".to_string()), None)
-                    .with_storage_options(Some(AHashMap::from([(
-                        "aws_secret_access_key".to_string(),
-                        SecretString::from("rust-secret"),
-                    )]))),
-                Some(InstrumentId::from("EUR/USD.SIM")),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            )
-            .unwrap()
-        });
-
-        assert_eq!(
-            config.catalog().fs_rust_storage_options(),
-            Some(&AHashMap::from([(
-                "aws_secret_access_key".to_string(),
-                SecretString::from("rust-secret"),
-            )]))
-        );
-    }
-
-    #[rstest]
-    #[case::default(None, true)]
-    #[case::disabled(Some(false), false)]
-    #[case::enabled(Some(true), true)]
-    fn test_data_config_py_new_sets_batch_deltas(
-        #[case] batch_deltas: Option<bool>,
-        #[case] expected: bool,
-    ) {
-        Python::initialize();
-
-        let config = Python::attach(|py| {
-            let data_type = Bound::new(
-                py,
-                PyNautilusDataType::new(NautilusDataType::OrderBookDelta),
-            )
-            .unwrap();
-            BacktestDataConfig::py_new(
-                data_type.as_any(),
-                DataCatalogConfig::new("catalog".to_string(), None, None),
-                Some(InstrumentId::from("EUR/USD.SIM")),
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                batch_deltas,
-                None,
-                None,
-            )
-            .unwrap()
-        });
-
-        assert_eq!(config.batch_deltas(), expected);
-        assert_eq!(config.py_batch_deltas(), expected);
-    }
-
-    #[rstest]
-    fn test_engine_config_py_new_accepts_fractional_timeouts() {
-        let config = BacktestEngineConfig::py_new(
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some(1.5),
-            Some(2.25),
-            Some(0.5),
-            Some(0.0),
-            Some(3.75),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-        )
-        .unwrap();
-
-        assert_eq!(config.timeout_connection, Duration::from_millis(1500));
-        assert_eq!(config.timeout_reconciliation, Duration::from_millis(2250));
-        assert_eq!(config.timeout_portfolio, Duration::from_millis(500));
-        assert_eq!(config.timeout_disconnection, Duration::ZERO);
-        assert_eq!(config.delay_post_stop, Duration::from_millis(3750));
-    }
-
-    #[rstest]
-    #[case(-1.0, "non-negative finite")]
-    #[case(f64::NAN, "non-negative finite")]
-    #[case(f64::INFINITY, "non-negative finite")]
-    #[case(18_446_744_074.5, "u64 nanoseconds")]
-    #[case(1e20, "u64 nanoseconds")]
-    fn test_engine_config_py_new_rejects_invalid_timeout(
-        #[case] timeout: f64,
-        #[case] expected_msg: &str,
-    ) {
-        Python::initialize();
-        let err = BacktestEngineConfig::py_new(
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some(timeout),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-        )
-        .unwrap_err();
-
-        let message = err.to_string();
-        assert!(message.contains("timeout_connection_secs"));
-        assert!(message.contains(expected_msg));
-    }
 }

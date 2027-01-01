@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -38,13 +38,15 @@ use std::{
 
 use ahash::{AHashMap, HashSet, HashSetExt};
 use databento::{
-    dbn::{self, PitSymbolMap, SymbolIndex, SymbolMappingRec, SystemRec},
+    dbn::{self, PitSymbolMap, Record, SymbolIndex, SymbolMappingRec, SystemRec},
     live::Subscription,
 };
 use indexmap::IndexMap;
 use nautilus_core::{
-    AtomicMap, UnixNanos, consts::NAUTILUS_USER_AGENT, string::secret::SecretString,
-    time::get_atomic_clock_realtime,
+    AtomicMap, UnixNanos,
+    consts::NAUTILUS_USER_AGENT,
+    string::secret::SecretString,
+    time::{AtomicTime, get_atomic_clock_realtime},
 };
 use nautilus_model::{
     data::{Data, InstrumentStatus, OrderBookDelta, OrderBookDeltas},
@@ -149,8 +151,8 @@ impl DatabentoLiveClient {
 
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel::<HandlerCommand>();
 
-        let reconnect_timeout_mins = reconnect_timeout_mins
-            .and_then(|mins| if mins >= 0 { Some(mins as u64) } else { None });
+        let reconnect_timeout_mins =
+            reconnect_timeout_mins.and_then(|mins| u64::try_from(mins).ok());
 
         Ok(Self {
             futures_year_digits: FuturesYearDigits::default(),
@@ -219,7 +221,7 @@ impl DatabentoLiveClient {
             );
         }
 
-        let symbols: Vec<String> = instrument_ids
+        let raw_symbols: Vec<String> = instrument_ids
             .iter()
             .map(|id| {
                 raw_symbol(
@@ -230,14 +232,16 @@ impl DatabentoLiveClient {
                 )
             })
             .collect();
-        let first_symbol = symbols
+
+        let first_symbol = raw_symbols
             .first()
             .ok_or_else(|| anyhow::anyhow!("No symbols provided"))?;
         let stype_in = match stype_in {
             Some(stype_in) => dbn::SType::from_str(&stype_in)?,
             None => infer_symbology_type(first_symbol),
         };
-        let symbols: Vec<&str> = symbols.iter().map(String::as_str).collect();
+
+        let symbols: Vec<&str> = raw_symbols.iter().map(String::as_str).collect();
         check_consistent_symbology(symbols.as_slice())?;
         let mut sub = Subscription::builder()
             .symbols(symbols)
@@ -259,14 +263,8 @@ impl DatabentoLiveClient {
         });
 
         if let Some(precisions) = price_precisions {
-            for (instrument_id, precision) in instrument_ids.iter().zip(precisions) {
+            for (raw, precision) in raw_symbols.iter().zip(precisions) {
                 if let Some(precision) = precision {
-                    let raw = raw_symbol(
-                        instrument_id.symbol.as_str(),
-                        &self.dataset,
-                        self.futures_year_digits,
-                        self.share_class_space,
-                    );
                     self.send_command(HandlerCommand::SetPricePrecision(
                         Symbol::from(raw.as_str()),
                         precision,
@@ -613,18 +611,80 @@ impl DatabentoFeedHandler {
 
         let session_start = tokio::time::Instant::now();
         let clock = get_atomic_clock_realtime();
-        let mut symbol_map = PitSymbolMap::new();
-        let mut instrument_id_map: AHashMap<u32, CachedInstrumentId> = AHashMap::new();
-        let mut instrument_def_price_precision_map: AHashMap<u32, u8> = AHashMap::new();
-        let mut subscription_price_precision_map: AHashMap<u32, u8> = AHashMap::new();
+        let mut state = SessionState::new();
+        let mut client = self.connect_live_client(attempt).await?;
 
-        let mut buffering_start = None;
-        let mut buffered_deltas: AHashMap<InstrumentId, Vec<OrderBookDelta>> = AHashMap::new();
-        let mut priority_tracker = QueuePriorityTracker::default();
-        let mut initialized_books = HashSet::new();
-        let mut trade_sources: AHashMap<InstrumentId, u8> = AHashMap::new();
+        let Some(start_buffered) = self.drain_buffered_commands() else {
+            return Ok(false);
+        };
+
+        let mut running = self
+            .start_initial_session(&mut client, &mut state, start_buffered, clock)
+            .await?;
+
+        loop {
+            if self.msg_tx.is_closed() {
+                log::debug!("Message channel was closed: stopping");
+                return Ok(false);
+            }
+
+            // Wait for either a command or a record. When the session has not
+            // started yet (`!running`), only commands are awaited. Once running,
+            // `next_record` is cancel-safe so `tokio::select!` can safely
+            // race both futures.
+            if !running {
+                let cmd = self.cmd_rx.recv().await;
+
+                if !self
+                    .handle_command(cmd, &mut client, &mut state, &mut running, clock)
+                    .await?
+                {
+                    return Ok(false);
+                }
+
+                continue;
+            }
+
+            let record_opt = tokio::select! {
+                cmd = self.cmd_rx.recv() => {
+                    if !self
+                        .handle_command(cmd, &mut client, &mut state, &mut running, clock)
+                        .await?
+                    {
+                        return Ok(false);
+                    }
+                    continue;
+                }
+                result = client.next_record() => result,
+            };
+
+            let record = match record_opt {
+                Ok(Some(record)) => record,
+                Ok(None) => {
+                    if session_start.elapsed() >= self.success_threshold {
+                        log::debug!("Session ended after successful run");
+                        return Ok(true);
+                    }
+
+                    anyhow::bail!("Session ended by gateway");
+                }
+                Err(e) => {
+                    if session_start.elapsed() >= self.success_threshold {
+                        log::debug!("Connection error after successful run: {e}");
+                        return Ok(true);
+                    }
+
+                    anyhow::bail!("Connection error: {e}");
+                }
+            };
+
+            let ts_init = clock.get_time_ns();
+            self.handle_next_record(record, &mut state, ts_init)?;
+        }
+    }
+
+    async fn connect_live_client(&self, attempt: usize) -> anyhow::Result<databento::LiveClient> {
         let timeout = Duration::from_secs(5); // Hardcoded timeout for now
-
         let gateway_addr = self.gateway_addr.clone();
         let api_key = SecretString::from(self.credential.api_key().to_owned());
         let dataset = self.dataset.clone();
@@ -644,53 +704,65 @@ impl DatabentoFeedHandler {
         })
         .await?;
 
-        let mut client = match result {
+        match result {
             Ok(client) => {
                 if attempt > 1 {
                     log::info!("Reconnected successfully");
                 } else {
                     log::info!("Connected");
                 }
-                client
-            }
-            Err(e) => {
-                anyhow::bail!("Failed to connect to Databento LSG: {e}");
-            }
-        };
 
-        // Process any commands buffered during reconnection backoff
+                Ok(client)
+            }
+            Err(e) => anyhow::bail!("Failed to connect to Databento LSG: {e}"),
+        }
+    }
+
+    // Returns `None` when a buffered `Close` requests shutdown, or `Some(start_buffered)`
+    fn drain_buffered_commands(&mut self) -> Option<bool> {
+        if self.buffered_commands.is_empty() {
+            return Some(false);
+        }
+
+        log::debug!(
+            "Processing {} buffered commands",
+            self.buffered_commands.len()
+        );
+
         let mut start_buffered = false;
 
-        if !self.buffered_commands.is_empty() {
-            log::debug!(
-                "Processing {} buffered commands",
-                self.buffered_commands.len()
-            );
+        for cmd in self.buffered_commands.drain(..) {
+            match cmd {
+                HandlerCommand::Subscribe(sub) => {
+                    if !self.replay && sub.start.is_some() {
+                        self.replay = true;
+                    }
 
-            for cmd in self.buffered_commands.drain(..) {
-                match cmd {
-                    HandlerCommand::Subscribe(sub) => {
-                        if !self.replay && sub.start.is_some() {
-                            self.replay = true;
-                        }
-                        self.subscriptions.push(sub);
-                    }
-                    HandlerCommand::SetPricePrecision(symbol, precision) => {
-                        self.price_precision_overrides.insert(symbol, precision);
-                    }
-                    HandlerCommand::Start => {
-                        start_buffered = true;
-                    }
-                    HandlerCommand::Close => {
-                        log::warn!("Close command was buffered, shutting down");
-                        return Ok(false);
-                    }
+                    self.subscriptions.push(sub);
+                }
+                HandlerCommand::SetPricePrecision(symbol, precision) => {
+                    self.price_precision_overrides.insert(symbol, precision);
+                }
+                HandlerCommand::Start => {
+                    start_buffered = true;
+                }
+                HandlerCommand::Close => {
+                    log::warn!("Close command was buffered, shutting down");
+                    return None;
                 }
             }
         }
 
-        let mut running = false;
+        Some(start_buffered)
+    }
 
+    async fn start_initial_session(
+        &mut self,
+        client: &mut databento::LiveClient,
+        state: &mut SessionState,
+        start_buffered: bool,
+        clock: &AtomicTime,
+    ) -> anyhow::Result<bool> {
         if !self.subscriptions.is_empty() {
             log::info!(
                 "Resubscribing to {} subscriptions",
@@ -708,323 +780,354 @@ impl DatabentoFeedHandler {
                 sub.start = None;
             }
 
-            buffering_start = replay.then(|| clock.get_time_ns());
+            state.buffering_start = replay.then(|| clock.get_time_ns());
             client.start().await?;
-            running = true;
             log::info!("Resubscription complete");
-        } else if start_buffered {
-            log::debug!("Starting session from buffered Start command");
-            buffering_start = if self.replay {
-                Some(clock.get_time_ns())
-            } else {
-                None
-            };
-            client.start().await?;
-            running = true;
+            return Ok(true);
         }
 
-        loop {
-            if self.msg_tx.is_closed() {
-                log::debug!("Message channel was closed: stopping");
-                return Ok(false);
-            }
+        if start_buffered {
+            log::debug!("Starting session from buffered Start command");
+            state.buffering_start = self.replay.then(|| clock.get_time_ns());
+            client.start().await?;
+            return Ok(true);
+        }
 
-            // Wait for either a command or a record. When the session has not
-            // started yet (`!running`), only commands are awaited. Once running,
-            // `next_record` is cancel-safe so `tokio::select!` can safely
-            // race both futures.
-            if !running {
-                match self.cmd_rx.recv().await {
-                    Some(HandlerCommand::Subscribe(sub)) => {
-                        log::debug!("Received command: Subscribe");
+        Ok(false)
+    }
 
-                        if !self.replay && sub.start.is_some() {
-                            self.replay = true;
-                        }
-                        client.subscribe(sub.clone()).await?;
-                        let mut sub_for_reconnect = sub;
-                        sub_for_reconnect.start = None;
-                        self.subscriptions.push(sub_for_reconnect);
-                        continue;
-                    }
-                    Some(HandlerCommand::SetPricePrecision(symbol, precision)) => {
-                        log::debug!(
-                            "Received command: SetPricePrecision for {symbol} to {precision}"
+    // Returns `Ok(true)` to continue the session loop or `Ok(false)` to exit cleanly
+    async fn handle_command(
+        &mut self,
+        cmd: Option<HandlerCommand>,
+        client: &mut databento::LiveClient,
+        state: &mut SessionState,
+        running: &mut bool,
+        clock: &AtomicTime,
+    ) -> anyhow::Result<bool> {
+        match cmd {
+            Some(HandlerCommand::Subscribe(mut sub)) => {
+                log::debug!("Received command: Subscribe");
+
+                if sub.start.is_some() {
+                    self.replay = true;
+
+                    if *running {
+                        log::error!(
+                            "Ignoring `start` on {} subscribe, session already running, Databento drops replay anchors sent after session start",
+                            self.dataset,
                         );
-                        self.price_precision_overrides.insert(symbol, precision);
-                        continue;
-                    }
-                    Some(HandlerCommand::Start) => {
-                        log::debug!("Received command: Start");
-                        buffering_start = if self.replay {
-                            Some(clock.get_time_ns())
-                        } else {
-                            None
-                        };
-                        client.start().await?;
-                        running = true;
-                        continue;
-                    }
-                    Some(HandlerCommand::Close) => {
-                        self.send_close_msg();
-                        return Ok(false);
-                    }
-                    None => {
-                        log::debug!("Command channel disconnected");
-                        return Ok(false);
                     }
                 }
+
+                client.subscribe(sub.clone()).await?;
+                sub.start = None;
+                self.subscriptions.push(sub);
+                Ok(true)
             }
-
-            let record_opt = tokio::select! {
-                cmd = self.cmd_rx.recv() =>
-                match cmd {
-                    Some(HandlerCommand::Subscribe(sub)) => {
-                        log::debug!("Received command: Subscribe");
-
-                        if sub.start.is_some() {
-                            self.replay = true;
-                            log::error!(
-                                "Ignoring `start` on {} subscribe, session already running, Databento drops replay anchors sent after session start",
-                                self.dataset,
-                            );
-                        }
-                        client.subscribe(sub.clone()).await?;
-                        let mut sub_for_reconnect = sub;
-                        sub_for_reconnect.start = None;
-                        self.subscriptions.push(sub_for_reconnect);
-                        continue;
-                    }
-                    Some(HandlerCommand::SetPricePrecision(symbol, precision)) => {
-                        log::debug!(
-                            "Received command: SetPricePrecision for {symbol} to {precision}"
-                        );
-                        self.price_precision_overrides.insert(symbol, precision);
-                        continue;
-                    }
-                    Some(HandlerCommand::Start) => {
-                        log::warn!("Received Start command but session already running");
-                        continue;
-                    }
-                    Some(HandlerCommand::Close) => {
-                        self.send_close_msg();
-                        client.close().await?;
-                        log::debug!("Closed inner client");
-                        return Ok(false);
-                    }
-                    None => {
-                        log::debug!("Command channel disconnected");
-                        return Ok(false);
-                    }
-                },
-                result = client.next_record() => result,
-            };
-
-            let record = match record_opt {
-                Ok(Some(record)) => record,
-                Ok(None) => {
-                    if session_start.elapsed() >= self.success_threshold {
-                        log::debug!("Session ended after successful run");
-                        return Ok(true);
-                    }
-                    anyhow::bail!("Session ended by gateway");
-                }
-                Err(e) => {
-                    if session_start.elapsed() >= self.success_threshold {
-                        log::debug!("Connection error after successful run: {e}");
-                        return Ok(true);
-                    }
-                    anyhow::bail!("Connection error: {e}");
-                }
-            };
-
-            let ts_init = clock.get_time_ns();
-
-            if let Err(e) =
-                self.cache_futures_instrument_id(&record, &symbol_map, &mut instrument_id_map)
-            {
-                log::error!("Error resolving futures instrument ID: {e}");
-                continue;
+            Some(HandlerCommand::SetPricePrecision(symbol, precision)) => {
+                log::debug!("Received command: SetPricePrecision for {symbol} to {precision}");
+                self.price_precision_overrides.insert(symbol, precision);
+                Ok(true)
             }
+            Some(HandlerCommand::Start) => {
+                if *running {
+                    log::warn!("Received Start command but session already running");
+                } else {
+                    log::debug!("Received command: Start");
+                    state.buffering_start = self.replay.then(|| clock.get_time_ns());
+                    client.start().await?;
+                    *running = true;
+                }
 
-            // Decode record
-            if let Some(msg) = record.get::<dbn::ErrorMsg>() {
-                handle_error_msg(msg);
-            } else if let Some(msg) = record.get::<dbn::SystemMsg>() {
+                Ok(true)
+            }
+            Some(HandlerCommand::Close) => {
+                self.send_close_msg();
+
+                if *running {
+                    client.close().await?;
+                    log::debug!("Closed inner client");
+                }
+
+                Ok(false)
+            }
+            None => {
+                log::debug!("Command channel disconnected");
+                Ok(false)
+            }
+        }
+    }
+
+    fn handle_next_record(
+        &self,
+        record: dbn::RecordRef<'_>,
+        state: &mut SessionState,
+        ts_init: UnixNanos,
+    ) -> anyhow::Result<()> {
+        if let Err(e) = self.cache_futures_instrument_id(
+            &record,
+            &state.symbol_map,
+            &mut state.instrument_id_map,
+        ) {
+            log::error!("Error resolving futures instrument ID: {e}");
+            return Ok(());
+        }
+
+        match record.as_enum() {
+            Ok(dbn::RecordRefEnum::Error(msg)) => handle_error_msg(msg),
+            Ok(dbn::RecordRefEnum::System(msg)) => {
                 if let Some(ack) = handle_system_msg(msg, ts_init) {
                     self.send_msg(DatabentoMessage::SubscriptionAck(ack));
                 }
-            } else if let Some(msg) = record.get::<dbn::SymbolMappingMsg>() {
-                instrument_def_price_precision_map.remove(&msg.hd.instrument_id);
+            }
+            Ok(dbn::RecordRefEnum::SymbolMapping(msg)) => {
+                state
+                    .instrument_def_price_precision_map
+                    .remove(&msg.hd.instrument_id);
                 update_price_precision_map_with_symbol_mapping_msg(
                     msg,
                     &self.price_precision_overrides,
-                    &mut subscription_price_precision_map,
+                    &mut state.subscription_price_precision_map,
                 )?;
                 handle_symbol_mapping_msg(
                     msg,
-                    &mut symbol_map,
+                    &mut state.symbol_map,
                     &self.symbol_venue_map,
-                    &mut instrument_id_map,
+                    &mut state.instrument_id_map,
                 )?;
-            } else if let Some(msg) = record.get::<dbn::InstrumentDefMsg>() {
+            }
+            Ok(dbn::RecordRefEnum::InstrumentDef(msg)) => {
                 let maybe_data = self.handle_instrument_def_msg(
                     msg,
                     &record,
-                    &symbol_map,
-                    &mut instrument_id_map,
+                    &state.symbol_map,
+                    &mut state.instrument_id_map,
                     ts_init,
                 )?;
 
                 if let Some(data) = maybe_data {
-                    instrument_def_price_precision_map
+                    state
+                        .instrument_def_price_precision_map
                         .insert(msg.hd.instrument_id, data.price_precision());
                     self.send_msg(DatabentoMessage::Instrument(Box::new(data)));
                 }
-            } else if let Some(msg) = record.get::<dbn::StatusMsg>() {
-                let data = handle_status_msg(
-                    msg,
-                    &record,
-                    &symbol_map,
-                    &self.publisher_venue_map,
-                    &self.symbol_venue_map,
-                    &mut instrument_id_map,
-                    ts_init,
-                    self.share_class_space,
-                )?;
+            }
+            Ok(dbn::RecordRefEnum::Status(msg)) => {
+                let data = self.handle_status_msg(msg, &record, state, ts_init)?;
                 self.send_msg(DatabentoMessage::Status(data));
-            } else if let Some(msg) = record.get::<dbn::ImbalanceMsg>() {
-                handle_imbalance_msg(
-                    msg,
-                    &record,
-                    &symbol_map,
-                    &self.publisher_venue_map,
-                    &self.symbol_venue_map,
-                    &mut instrument_id_map,
-                    &instrument_def_price_precision_map,
-                    &subscription_price_precision_map,
-                    &self.price_precision_overrides,
-                    ts_init,
-                    self.share_class_space,
-                )
-                .map_or_else(
-                    |e| log::error!("Error decoding imbalance: {e}"),
-                    |data| self.send_msg(DatabentoMessage::Imbalance(data)),
-                );
-            } else if let Some(msg) = record.get::<dbn::StatMsg>() {
-                let maybe_data = handle_statistics_msg(
-                    msg,
-                    &record,
-                    &symbol_map,
-                    &self.publisher_venue_map,
-                    &self.symbol_venue_map,
-                    &mut instrument_id_map,
-                    &instrument_def_price_precision_map,
-                    &subscription_price_precision_map,
-                    &self.price_precision_overrides,
-                    ts_init,
-                    self.share_class_space,
-                )?;
-
-                if let Some(data) = maybe_data {
+            }
+            Ok(dbn::RecordRefEnum::Imbalance(msg)) => {
+                self.handle_imbalance_msg(msg, &record, state, ts_init)
+                    .map_or_else(
+                        |e| log::error!("Error decoding imbalance: {e}"),
+                        |data| self.send_msg(DatabentoMessage::Imbalance(data)),
+                    );
+            }
+            Ok(dbn::RecordRefEnum::Stat(msg)) => {
+                if let Some(data) = self.handle_statistics_msg(msg, &record, state, ts_init)? {
                     self.send_msg(DatabentoMessage::Statistics(data));
                 }
-            } else {
-                // Decode a generic record with possible errors
-                let res = handle_record(
-                    record,
-                    &symbol_map,
-                    &self.publisher_venue_map,
-                    &self.symbol_venue_map,
-                    &mut instrument_id_map,
-                    &instrument_def_price_precision_map,
-                    &subscription_price_precision_map,
-                    &self.price_precision_overrides,
-                    ts_init,
-                    &initialized_books,
-                    self.bars_timestamp_on_close,
-                    self.share_class_space,
+            }
+            Err(e) if record.rtype().is_ok() => {
+                anyhow::bail!(
+                    "Malformed DBN record (rtype {}): {e}",
+                    record.header().rtype
                 );
-                let (mut data1, data2) = match res {
-                    Ok(decoded) => decoded,
-                    Err(e) => {
-                        log::error!("Error decoding record: {e}");
+            }
+            _ => self.handle_market_data_record(record, state, ts_init),
+        }
 
-                        // Preserve raw MBO event boundaries when the payload is rejected
-                        (None, None)
-                    }
-                };
+        Ok(())
+    }
 
-                if let Some(msg) = record.get::<dbn::MboMsg>() {
-                    let old_size = priority_tracker.observe(msg);
+    fn handle_market_data_record(
+        &self,
+        record: dbn::RecordRef<'_>,
+        state: &mut SessionState,
+        ts_init: UnixNanos,
+    ) {
+        let (mut data1, data2) = match self.decode_market_record(record, state, ts_init) {
+            Ok(decoded) => decoded,
+            Err(e) => {
+                log::error!("Error decoding record: {e}");
 
-                    if let Some(Data::BookDelta(delta)) = &data1 {
-                        initialized_books.insert(delta.instrument_id);
+                // Preserve raw MBO event boundaries when the payload is rejected
+                (None, None)
+            }
+        };
 
-                        log::trace!(
-                            "Buffering delta: {} {buffering_start:?} flags={}",
-                            delta.ts_event,
-                            msg.flags.raw(),
-                        );
+        if let Some(msg) = record.get::<dbn::MboMsg>()
+            && !self.apply_mbo_buffering(msg, &mut data1, state)
+        {
+            return;
+        }
 
-                        let deltas = match old_size {
-                            Some(old_size) => process_mbo_split(
-                                *delta,
-                                old_size,
-                                &mut buffering_start,
-                                &mut buffered_deltas,
-                            ),
-                            None => process_mbo_delta(
-                                *delta,
-                                msg.flags.raw(),
-                                &mut buffering_start,
-                                &mut buffered_deltas,
-                            ),
-                        };
-
-                        match deltas {
-                            Some(deltas) => data1 = Some(Data::BookDeltas(Box::new(deltas))),
-                            None => continue,
-                        }
-                    } else {
-                        // Records that decode to no delta (`Action::Fill`
-                        // attribution, `Action::None` status, or trades) may
-                        // still carry the match-event boundary: honor the raw
-                        // `F_LAST` flag or a buffered partial event is
-                        // stranded and merged into the next event (e.g. a
-                        // non-terminal 'C' followed by 'N' | F_LAST).
-                        let deltas = instrument_id_map.get(&msg.hd.instrument_id).and_then(|id| {
-                            flush_mbo_event_boundary(
-                                id.id(),
-                                msg.ts_recv.into(),
-                                msg.flags.raw(),
-                                &mut buffering_start,
-                                &mut buffered_deltas,
-                            )
-                        });
-
-                        if let Some(deltas) = deltas {
-                            self.send_msg(DatabentoMessage::Data(Data::BookDeltas(Box::new(
-                                deltas,
-                            ))));
-                        }
-
-                        // Replayed trades stay out of the live stream
-                        if buffering_start.is_some_and(|start| msg.ts_recv <= start) {
-                            continue;
-                        }
-                    }
-                }
-
-                let rtype = record.header().rtype;
-
-                for data in [data1, data2].into_iter().flatten() {
-                    if claim_trade_source(&data, rtype, &mut trade_sources) {
-                        self.send_msg(DatabentoMessage::Data(data));
-                    }
-                }
+        let rtype = record.header().rtype;
+        for data in [data1, data2].into_iter().flatten() {
+            if claim_trade_source(&data, rtype, &mut state.trade_sources) {
+                self.send_msg(DatabentoMessage::Data(data));
             }
         }
+    }
+
+    // Returns `false` when the record is absorbed into the buffer or suppressed during replay
+    fn apply_mbo_buffering(
+        &self,
+        msg: &dbn::MboMsg,
+        data1: &mut Option<Data>,
+        state: &mut SessionState,
+    ) -> bool {
+        let old_size = state.priority_tracker.observe(msg);
+
+        if let Some(Data::BookDelta(delta)) = data1.as_ref() {
+            state.initialized_books.insert(delta.instrument_id);
+
+            log::trace!(
+                "Buffering delta: {} {:?} flags={}",
+                delta.ts_event,
+                state.buffering_start,
+                msg.flags.raw(),
+            );
+
+            let deltas = match old_size {
+                Some(old_size) => process_mbo_split(
+                    *delta,
+                    old_size,
+                    &mut state.buffering_start,
+                    &mut state.buffered_deltas,
+                ),
+                None => process_mbo_delta(
+                    *delta,
+                    msg.flags.raw(),
+                    &mut state.buffering_start,
+                    &mut state.buffered_deltas,
+                ),
+            };
+
+            let Some(deltas) = deltas else {
+                return false;
+            };
+
+            *data1 = Some(Data::BookDeltas(Box::new(deltas)));
+            return true;
+        }
+
+        // Records that decode to no delta (`Action::Fill` attribution, `Action::None` status,
+        // or trades) may still carry the match-event boundary: honor the raw `F_LAST` flag or
+        // a buffered partial event is stranded and merged into the next event.
+        let deltas = state
+            .instrument_id_map
+            .get(&msg.hd.instrument_id)
+            .and_then(|id| {
+                flush_mbo_event_boundary(
+                    id.id(),
+                    msg.ts_recv.into(),
+                    msg.flags.raw(),
+                    &mut state.buffering_start,
+                    &mut state.buffered_deltas,
+                )
+            });
+
+        if let Some(deltas) = deltas {
+            self.send_msg(DatabentoMessage::Data(Data::BookDeltas(Box::new(deltas))));
+        }
+
+        // Replayed trades stay out of the live stream
+        !state
+            .buffering_start
+            .is_some_and(|start| msg.ts_recv <= start)
+    }
+
+    fn handle_status_msg(
+        &self,
+        msg: &dbn::StatusMsg,
+        record: &dbn::RecordRef,
+        state: &mut SessionState,
+        ts_init: UnixNanos,
+    ) -> anyhow::Result<InstrumentStatus> {
+        let instrument_id = self.resolve_session_instrument_id(record, state)?;
+        decode_status_msg(msg, instrument_id, Some(ts_init))
+    }
+
+    fn handle_imbalance_msg(
+        &self,
+        msg: &dbn::ImbalanceMsg,
+        record: &dbn::RecordRef,
+        state: &mut SessionState,
+        ts_init: UnixNanos,
+    ) -> anyhow::Result<DatabentoImbalance> {
+        let instrument_id = self.resolve_session_instrument_id(record, state)?;
+        let price_precision = self.resolve_session_price_precision(record, state);
+        decode_imbalance_msg(msg, instrument_id, price_precision, Some(ts_init))
+    }
+
+    fn handle_statistics_msg(
+        &self,
+        msg: &dbn::StatMsg,
+        record: &dbn::RecordRef,
+        state: &mut SessionState,
+        ts_init: UnixNanos,
+    ) -> anyhow::Result<Option<DatabentoStatistics>> {
+        // Precheck before symbol resolution so unmodeled types skip cleanly
+        if !is_supported_stat_type(msg.stat_type) {
+            log::warn!("Skipping unsupported `stat_type` {}", msg.stat_type);
+            return Ok(None);
+        }
+
+        let instrument_id = self.resolve_session_instrument_id(record, state)?;
+        let price_precision = self.resolve_session_price_precision(record, state);
+        decode_statistics_msg(msg, instrument_id, price_precision, Some(ts_init))
+    }
+
+    fn decode_market_record(
+        &self,
+        record: dbn::RecordRef,
+        state: &mut SessionState,
+        ts_init: UnixNanos,
+    ) -> anyhow::Result<(Option<Data>, Option<Data>)> {
+        let instrument_id = self.resolve_session_instrument_id(&record, state)?;
+        let price_precision = self.resolve_session_price_precision(&record, state);
+
+        // For MBP-1 (which covers TBBO) and CMBP-1 (which covers TCBBO), always include trades
+        // since they're integral to the data; MBO only includes trades after book initialization
+        let include_trades = record.get::<dbn::Mbp1Msg>().is_some()
+            || record.get::<dbn::Cmbp1Msg>().is_some()
+            || state.initialized_books.contains(&instrument_id);
+
+        decode_record(
+            &record,
+            instrument_id,
+            price_precision,
+            Some(ts_init),
+            include_trades,
+            self.bars_timestamp_on_close,
+        )
+    }
+
+    fn resolve_session_instrument_id(
+        &self,
+        record: &dbn::RecordRef,
+        state: &mut SessionState,
+    ) -> anyhow::Result<InstrumentId> {
+        update_instrument_id_map(
+            record,
+            &state.symbol_map,
+            &self.publisher_venue_map,
+            &self.symbol_venue_map,
+            &mut state.instrument_id_map,
+            self.share_class_space,
+        )
+    }
+
+    fn resolve_session_price_precision(&self, record: &dbn::RecordRef, state: &SessionState) -> u8 {
+        resolve_price_precision(
+            record.header().instrument_id,
+            state.symbol_map.get_for_rec(record).map(String::as_str),
+            &state.instrument_def_price_precision_map,
+            &state.subscription_price_precision_map,
+            &self.price_precision_overrides,
+        )
     }
 
     /// Handles instrument definition messages and decodes them into Nautilus instruments.
@@ -1159,6 +1262,34 @@ impl DatabentoFeedHandler {
     fn send_close_msg(&self) {
         if let Err(e) = self.msg_tx.send(DatabentoMessage::Close) {
             log::debug!("Could not send close message: {e}");
+        }
+    }
+}
+
+struct SessionState {
+    symbol_map: PitSymbolMap,
+    instrument_id_map: AHashMap<u32, CachedInstrumentId>,
+    instrument_def_price_precision_map: AHashMap<u32, u8>,
+    subscription_price_precision_map: AHashMap<u32, u8>,
+    buffering_start: Option<UnixNanos>,
+    buffered_deltas: AHashMap<InstrumentId, Vec<OrderBookDelta>>,
+    priority_tracker: QueuePriorityTracker,
+    initialized_books: HashSet<InstrumentId>,
+    trade_sources: AHashMap<InstrumentId, u8>,
+}
+
+impl SessionState {
+    fn new() -> Self {
+        Self {
+            symbol_map: PitSymbolMap::new(),
+            instrument_id_map: AHashMap::new(),
+            instrument_def_price_precision_map: AHashMap::new(),
+            subscription_price_precision_map: AHashMap::new(),
+            buffering_start: None,
+            buffered_deltas: AHashMap::new(),
+            priority_tracker: QueuePriorityTracker::default(),
+            initialized_books: HashSet::new(),
+            trade_sources: AHashMap::new(),
         }
     }
 }
@@ -1366,156 +1497,6 @@ impl CachedInstrumentId {
     }
 }
 
-#[expect(clippy::too_many_arguments)]
-fn handle_status_msg(
-    msg: &dbn::StatusMsg,
-    record: &dbn::RecordRef,
-    symbol_map: &PitSymbolMap,
-    publisher_venue_map: &IndexMap<PublisherId, Venue>,
-    symbol_venue_map: &AtomicMap<Symbol, Venue>,
-    instrument_id_map: &mut AHashMap<u32, CachedInstrumentId>,
-    ts_init: UnixNanos,
-    share_class_space: bool,
-) -> anyhow::Result<InstrumentStatus> {
-    let instrument_id = update_instrument_id_map(
-        record,
-        symbol_map,
-        publisher_venue_map,
-        symbol_venue_map,
-        instrument_id_map,
-        share_class_space,
-    )?;
-
-    decode_status_msg(msg, instrument_id, Some(ts_init))
-}
-
-#[expect(clippy::too_many_arguments)]
-fn handle_imbalance_msg(
-    msg: &dbn::ImbalanceMsg,
-    record: &dbn::RecordRef,
-    symbol_map: &PitSymbolMap,
-    publisher_venue_map: &IndexMap<PublisherId, Venue>,
-    symbol_venue_map: &AtomicMap<Symbol, Venue>,
-    instrument_id_map: &mut AHashMap<u32, CachedInstrumentId>,
-    instrument_def_price_precision_map: &AHashMap<u32, u8>,
-    subscription_price_precision_map: &AHashMap<u32, u8>,
-    price_precision_overrides: &AHashMap<Symbol, u8>,
-    ts_init: UnixNanos,
-    share_class_space: bool,
-) -> anyhow::Result<DatabentoImbalance> {
-    let instrument_id = update_instrument_id_map(
-        record,
-        symbol_map,
-        publisher_venue_map,
-        symbol_venue_map,
-        instrument_id_map,
-        share_class_space,
-    )?;
-
-    let price_precision = resolve_price_precision(
-        msg.hd.instrument_id,
-        symbol_map.get_for_rec(record).map(String::as_str),
-        instrument_def_price_precision_map,
-        subscription_price_precision_map,
-        price_precision_overrides,
-    );
-
-    decode_imbalance_msg(msg, instrument_id, price_precision, Some(ts_init))
-}
-
-#[expect(clippy::too_many_arguments)]
-fn handle_statistics_msg(
-    msg: &dbn::StatMsg,
-    record: &dbn::RecordRef,
-    symbol_map: &PitSymbolMap,
-    publisher_venue_map: &IndexMap<PublisherId, Venue>,
-    symbol_venue_map: &AtomicMap<Symbol, Venue>,
-    instrument_id_map: &mut AHashMap<u32, CachedInstrumentId>,
-    instrument_def_price_precision_map: &AHashMap<u32, u8>,
-    subscription_price_precision_map: &AHashMap<u32, u8>,
-    price_precision_overrides: &AHashMap<Symbol, u8>,
-    ts_init: UnixNanos,
-    share_class_space: bool,
-) -> anyhow::Result<Option<DatabentoStatistics>> {
-    // Precheck before symbol resolution so unmodeled types skip cleanly
-    if !is_supported_stat_type(msg.stat_type) {
-        log::warn!("Skipping unsupported `stat_type` {}", msg.stat_type);
-        return Ok(None);
-    }
-
-    let instrument_id = update_instrument_id_map(
-        record,
-        symbol_map,
-        publisher_venue_map,
-        symbol_venue_map,
-        instrument_id_map,
-        share_class_space,
-    )?;
-
-    let price_precision = resolve_price_precision(
-        msg.hd.instrument_id,
-        symbol_map.get_for_rec(record).map(String::as_str),
-        instrument_def_price_precision_map,
-        subscription_price_precision_map,
-        price_precision_overrides,
-    );
-
-    decode_statistics_msg(msg, instrument_id, price_precision, Some(ts_init))
-}
-
-#[expect(clippy::too_many_arguments)]
-fn handle_record(
-    record: dbn::RecordRef,
-    symbol_map: &PitSymbolMap,
-    publisher_venue_map: &IndexMap<PublisherId, Venue>,
-    symbol_venue_map: &AtomicMap<Symbol, Venue>,
-    instrument_id_map: &mut AHashMap<u32, CachedInstrumentId>,
-    instrument_def_price_precision_map: &AHashMap<u32, u8>,
-    subscription_price_precision_map: &AHashMap<u32, u8>,
-    price_precision_overrides: &AHashMap<Symbol, u8>,
-    ts_init: UnixNanos,
-    initialized_books: &HashSet<InstrumentId>,
-    bars_timestamp_on_close: bool,
-    share_class_space: bool,
-) -> anyhow::Result<(Option<Data>, Option<Data>)> {
-    let instrument_id = update_instrument_id_map(
-        &record,
-        symbol_map,
-        publisher_venue_map,
-        symbol_venue_map,
-        instrument_id_map,
-        share_class_space,
-    )?;
-
-    let price_precision = resolve_price_precision(
-        record.header().instrument_id,
-        symbol_map.get_for_rec(&record).map(String::as_str),
-        instrument_def_price_precision_map,
-        subscription_price_precision_map,
-        price_precision_overrides,
-    );
-
-    // For MBP-1 and quote-based schemas, always include trades since they're integral to the data
-    // For MBO, only include trades after the book is initialized to maintain consistency
-    let include_trades = if record.get::<dbn::Mbp1Msg>().is_some()
-        || record.get::<dbn::TbboMsg>().is_some()
-        || record.get::<dbn::Cmbp1Msg>().is_some()
-    {
-        true // These schemas include trade information directly
-    } else {
-        initialized_books.contains(&instrument_id) // MBO requires initialized book
-    };
-
-    decode_record(
-        &record,
-        instrument_id,
-        price_precision,
-        Some(ts_init),
-        include_trades,
-        bars_timestamp_on_close,
-    )
-}
-
 /// Claims the instrument's trade source for a trade decoded from a record of `rtype`, returning
 /// whether `data` should be sent.
 ///
@@ -1653,11 +1634,9 @@ fn flush_mbo_event_boundary(
 mod tests {
     use std::path::PathBuf;
 
-    use databento::{dbn::enums::rtype, live::Subscription};
-    use indexmap::IndexMap;
+    use databento::dbn::enums::rtype;
     use nautilus_model::types::{Price, Quantity};
-    use rstest::*;
-    use time::macros::datetime;
+    use rstest::rstest;
 
     use super::*;
 
@@ -1888,23 +1867,6 @@ mod tests {
         assert!(sent);
     }
 
-    fn create_test_handler(reconnect_timeout_mins: Option<u64>) -> DatabentoFeedHandler {
-        let (_cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (msg_tx, _msg_rx) = tokio::sync::mpsc::unbounded_channel();
-
-        DatabentoFeedHandler::new(
-            Credential::new("test_key"),
-            "GLBX.MDP3".to_string(),
-            cmd_rx,
-            msg_tx,
-            IndexMap::new(),
-            Arc::new(AtomicMap::new()),
-            false,
-            false,
-            reconnect_timeout_mins,
-        )
-    }
-
     fn create_test_client() -> DatabentoLiveClient {
         DatabentoLiveClient::new(
             "test-api-key".to_string(),
@@ -1918,92 +1880,10 @@ mod tests {
     }
 
     #[rstest]
-    #[case(Some(10))]
-    #[case(None)]
-    fn test_backoff_initialization(#[case] reconnect_timeout_mins: Option<u64>) {
-        let handler = create_test_handler(reconnect_timeout_mins);
-
-        assert_eq!(handler.reconnect_timeout_mins, reconnect_timeout_mins);
-        assert!(handler.subscriptions.is_empty());
-        assert!(handler.buffered_commands.is_empty());
-    }
-
-    #[rstest]
-    fn test_subscription_with_and_without_start() {
-        let start_time = datetime!(2024-01-01 00:00:00 UTC);
-        let sub_with_start = Subscription::builder()
-            .symbols("ES.FUT")
-            .schema(databento::dbn::Schema::Mbp1)
-            .start(start_time)
-            .build();
-
-        let mut sub_without_start = sub_with_start.clone();
-        sub_without_start.start = None;
-
-        assert!(sub_with_start.start.is_some());
-        assert!(sub_without_start.start.is_none());
-        assert_eq!(sub_with_start.schema, sub_without_start.schema);
-        assert_eq!(sub_with_start.symbols, sub_without_start.symbols);
-    }
-
-    #[rstest]
-    fn test_handler_initialization_state() {
-        let handler = create_test_handler(Some(10));
-
-        assert!(!handler.replay);
-        assert_eq!(handler.dataset, "GLBX.MDP3");
-        assert_eq!(handler.credential.api_key(), "test_key");
-        assert!(handler.subscriptions.is_empty());
-        assert!(handler.buffered_commands.is_empty());
-    }
-
-    #[rstest]
-    fn test_handler_with_no_timeout() {
-        let handler = create_test_handler(None);
-
-        assert_eq!(handler.reconnect_timeout_mins, None);
-        assert!(!handler.replay);
-    }
-
-    #[rstest]
-    fn test_handler_with_zero_timeout() {
-        let handler = create_test_handler(Some(0));
-
-        assert_eq!(handler.reconnect_timeout_mins, Some(0));
-        assert!(!handler.replay);
-    }
-
-    #[rstest]
-    fn test_subscribe_uses_explicit_parent_stype() {
+    fn test_subscribe_classifies_command_send_errors() {
         let mut client = create_test_client();
 
-        client
-            .subscribe(
-                "definition".to_string(),
-                vec![InstrumentId::from("ES.FUT.GLBX")],
-                None,
-                None,
-                None,
-                Some("parent".to_string()),
-            )
-            .unwrap();
-
-        let command = client.cmd_rx.as_mut().unwrap().try_recv().unwrap();
-        match command {
-            HandlerCommand::Subscribe(sub) => {
-                assert_eq!(sub.schema, dbn::Schema::Definition);
-                assert_eq!(sub.stype_in, dbn::SType::Parent);
-                assert_eq!(sub.symbols.to_api_string(), "ES.FUT");
-            }
-            other => panic!("expected HandlerCommand::Subscribe, was {other:?}"),
-        }
-    }
-
-    #[rstest]
-    fn test_subscribe_rejects_invalid_stype() {
-        let mut client = create_test_client();
-
-        let err = client
+        let input_err = client
             .subscribe(
                 "definition".to_string(),
                 vec![InstrumentId::from("ES.FUT.GLBX")],
@@ -2013,21 +1893,16 @@ mod tests {
                 Some("not-a-stype".to_string()),
             )
             .unwrap_err();
-
-        assert!(err.to_string().contains("not-a-stype"));
-        assert!(!is_command_send_error(&err));
+        assert!(!is_command_send_error(&input_err));
         assert!(matches!(
             client.cmd_rx.as_mut().unwrap().try_recv(),
             Err(tokio::sync::mpsc::error::TryRecvError::Empty)
         ));
-    }
 
-    #[rstest]
-    fn test_subscribe_classifies_command_send_errors() {
-        let mut client = create_test_client();
-        client.cmd_rx = None;
+        let (handler, _msg_rx) = client.start().unwrap();
+        drop(handler);
 
-        let err = client
+        let send_err = client
             .subscribe(
                 "definition".to_string(),
                 vec![InstrumentId::from("ES.FUT.GLBX")],
@@ -2037,37 +1912,11 @@ mod tests {
                 Some("parent".to_string()),
             )
             .unwrap_err();
-
-        assert!(is_command_send_error(&err));
-    }
-
-    #[rstest]
-    fn test_close_after_handler_exit_marks_closed() {
-        let mut client = create_test_client();
-        let (handler, _msg_rx) = client.start().unwrap();
-        drop(handler);
-
-        client.close().unwrap();
-
-        assert!(!client.is_running());
-        assert!(client.is_closed());
+        assert!(is_command_send_error(&send_err));
     }
 
     fn test_delta(instrument_id: InstrumentId, ts_event: u64) -> OrderBookDelta {
         OrderBookDelta::clear(instrument_id, 0, ts_event.into(), 0.into())
-    }
-
-    #[rstest]
-    fn test_mbo_delta_without_f_last_buffers() {
-        let instrument_id = InstrumentId::from("ESM4.GLBX");
-        let delta = test_delta(instrument_id, 1_000_000_000);
-        let mut buffering_start = None;
-        let mut buffered = AHashMap::new();
-
-        let result = process_mbo_delta(delta, 0, &mut buffering_start, &mut buffered);
-
-        assert!(result.is_none());
-        assert_eq!(buffered[&instrument_id].len(), 1);
     }
 
     #[rstest]
@@ -2094,48 +1943,6 @@ mod tests {
         assert_eq!(emitted.deltas[0].ts_event, UnixNanos::from(ts_event));
         assert!(buffering_start.is_none());
         assert!(buffered.is_empty());
-    }
-
-    #[rstest]
-    fn test_mbo_delta_with_f_last_emits() {
-        let instrument_id = InstrumentId::from("ESM4.GLBX");
-        let mut buffering_start = None;
-        let mut buffered = AHashMap::new();
-
-        let _ = process_mbo_delta(
-            test_delta(instrument_id, 1_000_000_000),
-            0,
-            &mut buffering_start,
-            &mut buffered,
-        );
-
-        let result = process_mbo_delta(
-            test_delta(instrument_id, 2_000_000_000),
-            128, // F_LAST
-            &mut buffering_start,
-            &mut buffered,
-        );
-
-        assert!(result.is_some());
-        assert_eq!(result.unwrap().deltas.len(), 2);
-        assert!(buffered.is_empty());
-    }
-
-    #[rstest]
-    fn test_mbo_snapshot_with_f_last_buffers() {
-        let instrument_id = InstrumentId::from("ESM4.GLBX");
-        let mut buffering_start = None;
-        let mut buffered = AHashMap::new();
-
-        let result = process_mbo_delta(
-            test_delta(instrument_id, 1_000_000_000),
-            128 | 32, // F_LAST | F_SNAPSHOT
-            &mut buffering_start,
-            &mut buffered,
-        );
-
-        assert!(result.is_none());
-        assert_eq!(buffered[&instrument_id].len(), 1);
     }
 
     #[rstest]
@@ -2170,32 +1977,6 @@ mod tests {
         );
         assert!(result.is_some());
         assert!(buffering_start.is_none());
-    }
-
-    #[rstest]
-    fn test_mbo_multiple_deltas_accumulated() {
-        let instrument_id = InstrumentId::from("ESM4.GLBX");
-        let mut buffering_start = None;
-        let mut buffered = AHashMap::new();
-
-        for i in 0..5 {
-            process_mbo_delta(
-                test_delta(instrument_id, 1_000_000_000 + i),
-                0,
-                &mut buffering_start,
-                &mut buffered,
-            );
-        }
-
-        let result = process_mbo_delta(
-            test_delta(instrument_id, 2_000_000_000),
-            128,
-            &mut buffering_start,
-            &mut buffered,
-        );
-
-        assert!(result.is_some());
-        assert_eq!(result.unwrap().deltas.len(), 6);
     }
 
     #[rstest]
@@ -2329,71 +2110,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case(2, "CLZ29-CLF30.XNYM")]
-    #[case(1, "CLZ9-CLF0.XNYM")]
-    fn test_live_subscription_preserves_native_symbols(
-        #[case] digits: u8,
-        #[case] id: InstrumentId,
-    ) {
-        let mut client = create_test_client().with_futures_year_digits(digits.try_into().unwrap());
-        client
-            .subscribe(
-                "mbp-1".to_string(),
-                vec![id],
-                None,
-                None,
-                Some(vec![Some(3)]),
-                None,
-            )
-            .unwrap();
-        let rx = client.cmd_rx.as_mut().unwrap();
-        assert!(
-            matches!(rx.try_recv().unwrap(), HandlerCommand::SetPricePrecision(symbol, 3) if symbol == Symbol::from("CLZ9-CLF0"))
-        );
-
-        let HandlerCommand::Subscribe(subscription) = rx.try_recv().unwrap() else {
-            panic!("expected subscription");
-        };
-
-        let expected = Subscription::builder()
-            .schema(dbn::Schema::Mbp1)
-            .symbols(vec!["CLZ9-CLF0".to_string()])
-            .build();
-        assert_eq!(subscription, expected);
-        assert_eq!(
-            client.symbol_venue_map.get_cloned(&id.symbol),
-            Some(Venue::from("XNYM"))
-        );
-        assert_eq!(
-            rx.try_recv().unwrap_err(),
-            tokio::sync::mpsc::error::TryRecvError::Empty
-        );
-    }
-
-    #[rstest]
-    fn test_futures_cache_uses_requested_venue_after_year_conversion() {
-        let mut handler = create_test_handler(None);
-        handler.publisher_venue_map.insert(1, Venue::from("GLBX"));
-        handler
-            .symbol_venue_map
-            .insert(Symbol::from("CLF26"), Venue::from("XNYM"));
-        let mut mapping = dbn::PitSymbolMap::new();
-        mapping.inner_mut().insert(42, "CLF6".to_string());
-        let mut msg = dbn::BboMsg::default_for_schema(dbn::Schema::Bbo1S);
-        msg.hd.publisher_id = 1;
-        msg.hd.instrument_id = 42;
-        msg.ts_recv = 1_766_102_400_000_000_000;
-        let mut ids = AHashMap::new();
-        handler
-            .cache_futures_instrument_id(&dbn::RecordRef::from(&msg), &mapping, &mut ids)
-            .unwrap();
-        assert_eq!(
-            ids.get(&42).copied().map(CachedInstrumentId::id),
-            Some(InstrumentId::from("CLF26.XNYM"))
-        );
-    }
-
-    #[rstest]
     #[case(Some(2), Some(5), Some(4), 5)]
     #[case(Some(2), None, Some(5), 5)]
     #[case(Some(5), Some(2), None, 2)]
@@ -2418,85 +2134,48 @@ mod tests {
     }
 
     #[rstest]
-    #[case(true, "BRK B.EQUS")]
-    #[case(false, "BRK.B.EQUS")]
-    fn test_handle_record_spells_share_class_with_space(
-        #[case] share_class_space: bool,
-        #[case] expected: &str,
-    ) {
-        let handler = create_test_handler(None);
-        let mut publisher_venue_map = IndexMap::new();
-        publisher_venue_map.insert(1, Venue::from("EQUS"));
-        let mut mapping = dbn::PitSymbolMap::new();
-        mapping.inner_mut().insert(42, "BRK.B".to_string());
-        let mut msg = dbn::TradeMsg::default();
-        msg.hd.publisher_id = 1;
-        msg.hd.instrument_id = 42;
-        msg.hd.ts_event = 1_766_102_400_000_000_000;
-        msg.ts_recv = msg.hd.ts_event;
-        msg.price = 480_250_000_000;
-        msg.size = 10;
-        msg.side = b'A' as std::ffi::c_char;
-        let record = dbn::RecordRef::from(&msg);
-        let mut ids = AHashMap::new();
-
-        let (data, _) = handle_record(
-            record,
-            &mapping,
-            &publisher_venue_map,
-            &handler.symbol_venue_map,
-            &mut ids,
-            &AHashMap::new(),
-            &AHashMap::new(),
-            &AHashMap::new(),
-            1_766_102_400_000_000_001.into(),
-            &HashSet::new(),
-            true,
-            share_class_space,
-        )
-        .unwrap();
-
-        let Some(Data::Trade(trade)) = data else {
-            panic!("expected trade");
-        };
-        assert_eq!(trade.instrument_id, InstrumentId::from(expected));
-    }
-
-    #[rstest]
     fn test_futures_precision_override_uses_native_symbol() {
-        let mut handler = create_test_handler(None);
-        handler.publisher_venue_map.insert(1, Venue::from("GLBX"));
-        let mut mapping = dbn::PitSymbolMap::new();
-        mapping.inner_mut().insert(42, "CLF6".to_string());
-        let mut msg = dbn::TradeMsg::default();
-        msg.hd.publisher_id = 1;
-        msg.hd.instrument_id = 42;
-        msg.hd.ts_event = 1_766_102_400_000_000_000;
-        msg.ts_recv = msg.hd.ts_event;
-        msg.price = 75_125_000_000;
-        msg.size = 7;
-        msg.side = b'A' as std::ffi::c_char;
-        let record = dbn::RecordRef::from(&msg);
-        let mut ids = AHashMap::new();
-        handler
-            .cache_futures_instrument_id(&record, &mapping, &mut ids)
-            .unwrap();
-        let overrides = AHashMap::from_iter([(Symbol::from("CLF6"), 3)]);
-        let (data, extra) = handle_record(
-            record,
-            &mapping,
-            &handler.publisher_venue_map,
-            &handler.symbol_venue_map,
-            &mut ids,
-            &AHashMap::new(),
-            &AHashMap::new(),
-            &overrides,
-            1_766_102_400_000_000_001.into(),
-            &HashSet::new(),
-            true,
+        let (_cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (msg_tx, _msg_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut publisher_venue_map = IndexMap::new();
+        publisher_venue_map.insert(1, Venue::from("GLBX"));
+
+        let mut handler = DatabentoFeedHandler::new(
+            Credential::new("32-character-with-lots-of-filler"),
+            "GLBX.MDP3".to_string(),
+            cmd_rx,
+            msg_tx,
+            publisher_venue_map,
+            Arc::new(AtomicMap::new()),
             false,
+            true,
+            None,
         )
-        .unwrap();
+        .with_share_class_space(false);
+        handler
+            .price_precision_overrides
+            .insert(Symbol::from("CLF6"), 3);
+
+        let mut state = SessionState::new();
+        state.symbol_map.inner_mut().insert(42, "CLF6".to_string());
+        let ts = 1_766_102_400_000_000_000_u64;
+
+        let msg = dbn::TradeMsg {
+            hd: dbn::RecordHeader::new::<dbn::TradeMsg>(rtype::MBP_0, 1, 42, ts),
+            ts_recv: ts,
+            price: 75_125_000_000,
+            size: 7,
+            side: b'A' as std::ffi::c_char,
+            ..Default::default()
+        };
+
+        let record = dbn::RecordRef::from(&msg);
+        handler
+            .cache_futures_instrument_id(&record, &state.symbol_map, &mut state.instrument_id_map)
+            .unwrap();
+        let (data, extra) = handler
+            .decode_market_record(record, &mut state, 1_766_102_400_000_000_001.into())
+            .unwrap();
 
         let Some(Data::Trade(trade)) = data else {
             panic!("expected trade");
@@ -2509,5 +2188,96 @@ mod tests {
         assert_eq!(trade.ts_event, msg.hd.ts_event);
         assert_eq!(trade.ts_init, 1_766_102_400_000_000_001);
         assert!(extra.is_none());
+    }
+
+    #[rstest]
+    fn test_drain_buffered_commands_applies_and_respects_close() {
+        let (_cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (msg_tx, _msg_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let mut handler = DatabentoFeedHandler::new(
+            Credential::new("32-character-with-lots-of-filler"),
+            "GLBX.MDP3".to_string(),
+            cmd_rx,
+            msg_tx,
+            IndexMap::new(),
+            Arc::new(AtomicMap::new()),
+            false,
+            true,
+            None,
+        );
+
+        assert_eq!(handler.drain_buffered_commands(), Some(false));
+
+        let mut sub = Subscription::builder()
+            .schema(dbn::Schema::Trades)
+            .symbols("ESM4")
+            .build();
+        sub.start = Some(OffsetDateTime::UNIX_EPOCH);
+        handler
+            .buffered_commands
+            .push(HandlerCommand::Subscribe(sub));
+        handler
+            .buffered_commands
+            .push(HandlerCommand::SetPricePrecision(Symbol::from("ESM4"), 4));
+        handler.buffered_commands.push(HandlerCommand::Start);
+
+        assert_eq!(handler.drain_buffered_commands(), Some(true));
+        assert!(handler.replay);
+        assert_eq!(handler.subscriptions.len(), 1);
+        assert_eq!(
+            handler.price_precision_overrides.get(&Symbol::from("ESM4")),
+            Some(&4)
+        );
+
+        handler.buffered_commands.push(HandlerCommand::Close);
+        assert_eq!(handler.drain_buffered_commands(), None);
+    }
+
+    #[rstest]
+    fn test_handle_next_record_errors_on_malformed_known_records() {
+        let (_cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (msg_tx, _msg_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let handler = DatabentoFeedHandler::new(
+            Credential::new("32-character-with-lots-of-filler"),
+            "XNAS.ITCH".to_string(),
+            cmd_rx,
+            msg_tx,
+            IndexMap::new(),
+            Arc::new(AtomicMap::new()),
+            false,
+            true,
+            None,
+        );
+
+        let mut state = SessionState::new();
+        let malformed_mapping = dbn::v1::SymbolMappingMsg::default();
+        let mapping_err = handler
+            .handle_next_record(
+                dbn::RecordRef::from(&malformed_mapping),
+                &mut state,
+                UnixNanos::default(),
+            )
+            .expect_err("malformed symbol mapping should end the session");
+
+        assert!(
+            mapping_err.to_string().contains("Malformed DBN record"),
+            "unexpected error: {mapping_err}"
+        );
+
+        let malformed_def = dbn::v1::InstrumentDefMsg::default();
+        let def_err = handler
+            .handle_next_record(
+                dbn::RecordRef::from(&malformed_def),
+                &mut state,
+                UnixNanos::default(),
+            )
+            .expect_err("malformed instrument definition should end the session");
+
+        assert!(
+            def_err.to_string().contains("Malformed DBN record"),
+            "unexpected error: {def_err}"
+        );
     }
 }

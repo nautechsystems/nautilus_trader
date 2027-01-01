@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -35,7 +35,7 @@ use crate::{
     data::{
         CustomDataTrait, HasTsInit,
         black_scholes::{
-            REFINEMENT_VOL_MAX, REFINEMENT_VOL_MIN, compute_greeks, compute_iv_and_greeks,
+            Greeks, REFINEMENT_VOL_MAX, REFINEMENT_VOL_MIN, compute_greeks, compute_iv_and_greeks,
         },
     },
     identifiers::InstrumentId,
@@ -257,16 +257,7 @@ pub fn black_scholes_greeks(
         s as f32, k as f32, t as f32, r as f32, b as f32, vol as f32, is_call,
     );
 
-    BlackScholesGreeksResult {
-        price: f64::from(greeks.price),
-        vol,
-        delta: f64::from(greeks.delta),
-        gamma: f64::from(greeks.gamma),
-        vega: f64::from(greeks.vega) * VEGA_PERCENT_FACTOR,
-        theta: f64::from(greeks.theta) * THETA_DAILY_FACTOR,
-        itm_prob: f64::from(greeks.itm_prob),
-        rho: -t * f64::from(greeks.price) * RHO_PERCENT_FACTOR,
-    }
+    scale_kernel_greeks(greeks, vol, t)
 }
 
 /// Computes implied volatility and greeks using the fast implementations.
@@ -316,9 +307,13 @@ pub fn refine_vol_and_greeks(
         initial_vol as f32,
     );
 
+    scale_kernel_greeks(greeks, f64::from(greeks.vol), t)
+}
+
+fn scale_kernel_greeks(greeks: Greeks<f32>, vol: f64, t: f64) -> BlackScholesGreeksResult {
     BlackScholesGreeksResult {
         price: f64::from(greeks.price),
-        vol: f64::from(greeks.vol),
+        vol,
         delta: f64::from(greeks.delta),
         gamma: f64::from(greeks.gamma),
         vega: f64::from(greeks.vega) * VEGA_PERCENT_FACTOR,
@@ -747,24 +742,10 @@ impl Mul<&GreeksData> for f64 {
 
     fn mul(self, g: &GreeksData) -> GreeksData {
         GreeksData {
-            instrument_id: g.instrument_id,
-            is_call: g.is_call,
-            strike: g.strike,
-            expiry: g.expiry,
-            expiry_in_days: g.expiry_in_days,
-            expiry_in_years: g.expiry_in_years,
-            multiplier: g.multiplier,
-            quantity: g.quantity,
-            underlying_price: g.underlying_price,
-            interest_rate: g.interest_rate,
-            cost_of_carry: g.cost_of_carry,
-            vol: g.vol,
             pnl: self * g.pnl,
             price: self * g.price,
             greeks: g.greeks * self,
-            itm_prob: g.itm_prob,
-            ts_event: g.ts_event,
-            ts_init: g.ts_init,
+            ..*g
         }
     }
 }
@@ -775,7 +756,7 @@ impl HasTsInit for GreeksData {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.model", from_py_object)
@@ -826,18 +807,6 @@ impl Deref for PortfolioGreeks {
 
     fn deref(&self) -> &Self::Target {
         &self.greeks
-    }
-}
-
-impl Default for PortfolioGreeks {
-    fn default() -> Self {
-        Self {
-            pnl: 0.0,
-            price: 0.0,
-            greeks: OptionGreekValues::default(),
-            ts_event: UnixNanos::default(),
-            ts_init: UnixNanos::default(),
-        }
     }
 }
 

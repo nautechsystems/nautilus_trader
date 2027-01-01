@@ -1,5 +1,5 @@
 # -------------------------------------------------------------------------------------------------
-#  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+#  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 #  https://nautechsystems.io
 #
 #  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -1161,40 +1161,45 @@ def _collect_snapshot_equity(
     target_currency: str | None,
     one_day_ns: int,
 ) -> tuple[dict[str, pd.Series], set[str]] | None:
-    observed_currencies = set()
-    equity_by_account: dict[str, pd.Series] = {}
+    accounts = {}
 
     for venue in venues:
         account = cache.account_for_venue(venue)
         if account is None:
             return None
 
-        account_id = str(account.id)
-        if account_id in equity_by_account:
-            continue
+        accounts[str(account.id)] = account.id
 
-        snapshots = portfolio.snapshots(account.id)
-        if not snapshots:
-            return None
-
-        result = _snapshot_equity_series(
-            snapshots=snapshots,
-            target_currency=target_currency,
-            account_id=account_id,
-            one_day_ns=one_day_ns,
-        )
-
-        if result is None:
-            return None
-
-        account_equity, account_currencies = result
-        equity_by_account[account_id] = account_equity
-        observed_currencies.update(account_currencies)
-
-    if not equity_by_account:
+    if not accounts:
         return None
 
-    return equity_by_account, observed_currencies
+    # Retry every account on a native basis if any whole-account value is missing.
+    for use_base_equity in (True, False):
+        observed_currencies = set()
+        equity_by_account: dict[str, pd.Series] = {}
+
+        for name, account_id in accounts.items():
+            result = _snapshot_equity_series(
+                snapshots=portfolio.snapshots(account_id),
+                target_currency=target_currency,
+                account_id=name,
+                one_day_ns=one_day_ns,
+                use_base_equity=use_base_equity,
+            )
+
+            if result is None:
+                break
+
+            account_equity, account_currencies = result
+            equity_by_account[name] = account_equity
+            observed_currencies.update(account_currencies)
+        else:
+            return equity_by_account, observed_currencies
+
+        if target_currency is None:
+            return None
+
+    return None
 
 
 def _snapshot_equity_series(
@@ -1202,6 +1207,8 @@ def _snapshot_equity_series(
     target_currency: str | None,
     account_id: str,
     one_day_ns: int,
+    *,
+    use_base_equity: bool,
 ) -> tuple[pd.Series, set[str]] | None:
     values = []
     timestamps = []
@@ -1211,7 +1218,15 @@ def _snapshot_equity_series(
         if getattr(snapshot, "unpriced_instruments", []):
             continue
 
-        resolved = _resolve_snapshot_equity(snapshot, target_currency)
+        if use_base_equity and not _can_resolve_whole_equity(snapshot, target_currency):
+            return None
+
+        resolved = _resolve_snapshot_equity(
+            snapshot,
+            target_currency,
+            use_base_equity=use_base_equity,
+        )
+
         if resolved is None:
             return None
 
@@ -1238,29 +1253,54 @@ def _snapshot_equity_series(
     return series.sort_index().groupby(level=0).last(), observed_currencies
 
 
+def _can_resolve_whole_equity(
+    snapshot: PortfolioSnapshot,
+    target_currency: str | None,
+) -> bool:
+    total_equity = snapshot.total_equity
+    if len(total_equity) == 1 and (
+        target_currency is None or total_equity[0].currency.code == target_currency
+    ):
+        return True
+
+    # A declared base currency's headline may omit equity in other currencies.
+    base_equity = snapshot.base_currency_equity
+    return (
+        base_equity is not None
+        and getattr(snapshot, "base_currency", None) is None
+        and (target_currency is None or base_equity.currency.code == target_currency)
+    )
+
+
 def _resolve_snapshot_equity(
     snapshot: PortfolioSnapshot,
     target_currency: str | None,
+    *,
+    use_base_equity: bool = True,
 ) -> tuple[float, str] | None:
-    base_equity = snapshot.base_currency_equity
+    base_equity = snapshot.base_currency_equity if use_base_equity else None
     total_equity = snapshot.total_equity
 
     if target_currency is not None:
         if base_equity is not None and base_equity.currency.code == target_currency:
-            return base_equity.as_double(), target_currency
-
-        matching = [money for money in total_equity if money.currency.code == target_currency]
-        if len(matching) != 1:
-            return None
-        return matching[0].as_double(), target_currency
-
-    if len(total_equity) != 1:
+            equity = base_equity
+        else:
+            matching = [money for money in total_equity if money.currency.code == target_currency]
+            if len(matching) != 1:
+                return None
+            equity = matching[0]
+    elif len(total_equity) == 1:
+        equity = base_equity if base_equity is not None else total_equity[0]
+    elif base_equity is not None and snapshot.base_currency is None:
+        equity = base_equity
+    else:
         return None
 
-    if base_equity is not None:
-        return base_equity.as_double(), base_equity.currency.code
-
-    return total_equity[0].as_double(), total_equity[0].currency.code
+    try:
+        return equity.as_double(), equity.currency.code
+    except ValueError:
+        # Money rejects float conversion above the supported precision.
+        return None
 
 
 def _calculate_account_returns(

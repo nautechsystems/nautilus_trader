@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -17,7 +17,7 @@ use std::fmt::Display;
 
 use nautilus_core::{UUID4, UnixNanos};
 use rust_decimal::Decimal;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 
 use crate::{
     enums::{LiquiditySide, OrderSide},
@@ -70,7 +70,7 @@ pub struct FillReport {
     /// Whether the venue settled the account's entire position in the instrument.
     #[serde(
         default,
-        deserialize_with = "deserialize_is_settlement",
+        deserialize_with = "crate::reports::deserialize_null_as_default",
         skip_serializing_if = "std::ops::Not::not"
     )]
     pub is_settlement: bool,
@@ -144,13 +144,6 @@ impl Display for FillReport {
             self.liquidity_side,
         )
     }
-}
-
-fn deserialize_is_settlement<'de, D>(deserializer: D) -> Result<bool, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    Option::<bool>::deserialize(deserializer).map(Option::unwrap_or_default)
 }
 
 #[cfg(test)]

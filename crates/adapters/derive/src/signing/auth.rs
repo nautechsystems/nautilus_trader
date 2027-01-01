@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -32,8 +32,6 @@
 //! signature}` instead of headers.
 
 use alloy::signers::{SignerSync, local::PrivateKeySigner};
-#[cfg(test)]
-use nautilus_core::string::secret::REDACTED;
 use nautilus_core::string::secret::SecretString;
 use thiserror::Error;
 
@@ -145,15 +143,15 @@ fn sign_message(message: &str, signer: &PrivateKeySigner) -> Result<SecretString
                 message: e.to_string(),
             })?;
 
-    Ok(SecretString::from(format!(
-        "0x{}",
-        alloy_primitives::hex::encode(signature.as_bytes())
+    Ok(SecretString::from(alloy_primitives::hex::encode_prefixed(
+        signature.as_bytes(),
     )))
 }
 
 #[cfg(test)]
 mod tests {
     use alloy_primitives::{Address, Signature, eip191_hash_message, hex};
+    use nautilus_core::string::secret::REDACTED;
     use rstest::rstest;
 
     use super::*;

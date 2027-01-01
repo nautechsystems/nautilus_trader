@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -85,12 +85,6 @@ impl AccountId {
     /// Panics if `value` is not a valid string, or value length is greater than 36.
     pub fn new<T: AsRef<str>>(value: T) -> Self {
         Self::new_checked(value).expect_display(FAILED)
-    }
-
-    /// Sets the inner identifier value.
-    #[cfg_attr(not(feature = "python"), allow(dead_code))]
-    pub(crate) fn set_inner(&mut self, value: &str) {
-        self.0 = Ustr::from(value);
     }
 
     /// Returns the inner identifier value.

@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -77,8 +77,7 @@ impl PoolIdentifier {
                     .parse::<Address>()
                     .map_err(|e| anyhow::anyhow!("Invalid address: {e}"))?;
 
-                // Store the checksummed version
-                Ok(Self::Address(Ustr::from(addr.to_checksum(None).as_str())))
+                Ok(Self::from_address(addr))
             }
             66 => {
                 // PoolId variant (32 bytes)

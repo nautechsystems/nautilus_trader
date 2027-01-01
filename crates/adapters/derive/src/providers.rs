@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -15,10 +15,7 @@
 
 //! Instrument provider for the Derive adapter.
 
-use std::{
-    collections::{HashMap, HashSet},
-    fmt::Debug,
-};
+use std::collections::{HashMap, HashSet};
 
 use async_trait::async_trait;
 use nautilus_common::providers::{InstrumentProvider, InstrumentStore};
@@ -41,6 +38,7 @@ const INSTRUMENT_NOT_FOUND_CODE: i64 = 12001;
 ///
 /// The provider filters `public/get_all_instruments` by underlying currency.
 /// Callers configure currencies up front or pass a `currency`/`currencies` filter to `load_all()`.
+#[derive(Debug)]
 pub struct DeriveInstrumentProvider {
     store: InstrumentStore,
     http_client: DeriveHttpClient,
@@ -48,27 +46,11 @@ pub struct DeriveInstrumentProvider {
     include_expired: bool,
 }
 
-impl Debug for DeriveInstrumentProvider {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct(stringify!(DeriveInstrumentProvider))
-            .field("store", &self.store)
-            .field("http_client", &self.http_client)
-            .field("currencies", &self.currencies)
-            .field("include_expired", &self.include_expired)
-            .finish()
-    }
-}
-
 impl DeriveInstrumentProvider {
     /// Creates a new provider with an empty store.
     #[must_use]
     pub fn new(http_client: DeriveHttpClient, currencies: Vec<String>) -> Self {
-        Self {
-            store: InstrumentStore::new(),
-            http_client,
-            currencies,
-            include_expired: false,
-        }
+        Self::with_expired(http_client, currencies, false)
     }
 
     /// Creates a new provider and controls whether expired instruments load.

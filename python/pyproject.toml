@@ -28,7 +28,7 @@ dependencies = []
 [project.optional-dependencies]
 visualization = [
   "pandas>=2.3.3,<4.0.0",
-  "plotly>=7.2.0,<8.0.0",
+  "plotly>=7.3.0,<8.0.0",
   "kaleido>=1.5.2,<2.0.0",
   "simplejson>=4.3.0,<5.0.0",
 ]

@@ -662,7 +662,11 @@ outdated: check-edit-installed  #-- Check for outdated dependencies
 		name=$${tool%%:*}; current=$${tool##*:}; \
 		latest=$$(cargo search $$name --limit 1 2>/dev/null | head -1 | awk -F\" '{print $$2}'); \
 		if [ "$$current" != "$$latest" ]; then \
-			printf "$(YELLOW)  $$name: $$current → $$latest$(RESET)\n"; \
+			owner=""; \
+			if grep -Fqx "[$$name]" "$${NAUTILUS_ENGINEERING_TOOLS_FILE:-.nautilus-engineering/tools.toml}"; then \
+				owner=" [nautilus_engineering]"; \
+			fi; \
+			printf "$(YELLOW)  $$name: $$current -> $$latest$$owner$(RESET)\n"; \
 			outdated_count=$$((outdated_count + 1)); \
 		fi; \
 	done; \
@@ -991,6 +995,7 @@ test-scripts:  #-- Run repository script tests
 	$(call run_script_test,bash .pre-commit-hooks/test_check_logging_conventions.sh)
 	$(call run_script_test,bash .pre-commit-hooks/test_check_nautilus_conventions.bash)
 	$(call run_script_test,bash .pre-commit-hooks/test_check_pyo3_conventions.sh)
+	$(call run_script_test,bash .pre-commit-hooks/test_check_tokio_usage.bash)
 	$(call run_script_test,bash .pre-commit-hooks/test_check_typos.sh)
 	$(call run_script_test,bash .pre-commit-hooks/test_check_unicode_typography.sh)
 	$(call run_script_test,bash .pre-commit-hooks/test_check_ustr_conventions.sh)
@@ -1021,6 +1026,7 @@ test-scripts:  #-- Run repository script tests
 	$(call run_script_test,bash scripts/ci/test-validate-wheel-upload.bash)
 	$(call run_script_test,bash scripts/ci/test-verify-published-registries-crates.bash)
 	$(call run_script_test,bash scripts/test-check-cargo-cooldown.bash)
+	$(call run_script_test,bash scripts/test-check-outdated.bash)
 	$(call run_script_test,bash scripts/test-cargo-ci-benches.bash)
 	$(call run_script_test,bash scripts/test-clippy-strict-audit.bash)
 	$(call run_script_test,python3 -B scripts/test-security-audit.py)

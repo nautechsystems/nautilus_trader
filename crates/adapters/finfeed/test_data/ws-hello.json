@@ -1,0 +1,7 @@
+{
+  "type": "hello",
+  "heartbeat": true,
+  "subscribe_data_type": ["quote", "trade"],
+  "subscribe_filter_exchange_id": ["KALSHI"],
+  "subscribe_filter_market_id": ["WILL-IT-RAIN_YES"]
+}

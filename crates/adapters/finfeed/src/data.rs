@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -13,7 +13,7 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-//! Data client with generation-owned requests, polling subscriptions, and bounded shutdown.
+//! Data client with generation-owned requests, WebSocket streams, polling subscriptions, and bounded shutdown.
 
 mod poll;
 
@@ -44,18 +44,19 @@ use serde::{Deserialize, de::IntoDeserializer};
 
 use crate::{
     book,
-    common::consts::FINFEED,
+    common::{consts::FINFEED, enums::Exchange},
     config::FinFeedDataClientConfig,
     history,
     http::{client::FinFeedHttpClient, error::Error, models::MarketStatus, query::PAGE_LIMIT_MAX},
     instruments::{FinFeedInstrumentProvider, selected_ids},
     parse,
+    websocket::client::{WsSubscriptions, run_venue},
 };
 
 const TASK_GRACE: Duration = Duration::from_secs(1);
 const TASK_FORCE: Duration = Duration::from_secs(2);
 
-/// Prediction-market data client for requests and book, quote, trade, and bar polling subscriptions.
+/// Prediction-market data client for requests, WebSocket quote/trade streams, and book/bar polling.
 /// Execution is unsupported. The injected sender supports standalone clients and runtime dispatch.
 ///
 /// # Connection Lifecycle
@@ -64,23 +65,25 @@ const TASK_FORCE: Duration = Duration::from_secs(2);
 /// and response publication before draining work. Reconnect uses fresh transport and instrument
 /// state after the previous generation drains.
 ///
-/// # Polling Subscriptions
+/// # Subscriptions
 ///
-/// - Quotes and trades share sampled latest-activity polls.
-/// - L2 MBP deltas and depth share validated current-book snapshots.
+/// - Quotes and trades stream over per-venue FinFeed WebSocket connections (`KALSHI` and
+///   `POLYMARKET`), authenticated on HTTP upgrade with `Authorization` and `X-Referrer`. Streams
+///   emit live events only without an automatic REST snapshot or replay.
+/// - L2 MBP deltas and depth share validated current-book REST snapshots.
 /// - Bars publish periods closing after subscribe time, with a cutoff taken before each request.
 ///   Their publication watermark survives reconnects. Provider OHLCV maps to `LAST` for compatibility;
 ///   trade-only price provenance is unverified.
 ///
-/// Polling guarantees neither completeness nor backfill.
+/// Neither WebSocket streams nor REST polling guarantee automatic backfill.
 ///
 /// # Market Status and Definition Refreshes
 ///
 /// Fresh definition requests apply provider lifecycle metadata and publish instrument updates and
 /// correlated responses.
 ///
-/// - `Closed` and `Resolved` end all polling subscriptions and reject new ones for that outcome.
-/// - `Open` and `Suspended` keep polling.
+/// - `Closed` and `Resolved` end all WebSocket and polling subscriptions and reject new ones for that outcome.
+/// - `Open` and `Suspended` keep active subscriptions.
 ///
 /// If any selected definition fails to refresh, list refreshes preserve loaded definitions and
 /// outcome ownership. Historical requests remain available for loaded terminal definitions.
@@ -130,18 +133,21 @@ pub struct FinFeedDataClient {
     publication: Arc<Mutex<Publication>>,
     sender: EventSender<DataEvent>,
     poll_changed: Arc<tokio::sync::Notify>,
+    ws_changed: tokio::sync::watch::Sender<u64>,
 }
 
 impl FinFeedDataClient {
     /// Constructs a disconnected client with explicit event plumbing.
     ///
     /// The bootstrap deadline must be in `[1, 86400]` seconds. Poll spacing must be in
-    /// `[100, 86400000]` milliseconds and the per-list poll limit in `[1, 10000]`.
+    /// `[100, 86400000]` milliseconds and `poll_limit` in `[1, 10000]` (OHLCV polls request
+    /// `poll_limit + 1` rows to accommodate a running period).
     ///
     /// # Errors
     ///
     /// Returns an error if:
-    /// - Selections, credentials, REST controls, the bootstrap deadline, or polling bounds are invalid.
+    /// - Selections, credentials, REST controls, WebSocket controls, the bootstrap deadline, or
+    ///   polling bounds are invalid.
     /// - Neither an explicit key nor `FINFEED_API_KEY` is available.
     pub fn new(
         client_id: ClientId,
@@ -169,7 +175,13 @@ impl FinFeedDataClient {
             config.api_key.clone(),
             config.http.clone(),
         )?);
+
+        let api_key = http.api_key();
+        config
+            .ws
+            .validate(config.http.proxy_url.as_ref(), &api_key)?;
         let provider = FinFeedInstrumentProvider::new(Arc::clone(&http));
+        let (ws_changed, _) = tokio::sync::watch::channel(0);
         Ok(Self {
             clock: get_atomic_clock_realtime(),
             client_id,
@@ -181,6 +193,7 @@ impl FinFeedDataClient {
             publication: Arc::new(Mutex::new(Publication::default())),
             sender,
             poll_changed: Arc::new(tokio::sync::Notify::new()),
+            ws_changed,
         })
     }
 }
@@ -211,6 +224,8 @@ impl DataClient for FinFeedDataClient {
         let mut state = self.publication.lock();
         state.instruments.clear();
         state.polling = poll::Polling::default();
+        state.ws.clear();
+        self.notify_ws();
         Ok(())
     }
 
@@ -248,7 +263,7 @@ impl DataClient for FinFeedDataClient {
         });
 
         let mut provider = FinFeedInstrumentProvider::new(Arc::clone(&self.http));
-        let intended = self.publication.lock().polling.instrument_ids();
+        let intended = self.publication.lock().intended_instrument_ids();
 
         let loaded = time::timeout(
             Duration::from_secs(self.config.connect_timeout_secs),
@@ -305,6 +320,7 @@ impl DataClient for FinFeedDataClient {
             self.provider = Arc::new(tokio::sync::Mutex::new(provider));
             state.session_established = true;
             state.polling.restore();
+            state.ws.restore();
         }
 
         let publication = Arc::clone(&self.publication);
@@ -327,6 +343,34 @@ impl DataClient for FinFeedDataClient {
             )
             .await;
         })?;
+
+        for exchange in [Exchange::Polymarket, Exchange::Kalshi] {
+            let clock = self.clock;
+            let publication = Arc::clone(&self.publication);
+            let sender = self.sender.clone();
+            let ws_config = self.config.ws.clone();
+            let proxy_url = self.config.http.proxy_url.clone();
+            let api_key = self.http.api_key();
+            let changed = self.ws_changed.subscribe();
+            let cancellation = self.session_tasks.cancellation_token();
+
+            self.session_tasks.spawn(async move {
+                run_venue(
+                    clock,
+                    exchange,
+                    publication,
+                    sender,
+                    ws_config,
+                    proxy_url,
+                    api_key,
+                    changed,
+                    cancellation,
+                )
+                .await;
+            })?;
+        }
+
+        self.notify_ws();
 
         guard.disarm();
 
@@ -351,6 +395,7 @@ impl DataClient for FinFeedDataClient {
         let sender = self.sender.clone();
         let clock = self.clock;
         let changed = Arc::clone(&self.poll_changed);
+        let ws_changed = self.ws_changed.clone();
         let client_id = request.client_id.unwrap_or(self.client_id);
         self.spawn_request("FinFeed instrument request", async move {
             let mut provider = provider.lock().await;
@@ -369,7 +414,13 @@ impl DataClient for FinFeedDataClient {
                 clock.get_time_ns(),
                 request.params,
             )));
-            publish(&state, &sender, response, vec![instrument])?;
+            publish(
+                &state,
+                &sender,
+                response,
+                vec![instrument],
+                Some(&ws_changed),
+            )?;
             changed.notify_one();
             Ok(())
         })
@@ -387,6 +438,7 @@ impl DataClient for FinFeedDataClient {
         let client_id = request.client_id.unwrap_or(self.client_id);
         let venue = request.venue.unwrap_or_else(|| Venue::from(FINFEED));
         let changed = Arc::clone(&self.poll_changed);
+        let ws_changed = self.ws_changed.clone();
         self.spawn_request("FinFeed instruments request", async move {
             let mut provider = provider.lock().await;
             let mut refreshed = provider.clone();
@@ -412,7 +464,7 @@ impl DataClient for FinFeedDataClient {
                 clock.get_time_ns(),
                 request.params,
             ));
-            publish(&state, &sender, response, loaded)?;
+            publish(&state, &sender, response, loaded, Some(&ws_changed))?;
             *provider = refreshed;
             changed.notify_one();
             Ok(())
@@ -452,7 +504,7 @@ impl DataClient for FinFeedDataClient {
                 clock.get_time_ns(),
                 request.params,
             ));
-            publish(&state, &sender, response, Vec::new())
+            publish(&state, &sender, response, Vec::new(), None)
         })
     }
 
@@ -485,7 +537,7 @@ impl DataClient for FinFeedDataClient {
                 clock.get_time_ns(),
                 request.params,
             ));
-            publish(&state, &sender, response, Vec::new())
+            publish(&state, &sender, response, Vec::new(), None)
         })
     }
 
@@ -518,7 +570,7 @@ impl DataClient for FinFeedDataClient {
                 clock.get_time_ns(),
                 request.params,
             ));
-            publish(&state, &sender, response, Vec::new())
+            publish(&state, &sender, response, Vec::new(), None)
         })
     }
 
@@ -560,7 +612,7 @@ impl DataClient for FinFeedDataClient {
                 clock.get_time_ns(),
                 request.params,
             ));
-            publish(&state, &sender, response, Vec::new())
+            publish(&state, &sender, response, Vec::new(), None)
         })
     }
 
@@ -641,25 +693,20 @@ impl DataClient for FinFeedDataClient {
 
     fn subscribe_quotes(&mut self, cmd: SubscribeQuotes) -> anyhow::Result<()> {
         execute_instrument_subscriptions(&cmd.instrument_ids, |instrument_id| {
-            self.subscribe_activity(instrument_id, true)
+            self.subscribe_ws(instrument_id, true)
         })
     }
 
     fn subscribe_trades(&mut self, cmd: SubscribeTrades) -> anyhow::Result<()> {
         execute_instrument_subscriptions(&cmd.instrument_ids, |instrument_id| {
-            self.subscribe_activity(instrument_id, false)
+            self.subscribe_ws(instrument_id, false)
         })
     }
 
     fn unsubscribe_quotes(&mut self, cmd: &UnsubscribeQuotes) -> anyhow::Result<()> {
         execute_instrument_subscriptions(&cmd.instrument_ids, |instrument_id| {
-            if self
-                .publication
-                .lock()
-                .polling
-                .unsubscribe(instrument_id, true)
-            {
-                self.poll_changed.notify_one();
+            if self.publication.lock().ws.unsubscribe(instrument_id, true) {
+                self.notify_ws();
             }
 
             Ok(())
@@ -668,13 +715,8 @@ impl DataClient for FinFeedDataClient {
 
     fn unsubscribe_trades(&mut self, cmd: &UnsubscribeTrades) -> anyhow::Result<()> {
         execute_instrument_subscriptions(&cmd.instrument_ids, |instrument_id| {
-            if self
-                .publication
-                .lock()
-                .polling
-                .unsubscribe(instrument_id, false)
-            {
-                self.poll_changed.notify_one();
+            if self.publication.lock().ws.unsubscribe(instrument_id, false) {
+                self.notify_ws();
             }
 
             Ok(())
@@ -721,7 +763,7 @@ impl DataClient for FinFeedDataClient {
                 clock.get_time_ns(),
                 request.params,
             ));
-            publish(&state, &sender, response, Vec::new())
+            publish(&state, &sender, response, Vec::new(), None)
         })
     }
 
@@ -756,7 +798,7 @@ impl DataClient for FinFeedDataClient {
                 clock.get_time_ns(),
                 request.params,
             ));
-            publish(&state, &sender, response, Vec::new())
+            publish(&state, &sender, response, Vec::new(), None)
         })
     }
 
@@ -818,15 +860,16 @@ impl FinFeedDataClient {
         Ok(())
     }
 
-    fn subscribe_activity(&self, id: InstrumentId, quotes: bool) -> anyhow::Result<()> {
+    fn notify_ws(&self) {
+        notify_ws_sender(&self.ws_changed);
+    }
+
+    fn subscribe_ws(&self, id: InstrumentId, quotes: bool) -> anyhow::Result<()> {
         let mut state = self.publication.lock();
         state.check_subscription(id)?;
 
-        if state
-            .polling
-            .subscribe(id, quotes, self.config.poll_limit)?
-        {
-            self.poll_changed.notify_one();
+        if state.ws.subscribe(id, quotes)? {
+            self.notify_ws();
         }
 
         Ok(())
@@ -861,10 +904,11 @@ impl Drop for FinFeedDataClient {
 }
 
 #[derive(Debug, Default)]
-struct Publication {
-    session_established: bool,
-    instruments: HashMap<InstrumentId, BinaryOption>,
+pub(crate) struct Publication {
+    pub(crate) session_established: bool,
+    pub(crate) instruments: HashMap<InstrumentId, BinaryOption>,
     polling: poll::Polling,
+    pub(crate) ws: WsSubscriptions,
 }
 
 impl Publication {
@@ -884,18 +928,33 @@ impl Publication {
         Ok(())
     }
 
-    fn update(&mut self, instrument: BinaryOption) {
-        if terminal(&instrument) {
+    fn intended_instrument_ids(&self) -> Vec<InstrumentId> {
+        let mut ids = self.polling.instrument_ids();
+        ids.extend(self.ws.instrument_ids());
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+
+    fn update(&mut self, instrument: BinaryOption) -> bool {
+        let ws_changed = if terminal(&instrument) {
             self.polling.deactivate(instrument.id);
+            self.ws.deactivate(instrument.id)
         } else {
             self.polling.refresh(instrument.id);
-        }
+            false
+        };
 
         self.instruments.insert(instrument.id, instrument);
+        ws_changed
     }
 }
 
-fn terminal(instrument: &BinaryOption) -> bool {
+fn notify_ws_sender(sender: &tokio::sync::watch::Sender<u64>) {
+    sender.send_modify(|rev| *rev = rev.wrapping_add(1));
+}
+
+pub(crate) fn terminal(instrument: &BinaryOption) -> bool {
     instrument
         .info
         .as_ref()
@@ -913,28 +972,38 @@ fn publish(
     sender: &EventSender<DataEvent>,
     response: DataResponse,
     instruments: Vec<BinaryOption>,
+    ws_changed: Option<&tokio::sync::watch::Sender<u64>>,
 ) -> anyhow::Result<()> {
-    let mut state = state.lock();
-    anyhow::ensure!(
-        state.session_established,
-        "FinFeed request generation is closed"
-    );
+    let ws_dirty = {
+        let mut state = state.lock();
+        anyhow::ensure!(
+            state.session_established,
+            "FinFeed request generation is closed"
+        );
 
-    for instrument in &instruments {
-        let instrument = InstrumentAny::from(instrument.clone());
-        send(sender, DataEvent::Data(instrument.into()))?;
-    }
+        for instrument in &instruments {
+            let instrument = InstrumentAny::from(instrument.clone());
+            send(sender, DataEvent::Data(instrument.into()))?;
+        }
 
-    send(sender, DataEvent::Response(response))?;
+        send(sender, DataEvent::Response(response))?;
 
-    for instrument in instruments {
-        state.update(instrument);
+        let mut ws_dirty = false;
+        for instrument in instruments {
+            ws_dirty |= state.update(instrument);
+        }
+
+        ws_dirty
+    };
+
+    if ws_dirty && let Some(ws_changed) = ws_changed {
+        notify_ws_sender(ws_changed);
     }
 
     Ok(())
 }
 
-fn send(sender: &EventSender<DataEvent>, event: DataEvent) -> anyhow::Result<()> {
+pub(crate) fn send(sender: &EventSender<DataEvent>, event: DataEvent) -> anyhow::Result<()> {
     sender
         .send(event)
         .map_err(|_| anyhow::anyhow!("FinFeed data receiver is closed"))
@@ -1218,14 +1287,16 @@ mod tests {
 
         {
             let mut state = client.publication.lock();
-            assert_eq!(state.polling.instrument_ids(), vec![first, last]);
+
+            if matches!(feed, "quotes" | "trades") {
+                assert_eq!(state.ws.instrument_ids(), vec![first, last]);
+            } else {
+                assert_eq!(state.polling.instrument_ids(), vec![first, last]);
+            }
 
             for id in [first, last] {
                 let changed = match feed {
-                    "quotes" | "trades" => state
-                        .polling
-                        .subscribe(id, feed == "quotes", client.config.poll_limit)
-                        .unwrap(),
+                    "quotes" | "trades" => state.ws.subscribe(id, feed == "quotes").unwrap(),
                     "deltas" | "depth" => state
                         .polling
                         .subscribe_book(id, feed == "deltas", Some(5))
@@ -1256,6 +1327,10 @@ mod tests {
 
         assert_eq!(
             client.publication.lock().polling.instrument_ids(),
+            Vec::<InstrumentId>::new()
+        );
+        assert_eq!(
+            client.publication.lock().ws.instrument_ids(),
             Vec::<InstrumentId>::new()
         );
     }
@@ -1371,14 +1446,14 @@ mod tests {
             UnixNanos::from(1),
             None,
         ));
-        publish(&state, &sender, response.clone(), Vec::new()).unwrap();
+        publish(&state, &sender, response.clone(), Vec::new(), None).unwrap();
         assert!(matches!(
             receiver.try_recv().unwrap(),
             DataEvent::Response(_)
         ));
         drop(client);
         assert!(!state.lock().session_established);
-        let error = publish(&state, &sender, response, Vec::new()).unwrap_err();
+        let error = publish(&state, &sender, response, Vec::new(), None).unwrap_err();
         assert_eq!(error.to_string(), "FinFeed request generation is closed");
         assert!(receiver.try_recv().is_err());
     }

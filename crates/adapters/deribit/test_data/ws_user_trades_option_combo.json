@@ -1,0 +1,37 @@
+{
+  "jsonrpc": "2.0",
+  "method": "subscription",
+  "params": {
+    "channel": "user.trades.any.any.raw",
+    "data": [
+      {
+        "label": "O-COMBO",
+        "timestamp": 1798594144048,
+        "state": "filled",
+        "price": -192.6,
+        "instrument_name": "ETH_USDC-IBUT-29JAN27-1000_1400_1700",
+        "direction": "sell",
+        "amount": 0.3,
+        "index_price": 1551.27,
+        "trade_seq": 17,
+        "api": true,
+        "mark_price": -192.7,
+        "order_id": "USDC-104817402901",
+        "matching_id": null,
+        "tick_direction": 2,
+        "profit_loss": null,
+        "mmp": false,
+        "post_only": false,
+        "reduce_only": false,
+        "trade_id": "USDC-307519401",
+        "self_trade": false,
+        "fee": 0.0138,
+        "order_type": "limit",
+        "contracts": 0.3,
+        "fee_currency": "USDC",
+        "risk_reducing": false,
+        "liquidity": "M"
+      }
+    ]
+  }
+}

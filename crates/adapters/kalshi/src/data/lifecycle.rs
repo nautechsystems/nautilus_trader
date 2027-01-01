@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -32,6 +32,7 @@ use ustr::Ustr;
 
 use crate::{
     common::enums::{MarketLifecycleEvent, MarketStatus},
+    execution::settlement,
     http::{
         models::{DecimalNumber, Event, Field, Market},
         parse::{parse_instrument, parse_instrument_close},
@@ -134,18 +135,69 @@ impl LifecycleTracker {
     ) -> anyhow::Result<()> {
         let snapshot = Snapshot::parse(instrument)?;
         let mut state = self.state.lock().expect("lifecycle lock is not poisoned");
-        if stamp.epoch != state.epoch {
-            return Ok(());
+        state.apply(snapshot, stamp, settlement_only, context, sender)
+    }
+
+    pub(super) fn apply_batch(
+        &self,
+        instruments: Vec<BinaryOption>,
+        mut failures: Vec<String>,
+        stamp: ReadStamp,
+        context: &Mutex<HashMap<InstrumentId, BinaryOption>>,
+        sender: &EventSender<DataEvent>,
+    ) -> anyhow::Result<()> {
+        let parsed: Vec<_> = instruments
+            .into_iter()
+            .map(|instrument| (instrument.id, Snapshot::parse(instrument)))
+            .collect();
+
+        let mut state = self.state.lock().expect("lifecycle lock is not poisoned");
+        let mut trial = state.clone();
+        let mut context = context.lock().expect("context lock is not poisoned");
+        let trial_context = Mutex::new(context.clone());
+        let (trial_sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let trial_sender = trial_sender.into();
+
+        let mut closes = Vec::new();
+
+        for (id, snapshot) in parsed {
+            let accepted = snapshot.and_then(|snapshot| {
+                trial.apply(snapshot, stamp, false, &trial_context, &trial_sender)?;
+                ensure_fresh(&trial_context, id)
+            });
+
+            if let Err(e) = accepted {
+                failures.push(format!("{id} ({e})"));
+            } else if let Some(close) = trial.entries.get(&id).and_then(|entry| entry.close) {
+                closes.push(close);
+            }
         }
 
-        let observed_serial = state.serial;
-        let entry = state.entries.entry(snapshot.instrument.id).or_default();
-        let was_finalized = entry.close.is_some();
-        entry.apply(snapshot, stamp.serial, settlement_only, context, sender)?;
-        if !was_finalized && entry.close.is_some() {
-            entry.observed_serial = observed_serial;
-        }
+        let pending = std::iter::from_fn(|| events.try_recv().ok()).map(|event| match event {
+            DataEvent::Data(data) => data,
+            _ => unreachable!("lifecycle only emits data"),
+        });
 
+        // Keep execution evidence stable between validating the closes and sending the first event.
+        settlement::with_close_publisher(sender, |publisher| {
+            for close in closes {
+                if let Err(e) = publisher.validate(close) {
+                    failures.push(format!("{} ({e})", close.instrument_id));
+                }
+            }
+
+            anyhow::ensure!(
+                failures.is_empty(),
+                "failed to load Kalshi markets: {}",
+                failures.join(", ")
+            );
+            trial.publish_batch(pending, sender, publisher)
+        })?;
+
+        *context = trial_context
+            .into_inner()
+            .expect("context lock is not poisoned");
+        *state = trial;
         Ok(())
     }
 
@@ -343,20 +395,85 @@ fn status_update(
     }
 }
 
+pub(super) fn ensure_fresh(
+    context: &Mutex<HashMap<InstrumentId, BinaryOption>>,
+    id: InstrumentId,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        context
+            .lock()
+            .expect("context lock is not poisoned")
+            .contains_key(&id),
+        "fresh instrument metadata is unavailable during recovery"
+    );
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ReadStamp {
     epoch: u64,
     serial: u64,
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct State {
     epoch: u64,
     serial: u64,
     entries: HashMap<InstrumentId, Entry>,
 }
 
-#[derive(Debug, Default)]
+impl State {
+    fn apply(
+        &mut self,
+        snapshot: Snapshot,
+        stamp: ReadStamp,
+        settlement_only: bool,
+        context: &Mutex<HashMap<InstrumentId, BinaryOption>>,
+        sender: &EventSender<DataEvent>,
+    ) -> anyhow::Result<()> {
+        if stamp.epoch != self.epoch {
+            return Ok(());
+        }
+
+        let observed_serial = self.serial;
+        let entry = self.entries.entry(snapshot.instrument.id).or_default();
+        let was_finalized = entry.close.is_some();
+        entry.apply(snapshot, stamp.serial, settlement_only, context, sender)?;
+        if !was_finalized && entry.close.is_some() {
+            entry.observed_serial = observed_serial;
+        }
+
+        Ok(())
+    }
+
+    fn publish_batch(
+        &mut self,
+        pending: impl Iterator<Item = Data>,
+        sender: &EventSender<DataEvent>,
+        publisher: &mut settlement::ClosePublisher<'_>,
+    ) -> anyhow::Result<()> {
+        for data in pending {
+            let id = data.instrument_id();
+
+            if let Data::InstrumentClose(close) = data {
+                let sent = publisher
+                    .publish(close)
+                    .map_err(|e| anyhow::anyhow!("failed to publish Kalshi market {id}: {e}"))?;
+                self.entries.get_mut(&id).expect("tracked close").close_sent = sent;
+            } else {
+                sender.send(DataEvent::Data(data)).map_err(|_| {
+                    anyhow::anyhow!(
+                        "failed to publish Kalshi market {id}: instrument event receiver closed"
+                    )
+                })?;
+            }
+        }
+
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Default)]
 struct Entry {
     serial: u64,
     observed_serial: u64,
@@ -371,7 +488,7 @@ struct Entry {
     close_sent: bool,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Definition {
     instrument: BinaryOption,
     fingerprint: Value,
@@ -763,7 +880,7 @@ impl Entry {
             && let Some(mut close) = self.close
         {
             close.ts_init = now;
-            self.close_sent = crate::execution::settlement::publish_close(sender, close)?;
+            self.close_sent = settlement::publish_close(sender, close)?;
         }
 
         Ok(())
@@ -959,7 +1076,7 @@ fn status(
 
 #[cfg(test)]
 mod tests {
-    use nautilus_model::data::Data;
+    use nautilus_model::{data::Data, instruments::Instrument};
     use rstest::rstest;
     use rust_decimal::Decimal;
 
@@ -2116,6 +2233,134 @@ mod tests {
         assert_eq!(unversioned.info, latest.info);
         assert_eq!(context.lock().unwrap()[&id].info, latest.info);
         assert!(events.try_recv().is_err());
+    }
+
+    #[rstest]
+    #[case::reconnect(true, true, "fresh instrument metadata is unavailable during recovery")]
+    #[case::second_pass(false, false, "finalized market has no settlement value")]
+    #[case::unsettled(false, true, "finalized market has no settlement value")]
+    fn rejected_batch_publishes_nothing_and_leaves_the_tracker_unchanged(
+        #[case] stale: bool,
+        #[case] reconnect: bool,
+        #[case] reason: &str,
+    ) {
+        let tracker = LifecycleTracker::default();
+        let (mut first, event) = source("live");
+        first.updated_time = Field::Value(first.close_time);
+        let mut second = first.clone();
+        second.ticker = "MARKET-B".into();
+        let ids = [&first, &second]
+            .map(|market| crate::common::parse::parse_instrument_id(&market.ticker).unwrap());
+        let now = nanos(first.open_time);
+        let context = Mutex::new(HashMap::new());
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let sender = sender.into();
+
+        let batch = |markets: [&Market; 2]| {
+            markets
+                .map(|market| parse_instrument(market, &event, now).unwrap())
+                .to_vec()
+        };
+
+        tracker
+            .apply_batch(
+                batch([&first, &second]),
+                Vec::new(),
+                tracker.begin_read(),
+                &context,
+                &sender,
+            )
+            .unwrap();
+
+        while events.try_recv().is_ok() {}
+
+        if reconnect {
+            context.lock().unwrap().clear();
+        }
+
+        let previous = format!("{:?}", context.lock().unwrap());
+
+        first.yes_sub_title = "fresh first market".into();
+        let mut rejected = second.clone();
+        if stale {
+            rejected.updated_time = Field::Value(second.open_time);
+        } else {
+            rejected.status = MarketStatus::Finalized;
+        }
+
+        let stamp = tracker.begin_read();
+        let before = format!("{:?}", tracker.state.lock().unwrap());
+        let error = tracker
+            .apply_batch(
+                batch([&first, &rejected]),
+                Vec::new(),
+                stamp,
+                &context,
+                &sender,
+            )
+            .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            format!("failed to load Kalshi markets: {} ({reason})", ids[1])
+        );
+        assert!(events.try_recv().is_err());
+        assert_eq!(format!("{:?}", context.lock().unwrap()), previous);
+        assert_eq!(format!("{:?}", tracker.state.lock().unwrap()), before);
+
+        tracker
+            .apply_batch(
+                batch([&first, &second]),
+                Vec::new(),
+                tracker.begin_read(),
+                &context,
+                &sender,
+            )
+            .unwrap();
+
+        let published: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+            .map(|event| match event {
+                DataEvent::Data(Data::Instrument(instrument)) => instrument.id(),
+                _ => panic!("expected a definition"),
+            })
+            .collect();
+
+        let expected = if reconnect { &ids[..] } else { &ids[..1] };
+        assert_eq!(published, expected);
+        assert_eq!(
+            context.lock().unwrap()[&ids[0]]
+                .description
+                .unwrap()
+                .as_str(),
+            "fresh first market"
+        );
+    }
+
+    #[rstest]
+    fn failed_commit_names_the_market() {
+        let tracker = LifecycleTracker::default();
+        let (market, event) = source("live");
+        let instrument = parse_instrument(&market, &event, nanos(market.open_time)).unwrap();
+        let id = instrument.id;
+        let context = Mutex::new(HashMap::new());
+        let (sender, events) = tokio::sync::mpsc::unbounded_channel();
+        let sender = sender.into();
+
+        drop(events);
+        let error = tracker
+            .apply_batch(
+                vec![instrument],
+                Vec::new(),
+                tracker.begin_read(),
+                &context,
+                &sender,
+            )
+            .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            format!("failed to publish Kalshi market {id}: instrument event receiver closed")
+        );
     }
 
     #[rstest]

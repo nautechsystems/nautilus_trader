@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -36,26 +36,16 @@ use crate::{
 /// Returns an error if:
 /// - Retrieving the `account_type` attribute fails.
 /// - Extracting the object into the account type's concrete class fails.
-/// - The `account_type` is unsupported.
 #[expect(clippy::needless_pass_by_value)]
 pub fn pyobject_to_account_any(py: Python, account: Py<PyAny>) -> PyResult<AccountAny> {
-    let account_type = account
+    match account
         .getattr(py, "account_type")?
-        .extract::<AccountType>(py)?;
-    if account_type == AccountType::Margin {
-        let margin = account.extract::<MarginAccount>(py)?;
-        Ok(AccountAny::Margin(margin))
-    } else if account_type == AccountType::Cash {
-        let cash = account.extract::<CashAccount>(py)?;
-        Ok(AccountAny::Cash(cash))
-    } else if account_type == AccountType::Betting {
-        let betting = account.extract::<BettingAccount>(py)?;
-        Ok(AccountAny::Betting(betting))
-    } else if account_type == AccountType::Wallet {
-        let wallet = account.extract::<WalletAccount>(py)?;
-        Ok(AccountAny::Wallet(wallet))
-    } else {
-        Err(to_pyvalue_err("Unsupported account type"))
+        .extract::<AccountType>(py)?
+    {
+        AccountType::Margin => Ok(AccountAny::Margin(account.extract::<MarginAccount>(py)?)),
+        AccountType::Cash => Ok(AccountAny::Cash(account.extract::<CashAccount>(py)?)),
+        AccountType::Betting => Ok(AccountAny::Betting(account.extract::<BettingAccount>(py)?)),
+        AccountType::Wallet => Ok(AccountAny::Wallet(account.extract::<WalletAccount>(py)?)),
     }
 }
 

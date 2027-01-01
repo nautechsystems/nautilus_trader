@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -852,12 +852,12 @@ fn round_to_second(timestamp: Timestamp, mode: RoundMode) -> Timestamp {
         .expect("a request bound rounds to a second within range")
 }
 
-/// Returns the time range of an IB historical bars request, or `None` when it holds no time. An
-/// absent `end` is the current time.
+/// Returns the time range of an IB historical bars request, or `None` when there is nothing to
+/// fetch. An absent `end` is the current time.
 ///
 /// A request with a start fetches the bars closing in `[start, end]` through `between` requests
 /// (see [`BarRequestRange::requests`]): IB counts durations in trading time, so durations ending
-/// at calendar-time offsets leave gaps between them.
+/// at calendar-time offsets leave gaps between them. Equal bounds fetch the bar closing then.
 ///
 /// For continuous futures the end date is dropped and only the first duration segment is
 /// kept (IB rejects an explicit end date with error 10339), logging a warning when the
@@ -873,7 +873,7 @@ pub(crate) fn bar_request_range(
         && duration.is_none()
         && let Some(start) = start
     {
-        return (start < end.unwrap_or_else(Timestamp::now))
+        return (start <= end.unwrap_or_else(Timestamp::now))
             .then_some(BarRequestRange::Between(start, end));
     }
 
@@ -1567,7 +1567,15 @@ mod tests {
             IBDuration::weeks(2),
         ))
     )]
-    #[case::start_at_end(Some(timestamp("2026-10-07T18:00:00Z")), None, false, None)]
+    #[case::start_at_end(
+        Some(timestamp("2026-10-07T18:00:00Z")),
+        None,
+        false,
+        Some(BarRequestRange::Between(
+            timestamp("2026-10-07T18:00:00Z"),
+            Some(timestamp("2026-10-07T18:00:00Z")),
+        ))
+    )]
     #[case::start_after_end(Some(timestamp("2026-10-08T00:00:00Z")), None, false, None)]
     #[case::continuous_future_start(
         Some(timestamp("2025-07-03T10:00:00Z")),

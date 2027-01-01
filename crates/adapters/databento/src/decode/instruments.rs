@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -113,9 +113,8 @@ fn decode_currency_pair(
         return Ok(None);
     };
     let price_increment = decode_price_increment(msg.min_price_increment, quote_currency.precision);
-    let size_increment = decode_lot_size(msg.min_lot_size_round_lot);
-    let multiplier = decode_multiplier(msg.unit_of_measure_qty)?;
     let lot_size = decode_lot_size(msg.min_lot_size_round_lot);
+    let multiplier = decode_multiplier(msg.unit_of_measure_qty)?;
     let ts_event = UnixNanos::from(msg.ts_recv);
     let ts_init = ts_init.unwrap_or(ts_event);
 
@@ -126,9 +125,9 @@ fn decode_currency_pair(
             .base_currency(base_currency)
             .quote_currency(quote_currency)
             .price_precision(price_increment.precision)
-            .size_precision(size_increment.precision)
+            .size_precision(lot_size.precision)
             .price_increment(price_increment)
-            .size_increment(size_increment)
+            .size_increment(lot_size)
             .multiplier(multiplier)
             .lot_size(lot_size)
             .ts_event(ts_event)
@@ -307,15 +306,8 @@ pub fn decode_option_contract(
 
     let raw_symbol = Symbol::new_checked(msg.raw_symbol()?)?;
     let dataset = msg.hd.publisher().ok().map(|p| p.dataset());
-    let quote_currency = match msg.currency()? {
-        "" if dataset == Some(dbn::Dataset::OpraPillar) => Currency::USD(),
-        code => code.parse()?,
-    };
-
-    let strike_currency = match msg.strike_price_currency()? {
-        "" if dataset == Some(dbn::Dataset::OpraPillar) => Currency::USD(),
-        code => code.parse()?,
-    };
+    let quote_currency = parse_option_currency(msg.currency()?, dataset)?;
+    let strike_currency = parse_option_currency(msg.strike_price_currency()?, dataset)?;
 
     let settlement_currency = match msg.settl_currency()? {
         "" => quote_currency,
@@ -323,26 +315,8 @@ pub fn decode_option_contract(
     };
 
     let exchange = Ustr::from(msg.exchange()?);
-    let mut underlying = decode_underlying(msg.underlying()?, &instrument_id.symbol);
-    if instrument_id
-        .symbol
-        .as_str()
-        .split_once(' ')
-        .and_then(|(code, _)| parse_futures_symbol(code))
-        .is_some_and(|parsed| parsed.year_digits.len() == 2)
-    {
-        let underlying_id =
-            InstrumentId::new(Symbol::from(underlying.as_str()), instrument_id.venue);
-        let underlying_id = resolve_futures_definition_id(msg, underlying_id)?;
-        underlying = Ustr::from(underlying_id.symbol.as_str());
-    }
-
-    let asset_class_opt = if instrument_id.venue.as_str() == "OPRA" {
-        Some(AssetClass::Equity)
-    } else {
-        let (asset_class, _) = parse_cfi_iso10926(msg.cfi()?);
-        asset_class
-    };
+    let underlying = resolve_option_underlying(msg, instrument_id)?;
+    let asset_class = decode_option_asset_class(instrument_id, msg)?;
     let option_kind = parse_option_kind(msg.instrument_class)?;
     let strike_precision = precision_from_raw(msg.strike_price).max(strike_currency.precision);
     let strike_price = decode_price(msg.strike_price, strike_precision, "strike_price")
@@ -371,7 +345,7 @@ pub fn decode_option_contract(
     Ok(OptionContract::builder()
         .instrument_id(instrument_id)
         .raw_symbol(raw_symbol)
-        .asset_class(asset_class_opt.unwrap_or(AssetClass::Commodity))
+        .asset_class(asset_class)
         .exchange(exchange)
         .underlying(underlying)
         .option_kind(option_kind)
@@ -390,6 +364,48 @@ pub fn decode_option_contract(
         .ts_event(ts_event)
         .ts_init(ts_init)
         .build()?)
+}
+
+fn parse_option_currency(code: &str, dataset: Option<dbn::Dataset>) -> anyhow::Result<Currency> {
+    match code {
+        "" if dataset == Some(dbn::Dataset::OpraPillar) => Ok(Currency::USD()),
+        code => Ok(code.parse()?),
+    }
+}
+
+fn resolve_option_underlying(
+    msg: &dbn::InstrumentDefMsg,
+    instrument_id: InstrumentId,
+) -> anyhow::Result<Ustr> {
+    let underlying = decode_underlying(msg.underlying()?, &instrument_id.symbol);
+
+    if instrument_id
+        .symbol
+        .as_str()
+        .split_once(' ')
+        .and_then(|(code, _)| parse_futures_symbol(code))
+        .is_some_and(|parsed| parsed.year_digits.len() == 2)
+    {
+        let underlying_id =
+            InstrumentId::new(Symbol::from(underlying.as_str()), instrument_id.venue);
+        let underlying_id = resolve_futures_definition_id(msg, underlying_id)?;
+        return Ok(Ustr::from(underlying_id.symbol.as_str()));
+    }
+
+    Ok(underlying)
+}
+
+fn decode_option_asset_class(
+    instrument_id: InstrumentId,
+    msg: &dbn::InstrumentDefMsg,
+) -> anyhow::Result<AssetClass> {
+    if instrument_id.venue.as_str() == "OPRA" {
+        Ok(AssetClass::Equity)
+    } else {
+        Ok(parse_cfi_iso10926(msg.cfi()?)
+            .0
+            .unwrap_or(AssetClass::Commodity))
+    }
 }
 
 // OPRA cash-settled option roots (index, currency, and index binary options), European-style
@@ -465,12 +481,7 @@ pub fn decode_option_spread(
 ) -> anyhow::Result<OptionSpread> {
     let exchange = Ustr::from(msg.exchange()?);
     let underlying = decode_underlying(msg.underlying()?, &instrument_id.symbol);
-    let asset_class_opt = if instrument_id.venue.as_str() == "OPRA" {
-        Some(AssetClass::Equity)
-    } else {
-        let (asset_class, _) = parse_cfi_iso10926(msg.cfi()?);
-        asset_class
-    };
+    let asset_class = decode_option_asset_class(instrument_id, msg)?;
     let strategy_type = Ustr::from(msg.secsubtype()?);
     let currency = parse_currency_or_usd_default(msg.currency());
     let price_increment = decode_price_increment(msg.min_price_increment, currency.precision);
@@ -488,7 +499,7 @@ pub fn decode_option_spread(
     Ok(OptionSpread::builder()
         .instrument_id(instrument_id)
         .raw_symbol(instrument_id.symbol)
-        .asset_class(asset_class_opt.unwrap_or(AssetClass::Commodity))
+        .asset_class(asset_class)
         .exchange(exchange)
         .underlying(underlying)
         .strategy_type(strategy_type)

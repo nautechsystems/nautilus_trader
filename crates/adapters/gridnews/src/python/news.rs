@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -15,13 +15,61 @@
 
 //! Python bindings for `GridNews` custom data.
 
+use nautilus_core::{UnixNanos, python::to_pyvalue_err};
 use pyo3::prelude::*;
 
-use crate::news::{GridNewsEvent, GridNewsSource};
+use crate::news::{GridNewsEvent, GridNewsKind, GridNewsSource, check_required_text};
 
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pymethods]
 impl GridNewsEvent {
+    /// A news item, such as an article or press release, carried as Nautilus custom data.
+    #[new]
+    #[expect(clippy::too_many_arguments)]
+    #[pyo3(signature = (id, kind, title, symbols, ts_event, ts_init, description=None, source_url=None, source=None, published_at=None, published_at_basis=None, detected_at=None, cataloged_at=None, withheld=false))]
+    fn py_new(
+        id: String,
+        kind: &str,
+        title: String,
+        symbols: Vec<String>,
+        ts_event: u64,
+        ts_init: u64,
+        description: Option<String>,
+        source_url: Option<String>,
+        source: Option<GridNewsSource>,
+        published_at: Option<u64>,
+        published_at_basis: Option<String>,
+        detected_at: Option<u64>,
+        cataloged_at: Option<u64>,
+        withheld: bool,
+    ) -> PyResult<Self> {
+        check_required_text(&id, &title).map_err(to_pyvalue_err)?;
+        let kind = kind
+            .parse::<GridNewsKind>()
+            .map_err(|_| to_pyvalue_err(format!("Invalid GridNews item kind, was '{kind}'")))?;
+
+        Ok(Self {
+            id,
+            kind,
+            title,
+            description,
+            source_url,
+            source,
+            symbols,
+            published_at: published_at.map(UnixNanos::from),
+            published_at_basis,
+            detected_at: detected_at.map(UnixNanos::from),
+            cataloged_at: cataloged_at.map(UnixNanos::from),
+            ts_event: ts_event.into(),
+            ts_init: ts_init.into(),
+            withheld,
+        })
+    }
+
+    fn __repr__(&self) -> String {
+        format!("{self:?}")
+    }
+
     /// The provider's item identifier.
     #[getter]
     fn id(&self) -> &str {
@@ -99,11 +147,28 @@ impl GridNewsEvent {
     fn ts_init(&self) -> u64 {
         self.ts_init.as_u64()
     }
+
+    /// Whether the provider marks the item as withheld from its stream.
+    #[getter]
+    const fn withheld(&self) -> bool {
+        self.withheld
+    }
 }
 
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pymethods]
 impl GridNewsSource {
+    /// The original source reported by the provider.
+    #[new]
+    #[pyo3(signature = (id=None, name=None))]
+    const fn py_new(id: Option<String>, name: Option<String>) -> Self {
+        Self { id, name }
+    }
+
+    fn __repr__(&self) -> String {
+        format!("{self:?}")
+    }
+
     /// The provider's source identifier, when supplied.
     #[getter]
     fn id(&self) -> Option<&str> {

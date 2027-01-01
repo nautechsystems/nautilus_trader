@@ -57,6 +57,9 @@ matches the prevailing Rust ecosystem style and makes generated documentation na
 
 ### Naming conventions
 
+Use the [Glossary](../concepts/glossary.md) for shared domain terms and the
+[adapter state naming conventions](adapters.md#common-state-names) for recurring adapter fields.
+
 1. **Internal fields**: Abbreviations are acceptable for private/internal fields (e.g., `_price_prec`, `_size_prec`) to keep hot-path code concise.
 
 2. **User-facing API**: Use full, descriptive names for public properties, function parameters, return types, and metric names/labels (e.g., `price_precision`, `size_precision`). This prevents abbreviated terminology from leaking into dashboards or alerts.

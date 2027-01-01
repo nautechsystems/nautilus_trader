@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -314,7 +314,7 @@ impl Display for Bet {
 }
 
 /// A position comprising one or more bets.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 #[cfg_attr(
     feature = "python",
     pyo3::pyclass(module = "nautilus_trader.model", from_py_object)
@@ -328,17 +328,6 @@ pub struct BetPosition {
     exposure: Decimal,
     realized_pnl: Decimal,
     bets: Vec<Bet>,
-}
-
-impl Default for BetPosition {
-    fn default() -> Self {
-        Self {
-            price: Decimal::ZERO,
-            exposure: Decimal::ZERO,
-            realized_pnl: Decimal::ZERO,
-            bets: vec![],
-        }
-    }
 }
 
 impl BetPosition {
@@ -402,10 +391,7 @@ impl BetPosition {
 
         check_nonzero_denominator(self.price, "price")?;
 
-        let stake = match side {
-            BetSide::Back => checked_div(self.exposure, self.price)?,
-            BetSide::Lay => checked_div(-self.exposure, self.price)?,
-        };
+        let stake = checked_div(self.exposure.abs(), self.price)?;
 
         Ok(Some(Bet::new(self.price, stake, side)))
     }
@@ -644,10 +630,7 @@ impl BetPosition {
         };
 
         check_nonzero_denominator(price, "price")?;
-        let stake = match side {
-            BetSide::Back => checked_div(self.exposure, price)?,
-            BetSide::Lay => checked_div(-self.exposure, price)?,
-        };
+        let stake = checked_div(self.exposure.abs(), price)?;
 
         Ok(Some(Bet::new(price, stake, side.opposite())))
     }
@@ -733,12 +716,8 @@ pub fn probability_to_bet(
     check_probability_non_zero(probability)?;
     let price = checked_div(Decimal::ONE, probability)?;
     let stake = checked_div(volume, price)?;
-    let bet = match side {
-        OrderSide::Buy => Bet::new(price, stake, BetSide::Back),
-        OrderSide::Sell => Bet::new(price, stake, BetSide::Lay),
-    };
 
-    Ok(bet)
+    Ok(Bet::new(price, stake, side.into()))
 }
 
 /// Converts a probability and volume into a Bet using the inverse probability.

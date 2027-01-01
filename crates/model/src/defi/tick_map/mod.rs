@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -92,41 +92,37 @@ impl TickMap {
         fee_growth_global_1: U256,
     ) -> (U256, U256) {
         // Ensure both ticks exist by initializing them first
-        self.ticks
-            .entry(lower_tick)
-            .or_insert_with(|| PoolTick::from_tick(lower_tick));
-        self.ticks
-            .entry(upper_tick)
-            .or_insert_with(|| PoolTick::from_tick(upper_tick));
+        self.get_tick_or_init(lower_tick);
+        self.get_tick_or_init(upper_tick);
 
         // Now safely access both ticks (they're guaranteed to exist)
         let lower_tick = &self.ticks[&lower_tick];
         let upper_tick = &self.ticks[&upper_tick];
 
         // Calculate the fee growth below
-        let fee_growth_below_0 = if current_tick >= lower_tick.value {
-            lower_tick.fee_growth_outside_0
+        let (fee_growth_below_0, fee_growth_below_1) = if current_tick >= lower_tick.value {
+            (
+                lower_tick.fee_growth_outside_0,
+                lower_tick.fee_growth_outside_1,
+            )
         } else {
-            fee_growth_global_0 - lower_tick.fee_growth_outside_0
-        };
-
-        let fee_growth_below_1 = if current_tick >= lower_tick.value {
-            lower_tick.fee_growth_outside_1
-        } else {
-            fee_growth_global_1 - lower_tick.fee_growth_outside_1
+            (
+                fee_growth_global_0 - lower_tick.fee_growth_outside_0,
+                fee_growth_global_1 - lower_tick.fee_growth_outside_1,
+            )
         };
 
         // Calculate the fee growth above
-        let fee_growth_above_0 = if current_tick < upper_tick.value {
-            upper_tick.fee_growth_outside_0
+        let (fee_growth_above_0, fee_growth_above_1) = if current_tick < upper_tick.value {
+            (
+                upper_tick.fee_growth_outside_0,
+                upper_tick.fee_growth_outside_1,
+            )
         } else {
-            fee_growth_global_0 - upper_tick.fee_growth_outside_0
-        };
-
-        let fee_growth_above_1 = if current_tick < upper_tick.value {
-            upper_tick.fee_growth_outside_1
-        } else {
-            fee_growth_global_1 - upper_tick.fee_growth_outside_1
+            (
+                fee_growth_global_0 - upper_tick.fee_growth_outside_0,
+                fee_growth_global_1 - upper_tick.fee_growth_outside_1,
+            )
         };
 
         // Calculate the fee growth inside

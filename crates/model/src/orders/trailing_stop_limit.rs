@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -527,30 +527,20 @@ impl Order for TrailingStopLimitOrder {
     }
 
     fn apply(&mut self, event: OrderEventAny) -> Result<(), OrderError> {
-        let updates_slippage = matches!(
-            event,
-            OrderEventAny::Filled(_) | OrderEventAny::FillVoided(_),
-        );
-        let is_order_triggered = matches!(event, OrderEventAny::Triggered(_));
-        let ts_event = if is_order_triggered {
-            Some(event.ts_event())
-        } else {
-            None
-        };
-
         self.core.apply(event.clone())?;
 
-        if let OrderEventAny::Updated(ref event) = event {
-            self.update(event);
-        }
-
-        if is_order_triggered {
-            self.is_triggered = true;
-            self.ts_triggered = ts_event;
-        }
-
-        if updates_slippage && let Some(price) = self.price {
-            self.core.set_slippage(price);
+        match &event {
+            OrderEventAny::Updated(event) => self.update(event),
+            OrderEventAny::Triggered(event) => {
+                self.is_triggered = true;
+                self.ts_triggered = Some(event.ts_event);
+            }
+            OrderEventAny::Filled(_) | OrderEventAny::FillVoided(_) => {
+                if let Some(price) = self.price {
+                    self.core.set_slippage(price);
+                }
+            }
+            _ => {}
         }
 
         Ok(())
@@ -720,7 +710,7 @@ mod tests {
     use super::*;
     use crate::{
         enums::{TimeInForce, TrailingOffsetType, TriggerType},
-        events::order::spec::OrderInitializedSpec,
+        events::order::spec::{OrderAcceptedSpec, OrderInitializedSpec, OrderTriggeredSpec},
         identifiers::InstrumentId,
         instruments::{CurrencyPair, stubs::*},
         orders::{OrderTestBuilder, stubs::TestOrderStubs},
@@ -965,5 +955,31 @@ mod tests {
         );
         assert_eq!(order.time_in_force(), order_initialized.time_in_force);
         assert_eq!(order.expire_time(), order_initialized.expire_time);
+    }
+
+    #[rstest]
+    fn test_trailing_stop_limit_order_apply_triggered_sets_trigger_state() {
+        let mut order: TrailingStopLimitOrder = OrderInitializedSpec::builder()
+            .order_type(OrderType::TrailingStopLimit)
+            .price(Price::from("100.00"))
+            .trigger_price(Price::from("95.00"))
+            .trigger_type(TriggerType::Default)
+            .limit_offset(dec!(2.0))
+            .trailing_offset(dec!(1.0))
+            .trailing_offset_type(TrailingOffsetType::Price)
+            .build()
+            .try_into()
+            .unwrap();
+        let accepted = OrderAcceptedSpec::builder().build();
+        let triggered = OrderTriggeredSpec::builder()
+            .ts_event(UnixNanos::from(7))
+            .ts_init(UnixNanos::from(9))
+            .build();
+
+        order.apply(OrderEventAny::Accepted(accepted)).unwrap();
+        order.apply(OrderEventAny::Triggered(triggered)).unwrap();
+
+        assert_eq!(order.is_triggered(), Some(true));
+        assert_eq!(order.ts_triggered, Some(UnixNanos::from(7)));
     }
 }

@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -201,39 +201,16 @@ impl OrderUpdated {
         dict.set_item("ts_event", self.ts_event.as_u64())?;
         dict.set_item("ts_init", self.ts_init.as_u64())?;
         dict.set_item("reconciliation", self.reconciliation)?;
-        match self.venue_order_id {
-            Some(venue_order_id) => dict.set_item("venue_order_id", venue_order_id.to_string())?,
-            None => dict.set_item("venue_order_id", py.None())?,
-        }
-
-        match self.account_id {
-            Some(account_id) => dict.set_item("account_id", account_id.to_string())?,
-            None => dict.set_item("account_id", py.None())?,
-        }
-
-        match self.price {
-            Some(price) => dict.set_item("price", price.to_string())?,
-            None => dict.set_item("price", py.None())?,
-        }
-
-        match self.trigger_price {
-            Some(trigger_price) => dict.set_item("trigger_price", trigger_price.to_string())?,
-            None => dict.set_item("trigger_price", py.None())?,
-        }
-
-        match self.protection_price {
-            Some(protection_price) => {
-                dict.set_item("protection_price", protection_price.to_string())?;
-            }
-            None => dict.set_item("protection_price", py.None())?,
-        }
-
+        dict.set_item("venue_order_id", self.venue_order_id.map(|x| x.to_string()))?;
+        dict.set_item("account_id", self.account_id.map(|x| x.to_string()))?;
+        dict.set_item("price", self.price.map(|x| x.to_string()))?;
+        dict.set_item("trigger_price", self.trigger_price.map(|x| x.to_string()))?;
+        dict.set_item(
+            "protection_price",
+            self.protection_price.map(|x| x.to_string()),
+        )?;
         dict.set_item("is_quote_quantity", self.is_quote_quantity)?;
-        match self.causation_id {
-            Some(causation_id) => dict.set_item("causation_id", causation_id.to_string())?,
-            None => dict.set_item("causation_id", py.None())?,
-        }
-
+        dict.set_item("causation_id", self.causation_id.map(|x| x.to_string()))?;
         Ok(dict.into())
     }
 }

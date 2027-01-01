@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -292,20 +292,16 @@ impl StrikeRange {
                 // Find index of closest strike to ATM
                 let atm_idx = match all_strikes.binary_search(&atm) {
                     Ok(idx) => idx,
+                    Err(0) => 0,
+                    Err(idx) if idx == all_strikes.len() => idx - 1,
                     Err(idx) => {
-                        if idx == 0 {
-                            0
-                        } else if idx >= all_strikes.len() {
-                            all_strikes.len() - 1
+                        // Pick the closer of the two neighbors
+                        let diff_below = all_strikes[idx - 1].raw().abs_diff(atm.raw());
+                        let diff_above = all_strikes[idx].raw().abs_diff(atm.raw());
+                        if diff_below <= diff_above {
+                            idx - 1
                         } else {
-                            // Pick the closer of the two neighbors
-                            let diff_below = all_strikes[idx - 1].raw().abs_diff(atm.raw());
-                            let diff_above = all_strikes[idx].raw().abs_diff(atm.raw());
-                            if diff_below <= diff_above {
-                                idx - 1
-                            } else {
-                                idx
-                            }
+                            idx
                         }
                     }
                 };
@@ -1021,6 +1017,7 @@ mod tests {
     }
 
     #[rstest]
+    #[case("47000", "48000")]
     #[case("49750", "50000")]
     #[case("50250", "50000")]
     #[case("51750", "52000")]

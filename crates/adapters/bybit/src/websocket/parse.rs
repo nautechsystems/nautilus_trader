@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -27,7 +27,7 @@ use nautilus_model::{
     },
     enums::{
         AccountType, AggressorSide, BookAction, GreeksConvention, LiquiditySide, OrderSide,
-        OrderStatus, PositionSide, RecordFlag, TimeInForce, TriggerType,
+        PositionSide, RecordFlag, TimeInForce, TriggerType,
     },
     events::account::state::AccountState,
     fees::{MakerTakerFeeRates, calculate_maker_taker_commission},
@@ -54,14 +54,15 @@ use crate::{
     common::{
         consts::BYBIT_QUOTE_DEPTH,
         enums::{
-            BybitOrderSide, BybitOrderStatus, BybitPositionSide, BybitProductType, BybitTimeInForce,
+            BybitOrderSide, BybitPositionSide, BybitProductType, BybitStopOrderType,
+            BybitTimeInForce,
         },
         parse::{
-            bybit_rejection_due_post_only, get_currency, is_portfolio_margin, is_price_unset,
-            make_hedge_venue_position_id, parse_book_level_with_precision, parse_bybit_order_type,
-            parse_exact_option_price, parse_instrument_price, parse_millis_timestamp,
-            parse_order_report_quantity, parse_portfolio_margin, parse_price_with_precision,
-            parse_quantity_with_precision,
+            get_currency, is_portfolio_margin, is_price_unset, make_hedge_venue_position_id,
+            parse_book_level_with_precision, parse_bybit_order_type, parse_exact_option_price,
+            parse_instrument_price, parse_millis_timestamp, parse_order_report_quantity,
+            parse_order_report_status, parse_order_report_trigger, parse_portfolio_margin,
+            parse_price_with_precision, parse_quantity_with_precision,
         },
     },
     data_types::BybitLiquidation,
@@ -795,10 +796,20 @@ pub fn parse_ws_order_status_report(
     let venue_order_id = VenueOrderId::new(order.order_id);
     let order_side: Option<OrderSide> = order.side.into();
 
+    let spot_stop = order.stop_order_type == BybitStopOrderType::Stop && order.category.is_spot();
+    let (trigger_price, direction) = parse_order_report_trigger(
+        instrument,
+        spot_stop,
+        order.order_type,
+        order.side,
+        order.trigger_direction,
+        &order.trigger_price,
+        &order.last_price_on_created,
+    )?;
     let order_type = parse_bybit_order_type(
         order.order_type,
         order.stop_order_type,
-        order.trigger_direction,
+        direction,
         order.side,
     );
 
@@ -822,39 +833,13 @@ pub fn parse_ws_order_status_report(
         filled_qty,
     )?;
 
-    // Map Bybit order status to Nautilus order status
-    // Special case: if Bybit reports "Rejected" but the order has fills, treat it as Canceled.
-    // This handles the case where the exchange partially fills an order then rejects the
-    // remaining quantity (e.g., due to margin, risk limits, or liquidity constraints).
-    // The state machine does not allow PARTIALLY_FILLED -> REJECTED transitions.
-    let order_status: OrderStatus = match order.order_status {
-        BybitOrderStatus::Created | BybitOrderStatus::New | BybitOrderStatus::Untriggered => {
-            OrderStatus::Accepted
-        }
-        BybitOrderStatus::Rejected => {
-            if filled_qty.is_positive() {
-                OrderStatus::Canceled
-            } else {
-                OrderStatus::Rejected
-            }
-        }
-        BybitOrderStatus::PartiallyFilled => OrderStatus::PartiallyFilled,
-        BybitOrderStatus::Filled => OrderStatus::Filled,
-        // A post-only order that would take liquidity is reported as Cancelled with
-        // rejectReason=EC_PostOnlyWillTakeLiquidity (not Rejected). Surface it as Rejected
-        // for consistency with the tracked-order event path.
-        BybitOrderStatus::Canceled
-            if filled_qty.is_zero()
-                && bybit_rejection_due_post_only(order.reject_reason.as_str()) =>
-        {
-            OrderStatus::Rejected
-        }
-        BybitOrderStatus::Canceled | BybitOrderStatus::PartiallyFilledCanceled => {
-            OrderStatus::Canceled
-        }
-        BybitOrderStatus::Triggered => OrderStatus::Triggered,
-        BybitOrderStatus::Deactivated => OrderStatus::Canceled,
-    };
+    let order_status = parse_order_report_status(
+        order.order_status,
+        order_type,
+        spot_stop,
+        filled_qty,
+        order.reject_reason.as_str(),
+    );
 
     let ts_accepted = parse_millis_timestamp(&order.created_time, "order.createdTime")?;
     let ts_last = parse_millis_timestamp(&order.updated_time, "order.updatedTime")?;
@@ -892,9 +877,7 @@ pub fn parse_ws_order_status_report(
         report = report.with_avg_px(avg_px);
     }
 
-    if !is_price_unset(&order.trigger_price) {
-        let trigger_price =
-            parse_instrument_price(&order.trigger_price, instrument, "order.triggerPrice")?;
+    if let Some(trigger_price) = trigger_price {
         report = report.with_trigger_price(trigger_price);
 
         // Set trigger_type for conditional orders
@@ -1329,7 +1312,8 @@ mod tests {
     use nautilus_model::{
         data::BarSpecification,
         enums::{
-            AggregationSource, BarAggregation, OrderType, PositionSide, PriceType, TriggerType,
+            AggregationSource, BarAggregation, OrderStatus, OrderType, PositionSide, PriceType,
+            TriggerType,
         },
         identifiers::PositionId,
         types::{Price, Quantity},
@@ -1341,7 +1325,7 @@ mod tests {
     use super::*;
     use crate::{
         common::{
-            enums::{BybitExecType, BybitOrderSide, BybitProductType},
+            enums::{BybitExecType, BybitOrderSide, BybitProductType, BybitStopOrderType},
             parse::{
                 parse_inverse_instrument, parse_linear_instrument, parse_option_instrument,
                 parse_spot_instrument,
@@ -1919,6 +1903,155 @@ mod tests {
             "O-20251001-164609-APEX-000-49"
         );
         assert_eq!(report.cancel_reason, Some("UNKNOWN".to_string()));
+    }
+
+    #[rstest]
+    #[case::stop_limit(
+        "Limit",
+        "Buy",
+        "Untriggered",
+        "48620.3",
+        OrderType::StopLimit,
+        OrderStatus::Accepted
+    )]
+    #[case::stop_limit_active(
+        "Limit",
+        "Buy",
+        "New",
+        "48620.3",
+        OrderType::StopLimit,
+        OrderStatus::Triggered
+    )]
+    #[case::touched_limit(
+        "Limit",
+        "Sell",
+        "Triggered",
+        "48620.3",
+        OrderType::LimitIfTouched,
+        OrderStatus::Triggered
+    )]
+    #[case::stop_market(
+        "Market",
+        "Buy",
+        "Triggered",
+        "48620.3",
+        OrderType::StopMarket,
+        OrderStatus::Accepted
+    )]
+    #[case::touched_market(
+        "Market",
+        "Sell",
+        "Triggered",
+        "48620.3",
+        OrderType::MarketIfTouched,
+        OrderStatus::Accepted
+    )]
+    #[case::falling(
+        "Limit",
+        "Buy",
+        "Untriggered",
+        "53200.1",
+        OrderType::LimitIfTouched,
+        OrderStatus::Accepted
+    )]
+    fn parse_ws_spot_stop_report(
+        #[case] wire_type: &str,
+        #[case] side: &str,
+        #[case] status: &str,
+        #[case] creation_price: &str,
+        #[case] expected_type: OrderType,
+        #[case] expected_status: OrderStatus,
+    ) {
+        let instrument = spot_instrument();
+        let mut msg: serde_json::Value =
+            serde_json::from_str(&load_test_json("ws_account_order_spot.json")).unwrap();
+        let order = &mut msg["data"][0];
+        order["symbol"] = json!("BTCUSDT");
+        order["side"] = json!(side);
+        order["orderType"] = json!(wire_type);
+        order["orderStatus"] = json!(status);
+        order["stopOrderType"] = json!("Stop");
+        order["triggerPrice"] = json!("50433.1");
+        order["lastPriceOnCreated"] = json!(creation_price);
+
+        order["price"] = if wire_type == "Limit" {
+            json!("50002.1")
+        } else {
+            json!("0")
+        };
+
+        let msg: BybitWsAccountOrderMsg = serde_json::from_value(msg).unwrap();
+
+        let report = parse_ws_order_status_report(
+            &msg.data[0],
+            &instrument,
+            AccountId::new("BYBIT-001"),
+            TS,
+        )
+        .unwrap();
+
+        assert_eq!(report.order_type, expected_type);
+        assert_eq!(report.order_status, expected_status);
+        assert_eq!(report.trigger_price, Some(Price::from("50433.1")));
+        assert_eq!(report.trigger_type, Some(TriggerType::Default));
+    }
+
+    #[rstest]
+    #[case::order_type("UNKNOWN", "Buy", "Stop")]
+    #[case::side("Limit", "", "Stop")]
+    #[case::stop_type("Limit", "Buy", "UNKNOWN")]
+    fn parse_ws_spot_stop_unknown_fields(
+        #[case] wire_type: &str,
+        #[case] side: &str,
+        #[case] stop_type: &str,
+    ) {
+        let mut msg: serde_json::Value =
+            serde_json::from_str(&load_test_json("ws_account_order_spot.json")).unwrap();
+        let order = &mut msg["data"][0];
+        order["side"] = json!(side);
+        order["orderType"] = json!(wire_type);
+        order["stopOrderType"] = json!(stop_type);
+        order["triggerPrice"] = json!("50433.1");
+        order["lastPriceOnCreated"] = json!("");
+        let msg: BybitWsAccountOrderMsg = serde_json::from_value(msg).unwrap();
+
+        let report = parse_ws_order_status_report(
+            &msg.data[0],
+            &spot_instrument(),
+            AccountId::new("BYBIT-001"),
+            TS,
+        )
+        .unwrap();
+
+        assert_eq!(report.order_type, OrderType::Limit);
+        assert_eq!(report.order_status, OrderStatus::Accepted);
+        assert_eq!(report.trigger_price, Some(Price::from("50433.1")));
+    }
+
+    #[rstest]
+    #[case::missing("", "Invalid Spot creation price")]
+    #[case::zero("0", "Cannot determine Spot trigger direction")]
+    #[case::equal("50433.1", "Cannot determine Spot trigger direction")]
+    fn parse_ws_spot_stop_rejects_ambiguous_direction(
+        #[case] creation_price: &str,
+        #[case] expected: &str,
+    ) {
+        let json = load_test_json("ws_account_order_spot.json");
+        let mut msg: BybitWsAccountOrderMsg = serde_json::from_str(&json).unwrap();
+        let order = &mut msg.data[0];
+        order.stop_order_type = BybitStopOrderType::Stop;
+        order.trigger_price = "50433.1".to_string();
+        order.last_price_on_created = creation_price.into();
+
+        let error = parse_ws_order_status_report(
+            order,
+            &spot_instrument(),
+            AccountId::new("BYBIT-001"),
+            TS,
+        )
+        .unwrap_err();
+
+        assert!(error.to_string().starts_with(expected), "{error}");
     }
 
     #[rstest]

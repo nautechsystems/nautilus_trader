@@ -2,8 +2,9 @@
 
 `FIX OrdType <40>=2`
 
-A *Limit* order rests on the limit order book at a specified price and executes only at that price
-or better.
+A *Limit* order executes only at its limit price or better. It can match immediately if the price
+crosses or touches the opposite best quote. Any unfilled quantity can rest on the book if the
+time in force allows it.
 
 ## Use cases
 

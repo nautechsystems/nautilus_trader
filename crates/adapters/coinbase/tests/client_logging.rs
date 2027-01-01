@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -15,9 +15,15 @@
 
 use std::time::Duration;
 
-use nautilus_coinbase::websocket::client::CoinbaseWebSocketClient;
+use nautilus_coinbase::{
+    http::parse::{parse_instrument, parse_order_status_report},
+    websocket::client::CoinbaseWebSocketClient,
+};
+use nautilus_core::UnixNanos;
+use nautilus_model::identifiers::AccountId;
 use nautilus_network::websocket::TransportBackend;
 use rstest::rstest;
+use serde_json::Value;
 
 #[path = "../../../network/tests/integration/common/client_logging.rs"]
 mod client_logging;
@@ -61,4 +67,42 @@ async fn test_coinbase_connection_logging(#[case] backend: TransportBackend) {
                 && message.contains(&server.origin)
                 && message.contains("connected"))
     );
+}
+
+#[rstest]
+#[case::whitespace(" ")]
+#[case::non_ascii("client-é\n")]
+#[tokio::test]
+async fn test_invalid_client_order_id_warning_names_order(#[case] client_order_id: &str) {
+    let product = serde_json::from_str(include_str!("../test_data/http_product.json")).unwrap();
+    let instrument = parse_instrument(&product, UnixNanos::default()).unwrap();
+    let mut response: Value =
+        serde_json::from_str(include_str!("../test_data/http_order.json")).unwrap();
+    response["order"]["order_id"] = "venue\n1".into();
+    response["order"]["client_order_id"] = client_order_id.into();
+    let order = serde_json::from_value(response["order"].clone()).unwrap();
+    let _capture = capture_logs().await;
+
+    parse_order_status_report(
+        &order,
+        &instrument,
+        AccountId::from("COINBASE-001"),
+        UnixNanos::default(),
+    )
+    .unwrap();
+
+    let warnings: Vec<_> = messages()
+        .into_iter()
+        .filter(|(level, _)| *level == log::Level::Warn)
+        .map(|(_, message)| message)
+        .collect();
+
+    let [warning] = warnings.as_slice() else {
+        panic!("expected one warning, was {warnings:?}");
+    };
+
+    let expected = format!(
+        "Reporting order \"venue\\n1\" without its invalid client order ID {client_order_id:?}"
+    );
+    assert_eq!(warning, &expected);
 }

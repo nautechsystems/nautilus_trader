@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -130,7 +130,11 @@ impl BookSyncTracker {
         timeout: Duration,
         now: Instant,
     ) -> usize {
-        let deadline = now + timeout;
+        let Some(deadline) = now.checked_add(timeout) else {
+            // An armed deadline that can never fire would own the book forever
+            return 0;
+        };
+
         let instrument_ids = scoped_instrument_ids(book_channels, scope);
         let mut books = self.books.lock();
         instrument_ids
@@ -157,14 +161,6 @@ impl BookSyncTracker {
         books.get_mut(&instrument_id)?.claim()
     }
 
-    pub(crate) fn claim_recovery(&self, instrument_id: InstrumentId) -> Option<Arc<BookRecovery>> {
-        self.books
-            .lock()
-            .get_mut(&instrument_id)
-            .filter(|book| !book.is_send_pending())?
-            .claim()
-    }
-
     /// Reports books without a running recovery whose feed has exceeded `threshold` since the
     /// last update, re-arming each reported window so a still-dead feed keeps being reported at
     /// most once per threshold window.
@@ -186,29 +182,39 @@ impl BookSyncTracker {
         stale
     }
 
-    pub(crate) fn take_expired_snapshots(
+    /// Reports each book whose snapshot deadline expired, with the recovery claimed for it unless
+    /// a running recovery already owns the book.
+    pub(crate) fn claim_expired_snapshot_recoveries(
         &self,
         book_channels: &AtomicMap<InstrumentId, OKXBookChannel>,
         scope: BookChannelScope,
         now: Instant,
-    ) -> Vec<BookSyncSignal> {
-        let instrument_ids = scoped_instrument_ids(book_channels, scope);
+    ) -> Vec<(BookSyncSignal, OKXBookChannel, Option<Arc<BookRecovery>>)> {
         let mut books = self.books.lock();
-        let mut expired = instrument_ids
-            .into_iter()
-            .filter(|instrument_id| {
-                books
-                    .get_mut(instrument_id)
-                    .is_some_and(|book| book.take_expired(now))
-            })
-            .map(|instrument_id| BookSyncSignal {
-                instrument_id,
-                kind: BookSyncSignalKind::SnapshotMissing,
+        let channels = book_channels.load();
+
+        let mut expired = channels
+            .iter()
+            .filter(|(_, channel)| channel_matches_scope(**channel, scope))
+            .filter_map(|(instrument_id, channel)| {
+                let book = books.get_mut(instrument_id)?;
+                if !book.take_expired(now) {
+                    return None;
+                }
+
+                let signal = BookSyncSignal {
+                    instrument_id: *instrument_id,
+                    kind: BookSyncSignalKind::SnapshotMissing,
+                };
+
+                Some((signal, *channel, book.claim()))
             })
             .collect::<Vec<_>>();
 
+        drop(books);
+
         // Sort by instrument; the channel map iterates in per-process hash order
-        expired.sort_by_key(|signal| signal.instrument_id);
+        expired.sort_by_key(|(signal, ..)| signal.instrument_id);
         expired
     }
 }
@@ -375,6 +381,8 @@ fn channel_matches_scope(channel: OKXBookChannel, scope: BookChannelScope) -> bo
 
 #[cfg(test)]
 mod tests {
+    use std::{sync::Arc, thread};
+
     use nautilus_common::live::dst::time::{Duration, Instant};
     use nautilus_core::AtomicMap;
     use nautilus_live::book::{recovery::BookRecoveryOutcome, sync::BookPhase};
@@ -382,7 +390,8 @@ mod tests {
     use rstest::rstest;
 
     use super::{
-        Book, BookChannelScope, BookFrame, BookSequenceOutcome, BookSyncSignalKind, BookSyncTracker,
+        Book, BookChannelScope, BookFrame, BookRecovery, BookSequenceOutcome, BookSyncSignal,
+        BookSyncSignalKind, BookSyncTracker,
     };
     use crate::{
         common::enums::OKXBookChannel,
@@ -470,6 +479,14 @@ mod tests {
             };
 
             frame.apply(book, id, selected, channel, now, |_| {})
+        }
+
+        pub(crate) fn claim_recovery(&self, id: InstrumentId) -> Option<Arc<BookRecovery>> {
+            self.books
+                .lock()
+                .get_mut(&id)
+                .filter(|book| !book.is_send_pending())?
+                .claim()
         }
 
         fn reject_recovery(&self, id: InstrumentId, error: OKXWsError) -> bool {
@@ -578,7 +595,7 @@ mod tests {
         assert!(!cancel.is_cancelled());
         assert!(
             tracker
-                .take_expired_snapshots(&channels, scope, now + Duration::from_secs(4))
+                .claim_expired_snapshot_recoveries(&channels, scope, now + Duration::from_secs(4))
                 .is_empty()
         );
         assert!(tracker.record_snapshot(id, now));
@@ -602,7 +619,7 @@ mod tests {
         channels.insert(id, OKXBookChannel::Book);
         assert!(
             tracker
-                .take_expired_snapshots(
+                .claim_expired_snapshot_recoveries(
                     &channels,
                     BookChannelScope::Public,
                     now + Duration::from_secs(60)
@@ -771,7 +788,7 @@ mod tests {
     }
 
     #[rstest]
-    fn take_expired_snapshots_emits_once_and_keeps_staleness_tracking() {
+    fn expired_reconnect_deadline_claims_one_recovery_and_keeps_tracking() {
         let book_channels = AtomicMap::new();
         let tracker = BookSyncTracker::default();
         let instrument_id = InstrumentId::from("BTC-USDT.OKX");
@@ -787,13 +804,25 @@ mod tests {
             now.checked_sub(Duration::from_secs(4)).unwrap(),
         );
 
-        let first = tracker.take_expired_snapshots(&book_channels, BookChannelScope::Public, now);
-        let second = tracker.take_expired_snapshots(&book_channels, BookChannelScope::Public, now);
+        let mut first = tracker.claim_expired_snapshot_recoveries(
+            &book_channels,
+            BookChannelScope::Public,
+            now,
+        );
+        let second = tracker.claim_expired_snapshot_recoveries(
+            &book_channels,
+            BookChannelScope::Public,
+            now,
+        );
 
         assert_eq!(first.len(), 1);
-        assert_eq!(first[0].instrument_id, instrument_id);
-        assert_eq!(first[0].kind, BookSyncSignalKind::SnapshotMissing);
+        let (signal, channel, claimed) = first.remove(0);
+        let recovery = claimed.expect("recovery for the missing snapshot");
+        assert_eq!(signal, missing_snapshot(instrument_id));
+        assert_eq!(channel, OKXBookChannel::Book);
+        assert!(recovery.is_running());
         assert!(second.is_empty());
+        assert!(tracker.claim_recovery(instrument_id).is_none());
         assert!(
             is_tracked(&tracker, instrument_id),
             "snapshot expiry must keep the stale window armed"
@@ -802,7 +831,7 @@ mod tests {
     }
 
     #[rstest]
-    fn take_expired_snapshots_does_not_drain_other_scope() {
+    fn expired_claims_leave_other_scope_armed() {
         let book_channels = AtomicMap::new();
         let tracker = BookSyncTracker::default();
         let public_id = InstrumentId::from("BTC-USDT.OKX");
@@ -829,16 +858,20 @@ mod tests {
             Duration::from_secs(3),
             now.checked_sub(Duration::from_secs(4)).unwrap(),
         );
-        let public = tracker.take_expired_snapshots(&book_channels, BookChannelScope::Public, now);
+        let public = tracker.claim_expired_snapshot_recoveries(
+            &book_channels,
+            BookChannelScope::Public,
+            now,
+        );
 
         assert_eq!(public.len(), 1);
-        assert_eq!(public[0].instrument_id, public_id);
+        assert_eq!(public[0].0, missing_snapshot(public_id));
         assert!(has_pending_snapshot(&tracker, spread_id));
         assert!(!has_pending_snapshot(&tracker, public_id));
     }
 
     #[rstest]
-    fn take_expired_snapshots_returns_instruments_in_sorted_order() {
+    fn expired_claims_return_instruments_in_sorted_order() {
         let book_channels = AtomicMap::new();
         let tracker = BookSyncTracker::default();
         let now = Instant::now();
@@ -864,10 +897,16 @@ mod tests {
             now.checked_sub(Duration::from_secs(4)).unwrap(),
         );
 
-        let expired = tracker.take_expired_snapshots(&book_channels, BookChannelScope::Public, now);
+        let expired = tracker.claim_expired_snapshot_recoveries(
+            &book_channels,
+            BookChannelScope::Public,
+            now,
+        );
 
-        let instrument_ids: Vec<InstrumentId> =
-            expired.iter().map(|signal| signal.instrument_id).collect();
+        let instrument_ids: Vec<InstrumentId> = expired
+            .iter()
+            .map(|(signal, ..)| signal.instrument_id)
+            .collect();
         assert_eq!(
             instrument_ids,
             [
@@ -878,6 +917,186 @@ mod tests {
                 InstrumentId::from("XRP-USDT.OKX"),
             ]
         );
+    }
+
+    #[rstest]
+    #[case::public(OKXBookChannel::Book, BookChannelScope::Public)]
+    #[case::business(OKXBookChannel::SprdBooks5, BookChannelScope::Business)]
+    fn reconnect_deadline_cannot_displace_snapshot_or_successor(
+        #[case] channel: OKXBookChannel,
+        #[case] scope: BookChannelScope,
+        #[values(false, true)] resubscribed: bool,
+        #[values(false, true)] claim_first: bool,
+    ) {
+        let tracker = BookSyncTracker::default();
+        let channels = AtomicMap::new();
+        let id = InstrumentId::from("BTC-USDT.OKX");
+        let now = Instant::now();
+        let timeout = Duration::from_secs(10);
+        let deadline = now + timeout;
+        arm_reconnected_books(&tracker, &channels, &[id], channel, scope, timeout, now);
+        let claim = || tracker.claim_expired_snapshot_recoveries(&channels, scope, deadline);
+        let early = tracker.claim_expired_snapshot_recoveries(
+            &channels,
+            scope,
+            deadline.checked_sub(Duration::from_millis(1)).unwrap(),
+        );
+
+        let claimed = claim_first.then(claim);
+
+        let successor = if resubscribed {
+            tracker.remove(id);
+            Some(tracker.record_subscription(id, deadline, SnapshotGate::default()))
+        } else {
+            assert_eq!(
+                tracker.validate_sequence(id, true, &[(Some(-1), 200)], deadline),
+                BookSequenceOutcome::Accept
+            );
+            None
+        };
+
+        let late = claim();
+
+        if let Some(cancel) = successor {
+            assert!(!cancel.is_cancelled());
+            assert_eq!(
+                tracker.validate_sequence(id, true, &[(Some(-1), 200)], deadline),
+                BookSequenceOutcome::Accept
+            );
+        }
+
+        assert!(early.is_empty());
+        assert!(late.is_empty());
+
+        if let Some(mut expired) = claimed {
+            assert_eq!(expired.len(), 1);
+            let (signal, claimed_channel, claimed) = expired.remove(0);
+            let recovery = claimed.expect("recovery for the missing snapshot");
+            assert_eq!(signal, missing_snapshot(id));
+            assert_eq!(claimed_channel, channel);
+            assert_eq!(recovery.is_accepted(), !resubscribed);
+            assert_eq!(recovery.cancellation.is_cancelled(), resubscribed);
+            assert!(!recovery.begin_replacement());
+        }
+
+        assert_eq!(
+            tracker.validate_sequence(id, false, &[(Some(200), 201)], deadline),
+            BookSequenceOutcome::Accept
+        );
+    }
+
+    #[rstest]
+    #[case::public(OKXBookChannel::Book, BookChannelScope::Public)]
+    #[case::business(OKXBookChannel::SprdBooks5, BookChannelScope::Business)]
+    fn expired_claims_exclude_concurrent_snapshot_or_successor(
+        #[case] channel: OKXBookChannel,
+        #[case] scope: BookChannelScope,
+        #[values(false, true)] resubscribed: bool,
+    ) {
+        let tracker = BookSyncTracker::default();
+        let channels = AtomicMap::new();
+        let now = Instant::now();
+        let timeout = Duration::from_secs(10);
+
+        // Many books keep the claiming thread busy after the last deadline is consumed
+        let ids = (0..1_000)
+            .map(|index| InstrumentId::from(format!("T{index:03}-USDT.OKX")))
+            .collect::<Vec<_>>();
+        let last = *ids.last().unwrap();
+        arm_reconnected_books(&tracker, &channels, &ids, channel, scope, timeout, now);
+
+        let (expired, successor) = thread::scope(|threads| {
+            let claims = threads.spawn(|| {
+                tracker.claim_expired_snapshot_recoveries(&channels, scope, now + timeout)
+            });
+
+            while has_pending_snapshot(&tracker, last) && !claims.is_finished() {
+                thread::yield_now();
+            }
+
+            let successor = if resubscribed {
+                Some(tracker.record_subscription(last, now, SnapshotGate::default()))
+            } else {
+                assert_eq!(
+                    tracker.validate_sequence(last, true, &[(Some(-1), 200)], now),
+                    BookSequenceOutcome::Accept
+                );
+                None
+            };
+
+            (claims.join().unwrap(), successor)
+        });
+
+        assert_eq!(expired.len(), ids.len());
+
+        if let Some(cancel) = successor {
+            assert!(!cancel.is_cancelled());
+        } else {
+            assert_eq!(last_sequence(&tracker, last), Some(200));
+        }
+    }
+
+    #[rstest]
+    #[case::public(OKXBookChannel::Book, BookChannelScope::Public)]
+    #[case::business(OKXBookChannel::SprdBooks5, BookChannelScope::Business)]
+    fn expired_reconnect_deadline_keeps_running_recovery(
+        #[case] channel: OKXBookChannel,
+        #[case] scope: BookChannelScope,
+    ) {
+        let tracker = BookSyncTracker::default();
+        let channels = AtomicMap::new();
+        let id = InstrumentId::from("BTC-USDT.OKX");
+        let now = Instant::now();
+        let timeout = Duration::from_secs(10);
+        channels.insert(id, channel);
+        tracker.record_subscription(id, now, SnapshotGate::default());
+        let recovery = tracker.claim_recovery(id).unwrap();
+        tracker.reset_sequences(&channels, scope);
+        assert_eq!(
+            tracker.seed_pending_snapshots(&channels, scope, timeout, now),
+            1
+        );
+
+        let expired = tracker.claim_expired_snapshot_recoveries(&channels, scope, now + timeout);
+
+        assert_eq!(expired.len(), 1);
+        let (signal, claimed_channel, claimed) = &expired[0];
+        assert_eq!(*signal, missing_snapshot(id));
+        assert_eq!(*claimed_channel, channel);
+        assert!(claimed.is_none());
+        assert!(recovery.is_running());
+        assert!(!has_pending_snapshot(&tracker, id));
+    }
+
+    #[rstest]
+    #[case::public(OKXBookChannel::Book, BookChannelScope::Public)]
+    #[case::business(OKXBookChannel::SprdBooks5, BookChannelScope::Business)]
+    fn unrepresentable_reconnect_deadline_leaves_book_unowned(
+        #[case] channel: OKXBookChannel,
+        #[case] scope: BookChannelScope,
+    ) {
+        let tracker = BookSyncTracker::default();
+        let channels = AtomicMap::new();
+        let id = InstrumentId::from("BTC-USDT.OKX");
+        let now = Instant::now();
+        channels.insert(id, channel);
+        tracker.record_subscription(id, now, SnapshotGate::default());
+        assert_eq!(
+            tracker.validate_sequence(id, true, &[(Some(-1), 100)], now),
+            BookSequenceOutcome::Accept
+        );
+        tracker.reset_sequences(&channels, scope);
+
+        let armed =
+            tracker.seed_pending_snapshots(&channels, scope, Duration::from_secs(u64::MAX), now);
+        let update = tracker.validate_sequence(id, false, &[(Some(100), 101)], now);
+        let snapshot = tracker.validate_sequence(id, true, &[(Some(-1), 200)], now);
+        let next = tracker.validate_sequence(id, false, &[(Some(200), 201)], now);
+
+        assert_eq!(armed, 0);
+        assert_eq!(update, BookSequenceOutcome::Recover);
+        assert_eq!(snapshot, BookSequenceOutcome::Accept);
+        assert_eq!(next, BookSequenceOutcome::Accept);
     }
 
     #[rstest]
@@ -1640,6 +1859,39 @@ mod tests {
                     "trace={trace}, step={step}"
                 );
             }
+        }
+    }
+
+    fn arm_reconnected_books(
+        tracker: &BookSyncTracker,
+        channels: &AtomicMap<InstrumentId, OKXBookChannel>,
+        ids: &[InstrumentId],
+        channel: OKXBookChannel,
+        scope: BookChannelScope,
+        timeout: Duration,
+        now: Instant,
+    ) {
+        channels.store(ids.iter().map(|id| (*id, channel)).collect());
+
+        for id in ids {
+            tracker.record_subscription(*id, now, SnapshotGate::default());
+            assert_eq!(
+                tracker.validate_sequence(*id, true, &[(Some(-1), 100)], now),
+                BookSequenceOutcome::Accept
+            );
+        }
+
+        tracker.reset_sequences(channels, scope);
+        assert_eq!(
+            tracker.seed_pending_snapshots(channels, scope, timeout, now),
+            ids.len()
+        );
+    }
+
+    fn missing_snapshot(instrument_id: InstrumentId) -> BookSyncSignal {
+        BookSyncSignal {
+            instrument_id,
+            kind: BookSyncSignalKind::SnapshotMissing,
         }
     }
 

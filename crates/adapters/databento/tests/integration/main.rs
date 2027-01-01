@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -13,15 +13,24 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
+#[allow(
+    dead_code,
+    reason = "some test fixtures are only used under the live feature"
+)]
+#[path = "../common/mod.rs"]
+mod common;
+
+mod historical;
+mod loader;
 mod mbo_promotion;
 mod python;
 mod settlement;
 
 #[cfg(feature = "live")]
 mod batches;
-
 #[cfg(feature = "live")]
-#[path = "../common/mod.rs"]
-mod common;
+mod data_client;
 #[cfg(feature = "live")]
 mod feed_handler;
+#[cfg(feature = "live")]
+mod live_client;

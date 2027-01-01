@@ -330,11 +330,20 @@ The `DataEngine` creates an `OptionChainManager` for each actor's subscription. 
 same series can set independent ranges, snapshot intervals, leg price sources, and ATM references.
 The engine routes market data, runs snapshot timers, and owns each subscription's feeds.
 
+For a local subscription, build a [derived series ID](#series-references) from an unexpired
+`CryptoOption` in the cache, here called `option`. To use a separate price feed, pass
+[`atm_reference`](#leg-prices-and-atm-reference) to `subscribe_option_chain`.
+
 ```python
 from nautilus_trader.model import OptionSeriesId
 from nautilus_trader.model import StrikeRange
 
-series_id = OptionSeriesId(...)  # venue, underlying, settlement currency, expiry
+series_id = OptionSeriesId(
+    option.id.venue.value,
+    option.underlying.code,
+    option.settlement_currency.code,
+    option.expiration_ns,
+)
 
 # Subscribe to 5 strikes above and below ATM, snapshot every 1000ms
 strike_range = StrikeRange.atm_relative(strikes_above=5, strikes_below=5)

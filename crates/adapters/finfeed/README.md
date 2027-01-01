@@ -10,8 +10,9 @@
 [FinFeedAPI Prediction Markets API](https://www.finfeedapi.com/products/prediction-markets-api?ref=nautilus).
 API Bricks provides FinFeedAPI and CoinAPI.
 
-The adapter provides authenticated REST access, checked Polymarket and Kalshi binary Yes/No instrument definitions,
-historical data requests, and book, quote, trade, and closed-bar polling. It is implemented in Rust with
+The adapter provides authenticated REST and per-venue WebSocket access, checked Polymarket and
+Kalshi binary Yes/No instrument definitions, historical data requests, live quote and trade
+WebSocket streams, and L2 order book and closed-bar polling. It is implemented in Rust with
 optional Python bindings. Order execution is unsupported.
 Importing the Python package neither reads credentials nor connects.
 
@@ -27,12 +28,13 @@ The system spans research, simulation, and live execution, providing research-to
 
 ## Capabilities and limits
 
-| Capability                                                                         | Support                                                                  |
-| ---------------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
-| [Instruments](../../../docs/integrations/finfeed.md#supported-venues-and-outcomes) | Selected Polymarket/Kalshi Yes/No outcomes; separate FinFeed IDs         |
-| [REST access](../../../docs/integrations/finfeed.md#python-rest-access)            | Discovery, metadata, activity, books, and historical data                |
-| [Polling](../../../docs/integrations/finfeed.md#polling-subscriptions)             | Quotes, trades, replacement L2 books, and completed external `LAST` bars |
-| [History](../../../docs/integrations/finfeed.md#historical-data)                   | Trades, quotes, L2 books, and bars; book replay requires a snapshot      |
+| Capability                                                                         | Support                                                             |
+| ---------------------------------------------------------------------------------- | ------------------------------------------------------------------- |
+| [Instruments](../../../docs/integrations/finfeed.md#supported-venues-and-outcomes) | Selected Polymarket/Kalshi Yes/No outcomes; separate FinFeed IDs    |
+| [REST access](../../../docs/integrations/finfeed.md#python-rest-access)            | Discovery, metadata, activity, books, and historical data           |
+| [WebSocket](../../../docs/integrations/finfeed.md#websocket-streaming)             | Live Polymarket and Kalshi quotes and trades                        |
+| [Polling](../../../docs/integrations/finfeed.md#polling-subscriptions)             | Replacement L2 order books and completed external `LAST` bars       |
+| [History](../../../docs/integrations/finfeed.md#historical-data)                   | Trades, quotes, L2 books, and bars; book replay requires a snapshot |
 
 Provider event timestamps are preserved rather than replaced with local arrival times. Historical
 book replay derives a monotone group ordering clock for `ts_init` and request bounds, using the
@@ -42,7 +44,8 @@ This clock preserves source order but does not measure receipt time. Trades use
 OHLCV `LAST` does not establish trade-only prices or final revisions. Prices and raw sizes remain exact;
 OHLCV volume permits only [bounded normalization](../../../docs/integrations/finfeed.md#prices-and-finality).
 
-Fresh `Closed` or `Resolved` metadata ends polling and rejects new subscriptions for that outcome.
+Fresh `Closed` or `Resolved` metadata ends WebSocket and polling subscriptions and rejects new
+subscriptions for that outcome.
 Metadata has no periodic refresh, and no authoritative settlement or close event is inferred.
 Polymarket uses the source end date as its simulated trading cutoff. Kalshi uses public `latest_expiration_time`.
 
@@ -73,12 +76,13 @@ Feature flags control code inclusion for Rust builds and Python bindings:
   to use 128-bit value types.
 - `python`: Enables Python bindings for identity, configuration, factories, and read-only REST access
   with typed queries and results through [PyO3](https://pyo3.rs).
-- `simulation`: Routes time and HTTP transport through deterministic simulation with `cfg(madsim)`.
-  Simulated transport supports plaintext local peers; HTTPS and explicit proxies require native tests.
+- `simulation`: Routes time, HTTP, and WebSocket transport through deterministic simulation with `cfg(madsim)`.
+  Simulated transport supports plaintext local peers; HTTPS, WSS, and explicit proxies require native tests.
 
 ## Integrator attribution
 
-FinFeed REST requests send `X-Referrer: nautilus` for API Bricks usage attribution.
+FinFeed REST requests and WebSocket upgrades send `X-Referrer: nautilus` for API Bricks usage
+attribution.
 The fixed header contains no credential or account data.
 
 See [attribution details](../../../docs/integrations/finfeed.md#integrator-attribution).

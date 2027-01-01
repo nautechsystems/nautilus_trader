@@ -262,12 +262,21 @@ settlement timestamp.
 
 ### API hosts
 
-The adapter defaults to Kalshi's recommended external API hosts.
+The adapter sends REST GET requests, including quota discovery, to the read host and sends
+writes to the trading host.
 
-| Environment | REST base URL                                      | WebSocket URL                                          |
-| ----------- | -------------------------------------------------- | ------------------------------------------------------ |
-| Production  | `https://external-api.kalshi.com/trade-api/v2`     | `wss://external-api-ws.kalshi.com/trade-api/ws/v2`     |
-| Demo        | `https://external-api.demo.kalshi.co/trade-api/v2` | `wss://external-api-ws.demo.kalshi.co/trade-api/ws/v2` |
+| Environment | REST read base URL                                      | REST trading base URL                              | WebSocket URL                                          |
+| ----------- | ------------------------------------------------------- | -------------------------------------------------- | ------------------------------------------------------ |
+| Production  | `https://external-api-read.kalshi.com/trade-api/v2`     | `https://external-api.kalshi.com/trade-api/v2`     | `wss://external-api-ws.kalshi.com/trade-api/ws/v2`     |
+| Demo        | `https://external-api-read.demo.kalshi.co/trade-api/v2` | `https://external-api.demo.kalshi.co/trade-api/v2` | `wss://external-api-ws.demo.kalshi.co/trade-api/ws/v2` |
+
+Setting only `base_url_http` sends both reads and writes to that URL. Set
+`base_url_http_read` to route GET requests to a separate host. If you explicitly set
+`base_url_http` to a dedicated Kalshi trading URL, remove that override to use the split
+defaults or set `base_url_http_read` to the environment's read URL.
+Setting only `base_url_http_read` leaves writes on the environment's trading host.
+If you set `base_url_http` to a dedicated read URL, writes also go to that host and
+can fail.
 
 Explicit overrides also support `api.elections.kalshi.com` for production and `demo-api.kalshi.co`
 for demo. Known hosts must match the selected environment.
@@ -332,10 +341,10 @@ Serialization emits plaintext values. Do not log serialized configurations.
 - **Selected-market fallback**: The data client adds selected tickers only when none of `tickers`,
   `event_ticker`, `series_ticker`, `min_updated_ts`, or `max_updated_ts` is present. `status` or
   `exchange_index` alone does not override that fallback.
-- **Live queries**: The provider sets `mve_filter=exclude` on every live bulk query and sends the
-  remaining selectors unchanged. Kalshi does not permit `tickers` and update-time filters in one
-  query; local filtering applies only to records Kalshi returns. This filter also excludes on-demand
-  `KXRFQ*` markets from bulk discovery, while direct ticker requests can still load them.
+- **Live queries**: The provider sets `mve_filter=exclude` on every live bulk instrument request and
+  sends the remaining selectors unchanged. Kalshi does not permit `tickers` and update-time filters
+  in one query; local filtering applies only to records Kalshi returns. This filter also excludes
+  on-demand `KXRFQ*` markets from bulk discovery, while direct ticker requests can still load them.
 - **Unsupported markets**: Bulk results omit unsupported economics; a direct request rejects them.
   Multivariate-only requests are rejected.
 
@@ -352,8 +361,8 @@ A nonempty starting `cursor` is rejected.
   trigger an archive lookup.
 - **Explicit historical requests**: Set `historical=true` to select the archive directly. These
   requests do not retry 404.
-- **Bulk requests**: Query live and archived sources separately. The provider does not merge across
-  the historical cutoff.
+- **Bulk instrument requests**: Query live and archived sources separately. The provider does not
+  merge across the historical cutoff.
 
 ### Time bounds
 
@@ -371,7 +380,20 @@ A nonempty starting `cursor` is rejected.
 ### Metadata refreshes
 
 At startup, `connect()` waits synchronously for fresh instrument definitions and any selected-market
-refreshes triggered before `Ready` before streaming begins.
+refreshes triggered before `Ready` before streaming begins. It loads the selected markets before
+opening the WebSocket and again after lifecycle confirmation. Each pass lists markets by ticker in
+batches, with no other filter, and reads each distinct event and series once. A market missing from
+the list, or in a batch whose response cannot be decoded, is loaded as a
+[direct live request](#pagination-and-archived-definitions), including the archive lookup.
+
+If a pass cannot load every selected market, `connect()` fails and the data client logs each market
+it found unloadable with a reason. That pass publishes none of its definitions. A failed list
+request, or another failure not specific to one record (such as HTTP 403 or exhausted retries),
+stops the pass early, so the log can omit markets that were not yet checked.
+
+Kalshi list responses can lag direct reads. The second pass can therefore miss a change made just
+before lifecycle confirmation, and a reconnect soon after a market change can fail for that market
+until the list catches up.
 
 After startup, lifecycle recovery runs in the background so WebSocket quotes, trades, and
 synchronized order book updates continue flowing without blocking on REST. Published market status
@@ -883,7 +905,9 @@ managing an uncertain modification or cancellation again.
   reconnects, or after readiness returns for a reduce-only session change.
 - **Uncertain outcomes**: Timeouts, cancellation after transmission, malformed success responses,
   and other uncertain outcomes retain order identity, command context, and funds for recovery. They
-  do not create a rejection. Reconcile venue evidence before retrying.
+  do not create a rejection. A missing REST order or a `404` response alone never establishes
+  rejection. Reconcile venue evidence before retrying. For single post-only limit orders, see
+  [Post-only crosses](#post-only-crosses).
 - **Unresolved commands**: An unresolved outcome has no automatic expiry or operator override.
   Expiry alone never releases an ambiguous hold. The outcome can block writes after an explicit
   reconnect and keep `is_connected()` false, preventing a `LiveNode` restart.
@@ -1025,7 +1049,21 @@ explains the rounding mechanics; it does not establish `fee_cost` semantics.
   missing subaccount fields in scoped REST requests and private notices. Nonzero subaccounts
   require explicit matching identity: REST records without it fail collection, and private notices
   without it are ignored.
-- **Failed passes**: Missing identities, fees, pagination, or conflicting evidence fail the pass.
+- **Failed passes**: Missing required identities or fees, incomplete pagination, and
+  conflicting records within a collection can fail recovery.
+
+  When recovery or a report query compares a received execution with a matching recorded fill,
+  differences in quantity, price, commission, liquidity side, or event time produce an error
+  diagnostic. The diagnostic is suppressed while the fill ID remains in the bounded mismatch cache.
+  Independent validation can prevent a comparison.
+
+  Private accounting uses the recorded terms of a matching effective execution already present on
+  the private order. Report queries preserve the venue's received terms. A query can fail fill
+  coverage. For a current order row, private recovery stops when the recorded filled quantity
+  exceeds the venue cumulative quantity and retries while readiness remains unavailable. The pass
+  can still complete after logging a repeated-fill mismatch if `order_is_stale` skips a stale row
+  before the cumulative-quantity check.
+
   A pass also fails when report generation, such as a reconciliation query, admits new order or
   fill reports after the pass starts its REST reads. This keeps the pass from settling a market or
   advancing its history window without those reports. The next pass retries. During cold startup,
@@ -1034,11 +1072,6 @@ explains the rounding mechanics; it does not establish `fee_cost` semantics.
 - **Incomplete passes**: Each pass applies the order, fill, and position evidence that REST reports,
   even when some notices still await coverage. Readiness returns only after a pass covers every
   notice. Conflicting order terms remain pending across retries until REST covers them.
-- **Post-only crosses**: When Create Order confirms a post-only cross, the adapter emits one
-  `OrderRejected` with `due_post_only=true` and releases the order's hold. The rejection covers a
-  matching `PostOnlyCrossCancel` notice even if it arrived first and REST omits the order. The
-  notice alone cannot reject the create. All other order, fill, and position evidence still
-  requires normal coverage.
 - **Continuous order flow**: When a pass covers every notice received before it started its REST
   reads, it clears those notices and advances its history window. Later notices that still lack
   coverage wait for the next pass. The window stays bounded while a strategy submits and cancels
@@ -1053,6 +1086,34 @@ explains the rounding mechanics; it does not establish `fee_cost` semantics.
   cancellation is held, each pass fails and retries until REST shows those fills.
 - **Position-only fills**: A fill that only a position notice reports does not hold a cancellation.
   `OrderCanceled` can then come before that fill, which applies to the canceled order.
+
+#### Post-only crosses
+
+When Create Order confirms a post-only cross, the adapter emits one `OrderRejected` with
+`due_post_only=true` and releases the reservation unless venue evidence already establishes the
+order. The rejection covers a matching `PostOnlyCrossCancel` notice even if the notice arrives
+first and REST omits the order.
+
+For a single post-only limit order with an unknown submission outcome, recovery can emit the
+same rejection and release the reservation only when all of the following conditions hold.
+
+- **Create Order**: The request must no longer be pending. A retained HTTP `2xx` reply blocks
+  notice-based rejection even if the body is malformed. Order IDs in the reply can also rule
+  out rejection of other submissions. A `duplicate_client_order_id` response requires ordinary
+  reconciliation.
+- **Private notice**: The `PostOnlyCrossCancel` notice must identify both the client and venue
+  order IDs, match the account scope and submitted terms, and show a canceled order with
+  nothing filled or remaining.
+- **Recovery checks**: The pass must start its REST reads after the notice and stay on one
+  connection. Recovery must cover all other notices and pass the usual consistency checks.
+  The adapter reconciles any REST order matching either ID normally, even a canceled order
+  with no fills. A linked fill, conflicting identity, or unapplied report also blocks rejection.
+  Order or fill evidence from an earlier failed pass can still block rejection.
+
+A rejection can reach the strategy before recovery finishes. If publication then stops, the
+adapter keeps the reservation released but does not restore readiness. If both the Create Order
+reply and the private notice are lost, the order can remain `Submitted` indefinitely with its
+reservation held.
 
 #### Recovered orders
 
@@ -1082,6 +1143,7 @@ explains the rounding mechanics; it does not establish `fee_cost` semantics.
 - **Connection**: `connect()` waits for the current account session and recovered protocol
   generation. Node startup reconciliation must also finish before order flow. A failed data or execution
   connection aborts node startup; the startup error names the failed client without provider error text.
+  The data client logs the markets a startup pass could not load.
 - During **cold startup**, recovery compares the balance for the configured subaccount and shard
   with the latest startup fill in completed REST recovery snapshots. A balance timestamp in an
   earlier second triggers a retry within `ws_timeout_secs`. Recovery accepts a same-second
@@ -1149,8 +1211,10 @@ explains the rounding mechanics; it does not establish `fee_cost` semantics.
   or all retained fills for that market already recorded on their cached orders.
 - **Report completeness**: Bulk reports and mass status warn about omissions. Mass status sets
   `reports_complete=false` while preserving independent cash holds.
-- **Deduplication**: Stable fill IDs deduplicate REST, stream, query, and explicit reconnect evidence.
-  Position snapshots do not create fills.
+- **Deduplication**: Stable fill IDs prevent duplicate application across REST, stream, query, and
+  explicit reconnect evidence. Fill report queries can still return already-applied fills.
+  Returning a fill report does not confirm that the engine has applied it. Position snapshots do not
+  create fills.
 - **Flat reports**: An explicit flat report is required when a tracked market becomes flat; a
   missing paginated record does not prove flatness.
 - **Opening average**: `PositionStatusReport` leaves `avg_px_open` and its precision unset.
@@ -1304,10 +1368,12 @@ cached orders. Keep clients active until their positions settle.
 - **Unscoped writes**: Shard-zero and batch writes use the unscoped bucket.
 - **Auto-routed writes**: These consume the unscoped and every nonzero shard bucket.
 - **Reads**: Read budgets are not shard-scoped.
-- **Quota sharing**: Use `new_authenticated_with_quota` to share a `KalshiQuota` across account
-  data and execution transports with distinct API keys. Use `new_with_quota` for public traffic
-  which must consume the same budget. Default authenticated construction shares quota for the same
-  key and origin. Clients with distinct keys do not share local quota unless explicitly configured.
+- **Quota sharing**: Each authenticated REST client uses one quota across its read and write
+  hosts. Authenticated clients with the same API key and trading origin share quota automatically.
+  For this purpose, each official dedicated read origin is equivalent to its corresponding trading
+  origin. Use `new_authenticated_with_quota` to share a `KalshiQuota` across distinct keys for the
+  same account. Public REST clients have their own quota by default. Use `new_with_quota` to
+  explicitly share an owner with public REST traffic.
 
 ### Retries and writes
 
@@ -1329,7 +1395,8 @@ cached orders. Keep clients active until their positions settle.
 | `instrument_ids`                   | `[]`         | Bootstrap and streaming markets; factories require a nonempty list.              |
 | `api_key_id`                       | `None`       | API key ID; must be paired with `private_key`.                                   |
 | `private_key`                      | `None`       | PEM private-key text; must be paired with `api_key_id`.                          |
-| `base_url_http`                    | `None`       | Optional REST URL override.                                                      |
+| `base_url_http`                    | `None`       | Trading REST override and fallback for GET requests.                             |
+| `base_url_http_read`               | `None`       | GET override. Falls back to the trading override, then the environment read URL. |
 | `base_url_ws`                      | `None`       | Optional WebSocket URL override.                                                 |
 | `proxy_url`                        | `None`       | Optional explicit HTTP or HTTPS proxy.                                           |
 | `http_timeout_secs`                | `60`         | REST attempt timeout in seconds.                                                 |
@@ -1349,7 +1416,8 @@ cached orders. Keep clients active until their positions settle.
 | `quota_tier_override` | `None`       | Set `basic` or `advanced` as a fallback when `/account/limits` discovery fails with a subaccount-restriction 403. Discovery always runs first; `None` uses automatic discovery. |
 | `api_key_id`          | `None`       | API key ID; must be paired with `private_key`.                                                                                                                                  |
 | `private_key`         | `None`       | PEM private-key text; must be paired with `api_key_id`.                                                                                                                         |
-| `base_url_http`       | `None`       | Optional REST URL override.                                                                                                                                                     |
+| `base_url_http`       | `None`       | Trading REST override and fallback for GET requests.                                                                                                                            |
+| `base_url_http_read`  | `None`       | GET override. Falls back to the trading override, then the environment read URL.                                                                                                |
 | `base_url_ws`         | `None`       | Optional WebSocket URL override.                                                                                                                                                |
 | `proxy_url`           | `None`       | Optional explicit HTTP or HTTPS proxy.                                                                                                                                          |
 | `http_timeout_secs`   | `60`         | REST attempt timeout in seconds.                                                                                                                                                |

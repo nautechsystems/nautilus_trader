@@ -1,5 +1,5 @@
 # -------------------------------------------------------------------------------------------------
-#  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+#  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 #  https://nautechsystems.io
 #
 #  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -33,6 +33,8 @@ from nautilus_trader.adapters.gridnews import GridNewsDataClientConfig
 from nautilus_trader.adapters.gridnews import GridNewsDataClientFactory
 from nautilus_trader.adapters.gridnews import GridNewsEvent
 from nautilus_trader.adapters.gridnews import GridNewsSource
+from nautilus_trader.backtest import BacktestEngine
+from nautilus_trader.backtest import BacktestEngineConfig
 from nautilus_trader.common import DataActor
 from nautilus_trader.common import DataResponse
 from nautilus_trader.common import Environment
@@ -40,8 +42,10 @@ from nautilus_trader.live import LiveNode
 from nautilus_trader.model import ClientId
 from nautilus_trader.model import CustomData
 from nautilus_trader.model import DataType
+from nautilus_trader.model import NautilusDataType
 from nautilus_trader.model import TraderId
 from nautilus_trader.model import custom_data_backend_kind
+from nautilus_trader.persistence import ParquetDataCatalog
 
 
 def test_public_imports_and_defaults() -> None:
@@ -372,3 +376,122 @@ async def test_live_node_delivers_typed_gridnews_and_unsubscribes(gridnews_artic
     )
     assert event.ts_event == wrapped.ts_event == 1_795_096_800_123_000_000
     assert event.ts_init == wrapped.ts_init
+
+
+FULL_EVENT = {
+    "id": "pr-8db31",
+    "kind": "press_release",
+    "title": "Osprey Robotics opens a second assembly plant",
+    "symbols": ["OSPY", "MSFT"],
+    "ts_event": 3,
+    "ts_init": 6,
+    "description": "The new site adds two assembly lines.",
+    "source_url": "https://wire.example/releases/osprey",
+    "published_at": 4,
+    "published_at_basis": "estimated",
+    "detected_at": 2,
+    "cataloged_at": 5,
+    "withheld": True,
+}
+
+MINIMAL_EVENT = {
+    "id": "news-50172",
+    "kind": "article",
+    "title": "Central bank updates its calendar",
+    "symbols": [],
+    "ts_event": 7,
+    "ts_init": 8,
+}
+
+OPTIONAL_FIELDS = (
+    "description",
+    "source_url",
+    "published_at",
+    "published_at_basis",
+    "detected_at",
+    "cataloged_at",
+)
+
+
+def test_constructed_events_replay_from_catalog_in_backtest(tmp_path: Path) -> None:
+    """
+    Preserve constructed events in the catalog and replay them at `ts_init`.
+    """
+    source = GridNewsSource(id="industry-wire", name="Industry Wire")
+    data_type = DataType(GridNewsEvent.__name__)
+
+    items = [
+        CustomData(data_type, GridNewsEvent(**FULL_EVENT, source=source)),
+        CustomData(data_type, GridNewsEvent(**MINIMAL_EVENT)),
+    ]
+
+    catalog = ParquetDataCatalog(str(tmp_path))
+    catalog.write_custom_data(items)
+    loaded = catalog.query_custom_data(NautilusDataType.Custom(GridNewsEvent.__name__))
+    received = []
+
+    class GridNewsActor(DataActor):
+        def on_start(self) -> None:
+            self.subscribe_data(data_type)
+
+        def on_data(self, data: CustomData) -> None:
+            received.append((self.clock.timestamp_ns(), data))
+
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True, run_analysis=False))
+    try:
+        engine.add_actor(GridNewsActor())
+        engine.add_data(loaded)
+        engine.run()
+    finally:
+        engine.dispose()
+
+    assert received == [(6, items[0]), (8, items[1])]
+    full, minimal = (item.data for _, item in received)
+    assert {name: getattr(full, name) for name in FULL_EVENT} == FULL_EVENT
+    assert (full.source.id, full.source.name) == ("industry-wire", "Industry Wire")
+    assert minimal.withheld is False
+    assert {name: getattr(minimal, name) for name in MINIMAL_EVENT} == MINIMAL_EVENT
+    assert minimal.source is None
+    assert [getattr(minimal, name) for name in OPTIONAL_FIELDS] == [None] * len(OPTIONAL_FIELDS)
+
+
+def test_events_and_sources_compare_by_value() -> None:
+    """
+    Compare, hash, and display events and sources by their fields.
+    """
+    source = GridNewsSource(id="industry-wire", name="Industry Wire")
+    event = GridNewsEvent(**FULL_EVENT, source=source)
+
+    same = GridNewsEvent(
+        **FULL_EVENT,
+        source=GridNewsSource(id="industry-wire", name="Industry Wire"),
+    )
+
+    later = GridNewsEvent(**FULL_EVENT | {"ts_init": 7}, source=source)
+
+    assert event == same
+    assert event != later
+    assert event.source == source
+    assert source != GridNewsSource(id="industry-wire")
+    assert len({event, same, later}) == 2
+    assert len({source, event.source}) == 1
+    assert (
+        repr(source) == 'GridNewsSource { id: Some("industry-wire"), name: Some("Industry Wire") }'
+    )
+    assert repr(event).startswith('GridNewsEvent { id: "pr-8db31", kind: PressRelease, ')
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("id", " ", "GridNews item ID is blank"),
+        ("title", "", "GridNews item title is blank"),
+        ("kind", "earnings_call", "Invalid GridNews item kind, was 'earnings_call'"),
+    ],
+)
+def test_event_constructor_rejects_invalid_fields(field: str, value: str, message: str) -> None:
+    """
+    Apply the decoder's required text checks and reject unrecognized kinds.
+    """
+    with pytest.raises(ValueError, match=message):
+        GridNewsEvent(**MINIMAL_EVENT | {field: value})

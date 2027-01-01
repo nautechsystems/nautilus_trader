@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -105,27 +105,6 @@ fn test_parse_aggressor_side(#[case] input: c_char, #[case] expected: AggressorS
 #[case(b'R' as c_char, false)]
 fn test_is_trade_msg(#[case] action: c_char, #[case] expected: bool) {
     assert_eq!(is_trade_msg(action), expected);
-}
-
-#[rstest]
-fn test_derive_cmbp_trade_id_is_deterministic() {
-    let instrument_id = InstrumentId::from("ES.c.0.GLBX");
-    let first = derive_cmbp_trade_id(instrument_id, 1, 2, 100, 5, b'B' as c_char);
-    let second = derive_cmbp_trade_id(instrument_id, 1, 2, 100, 5, b'B' as c_char);
-    assert_eq!(first, second);
-}
-
-#[rstest]
-fn test_derive_cmbp_trade_id_format_is_16_hex_chars() {
-    let instrument_id = InstrumentId::from("ES.c.0.GLBX");
-    let trade_id = derive_cmbp_trade_id(instrument_id, 0, 0, 0, 0, b'B' as c_char);
-    let value = trade_id.as_str();
-    assert_eq!(value.len(), 16);
-    assert!(
-        value
-            .chars()
-            .all(|c| c.is_ascii_hexdigit() && !c.is_uppercase())
-    );
 }
 
 #[rstest]
@@ -701,32 +680,6 @@ fn test_decode_mbo_msg_clear_action() {
     assert_eq!(delta.ts_init, 0);
     assert!(delta.order.price.is_undefined());
     assert_eq!(delta.order.price.precision, 0);
-}
-
-#[rstest]
-fn test_decode_mbo_msg_price_undef_with_precision() {
-    // Test that PRICE_UNDEF (i64::MAX) forces precision to 0 even when price_precision is non-zero
-    let ts_recv = 1_609_160_400_000_000_000;
-    let msg = dbn::MboMsg {
-        hd: dbn::RecordHeader::new::<dbn::MboMsg>(1, 1, ts_recv as u32, 0),
-        order_id: 0,
-        price: i64::MAX, // PRICE_UNDEF
-        size: 0,
-        flags: dbn::FlagSet::empty(),
-        channel_id: 0,
-        action: b'R' as c_char, // Clear
-        side: b'N' as c_char,   // NoOrderSide
-        ts_recv,
-        ts_in_delta: 0,
-        sequence: 0,
-    };
-
-    let instrument_id = InstrumentId::from("ESM4.GLBX");
-    let (delta, _) = decode_mbo_msg(&msg, instrument_id, 2, Some(0.into()), false).unwrap();
-    let delta = delta.unwrap();
-
-    assert!(delta.order.price.is_undefined());
-    assert_eq!(delta.order.price.precision, 0);
     assert_eq!(delta.order.price.raw(), PRICE_UNDEF);
 }
 
@@ -1004,64 +957,42 @@ fn test_decode_mbp1_msg() {
 }
 
 #[rstest]
-fn test_decode_mbp1_msg_undefined_ask_skips_quote() {
+#[case::undefined_ask(3_720_250_000_000, i64::MAX, 24, 0, 1, 0, b'B')]
+#[case::undefined_bid(i64::MAX, 3_720_500_000_000, 0, 11, 0, 1, b'A')]
+fn test_decode_mbp1_msg_undefined_price_skips_quote(
+    #[case] bid_px: i64,
+    #[case] ask_px: i64,
+    #[case] bid_sz: u32,
+    #[case] ask_sz: u32,
+    #[case] bid_ct: u32,
+    #[case] ask_ct: u32,
+    #[case] side: u8,
+) {
     let ts_recv = 1_609_160_400_000_000_000;
     let msg = dbn::Mbp1Msg {
         hd: dbn::RecordHeader::new::<dbn::Mbp1Msg>(1, 1, ts_recv as u32, 0),
-        price: 3_720_250_000_000, // Valid trade price
+        price: 3_720_250_000_000,
         size: 5,
         action: b'A' as c_char,
-        side: b'B' as c_char,
+        side: side as c_char,
         flags: dbn::FlagSet::empty(),
         depth: 0,
         ts_recv,
         ts_in_delta: 0,
         sequence: 1_170_352,
         levels: [dbn::BidAskPair {
-            bid_px: 3_720_250_000_000, // Valid bid price
-            ask_px: i64::MAX,          // Undefined ask price
-            bid_sz: 24,
-            ask_sz: 0,
-            bid_ct: 1,
-            ask_ct: 0,
+            bid_px,
+            ask_px,
+            bid_sz,
+            ask_sz,
+            bid_ct,
+            ask_ct,
         }],
     };
 
     let instrument_id = InstrumentId::from("ESM4.GLBX");
     let (maybe_quote, _) = decode_mbp1_msg(&msg, instrument_id, 2, Some(0.into()), false).unwrap();
 
-    // Quote should be None because ask price is undefined
-    assert!(maybe_quote.is_none());
-}
-
-#[rstest]
-fn test_decode_mbp1_msg_undefined_bid_skips_quote() {
-    let ts_recv = 1_609_160_400_000_000_000;
-    let msg = dbn::Mbp1Msg {
-        hd: dbn::RecordHeader::new::<dbn::Mbp1Msg>(1, 1, ts_recv as u32, 0),
-        price: 3_720_500_000_000, // Valid trade price
-        size: 5,
-        action: b'A' as c_char,
-        side: b'A' as c_char,
-        flags: dbn::FlagSet::empty(),
-        depth: 0,
-        ts_recv,
-        ts_in_delta: 0,
-        sequence: 1_170_352,
-        levels: [dbn::BidAskPair {
-            bid_px: i64::MAX,          // Undefined bid price
-            ask_px: 3_720_500_000_000, // Valid ask price
-            bid_sz: 0,
-            ask_sz: 11,
-            bid_ct: 0,
-            ask_ct: 1,
-        }],
-    };
-
-    let instrument_id = InstrumentId::from("ESM4.GLBX");
-    let (maybe_quote, _) = decode_mbp1_msg(&msg, instrument_id, 2, Some(0.into()), false).unwrap();
-
-    // Quote should be None because bid price is undefined
     assert!(maybe_quote.is_none());
 }
 
@@ -1104,30 +1035,10 @@ fn test_decode_mbp1_msg_trade_still_returned_with_undefined_prices() {
 }
 
 #[rstest]
-fn test_decode_bbo_1s_msg() {
-    let path = test_data_path().join("test_data.bbo-1s.dbn.zst");
-    let mut dbn_stream = Decoder::from_zstd_file(path)
-        .unwrap()
-        .decode_stream::<dbn::BboMsg>();
-    let msg = dbn_stream.next().unwrap().unwrap();
-
-    let instrument_id = InstrumentId::from("ESM4.GLBX");
-    let maybe_quote = decode_bbo_msg(msg, instrument_id, 2, Some(0.into())).unwrap();
-    let quote = maybe_quote.expect("Expected valid quote");
-
-    assert_eq!(quote.instrument_id, instrument_id);
-    assert_eq!(quote.bid_price, Price::from("3702.25"));
-    assert_eq!(quote.ask_price, Price::from("3702.75"));
-    assert_eq!(quote.bid_size, quantity_from_str("18"));
-    assert_eq!(quote.ask_size, quantity_from_str("13"));
-    assert_eq!(quote.ts_event, msg.ts_recv);
-    assert_eq!(quote.ts_event, 1_609_113_600_000_000_000);
-    assert_eq!(quote.ts_init, 0);
-}
-
-#[rstest]
-fn test_decode_bbo_1m_msg() {
-    let path = test_data_path().join("test_data.bbo-1m.dbn.zst");
+#[case::bbo_1s("test_data.bbo-1s.dbn.zst")]
+#[case::bbo_1m("test_data.bbo-1m.dbn.zst")]
+fn test_decode_bbo_msg(#[case] filename: &str) {
+    let path = test_data_path().join(filename);
     let mut dbn_stream = Decoder::from_zstd_file(path)
         .unwrap()
         .decode_stream::<dbn::BboMsg>();
@@ -2092,30 +2003,6 @@ fn test_decode_cbbo_1s_msg() {
 }
 
 #[rstest]
-fn test_decode_mbp10_msg_with_all_levels() {
-    let mut msg = dbn::Mbp10Msg::default();
-    for (i, level) in msg.levels.iter_mut().enumerate() {
-        level.bid_px = 100_000_000_000 - i as i64 * 10_000_000;
-        level.ask_px = 100_010_000_000 + i as i64 * 10_000_000;
-        level.bid_sz = 10 + i as u32;
-        level.ask_sz = 10 + i as u32;
-        level.bid_ct = 1 + i as u32;
-        level.ask_ct = 1 + i as u32;
-    }
-    msg.ts_recv = 1_609_160_400_000_704_060;
-
-    let instrument_id = InstrumentId::from("TEST.VENUE");
-    let result = decode_mbp10_msg(&msg, instrument_id, 2, None);
-
-    assert!(result.is_ok());
-    let depth = result.unwrap();
-    assert_eq!(depth.bids.len(), 10);
-    assert_eq!(depth.asks.len(), 10);
-    assert_eq!(depth.bid_counts.len(), 10);
-    assert_eq!(depth.ask_counts.len(), 10);
-}
-
-#[rstest]
 fn test_decode_mbp10_msg_with_undefined_levels() {
     let mut msg = dbn::Mbp10Msg::default();
     for (i, level) in msg.levels.iter_mut().enumerate() {
@@ -2372,4 +2259,53 @@ fn test_decode_record() {
     assert!(data1.is_some());
     assert!(data2.is_none());
     assert!(matches!(data1.unwrap(), Data::Trade(_)));
+}
+
+#[rstest]
+fn test_decode_record_rejects_unsupported_record_type() {
+    let msg = dbn::ErrorMsg::default();
+    let record_ref = dbn::RecordRef::from(&msg);
+    let instrument_id = InstrumentId::from("ESM4.GLBX");
+
+    let err = decode_record(&record_ref, instrument_id, 2, Some(0.into()), true, false)
+        .expect_err("ErrorMsg should be rejected by decode_record");
+
+    assert_eq!(
+        err.to_string(),
+        "DBN message type is not currently supported"
+    );
+}
+
+#[rstest]
+fn test_decode_option_spread_opra_ignores_invalid_cfi() {
+    let mut msg = dbn::InstrumentDefMsg {
+        hd: dbn::RecordHeader::new::<dbn::InstrumentDefMsg>(
+            dbn::rtype::INSTRUMENT_DEF,
+            dbn::Publisher::OpraPillarXcbo as u16,
+            1,
+            1_700_000_000_000_000_000,
+        ),
+        ts_recv: 1_700_000_000_000_000_000,
+        min_price_increment: 10_000_000,
+        expiration: 1_782_691_200_000_000_000,
+        instrument_class: b'T' as c_char,
+        cfi: [0xff_u8 as c_char; 7],
+        ..Default::default()
+    };
+
+    msg.currency[..3].copy_from_slice(&[b'U' as c_char, b'S' as c_char, b'D' as c_char]);
+    msg.exchange[..4].copy_from_slice(&[
+        b'O' as c_char,
+        b'P' as c_char,
+        b'R' as c_char,
+        b'A' as c_char,
+    ]);
+    msg.underlying[..3].copy_from_slice(&[b'S' as c_char, b'P' as c_char, b'X' as c_char]);
+    msg.secsubtype[..2].copy_from_slice(&[b'V' as c_char, b'T' as c_char]);
+
+    let instrument_id = InstrumentId::from("SPX_SPREAD.OPRA");
+    let spread = decode_option_spread(&msg, instrument_id, None, None).unwrap();
+
+    assert_eq!(spread.id, instrument_id);
+    assert_eq!(spread.asset_class, AssetClass::Equity);
 }

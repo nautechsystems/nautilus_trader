@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -397,7 +397,6 @@ impl Position {
         }
 
         // Recalculate position from scratch
-        let position_id = self.id;
         self.reset_derived_state();
 
         // Use the first remaining event to set opening state
@@ -406,9 +405,7 @@ impl Position {
         self.opening_order_id = first_event.client_order_id;
         self.ts_opened = first_event.ts_event;
         self.ts_init = first_event.ts_init;
-        self.closing_order_id = None;
         self.ts_closed = None;
-        self.duration_ns = DurationNanos::default();
 
         self.replay_retained_fills(&filtered_events)?;
 
@@ -420,7 +417,7 @@ impl Position {
         log::info!(
             "Purged fills for order {} from position {}; recalculated state: qty={}, signed_qty={}, side={:?}",
             client_order_id,
-            position_id,
+            self.id,
             self.quantity,
             self.signed_qty,
             self.side
@@ -558,7 +555,7 @@ impl Position {
             })
     }
 
-    fn check_fill_accounting(&self, fill: &OrderFilled) -> CorrectnessResult<(Decimal, Decimal)> {
+    fn check_fill_accounting(fill: &OrderFilled) -> CorrectnessResult<(Decimal, Decimal)> {
         let last_px = price(fill.last_px)?;
         let last_qty = qty(fill.last_qty)?;
 
@@ -590,13 +587,13 @@ impl Position {
         }
 
         for fill in &self.events {
-            self.check_fill_accounting(fill)?;
+            Self::check_fill_accounting(fill)?;
         }
 
         for event in &self.replay_events {
             match event {
                 PositionReplayEvent::Filled(fill) => {
-                    self.check_fill_accounting(fill)?;
+                    Self::check_fill_accounting(fill)?;
                 }
                 PositionReplayEvent::InstrumentClosed(close) => {
                     price(close.close_price)?;
@@ -630,7 +627,7 @@ impl Position {
             return Ok(PositionFillOutcome::Ignored);
         }
 
-        let (last_px, last_qty) = self.check_fill_accounting(fill)?;
+        let (last_px, last_qty) = Self::check_fill_accounting(fill)?;
 
         if self.is_price_restatement(fill) {
             // A restatement may retain its original quantity after a partial void.
@@ -745,25 +742,14 @@ impl Position {
     }
 
     fn reset_cycle(&mut self, fill: &OrderFilled) -> CorrectnessResult<()> {
-        self.events.clear();
-        self.fee_only_fill_id = None;
-        self.trade_ids.clear();
-        self.adjustments.clear();
-        self.buy_qty = Quantity::zero(self.size_precision);
-        self.sell_qty = Quantity::zero(self.size_precision);
-        self.commissions.clear();
+        self.clear_cycle_state();
         self.opening_order_id = fill.client_order_id;
         self.closing_order_id = None;
         self.peak_qty = Quantity::zero(self.size_precision);
         self.ts_init = fill.ts_init;
         self.ts_opened = fill.ts_event;
         self.ts_closed = None;
-        self.duration_ns = DurationNanos::default();
         self.avg_px_open = price(fill.last_px)?;
-        self.realized_pnl = None;
-        self.cost_open = Decimal::ZERO;
-        self.reset_close_accounting();
-        self.realized_pnl_remainder = Decimal::ZERO;
         Ok(())
     }
 
@@ -890,10 +876,6 @@ impl Position {
         }
 
         Ok(())
-    }
-
-    fn has_replay_price_restatement(&self) -> bool {
-        self.replay_events.has_price_restatement()
     }
 
     fn restate_open_average(&mut self, fill: &OrderFilled) -> CorrectnessResult<()> {
@@ -2070,10 +2052,12 @@ impl Position {
             self.reset_cycle(fill)?;
         }
 
-        self.commissions
-            .entry(commission.currency)
-            .or_insert(Money::zero(commission.currency));
-        let total = self.commissions[&commission.currency]
+        // A commission left by a fill void can exceed the `Money` bounds, so check the first one too
+        let total = self
+            .commissions
+            .get(&commission.currency)
+            .copied()
+            .unwrap_or_else(|| Money::zero(commission.currency))
             .checked_add(commission)
             .ok_or_else(|| invalid("position commission overflow"))?;
         self.commissions.insert(commission.currency, total);
@@ -2172,6 +2156,16 @@ impl Position {
 
     fn clear_derived_state(&mut self) {
         // Empty purge retains legacy peak quantity, opening average, and closing order metadata
+        self.clear_cycle_state();
+        self.signed_qty = Decimal::ZERO;
+        self.quantity = Quantity::zero(self.size_precision);
+        self.side = PositionSide::Flat;
+        self.ts_opened = UnixNanos::default();
+        self.ts_last = UnixNanos::default();
+        self.ts_closed = Some(UnixNanos::default());
+    }
+
+    fn clear_cycle_state(&mut self) {
         self.events.clear();
         self.fee_only_fill_id = None;
         self.trade_ids.clear();
@@ -2179,13 +2173,7 @@ impl Position {
         self.buy_qty = Quantity::zero(self.size_precision);
         self.sell_qty = Quantity::zero(self.size_precision);
         self.commissions.clear();
-        self.signed_qty = Decimal::ZERO;
-        self.quantity = Quantity::zero(self.size_precision);
-        self.side = PositionSide::Flat;
         self.realized_pnl = None;
-        self.ts_opened = UnixNanos::default();
-        self.ts_last = UnixNanos::default();
-        self.ts_closed = Some(UnixNanos::default());
         self.duration_ns = DurationNanos::default();
         self.cost_open = Decimal::ZERO;
         self.reset_close_accounting();
@@ -2506,7 +2494,8 @@ impl Position {
         // A price restatement is stored only in replay, so equal lengths cannot contain one
         !self.fill_voids.is_empty()
             || self.is_settled()
-            || (self.replay_events.len() > self.events.len() && self.has_replay_price_restatement())
+            || (self.replay_events.len() > self.events.len()
+                && self.replay_events.has_price_restatement())
             || (self.id.is_virtual() && self.replay_events.len() > self.events.len())
     }
 
@@ -2774,8 +2763,7 @@ pub(crate) fn decimal_quotient(
     scale: u32,
     negative: bool,
 ) -> Option<Decimal> {
-    let mantissa = u128::try_from(rounded_quotient(dividend, divisor)).ok()?;
-    let mantissa = i128::try_from(mantissa).ok()?;
+    let mantissa = i128::try_from(rounded_quotient(dividend, divisor)).ok()?;
     from_raw(if negative { -mantissa } else { mantissa }, scale).ok()
 }
 
@@ -2941,9 +2929,6 @@ fn from_wide(mut raw: U256, mut scale: u32, negative: bool) -> CorrectnessResult
         scale -= 1;
     }
 
-    let raw: u128 = raw
-        .try_into()
-        .map_err(|_| invalid("position Decimal arithmetic overflow"))?;
     let signed =
         i128::try_from(raw).map_err(|_| invalid("position Decimal arithmetic overflow"))?;
     from_raw(if negative { -signed } else { signed }, scale)
@@ -3069,11 +3054,8 @@ pub(crate) fn split_commission(
         denominator *= ten.pow(U512::from(closing_qty.scale() - total_qty.scale()));
     }
 
-    let magnitude: u128 = (numerator / denominator)
-        .try_into()
+    let magnitude = i128::try_from(numerator / denominator)
         .map_err(|_| invalid("commission split exceeds raw bounds"))?;
-    let magnitude =
-        i128::try_from(magnitude).map_err(|_| invalid("commission split exceeds raw bounds"))?;
     commission_parts(commission, if raw < 0 { -magnitude } else { magnitude })
 }
 
@@ -3171,7 +3153,7 @@ mod tests {
         stubs::*,
         types::{
             Currency, Money, Price, Quantity,
-            money::{MONEY_RAW_MAX, MoneyRaw},
+            money::{MONEY_RAW_MAX, MONEY_RAW_MIN, MoneyRaw},
         },
     };
 
@@ -6617,6 +6599,40 @@ mod tests {
             error.to_string(),
             "position commission currency differs for fill T-VOID-CURRENCY"
         );
+        assert_eq!(serde_json::to_value(&position).unwrap(), before);
+    }
+
+    #[rstest]
+    #[case::above_maximum(MONEY_RAW_MAX, -1)]
+    #[case::below_minimum(MONEY_RAW_MIN, 1)]
+    fn test_apply_fill_void_rejects_surviving_commission_outside_money_bounds(
+        #[case] commission_raw: MoneyRaw,
+        #[case] voided_raw: MoneyRaw,
+        audusd_sim: CurrencyPair,
+    ) {
+        let instrument = InstrumentAny::CurrencyPair(audusd_sim);
+        let fill = OrderFilledSpec::builder()
+            .instrument_id(instrument.id())
+            .client_order_id(ClientOrderId::from("O-VOID-BOUNDS"))
+            .trade_id(TradeId::from("T-VOID-BOUNDS"))
+            .order_side(OrderSide::Buy)
+            .last_qty(Quantity::from(10))
+            .last_px(Price::from("1.00000"))
+            .currency(Currency::USD())
+            .position_id(PositionId::from("P-VOID-BOUNDS"))
+            .commission(Money::from_raw(commission_raw, Currency::EUR()))
+            .build();
+        let voided_qty = Quantity::from(10);
+        let commission_voided = Some(Money::from_raw(voided_raw, Currency::EUR()));
+        let fill_voided = matching_fill_void(&fill, voided_qty, commission_voided);
+
+        let mut position = Position::new(&instrument, fill);
+        let before = serde_json::to_value(&position).unwrap();
+        let error = position
+            .apply_fill_void(fill_voided, voided_qty, commission_voided)
+            .unwrap_err();
+
+        assert_eq!(error.to_string(), "position commission overflow");
         assert_eq!(serde_json::to_value(&position).unwrap(), before);
     }
 

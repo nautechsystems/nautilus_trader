@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -35,7 +35,7 @@ use rstest::rstest;
 use serde_json::Value;
 
 use super::*;
-use crate::book::{BookSequenceOutcome, recovery::start_recovery};
+use crate::book::BookSequenceOutcome;
 
 #[derive(Default)]
 struct Faults {
@@ -47,7 +47,6 @@ struct Faults {
 struct BookSession {
     ws: OKXWebSocketClient,
     tracker: BookSyncTracker,
-    channels: Arc<AtomicMap<InstrumentId, OKXBookChannel>>,
     tasks: TaskGroup,
     events: tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
     faults: Arc<Faults>,
@@ -125,10 +124,23 @@ impl BookSession {
         Self {
             ws,
             tracker,
-            channels,
             tasks,
             events,
             faults,
+        }
+    }
+
+    fn start_recovery(&self, snapshot_timeout: Duration, tasks: &TaskSpawner) {
+        let instrument_id = instrument().id();
+        if let Some(recovery) = self.tracker.claim_recovery(instrument_id) {
+            spawn_recovery_task(
+                instrument_id,
+                OKXBookChannel::Book,
+                recovery,
+                self.ws.clone(),
+                snapshot_timeout,
+                tasks,
+            );
         }
     }
 
@@ -270,14 +282,7 @@ async fn recovery_retries_missing_snapshot_and_preserves_intent() {
     session.faults.drop_snapshots.store(1, Ordering::SeqCst);
 
     for _ in 0..10 {
-        start_recovery(
-            instrument_id,
-            &session.channels,
-            &session.tracker,
-            Some(&session.ws),
-            Duration::from_secs(3),
-            &session.tasks.spawner().unwrap(),
-        );
+        session.start_recovery(Duration::from_secs(3), &session.tasks.spawner().unwrap());
     }
 
     session.snapshot(&mut book).await;
@@ -310,14 +315,7 @@ async fn permanent_rejection_moves_recovery_to_ceiling(
     venue.reject.store(true, Ordering::SeqCst);
     venue.ack_before_rejection.store(late_ack, Ordering::SeqCst);
     let recovery_tasks = TaskGroup::new();
-    start_recovery(
-        instrument_id,
-        &session.channels,
-        &session.tracker,
-        Some(&session.ws),
-        timeout,
-        &recovery_tasks.spawner().unwrap(),
-    );
+    session.start_recovery(timeout, &recovery_tasks.spawner().unwrap());
     wait_until_async(
         || async { session.faults.rejections.load(Ordering::SeqCst) == 1 },
         Duration::from_secs(3),
@@ -362,14 +360,7 @@ async fn recovery_retries_transient_venue_rejection(#[case] code: u32) {
     session.snapshot(&mut book).await;
     venue.transient_code.store(code, Ordering::SeqCst);
     venue.transient_rejections.store(1, Ordering::SeqCst);
-    start_recovery(
-        instrument_id,
-        &session.channels,
-        &session.tracker,
-        Some(&session.ws),
-        Duration::from_secs(3),
-        &session.tasks.spawner().unwrap(),
-    );
+    session.start_recovery(Duration::from_secs(3), &session.tasks.spawner().unwrap());
     session.snapshot(&mut book).await;
     assert_eq!(venue.subscriptions.load(Ordering::SeqCst), 3);
     assert_eq!(session.faults.rejections.load(Ordering::SeqCst), 1);
@@ -390,11 +381,7 @@ async fn recovery_exhaustion_moves_to_ceiling_and_accepts_late_snapshot() {
         .drop_snapshots
         .store(usize::MAX, Ordering::SeqCst);
     let recovery_tasks = TaskGroup::new();
-    start_recovery(
-        instrument_id,
-        &session.channels,
-        &session.tracker,
-        Some(&session.ws),
+    session.start_recovery(
         Duration::from_millis(10),
         &recovery_tasks.spawner().unwrap(),
     );
@@ -441,14 +428,7 @@ async fn recovery_shutdown_cancels_snapshot_wait_without_losing_intent() {
         .drop_snapshots
         .store(usize::MAX, Ordering::SeqCst);
     let recovery_tasks = TaskGroup::new();
-    start_recovery(
-        instrument_id,
-        &session.channels,
-        &session.tracker,
-        Some(&session.ws),
-        Duration::ZERO,
-        &recovery_tasks.spawner().unwrap(),
-    );
+    session.start_recovery(Duration::ZERO, &recovery_tasks.spawner().unwrap());
     wait_until_async(
         || async { venue.subscriptions.load(Ordering::SeqCst) == 2 },
         Duration::from_secs(3),

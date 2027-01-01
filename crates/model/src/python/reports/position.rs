@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -203,13 +203,10 @@ impl PositionStatusReport {
         dict.set_item("account_id", self.account_id.to_string())?;
         dict.set_item("instrument_id", self.instrument_id.to_string())?;
 
-        match self.venue_position_id {
-            Some(venue_position_id) => {
-                dict.set_item("venue_position_id", venue_position_id.to_string())?;
-            }
-            None => dict.set_item("venue_position_id", py.None())?,
-        }
-
+        dict.set_item(
+            "venue_position_id",
+            self.venue_position_id.map(|x| x.to_string()),
+        )?;
         dict.set_item("position_side", self.position_side.to_string())?;
         dict.set_item("quantity", self.quantity.to_string())?;
         dict.set_item("signed_decimal_qty", self.signed_decimal_qty.to_string())?;

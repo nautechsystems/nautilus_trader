@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -17,7 +17,7 @@
 
 #![cfg(not(all(feature = "simulation", madsim)))]
 
-use std::{num::NonZeroUsize, sync::Arc, time::Duration};
+use std::{collections::HashMap, num::NonZeroUsize, sync::Arc, time::Duration};
 
 use nautilus_common::{
     clients::DataClient,
@@ -36,6 +36,7 @@ use nautilus_finfeed::{
         query::{ActiveQuery, ActivityQuery, HistoryQuery, ListingsQuery, OhlcvQuery, Pagination},
     },
     instruments::{FinFeedInstrumentProvider, FinFeedInstrumentSelection},
+    websocket::{client::WS_POLYMARKET_URL, messages::WsServerMessage},
 };
 use nautilus_model::{
     data::{BarType, Data},
@@ -44,7 +45,13 @@ use nautilus_model::{
     instruments::Instrument,
     orderbook::{OrderBook, analysis::book_check_integrity},
 };
-use nautilus_network::retry::RetryConfig;
+use nautilus_network::{
+    http::create_standard_nautilus_headers,
+    retry::RetryConfig,
+    transport::Message,
+    websocket::{HeaderProvider, TransportBackend, WebSocketClient, WebSocketConfig},
+};
+use ustr::Ustr;
 
 const POLL_MARKET_ID: &str = "2026-BALANCE-OF-POWER-D-SENATE-D-HOUSE-949_NO";
 
@@ -879,12 +886,76 @@ async fn receive_live(
     }
 }
 
-#[rstest::rstest]
-#[case(100)]
-#[case(10_000)]
+async fn discover_active_ws_markets(api_key: &SecretString, count: usize) -> Vec<Ustr> {
+    let (frame_tx, mut frame_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut headers = create_standard_nautilus_headers();
+    headers.push(("X-Referrer".to_owned(), "nautilus".to_owned()));
+
+    let config = WebSocketConfig::builder()
+        .url(WS_POLYMARKET_URL.to_owned())
+        .headers(headers)
+        .backend(TransportBackend::default())
+        .build()
+        .unwrap();
+
+    let auth_key = api_key.clone();
+    let header_provider: HeaderProvider =
+        Arc::new(move || Ok(vec![("Authorization".to_owned(), auth_key.clone())]));
+
+    let ws_client = WebSocketClient::epoch_builder()
+        .config(config)
+        .header_provider(header_provider)
+        .epoch_handler(Arc::new(move |_, message| {
+            let _ = frame_tx.send(message);
+        }))
+        .connect()
+        .await
+        .expect("live WebSocket active-market discovery connect failed");
+
+    let hello = serde_json::json!({
+        "type": "hello",
+        "heartbeat": true,
+        "subscribe_data_type": ["quote", "trade"],
+        "subscribe_filter_exchange_id": ["POLYMARKET"],
+    })
+    .to_string();
+    ws_client
+        .send_text(hello, None)
+        .await
+        .expect("live WebSocket active-market discovery hello failed");
+
+    let mut counts: HashMap<Ustr, usize> = HashMap::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    while tokio::time::Instant::now() < deadline {
+        let Ok(Some(message)) = tokio::time::timeout_at(deadline, frame_rx.recv()).await else {
+            break;
+        };
+
+        let Message::Text(text) = message else {
+            continue;
+        };
+
+        match WsServerMessage::from_slice(text.as_ref()) {
+            Ok(WsServerMessage::Quote(quote)) => {
+                *counts.entry(quote.market_id).or_default() += 1;
+            }
+            Ok(WsServerMessage::Trade(trade)) => {
+                *counts.entry(trade.market_id).or_default() += 1;
+            }
+            _ => {}
+        }
+    }
+
+    ws_client.disconnect().await;
+
+    let mut ranked: Vec<(Ustr, usize)> = counts.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.as_str().cmp(b.0.as_str())));
+    ranked.into_iter().take(count).map(|(id, _)| id).collect()
+}
+
 #[tokio::test]
-#[ignore = "requires prediction-market access and consumes at most eight managed calls across two generations"]
-async fn bounded_activity_publication_and_reconnect(#[case] limit: u32) {
+#[ignore = "requires prediction-market access and consumes bounded bootstrap GETs across two generations plus WebSocket quotes/trades"]
+async fn bounded_ws_quote_trade_streaming_and_reconnect() {
     let _logging = nautilus_common::logging::init_logging(
         TraderId::from("TRADER-001"),
         UUID4::new(),
@@ -899,78 +970,112 @@ async fn bounded_activity_publication_and_reconnect(#[case] limit: u32) {
     )
     .unwrap();
 
-    let key = std::env::var("FINFEED_API_KEY")
-        .or_else(|_| std::env::var("COINAPI_API_KEY"))
-        .expect("prediction-market key required");
-    let market_id = POLL_MARKET_ID;
-    let instrument_id = to_instrument_id("POLYMARKET", market_id).unwrap();
+    let key = SecretString::from(
+        std::env::var("FINFEED_API_KEY")
+            .or_else(|_| std::env::var("COINAPI_API_KEY"))
+            .expect("prediction-market key required"),
+    );
+
+    let market_ids = discover_active_ws_markets(&key, 1).await;
+    assert!(
+        !market_ids.is_empty(),
+        "expected active Polymarket markets on live WebSocket"
+    );
+
+    let expected_ids: Vec<_> = market_ids
+        .iter()
+        .map(|id| to_instrument_id("POLYMARKET", id.as_str()).unwrap())
+        .collect();
     let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
 
     let config = FinFeedDataClientConfig {
-        api_key: Some(SecretString::from(key)),
+        api_key: Some(key),
         instruments: vec![FinFeedInstrumentSelection {
             exchange_id: "POLYMARKET".into(),
-            market_ids: vec![market_id.into()],
+            market_ids,
         }],
         http: FinFeedHttpConfig {
             attempt_budget: 4,
+            timeout_secs: 60,
             retry: RetryConfig {
                 max_retries: 0,
-                jitter_ms: 0,
-                max_elapsed_ms: Some(30_000),
+                operation_timeout_ms: Some(75_000),
+                max_elapsed_ms: Some(80_000),
                 ..Default::default()
             },
             ..Default::default()
         },
-        poll_limit: limit,
+        connect_timeout_secs: 60,
         ..Default::default()
     };
 
     let mut client =
         FinFeedDataClient::new(ClientId::from("FINFEED"), config, sender.into()).unwrap();
     client.connect().await.unwrap();
-    assert!(matches!(
-        receiver.try_recv().unwrap(),
-        DataEvent::Data(Data::Instrument(_))
-    ));
-    client
-        .subscribe_quotes(SubscribeQuotes::new(
-            instrument_id,
-            Some(client.client_id()),
-            None,
-            UUID4::new(),
-            UnixNanos::from(0),
-            None,
-            None,
-        ))
-        .unwrap();
-    client
-        .subscribe_trades(SubscribeTrades::new(
-            instrument_id,
-            Some(client.client_id()),
-            None,
-            UUID4::new(),
-            UnixNanos::from(0),
-            None,
-            None,
-        ))
-        .unwrap();
+
+    let mut loaded_ids = Vec::with_capacity(expected_ids.len());
+
+    for _ in 0..expected_ids.len() {
+        let DataEvent::Data(Data::Instrument(instrument)) = receiver.try_recv().unwrap() else {
+            panic!("expected startup definition");
+        };
+
+        loaded_ids.push(instrument.id());
+    }
+
+    assert_eq!(loaded_ids, expected_ids);
+
+    let mut active_ids = Vec::new();
+
+    for &instrument_id in &loaded_ids {
+        if client
+            .subscribe_quotes(SubscribeQuotes::new(
+                instrument_id,
+                Some(client.client_id()),
+                None,
+                UUID4::new(),
+                UnixNanos::from(0),
+                None,
+                None,
+            ))
+            .is_ok()
+        {
+            client
+                .subscribe_trades(SubscribeTrades::new(
+                    instrument_id,
+                    Some(client.client_id()),
+                    None,
+                    UUID4::new(),
+                    UnixNanos::from(0),
+                    None,
+                    None,
+                ))
+                .unwrap();
+            active_ids.push(instrument_id);
+        }
+    }
+
+    assert!(
+        !active_ids.is_empty(),
+        "expected at least one active Polymarket instrument to subscribe"
+    );
+
     let mut quotes = Vec::new();
     let mut trades = Vec::new();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(35);
-    while quotes.is_empty() || trades.is_empty() {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+    while quotes.is_empty() && trades.is_empty() {
         let data = tokio::time::timeout_at(deadline, receiver.recv())
             .await
-            .expect("live activity must publish both types")
+            .expect("live WebSocket must publish at least one quote or trade")
             .unwrap();
 
         match data {
             DataEvent::Data(Data::Quote(tick)) => {
-                assert_eq!(tick.instrument_id, instrument_id);
+                assert!(active_ids.contains(&tick.instrument_id));
                 quotes.push(tick);
             }
             DataEvent::Data(Data::Trade(tick)) => {
-                assert_eq!(tick.instrument_id, instrument_id);
+                assert!(active_ids.contains(&tick.instrument_id));
                 assert_eq!(tick.aggressor_side, AggressorSide::NoAggressor);
                 let now = get_atomic_clock_realtime().get_time_ns();
                 let valid_times = UnixNanos::from(10_u64.pow(16))..=now;
@@ -978,74 +1083,75 @@ async fn bounded_activity_publication_and_reconnect(#[case] limit: u32) {
                 assert!(valid_times.contains(&tick.ts_init));
                 trades.push(tick);
             }
-            _ => panic!("unexpected live polling event"),
+            _ => panic!("unexpected live WebSocket event"),
         }
     }
 
     client.disconnect().await.unwrap();
 
-    while let Ok(event) = receiver.try_recv() {
-        match event {
-            DataEvent::Data(Data::Quote(tick)) => quotes.push(tick),
-            DataEvent::Data(Data::Trade(tick)) => trades.push(tick),
-            _ => panic!("unexpected live polling event"),
-        }
-    }
-
+    while receiver.try_recv().is_ok() {}
     assert!(
         tokio::time::timeout(Duration::from_secs(1), receiver.recv())
             .await
             .is_err()
     );
-    client.connect().await.unwrap();
-    assert!(matches!(
-        receiver.try_recv().unwrap(),
-        DataEvent::Data(Data::Instrument(_))
-    ));
-    assert!(receiver.try_recv().is_err());
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(35);
-    let mut fresh_quotes = 0;
 
-    loop {
-        let Ok(Some(event)) = tokio::time::timeout_at(deadline, receiver.recv()).await else {
-            break;
+    client.connect().await.unwrap();
+    let mut reloaded_ids = Vec::with_capacity(expected_ids.len());
+
+    for _ in 0..expected_ids.len() {
+        let DataEvent::Data(Data::Instrument(instrument)) = receiver.try_recv().unwrap() else {
+            panic!("expected reloaded definition");
         };
 
+        reloaded_ids.push(instrument.id());
+    }
+
+    assert_eq!(reloaded_ids, expected_ids);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
+    let mut resumed = 0_usize;
+
+    if let Ok(Some(event)) = tokio::time::timeout_at(deadline, receiver.recv()).await {
         match event {
             DataEvent::Data(Data::Quote(tick)) => {
-                assert_eq!(tick.instrument_id, instrument_id);
-                assert!(!quotes.contains(&tick));
-                fresh_quotes += 1;
+                assert!(active_ids.contains(&tick.instrument_id));
+                resumed += 1;
             }
             DataEvent::Data(Data::Trade(tick)) => {
-                assert!(!trades.iter().any(|prior| prior.trade_id == tick.trade_id));
+                assert!(active_ids.contains(&tick.instrument_id));
+                assert_eq!(tick.aggressor_side, AggressorSide::NoAggressor);
+                resumed += 1;
             }
-            _ => panic!("unexpected restored polling event"),
+            _ => panic!("unexpected restored WebSocket event"),
         }
     }
 
-    client
-        .unsubscribe_quotes(&UnsubscribeQuotes::new(
-            instrument_id,
-            Some(client.client_id()),
-            None,
-            UUID4::new(),
-            UnixNanos::from(0),
-            None,
-            None,
-        ))
-        .unwrap();
-    client
-        .unsubscribe_trades(&UnsubscribeTrades::new(
-            instrument_id,
-            Some(client.client_id()),
-            None,
-            UUID4::new(),
-            UnixNanos::from(0),
-            None,
-            None,
-        ))
-        .unwrap();
+    for &instrument_id in &active_ids {
+        client
+            .unsubscribe_quotes(&UnsubscribeQuotes::new(
+                instrument_id,
+                Some(client.client_id()),
+                None,
+                UUID4::new(),
+                UnixNanos::from(0),
+                None,
+                None,
+            ))
+            .unwrap();
+        client
+            .unsubscribe_trades(&UnsubscribeTrades::new(
+                instrument_id,
+                Some(client.client_id()),
+                None,
+                UUID4::new(),
+                UnixNanos::from(0),
+                None,
+                None,
+            ))
+            .unwrap();
+    }
+
     client.disconnect().await.unwrap();
 
     while receiver.try_recv().is_ok() {}
@@ -1055,7 +1161,8 @@ async fn bounded_activity_publication_and_reconnect(#[case] limit: u32) {
             .is_err()
     );
     println!(
-        "Live publication: {} quotes, {} trades; reconnect observes {fresh_quotes} new quotes without replaying retained identities; disconnect and unsubscribe stay quiet",
+        "Live WS publication across {} active Polymarket markets: {} quotes, {} trades; reconnect observed {resumed} event(s); disconnect and unsubscribe stay quiet",
+        active_ids.len(),
         quotes.len(),
         trades.len()
     );

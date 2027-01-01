@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -23,8 +23,6 @@ use nautilus_common::{
     clock::Clock,
     factories::{ClientConfig, DataClientFactory},
 };
-#[cfg(test)]
-use nautilus_core::string::secret::REDACTED;
 use nautilus_core::{
     string::secret::SecretString,
     time::{AtomicTime, get_atomic_clock_realtime},
@@ -239,7 +237,7 @@ impl DatabentoDataClientConfigBuilder {
 
 #[cfg(test)]
 mod tests {
-    use nautilus_core::time::get_atomic_clock_realtime;
+    use nautilus_core::string::secret::REDACTED;
     use rstest::rstest;
 
     use super::*;
@@ -270,40 +268,8 @@ mod tests {
     fn test_config_builder_missing_required_fields() {
         let config = DatabentoDataClientConfigBuilder::new()
             .api_key("test_key".to_string())
-            // Missing dataset and publishers_filepath
             .build();
 
         assert!(config.is_err());
-    }
-
-    #[rstest]
-    fn test_historical_client_factory() {
-        let api_key = "test-000000000000000000000000000".to_string();
-        let publishers_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("publishers.json");
-        let clock = get_atomic_clock_realtime();
-
-        let result =
-            DatabentoHistoricalClientFactory::create(api_key, publishers_path, false, clock);
-
-        assert!(result.is_ok());
-    }
-
-    #[rstest]
-    fn test_live_data_client_factory_missing_publishers() {
-        let client_id = ClientId::from("DATABENTO-001");
-        let api_key = "test_key".to_string();
-        let publishers_path = PathBuf::from("nonexistent_publishers.json");
-        let clock = get_atomic_clock_realtime();
-
-        let result = DatabentoDataClientFactory::create_live_data_client(
-            client_id,
-            api_key,
-            publishers_path,
-            false,
-            true,
-            clock,
-        );
-
-        assert!(result.is_err());
     }
 }

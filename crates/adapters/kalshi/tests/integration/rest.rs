@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -19,8 +19,8 @@ use aws_lc_rs::signature::{ED25519, UnparsedPublicKey};
 use base64::prelude::*;
 use nautilus_kalshi::{
     common::enums::{
-        CandlestickInterval, MarketStatusFilter, MveHistoricalFilter, OrderStatusFilter,
-        PositionSettlementStatus,
+        CandlestickInterval, KalshiEnvironment, MarketStatusFilter, MveHistoricalFilter,
+        OrderStatusFilter, PositionSettlementStatus,
     },
     config::KalshiDataClientConfig,
     http::{
@@ -1730,6 +1730,124 @@ async fn elapsed_budget_preserves_before_and_after_send_evidence(
         assert!(matches!(error, KalshiHttpError::Retry { reason: RetryError::ElapsedBudgetExceeded { .. }, dispatched } if dispatched == sent));
         assert_eq!(error.is_definitely_not_sent(), !sent);
     })).await.unwrap();
+}
+
+#[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
+#[cfg_attr(not(all(feature = "simulation", madsim)), tokio::test)]
+async fn split_rest_hosts_share_discovered_quota() {
+    Box::pin(time::timeout(Duration::from_secs(5), async {
+        let (read_listener, read_address) = peer::bind_peer(18231).await;
+        let (write_listener, write_address) = peer::bind_peer(18232).await;
+        let (finished, done) = tokio::sync::oneshot::channel();
+
+        let server = task::spawn(async move {
+            let mut limits = fixture("limits");
+            limits["write"]["bucket_capacity"] = 20.into();
+
+            for (target, body) in [
+                ("GET /read/v2/account/limits HTTP/1.1", limits),
+                ("GET /read/v2/account/endpoint_costs HTTP/1.1", fixture("costs")),
+                ("GET /read/v2/exchange/status HTTP/1.1", fixture("status")),
+            ] {
+                let request = reply(&read_listener, 200, body).await;
+                assert_eq!(request.lines().next(), Some(target));
+            }
+
+            let cancel = reply(&write_listener, 200, fixture("cancel")).await;
+            assert_eq!(
+                cancel.lines().next(),
+                Some("DELETE /custom/v3/portfolio/events/orders/order-a?subaccount=0&exchange_index=3 HTTP/1.1"),
+            );
+            assert_signature(&cancel, "DELETE", "/custom/v3/portfolio/events/orders/order-a");
+
+            peer::assert_no_connection(&write_listener, write_address, async {
+                done.await.unwrap();
+            })
+            .await;
+            peer::assert_no_connection(&read_listener, read_address, std::future::ready(())).await;
+        });
+
+        let client = KalshiHttpClient::new_authenticated(&KalshiDataClientConfig {
+            api_key_id: Some("auth-test-id".into()),
+            private_key: Some(keys::ed25519_pkcs8().into()),
+            base_url_http: Some(format!("http://{write_address}/custom/v3/").into()),
+            base_url_http_read: Some(format!("http://{read_address}/read/v2/").into()),
+            http_timeout_secs: 1,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            client.get_status().await.unwrap(),
+            serde_json::from_value(fixture("status")).unwrap(),
+        );
+        assert_eq!(call(&client, "cancel", 0).await.unwrap(), fixture("cancel"));
+
+        let other = test_client(write_address);
+        let error = other.batch_create_orders(&batch_create_request()).await.unwrap_err();
+        assert!(matches!(
+            error,
+            KalshiHttpError::Quota("request token cost exceeds bucket capacity")
+        ));
+        assert!(error.is_definitely_not_sent());
+        finished.send(()).unwrap();
+        server.await.unwrap();
+    }))
+    .await
+    .unwrap();
+}
+
+#[rstest]
+#[case(
+    KalshiEnvironment::Production,
+    "kalshi.com",
+    KalshiEnvironment::Demo,
+    "demo.kalshi.co"
+)]
+#[case(
+    KalshiEnvironment::Demo,
+    "demo.kalshi.co",
+    KalshiEnvironment::Production,
+    "kalshi.com"
+)]
+fn dedicated_rest_origins_share_quota_ownership(
+    #[case] environment: KalshiEnvironment,
+    #[case] domain: &str,
+    #[case] other_environment: KalshiEnvironment,
+    #[case] other_domain: &str,
+) {
+    let mut config = KalshiDataClientConfig {
+        api_key_id: Some(format!("official-origin-test-{environment}").into()),
+        private_key: Some(keys::ed25519_pkcs8().into()),
+        environment,
+        base_url_http: Some(format!("https://external-api.{domain}./trade-api/v2").into()),
+        ..Default::default()
+    };
+    let quota = Arc::new(KalshiQuota::new());
+    let other_quota = Arc::new(KalshiQuota::new());
+    KalshiHttpClient::new_authenticated_with_quota(&config, Arc::clone(&quota)).unwrap();
+
+    for suffix in ["", "."] {
+        config.base_url_http =
+            Some(format!("https://external-api-read.{domain}{suffix}/custom").into());
+        let error =
+            KalshiHttpClient::new_authenticated_with_quota(&config, Arc::clone(&other_quota))
+                .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "credential already has a different quota owner"
+        );
+        KalshiHttpClient::new_authenticated_with_quota(&config, Arc::clone(&quota)).unwrap();
+    }
+
+    config.base_url_http = Some(format!("https://external-api-read.{domain}:8443/custom").into());
+    KalshiHttpClient::new_authenticated_with_quota(&config, Arc::clone(&other_quota)).unwrap();
+
+    config.base_url_http = Some("https://gateway.example.com/custom".into());
+    KalshiHttpClient::new_authenticated_with_quota(&config, Arc::clone(&other_quota)).unwrap();
+
+    config.environment = other_environment;
+    config.base_url_http = Some(format!("https://external-api-read.{other_domain}/custom").into());
+    KalshiHttpClient::new_authenticated_with_quota(&config, other_quota).unwrap();
 }
 
 #[cfg_attr(all(feature = "simulation", madsim), madsim::test)]

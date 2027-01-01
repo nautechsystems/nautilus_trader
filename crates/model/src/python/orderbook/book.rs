@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -394,9 +394,15 @@ impl OrderBook {
         ))
     }
 
+    /// Groups bid quantities into price buckets, truncating to a maximum depth, excluding own orders.
+    ///
+    /// With `own_book`, subtracts own order sizes, filtered by `status` if provided.
+    /// When `now` is provided, only subtracts orders whose acceptance time plus
+    /// `accepted_buffer_ns` is at or before `now`. When `now` is `None`, acceptance-time
+    /// filtering is disabled.
     #[pyo3(name = "group_bids_filtered")]
     #[pyo3(signature = (group_size, depth=None, own_book=None, status=None, accepted_buffer_ns=None, ts_now=None))]
-    fn py_group_bids_filered(
+    fn py_group_bids_filtered(
         &self,
         group_size: Decimal,
         depth: Option<usize>,

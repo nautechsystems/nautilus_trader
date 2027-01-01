@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -705,9 +705,17 @@ impl From<&PassiveOrderAny> for RestingOrder {
                 is_activated: true,
             },
             PassiveOrderAny::Stop(stop) => {
+                let trigger_price = stop.stop_px();
+
                 let limit_price = match stop {
                     StopOrderAny::LimitIfTouched(o) => Some(o.price),
                     StopOrderAny::StopLimit(o) => Some(o.price),
+                    // A trailing stop limit awaiting its first trigger price must not rest as a plain limit
+                    StopOrderAny::TrailingStopLimit(o)
+                        if !o.is_triggered && trigger_price.is_none() =>
+                    {
+                        None
+                    }
                     StopOrderAny::TrailingStopLimit(o) => o.price,
                     StopOrderAny::MarketIfTouched(_)
                     | StopOrderAny::StopMarket(_)
@@ -723,7 +731,7 @@ impl From<&PassiveOrderAny> for RestingOrder {
                     order_side: stop.order_side(),
                     order_type: stop.order_type(),
                     trigger_type: Some(stop.trigger_type().unwrap_or(TriggerType::Default)),
-                    trigger_price: stop.stop_px(),
+                    trigger_price,
                     limit_price,
                     is_activated,
                 }
@@ -744,8 +752,13 @@ mod fixtures;
 
 #[cfg(test)]
 mod tests {
-    use nautilus_model::enums::{OrderSide, TriggerType};
+    use nautilus_model::{
+        enums::{OrderSide, OrderType, TrailingOffsetType, TriggerType},
+        orders::{OrderAny, OrderTestBuilder},
+        types::Quantity,
+    };
     use rstest::rstest;
+    use rust_decimal_macros::dec;
 
     use super::{fixtures::*, *};
 
@@ -818,5 +831,62 @@ mod tests {
         );
         core.reset();
         assert_eq!(core.mark, None);
+    }
+
+    #[rstest]
+    fn test_resting_order_from_activated_trailing_stop_limit_without_trigger_stays_inert() {
+        let instrument_id = InstrumentId::from("AAPL.XNAS");
+        let mut order = OrderTestBuilder::new(OrderType::TrailingStopLimit)
+            .instrument_id(instrument_id)
+            .side(OrderSide::Sell)
+            .quantity(Quantity::from(10))
+            .activation_price(Price::from("105.00"))
+            .price(Price::from("101.00"))
+            .trigger_type(TriggerType::Default)
+            .limit_offset(dec!(1))
+            .trailing_offset(dec!(1))
+            .trailing_offset_type(TrailingOffsetType::Price)
+            .build();
+
+        if let OrderAny::TrailingStopLimit(inner) = &mut order {
+            inner.set_activated();
+            inner.trigger_price = None;
+        }
+
+        let passive = PassiveOrderAny::try_from(order.clone()).unwrap();
+        let resting = RestingOrder::from(&passive);
+        assert_eq!(resting.trigger_price, None);
+        assert_eq!(resting.limit_price, None);
+        assert!(!resting.is_limit());
+
+        let mut core = create_matching_core(instrument_id, Price::from("0.01"));
+        core.bid = Some(Price::from("106.00"));
+        core.add_order(resting);
+        assert_eq!(core.match_order(&resting), None);
+
+        if let OrderAny::TrailingStopLimit(inner) = &mut order {
+            inner.trigger_price = Some(Price::from("102.00"));
+        }
+
+        let passive_with_trigger = PassiveOrderAny::try_from(order).unwrap();
+        let resting_with_trigger = RestingOrder::from(&passive_with_trigger);
+        assert_eq!(
+            resting_with_trigger.trigger_price,
+            Some(Price::from("102.00"))
+        );
+        assert_eq!(
+            resting_with_trigger.limit_price,
+            Some(Price::from("101.00"))
+        );
+        assert!(!resting_with_trigger.is_limit());
+        assert_eq!(core.match_order(&resting_with_trigger), None);
+
+        core.bid = Some(Price::from("102.00"));
+        assert_eq!(
+            core.match_order(&resting_with_trigger),
+            Some(MatchAction::TriggerStop(
+                resting_with_trigger.client_order_id
+            ))
+        );
     }
 }

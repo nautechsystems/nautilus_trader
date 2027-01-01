@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -64,7 +64,7 @@ use nautilus_live::{
     task::{TaskGroup, TaskGroupGuard},
 };
 use nautilus_model::{
-    data::{Bar, Data, QuoteTick},
+    data::{Bar, BarType, Data, QuoteTick},
     enums::{AggregationSource, BookType, PriceType},
     identifiers::{ClientId, InstrumentId, TradeId, Venue},
     instruments::{CryptoPerpetual, Instrument, InstrumentAny},
@@ -88,7 +88,7 @@ use crate::{
         retry::http_retry_config,
     },
     config::DeriveDataClientConfig,
-    http::{DeriveHttpClient, query::PaginationCursor},
+    http::{DeriveHttpClient, models::DerivePublicCandle, query::PaginationCursor},
     providers::{
         DeriveInstrumentProvider, fetch_instrument_definitions, normalize_currency,
         parse_instrument_definitions,
@@ -260,6 +260,24 @@ impl DeriveDataClient {
     fn abort_session_tasks(&self) {
         self.session_tasks.begin_shutdown();
         self.ws_client.begin_shutdown();
+    }
+
+    async fn join_session_tasks(&self) -> anyhow::Result<()> {
+        self.session_tasks.begin_shutdown();
+        self.session_tasks
+            .finish_shutdown(Duration::from_secs(1), Duration::from_secs(2))
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to terminate Derive data session tasks: {e}"))?;
+        Ok(())
+    }
+
+    async fn join_pending_tasks(&self) -> anyhow::Result<()> {
+        self.pending_tasks.begin_shutdown();
+        self.pending_tasks
+            .finish_shutdown(Duration::from_secs(1), Duration::from_secs(2))
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to terminate Derive data tasks: {e}"))?;
+        Ok(())
     }
 
     // The venue drops subscriptions on socket close, and aborted tasks can leave
@@ -900,36 +918,19 @@ impl DeriveDataClient {
         }
     }
 
-    fn subscribe_ticker_feed(
+    fn subscribe_channel(
         &self,
+        owner: ChannelOwner,
         instrument_id: InstrumentId,
-        params: &Option<Params>,
-        feed: TickerFeed,
+        channel: &str,
+        task_name: &'static str,
         label: &'static str,
     ) -> anyhow::Result<()> {
-        let owner = ChannelOwner::Ticker {
-            instrument_id,
-            feed,
-        };
-
         let lifecycle = self.subscription_lifecycle();
-        if lifecycle.is_active(owner) {
-            return Ok(());
-        }
-
-        let channel = match self.active_ticker_channels.get_cloned(&instrument_id) {
-            Some(channel) => channel,
-            None => {
-                let instrument_name = format_venue_symbol(&instrument_id)?.to_string();
-                let interval = ticker_interval(params)?;
-                ticker_channel(&instrument_name, &interval)
-            }
-        };
-
-        let request = ChannelRequest::from_channel(&channel)?;
+        let request = ChannelRequest::from_channel(channel)?;
         let needs_load = self.prepare_subscribe(instrument_id)?;
 
-        let Some(generation) = lifecycle.activate(owner, Some(&channel)) else {
+        let Some(generation) = lifecycle.activate(owner, Some(channel)) else {
             return Ok(());
         };
 
@@ -942,7 +943,7 @@ impl DeriveDataClient {
         let cancellation = self.cancellation_token.clone();
         let subscription_lock = Arc::clone(&self.subscription_lock);
 
-        self.spawn_task("subscribe_ticker_feed", async move {
+        self.spawn_task(task_name, async move {
             if needs_load
                 && let Err(e) = Self::lazy_load_instrument(
                     http_client,
@@ -963,6 +964,40 @@ impl DeriveDataClient {
         });
 
         Ok(())
+    }
+
+    fn subscribe_ticker_feed(
+        &self,
+        instrument_id: InstrumentId,
+        params: &Option<Params>,
+        feed: TickerFeed,
+        label: &'static str,
+    ) -> anyhow::Result<()> {
+        let owner = ChannelOwner::Ticker {
+            instrument_id,
+            feed,
+        };
+
+        if self.subscription_lifecycle().is_active(owner) {
+            return Ok(());
+        }
+
+        let channel = match self.active_ticker_channels.get_cloned(&instrument_id) {
+            Some(channel) => channel,
+            None => {
+                let instrument_name = format_venue_symbol(&instrument_id)?.to_string();
+                let interval = ticker_interval(params)?;
+                ticker_channel(&instrument_name, &interval)
+            }
+        };
+
+        self.subscribe_channel(
+            owner,
+            instrument_id,
+            &channel,
+            "subscribe_ticker_feed",
+            label,
+        )
     }
 
     fn unsubscribe_channel_owner(&self, owner: ChannelOwner) {
@@ -1138,8 +1173,7 @@ impl DataClient for DeriveDataClient {
             }
 
             let owner = ChannelOwner::BookDeltas(instrument_id);
-            let lifecycle = self.subscription_lifecycle();
-            if lifecycle.is_active(owner) {
+            if self.subscription_lifecycle().is_active(owner) {
                 return Ok(());
             }
 
@@ -1147,43 +1181,14 @@ impl DataClient for DeriveDataClient {
             let group = orderbook_group(&cmd.params)?;
             let depth = orderbook_depth(cmd.depth.map(|d| d.get()), &cmd.params)?;
             let channel = orderbook_channel(&instrument_name, &group, &depth);
-            let request = ChannelRequest::from_channel(&channel)?;
-            let needs_load = self.prepare_subscribe(instrument_id)?;
 
-            let Some(generation) = lifecycle.activate(owner, Some(&channel)) else {
-                return Ok(());
-            };
-
-            let ws = self.ws_handle();
-            let http_client = self.http_client.clone();
-            let include_expired = self.config.include_expired;
-            let instrument_refresh_lock = Arc::clone(&self.instrument_refresh_lock);
-            let instruments = Arc::clone(&self.instruments);
-            let sender = self.data_sender.clone();
-            let cancellation = self.cancellation_token.clone();
-            let subscription_lock = Arc::clone(&self.subscription_lock);
-
-            self.spawn_task("subscribe_book_deltas", async move {
-                if needs_load
-                    && let Err(e) = Self::lazy_load_instrument(
-                        http_client,
-                        instruments,
-                        instrument_id,
-                        include_expired,
-                        &instrument_refresh_lock,
-                        (&sender, &cancellation, &subscription_lock),
-                    )
-                    .await
-                {
-                    lifecycle.rollback(owner, generation);
-                    log::error!("Lazy-load failed for {instrument_id} (book deltas): {e}");
-                    return Ok(());
-                }
-
-                run_channel_subscribe(lifecycle, owner, generation, request, ws).await
-            });
-
-            Ok(())
+            self.subscribe_channel(
+                owner,
+                instrument_id,
+                &channel,
+                "subscribe_book_deltas",
+                "book deltas",
+            )
         })
     }
 
@@ -1195,8 +1200,7 @@ impl DataClient for DeriveDataClient {
             }
 
             let owner = ChannelOwner::BookDepth(instrument_id);
-            let lifecycle = self.subscription_lifecycle();
-            if lifecycle.is_active(owner) {
+            if self.subscription_lifecycle().is_active(owner) {
                 return Ok(());
             }
 
@@ -1204,43 +1208,14 @@ impl DataClient for DeriveDataClient {
             let group = orderbook_group(&cmd.params)?;
             let depth = DeriveOrderbookDepth::D10.to_string();
             let channel = orderbook_channel(&instrument_name, &group, &depth);
-            let request = ChannelRequest::from_channel(&channel)?;
-            let needs_load = self.prepare_subscribe(instrument_id)?;
 
-            let Some(generation) = lifecycle.activate(owner, Some(&channel)) else {
-                return Ok(());
-            };
-
-            let ws = self.ws_handle();
-            let http_client = self.http_client.clone();
-            let include_expired = self.config.include_expired;
-            let instrument_refresh_lock = Arc::clone(&self.instrument_refresh_lock);
-            let instruments = Arc::clone(&self.instruments);
-            let sender = self.data_sender.clone();
-            let cancellation = self.cancellation_token.clone();
-            let subscription_lock = Arc::clone(&self.subscription_lock);
-
-            self.spawn_task("subscribe_book_depth", async move {
-                if needs_load
-                    && let Err(e) = Self::lazy_load_instrument(
-                        http_client,
-                        instruments,
-                        instrument_id,
-                        include_expired,
-                        &instrument_refresh_lock,
-                        (&sender, &cancellation, &subscription_lock),
-                    )
-                    .await
-                {
-                    lifecycle.rollback(owner, generation);
-                    log::error!("Lazy-load failed for {instrument_id} (book depth): {e}");
-                    return Ok(());
-                }
-
-                run_channel_subscribe(lifecycle, owner, generation, request, ws).await
-            });
-
-            Ok(())
+            self.subscribe_channel(
+                owner,
+                instrument_id,
+                &channel,
+                "subscribe_book_depth",
+                "book depth",
+            )
         })
     }
 
@@ -1813,103 +1788,24 @@ impl DataClient for DeriveDataClient {
             |dt| dt.as_second(),
         );
 
+        let fetch = CandleFetchRequest {
+            http_client,
+            clock,
+            venue_symbol,
+            bar_type,
+            price_precision,
+            size_precision,
+            period,
+            start_ts,
+            end_ts,
+            limit,
+            request_time,
+        };
+
         self.spawn_task("request_bars", async move {
-            // Venue caps each call at 5000 candles; walk backwards by shrinking
-            // `current_end` to one second before each page's earliest bucket.
-            let mut seen_timestamps: AHashSet<i64> = AHashSet::new();
-            let mut pages: Vec<Vec<Bar>> = Vec::new();
-            let mut total_bars = 0_usize;
-            let mut current_end = end_ts;
-            let mut page_count = 0;
-            loop {
-                page_count += 1;
-
-                let mut records = match http_client
-                    .get_candles(&venue_symbol, start_ts, current_end, period)
-                    .await
-                {
-                    Ok(records) => records,
-                    Err(e) => {
-                        log::error!("Failed to fetch Derive candles for {bar_type}: {e:?}");
-                        return Ok(());
-                    }
-                };
-
-                records.sort_by_key(|r| r.timestamp_bucket);
-
-                let Some(first) = records.first() else {
-                    break;
-                };
-
-                let earliest = first.timestamp_bucket;
-
-                let has_new = records
-                    .iter()
-                    .any(|r| !seen_timestamps.contains(&r.timestamp_bucket));
-
-                if !has_new {
-                    break;
-                }
-
-                let ts_init = clock.get_time_ns();
-                let mut page_bars = Vec::with_capacity(records.len());
-                for record in &records {
-                    let bucket = record.timestamp_bucket;
-                    if seen_timestamps.contains(&bucket) {
-                        continue;
-                    }
-
-                    let bar = match parse_candle_record(
-                        record,
-                        bar_type,
-                        price_precision,
-                        size_precision,
-                        ts_init,
-                    ) {
-                        Ok(bar) => bar,
-                        Err(e) => {
-                            log::warn!(
-                                "Failed to parse Derive candle for {bar_type} at {bucket}: {e}",
-                            );
-                            continue;
-                        }
-                    };
-
-                    seen_timestamps.insert(bucket);
-
-                    if bar.ts_event <= request_time {
-                        page_bars.push(bar);
-                    }
-                }
-
-                total_bars += page_bars.len();
-                pages.push(page_bars);
-
-                if limit.is_some_and(|cap| total_bars >= cap) || earliest <= start_ts {
-                    break;
-                }
-
-                current_end = earliest - 1;
-
-                if page_count >= DERIVE_CANDLES_MAX_PAGES {
-                    log::warn!(
-                        "Derive bars pagination hit safety cap of {DERIVE_CANDLES_MAX_PAGES} pages for {bar_type}",
-                    );
-                    break;
-                }
-            }
-
-            let mut bars: Vec<Bar> = Vec::with_capacity(total_bars);
-            for page in pages.into_iter().rev() {
-                bars.extend(page);
-            }
-
-            if let Some(cap) = limit
-                && bars.len() > cap
-            {
-                let drop_count = bars.len() - cap;
-                bars.drain(..drop_count);
-            }
+            let Some(bars) = fetch.collect_bars().await else {
+                return Ok(());
+            };
 
             let response = DataResponse::Bars(BarsResponse::new(
                 request_id,
@@ -2626,7 +2522,7 @@ impl ChannelSubscriptionState {
     }
 
     fn attach_channel(&mut self, owner: ChannelOwner, generation: u64, channel: String) -> bool {
-        let Some(owned) = self.owners.get(&owner) else {
+        let Some(owned) = self.owners.get_mut(&owner) else {
             return false;
         };
 
@@ -2638,7 +2534,7 @@ impl ChannelSubscriptionState {
             return active_channel == &channel;
         }
 
-        self.owners.get_mut(&owner).expect("owner present").channel = Some(channel.clone());
+        owned.channel = Some(channel.clone());
         self.channels.entry(channel).or_default().insert(owner);
         true
     }
@@ -2821,23 +2717,135 @@ fn retain_channel_for_reconnect(
     replay
 }
 
-impl DeriveDataClient {
-    async fn join_session_tasks(&self) -> anyhow::Result<()> {
-        self.session_tasks.begin_shutdown();
-        self.session_tasks
-            .finish_shutdown(Duration::from_secs(1), Duration::from_secs(2))
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to terminate Derive data session tasks: {e}"))?;
-        Ok(())
+struct CandleFetchRequest {
+    http_client: DeriveHttpClient,
+    clock: &'static AtomicTime,
+    venue_symbol: String,
+    bar_type: BarType,
+    price_precision: u8,
+    size_precision: u8,
+    period: u32,
+    start_ts: i64,
+    end_ts: i64,
+    limit: Option<usize>,
+    request_time: UnixNanos,
+}
+
+impl CandleFetchRequest {
+    async fn collect_bars(&self) -> Option<Vec<Bar>> {
+        // Venue caps each call at 5000 candles; walk backwards by shrinking
+        // `current_end` to one second before each page's earliest bucket.
+        let mut seen_timestamps: AHashSet<i64> = AHashSet::new();
+        let mut pages: Vec<Vec<Bar>> = Vec::new();
+        let mut total_bars = 0_usize;
+        let mut current_end = self.end_ts;
+        let mut page_count = 0;
+        loop {
+            page_count += 1;
+
+            let mut records = match self
+                .http_client
+                .get_candles(&self.venue_symbol, self.start_ts, current_end, self.period)
+                .await
+            {
+                Ok(records) => records,
+                Err(e) => {
+                    log::error!(
+                        "Failed to fetch Derive candles for {}: {e:?}",
+                        self.bar_type
+                    );
+                    return None;
+                }
+            };
+
+            records.sort_by_key(|r| r.timestamp_bucket);
+
+            let Some(first) = records.first() else {
+                break;
+            };
+
+            let earliest = first.timestamp_bucket;
+
+            if !records
+                .iter()
+                .any(|r| !seen_timestamps.contains(&r.timestamp_bucket))
+            {
+                break;
+            }
+
+            let page_bars = self.parse_page(&records, &mut seen_timestamps);
+            total_bars += page_bars.len();
+            pages.push(page_bars);
+
+            if self.limit.is_some_and(|cap| total_bars >= cap) || earliest <= self.start_ts {
+                break;
+            }
+
+            current_end = earliest - 1;
+
+            if page_count >= DERIVE_CANDLES_MAX_PAGES {
+                log::warn!(
+                    "Derive bars pagination hit safety cap of {DERIVE_CANDLES_MAX_PAGES} pages for {}",
+                    self.bar_type,
+                );
+                break;
+            }
+        }
+
+        let mut bars: Vec<Bar> = Vec::with_capacity(total_bars);
+        for page in pages.into_iter().rev() {
+            bars.extend(page);
+        }
+
+        if let Some(cap) = self.limit
+            && bars.len() > cap
+        {
+            let drop_count = bars.len() - cap;
+            bars.drain(..drop_count);
+        }
+
+        Some(bars)
     }
 
-    async fn join_pending_tasks(&self) -> anyhow::Result<()> {
-        self.pending_tasks.begin_shutdown();
-        self.pending_tasks
-            .finish_shutdown(Duration::from_secs(1), Duration::from_secs(2))
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to terminate Derive data tasks: {e}"))?;
-        Ok(())
+    fn parse_page(
+        &self,
+        records: &[DerivePublicCandle],
+        seen_timestamps: &mut AHashSet<i64>,
+    ) -> Vec<Bar> {
+        let ts_init = self.clock.get_time_ns();
+        let mut page_bars = Vec::with_capacity(records.len());
+
+        for record in records {
+            let bucket = record.timestamp_bucket;
+            if seen_timestamps.contains(&bucket) {
+                continue;
+            }
+
+            let bar = match parse_candle_record(
+                record,
+                self.bar_type,
+                self.price_precision,
+                self.size_precision,
+                ts_init,
+            ) {
+                Ok(bar) => bar,
+                Err(e) => {
+                    log::warn!(
+                        "Failed to parse Derive candle for {} at {bucket}: {e}",
+                        self.bar_type,
+                    );
+                    continue;
+                }
+            };
+
+            seen_timestamps.insert(bucket);
+
+            if bar.ts_event <= self.request_time {
+                page_bars.push(bar);
+            }
+        }
+
+        page_bars
     }
 }
 
@@ -4482,6 +4490,18 @@ mod tests {
 
         assert!(!lifecycle.is_active(owner));
         assert!(!client.active_trade_subs.contains(&instrument_id));
+    }
+
+    #[rstest]
+    fn test_attach_channel_rejects_stale_generation_and_mismatched_channel() {
+        let mut state = ChannelSubscriptionState::default();
+        let owner = ChannelOwner::Trades(InstrumentId::from("ETH-PERP.DERIVE"));
+        let generation = state.activate(owner, None).unwrap();
+
+        assert!(!state.attach_channel(owner, generation + 1, "trades.perp.ETH".to_string()));
+        assert!(state.attach_channel(owner, generation, "trades.perp.ETH".to_string()));
+        assert!(state.attach_channel(owner, generation, "trades.perp.ETH".to_string()));
+        assert!(!state.attach_channel(owner, generation, "trades.option.ETH".to_string()));
     }
 
     fn perp_ticker_payload(instrument_id: InstrumentId) -> WsSubscriptionPayload {

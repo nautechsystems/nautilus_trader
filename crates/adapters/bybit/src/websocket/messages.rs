@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -27,10 +27,10 @@ use crate::{
     common::{
         enums::{
             BybitBboSideType, BybitCancelType, BybitCreateType, BybitExecType, BybitMarketUnit,
-            BybitOrderSide, BybitOrderSmpType, BybitOrderStatus, BybitOrderType, BybitPositionIdx,
-            BybitPositionSide, BybitPositionStatus, BybitProductType, BybitSmpType,
-            BybitStopOrderType, BybitTimeInForce, BybitTpSlMode, BybitTriggerDirection,
-            BybitTriggerType, BybitWsOrderRequestOp,
+            BybitOrderFilter, BybitOrderSide, BybitOrderSmpType, BybitOrderStatus, BybitOrderType,
+            BybitPositionIdx, BybitPositionSide, BybitPositionStatus, BybitProductType,
+            BybitSmpType, BybitStopOrderType, BybitTimeInForce, BybitTpSlMode,
+            BybitTriggerDirection, BybitTriggerType, BybitWsOrderRequestOp,
         },
         parse::{
             deserialize_decimal_or_zero, deserialize_i32_or_string, deserialize_i64_or_string,
@@ -336,6 +336,8 @@ pub struct BybitWsPlaceOrderParams {
     pub bbo_side_type: Option<BybitBboSideType>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bbo_level: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub order_filter: Option<BybitOrderFilter>,
 }
 
 /// Parameters for amending an order via WebSocket.
@@ -492,6 +494,8 @@ pub struct BybitWsBatchPlaceItem {
     pub bbo_side_type: Option<BybitBboSideType>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bbo_level: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub order_filter: Option<BybitOrderFilter>,
 }
 
 /// Arguments for batch place order operation via WebSocket.
@@ -1266,6 +1270,7 @@ mod tests {
             position_idx: None,
             bbo_side_type: None,
             bbo_level: None,
+            order_filter: None,
         };
 
         let json = serde_json::to_string(&params).unwrap();
@@ -1308,6 +1313,7 @@ mod tests {
             position_idx: None,
             bbo_side_type: None,
             bbo_level: None,
+            order_filter: None,
         };
 
         let json = serde_json::to_string(&params).unwrap();
@@ -1359,6 +1365,7 @@ mod tests {
             position_idx: None,
             bbo_side_type: None,
             bbo_level: None,
+            order_filter: None,
         };
 
         let json: serde_json::Value = serde_json::to_value(&params).unwrap();
@@ -1401,6 +1408,7 @@ mod tests {
             position_idx: None,
             bbo_side_type: Some(BybitBboSideType::Queue),
             bbo_level: Some("2".to_string()),
+            order_filter: None,
         };
 
         let json = serde_json::to_string(&params).unwrap();
@@ -1449,6 +1457,7 @@ mod tests {
             position_idx: Some(idx),
             bbo_side_type: None,
             bbo_level: None,
+            order_filter: None,
         };
 
         let json = serde_json::to_string(&params).unwrap();
@@ -1494,6 +1503,7 @@ mod tests {
             position_idx: idx,
             bbo_side_type: None,
             bbo_level: None,
+            order_filter: None,
         };
 
         let json = serde_json::to_string(&params).unwrap();

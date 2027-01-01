@@ -152,6 +152,9 @@ ADAPTER_PATHS=(
   "crates/adapters/finfeed/src/http/query.rs"
   "crates/adapters/finfeed/src/instruments.rs"
   "crates/adapters/finfeed/src/loaders.rs"
+  "crates/adapters/finfeed/src/websocket/client.rs"
+  "crates/adapters/finfeed/src/websocket/messages.rs"
+  "crates/adapters/finfeed/src/websocket/parse.rs"
 
   "crates/adapters/gridnews/src/config.rs"
   "crates/adapters/gridnews/src/data.rs"

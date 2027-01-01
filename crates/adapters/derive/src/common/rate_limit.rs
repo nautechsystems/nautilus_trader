@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -51,7 +51,7 @@ pub const DERIVE_CANCEL_ALL_RATE_KEY: &str = "derive:cancel-all";
 pub const DERIVE_CANCEL_BY_LABEL_RATE_KEY: &str = "derive:cancel-by-label";
 /// Reference wallet matching requests per second.
 pub const DERIVE_DEFAULT_MATCHING_TPS: u32 = 1;
-/// Reference per-instrument refill rate for perpetuals and spot.
+/// Reference per-instrument refill rate for perpetuals, spot, and options.
 pub const DERIVE_DEFAULT_PER_INSTRUMENT_MATCHING_TPS: u32 = 1;
 /// Reference public request allowance per IP, in requests per second.
 pub const DERIVE_NON_MATCHING_TPS: u32 = 5;
@@ -67,7 +67,6 @@ pub const DERIVE_RATE_WINDOW_SECS: u64 = 5;
 /// Instrument capacity multiplier and requests per fixed window per TPS.
 pub const DERIVE_RATE_BURST_MULTIPLIER: u32 = 5;
 
-const DERIVE_DEFAULT_OPTION_MATCHING_TPS: u32 = 1;
 const TOKEN_UNITS: u64 = 1_000_000_000;
 const RATE_WINDOW_NANOS: u64 = DERIVE_RATE_WINDOW_SECS * TOKEN_UNITS;
 
@@ -213,7 +212,7 @@ impl<C: Clock> RateReservation<C> {
             ledger.consume_requests(RateClass::Matching, window);
         }
 
-        let tps = ledger.limits.instrument_tps(&self.instrument);
+        let tps = ledger.limits.instrument;
         let bucket = ledger
             .instruments
             .get_mut(&self.instrument)
@@ -233,7 +232,7 @@ impl<C: Clock> Drop for RateReservation<C> {
 
         let mut ledger = self.state.ledger.lock();
         let now = self.state.elapsed_nanos();
-        let tps = ledger.limits.instrument_tps(&self.instrument);
+        let tps = ledger.limits.instrument;
         let bucket = ledger
             .instruments
             .get_mut(&self.instrument)
@@ -245,11 +244,9 @@ impl<C: Clock> Drop for RateReservation<C> {
             .saturating_add(TOKEN_UNITS)
             .min(bucket.capacity(tps));
 
-        for key in request_buckets(RateClass::Matching) {
-            let cell = &mut ledger.requests[*key as usize];
-            if cell.window == self.window {
-                cell.consumed -= 1;
-            }
+        let cell = &mut ledger.requests[RateClass::Matching as usize];
+        if cell.window == self.window {
+            cell.consumed -= 1;
         }
     }
 }
@@ -266,7 +263,6 @@ pub(crate) enum RateClass {
 pub(crate) struct RateLimits {
     matching: u32,
     instrument: u32,
-    option: u32,
 }
 
 impl RateLimits {
@@ -274,23 +270,15 @@ impl RateLimits {
         Self {
             matching: resolve_tps(matching, DERIVE_DEFAULT_MATCHING_TPS),
             instrument: resolve_tps(instrument, DERIVE_DEFAULT_PER_INSTRUMENT_MATCHING_TPS),
-            option: resolve_tps(instrument, DERIVE_DEFAULT_OPTION_MATCHING_TPS),
         }
     }
 
-    fn instrument_tps(&self, instrument: &Ustr) -> u32 {
-        match instrument.as_str().split('-').nth(3) {
-            Some("C" | "P") => self.option,
-            _ => self.instrument,
-        }
-    }
-
-    fn request_limit(&self, bucket: RequestBucket) -> u32 {
-        let tps = match bucket {
-            RequestBucket::NonMatching => DERIVE_WEBSOCKET_NON_MATCHING_TPS,
-            RequestBucket::Matching => self.matching,
-            RequestBucket::CancelAll => DERIVE_CANCEL_ALL_TPS,
-            RequestBucket::CancelByLabel => DERIVE_CANCEL_BY_LABEL_TPS,
+    fn request_limit(&self, class: RateClass) -> u32 {
+        let tps = match class {
+            RateClass::NonMatching => DERIVE_WEBSOCKET_NON_MATCHING_TPS,
+            RateClass::Matching => self.matching,
+            RateClass::CancelAll => DERIVE_CANCEL_ALL_TPS,
+            RateClass::CancelByLabel => DERIVE_CANCEL_BY_LABEL_TPS,
         };
 
         window_limit(tps)
@@ -342,19 +330,19 @@ impl<C: Clock> RateState<C> {
             match ledger.instrument_configured {
                 None => {
                     let now = self.elapsed_nanos();
-                    let old = ledger.limits;
-                    for (name, bucket) in &mut ledger.instruments {
-                        let old_tps = old.instrument_tps(name);
+                    let old_tps = ledger.limits.instrument;
+                    let extra = window_limit(tps).saturating_sub(window_limit(old_tps));
+                    let extra_tokens = u64::from(extra) * TOKEN_UNITS;
+
+                    for bucket in ledger.instruments.values_mut() {
                         bucket.refill(now, old_tps);
-                        let extra = window_limit(tps).saturating_sub(window_limit(old_tps));
                         bucket.tokens = bucket
                             .tokens
-                            .saturating_add(u64::from(extra) * TOKEN_UNITS)
+                            .saturating_add(extra_tokens)
                             .min(bucket.capacity(tps));
                     }
 
                     ledger.limits.instrument = tps;
-                    ledger.limits.option = tps;
                     ledger.instrument_configured = Some(tps);
                 }
                 Some(existing) if existing != tps => {
@@ -375,10 +363,11 @@ impl<C: Clock> RateState<C> {
         let now = self.elapsed_nanos();
         let window = now / RATE_WINDOW_NANOS;
         ledger.check_requests(class, window, now)?;
+
         if class == RateClass::Matching
             && let Some(instrument) = instrument
         {
-            let tps = ledger.limits.instrument_tps(instrument);
+            let tps = ledger.limits.instrument;
 
             let bucket =
                 ledger
@@ -428,30 +417,26 @@ struct RateLedger {
 
 impl RateLedger {
     fn check_requests(&self, class: RateClass, window: u64, now: u64) -> Result<(), Duration> {
-        for key in request_buckets(class) {
-            let cell = self.requests[*key as usize];
-            if cell.window == window && cell.consumed >= self.limits.request_limit(*key) {
-                return Err(Duration::from_nanos(
-                    RATE_WINDOW_NANOS - now % RATE_WINDOW_NANOS,
-                ));
-            }
+        let cell = self.requests[class as usize];
+        if cell.window == window && cell.consumed >= self.limits.request_limit(class) {
+            return Err(Duration::from_nanos(
+                RATE_WINDOW_NANOS - now % RATE_WINDOW_NANOS,
+            ));
         }
 
         Ok(())
     }
 
     fn consume_requests(&mut self, class: RateClass, window: u64) {
-        for key in request_buckets(class) {
-            let cell = &mut self.requests[*key as usize];
-            if cell.window != window {
-                *cell = RequestCell {
-                    window,
-                    consumed: 0,
-                };
-            }
-
-            cell.consumed += 1;
+        let cell = &mut self.requests[class as usize];
+        if cell.window != window {
+            *cell = RequestCell {
+                window,
+                consumed: 0,
+            };
         }
+
+        cell.consumed += 1;
     }
 }
 
@@ -494,23 +479,6 @@ pub(crate) fn rate_class_for_method(method: &str, has_instrument: bool) -> RateC
         "private/cancel_by_label" if has_instrument => RateClass::Matching,
         "private/cancel_by_label" => RateClass::CancelByLabel,
         _ => RateClass::NonMatching,
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-enum RequestBucket {
-    NonMatching,
-    Matching,
-    CancelAll,
-    CancelByLabel,
-}
-
-fn request_buckets(class: RateClass) -> &'static [RequestBucket] {
-    match class {
-        RateClass::NonMatching => &[RequestBucket::NonMatching],
-        RateClass::Matching => &[RequestBucket::Matching],
-        RateClass::CancelAll => &[RequestBucket::CancelAll],
-        RateClass::CancelByLabel => &[RequestBucket::CancelByLabel],
     }
 }
 
@@ -564,22 +532,18 @@ mod tests {
         let limits = RateLimits::new(None, None);
         assert_eq!(limits.matching, 1);
         assert_eq!(limits.instrument, 1);
-        assert_eq!(limits.option, 1);
-        assert_eq!(limits.request_limit(RequestBucket::NonMatching), 25);
-        assert_eq!(limits.request_limit(RequestBucket::CancelAll), 5);
-        assert_eq!(limits.request_limit(RequestBucket::CancelByLabel), 50);
+        assert_eq!(limits.request_limit(RateClass::NonMatching), 25);
+        assert_eq!(limits.request_limit(RateClass::CancelAll), 5);
+        assert_eq!(limits.request_limit(RateClass::CancelByLabel), 50);
         let wallet = RateLimits::new(Some(500), None);
         assert_eq!(wallet.matching, 500);
         assert_eq!(wallet.instrument, 1);
-        assert_eq!(wallet.option, 1);
         let instrument = RateLimits::new(None, Some(10));
         assert_eq!(instrument.matching, 1);
         assert_eq!(instrument.instrument, 10);
-        assert_eq!(instrument.option, 10);
         let zero = RateLimits::new(Some(0), Some(0));
         assert_eq!(zero.matching, limits.matching);
         assert_eq!(zero.instrument, limits.instrument);
-        assert_eq!(zero.option, limits.option);
     }
 
     #[rstest]
@@ -696,7 +660,7 @@ mod tests {
         }
 
         assert_eq!(
-            limiter.state.ledger.lock().requests[RequestBucket::Matching as usize].consumed,
+            limiter.state.ledger.lock().requests[RateClass::Matching as usize].consumed,
             10
         );
     }
@@ -729,19 +693,14 @@ mod tests {
             RateLimits {
                 matching: 100,
                 instrument: 1,
-                option: 2,
             },
             FakeRelativeClock::default(),
         );
 
-        for (name, burst) in [
-            ("ETH-PERP", 5),
-            ("ETH-USDC", 5),
-            ("ETH-20261030-3000-C", 10),
-        ] {
+        for name in ["ETH-PERP", "ETH-USDC", "ETH-20261030-3000-C"] {
             let name = Ustr::from(name);
 
-            for _ in 0..burst {
+            for _ in 0..5 {
                 assert_eq!(
                     limiter.try_class_ready(RateClass::Matching, Some(&name)),
                     Ok(0)
@@ -750,7 +709,7 @@ mod tests {
 
             assert_eq!(
                 limiter.try_class_ready(RateClass::Matching, Some(&name)),
-                Err(Duration::from_millis(5_000 / burst))
+                Err(Duration::from_secs(1))
             );
         }
     }
@@ -777,22 +736,13 @@ mod tests {
             Ok(0)
         );
         let ledger = limiter.state.ledger.lock();
+        assert_eq!(ledger.requests[RateClass::Matching as usize].consumed, 1);
         assert_eq!(
-            ledger.requests[RequestBucket::Matching as usize].consumed,
+            ledger.requests[RateClass::CancelByLabel as usize].consumed,
             1
         );
-        assert_eq!(
-            ledger.requests[RequestBucket::CancelByLabel as usize].consumed,
-            1
-        );
-        assert_eq!(
-            ledger.requests[RequestBucket::CancelAll as usize].consumed,
-            1
-        );
-        assert_eq!(
-            ledger.requests[RequestBucket::NonMatching as usize].consumed,
-            1
-        );
+        assert_eq!(ledger.requests[RateClass::CancelAll as usize].consumed, 1);
+        assert_eq!(ledger.requests[RateClass::NonMatching as usize].consumed, 1);
         assert_eq!(ledger.instruments[&name].tokens, 4 * TOKEN_UNITS);
     }
 
@@ -813,7 +763,7 @@ mod tests {
             Err(Duration::from_secs(5))
         );
         assert_eq!(
-            limiter.state.ledger.lock().requests[RequestBucket::Matching as usize].consumed,
+            limiter.state.ledger.lock().requests[RateClass::Matching as usize].consumed,
             0
         );
 
@@ -853,10 +803,7 @@ mod tests {
             Err(Duration::from_secs(1))
         );
         let ledger = limiter.state.ledger.lock();
-        assert_eq!(
-            ledger.requests[RequestBucket::Matching as usize].consumed,
-            5
-        );
+        assert_eq!(ledger.requests[RateClass::Matching as usize].consumed, 5);
         assert_eq!(ledger.instruments[&name].pending, 0);
         assert_eq!(ledger.instruments[&name].tokens, 0);
     }
@@ -868,10 +815,7 @@ mod tests {
         let reservation = limiter.reserve_matching_ready(&name).await;
         drop(reservation);
         let ledger = limiter.state.ledger.lock();
-        assert_eq!(
-            ledger.requests[RequestBucket::Matching as usize].consumed,
-            0
-        );
+        assert_eq!(ledger.requests[RateClass::Matching as usize].consumed, 0);
         assert_eq!(ledger.instruments[&name].pending, 0);
         assert_eq!(ledger.instruments[&name].tokens, 5 * TOKEN_UNITS);
     }
@@ -890,10 +834,7 @@ mod tests {
         assert_eq!(reservation.commit(), Err(Duration::from_secs(5)));
         assert_eq!(limiter.state.elapsed_nanos(), RATE_WINDOW_NANOS);
         let ledger = limiter.state.ledger.lock();
-        assert_eq!(
-            ledger.requests[RequestBucket::Matching as usize].consumed,
-            5
-        );
+        assert_eq!(ledger.requests[RateClass::Matching as usize].consumed, 5);
         assert_eq!(ledger.instruments[&name].pending, 0);
         assert_eq!(ledger.instruments[&name].tokens, 5 * TOKEN_UNITS);
     }
@@ -905,10 +846,7 @@ mod tests {
         let reservation = limiter.reserve_matching_ready(&name).await;
         assert_eq!(reservation.commit(), Ok(()));
         let ledger = limiter.state.ledger.lock();
-        assert_eq!(
-            ledger.requests[RequestBucket::Matching as usize].consumed,
-            1
-        );
+        assert_eq!(ledger.requests[RateClass::Matching as usize].consumed, 1);
         assert_eq!(ledger.instruments[&name].pending, 0);
         assert_eq!(ledger.instruments[&name].tokens, 4 * TOKEN_UNITS);
     }
@@ -927,12 +865,28 @@ mod tests {
         let ledger = limiter.state.ledger.lock();
         assert_eq!(ledger.limits.matching, 2);
         assert_eq!(ledger.limits.instrument, 10);
-        assert_eq!(ledger.limits.option, 10);
-        assert_eq!(
-            ledger.requests[RequestBucket::Matching as usize].consumed,
-            1
-        );
+        assert_eq!(ledger.requests[RateClass::Matching as usize].consumed, 1);
         assert_eq!(ledger.instruments[&name].tokens, 49 * TOKEN_UNITS);
+    }
+
+    #[rstest]
+    fn configure_refills_existing_bucket_at_prior_tps() {
+        let name = Ustr::from("ETH-PERP");
+        let limiter = limiter(None, None);
+
+        for _ in 0..4 {
+            assert_eq!(
+                limiter.try_class_ready(RateClass::Matching, Some(&name)),
+                Ok(0)
+            );
+        }
+
+        // Start: 5 - 4 = 1 token (5 * 1 TPS burst). Wait 500ms at old_tps=1 -> +0.5 = 1.5 tokens.
+        // Raising instrument TPS 1 -> 10 adds +45 extra tokens => 46.5 tokens (not 50 at new rate).
+        limiter.state.clock.advance(Duration::from_millis(500));
+        limiter.state.configure(None, Some(10));
+        let ledger = limiter.state.ledger.lock();
+        assert_eq!(ledger.instruments[&name].tokens, 46_500_000_000);
     }
 
     #[rstest]
@@ -1016,10 +970,7 @@ mod tests {
             3
         );
         let ledger = limiter.state.ledger.lock();
-        assert_eq!(
-            ledger.requests[RequestBucket::Matching as usize].consumed,
-            5
-        );
+        assert_eq!(ledger.requests[RateClass::Matching as usize].consumed, 5);
         assert_eq!(ledger.instruments[&Ustr::from("ETH-PERP")].tokens, 0);
     }
 
@@ -1088,10 +1039,7 @@ mod tests {
         }
 
         let ledger = limiter.state.ledger.lock();
-        assert_eq!(
-            ledger.requests[RequestBucket::Matching as usize].consumed,
-            5
-        );
+        assert_eq!(ledger.requests[RateClass::Matching as usize].consumed, 5);
         assert!(ledger.instruments.is_empty());
     }
 }

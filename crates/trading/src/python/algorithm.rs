@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -26,7 +26,7 @@ use jiff::Timestamp;
 use nautilus_common::{
     actor::{
         Actor, CallbackPayload, DataActor, DataActorNative,
-        data_actor::{DataActorCore, publish_custom_data},
+        data_actor::{DataActorCore, publish_custom_data, register_data_actor_without_initialize},
         registry::{ActorEntry, FacadeMut, FacadeRef, with_actor_registry},
     },
     cache::Cache,
@@ -35,17 +35,18 @@ use nautilus_common::{
     enums::ComponentState,
     messages::{
         execution::TradingCommand,
-        system::{QueueStateChanged, SocketStateChanged},
+        system::{ComponentStateChanged, QueueStateChanged, SocketStateChanged},
     },
     python::{
         cache::PyCache,
         clock::PyClock,
-        delivery::{HookOwner, call_data_hook, queue},
+        delivery::{HookOwner, call_data_hook, component_state_hook, queue},
         entry::{
             call_on_order, call_order_list_hooks, direct_call_error, failure, lifecycle_hook,
             lifecycle_hook_name,
         },
         logging::{PyLogger, format_exception},
+        system::extract_component_id,
         wrappers::{get_python_message_bus, retain_python_wrapper},
     },
     reject_direct_hooks,
@@ -268,7 +269,9 @@ impl PyExecutionAlgorithm {
             config.exec_algorithm_id = Some(ExecAlgorithmId::new(stringify!(ExecutionAlgorithm)));
         }
 
-        let core = ExecutionAlgorithmCore::new(config);
+        let mut core = ExecutionAlgorithmCore::new(config);
+        core.actor
+            .set_component_type(Ustr::from("ExecutionAlgorithm"));
         let logger = PyLogger::new(core.actor.actor_id.as_str());
 
         let inner = PyExecutionAlgorithmInner {
@@ -292,8 +295,11 @@ impl PyExecutionAlgorithm {
     ///
     /// Returns an error if `py_obj` cannot be weakly referenced.
     pub fn set_python_instance(&mut self, py_obj: &Bound<'_, PyAny>) -> PyResult<()> {
+        let type_name = py_obj.get_type().name()?.to_string();
         let py_self = PyWeakrefReference::new(py_obj)?.unbind();
-        self.inner_mut()?.py_self = Some(Rc::new(py_self));
+        let mut inner = self.inner_mut()?;
+        inner.core.actor.set_component_type(Ustr::from(&type_name));
+        inner.py_self = Some(Rc::new(py_self));
         Ok(())
     }
 
@@ -373,11 +379,29 @@ impl PyExecutionAlgorithm {
         Ok(self.inner()?.core.exec_algorithm_id)
     }
 
-    /// Registers the execution algorithm with a trader and initializes it.
+    /// Registers this execution algorithm with a trader without transitioning it to `Ready`.
     ///
     /// Registration binds the component clock, cache, and portfolio and installs the default
     /// time-event handler. Call [`Self::register_in_global_registries`] next so that registry
     /// lookups can reach the algorithm.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the algorithm is already registered or cannot transition to `Ready`.
+    pub fn register_without_initialize(
+        &mut self,
+        trader_id: TraderId,
+        clock: Rc<RefCell<dyn Clock>>,
+        cache: Rc<RefCell<Cache>>,
+        portfolio: Rc<RefCell<Portfolio>>,
+    ) -> anyhow::Result<()> {
+        let mut inner = self.inner_mut()?;
+        register_data_actor_without_initialize(&mut *inner, trader_id, clock, cache)?;
+        inner.core.set_portfolio(portfolio);
+        Ok(())
+    }
+
+    /// Registers this execution algorithm with a trader and initializes it to `Ready`.
     ///
     /// # Errors
     ///
@@ -391,10 +415,9 @@ impl PyExecutionAlgorithm {
         cache: Rc<RefCell<Cache>>,
         portfolio: Rc<RefCell<Portfolio>>,
     ) -> anyhow::Result<()> {
+        self.register_without_initialize(trader_id, clock, cache, portfolio)?;
         let mut inner = self.inner_mut()?;
-        Component::register(&mut *inner, trader_id, clock, cache)?;
-        inner.core.set_portfolio(portfolio);
-        Ok(())
+        Component::initialize(&mut *inner)
     }
 
     /// Registers this execution algorithm in the global component, actor, and wrapper registries.
@@ -660,6 +683,13 @@ impl DataActor for PyExecutionAlgorithmInner {
         Some(lifecycle_hook(result, call))
     }
 
+    fn detached_component_state_hook(
+        &mut self,
+        event: &ComponentStateChanged,
+    ) -> Option<DetachedHook> {
+        Some(component_state_hook(self, event))
+    }
+
     reject_direct_hooks!(
         on_start, on_stop, on_resume, on_degrade, on_fault, on_reset, on_dispose
     );
@@ -671,6 +701,10 @@ impl DataActor for PyExecutionAlgorithmInner {
 
     fn on_signal(&mut self, signal: &Signal) -> anyhow::Result<()> {
         call_data_hook(self.python_instance(), signal)
+    }
+
+    fn on_component_state(&mut self, event: &ComponentStateChanged) -> anyhow::Result<()> {
+        call_data_hook(self.python_instance(), event)
     }
 
     fn on_queue_state(&mut self, event: &QueueStateChanged) -> anyhow::Result<()> {
@@ -975,6 +1009,22 @@ impl PyExecutionAlgorithm {
         Ok(())
     }
 
+    #[pyo3(name = "subscribe_component_state")]
+    #[pyo3(signature = (component_id=None, priority=None))]
+    fn py_subscribe_component_state(
+        &mut self,
+        #[gen_stub(override_type(
+            type_repr = "model.ComponentId | model.ActorId | model.StrategyId | model.ExecAlgorithmId | None"
+        ))]
+        component_id: Option<&Bound<'_, PyAny>>,
+        priority: Option<u32>,
+    ) -> PyResult<()> {
+        self.ensure_registered()?;
+        let component_id = component_id.map(extract_component_id).transpose()?;
+        DataActor::subscribe_component_state(&mut *self.inner_mut()?, component_id, priority);
+        Ok(())
+    }
+
     #[pyo3(name = "subscribe_queue_state")]
     #[pyo3(signature = (channel=None, priority=None))]
     fn py_subscribe_queue_state(
@@ -1005,6 +1055,21 @@ impl PyExecutionAlgorithm {
     fn py_unsubscribe_signal(&mut self, name: &str) -> PyResult<()> {
         self.ensure_registered()?;
         DataActor::unsubscribe_signal(&mut *self.inner_mut()?, name);
+        Ok(())
+    }
+
+    #[pyo3(name = "unsubscribe_component_state")]
+    #[pyo3(signature = (component_id=None))]
+    fn py_unsubscribe_component_state(
+        &mut self,
+        #[gen_stub(override_type(
+            type_repr = "model.ComponentId | model.ActorId | model.StrategyId | model.ExecAlgorithmId | None"
+        ))]
+        component_id: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<()> {
+        self.ensure_registered()?;
+        let component_id = component_id.map(extract_component_id).transpose()?;
+        DataActor::unsubscribe_component_state(&mut *self.inner_mut()?, component_id);
         Ok(())
     }
 
@@ -1056,6 +1121,10 @@ impl PyExecutionAlgorithm {
     #[allow(unused_variables)]
     #[pyo3(name = "on_signal")]
     fn py_on_signal(_slf: &Bound<'_, Self>, signal: &Signal) {}
+
+    #[allow(unused_variables, clippy::needless_pass_by_value)]
+    #[pyo3(name = "on_component_state")]
+    fn py_on_component_state(_slf: &Bound<'_, Self>, event: ComponentStateChanged) {}
 
     #[allow(unused_variables, clippy::needless_pass_by_value)]
     #[pyo3(name = "on_queue_state")]
@@ -1703,6 +1772,7 @@ const FACADE_RESOURCE: &str = "Python execution algorithm";
 mod tests {
     use std::{cell::RefCell, rc::Rc};
 
+    use indexmap::IndexMap;
     use nautilus_common::{
         actor::{
             QueuedCallbackScope, callback_failure, clear_callbacks,
@@ -1720,7 +1790,8 @@ mod tests {
         messages::{
             execution::TradingCommand,
             system::{
-                QueueCondition, QueueState, QueueStateChanged, SocketState, SocketStateChanged,
+                ComponentStateChanged, QueueCondition, QueueState, QueueStateChanged, SocketState,
+                SocketStateChanged,
             },
         },
         msgbus::{
@@ -1736,8 +1807,8 @@ mod tests {
         enums::{OrderSide, OrderStatus, OrderType, TriggerType},
         events::order::spec::{OrderFillVoidedSpec, OrderFilledSpec},
         identifiers::{
-            AccountId, ClientId, ClientOrderId, InstrumentId, OrderListId, PositionId, StrategyId,
-            TraderId, Venue, VenueOrderId,
+            AccountId, ClientId, ClientOrderId, ComponentId, InstrumentId, OrderListId, PositionId,
+            StrategyId, TraderId, Venue, VenueOrderId,
         },
         instruments::{InstrumentAny, stubs::audusd_sim},
         orders::{OrderList, OrderTestBuilder, stubs::TestOrderEventStubs},
@@ -1806,6 +1877,19 @@ mod tests {
         });
     }
 
+    fn sample_component_state_changed() -> ComponentStateChanged {
+        ComponentStateChanged::new(
+            TraderId::from("TRADER-001"),
+            Ustr::from("Strategy-001"),
+            Ustr::from("Strategy"),
+            ComponentState::Running,
+            IndexMap::new(),
+            UUID4::from("00000000-0000-4000-8000-000000000001"),
+            UnixNanos::from(1_700_000_000_000_000_001),
+            UnixNanos::from(1_700_000_000_000_000_002),
+        )
+    }
+
     fn sample_queue_state_changed() -> QueueStateChanged {
         QueueStateChanged::new(
             TraderId::from("TRADER-001"),
@@ -1831,6 +1915,48 @@ mod tests {
             UnixNanos::from(1_700_000_000_000_000_001),
             UnixNanos::from(1_700_000_000_000_000_002),
         )
+    }
+
+    #[rstest]
+    fn test_python_component_state_dispatches_exact_event() {
+        Python::initialize();
+
+        let tracker = Python::attach(|py| {
+            py.run(
+                c_str!(
+                    r#"
+class ComponentStateTracker:
+    def __init__(self):
+        self.event = None
+
+    def on_component_state(self, event):
+        self.event = event
+"#
+                ),
+                None,
+                None,
+            )
+            .unwrap();
+            py.eval(c_str!("ComponentStateTracker()"), None, None)
+                .unwrap()
+                .unbind()
+        });
+
+        let mut algorithm = PyExecutionAlgorithm::new(None);
+        Python::attach(|py| algorithm.set_python_instance(tracker.bind(py))).unwrap();
+        let event = sample_component_state_changed();
+
+        DataActor::on_component_state(&mut *algorithm.inner_mut().unwrap(), &event).unwrap();
+
+        let received = Python::attach(|py| {
+            tracker
+                .getattr(py, "event")
+                .unwrap()
+                .extract::<ComponentStateChanged>(py)
+                .unwrap()
+        });
+
+        assert_eq!(received, event);
     }
 
     #[rstest]
@@ -1939,6 +2065,61 @@ class SocketStateTracker:
 
         let subscriptions = get_message_bus().borrow_mut().matching_subscriptions(topic);
         assert!(subscriptions.is_empty());
+    }
+
+    #[rstest]
+    #[case(None)]
+    #[case(Some("Strategy-001"))]
+    fn test_python_subscribe_and_unsubscribe_component_state_update_msgbus(
+        #[case] component_id: Option<&str>,
+    ) {
+        Python::initialize();
+        *get_message_bus().borrow_mut() = MessageBus::default();
+
+        let mut algorithm = PyExecutionAlgorithm::new(None);
+        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        Component::register(
+            &mut *algorithm.inner_mut().unwrap(),
+            TraderId::from("TRADER-001"),
+            clock,
+            cache,
+        )
+        .unwrap();
+
+        Python::attach(|py| {
+            let filter =
+                component_id.map(|id| Py::new(py, StrategyId::from(id)).unwrap().into_any());
+            let filter_bound = filter.as_ref().map(|obj| obj.bind(py));
+
+            algorithm
+                .py_subscribe_component_state(filter_bound, Some(50))
+                .unwrap();
+
+            let topic = MessagingSwitchboard::component_state_changed_topic(ComponentId::from(
+                "Strategy-001",
+            ));
+            let subscriptions = get_message_bus().borrow_mut().matching_subscriptions(topic);
+            assert_eq!(subscriptions.len(), 1);
+            assert_eq!(subscriptions[0].priority, 50);
+            let unrelated = MessagingSwitchboard::component_state_changed_topic(ComponentId::from(
+                "Strategy-002",
+            ));
+            assert_eq!(
+                get_message_bus()
+                    .borrow_mut()
+                    .matching_subscriptions(unrelated)
+                    .len(),
+                usize::from(component_id.is_none())
+            );
+
+            algorithm
+                .py_unsubscribe_component_state(filter_bound)
+                .unwrap();
+
+            let subscriptions = get_message_bus().borrow_mut().matching_subscriptions(topic);
+            assert!(subscriptions.is_empty());
+        });
     }
 
     #[rstest]
@@ -2526,6 +2707,7 @@ class CallbackAlgorithm:
     #[case("on_fault")]
     #[case("on_time_event")]
     #[case("on_signal")]
+    #[case("on_component_state")]
     #[case("on_queue_state")]
     #[case("on_socket_state")]
     #[case("on_order")]
@@ -2587,6 +2769,9 @@ class CallbackAlgorithm:
                     .into_py_any(py)
                     .unwrap(),
                 ),
+                "on_component_state" => {
+                    Some(sample_component_state_changed().into_py_any(py).unwrap())
+                }
                 "on_queue_state" => Some(sample_queue_state_changed().into_py_any(py).unwrap()),
                 "on_socket_state" => Some(sample_socket_state_changed().into_py_any(py).unwrap()),
                 "on_order" | "on_order_list" | "on_order_event" | "on_position_event" => {

@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -17,7 +17,7 @@ use std::fmt::{Debug, Display};
 
 use nautilus_core::{UUID4, UnixNanos};
 use rust_decimal::Decimal;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 
 use crate::{
     enums::{AvgPxReconciliation, PositionSide},
@@ -61,7 +61,10 @@ pub struct PositionStatusReport {
     /// The reported average open price for the position.
     pub avg_px_open: Option<Decimal>,
     /// How position reconciliation may use `avg_px_open`.
-    #[serde(default, deserialize_with = "deserialize_avg_px_open_reconciliation")]
+    #[serde(
+        default,
+        deserialize_with = "crate::reports::deserialize_null_as_default"
+    )]
     pub avg_px_open_reconciliation: AvgPxReconciliation,
     /// The decimal places the venue kept for `avg_px_open`, when it rounds or truncates the average.
     pub avg_px_open_precision: Option<u8>,
@@ -168,16 +171,6 @@ impl Display for PositionStatusReport {
             self.ts_init
         )
     }
-}
-
-// Arrow decoding yields null for rows from files written before the field existed
-fn deserialize_avg_px_open_reconciliation<'de, D>(
-    deserializer: D,
-) -> Result<AvgPxReconciliation, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    Option::<AvgPxReconciliation>::deserialize(deserializer).map(Option::unwrap_or_default)
 }
 
 #[cfg(test)]

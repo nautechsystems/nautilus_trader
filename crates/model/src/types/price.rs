@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -423,7 +423,7 @@ impl Price {
     #[must_use]
     #[inline]
     pub fn is_negative(&self) -> bool {
-        self.raw != PRICE_UNDEF && self.raw < 0
+        self.raw < 0
     }
 
     #[cfg(feature = "high-precision")]

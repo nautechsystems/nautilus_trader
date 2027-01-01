@@ -1304,15 +1304,49 @@ ExecTesterConfig::builder()
 | Field              | Value                                                                                                           |
 | ------------------ | --------------------------------------------------------------------------------------------------------------- |
 | **Prerequisite**   | Open limit order, adapter does NOT support modify.                                                              |
-| **Action**         | Attempt to modify the order (programmatically, not via ExecTester auto-maintain).                               |
-| **Event sequence** | `OrderModifyDenied`.                                                                                            |
+| **Action**         | ExecTester attempts one price modify of the open limit order.                                                   |
+| **Event sequence** | `OrderPendingUpdate` -> `OrderModifyDenied`.                                                                    |
 | **Pass criteria**  | Modify attempt results in `OrderModifyDenied` with the command ID and reason. Original order remains unchanged. |
 | **Skip when**      | Adapter supports order modification.                                                                            |
 
 **Considerations**:
 
+- `test_modify_rejected=True` attempts one modify per run, on a quote or book update after the order is accepted.
+  It does not wait for price drift.
+- If no `OrderPendingUpdate` follows, the case is inconclusive. For example, no usable update arrived after
+  acceptance, or the attempted price matched the order's current price.
 - This tests the adapter's local denial path, not the ExecTester's cancel-replace logic.
 - The denial reason should indicate that modification is not supported.
+- `OrderModifyRejected` does not pass this case.
+
+**Python config**:
+
+```python
+ExecTesterConfig(
+    instrument_id=instrument_id,
+    order_qty=Quantity.from_str("0.01"),
+    enable_limit_buys=True,
+    enable_limit_sells=False,
+    test_modify_rejected=True,
+)
+```
+
+**Rust config**:
+
+```rust
+ExecTesterConfig::builder()
+    .base(StrategyConfig {
+        strategy_id: Some(strategy_id),
+        ..Default::default()
+    })
+    .instrument_id(instrument_id)
+    .client_id(client_id)
+    .order_qty(Quantity::from("0.01"))
+    .enable_limit_buys(true)
+    .enable_limit_sells(false)
+    .test_modify_rejected(true)
+    .build()?
+```
 
 ---
 
@@ -1531,10 +1565,19 @@ exits with a conditional take-profit, set `bracket_contingency_type` to `OCO` an
 `bracket_tp_order_type` to `MARKET_IF_TOUCHED` or `LIMIT_IF_TOUCHED`, as supported by the adapter.
 For Lighter, use `OCO` and `MARKET_IF_TOUCHED`; see [contingent orders](../integrations/lighter.md#contingent-orders).
 
+The tester marks both exits `reduce_only` by default. For venues that reject this flag, set
+`bracket_exit_reduce_only` to `False` only if the adapter keeps both exits linked to the entry.
+
+:::warning[Exits can open a position]
+Without `reduce_only`, an exit can open a reverse position if it fills after you close the position
+separately. On Hyperliquid, disabling the flag also makes the adapter submit all three orders
+independently. An exit can then fill before the entry.
+:::
+
 Match the pre-fill checks to the adapter's bracket behavior. If the venue accepts the take-profit
 and stop-loss at submission, verify both are accepted. If the adapter stages the exits locally,
 verify both are linked to the entry, remain `INITIALIZED`, and have no venue order IDs before the
-entry's first fill. For Hyperliquid, which holds exits locally, see
+entry's first fill. For details on how Hyperliquid stages reduce-only exits, see
 [Bracket orders](../integrations/hyperliquid.md#bracket-orders).
 
 | TC     | Name                         | Description                                  | Skip when           |
@@ -2475,6 +2518,7 @@ The Rust builder uses equivalent defaults.
 | `bracket_entry_order_type`                      | `OrderType`           | `LIMIT`                | 6              |
 | `bracket_contingency_type`                      | `ContingencyType`     | `OUO`                  | 6              |
 | `bracket_tp_order_type`                         | `OrderType`           | `LIMIT`                | 6              |
+| `bracket_exit_reduce_only`                      | `bool`                | `True`                 | 6              |
 | `bracket_offset_ticks`                          | `PositiveInt`         | `500`                  | 6              |
 | `modify_orders_to_maintain_tob_offset`          | `bool`                | `False`                | 4              |
 | `modify_stop_orders_to_maintain_offset`         | `bool`                | `False`                | 4              |

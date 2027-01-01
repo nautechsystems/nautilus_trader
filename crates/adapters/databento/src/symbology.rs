@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -13,7 +13,7 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use std::borrow::Cow;
+use std::{borrow::Cow, collections::hash_map::Entry};
 
 use ahash::{AHashMap, AHashSet};
 use databento::dbn::{self, PitSymbolMap, SType};
@@ -48,14 +48,13 @@ impl MetadataCache {
     ///
     /// Returns an error if metadata for the given `date` cannot be retrieved.
     pub fn symbol_map_for_date(&mut self, date: time::Date) -> dbn::Result<&PitSymbolMap> {
-        if !self.date_metadata_map.contains_key(&date) {
-            let map = self.metadata.symbol_map_for_date(date)?;
-            self.date_metadata_map.insert(date, map);
+        match self.date_metadata_map.entry(date) {
+            Entry::Occupied(entry) => Ok(entry.into_mut()),
+            Entry::Vacant(entry) => {
+                let map = self.metadata.symbol_map_for_date(date)?;
+                Ok(entry.insert(map))
+            }
         }
-
-        self.date_metadata_map
-            .get(&date)
-            .ok_or_else(|| dbn::Error::decode(format!("metadata cache missing for date {date}")))
     }
 }
 
@@ -147,8 +146,7 @@ pub fn get_nautilus_instrument_id_for_record(
     if record.get::<dbn::MboMsg>().is_none()
         && record.get::<dbn::TradeMsg>().is_none()
         && record.get::<dbn::Mbp1Msg>().is_none()
-        && record.get::<dbn::Bbo1SMsg>().is_none()
-        && record.get::<dbn::Bbo1MMsg>().is_none()
+        && record.get::<dbn::BboMsg>().is_none()
         && record.get::<dbn::Mbp10Msg>().is_none()
         && record.get::<dbn::OhlcvMsg>().is_none()
         && record.get::<dbn::StatusMsg>().is_none()
@@ -321,9 +319,7 @@ fn rewrite_futures_symbol(
     year_digits: u8,
     from_definition: bool,
 ) -> Option<String> {
-    let (code, suffix) = symbol
-        .split_once(' ')
-        .map_or((symbol, ""), |(code, suffix)| (code, suffix));
+    let (code, suffix) = symbol.split_once(' ').unwrap_or((symbol, ""));
 
     let legs = code
         .split('-')

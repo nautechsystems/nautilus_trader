@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -55,8 +55,8 @@ use nautilus_common::{
         },
     },
     msgbus::{
-        self, MStr, MessagingSwitchboard, Pattern, TypedIntoHandler, get_message_bus, switchboard,
-        typed_handler::ShareableMessageHandler,
+        self, MStr, MessagingSwitchboard, Pattern, TypedHandler, TypedIntoHandler, get_message_bus,
+        switchboard, typed_handler::ShareableMessageHandler,
     },
     runner::{
         TradingCommandMessage, capture_trading_cmd, trading_cmd_is_dispatching,
@@ -75,9 +75,9 @@ use nautilus_model::{
         AccountType, ContingencyType, OmsType, OrderStatus, OrderType, PositionSide, TimeInForce,
     },
     events::{
-        OrderCancelDenied, OrderDenied, OrderDeniedReason, OrderEvent, OrderEventAny,
-        OrderFillVoided, OrderFilled, OrderInitialized, OrderModifyDenied, PositionChanged,
-        PositionClosed, PositionEvent, PositionOpened,
+        OrderAccepted, OrderCancelDenied, OrderDenied, OrderDeniedReason, OrderEvent,
+        OrderEventAny, OrderFillVoided, OrderFilled, OrderInitialized, OrderModifyDenied,
+        PositionChanged, PositionClosed, PositionEvent, PositionOpened,
     },
     identifiers::{
         AccountId, ClientId, ClientOrderId, ExecAlgorithmId, InstrumentId, PositionId, StrategyId,
@@ -109,6 +109,7 @@ const TIMER_SNAPSHOT_POSITIONS: &str = "ExecEngine_SNAPSHOT_POSITIONS";
 const TIMER_PURGE_CLOSED_ORDERS: &str = "ExecEngine_PURGE_CLOSED_ORDERS";
 const TIMER_PURGE_CLOSED_POSITIONS: &str = "ExecEngine_PURGE_CLOSED_POSITIONS";
 const TIMER_PURGE_ACCOUNT_EVENTS: &str = "ExecEngine_PURGE_ACCOUNT_EVENTS";
+const EXEC_PROCESS_ORDER_ACKNOWLEDGEMENT: &str = "ExecEngine.process_order_acknowledgement";
 
 /// Central execution engine responsible for orchestrating order routing and execution.
 ///
@@ -231,7 +232,7 @@ impl ExecutionEngine {
             }),
         );
 
-        let weak3 = weak;
+        let weak3 = weak.clone();
         msgbus::register_execution_report_endpoint(
             MessagingSwitchboard::exec_engine_reconcile_execution_report(),
             TypedIntoHandler::from(move |report: ExecutionReport| {
@@ -240,6 +241,26 @@ impl ExecutionEngine {
                 }
             }),
         );
+
+        get_message_bus()
+            .borrow_mut()
+            .endpoint_map::<OrderAccepted>()
+            .register(
+                EXEC_PROCESS_ORDER_ACKNOWLEDGEMENT.into(),
+                TypedHandler::from(move |event: &OrderAccepted| {
+                    let Some(engine) = weak.upgrade() else {
+                        return;
+                    };
+
+                    let accepted = engine.borrow().resolve_order_acknowledgement(*event);
+                    if let Some(accepted) = accepted {
+                        msgbus::send_order_event(
+                            MessagingSwitchboard::exec_engine_process(),
+                            OrderEventAny::Accepted(accepted),
+                        );
+                    }
+                }),
+            );
     }
 
     /// Returns the total count of trading commands received by the engine.
@@ -1579,6 +1600,88 @@ impl ExecutionEngine {
     /// Ordinary private fills and price restatements still apply to positions.
     pub fn process(&mut self, event: &OrderEventAny) {
         self.handle_event(event);
+    }
+
+    /// Dispatches a first acknowledgement through the execution engine on this thread.
+    pub fn dispatch_order_acknowledgement(event: &OrderAccepted) {
+        let handler = get_message_bus()
+            .borrow_mut()
+            .endpoint_map::<OrderAccepted>()
+            .get(EXEC_PROCESS_ORDER_ACKNOWLEDGEMENT.into())
+            .cloned();
+
+        let Some(handler) = handler else {
+            log::error!(
+                "Cannot dispatch order acknowledgement: no execution engine registered for {event}"
+            );
+            return;
+        };
+
+        handler.handle(event);
+    }
+
+    /// Returns the first valid acceptance with the cached client order ID.
+    ///
+    /// A prior acceptance, trigger, or fill makes the acknowledgement redundant,
+    /// even during a pending cancel or update. A venue update that confirms
+    /// submission also protects a pending command from a late acknowledgement.
+    #[must_use]
+    pub fn resolve_order_acknowledgement(&self, mut event: OrderAccepted) -> Option<OrderAccepted> {
+        let cache = self.cache.borrow();
+        let mapped_id = cache.client_order_id(&event.venue_order_id);
+        let order = cache
+            .order_ref(&event.client_order_id)
+            .or_else(|| mapped_id.and_then(|id| cache.order_ref(id)));
+
+        let Some(order) = order else {
+            log::error!(
+                "Cannot apply event to any order: {} and {} not found in the cache",
+                event.client_order_id,
+                event.venue_order_id,
+            );
+            return None;
+        };
+
+        if order.ts_accepted().is_some() || order.is_triggered() == Some(true) {
+            return None;
+        }
+
+        if order.venue_order_id().is_some()
+            && (order.is_pending_cancel() || order.is_pending_update())
+        {
+            return None;
+        }
+
+        let client_order_id = order.client_order_id();
+
+        let account_id = order.account_id().or_else(|| {
+            cache
+                .client_id(&client_order_id)
+                .and_then(|id| cache.account_id_for_client(id))
+                .copied()
+        });
+
+        if mapped_id.is_some_and(|id| *id != client_order_id)
+            || cache
+                .venue_order_id(&client_order_id)
+                .is_some_and(|id| *id != event.venue_order_id)
+            || event.trader_id != order.trader_id()
+            || event.strategy_id != order.strategy_id()
+            || event.instrument_id != order.instrument_id()
+            || account_id.is_some_and(|id| id != event.account_id)
+        {
+            log::error!(
+                "Order acknowledgement conflicts with cached order {client_order_id}: {event}"
+            );
+            return None;
+        }
+
+        event.client_order_id = client_order_id;
+        order
+            .status()
+            .transition(&OrderEventAny::Accepted(event))
+            .ok()?;
+        Some(event)
     }
 
     /// Projects a reconciled fill onto its order without applying position or portfolio economics.

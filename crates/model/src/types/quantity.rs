@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -374,7 +374,8 @@ impl Quantity {
         );
         let precision = self.precision.max(rhs.precision);
         let raw = self.raw.saturating_sub(rhs.raw);
-        if raw == 0 && self.raw < rhs.raw {
+
+        if self.raw < rhs.raw {
             log::warn!(
                 "Saturating Quantity subtraction: {self} - {rhs} < 0, clamped to 0 (precision={precision})"
             );

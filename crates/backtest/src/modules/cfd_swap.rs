@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -29,6 +29,7 @@ use nautilus_model::{
     enums::{InstrumentClass, PriceType},
     identifiers::InstrumentId,
     instruments::Instrument,
+    position::Position,
     types::{Currency, Money, Price},
 };
 use rust_decimal::Decimal;
@@ -261,30 +262,10 @@ impl CfdSwapModule {
             }
 
             let Some(settlement_price) = Self::settlement_price(ctx, instrument_id)? else {
-                let (kind, message) = if ctx.matching_engines.contains_key(&instrument_id) {
-                    (
-                        CfdSwapFailureKind::Price,
-                        format!(
-                            "Cannot calculate CFD swap for {instrument_id}: no settlement price"
-                        ),
-                    )
-                } else {
-                    (
-                        CfdSwapFailureKind::Engine,
-                        format!(
-                            "Cannot calculate CFD swap for {instrument_id}: no matching engine"
-                        ),
-                    )
-                };
-                self.log_calculation_failure(booking_date, instrument_id, kind, &message);
+                self.log_missing_settlement_price(booking_date, ctx, instrument_id);
                 return Ok(None);
             };
             let rate = self.rates[&instrument_id];
-            let multiplier = if booking_date.weekday() == self.triple_roll_weekday {
-                Decimal::from(3)
-            } else {
-                Decimal::ONE
-            };
 
             for position in positions {
                 let daily_rate = if position.is_long() {
@@ -294,65 +275,123 @@ impl CfdSwapModule {
                 } else {
                     continue;
                 };
-                let notional = position.try_notional_value(settlement_price)?;
-                let amount = notional
-                    .as_decimal()
-                    .checked_mul(daily_rate)
-                    .and_then(|value| value.checked_mul(multiplier))
-                    .ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "cannot calculate CFD swap for position {}: adjustment overflow",
-                            position.id
-                        )
-                    })?;
-                let (amount, currency) = if let Some(base_currency) = ctx.base_currency {
-                    let xrate = match ctx.cache.try_get_xrate(
-                        ctx.venue,
-                        notional.currency,
-                        base_currency,
-                        PriceType::Mid,
-                    ) {
-                        Ok(Some(xrate)) => xrate,
-                        Ok(None) => {
-                            self.log_calculation_failure(
-                                booking_date,
-                                instrument_id,
-                                CfdSwapFailureKind::Xrate,
-                                &format!(
-                                    "Cannot calculate CFD swap for {instrument_id}: no exchange rate from {} to {base_currency}",
-                                    notional.currency
-                                ),
-                            );
-                            return Ok(None);
-                        }
-                        Err(e) => {
-                            self.log_calculation_failure(
-                                booking_date,
-                                instrument_id,
-                                CfdSwapFailureKind::Xrate,
-                                &format!(
-                                    "Cannot calculate CFD swap for {instrument_id}: exchange rate from {} to {base_currency}: {e}",
-                                    notional.currency
-                                ),
-                            );
-                            return Ok(None);
-                        }
-                    };
-                    let amount = amount.checked_mul(xrate).ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "cannot calculate CFD swap for position {}: currency conversion overflow",
-                            position.id
-                        )
-                    })?;
-                    (amount, base_currency)
-                } else {
-                    (amount, notional.currency)
+
+                let Some(adjustment) = self.calculate_position_adjustment(
+                    booking_date,
+                    ctx,
+                    instrument_id,
+                    &position,
+                    settlement_price,
+                    daily_rate,
+                )?
+                else {
+                    return Ok(None);
                 };
-                adjustments.push(Money::from_decimal(amount, currency)?);
+
+                adjustments.push(adjustment);
             }
         }
 
         Ok(Some(adjustments))
+    }
+
+    fn calculate_position_adjustment(
+        &self,
+        booking_date: Date,
+        ctx: &ExchangeContext,
+        instrument_id: InstrumentId,
+        position: &Position,
+        settlement_price: Price,
+        daily_rate: Decimal,
+    ) -> anyhow::Result<Option<Money>> {
+        let multiplier = if booking_date.weekday() == self.triple_roll_weekday {
+            Decimal::from(3)
+        } else {
+            Decimal::ONE
+        };
+
+        let notional = position.try_notional_value(settlement_price)?;
+
+        let amount = notional
+            .as_decimal()
+            .checked_mul(daily_rate)
+            .and_then(|value| value.checked_mul(multiplier))
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "cannot calculate CFD swap for position {}: adjustment overflow",
+                    position.id
+                )
+            })?;
+
+        let Some(base_currency) = ctx.base_currency else {
+            return Ok(Some(Money::from_decimal(amount, notional.currency)?));
+        };
+
+        let Some(xrate) = self.swap_xrate(
+            booking_date,
+            ctx,
+            instrument_id,
+            notional.currency,
+            base_currency,
+        ) else {
+            return Ok(None);
+        };
+
+        let amount = amount.checked_mul(xrate).ok_or_else(|| {
+            anyhow::anyhow!(
+                "cannot calculate CFD swap for position {}: currency conversion overflow",
+                position.id
+            )
+        })?;
+
+        Ok(Some(Money::from_decimal(amount, base_currency)?))
+    }
+
+    fn swap_xrate(
+        &self,
+        booking_date: Date,
+        ctx: &ExchangeContext,
+        instrument_id: InstrumentId,
+        currency: Currency,
+        base_currency: Currency,
+    ) -> Option<Decimal> {
+        let xrate_result =
+            ctx.cache
+                .try_get_xrate(ctx.venue, currency, base_currency, PriceType::Mid);
+
+        let message = match xrate_result {
+            Ok(Some(xrate)) => return Some(xrate),
+            Ok(None) => format!(
+                "Cannot calculate CFD swap for {instrument_id}: no exchange rate from {currency} to {base_currency}"
+            ),
+            Err(e) => format!(
+                "Cannot calculate CFD swap for {instrument_id}: exchange rate from {currency} to {base_currency}: {e}"
+            ),
+        };
+
+        self.log_calculation_failure(
+            booking_date,
+            instrument_id,
+            CfdSwapFailureKind::Xrate,
+            &message,
+        );
+        None
+    }
+
+    fn log_missing_settlement_price(
+        &self,
+        booking_date: Date,
+        ctx: &ExchangeContext,
+        instrument_id: InstrumentId,
+    ) {
+        let (kind, reason) = if ctx.matching_engines.contains_key(&instrument_id) {
+            (CfdSwapFailureKind::Price, "no settlement price")
+        } else {
+            (CfdSwapFailureKind::Engine, "no matching engine")
+        };
+
+        let message = format!("Cannot calculate CFD swap for {instrument_id}: {reason}");
+        self.log_calculation_failure(booking_date, instrument_id, kind, &message);
     }
 
     fn log_totals(label: &str, totals: &AHashMap<Currency, Decimal>) -> anyhow::Result<()> {

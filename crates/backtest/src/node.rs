@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -524,13 +524,6 @@ fn validate_data_configs(config: &BacktestRunConfig) -> anyhow::Result<()> {
         .collect();
 
     for data_config in config.data() {
-        if let (Some(start), Some(end)) = (data_config.start_time(), data_config.end_time()) {
-            anyhow::ensure!(
-                start <= end,
-                "Data config start_time ({start}) must be <= end_time ({end})"
-            );
-        }
-
         for instrument_id in data_config.get_instrument_ids()? {
             let venue = instrument_id.venue.to_string();
             anyhow::ensure!(
@@ -886,8 +879,8 @@ fn build_catalog_query(
         .with_identifiers(config.query_identifiers())
         .with_instrument_type(config.instrument_type())
         .with_range(
-            max_opt(config.start_time(), start),
-            min_opt(config.end_time(), end),
+            config.start_time().max(start),
+            config.end_time().into_iter().chain(end).min(),
         )
         .with_where_clause(config.filter_expr().map(str::to_string));
 
@@ -937,24 +930,6 @@ fn dispatch_batch_query(
 
 fn batches_book_deltas(config: &BacktestDataConfig) -> bool {
     config.batch_deltas() && *config.data_type() == NautilusDataType::OrderBookDelta
-}
-
-fn max_opt(a: Option<UnixNanos>, b: Option<UnixNanos>) -> Option<UnixNanos> {
-    match (a, b) {
-        (Some(a), Some(b)) => Some(a.max(b)),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
-    }
-}
-
-fn min_opt(a: Option<UnixNanos>, b: Option<UnixNanos>) -> Option<UnixNanos> {
-    match (a, b) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
-    }
 }
 
 // Regroups flat catalog deltas into `OrderBookDeltas` closed by `F_LAST`, so the engine applies
@@ -1061,25 +1036,15 @@ mod tests {
         types::{Money, Price, Quantity},
     };
     use nautilus_persistence::config::DataCatalogConfig;
-    #[cfg(feature = "python")]
-    use pyo3::{ffi::c_str, prelude::*, types::PyDict};
     use rstest::rstest;
 
     use super::*;
     use crate::{
-        config::{
-            BacktestEngineConfig, BacktestVenueConfig, MAX_BACKTEST_CHUNK_SIZE,
-            SimulatedVenueConfig,
-        },
+        config::{BacktestEngineConfig, MAX_BACKTEST_CHUNK_SIZE, SimulatedVenueConfig},
         modules::{
             AccountAdjustmentOutcome, ExchangeContext, SimulationModule, SimulationModuleHandle,
             SimulationModuleResult,
         },
-    };
-    #[cfg(feature = "python")]
-    use crate::{
-        modules::SimulationModuleAny,
-        python::modules::{PySimulationModule, PythonSimulationModule},
     };
 
     fn quote(ts_init: u64) -> Data {
@@ -1708,82 +1673,6 @@ mod tests {
         assert_eq!(error.to_string(), "injected stream failure");
         assert!(engine.kernel().trader.borrow().is_stopped());
         assert!(engine.get_result().run_finished.is_some());
-    }
-
-    #[cfg(feature = "python")]
-    #[rstest]
-    fn build_engine_accepts_python_module_from_node_config() {
-        Python::initialize();
-
-        Python::attach(|py| {
-            let locals = PyDict::new(py);
-            locals
-                .set_item("SimulationModule", py.get_type::<PySimulationModule>())
-                .unwrap();
-            let module = py
-                .eval(
-                    c_str!(
-                        "type('NodeSimulationModule', (SimulationModule,), {\
-                            'process': lambda self, ts_now, context: \
-                                (setattr(self, 'calls', self.calls + 1), [])[1]\
-                        })()"
-                    ),
-                    None,
-                    Some(&locals),
-                )
-                .unwrap();
-            module.setattr("calls", 0).unwrap();
-
-            let venue = BacktestVenueConfig::builder()
-                .name("SIM")
-                .oms_type(OmsType::Netting)
-                .account_type(AccountType::Margin)
-                .book_type(BookType::L1_MBP)
-                .starting_balances(vec!["1000 USD".to_string()])
-                .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()))
-                .modules(vec![SimulationModuleAny::Python(
-                    PythonSimulationModule::new(module.clone().unbind()),
-                )])
-                .build()
-                .unwrap();
-            let config = BacktestRunConfig::builder()
-                .venues(vec![venue])
-                .data(Vec::new())
-                .build()
-                .unwrap();
-            let mut engine = build_engine(&config, &default_catalog_factories())
-                .unwrap()
-                .engine;
-
-            engine.run(None, None, None, false).unwrap();
-
-            assert_eq!(
-                module.getattr("calls").unwrap().extract::<u32>().unwrap(),
-                1
-            );
-        });
-    }
-
-    #[rstest]
-    fn test_build_engine_rejects_venue_without_fee_model() {
-        let venue = BacktestVenueConfig::builder()
-            .name("SIM")
-            .oms_type(OmsType::Netting)
-            .account_type(AccountType::Margin)
-            .book_type(BookType::L1_MBP)
-            .starting_balances(vec!["1_000_000 USD".to_string()])
-            .build()
-            .unwrap();
-        let config = BacktestRunConfig::builder()
-            .venues(vec![venue])
-            .data(Vec::new())
-            .build()
-            .unwrap();
-        let err = build_engine(&config, &default_catalog_factories()).unwrap_err();
-        assert!(
-            err.to_string().contains("explicit fee_model"),
-            "unexpected error: {err}"
-        );
     }
 
     #[rstest]

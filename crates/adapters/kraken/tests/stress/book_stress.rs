@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -52,19 +52,15 @@ use tokio_tungstenite::{connect_async, tungstenite::Message};
 
 const ROUTE: &str = "book";
 const DEPTH: usize = 10;
+const FUTURES_DEPTH: usize = 1_000;
 const VIEWS_MAX: usize = 16_384;
 const STEP_LIMIT: Duration = Duration::from_secs(35);
 
 type Views = Arc<Mutex<HashMap<String, BookHistory>>>;
 
-struct ObservedBook {
-    view: WireView,
-    recent: [Option<UpdatePosition>; 4],
-}
-
 struct PendingEpisode {
     deadline: Instant,
-    samples: VecDeque<ObservedBook>,
+    samples: VecDeque<WireView>,
 }
 
 #[derive(Default)]
@@ -76,12 +72,12 @@ struct PendingEpisodes {
 #[derive(Default)]
 struct BookHistory {
     arrivals: VecDeque<(u64, Instant)>,
-    books: HashMap<u64, VecDeque<ObservedBook>>,
+    books: HashMap<u64, VecDeque<WireView>>,
 }
 
 impl BookHistory {
-    fn record(&mut self, observed: ObservedBook, now: Instant, min_age: Duration) {
-        let timestamp = observed.view.timestamp;
+    fn record(&mut self, observed: WireView, now: Instant, min_age: Duration) {
+        let timestamp = observed.timestamp;
         self.arrivals.push_back((timestamp, now));
         self.books.entry(timestamp).or_default().push_back(observed);
 
@@ -101,22 +97,9 @@ impl BookHistory {
         }
     }
 
-    fn at(&self, timestamp: u64) -> impl Iterator<Item = &ObservedBook> {
+    fn at(&self, timestamp: u64) -> impl Iterator<Item = &WireView> {
         self.books.get(&timestamp).into_iter().flatten().rev()
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct UpdateIdentity {
-    is_bid: bool,
-    price: Decimal,
-    qty: Decimal,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct UpdatePosition {
-    timestamp: u64,
-    update: UpdateIdentity,
 }
 
 fn main() {
@@ -129,13 +112,7 @@ fn main() {
 
         match args.scenario() {
             "boundaries" => {
-                boundaries(
-                    &mut session,
-                    &ids,
-                    product == KrakenProductType::Spot,
-                    args.timeout_secs(),
-                )
-                .await
+                boundaries(&mut session, &ids, product, args.timeout_secs()).await;
             }
             "held" => held_replacement(&mut session, &ids, product).await,
             "churn" => {
@@ -229,11 +206,7 @@ async fn churn_round(
     match round % 6 {
         0 => {
             session.expect_snapshot(id);
-            let mut fault = session.fault(&id);
-            match product {
-                KrakenProductType::Spot => fault.corrupt = 1,
-                KrakenProductType::Futures => fault.drop_updates = 1,
-            }
+            session.fault(&id).corrupt = 1;
         }
         1 => {
             session.fault(&id).drop_snapshots = 1;
@@ -336,32 +309,24 @@ async fn held_replacement(
 async fn boundaries(
     session: &mut Session<Kraken>,
     ids: &[InstrumentId],
-    spot: bool,
+    product: KrakenProductType,
     timeout_secs: u64,
 ) {
     session.observe(Duration::from_secs(3)).await;
     let id = ids[0];
     session.expect_snapshot(id);
     let previous = session.book(&id).snapshots;
+
     // Four attempts precede reconnect. Fail nine replacement snapshots in
     // total, plus the automatic replay, so the next retry must wait at the ceiling.
-    let mut fault = session.fault(&id);
-    let base = if spot {
+    let base = {
+        let mut fault = session.fault(&id);
         fault.reject = 10;
         fault.corrupt = 1;
         fault.rejected
-    } else {
-        fault.drop_snapshots = 10;
-        fault.drop_updates = 1;
-        fault.dropped + 1
     };
 
-    drop(fault);
-
-    let failures = |s: &Session<Kraken>| {
-        let fault = s.fault(&id);
-        (if spot { fault.rejected } else { fault.dropped }).saturating_sub(base)
-    };
+    let failures = |s: &Session<Kraken>| s.fault(&id).rejected.saturating_sub(base);
 
     session
         .until(Duration::from_secs(90), "four failed replacements", |s| {
@@ -370,11 +335,7 @@ async fn boundaries(
         .await;
 
     let connections = session.proxy().connections(ROUTE);
-    session.reconnect(endpoint(if spot {
-        KrakenProductType::Spot
-    } else {
-        KrakenProductType::Futures
-    }));
+    session.reconnect(endpoint(product));
 
     session
         .until(STEP_LIMIT, "reconnect with retry budget spent", |s| {
@@ -430,7 +391,6 @@ struct Kraken {
     wire: Arc<KrakenWire>,
     independent: Views,
     oracle: tokio::task::JoinHandle<()>,
-    futures_sequences: HashMap<InstrumentId, u64>,
     comparisons: usize,
     independent_pending: HashMap<InstrumentId, PendingEpisodes>,
     independent_verified: usize,
@@ -460,13 +420,12 @@ impl StressVenue for Kraken {
         spot["data"].as_array_mut().unwrap().push(second);
 
         let mut relay = KrakenConnection {
-            product: KrakenProductType::Spot,
+            depth: DEPTH,
             epoch: 0,
             history_min_age: STEP_LIMIT,
             views: Views::default(),
             book_commands: Arc::default(),
             books: HashMap::new(),
-            positions: HashMap::new(),
         };
 
         assert_eq!(
@@ -477,14 +436,6 @@ impl StressVenue for Kraken {
         for symbol in ["BTC/USD", "ETH/USD"] {
             assert_eq!(relay.books[symbol].bids.len(), 10);
         }
-
-        let futures = parse_futures_frame(
-            &serde_json::from_str(include_str!("../../test_data/ws_futures_book_delta.json"))
-                .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(futures.kind, FrameKind::Update);
-        assert_eq!(futures.sequence, 326_094_134);
 
         check_relay_history();
     }
@@ -506,7 +457,6 @@ impl StressVenue for Kraken {
             wire,
             independent,
             oracle,
-            futures_sequences: HashMap::new(),
             comparisons: 0,
             independent_pending: HashMap::new(),
             independent_verified: 0,
@@ -558,18 +508,6 @@ impl StressVenue for Kraken {
     fn verify(&mut self, checker: &mut BookStreamChecker, deltas: &OrderBookDeltas) {
         let id = deltas.instrument_id;
         let snapshot = RecordFlag::F_SNAPSHOT.matches(deltas.flags);
-        if self.product == KrakenProductType::Futures {
-            let previous = self.futures_sequences.insert(id, deltas.sequence);
-
-            if !snapshot {
-                assert_eq!(
-                    Some(deltas.sequence),
-                    previous.and_then(|sequence| sequence.checked_add(1)),
-                    "incremental {id} crossed a sequence gap before a replacement snapshot",
-                );
-            }
-        }
-
         if snapshot {
             let pending = self.independent_pending.entry(id).or_default();
 
@@ -584,17 +522,13 @@ impl StressVenue for Kraken {
         let key = self.key(&id);
         let timestamp = deltas.ts_event.as_u64();
 
-        let (view, recent) = {
+        let view = {
             let views = self.wire.views.lock();
             let views = views.get(&key).expect("relayed frames for the instrument");
 
-            let mut candidates = views.at(timestamp).filter(|observed| {
-                self.product == KrakenProductType::Spot || observed.view.sequence == deltas.sequence
-            });
-
-            let matched = candidates
-                .find(|observed| {
-                    let view = &observed.view;
+            views
+                .at(timestamp)
+                .find(|view| {
                     checker
                         .verify(id, DEPTH, &view.book.bids, &view.book.asks)
                         .is_ok()
@@ -606,10 +540,7 @@ impl StressVenue for Kraken {
                         .zip(views.arrivals.back())
                         .map(|(&(first, _), &(last, _))| (first, last));
 
-                    let expected = views.at(timestamp)
-                        .find(|observed| observed.view.sequence == deltas.sequence)
-                        .map(|observed| &observed.view.book);
-
+                    let expected = views.at(timestamp).next().map(|view| &view.book);
                     let book = checker.book(id).expect("integrity checked book");
 
                     let actual = WireBook {
@@ -618,18 +549,17 @@ impl StressVenue for Kraken {
                     };
 
                     panic!(
-                        "No matching wire book for {id} at {timestamp}, sequence={}, retained={retained:?}, expected={expected:?}, actual={actual:?}",
-                        deltas.sequence,
+                        "No matching wire book for {id} at {timestamp}, retained={retained:?}, \
+                         expected={expected:?}, actual={actual:?}"
                     );
-                });
-
-            (matched.view.clone(), matched.recent)
+                })
+                .clone()
         };
 
         let independent = self.independent.lock();
         if let Some(other) = independent
             .get(&key)
-            .and_then(|observed| aligned_book(observed, self.product, &view, recent))
+            .and_then(|observed| aligned_book(observed, &view))
         {
             assert_eq!(
                 view.book, other.book,
@@ -653,7 +583,7 @@ impl StressVenue for Kraken {
                 let _ = episode.samples.pop_front();
             }
 
-            episode.samples.push_back(ObservedBook { view, recent });
+            episode.samples.push_back(view);
         }
     }
 
@@ -669,15 +599,15 @@ impl StressVenue for Kraken {
 
             let mut matched = |episode: &PendingEpisode| {
                 let alignment = episode.samples.iter().find_map(|sample| {
-                    let other = aligned_book(observed?, self.product, &sample.view, sample.recent)?;
+                    let other = aligned_book(observed?, sample)?;
                     Some((sample, other))
                 });
 
                 if let Some((sample, other)) = alignment {
                     assert_eq!(
-                        sample.view.book, other.book,
+                        sample.book, other.book,
                         "independent book at {id} / {}",
-                        sample.view.timestamp
+                        sample.timestamp
                     );
                     self.comparisons += 1;
                     self.independent_verified += 1;
@@ -722,14 +652,11 @@ fn check_relay_history() {
     let now = Instant::now();
     let timestamp = 1_000_000;
 
-    let observed = |sequence| ObservedBook {
-        view: WireView {
-            epoch: 1,
-            sequence,
-            timestamp,
-            book: WireBook::default(),
-        },
-        recent: [None; 4],
+    let observed = |sequence| WireView {
+        epoch: 1,
+        sequence,
+        timestamp,
+        book: WireBook::default(),
     };
 
     let mut relay = BookHistory::default();
@@ -740,7 +667,7 @@ fn check_relay_history() {
         independent.record(observed(sequence), now, Duration::ZERO);
     }
 
-    let oldest = |history: &BookHistory| history.at(timestamp).last().unwrap().view.sequence;
+    let oldest = |history: &BookHistory| history.at(timestamp).last().unwrap().sequence;
     assert_eq!(oldest(&relay), 0);
     assert_eq!(oldest(&independent), 1);
 
@@ -749,24 +676,16 @@ fn check_relay_history() {
     assert_eq!(relay.arrivals.len(), VIEWS_MAX);
 }
 
-fn aligned_book<'a>(
-    observed: &'a BookHistory,
-    product: KrakenProductType,
-    view: &WireView,
-    recent: [Option<UpdatePosition>; 4],
-) -> Option<&'a WireView> {
+fn aligned_book<'a>(observed: &'a BookHistory, view: &WireView) -> Option<&'a WireView> {
     let mut aligned = observed
         .at(view.timestamp)
-        .filter(|observation| match product {
-            KrakenProductType::Spot => observation.view.sequence == view.sequence,
-            KrakenProductType::Futures => recent[0].is_some() && observation.recent == recent,
-        });
+        .filter(|other| other.sequence == view.sequence);
 
     let first = aligned.next()?;
     // Several wire events can share one timestamp. Compare only when their resulting books agree.
     aligned
-        .all(|other| other.view.book == first.view.book)
-        .then_some(&first.view)
+        .all(|other| other.book == first.book)
+        .then_some(first)
 }
 
 impl Drop for Kraken {
@@ -784,26 +703,27 @@ struct KrakenWire {
 impl WireCodec for KrakenWire {
     fn open(&self, _route: &Route, number: usize) -> Box<dyn WireConnection> {
         Box::new(KrakenConnection {
-            product: self.product,
+            depth: match self.product {
+                KrakenProductType::Spot => DEPTH,
+                KrakenProductType::Futures => FUTURES_DEPTH,
+            },
             epoch: number,
             // The proxy can record a burst ahead of the checker, including held frames.
             history_min_age: STEP_LIMIT,
             views: self.views.clone(),
             book_commands: self.book_commands.clone(),
             books: HashMap::new(),
-            positions: HashMap::new(),
         })
     }
 }
 
 struct KrakenConnection {
-    product: KrakenProductType,
+    depth: usize,
     epoch: usize,
     history_min_age: Duration,
     views: Views,
     book_commands: Arc<AtomicUsize>,
     books: HashMap<String, WireBook>,
-    positions: HashMap<String, [Option<UpdatePosition>; 4]>,
 }
 
 impl WireConnection for KrakenConnection {
@@ -820,23 +740,11 @@ impl WireConnection for KrakenConnection {
             return Upstream::Book { key, kind };
         }
 
-        let unsubscribed = match self.product {
-            KrakenProductType::Spot
-                if value["method"] == "unsubscribe" && value["success"] == true =>
-            {
-                value["result"]["symbol"].as_str()
-            }
-            KrakenProductType::Futures
-                if value["event"] == "unsubscribed" && value["feed"] == "book" =>
-            {
-                value["product_ids"][0].as_str()
-            }
-            _ => None,
-        };
-
-        if let Some(key) = unsubscribed {
+        if value["method"] == "unsubscribe"
+            && value["success"] == true
+            && let Some(key) = value["result"]["symbol"].as_str()
+        {
             self.books.remove(key);
-            self.positions.remove(key);
             return Upstream::Unsubscribed(key.into());
         }
 
@@ -850,42 +758,32 @@ impl WireConnection for KrakenConnection {
 
         let mut value: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
 
-        match self.product {
-            KrakenProductType::Spot => {
-                let Some(book) = value["data"]
-                    .as_array_mut()
-                    .and_then(|books| books.iter_mut().find(|book| book["symbol"] == key))
-                else {
-                    return false;
-                };
+        let Some(book) = value["data"]
+            .as_array_mut()
+            .and_then(|books| books.iter_mut().find(|book| book["symbol"] == key))
+        else {
+            return false;
+        };
 
-                let checksum = book["checksum"].as_u64().unwrap();
-                book["checksum"] = json!(checksum ^ 1);
-            }
-            KrakenProductType::Futures => {
-                value["seq"] = json!(value["seq"].as_u64().unwrap() + 1);
-            }
-        }
-
+        let checksum = book["checksum"].as_u64().unwrap();
+        book["checksum"] = json!(checksum ^ 1);
         *message = Message::Text(value.to_string().into());
         true
     }
 
     fn reject(&mut self, message: &Message) -> Option<(String, Message)> {
         let value: Value = serde_json::from_str(message.to_text().ok()?).ok()?;
-        let (channel, command) = if self.product == KrakenProductType::Spot {
-            (&value["params"]["channel"], value["method"].as_str())
-        } else {
-            (&value["feed"], value["event"].as_str())
-        };
+        let command = value["method"].as_str();
 
-        if channel != "book" || !matches!(command, Some("subscribe" | "unsubscribe")) {
+        if value["params"]["channel"] != "book"
+            || !matches!(command, Some("subscribe" | "unsubscribe"))
+        {
             return None;
         }
 
         self.book_commands.fetch_add(1, Ordering::Relaxed);
 
-        if self.product != KrakenProductType::Spot || command != Some("subscribe") {
+        if command != Some("subscribe") {
             return None;
         }
 
@@ -900,13 +798,6 @@ impl WireConnection for KrakenConnection {
 
 impl KrakenConnection {
     fn record_message(&mut self, value: &Value) -> Option<(String, FrameKind)> {
-        if self.product == KrakenProductType::Futures {
-            let frame = parse_futures_frame(value)?;
-            let first = (frame.key.clone(), frame.kind);
-            self.record(frame);
-            return Some(first);
-        }
-
         if value["channel"] != "book" {
             return None;
         }
@@ -920,7 +811,7 @@ impl KrakenConnection {
         let mut frames = value["data"]
             .as_array()?
             .iter()
-            .filter_map(|data| parse_spot_frame(data, kind));
+            .filter_map(|data| parse_frame(data, kind));
         let first = frames.next()?;
         let identity = (first.key.clone(), first.kind);
 
@@ -933,36 +824,20 @@ impl KrakenConnection {
 
     fn record(&mut self, frame: Frame) {
         let book = self.books.entry(frame.key.clone()).or_default();
-        let recent = self.positions.entry(frame.key.clone()).or_default();
-        if let Some(update) = frame.update {
-            recent.rotate_left(1);
-            recent[3] = Some(UpdatePosition {
-                timestamp: frame.timestamp,
-                update,
-            });
-        } else {
-            *recent = [None; 4];
-        }
-
         if frame.kind == FrameKind::Snapshot {
             *book = WireBook::default();
         }
 
         book.apply(&frame.bids, &frame.asks);
+        *book = book.top(self.depth);
         let top = book.top(DEPTH);
-        if self.product == KrakenProductType::Spot {
-            *book = top.clone();
-        }
 
         self.views.lock().entry(frame.key).or_default().record(
-            ObservedBook {
-                view: WireView {
-                    epoch: self.epoch,
-                    sequence: frame.sequence,
-                    timestamp: frame.timestamp,
-                    book: top,
-                },
-                recent: *recent,
+            WireView {
+                epoch: self.epoch,
+                sequence: frame.sequence,
+                timestamp: frame.timestamp,
+                book: top,
             },
             Instant::now(),
             self.history_min_age,
@@ -975,60 +850,20 @@ struct Frame {
     kind: FrameKind,
     timestamp: u64,
     sequence: u64,
-    update: Option<UpdateIdentity>,
     bids: Vec<(Decimal, Decimal)>,
     asks: Vec<(Decimal, Decimal)>,
 }
 
-fn parse_spot_frame(data: &Value, kind: FrameKind) -> Option<Frame> {
+fn parse_frame(data: &Value, kind: FrameKind) -> Option<Frame> {
     let timestamp: jiff::Timestamp = data["timestamp"].as_str()?.parse().ok()?;
     Some(Frame {
         key: data["symbol"].as_str()?.into(),
         kind,
         timestamp: timestamp.as_nanosecond().try_into().ok()?,
         sequence: data["checksum"].as_u64()?,
-        update: None,
         bids: levels(&data["bids"]),
         asks: levels(&data["asks"]),
     })
-}
-
-fn parse_futures_frame(value: &Value) -> Option<Frame> {
-    match value["feed"].as_str()? {
-        "book_snapshot" => Some(Frame {
-            key: value["product_id"].as_str()?.into(),
-            kind: FrameKind::Snapshot,
-            timestamp: value["timestamp"].as_u64()? * 1_000_000,
-            sequence: value["seq"].as_u64()?,
-            update: None,
-            bids: levels(&value["bids"]),
-            asks: levels(&value["asks"]),
-        }),
-        "book" => {
-            let level = (decimal(&value["price"])?, decimal(&value["qty"])?);
-
-            let (bids, asks) = match value["side"].as_str()? {
-                "buy" => (vec![level], Vec::new()),
-                "sell" => (Vec::new(), vec![level]),
-                _ => return None,
-            };
-
-            Some(Frame {
-                key: value["product_id"].as_str()?.into(),
-                kind: FrameKind::Update,
-                timestamp: value["timestamp"].as_u64()? * 1_000_000,
-                sequence: value["seq"].as_u64()?,
-                update: Some(UpdateIdentity {
-                    is_bid: !bids.is_empty(),
-                    price: level.0,
-                    qty: level.1,
-                }),
-                bids,
-                asks,
-            })
-        }
-        _ => None,
-    }
 }
 
 fn levels(value: &Value) -> Vec<(Decimal, Decimal)> {
@@ -1055,14 +890,13 @@ async fn independent_feed(product: KrakenProductType, views: Views) {
         .expect("independent venue socket");
     let symbols = symbols(product);
 
-    let request = match product {
-        KrakenProductType::Spot => json!({
-            "method": "subscribe", "params": { "channel": "book", "symbol": symbols, "depth": DEPTH },
-        }),
-        KrakenProductType::Futures => json!({
-            "event": "subscribe", "feed": "book", "product_ids": symbols,
-        }),
-    };
+    let mut request = json!({
+        "method": "subscribe", "params": { "channel": "book", "symbol": symbols, "depth": DEPTH },
+    });
+
+    if product == KrakenProductType::Futures {
+        request["params"]["asset_class"] = json!("derivatives");
+    }
 
     ws_client
         .send(Message::Text(request.to_string().into()))
@@ -1070,13 +904,12 @@ async fn independent_feed(product: KrakenProductType, views: Views) {
         .unwrap();
 
     let mut connection = KrakenConnection {
-        product,
+        depth: DEPTH,
         epoch: 0,
         history_min_age: Duration::ZERO,
         views,
         book_commands: Arc::default(),
         books: HashMap::new(),
-        positions: HashMap::new(),
     };
 
     while let Some(Ok(message)) = ws_client.next().await {
@@ -1110,7 +943,7 @@ fn symbols(product: KrakenProductType) -> [&'static str; 2] {
 fn url(product: KrakenProductType) -> &'static str {
     match product {
         KrakenProductType::Spot => "wss://ws.kraken.com/v2",
-        KrakenProductType::Futures => "wss://futures.kraken.com/ws/v1",
+        KrakenProductType::Futures => "wss://uws.kraken.com/v2/public",
     }
 }
 

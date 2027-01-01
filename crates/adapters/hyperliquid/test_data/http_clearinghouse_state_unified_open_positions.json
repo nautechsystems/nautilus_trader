@@ -1,5 +1,29 @@
 {
-  "assetPositions": [],
+  "assetPositions": [
+    {
+      "type": "oneWay",
+      "position": {
+        "coin": "ETH",
+        "szi": "0.5",
+        "leverage": {
+          "type": "cross",
+          "value": 5
+        },
+        "entryPx": "1775.5",
+        "positionValue": "900.0",
+        "unrealizedPnl": "12.25",
+        "returnOnEquity": "0.0689946494",
+        "liquidationPx": null,
+        "marginUsed": "180.0",
+        "maxLeverage": 25,
+        "cumFunding": {
+          "allTime": "0.0",
+          "sinceOpen": "0.0",
+          "sinceChange": "0.0"
+        }
+      }
+    }
+  ],
   "crossMarginSummary": {
     "accountValue": "210.5",
     "totalNtlPos": "900.0",

@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -20,7 +20,11 @@ use ustr::Ustr;
 
 use crate::{common::enums::Exchange, http::error::Error};
 
-const VENUE_PREFIX: &str = "FINFEED_";
+pub(crate) const VENUE_PREFIX: &str = "FINFEED_";
+
+pub(crate) fn venue_exchange(instrument_id: &InstrumentId) -> Option<&str> {
+    instrument_id.venue.as_str().strip_prefix(VENUE_PREFIX)
+}
 
 /// Maps an exact exchange and outcome ID to a provider-owned instrument ID.
 ///

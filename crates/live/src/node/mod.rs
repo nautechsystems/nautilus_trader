@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -100,15 +100,18 @@ use nautilus_common::{
     actor::{self, Actor, DataActor, DataActorNative, QueuedCallbackScope},
     cache::database::{CacheDatabaseAdapter, CacheDatabaseFactory},
     clients::ExecutionClient,
-    component::Component,
-    enums::{Environment, LogColor},
+    component::{Component, publish_component_state_changed},
+    enums::{ComponentState, Environment, LogColor},
     live::{dispatch::DispatchMessage, dst},
     log_info,
     messages::{
         DataEvent, ExecutionEvent, ExecutionReport, SystemCommand, SystemEvent,
         data::DataCommand,
         execution::TradingCommand,
-        system::{QueueStateChanged, ReconnectSocket, SocketStateChange, SocketStateChanged},
+        system::{
+            ComponentStateChanged, QueueStateChanged, ReconnectSocket, SocketStateChange,
+            SocketStateChanged,
+        },
     },
     msgbus::{self, BusMessage, MessagingSwitchboard},
     runner::{SystemChannel, TimeEventMessage, TradingCommandMessage},
@@ -124,11 +127,10 @@ use nautilus_model::{
 };
 use nautilus_network::mode::ReconnectRequestOutcome;
 use nautilus_risk::engine::RiskEngine;
-#[cfg(feature = "python")]
-use nautilus_system::trader::Trader;
 use nautilus_system::{
     config::NautilusKernelConfig,
     kernel::{NautilusKernel, TraderShutdown},
+    trader::Trader,
 };
 use nautilus_trading::{
     ExecutionAlgorithm, ExecutionAlgorithmNative,
@@ -1548,6 +1550,14 @@ impl LiveNode {
                 }
             };
 
+            if self.state() == NodeState::Running && !self.kernel.trader.borrow().is_running() {
+                log::warn!(
+                    "Trader left RUNNING state ({}), initiating shutdown",
+                    self.kernel.trader.borrow().state()
+                );
+                shutdown = Some(self.initiate_shutdown());
+            }
+
             let shutdown_deadline = self.shutdown_deadline;
             let is_shutting_down = self.state() == NodeState::ShuttingDown;
             let is_running = self.state() == NodeState::Running;
@@ -2156,6 +2166,23 @@ impl LiveNode {
     }
 
     fn process_exec_event(&mut self, event: ExecutionEvent) {
+        // Resolve before observing: a redundant acknowledgement must not clear command tracking
+        let event = match event {
+            ExecutionEvent::OrderAcknowledged(accepted) => {
+                let Some(accepted) = self
+                    .kernel
+                    .exec_engine
+                    .borrow()
+                    .resolve_order_acknowledgement(accepted)
+                else {
+                    return;
+                };
+
+                ExecutionEvent::Order(OrderEventAny::Accepted(accepted))
+            }
+            event => event,
+        };
+
         let clear_closed_orders = matches!(
             &event,
             ExecutionEvent::Order(_) | ExecutionEvent::OrderCanceledBatch(_)
@@ -2327,6 +2354,19 @@ impl LiveNode {
         let result = self.kernel.start_trader();
         #[cfg(feature = "plugin")]
         let result = result.and_then(|()| self.plugins.start_controllers());
+
+        let result = result.and_then(|()| {
+            if integrated {
+                while drain_callback_batch()? {}
+            }
+
+            let state = self.kernel.trader.borrow().state();
+            if state != ComponentState::Running {
+                anyhow::bail!("Trader expected RUNNING after startup callbacks, was {state}");
+            }
+
+            Ok(())
+        });
 
         let Err(e) = result else {
             return Ok(());
@@ -2866,7 +2906,9 @@ impl LiveNode {
                     order_ids.push(client_order_id);
                 }
             }
-            ExecutionEvent::Account(_) | ExecutionEvent::Data(_) => {}
+            ExecutionEvent::OrderAcknowledged(_)
+            | ExecutionEvent::Account(_)
+            | ExecutionEvent::Data(_) => {}
         }
 
         Some(order_ids)
@@ -3074,7 +3116,29 @@ impl LiveNode {
             );
         }
 
-        self.kernel.trader.borrow_mut().add_actor(actor)
+        Trader::add_actor_with_callbacks(&self.kernel.trader, actor)
+    }
+
+    #[cfg(all(feature = "python", feature = "examples"))]
+    pub(crate) fn register_actor_ready<T>(
+        &self,
+        actor: T,
+    ) -> anyhow::Result<Option<ComponentStateChanged>>
+    where
+        T: DataActor + DataActorNative + Component + Actor + 'static,
+    {
+        if self.state() != NodeState::Idle {
+            anyhow::bail!(
+                "Cannot add actor while node is running, add actors before running the node"
+            );
+        }
+
+        let (_, event) = self
+            .kernel
+            .trader
+            .borrow_mut()
+            .register_actor_ready(actor)?;
+        Ok(event)
     }
 
     /// Adds an actor to the live node using a factory function.
@@ -3099,10 +3163,8 @@ impl LiveNode {
             );
         }
 
-        self.kernel
-            .trader
-            .borrow_mut()
-            .add_actor_from_factory(factory)
+        let actor = factory()?;
+        self.add_actor(actor)
     }
 
     /// Adds a strategy to the trader.
@@ -3120,7 +3182,22 @@ impl LiveNode {
     /// - The strategy configures one or more external order instrument IDs and the cache is already
     ///   borrowed.
     /// - The strategy's OMS override needs updating and the cache is already borrowed.
-    pub fn add_strategy<T>(&mut self, mut strategy: T) -> anyhow::Result<()>
+    pub fn add_strategy<T>(&mut self, strategy: T) -> anyhow::Result<()>
+    where
+        T: Strategy + StrategyNative + DataActorNative + Component + Debug + 'static,
+    {
+        let event = self.register_strategy_ready(strategy)?;
+        if let Some(event) = event {
+            publish_component_state_changed(&event);
+        }
+
+        Ok(())
+    }
+
+    pub(crate) fn register_strategy_ready<T>(
+        &self,
+        mut strategy: T,
+    ) -> anyhow::Result<Option<ComponentStateChanged>>
     where
         T: Strategy + StrategyNative + DataActorNative + Component + Debug + 'static,
     {
@@ -3141,20 +3218,28 @@ impl LiveNode {
             self.register_external_order_claims(strategy_id, &instrument_ids)?;
         }
 
-        if let Err(add_error) = self.kernel.trader.borrow_mut().add_strategy(strategy) {
-            if !instrument_ids.is_empty()
-                && let Err(rollback_error) =
-                    self.rollback_external_order_claims(strategy_id, &instrument_ids)
-            {
-                anyhow::bail!(
-                    "Failed to add strategy {strategy_id}: {add_error}; failed to roll back external order claims: {rollback_error}"
-                );
+        let (_, event) = match self
+            .kernel
+            .trader
+            .borrow_mut()
+            .register_strategy_ready(strategy)
+        {
+            Ok(registered) => registered,
+            Err(add_error) => {
+                if !instrument_ids.is_empty()
+                    && let Err(rollback_error) =
+                        self.rollback_external_order_claims(strategy_id, &instrument_ids)
+                {
+                    anyhow::bail!(
+                        "Failed to add strategy {strategy_id}: {add_error}; failed to roll back external order claims: {rollback_error}"
+                    );
+                }
+
+                return Err(add_error);
             }
+        };
 
-            return Err(add_error);
-        }
-
-        Ok(())
+        Ok(event)
     }
 
     /// Registers external order claims in the shared cache.
@@ -3242,10 +3327,7 @@ impl LiveNode {
             );
         }
 
-        self.kernel
-            .trader
-            .borrow_mut()
-            .add_exec_algorithm(exec_algorithm)
+        Trader::add_exec_algorithm_with_callbacks(&self.kernel.trader, exec_algorithm)
     }
 }
 
@@ -7094,6 +7176,250 @@ mod tests {
         assert_eq!(*calls.borrow(), [first, second]);
     }
 
+    #[rstest]
+    fn test_add_actor_releases_trader_borrow_before_publishing_ready() {
+        use nautilus_common::{enums::ComponentState, messages::system::ComponentStateChanged};
+        use nautilus_model::identifiers::ComponentId;
+
+        let mut node = LiveNode::build("AddActorReadyNode".to_string(), None).unwrap();
+        let actor_id = ActorId::from("READY-LIVE-ACTOR");
+        let trader = node.kernel.trader().clone();
+        let observed = Rc::new(RefCell::new(Vec::new()));
+        let observed_cb = Rc::clone(&observed);
+        msgbus::subscribe_any(
+            MessagingSwitchboard::component_state_changed_pattern(Some(ComponentId::from(
+                actor_id,
+            ))),
+            ShareableMessageHandler::from_typed(move |event: &ComponentStateChanged| {
+                observed_cb
+                    .borrow_mut()
+                    .push((event.state, trader.borrow().state()));
+            }),
+            None,
+        );
+
+        node.add_actor(DisposalActor {
+            core: DataActorCore::new(DataActorConfig {
+                actor_id: Some(actor_id),
+                ..Default::default()
+            }),
+            calls: Rc::new(RefCell::new(Vec::new())),
+            fail: false,
+        })
+        .unwrap();
+
+        assert_eq!(
+            *observed.borrow(),
+            vec![(ComponentState::Ready, ComponentState::PreInitialized)]
+        );
+        node.try_dispose().unwrap();
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_live_run_aborts_and_stops_children_when_queued_startup_observer_faults_trader() {
+        use nautilus_common::{component::component_state, nautilus_actor};
+        use nautilus_model::identifiers::ComponentId;
+
+        #[derive(Debug)]
+        struct FaultingLiveObserver {
+            core: DataActorCore,
+            trader: Rc<RefCell<Trader>>,
+            trader_component_id: ComponentId,
+        }
+
+        nautilus_actor!(FaultingLiveObserver);
+
+        impl DataActor for FaultingLiveObserver {
+            fn on_start(&mut self) -> anyhow::Result<()> {
+                self.subscribe_component_state(Some(self.trader_component_id), None);
+                Ok(())
+            }
+
+            fn on_component_state(&mut self, event: &ComponentStateChanged) -> anyhow::Result<()> {
+                if event.state == ComponentState::Running {
+                    self.trader.borrow_mut().fault()?;
+                }
+
+                Ok(())
+            }
+        }
+
+        let config = LiveNodeConfig {
+            delay_post_stop: Duration::ZERO,
+            ..Default::default()
+        };
+
+        let mut node = LiveNode::build("QueuedLiveFaultNode".to_string(), Some(config)).unwrap();
+        let observer_id = ActorId::from("LIVE-FAULT-OBS");
+        let child_id = ActorId::from("LIVE-FAULT-CHILD");
+        let trader = node.kernel.trader().clone();
+        let trader_component_id = trader.borrow().component_id();
+
+        node.add_actor(FaultingLiveObserver {
+            core: DataActorCore::new(DataActorConfig {
+                actor_id: Some(observer_id),
+                ..Default::default()
+            }),
+            trader: trader.clone(),
+            trader_component_id,
+        })
+        .unwrap();
+
+        node.add_actor(DisposalActor {
+            core: DataActorCore::new(DataActorConfig {
+                actor_id: Some(child_id),
+                ..Default::default()
+            }),
+            calls: Rc::new(RefCell::new(Vec::new())),
+            fail: false,
+        })
+        .unwrap();
+
+        let err = node.run().await.unwrap_err();
+        assert!(err.to_string().contains("RUNNING"), "{err:#}");
+        assert_eq!(trader.borrow().state(), ComponentState::Faulted);
+        assert_eq!(
+            component_state(&observer_id.inner()).unwrap(),
+            ComponentState::Stopped
+        );
+        assert_eq!(
+            component_state(&child_id.inner()).unwrap(),
+            ComponentState::Stopped
+        );
+        node.try_dispose().unwrap();
+    }
+
+    #[rstest]
+    #[case::faulted(true, ComponentState::Faulted)]
+    #[case::degraded(false, ComponentState::Stopped)]
+    #[tokio::test]
+    async fn test_live_run_stops_children_immediately_when_runtime_leaves_running(
+        #[case] fault_trader: bool,
+        #[case] expected_final_trader_state: ComponentState,
+    ) {
+        use std::time::Instant;
+
+        use nautilus_common::{component::component_state, nautilus_actor, timer::TimeEvent};
+        use nautilus_core::UnixNanos;
+        use nautilus_trading::{
+            nautilus_strategy,
+            strategy::{StrategyConfig, StrategyCore},
+        };
+
+        #[derive(Debug)]
+        struct RuntimeTransitionActor {
+            core: DataActorCore,
+            trader: Rc<RefCell<Trader>>,
+            fault_trader: bool,
+            transitioned_at: Rc<RefCell<Option<Instant>>>,
+        }
+
+        nautilus_actor!(RuntimeTransitionActor);
+
+        impl DataActor for RuntimeTransitionActor {
+            fn on_start(&mut self) -> anyhow::Result<()> {
+                let alert_ns = UnixNanos::from(self.clock().timestamp_ns().as_u64() + 10_000_000);
+                self.clock().set_time_alert_ns(
+                    "trigger_trader_transition",
+                    alert_ns,
+                    None,
+                    None,
+                )?;
+                Ok(())
+            }
+
+            fn on_time_event(&mut self, _event: &TimeEvent) -> anyhow::Result<()> {
+                *self.transitioned_at.borrow_mut() = Some(Instant::now());
+
+                if self.fault_trader {
+                    self.trader.borrow_mut().fault()?;
+                } else {
+                    self.trader.borrow_mut().degrade()?;
+                }
+
+                Ok(())
+            }
+        }
+
+        #[derive(Debug)]
+        struct StopTimingStrategy {
+            core: StrategyCore,
+            stopped_at: Rc<RefCell<Option<Instant>>>,
+        }
+
+        nautilus_strategy!(StopTimingStrategy);
+
+        impl DataActor for StopTimingStrategy {
+            fn on_stop(&mut self) -> anyhow::Result<()> {
+                *self.stopped_at.borrow_mut() = Some(Instant::now());
+                Ok(())
+            }
+        }
+
+        let delay_post_stop = Duration::from_millis(300);
+
+        let config = LiveNodeConfig {
+            delay_post_stop,
+            ..Default::default()
+        };
+
+        let mut node =
+            LiveNode::build("RuntimeTraderTransitionNode".to_string(), Some(config)).unwrap();
+        let actor_id = ActorId::from("RUNTIME-TRANSITION-ACTOR");
+        let strategy_id = StrategyId::from("RUNTIME-TRANSITION-STRAT-001");
+        let trader = node.kernel.trader().clone();
+        let transitioned_at = Rc::new(RefCell::new(None));
+        let stopped_at = Rc::new(RefCell::new(None));
+
+        node.add_actor(RuntimeTransitionActor {
+            core: DataActorCore::new(DataActorConfig {
+                actor_id: Some(actor_id),
+                ..Default::default()
+            }),
+            trader: trader.clone(),
+            fault_trader,
+            transitioned_at: transitioned_at.clone(),
+        })
+        .unwrap();
+
+        node.add_strategy(StopTimingStrategy {
+            core: StrategyCore::new(StrategyConfig {
+                strategy_id: Some(strategy_id),
+                ..Default::default()
+            }),
+            stopped_at: stopped_at.clone(),
+        })
+        .unwrap();
+
+        node.run().await.unwrap();
+
+        let transitioned_at = transitioned_at
+            .borrow()
+            .expect("runtime transition timer must have fired");
+        let stopped_at = stopped_at
+            .borrow()
+            .expect("strategy on_stop must have run during shutdown");
+
+        // Child strategy must stop immediately at shutdown initiation, well before `delay_post_stop`
+        assert!(
+            stopped_at.saturating_duration_since(transitioned_at) < delay_post_stop / 2,
+            "strategy stopped too late: {:?} vs delay_post_stop {:?}",
+            stopped_at.saturating_duration_since(transitioned_at),
+            delay_post_stop,
+        );
+        assert_eq!(trader.borrow().state(), expected_final_trader_state);
+        assert_eq!(
+            component_state(&actor_id.inner()).unwrap(),
+            ComponentState::Stopped
+        );
+        assert_eq!(
+            component_state(&strategy_id.inner()).unwrap(),
+            ComponentState::Stopped
+        );
+        node.try_dispose().unwrap();
+    }
+
     #[derive(Debug)]
     struct DisposalActor {
         core: DataActorCore,
@@ -10088,6 +10414,268 @@ mod tests {
             &order, account_id,
         )));
         (node, order, instrument)
+    }
+
+    #[derive(Clone, Copy)]
+    enum AcknowledgementDispatch {
+        Node,
+        PendingPump,
+        Shutdown,
+        Runner,
+    }
+
+    fn dispatch_acknowledgement(
+        node: &mut LiveNode,
+        path: AcknowledgementDispatch,
+        events: Vec<ExecutionEvent>,
+    ) {
+        match path {
+            AcknowledgementDispatch::Node => {
+                for event in events {
+                    node.process_exec_event(event);
+                }
+            }
+            AcknowledgementDispatch::PendingPump => {
+                let mut pending = PendingEvents::default();
+                for event in events {
+                    pending.push_exec_event(event.into(), true);
+                }
+
+                pending.drain(
+                    |event| {
+                        node.exec_manager
+                            .dispatch_exec_event(event, &node.kernel.exec_engine);
+                    },
+                    || {},
+                );
+            }
+            AcknowledgementDispatch::Shutdown => {
+                let mut channels = AsyncRunner::new().take_channels();
+
+                let mut receivers = RunnerReceivers {
+                    time_evt: &mut channels.time_evt_rx,
+                    system_evt: &mut channels.system_evt_rx,
+                    system_cmd: &mut channels.system_cmd_rx,
+                    exec_evt: &mut channels.exec_evt_rx,
+                    exec_cmd: &mut channels.exec_cmd_rx,
+                    data_evt: &mut channels.data_evt_rx,
+                    data_cmd: &mut channels.data_cmd_rx,
+                    metrics: &RunnerMetrics::default(),
+                };
+
+                LiveNode::drain_channels(
+                    &mut receivers,
+                    events.into_iter().map(Into::into),
+                    |event| {
+                        node.exec_manager
+                            .dispatch_exec_event(event, &node.kernel.exec_engine);
+                    },
+                );
+            }
+            AcknowledgementDispatch::Runner => {
+                for event in events {
+                    AsyncRunner::dispatch_exec_event(event.into());
+                }
+            }
+        }
+    }
+
+    #[rstest]
+    #[case::first(OrderStatus::Submitted, false)]
+    #[case::venue_id(OrderStatus::Submitted, true)]
+    #[case::reconciled(OrderStatus::Accepted, false)]
+    #[case::triggered(OrderStatus::Triggered, false)]
+    #[case::late(OrderStatus::Canceled, false)]
+    #[cfg_attr(
+        not(all(feature = "simulation", madsim)),
+        tokio::test(start_paused = true)
+    )]
+    #[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
+    async fn test_order_acknowledgement_before_capture(
+        #[case] evidence: OrderStatus,
+        #[case] by_venue_id: bool,
+        #[values(
+            AcknowledgementDispatch::Node,
+            AcknowledgementDispatch::PendingPump,
+            AcknowledgementDispatch::Shutdown,
+            AcknowledgementDispatch::Runner
+        )]
+        path: AcknowledgementDispatch,
+    ) {
+        use nautilus_common::msgbus::{BusTap, Endpoint, MStr, Topic};
+
+        #[derive(Default)]
+        struct AcceptanceTap(RefCell<Vec<OrderAccepted>>);
+
+        impl BusTap for AcceptanceTap {
+            fn on_publish(&self, _topic: MStr<Topic>, _message: &dyn std::any::Any) {}
+
+            fn on_send(&self, endpoint: MStr<Endpoint>, message: &dyn std::any::Any) {
+                if endpoint == MessagingSwitchboard::exec_engine_process()
+                    && let Some(OrderEventAny::Accepted(event)) = message.downcast_ref()
+                {
+                    self.0.borrow_mut().push(*event);
+                }
+            }
+        }
+
+        let (mut node, order, instrument) = if evidence == OrderStatus::Triggered {
+            // The default policy keeps the cancel in flight when a trigger confirms submission
+            venue_evidence_node_with_order_type(
+                SubmissionRecoveryPolicy::ResolveLocally,
+                OrderType::StopLimit,
+            )
+        } else {
+            venue_evidence_node(SubmissionRecoveryPolicy::RetainUnresolved)
+        };
+
+        let client_order_id = order.client_order_id();
+        let account_id = AccountId::from("TEST-001");
+        let venue_order_id = VenueOrderId::from("V-VENUE-EVIDENCE");
+        node.kernel
+            .exec_engine
+            .borrow_mut()
+            .register_client(Box::new(StubExecutionClient::new(
+                ClientId::from("TEST-EVIDENCE"),
+                account_id,
+                order.instrument_id().venue,
+                OmsType::Netting,
+                None,
+            )))
+            .unwrap();
+
+        if by_venue_id {
+            node.kernel
+                .cache
+                .borrow_mut()
+                .add_venue_order_id(&client_order_id, &venue_order_id, false)
+                .unwrap();
+        } else if evidence == OrderStatus::Accepted {
+            let report = OrderStatusReport::new(
+                account_id,
+                order.instrument_id(),
+                Some(client_order_id),
+                venue_order_id,
+                Some(order.order_side()),
+                order.order_type(),
+                order.time_in_force(),
+                OrderStatus::Accepted,
+                order.quantity(),
+                Quantity::zero(3),
+                UnixNanos::from(1),
+                UnixNanos::from(1),
+                UnixNanos::from(1),
+                None,
+            )
+            .with_price(order.price().unwrap());
+            node.process_exec_event(ExecutionEvent::Report(ExecutionReport::Order(Box::new(
+                report,
+            ))));
+        }
+
+        if matches!(evidence, OrderStatus::Accepted | OrderStatus::Triggered) {
+            node.observe_exec_command_before_dispatch(&venue_evidence_command(&order, true, false));
+            node.process_exec_event(ExecutionEvent::Order(OrderEventAny::PendingCancel(
+                OrderPendingCancelSpec::builder()
+                    .trader_id(order.trader_id())
+                    .strategy_id(order.strategy_id())
+                    .instrument_id(order.instrument_id())
+                    .client_order_id(client_order_id)
+                    .account_id(account_id)
+                    .venue_order_id(venue_order_id)
+                    .build(),
+            )));
+        }
+
+        let mut events = Vec::new();
+        if evidence == OrderStatus::Canceled {
+            events.push(ExecutionEvent::Order(TestOrderEventStubs::canceled(
+                &order,
+                account_id,
+                Some(venue_order_id),
+            )));
+        } else if evidence == OrderStatus::Triggered {
+            events.push(ExecutionEvent::Order(triggered_event(&order)));
+        }
+
+        let before = node
+            .kernel
+            .cache
+            .borrow()
+            .order_ref(&client_order_id)
+            .map(|order| (order.status(), order.events().len()))
+            .unwrap();
+
+        let OrderEventAny::Accepted(accepted) =
+            TestOrderEventStubs::accepted(&order, account_id, venue_order_id)
+        else {
+            unreachable!()
+        };
+
+        let tap = Rc::new(AcceptanceTap::default());
+        msgbus::set_bus_tap(tap.clone());
+
+        let mut incoming = accepted;
+        if by_venue_id {
+            incoming.client_order_id = ClientOrderId::from("O-MISSING");
+        }
+
+        events.push(ExecutionEvent::OrderAcknowledged(incoming));
+        dispatch_acknowledgement(&mut node, path, events);
+
+        msgbus::clear_bus_tap();
+        let after = node
+            .kernel
+            .cache
+            .borrow()
+            .order_owned(&client_order_id)
+            .unwrap();
+
+        match evidence {
+            OrderStatus::Submitted => {
+                assert_eq!(before.0, OrderStatus::Submitted);
+                assert_eq!(tap.0.borrow().as_slice(), &[accepted]);
+                assert_eq!(after.status(), OrderStatus::Accepted);
+                assert_eq!(after.events().len(), before.1 + 1);
+            }
+            OrderStatus::Accepted | OrderStatus::Triggered => {
+                assert_eq!(before.0, OrderStatus::PendingCancel);
+                assert_eq!(tap.0.borrow().as_slice(), &[]);
+                assert_eq!(after.status(), OrderStatus::PendingCancel);
+
+                if evidence == OrderStatus::Triggered {
+                    assert_eq!(after.is_triggered(), Some(true));
+                    assert_eq!(after.ts_accepted(), None);
+                    assert_eq!(after.events().len(), before.1 + 1);
+                } else {
+                    assert_eq!(after.events().len(), before.1);
+                }
+
+                // The cancel is still awaiting its outcome
+                advance_clock(Duration::from_millis(101)).await;
+                let inflight = node.exec_manager.check_inflight_orders();
+                assert_eq!(inflight.queries.len(), 1);
+                assert!(inflight.events.is_empty());
+            }
+            OrderStatus::Canceled => {
+                assert_eq!(before.0, OrderStatus::Submitted);
+                assert_eq!(tap.0.borrow().as_slice(), &[]);
+                assert_eq!(after.status(), OrderStatus::Canceled);
+                assert_eq!(after.ts_accepted(), None);
+                assert_eq!(after.events().len(), before.1 + 1);
+                let fill = OrderFilledTestBuilder::new(&after, &instrument)
+                    .last_qty(order.quantity())
+                    .last_px(order.price().unwrap())
+                    .build();
+                node.process_exec_event(ExecutionEvent::Order(fill));
+                let cache = node.kernel.cache.borrow();
+                let filled = cache.order_ref(&client_order_id).unwrap();
+                assert_eq!(filled.status(), OrderStatus::Filled);
+                assert_eq!(filled.filled_qty(), order.quantity());
+                assert_eq!(filled.events().len(), before.1 + 2);
+            }
+            _ => unreachable!(),
+        }
     }
 
     #[rstest]

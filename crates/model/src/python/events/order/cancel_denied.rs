@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -13,11 +13,9 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use std::str::FromStr;
-
 use nautilus_core::{
     UUID4,
-    python::{IntoPyObjectNautilusExt, serialization::from_dict_pyo3, to_pyvalue_err},
+    python::{IntoPyObjectNautilusExt, serialization::from_dict_pyo3},
 };
 use pyo3::{basic::CompareOp, prelude::*, types::PyDict};
 use ustr::Ustr;
@@ -49,22 +47,20 @@ impl OrderCancelDenied {
         venue_order_id: Option<VenueOrderId>,
         account_id: Option<AccountId>,
         causation_id: Option<UUID4>,
-    ) -> PyResult<Self> {
-        let reason = Ustr::from_str(reason).map_err(to_pyvalue_err)?;
-
-        Ok(Self::new(
+    ) -> Self {
+        Self::new(
             trader_id,
             strategy_id,
             instrument_id,
             client_order_id,
-            reason,
+            Ustr::from(reason),
             event_id,
             ts_event.into(),
             ts_init.into(),
             venue_order_id,
             account_id,
             causation_id,
-        ))
+        )
     }
 
     fn __richcmp__(&self, other: &Self, op: CompareOp, py: Python<'_>) -> Py<PyAny> {
@@ -172,11 +168,7 @@ impl OrderCancelDenied {
             self.venue_order_id.map(|id| id.to_string()),
         )?;
         dict.set_item("account_id", self.account_id.map(|id| id.to_string()))?;
-        match self.causation_id {
-            Some(causation_id) => dict.set_item("causation_id", causation_id.to_string())?,
-            None => dict.set_item("causation_id", py.None())?,
-        }
-
+        dict.set_item("causation_id", self.causation_id.map(|x| x.to_string()))?;
         Ok(dict.into())
     }
 }

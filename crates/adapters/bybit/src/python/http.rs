@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -847,17 +847,23 @@ impl BybitHttpClient {
         })
     }
 
-    /// Cancel all orders for an instrument.
+    /// Cancels all orders for an instrument.
     ///
-    /// Returns available order history after Bybit accepts the request. The reports may omit
-    /// recent cancellations. Use `query_order` to confirm an order's status.
+    /// For Spot, the client requests cancellation of waiting stops first and active orders
+    /// second. Both requests and the history lookup share the HTTP timeout. The first request
+    /// can use up to half the remaining time.
+    ///
+    /// Returns available order history after Bybit accepts the cancel requests. The reports
+    /// may omit recent cancellations. Use `query_order` to confirm an
+    /// order's status.
     ///
     /// # Errors
     ///
     /// Returns an error if:
-    /// - Credentials are missing.
-    /// - The request fails.
-    /// - The API returns an error.
+    /// - Credentials are missing, the instrument is not in the cache, or its symbol is invalid.
+    /// - A cancel request fails, even if the other Spot request succeeds.
+    /// - The shared Spot timeout expires.
+    /// - The history lookup or report parsing fails after Bybit accepts the cancel requests.
     #[pyo3(name = "cancel_all_orders")]
     fn py_cancel_all_orders<'py>(
         &self,

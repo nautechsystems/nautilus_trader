@@ -760,26 +760,32 @@ See [chase trigger orders](#chase-trigger-orders) for futures and swaps.
 ### Spread orders
 
 OKX spread instruments use a separate spread trading order book and API family. The
-execution client routes spread orders by spread instrument ID, for example
+execution client routes spread orders by spread instrument ID, such as the historical symbol
 `ETH-USD-SWAP_ETH-USD-261225.OKX`, through the HTTP `/api/v5/sprd/*` endpoints.
 
 The adapter uses OKX's spread REST endpoints for submit, cancel, mass cancel, order
 status, and trade reports. With `load_spreads=True`, the execution client subscribes to the business WebSocket
 [`sprd-orders` channel](https://www.okx.com/docs-v5/en/#spread-trading-websocket-private-channel-order-channel)
-and includes spreads in order status and fill report requests that omit the instrument ID. Startup
-reconciliation uses these requests. See [Execution client](#execution-client) for configuration.
+and includes spreads in order status and fill report requests that omit the instrument ID.
+See [Execution client](#execution-client) for configuration.
 
-OKX `sprd-orders` WebSocket updates do not include fee fields. The adapter fails closed and discards the whole
-update, so it emits neither a fill event nor an order-state update. Startup reconciliation recovers the order
-from REST. Set `open_check_interval_secs` to poll open orders continuously. Historical and reconciliation fill
-reports from the REST
-[`sprd/trades` endpoint](https://www.okx.com/docs-v5/en/#spread-trading-rest-api-get-trades-last-7-days) include OKX fee
-data.
+The `sprd-orders` WebSocket channel omits fees. The adapter discards `filled` and `partially_filled`
+updates that report a new fill. Cancellation updates can still produce a cancellation event.
+Startup reconciliation recovers spread orders and fills from REST. For periodic open-order checks,
+set `LiveExecutionEngineConfig.open_check_interval_secs`. See [Reconciliation](#reconciliation).
+
+The adapter skips rejected trades from the REST
+[`GET /api/v5/sprd/trades`](https://www.okx.com/docs-v5/en/#spread-trading-rest-api-get-trades-last-7-days)
+response. It combines both legs' fees and rebates into one commission in the reported currency.
+
+The fill report request fails if a required fill has missing or invalid leg fee data, fees in different
+currencies, or a total that the adapter cannot represent exactly. During startup, this prevents reconciliation.
 
 Supported spread order instructions:
 
 - `LIMIT` with GTC time-in-force.
-- `LIMIT` with IOC time-in-force.
+- `LIMIT` with IOC time-in-force. A priced IOC appears as `LIMIT` in order status reports, including at
+  zero or a negative price.
 - `LIMIT` with post-only execution.
 
 Spread order lists, conditional orders, FOK time-in-force, and modify requests are not
@@ -789,7 +795,6 @@ Relevant OKX docs:
 
 - [Spread order placement](https://www.okx.com/docs-v5/en/#spread-trading-rest-api-place-order).
 - [Spread order details](https://www.okx.com/docs-v5/en/#spread-trading-rest-api-get-order-details).
-- [Spread order channel](https://www.okx.com/docs-v5/en/#spread-trading-websocket-private-channel-order-channel).
 
 ### Execution instructions
 
@@ -1026,16 +1031,21 @@ Spot orders funded by cash use these trade modes (`tdMode`):
 | Multi-currency margin | `3`      | `cross`       |
 | Portfolio margin      | `4`      | `cross`       |
 
-Spot market buys and sells use `quote_quantity=False` for base units and `True` for quote units.
-Single and batch submissions map this intent to the same quantity units.
-Base-sized sells use OKX's default base units; other explicit sizing requests use `tgtCcy`.
-Select the trade mode for the account from the table above; selecting quantity units does not change
-the trade mode.
+:::warning[Futures-mode spot margin]
+OKX blocks opening or increasing cross or isolated spot margin positions in Futures mode
+(`acctLv=2`). You can still add or remove margin and manually close existing positions.
+See [OKX's Futures mode notice](https://www.okx.com/help/okx-to-discontinue-spot-margin-trading-in-futures-mode).
+:::
 
-Both units work for cash-funded spot in Spot and Futures account modes and for spot orders in
-Multi-currency margin mode (`acctLv=3`) with `tdMode=cross`.
-In Futures mode, spot orders with `tdMode=cross` or `isolated` are native `MARGIN` orders.
-Market buys use quote units and market sells use base units. OKX rejects the opposite units with `59110`.
+For cash-funded spot in Spot and Futures account modes (`tdMode=cash`) and spot orders in
+Multi-currency margin mode (`acctLv=3`, `tdMode=cross`), market buys and sells use
+`quote_quantity=False` for base units and `True` for quote units. Single and batch submissions use the
+same units. Base-sized sells use OKX's default base units. Other explicit sizing requests use
+`tgtCcy`. Select the trade mode for the account independently of the quantity units.
+
+In Futures mode, OKX treats spot orders with `tdMode=cross` or `isolated` as native `MARGIN` orders.
+For permitted orders on existing positions, market buys use quote units and market sells use base
+units. OKX rejects the opposite units with `59110`.
 Portfolio margin, borrowing-enabled Spot mode, and `spot_isolated` sizing require separate venue
 validation before use.
 
@@ -1044,8 +1054,13 @@ require quote units for market buys and base units for market sells. Other expli
 locally. This rule applies to that low-level argument, not the execution config's `instrument_types`.
 See OKX's [market order quantity units](https://www.okx.com/docs-v5/en/#order-book-trading-trade-post-place-order).
 
-For native Futures-mode margin orders over HTTP, use `place_order` with `ccy` set to the margin
-currency. `place_order_with_domain_types` omits `ccy`; requests with native quantity units reject with `50014`.
+For permitted regular HTTP orders in isolated `MARGIN` or Futures-mode cross `MARGIN`, set `ccy` to
+the margin currency with Rust `OKXHttpClient::place_order`. Leave `tgt_ccy` unset in that request
+for native `MARGIN` market orders. The execution client's WebSocket route sends `tgtCcy` for spot
+market buys, including buys in `cross` and `isolated`.
+
+Rust `place_order_with_domain_types` and Python `OKXHttpClient.place_order` omit `ccy`.
+OKX rejects the request with `50014` when `ccy` is required.
 
 Keep auto-borrow off in modes 3 and 4 to prevent borrowing beyond the cash balance.
 
@@ -1062,7 +1077,8 @@ for alternatives.
 
 #### Trade modes overview
 
-The Python execution config selects trade modes as follows:
+The Python execution config selects trade modes as follows. OKX applies the account-mode
+restrictions above to the selected trade mode.
 
 | Instrument         | Trade mode | Configuration                                                         |
 | ------------------ | ---------- | --------------------------------------------------------------------- |
@@ -1087,8 +1103,11 @@ exec_config = OKXExecutionClientConfig(
 )
 ```
 
-Cash spot requires Spot or Futures account mode. For Multi-currency or Portfolio margin, enable spot
-margin and select `CROSS`; `None` defaults to `ISOLATED`, which these account modes do not support.
+`tdMode=cash` requires Spot or Futures account mode. For spot orders in Multi-currency or Portfolio
+margin mode, enable spot margin and select `CROSS`. An unset `margin_mode` selects `ISOLATED`, which
+OKX rejects for spot margin in these account modes.
+See the [OKX API changelog](https://www.okx.com/docs-v5/log_en/#2025-07-30).
+
 Selecting `MARGIN` or setting `use_spot_margin=True` applies `margin_mode` to spot orders throughout that
 client and selects Nautilus margin accounting. Use separate clients if cash and margin spot orders need
 different defaults. The factory derives the Nautilus account type for accounting; it does not change OKX's
@@ -1097,8 +1116,8 @@ different defaults. The factory derives the Nautilus account type for accounting
 :::warning
 **Manual trade mode override**: You can override the trade mode per order with
 `params={"td_mode": "..."}`. This bypasses adapter selection and can lead to order
-rejection when the value does not match the account or instrument, such as `isolated` in
-Multi-currency or Portfolio margin mode.
+rejection when the value does not match the account or instrument, such as `isolated` for spot margin
+in Multi-currency or Portfolio margin mode.
 
 Only use manual override for requirements that cannot be met through configuration.
 For long/short derivative orders, the override must match the configured margin mode.
@@ -1222,8 +1241,10 @@ Derivative algo orders require contract quantity; quote quantity is denied local
 These algo rules do not restrict ordinary market orders.
 Ordinary spot market orders also support quote-sized sells.
 Neither size unit guarantees a full fill. OKX documents balance-based size reduction for `trigger` orders.
-For Futures-mode spot-margin `STOP_MARKET` and `MARKET_IF_TOUCHED` buys, use quote quantity:
-OKX rejects `base_ccy` with `59110`. Use `tdMode=cash` in Futures mode for base-sized buys.
+OKX rejects strategy orders that would open or increase a Futures-mode spot margin position when
+they trigger or execute. The native sizing rule for Futures-mode spot margin `STOP_MARKET` and
+`MARKET_IF_TOUCHED` buys requires quote quantity. OKX rejects `base_ccy` with `59110`.
+In Futures mode, cash spot supports base-sized buys with `tdMode=cash`.
 
 Execution-client orders use `quote_quantity` and emit `OrderDenied` when local validation fails.
 Rust `OKXHttpClient::place_algo_order_with_domain_types` requires the flag. Python
@@ -1268,9 +1289,9 @@ that context emit `OrderModifyDenied` locally. Trailing-stop algo amendments als
 
 The adapter denies feeds other than default, last, mark, and index before submission. It also denies
 mark/index on cash-spot and trailing orders. For other spot orders in `cross` or `isolated`, it forwards
-mark/index to OKX. Futures-mode spot-margin `STOP_MARKET`/`MARKET_IF_TOUCHED` buys and derivative
-stop/touched orders support them. OKX rejects them for Multi-currency spot buys and documents Last only
-for `SPOT` `trigger` orders.
+mark/index to OKX. Eligible Futures-mode spot margin `STOP_MARKET` and `MARKET_IF_TOUCHED` buys and
+derivative stop/touched orders support them. OKX rejects them for Multi-currency spot buys and
+documents Last only for `SPOT` `trigger` orders.
 
 Stop and touched orders use these sources where the account, instrument, and order type support them:
 
@@ -1990,6 +2011,15 @@ For `/api/v5/trade/fills` and `/api/v5/trade/fills-history`, `begin` and `end` f
 generation time (`ts`). Reports from these endpoints use the execution time (`fillTime`) for
 `ts_event`, or use `ts` when `fillTime` is absent. The adapter converts either value from Unix
 milliseconds to nanoseconds. A report's `ts_event` can fall outside the requested window.
+
+Both fill endpoints return empty `ordId` and `clOrdId` for block trades. The adapter skips an in-scope
+fill in the requested window if `ordId` is empty and logs its instrument and trade ID. Skipping such
+a fill marks the whole bounded startup history incomplete.
+
+Startup still reconciles explicit position reports. For instruments without a position report to apply,
+the remaining bounded fills can update only order state. A cached spot or margin position can therefore
+remain open after it closes at OKX while the node is offline. See
+[Bounded history safety](../concepts/execution/reconciliation.md#bounded-history-safety).
 
 Order reconciliation, including startup, does not infer executions from order status. Executions retain
 the venue trade IDs and fees provided by private updates or fill reports. Queries do not request

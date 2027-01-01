@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -24,6 +24,7 @@ use nautilus_common::{
 use nautilus_core::{UUID4, UnixNanos};
 use nautilus_finfeed::{
     common::symbol::to_instrument_id, data::FinFeedDataClient, http::client::FinFeedHttpConfig,
+    websocket::client::FinFeedWsConfig,
 };
 use nautilus_model::{
     data::{BarType, Data},
@@ -39,20 +40,18 @@ use tokio::io::AsyncWriteExt;
 use super::{
     data::response,
     dst::{HttpPeer, bind_peer, read_request},
-    polling::connected_selection,
+    polling::{connected_selection, connected_selection_ws},
+    websocket::WsPeerServer,
 };
 
 const EXCHANGES: &str = include_str!("../../test_data/exchanges.json");
 const MARKET: &str = include_str!("../../test_data/polymarket-market.json");
-const ACTIVITY: &str = include_str!("../../test_data/poll-activity.json");
 const BOOK: &str = include_str!("../../test_data/poll-book.json");
 const PERIODS: &str = include_str!("../../test_data/periods.json");
 const EMPTY: &str = include_str!("../../test_data/empty.json");
 const MARKET_ID: &str = "TEST-OUTCOME_NO";
 
 #[rstest]
-#[case("Closed", "activity", false, false)]
-#[case("Resolved", "activity", true, false)]
 #[case("Closed", "book", true, false)]
 #[case("Resolved", "book", false, false)]
 #[case("Closed", "periods", false, false)]
@@ -70,14 +69,18 @@ async fn terminal_refresh_cancels_all_feeds_and_retains_history_across_reconnect
 ) {
     let blocked = 2 + usize::from(inflight == "bars");
     let (peer, http, mut observed, release) = terminal_peer(metadata(status), inflight, 4).await;
-    let (mut client, mut receiver) = connected_selection(http, vec![MARKET_ID.into()], 100).await;
+    let ws_peer = WsPeerServer::start().await;
 
-    if !restart && matches!(inflight, "activity" | "book") {
-        let target = if inflight == "activity" {
-            format!("/v1/activity/POLYMARKET/{MARKET_ID}/latest?limit=100")
-        } else {
-            format!("/v1/orderbook/POLYMARKET/{MARKET_ID}/current")
-        };
+    let ws = FinFeedWsConfig {
+        polymarket_url: ws_peer.url.clone().into(),
+        ..Default::default()
+    };
+
+    let (mut client, mut receiver) =
+        connected_selection_ws(http, ws, vec![MARKET_ID.into()], 100).await;
+
+    if !restart && inflight == "book" {
+        let target = format!("/v1/orderbook/POLYMARKET/{MARKET_ID}/current");
 
         let request = peer
             .cancel_request(
@@ -85,15 +88,7 @@ async fn terminal_refresh_cancels_all_feeds_and_retains_history_across_reconnect
                 &target,
                 |client| subscribe(client, inflight).unwrap(),
                 |client| {
-                    subscribe(
-                        client,
-                        if inflight == "activity" {
-                            "trade"
-                        } else {
-                            "depth"
-                        },
-                    )
-                    .unwrap();
+                    subscribe(client, "depth").unwrap();
                 },
             )
             .await;
@@ -107,7 +102,6 @@ async fn terminal_refresh_cancels_all_feeds_and_retains_history_across_reconnect
     }
 
     let poll_path = match inflight {
-        "activity" => "/latest?limit=100",
         "book" => "/current",
         "periods" => "/ohlcv/periods",
         "bars" => "/latest?period_id=1SEC&limit=101",
@@ -177,7 +171,7 @@ async fn terminal_refresh_cancels_all_feeds_and_retains_history_across_reconnect
 
     if restart {
         assert_eq!(polls, 2);
-    } else if matches!(inflight, "activity" | "book") {
+    } else if inflight == "book" {
         assert!((1..=2).contains(&polls));
     } else {
         assert_eq!(polls, 1);
@@ -203,16 +197,16 @@ async fn nonterminal_refresh_replaces_inflight_context_and_keeps_subscription(
         vec![
             EXCHANGES.into(),
             MARKET.into(),
-            include_str!("../../test_data/poll-older.json").into(),
+            BOOK.into(),
             metadata(status),
-            ACTIVITY.into(),
+            include_str!("../../test_data/poll-book-replacement.json").into(),
         ],
         2,
     )
     .await;
     let (mut client, mut receiver) =
         connected_selection(http, vec![MARKET_ID.into()], 10_000).await;
-    subscribe(&mut client, "activity").unwrap();
+    subscribe(&mut client, "book").unwrap();
 
     for index in 0..3 {
         assert_eq!(observed.recv().await.unwrap(), index);
@@ -221,31 +215,21 @@ async fn nonterminal_refresh_replaces_inflight_context_and_keeps_subscription(
     refresh(&client, false);
     assert_definition(response(&mut receiver).await, expected_status);
     release.send(()).unwrap();
-    let mut data = Vec::new();
 
-    for _ in 0..2 {
-        let DataEvent::Data(Data::Quote(quote)) =
-            time::timeout(Duration::from_secs(5), receiver.recv())
-                .await
-                .unwrap()
-                .unwrap()
-        else {
-            panic!("expected fresh quote")
-        };
-
-        data.push(quote);
-    }
+    let DataEvent::Data(Data::BookDeltas(deltas)) =
+        time::timeout(Duration::from_secs(5), receiver.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    else {
+        panic!("expected fresh book deltas")
+    };
 
     client.disconnect().await.unwrap();
     let requests = peer.await.unwrap();
     assert_eq!(requests.len(), 5);
-    assert_eq!(
-        data.iter()
-            .map(|q| q.bid_price.to_string())
-            .collect::<Vec<_>>(),
-        ["0.3000", "0.3100"]
-    );
-    assert!(data.iter().all(|q| q.instrument_id == id()));
+    assert_eq!(deltas.instrument_id, id());
+    assert_eq!(deltas.deltas.len(), 2);
     assert!(receiver.try_recv().is_err());
 }
 
@@ -255,13 +239,22 @@ async fn nonterminal_refresh_replaces_inflight_context_and_keeps_subscription(
 #[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
 #[cfg_attr(not(all(feature = "simulation", madsim)), tokio::test)]
 async fn reconnect_observes_terminal_before_restoring_retained_feeds(#[case] status: &str) {
-    let (peer, http, mut observed, release) = terminal_peer(metadata(status), "activity", 2).await;
-    let (mut client, mut receiver) = connected_selection(http, vec![MARKET_ID.into()], 100).await;
+    let (peer, http, mut observed, release) = terminal_peer(metadata(status), "book", 2).await;
+    let ws_peer = WsPeerServer::start().await;
+
+    let ws = FinFeedWsConfig {
+        polymarket_url: ws_peer.url.clone().into(),
+        ..Default::default()
+    };
+
+    let (mut client, mut receiver) =
+        connected_selection_ws(http, ws, vec![MARKET_ID.into()], 100).await;
+
     for feed in ["activity", "trade", "book", "depth", "bars"] {
         subscribe(&mut client, feed).unwrap();
     }
 
-    wait_for_poll(&mut observed, "/latest?limit=100").await;
+    wait_for_poll(&mut observed, "/current").await;
 
     client.disconnect().await.unwrap();
     client.connect().await.unwrap();
@@ -286,9 +279,9 @@ async fn reconnect_observes_terminal_before_restoring_retained_feeds(#[case] sta
     assert_eq!(targets[1], format!("/v1/markets/POLYMARKET/{MARKET_ID}"));
     assert_eq!(&targets[targets.len() - 2..], &targets[..2]);
     assert!(
-        targets[2..targets.len() - 2].iter().all(
-            |target| *target == format!("/v1/activity/POLYMARKET/{MARKET_ID}/latest?limit=100")
-        )
+        targets[2..targets.len() - 2]
+            .iter()
+            .all(|target| *target == format!("/v1/orderbook/POLYMARKET/{MARKET_ID}/current"))
     );
     client.disconnect().await.unwrap();
     assert!(receiver.try_recv().is_err());
@@ -301,22 +294,23 @@ async fn shutdown_cancels_refresh_without_deactivating_the_next_generation() {
         vec![
             EXCHANGES.into(),
             MARKET.into(),
-            ACTIVITY.into(),
+            BOOK.into(),
             metadata("Resolved"),
             EXCHANGES.into(),
             MARKET.into(),
-            include_str!("../../test_data/poll-older.json").into(),
+            include_str!("../../test_data/poll-book-replacement.json").into(),
         ],
         3,
     )
     .await;
     let (mut client, mut receiver) =
         connected_selection(http, vec![MARKET_ID.into()], 10_000).await;
-    subscribe(&mut client, "activity").unwrap();
+    subscribe(&mut client, "book").unwrap();
 
-    for _ in 0..2 {
-        assert!(matches!(receiver.recv().await.unwrap(), DataEvent::Data(_)));
-    }
+    assert!(matches!(
+        receiver.recv().await.unwrap(),
+        DataEvent::Data(Data::BookDeltas(_))
+    ));
 
     refresh(&client, false);
 
@@ -334,17 +328,16 @@ async fn shutdown_cancels_refresh_without_deactivating_the_next_generation() {
     assert_eq!(instrument.info().unwrap().get_str("status"), Some("Open"));
     release.send(()).unwrap();
 
-    let DataEvent::Data(Data::Quote(quote)) =
+    let DataEvent::Data(Data::BookDeltas(deltas)) =
         time::timeout(Duration::from_secs(5), receiver.recv())
             .await
             .unwrap()
             .unwrap()
     else {
-        panic!("expected resumed quote")
+        panic!("expected resumed book deltas")
     };
 
-    assert_eq!(quote.instrument_id, id());
-    assert_eq!(quote.bid_price.to_string(), "0.2000");
+    assert_eq!(deltas.instrument_id, id());
     client.disconnect().await.unwrap();
     assert_eq!(peer.await.unwrap().len(), 7);
     assert!(receiver.try_recv().is_err());
@@ -356,26 +349,43 @@ async fn terminal_refresh_preserves_another_outcomes_inflight_poll() {
     let other_market = "OTHER_NO";
     let other_id = to_instrument_id("POLYMARKET", other_market).unwrap();
     let other = super::polling::second_definition(other_market);
+    let mut other_book: Value = serde_json::from_str(BOOK).unwrap();
+    other_book["market_id"] = other_market.into();
     let (peer, http, mut observed, release) = refresh_peer(
         vec![
             EXCHANGES.into(),
             MARKET.into(),
             other,
-            ACTIVITY.into(),
+            other_book.to_string(),
             metadata("Resolved"),
         ],
         3,
     )
     .await;
-    let (mut client, mut receiver) =
-        connected_selection(http, vec![MARKET_ID.into(), other_market.into()], 10_000).await;
+    let ws_peer = WsPeerServer::start().await;
+
+    let ws = FinFeedWsConfig {
+        polymarket_url: ws_peer.url.clone().into(),
+        ..Default::default()
+    };
+
+    let (mut client, mut receiver) = connected_selection_ws(
+        http,
+        ws,
+        vec![MARKET_ID.into(), other_market.into()],
+        10_000,
+    )
+    .await;
     client
-        .subscribe_quotes(SubscribeQuotes::new(
+        .subscribe_book_deltas(SubscribeBookDeltas::new(
             other_id,
+            BookType::L2_MBP,
             Some(client.client_id()),
             None,
             UUID4::new(),
             UnixNanos::from(0),
+            None,
+            false,
             None,
             None,
         ))
@@ -393,24 +403,20 @@ async fn terminal_refresh_preserves_another_outcomes_inflight_poll() {
     assert_definition(response(&mut receiver).await, "Resolved");
     release.send(()).unwrap();
 
-    for expected in ["0.3000", "0.3100"] {
-        let DataEvent::Data(Data::Quote(quote)) =
-            time::timeout(Duration::from_secs(5), receiver.recv())
-                .await
-                .unwrap()
-                .unwrap()
-        else {
-            panic!("expected unaffected outcome quote")
-        };
+    let DataEvent::Data(Data::BookDeltas(deltas)) =
+        time::timeout(Duration::from_secs(5), receiver.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    else {
+        panic!("expected unaffected outcome book deltas")
+    };
 
-        assert_eq!(quote.instrument_id, other_id);
-        assert_eq!(quote.bid_price.to_string(), expected);
-    }
-
+    assert_eq!(deltas.instrument_id, other_id);
     client.disconnect().await.unwrap();
     let requests = peer.await.unwrap();
     assert_eq!(requests.len(), 5);
-    assert!(requests[3].contains("/OTHER_NO/latest?limit=100"));
+    assert!(requests[3].contains("/OTHER_NO/current"));
     assert!(receiver.try_recv().is_err());
 }
 
@@ -432,7 +438,7 @@ async fn unsupported_refresh_keeps_prior_definition_and_polling(
         (200, MARKET.to_owned(), Duration::ZERO),
         (200, market.to_string(), Duration::ZERO),
         (200, MARKET.to_owned(), Duration::ZERO),
-        (200, ACTIVITY.to_owned(), Duration::ZERO),
+        (200, BOOK.to_owned(), Duration::ZERO),
     ])
     .await;
     let (mut client, mut receiver) =
@@ -445,22 +451,18 @@ async fn unsupported_refresh_keeps_prior_definition_and_polling(
 
     refresh(&client, false);
     assert_definition(response(&mut receiver).await, "Open");
-    subscribe(&mut client, "activity").unwrap();
+    subscribe(&mut client, "book").unwrap();
 
-    for expected in ["0.3000", "0.3100"] {
-        let DataEvent::Data(Data::Quote(quote)) =
-            time::timeout(Duration::from_secs(5), receiver.recv())
-                .await
-                .unwrap()
-                .unwrap()
-        else {
-            panic!("expected quote after rejected refresh")
-        };
+    let DataEvent::Data(Data::BookDeltas(deltas)) =
+        time::timeout(Duration::from_secs(5), receiver.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    else {
+        panic!("expected book deltas after rejected refresh")
+    };
 
-        assert_eq!(quote.instrument_id, id());
-        assert_eq!(quote.bid_price.to_string(), expected);
-    }
-
+    assert_eq!(deltas.instrument_id, id());
     client.disconnect().await.unwrap();
     assert_eq!(peer.await.unwrap().len(), 5);
     assert!(receiver.try_recv().is_err());
@@ -662,8 +664,6 @@ async fn terminal_peer(
                 (EMPTY, false)
             } else if target == "/v1/ohlcv/periods" {
                 (PERIODS, inflight != "bars")
-            } else if target == format!("/v1/activity/POLYMARKET/{MARKET_ID}/latest?limit=100") {
-                (ACTIVITY, true)
             } else if target == format!("/v1/orderbook/POLYMARKET/{MARKET_ID}/current") {
                 (BOOK, true)
             } else if target

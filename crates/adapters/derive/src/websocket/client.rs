@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -15,11 +15,11 @@
 
 //! WebSocket client for the Derive JSON-RPC stream.
 //!
-//! [`DeriveWebSocketClient`] orchestrates the connection lifecycle and exposes
-//! a typed surface for `public/login` + the initial `ticker` channel. The
-//! actual I/O runs in `super::handler::FeedHandler`; the client communicates
-//! with it through an unbounded command channel and consumes
-//! [`DeriveWsMessage`] events.
+//! [`DeriveWebSocketClient`] orchestrates connection lifecycle, session
+//! authentication, reconnection recovery, public market-data subscriptions,
+//! and authenticated execution RPCs. The actual I/O runs in
+//! `super::handler::FeedHandler`; the client communicates with it through an
+//! unbounded command channel and consumes [`DeriveWsMessage`] events.
 
 use std::{
     fmt::Debug,
@@ -33,8 +33,6 @@ use std::{
 use alloy::signers::local::PrivateKeySigner;
 use arc_swap::ArcSwap;
 use nautilus_common::live::dst::time;
-#[cfg(test)]
-use nautilus_common::live::get_runtime;
 use nautilus_core::{
     UUID4, UnixNanos,
     string::secret::{REDACTED, SecretString},
@@ -65,14 +63,11 @@ use zeroize::Zeroizing;
 
 use super::{
     error::{DeriveWsError, RequestResult, Result},
-    handler::{
-        DeriveWsMessage, FeedHandler, HandlerCommand, PendingResponse, orderbook_subscribe_params,
-        ticker_subscribe_params, trades_subscribe_params,
-    },
+    handler::{DeriveWsMessage, FeedHandler, HandlerCommand, PendingResponse},
     messages::{
         DeriveWsChannel, WsLoginParams, WsLoginResult, WsSetCancelOnDisconnectParams,
         WsSetCancelOnDisconnectResult, WsSubscribeParams, WsSubscribeResult, WsUnsubscribeParams,
-        WsUnsubscribeResult, methods, orderbook_channel, ticker_channel, trades_channel,
+        WsUnsubscribeResult, methods,
     },
 };
 use crate::{
@@ -494,32 +489,7 @@ impl DeriveWebSocketClient {
             .store(UNAUTHENTICATED_CONNECTION_EPOCH, Ordering::Release);
 
         let (epoch_handler, raw_rx) = channel_epoch_message_handler();
-        let headers = create_standard_nautilus_headers();
-        let url = Url::parse(self.url.expose())
-            .map_err(|_| DeriveWsError::transport("invalid Derive WebSocket URL"))?;
-
-        let cfg = WebSocketConfig {
-            url: url.into(),
-            headers,
-            heartbeat_interval_secs: Some(WS_HEARTBEAT_SECS),
-            heartbeat_payload: None,
-            connect_timeout_ms: Some(self.connect_timeout.as_millis() as u64),
-            reconnect_delay_initial_ms: Some(RECONNECT_BASE_BACKOFF.as_millis() as u64),
-            reconnect_delay_max_ms: Some(RECONNECT_MAX_BACKOFF.as_millis() as u64),
-            reconnect_backoff_factor: Some(RECONNECT_BACKOFF_FACTOR),
-            reconnect_jitter_ms: Some(RECONNECT_JITTER_MS),
-            reconnect_max_attempts: None,
-            heartbeat_timeout_secs: Some(WS_HEARTBEAT_TIMEOUT.as_secs()),
-            idle_timeout_ms: None,
-            writer_capacity: None,
-            backend: self.transport_backend,
-            proxy_url: self
-                .proxy_url
-                .as_ref()
-                .map(|value| value.expose_secret().to_owned()),
-            max_message_size_bytes: None,
-            max_frame_size_bytes: None,
-        };
+        let cfg = self.build_websocket_config()?;
 
         // Rate limiting runs caller-side via `self.rate_limiter` before frames
         // are enqueued, so the network client's own limiter is left unconfigured
@@ -582,7 +552,7 @@ impl DeriveWebSocketClient {
                 .map(|_| reconnect_handle.clone()),
         };
 
-        let handler = FeedHandler::new_with_send_task(
+        let handler = FeedHandler::new(
             Arc::clone(&self.signal),
             cmd_rx,
             raw_rx,
@@ -615,17 +585,9 @@ impl DeriveWebSocketClient {
         }
 
         if let Some(creds) = self.credentials.clone() {
-            let epoch = match login_via_handler(
-                &self.rate_limiter,
-                &cmd_tx,
-                &self.auth_tracker,
-                &self.authenticated_epoch,
-                &connection_mode,
-                &connection_epoch,
-                &creds,
-                self.request_timeout,
-            )
-            .await
+            let epoch = match self
+                .authenticate_session(&cmd_tx, &connection_mode, &connection_epoch, &creds)
+                .await
             {
                 Ok(epoch) => epoch,
                 Err(e) => {
@@ -646,6 +608,84 @@ impl DeriveWebSocketClient {
 
         setup_guard.disarm();
         Ok(())
+    }
+
+    fn build_websocket_config(&self) -> Result<WebSocketConfig> {
+        let headers = create_standard_nautilus_headers();
+        let url = Url::parse(self.url.expose())
+            .map_err(|_| DeriveWsError::transport("invalid Derive WebSocket URL"))?;
+
+        Ok(WebSocketConfig {
+            url: url.into(),
+            headers,
+            heartbeat_interval_secs: Some(WS_HEARTBEAT_SECS),
+            heartbeat_payload: None,
+            connect_timeout_ms: Some(self.connect_timeout.as_millis() as u64),
+            reconnect_delay_initial_ms: Some(RECONNECT_BASE_BACKOFF.as_millis() as u64),
+            reconnect_delay_max_ms: Some(RECONNECT_MAX_BACKOFF.as_millis() as u64),
+            reconnect_backoff_factor: Some(RECONNECT_BACKOFF_FACTOR),
+            reconnect_jitter_ms: Some(RECONNECT_JITTER_MS),
+            reconnect_max_attempts: None,
+            heartbeat_timeout_secs: Some(WS_HEARTBEAT_TIMEOUT.as_secs()),
+            idle_timeout_ms: None,
+            writer_capacity: None,
+            backend: self.transport_backend,
+            proxy_url: self
+                .proxy_url
+                .as_ref()
+                .map(|value| value.expose_secret().to_owned()),
+            max_message_size_bytes: None,
+            max_frame_size_bytes: None,
+        })
+    }
+
+    async fn authenticate_session(
+        &self,
+        cmd_tx: &tokio::sync::mpsc::UnboundedSender<HandlerCommand>,
+        connection_mode: &AtomicU8,
+        connection_epoch: &AtomicU64,
+        creds: &DeriveWsCredentials,
+    ) -> Result<u64> {
+        let _receiver = self.auth_tracker.begin();
+        let expected_epoch = connection_epoch.load(Ordering::Acquire);
+
+        match send_login_request(
+            &self.rate_limiter,
+            cmd_tx,
+            creds,
+            self.request_timeout,
+            expected_epoch,
+        )
+        .await
+        {
+            Ok(())
+                if complete_session_authentication(
+                    &self.auth_tracker,
+                    &self.authenticated_epoch,
+                    connection_mode,
+                    connection_epoch,
+                    expected_epoch,
+                ) =>
+            {
+                log::debug!("Derive WebSocket authenticated");
+                Ok(expected_epoch)
+            }
+            Ok(()) => {
+                let e = DeriveWsError::transport(
+                    "connection changed while completing WebSocket authentication",
+                );
+                self.authenticated_epoch
+                    .store(UNAUTHENTICATED_CONNECTION_EPOCH, Ordering::Release);
+                self.auth_tracker.fail(e.to_string());
+                Err(e)
+            }
+            Err(e) => {
+                self.authenticated_epoch
+                    .store(UNAUTHENTICATED_CONNECTION_EPOCH, Ordering::Release);
+                self.auth_tracker.fail(e.to_string());
+                Err(e)
+            }
+        }
     }
 
     fn transport_state_sink(&self) -> Option<SocketStateSink> {
@@ -693,53 +733,29 @@ impl DeriveWebSocketClient {
             );
         }
 
-        match finish_task(
+        let handler_outcome = finish_task(
             &mut self.task_handle,
             Duration::from_secs(2),
             Duration::from_secs(2),
         )
-        .await
-        {
-            None | Some(TaskJoinOutcome::Completed(()) | TaskJoinOutcome::Aborted) => {}
-            Some(TaskJoinOutcome::Failed(error)) => self
-                .shutdown_errors
-                .push(format!("WebSocket handler task failed: {error}")),
-            Some(TaskJoinOutcome::Incomplete) => self
-                .shutdown_errors
-                .push("WebSocket handler task did not stop after abort".to_string()),
-        }
+        .await;
+        self.record_task_outcome("WebSocket handler task", handler_outcome);
 
         if self.task_handle.is_some() {
-            if let Some(control) = &self.socket_control {
-                control.deregister();
-            }
-
-            return self.take_shutdown_result();
+            return self.finish_shutdown();
         }
 
-        for (name, slot) in [
-            ("recovery", Arc::clone(&self.recovery_task)),
-            ("send", Arc::clone(&self.send_task)),
+        for (label, slot) in [
+            ("WebSocket recovery worker", Arc::clone(&self.recovery_task)),
+            ("WebSocket send worker", Arc::clone(&self.send_task)),
         ] {
-            match slot
+            let outcome = slot
                 .finish(Duration::from_secs(1), Duration::from_secs(2))
-                .await
-            {
-                None | Some(TaskJoinOutcome::Completed(()) | TaskJoinOutcome::Aborted) => {}
-                Some(TaskJoinOutcome::Failed(error)) => self
-                    .shutdown_errors
-                    .push(format!("WebSocket {name} worker failed: {error}")),
-                Some(TaskJoinOutcome::Incomplete) => self
-                    .shutdown_errors
-                    .push(format!("WebSocket {name} worker did not stop after abort")),
-            }
+                .await;
+            self.record_task_outcome(label, outcome);
 
             if !slot.is_empty() {
-                if let Some(control) = &self.socket_control {
-                    control.deregister();
-                }
-
-                return self.take_shutdown_result();
+                return self.finish_shutdown();
             }
         }
 
@@ -761,15 +777,28 @@ impl DeriveWebSocketClient {
         }
 
         self.signal.store(false, Ordering::Relaxed);
+        self.finish_shutdown()
+    }
 
+    fn record_task_outcome(&mut self, label: &str, outcome: Option<TaskJoinOutcome<()>>) {
+        match outcome {
+            None | Some(TaskJoinOutcome::Completed(()) | TaskJoinOutcome::Aborted) => {}
+            Some(TaskJoinOutcome::Failed(error)) => {
+                self.shutdown_errors
+                    .push(format!("{label} failed: {error}"));
+            }
+            Some(TaskJoinOutcome::Incomplete) => {
+                self.shutdown_errors
+                    .push(format!("{label} did not stop after abort"));
+            }
+        }
+    }
+
+    fn finish_shutdown(&mut self) -> Result<()> {
         if let Some(control) = &self.socket_control {
             control.deregister();
         }
 
-        self.take_shutdown_result()
-    }
-
-    fn take_shutdown_result(&mut self) -> Result<()> {
         if self.shutdown_errors.is_empty() {
             Ok(())
         } else {
@@ -783,11 +812,10 @@ impl DeriveWebSocketClient {
     ///
     /// # Errors
     ///
-    /// Returns an error if the disconnect command cannot be enqueued; the handler still tears down
-    /// on signal.
+    /// Returns an error if teardown observes a handler, recovery, or send worker task failure or
+    /// an incomplete stop after abort.
     pub async fn disconnect(&mut self) -> Result<()> {
         log::debug!("Disconnecting Derive WebSocket");
-        self.begin_shutdown();
         self.teardown().await
     }
 
@@ -988,14 +1016,15 @@ impl DeriveWebSocketClient {
         };
 
         let cmd_tx = self.cmd_tx.read().await.clone();
-        let _: WsSetCancelOnDisconnectResult = send_request_typed(
-            &self.rate_limiter,
-            &cmd_tx,
-            methods::PRIVATE_SET_CANCEL_ON_DISCONNECT,
-            &params,
-            self.request_timeout,
-        )
-        .await?;
+        let rpc = WsRpc::new(&self.rate_limiter, &cmd_tx, self.request_timeout);
+        let _: WsSetCancelOnDisconnectResult = rpc
+            .send_typed(
+                methods::PRIVATE_SET_CANCEL_ON_DISCONNECT,
+                &params,
+                RequestRateLimit::Await(None),
+                None,
+            )
+            .await?;
         Ok(())
     }
 
@@ -1442,8 +1471,11 @@ impl DeriveWebSocketSubscriptionHandle {
     ///
     /// Returns an error if the venue raises a JSON-RPC error or the transport fails.
     pub async fn subscribe_ticker(&self, instrument_name: &str, interval: &str) -> Result<()> {
-        let params = ticker_subscribe_params(instrument_name, interval);
-        self.subscribe_channels(params.channels).await
+        self.subscribe_channels(vec![DeriveWsChannel::ticker_slim(
+            instrument_name,
+            interval,
+        )])
+        .await
     }
 
     /// Unsubscribes from `ticker_slim.{instrument_name}.{interval}`.
@@ -1452,8 +1484,11 @@ impl DeriveWebSocketSubscriptionHandle {
     ///
     /// Returns an error if the venue raises a JSON-RPC error or the transport fails.
     pub async fn unsubscribe_ticker(&self, instrument_name: &str, interval: &str) -> Result<()> {
-        let channel = ticker_channel(instrument_name, interval);
-        self.send_unsubscribe(channel).await
+        self.unsubscribe_channels(vec![DeriveWsChannel::ticker_slim(
+            instrument_name,
+            interval,
+        )])
+        .await
     }
 
     /// Subscribes to `orderbook.{instrument_name}.{group}.{depth}`.
@@ -1467,8 +1502,12 @@ impl DeriveWebSocketSubscriptionHandle {
         group: &str,
         depth: &str,
     ) -> Result<()> {
-        let params = orderbook_subscribe_params(instrument_name, group, depth);
-        self.subscribe_channels(params.channels).await
+        self.subscribe_channels(vec![DeriveWsChannel::orderbook(
+            instrument_name,
+            group,
+            depth,
+        )])
+        .await
     }
 
     /// Unsubscribes from `orderbook.{instrument_name}.{group}.{depth}`.
@@ -1482,8 +1521,12 @@ impl DeriveWebSocketSubscriptionHandle {
         group: &str,
         depth: &str,
     ) -> Result<()> {
-        let channel = orderbook_channel(instrument_name, group, depth);
-        self.send_unsubscribe(channel).await
+        self.unsubscribe_channels(vec![DeriveWsChannel::orderbook(
+            instrument_name,
+            group,
+            depth,
+        )])
+        .await
     }
 
     /// Subscribes to `trades.{instrument_type}.{currency}`.
@@ -1492,8 +1535,8 @@ impl DeriveWebSocketSubscriptionHandle {
     ///
     /// Returns an error if the venue raises a JSON-RPC error or the transport fails.
     pub async fn subscribe_trades(&self, instrument_type: &str, currency: &str) -> Result<()> {
-        let params = trades_subscribe_params(instrument_type, currency);
-        self.subscribe_channels(params.channels).await
+        self.subscribe_channels(vec![DeriveWsChannel::trades(instrument_type, currency)])
+            .await
     }
 
     /// Unsubscribes from `trades.{instrument_type}.{currency}`.
@@ -1502,8 +1545,8 @@ impl DeriveWebSocketSubscriptionHandle {
     ///
     /// Returns an error if the venue raises a JSON-RPC error or the transport fails.
     pub async fn unsubscribe_trades(&self, instrument_type: &str, currency: &str) -> Result<()> {
-        let channel = trades_channel(instrument_type, currency);
-        self.send_unsubscribe(channel).await
+        self.unsubscribe_channels(vec![DeriveWsChannel::trades(instrument_type, currency)])
+            .await
     }
 
     /// Subscribes to multiple channel topics in a single `subscribe` frame.
@@ -1527,14 +1570,15 @@ impl DeriveWebSocketSubscriptionHandle {
         }
 
         let cmd_tx = self.cmd_tx.read().await.clone();
-        let result: WsSubscribeResult = send_request(
-            &self.rate_limiter,
-            &cmd_tx,
-            methods::PUBLIC_SUBSCRIBE,
-            &params,
-            self.request_timeout,
-        )
-        .await?;
+        let rpc = WsRpc::new(&self.rate_limiter, &cmd_tx, self.request_timeout);
+        let result: WsSubscribeResult = rpc
+            .send_default(
+                methods::PUBLIC_SUBSCRIBE,
+                &params,
+                RequestRateLimit::Await(None),
+                None,
+            )
+            .await?;
 
         subscription_outcome(&params.channels, &result, &self.subscriptions)
     }
@@ -1576,21 +1620,17 @@ impl DeriveWebSocketSubscriptionHandle {
 
         let params = WsUnsubscribeParams { channels };
         let cmd_tx = self.cmd_tx.read().await.clone();
-        let result: WsUnsubscribeResult = send_request(
-            &self.rate_limiter,
-            &cmd_tx,
-            methods::PUBLIC_UNSUBSCRIBE,
-            &params,
-            self.request_timeout,
-        )
-        .await?;
+        let rpc = WsRpc::new(&self.rate_limiter, &cmd_tx, self.request_timeout);
+        let result: WsUnsubscribeResult = rpc
+            .send_default(
+                methods::PUBLIC_UNSUBSCRIBE,
+                &params,
+                RequestRateLimit::Await(None),
+                None,
+            )
+            .await?;
 
         unsubscribe_outcome(&params.channels, &result, &self.subscriptions)
-    }
-
-    async fn send_unsubscribe(&self, channel: String) -> Result<()> {
-        self.unsubscribe_channels(vec![DeriveWsChannel::from(channel)])
-            .await
     }
 }
 
@@ -1683,24 +1723,36 @@ impl DeriveWsExecutionHandle {
             .map_err(Into::into)
     }
 
+    async fn prepare_reserved_dispatch(
+        &self,
+        method: &'static str,
+        reservation: MatchingRateLimitReservation,
+        before_enqueue: impl FnOnce(),
+    ) -> Result<tokio::sync::mpsc::UnboundedSender<HandlerCommand>> {
+        self.ensure_authenticated(method)?;
+        debug_assert_eq!(reservation.method, method);
+        let cmd_tx = self.cmd_tx.read().await.clone();
+        self.ensure_authenticated(reservation.method)?;
+        self.commit_matching_reservation(reservation)?;
+        before_enqueue();
+        Ok(cmd_tx)
+    }
+
     pub(crate) async fn submit_order_after_rate_limit(
         &self,
         params: &DeriveOrderParams,
         reservation: MatchingRateLimitReservation,
         before_enqueue: impl FnOnce(),
     ) -> RequestResult<DeriveOrderResult> {
-        self.ensure_authenticated(methods::PRIVATE_ORDER)?;
-        debug_assert_eq!(reservation.method, methods::PRIVATE_ORDER);
-        let cmd_tx = self.cmd_tx.read().await.clone();
-        self.ensure_authenticated(reservation.method)?;
-        self.commit_matching_reservation(reservation)?;
-        before_enqueue();
-        send_request_typed_after_rate_limit(
-            &self.rate_limiter,
-            &cmd_tx,
+        let cmd_tx = self
+            .prepare_reserved_dispatch(methods::PRIVATE_ORDER, reservation, before_enqueue)
+            .await?;
+        let rpc = WsRpc::new(&self.rate_limiter, &cmd_tx, self.request_timeout);
+        rpc.send_typed(
             methods::PRIVATE_ORDER,
             params,
-            self.request_timeout,
+            RequestRateLimit::Reserved,
+            None,
         )
         .await
     }
@@ -1721,19 +1773,10 @@ impl DeriveWsExecutionHandle {
                 &params.order.instrument_name,
             )
             .await?;
-        self.submit_trigger_order_after_rate_limit(params, reservation)
+        self.submit_order_after_rate_limit(&params.order, reservation, || {})
             .await
             .map(|result| result.order)
             .map_err(Into::into)
-    }
-
-    pub(crate) async fn submit_trigger_order_after_rate_limit(
-        &self,
-        params: &DeriveTriggerOrderParams,
-        reservation: MatchingRateLimitReservation,
-    ) -> RequestResult<DeriveOrderResult> {
-        self.submit_order_after_rate_limit(&params.order, reservation, || {})
-            .await
     }
 
     /// Modifies a working order by cancelling it and submitting a replacement
@@ -1771,20 +1814,18 @@ impl DeriveWsExecutionHandle {
         reservation: MatchingRateLimitReservation,
         before_enqueue: impl FnOnce(),
     ) -> RequestResult<DeriveReplaceResponse> {
-        self.ensure_authenticated(methods::PRIVATE_REPLACE)?;
-        debug_assert_eq!(reservation.method, methods::PRIVATE_REPLACE);
-        let cmd_tx = self.cmd_tx.read().await.clone();
-        self.ensure_authenticated(reservation.method)?;
-        self.commit_matching_reservation(reservation)?;
-        before_enqueue();
-        let response = send_raw_after_rate_limit(
-            &self.rate_limiter,
-            &cmd_tx,
-            methods::PRIVATE_REPLACE,
-            params,
-            self.request_timeout,
-        )
-        .await?;
+        let cmd_tx = self
+            .prepare_reserved_dispatch(methods::PRIVATE_REPLACE, reservation, before_enqueue)
+            .await?;
+        let rpc = WsRpc::new(&self.rate_limiter, &cmd_tx, self.request_timeout);
+        let response = rpc
+            .send_raw(
+                methods::PRIVATE_REPLACE,
+                params,
+                RequestRateLimit::Reserved,
+                None,
+            )
+            .await?;
         Ok(DeriveReplaceResponse::from_raw(&response))
     }
 
@@ -1805,15 +1846,15 @@ impl DeriveWsExecutionHandle {
     ) -> RequestResult<()> {
         self.require_authenticated(methods::PRIVATE_CANCEL).await?;
         let cmd_tx = self.cmd_tx.read().await.clone();
-        let _: DeriveEmptyResult = send_request_for_instrument(
-            &self.rate_limiter,
-            &cmd_tx,
-            methods::PRIVATE_CANCEL,
-            params,
-            self.request_timeout,
-            params.instrument_name,
-        )
-        .await?;
+        let rpc = WsRpc::new(&self.rate_limiter, &cmd_tx, self.request_timeout);
+        let _: DeriveEmptyResult = rpc
+            .send_default(
+                methods::PRIVATE_CANCEL,
+                params,
+                RequestRateLimit::Await(Some(params.instrument_name)),
+                None,
+            )
+            .await?;
         Ok(())
     }
 
@@ -1838,13 +1879,12 @@ impl DeriveWsExecutionHandle {
         self.require_authenticated(methods::PRIVATE_CANCEL_BY_INSTRUMENT)
             .await?;
         let cmd_tx = self.cmd_tx.read().await.clone();
-        send_request_typed_for_instrument(
-            &self.rate_limiter,
-            &cmd_tx,
+        let rpc = WsRpc::new(&self.rate_limiter, &cmd_tx, self.request_timeout);
+        rpc.send_typed(
             methods::PRIVATE_CANCEL_BY_INSTRUMENT,
             params,
-            self.request_timeout,
-            params.instrument_name,
+            RequestRateLimit::Await(Some(params.instrument_name)),
+            None,
         )
         .await
     }
@@ -1861,14 +1901,15 @@ impl DeriveWsExecutionHandle {
         self.require_authenticated(methods::PRIVATE_CANCEL_TRIGGER_ORDER)
             .await?;
         let cmd_tx = self.cmd_tx.read().await.clone();
-        send_request_typed(
-            &self.rate_limiter,
-            &cmd_tx,
+        let rpc = WsRpc::new(&self.rate_limiter, &cmd_tx, self.request_timeout);
+        rpc.send_typed(
             methods::PRIVATE_CANCEL_TRIGGER_ORDER,
             params,
-            self.request_timeout,
+            RequestRateLimit::Await(None),
+            None,
         )
         .await
+        .map_err(Into::into)
     }
 
     pub(crate) async fn cancel_trigger_order_current(
@@ -1892,12 +1933,12 @@ impl DeriveWsExecutionHandle {
         }
 
         self.ensure_authenticated(methods::PRIVATE_CANCEL_TRIGGER_ORDER)?;
-        send_request_typed_after_rate_limit(
-            &self.rate_limiter,
-            &cmd_tx,
+        let rpc = WsRpc::new(&self.rate_limiter, &cmd_tx, self.request_timeout);
+        rpc.send_typed(
             methods::PRIVATE_CANCEL_TRIGGER_ORDER,
             trigger,
-            self.request_timeout,
+            RequestRateLimit::Reserved,
+            None,
         )
         .await
         .map(Some)
@@ -1924,17 +1965,14 @@ impl DeriveWsExecutionHandle {
         self.require_authenticated(methods::PRIVATE_CANCEL_BY_LABEL)
             .await?;
         let cmd_tx = self.cmd_tx.read().await.clone();
-        let value = send_raw_with_rate_limit(
-            &self.rate_limiter,
-            &cmd_tx,
+        let rpc = WsRpc::new(&self.rate_limiter, &cmd_tx, self.request_timeout);
+        rpc.send_typed(
             methods::PRIVATE_CANCEL_BY_LABEL,
             params,
-            self.request_timeout,
             RequestRateLimit::Await(params.instrument_name),
             None,
         )
-        .await?;
-        Ok(serde_json::from_str(value.get())?)
+        .await
     }
 
     /// Returns currently untriggered trigger orders via
@@ -1950,14 +1988,15 @@ impl DeriveWsExecutionHandle {
         self.require_authenticated(methods::PRIVATE_GET_TRIGGER_ORDERS)
             .await?;
         let cmd_tx = self.cmd_tx.read().await.clone();
-        send_request_typed(
-            &self.rate_limiter,
-            &cmd_tx,
+        let rpc = WsRpc::new(&self.rate_limiter, &cmd_tx, self.request_timeout);
+        rpc.send_typed(
             methods::PRIVATE_GET_TRIGGER_ORDERS,
             params,
-            self.request_timeout,
+            RequestRateLimit::Await(None),
+            None,
         )
         .await
+        .map_err(Into::into)
     }
 
     /// Cancels every open order on the subaccount (the venue's
@@ -1970,14 +2009,15 @@ impl DeriveWsExecutionHandle {
         self.require_authenticated(methods::PRIVATE_CANCEL_ALL)
             .await?;
         let cmd_tx = self.cmd_tx.read().await.clone();
-        let _: DeriveEmptyResult = send_request(
-            &self.rate_limiter,
-            &cmd_tx,
-            methods::PRIVATE_CANCEL_ALL,
-            params,
-            self.request_timeout,
-        )
-        .await?;
+        let rpc = WsRpc::new(&self.rate_limiter, &cmd_tx, self.request_timeout);
+        let _: DeriveEmptyResult = rpc
+            .send_default(
+                methods::PRIVATE_CANCEL_ALL,
+                params,
+                RequestRateLimit::Await(None),
+                None,
+            )
+            .await?;
         Ok(())
     }
 
@@ -2043,169 +2083,87 @@ enum RequestRateLimit {
     Reserved,
 }
 
-async fn send_raw<P>(
-    rate_limiter: &WsRateLimiter,
-    cmd_tx: &tokio::sync::mpsc::UnboundedSender<HandlerCommand>,
-    method: &'static str,
-    params: &P,
+#[derive(Clone, Copy)]
+struct WsRpc<'a> {
+    rate_limiter: &'a WsRateLimiter,
+    cmd_tx: &'a tokio::sync::mpsc::UnboundedSender<HandlerCommand>,
     timeout: Duration,
-) -> Result<Box<RawValue>>
-where
-    P: Serialize + ?Sized,
-{
-    send_raw_with_rate_limit(
-        rate_limiter,
-        cmd_tx,
-        method,
-        params,
-        timeout,
-        RequestRateLimit::Await(None),
-        None,
-    )
-    .await
-    .map_err(Into::into)
 }
 
-// Awaits the venue's raw `result` for a matching write that carries an
-// instrument, pacing it against the account-wide and per-instrument buckets.
-async fn send_raw_for_instrument<P>(
-    rate_limiter: &WsRateLimiter,
-    cmd_tx: &tokio::sync::mpsc::UnboundedSender<HandlerCommand>,
-    method: &'static str,
-    params: &P,
-    timeout: Duration,
-    instrument_name: Ustr,
-) -> RequestResult<Box<RawValue>>
-where
-    P: Serialize + ?Sized,
-{
-    send_raw_with_rate_limit(
-        rate_limiter,
-        cmd_tx,
-        method,
-        params,
-        timeout,
-        RequestRateLimit::Await(Some(instrument_name)),
-        None,
-    )
-    .await
-}
-
-async fn send_raw_after_rate_limit<P>(
-    rate_limiter: &WsRateLimiter,
-    cmd_tx: &tokio::sync::mpsc::UnboundedSender<HandlerCommand>,
-    method: &'static str,
-    params: &P,
-    timeout: Duration,
-) -> RequestResult<Box<RawValue>>
-where
-    P: Serialize + ?Sized,
-{
-    send_raw_with_rate_limit(
-        rate_limiter,
-        cmd_tx,
-        method,
-        params,
-        timeout,
-        RequestRateLimit::Reserved,
-        None,
-    )
-    .await
-}
-
-async fn send_raw_with_rate_limit<P>(
-    rate_limiter: &WsRateLimiter,
-    cmd_tx: &tokio::sync::mpsc::UnboundedSender<HandlerCommand>,
-    method: &'static str,
-    params: &P,
-    timeout: Duration,
-    rate_limit: RequestRateLimit,
-    connection_epoch: Option<u64>,
-) -> RequestResult<Box<RawValue>>
-where
-    P: Serialize + ?Sized,
-{
-    let params = SecretString::from(serde_json::to_string(params)?);
-
-    if let RequestRateLimit::Await(instrument_name) = rate_limit {
-        rate_limiter
-            .await_class_ready(
-                rate_class_for_method(method, instrument_name.is_some()),
-                instrument_name.as_ref(),
-            )
-            .await;
+impl<'a> WsRpc<'a> {
+    const fn new(
+        rate_limiter: &'a WsRateLimiter,
+        cmd_tx: &'a tokio::sync::mpsc::UnboundedSender<HandlerCommand>,
+        timeout: Duration,
+    ) -> Self {
+        Self {
+            rate_limiter,
+            cmd_tx,
+            timeout,
+        }
     }
 
-    let mut response = PendingResponse::enqueue(cmd_tx, method, params, connection_epoch, None)?;
-    response.wait(method, timeout).await
-}
+    async fn send_raw<P>(
+        &self,
+        method: &'static str,
+        params: &P,
+        rate_limit: RequestRateLimit,
+        connection_epoch: Option<u64>,
+    ) -> RequestResult<Box<RawValue>>
+    where
+        P: Serialize + ?Sized,
+    {
+        let params = SecretString::from(serde_json::to_string(params)?);
 
-// Decodes the result, treating a null/absent `result` as `R::default()` (for
-// subscribe/unsubscribe and the cancel family's `DeriveEmptyResult`).
-async fn send_request<P, R>(
-    rate_limiter: &WsRateLimiter,
-    cmd_tx: &tokio::sync::mpsc::UnboundedSender<HandlerCommand>,
-    method: &'static str,
-    params: &P,
-    timeout: Duration,
-) -> Result<R>
-where
-    P: Serialize + ?Sized,
-    R: Default + DeserializeOwned,
-{
-    let value = send_raw(rate_limiter, cmd_tx, method, params, timeout).await?;
-    decode_default_result(&value)
-}
+        if let RequestRateLimit::Await(instrument_name) = rate_limit {
+            self.rate_limiter
+                .await_class_ready(
+                    rate_class_for_method(method, instrument_name.is_some()),
+                    instrument_name.as_ref(),
+                )
+                .await;
+        }
 
-// Same as `send_request` for a matching write that carries an instrument, so
-// the venue's per-instrument allowance is paced alongside the global one.
-async fn send_request_for_instrument<P, R>(
-    rate_limiter: &WsRateLimiter,
-    cmd_tx: &tokio::sync::mpsc::UnboundedSender<HandlerCommand>,
-    method: &'static str,
-    params: &P,
-    timeout: Duration,
-    instrument_name: Ustr,
-) -> RequestResult<R>
-where
-    P: Serialize + ?Sized,
-    R: Default + DeserializeOwned,
-{
-    let value = send_raw_for_instrument(
-        rate_limiter,
-        cmd_tx,
-        method,
-        params,
-        timeout,
-        instrument_name,
-    )
-    .await?;
-    decode_default_result(&value).map_err(Into::into)
-}
+        let mut response =
+            PendingResponse::enqueue(self.cmd_tx, method, params, connection_epoch, None)?;
+        response.wait(method, self.timeout).await
+    }
 
-// Keep strict result decoding while reserving both matching buckets
-async fn send_request_typed_for_instrument<P, R>(
-    rate_limiter: &WsRateLimiter,
-    cmd_tx: &tokio::sync::mpsc::UnboundedSender<HandlerCommand>,
-    method: &'static str,
-    params: &P,
-    timeout: Duration,
-    instrument_name: Ustr,
-) -> RequestResult<R>
-where
-    P: Serialize + ?Sized,
-    R: DeserializeOwned,
-{
-    let value = send_raw_for_instrument(
-        rate_limiter,
-        cmd_tx,
-        method,
-        params,
-        timeout,
-        instrument_name,
-    )
-    .await?;
-    Ok(serde_json::from_str(value.get())?)
+    // Treats a null/absent `result` as `R::default()` (subscribe/unsubscribe and empty cancels)
+    async fn send_default<P, R>(
+        &self,
+        method: &'static str,
+        params: &P,
+        rate_limit: RequestRateLimit,
+        connection_epoch: Option<u64>,
+    ) -> RequestResult<R>
+    where
+        P: Serialize + ?Sized,
+        R: Default + DeserializeOwned,
+    {
+        let value = self
+            .send_raw(method, params, rate_limit, connection_epoch)
+            .await?;
+        decode_default_result(&value).map_err(Into::into)
+    }
+
+    // Decodes strictly without `Default` fallback for populated responses (`private/order`, etc.)
+    async fn send_typed<P, R>(
+        &self,
+        method: &'static str,
+        params: &P,
+        rate_limit: RequestRateLimit,
+        connection_epoch: Option<u64>,
+    ) -> RequestResult<R>
+    where
+        P: Serialize + ?Sized,
+        R: DeserializeOwned,
+    {
+        let value = self
+            .send_raw(method, params, rate_limit, connection_epoch)
+            .await?;
+        Ok(serde_json::from_str(value.get())?)
+    }
 }
 
 fn decode_default_result<R>(value: &RawValue) -> Result<R>
@@ -2219,112 +2177,8 @@ where
     }
 }
 
-async fn send_request_on_connection<P, R>(
-    rate_limiter: &WsRateLimiter,
-    cmd_tx: &tokio::sync::mpsc::UnboundedSender<HandlerCommand>,
-    method: &'static str,
-    params: &P,
-    timeout: Duration,
-    connection_epoch: u64,
-) -> Result<R>
-where
-    P: Serialize + ?Sized,
-    R: Default + DeserializeOwned,
-{
-    let value = send_raw_with_rate_limit(
-        rate_limiter,
-        cmd_tx,
-        method,
-        params,
-        timeout,
-        RequestRateLimit::Await(None),
-        Some(connection_epoch),
-    )
-    .await?;
-
-    decode_default_result(&value)
-}
-
-// Decodes the result with no `Default` fallback, for `private/order` and
-// `private/replace` whose success result is always a populated object.
-async fn send_request_typed<P, R>(
-    rate_limiter: &WsRateLimiter,
-    cmd_tx: &tokio::sync::mpsc::UnboundedSender<HandlerCommand>,
-    method: &'static str,
-    params: &P,
-    timeout: Duration,
-) -> Result<R>
-where
-    P: Serialize + ?Sized,
-    R: DeserializeOwned,
-{
-    let value = send_raw(rate_limiter, cmd_tx, method, params, timeout).await?;
-    Ok(serde_json::from_str(value.get())?)
-}
-
-async fn send_request_typed_after_rate_limit<P, R>(
-    rate_limiter: &WsRateLimiter,
-    cmd_tx: &tokio::sync::mpsc::UnboundedSender<HandlerCommand>,
-    method: &'static str,
-    params: &P,
-    timeout: Duration,
-) -> RequestResult<R>
-where
-    P: Serialize + ?Sized,
-    R: DeserializeOwned,
-{
-    let value = send_raw_after_rate_limit(rate_limiter, cmd_tx, method, params, timeout).await?;
-    Ok(serde_json::from_str(value.get())?)
-}
-
 fn channel_topics(channels: &[DeriveWsChannel]) -> Vec<String> {
     channels.iter().map(ToString::to_string).collect()
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "authentication state is passed explicitly for epoch fencing"
-)]
-async fn login_via_handler(
-    rate_limiter: &WsRateLimiter,
-    cmd_tx: &tokio::sync::mpsc::UnboundedSender<HandlerCommand>,
-    auth_tracker: &AuthTracker,
-    authenticated_epoch: &AtomicU64,
-    connection_mode: &AtomicU8,
-    connection_epoch: &AtomicU64,
-    creds: &DeriveWsCredentials,
-    timeout: Duration,
-) -> Result<u64> {
-    let _receiver = auth_tracker.begin();
-    let expected_epoch = connection_epoch.load(Ordering::Acquire);
-    match send_login_request(rate_limiter, cmd_tx, creds, timeout, expected_epoch).await {
-        Ok(())
-            if complete_session_authentication(
-                auth_tracker,
-                authenticated_epoch,
-                connection_mode,
-                connection_epoch,
-                expected_epoch,
-            ) =>
-        {
-            log::debug!("Derive WebSocket authenticated");
-
-            Ok(expected_epoch)
-        }
-        Ok(()) => {
-            let e = DeriveWsError::transport(
-                "connection changed while completing WebSocket authentication",
-            );
-            authenticated_epoch.store(UNAUTHENTICATED_CONNECTION_EPOCH, Ordering::Release);
-            auth_tracker.fail(e.to_string());
-            Err(e)
-        }
-        Err(e) => {
-            authenticated_epoch.store(UNAUTHENTICATED_CONNECTION_EPOCH, Ordering::Release);
-            auth_tracker.fail(e.to_string());
-            Err(e)
-        }
-    }
 }
 
 async fn send_login_request(
@@ -2343,16 +2197,15 @@ async fn send_login_request(
         signature: login.signature,
     });
 
-    let value = send_raw_with_rate_limit(
-        rate_limiter,
-        cmd_tx,
-        methods::PUBLIC_LOGIN,
-        &*params,
-        timeout,
-        RequestRateLimit::Reserved,
-        Some(connection_epoch),
-    )
-    .await?;
+    let rpc = WsRpc::new(rate_limiter, cmd_tx, timeout);
+    let value = rpc
+        .send_raw(
+            methods::PUBLIC_LOGIN,
+            &*params,
+            RequestRateLimit::Reserved,
+            Some(connection_epoch),
+        )
+        .await?;
 
     let _: WsLoginResult =
         serde_json::from_str(value.get()).map_err(|e| DeriveWsError::Authentication {
@@ -2502,15 +2355,15 @@ async fn subscribe_via_handler(
         channels: channels.into_iter().map(DeriveWsChannel::from).collect(),
     };
 
-    let result: WsSubscribeResult = send_request_on_connection(
-        rate_limiter,
-        cmd_tx,
-        methods::PUBLIC_SUBSCRIBE,
-        &params,
-        timeout,
-        connection_epoch,
-    )
-    .await?;
+    let rpc = WsRpc::new(rate_limiter, cmd_tx, timeout);
+    let result: WsSubscribeResult = rpc
+        .send_default(
+            methods::PUBLIC_SUBSCRIBE,
+            &params,
+            RequestRateLimit::Await(None),
+            Some(connection_epoch),
+        )
+        .await?;
 
     subscription_outcome(&params.channels, &result, subscriptions)
 }
@@ -2614,21 +2467,24 @@ mod tests {
 
     use axum::{Json, Router, routing::post};
     use futures_util::StreamExt;
-    use nautilus_common::live::dst::time::Instant;
-    use nautilus_model::identifiers::InstrumentId;
+    use nautilus_common::live::{dst::time::Instant, get_runtime};
+    use nautilus_live::{SocketReconnectRegistry, SocketReconnectRequestOutcome};
+    use nautilus_model::identifiers::{ClientId, InstrumentId};
     use nautilus_testkit::connection::race_command_with_publication;
     use rstest::rstest;
+    use rust_decimal::Decimal;
     use serde_json::Value;
 
     use super::*;
     use crate::{
         common::{
             consts::REST_URL_TESTNET,
+            enums::{DeriveOrderSide, DeriveOrderType, DeriveTimeInForce},
             rate_limit::{DERIVE_RATE_WINDOW_SECS, RateLimits, RequestLimiter},
             retry::{is_fatal_ws_error, is_write_outcome_ambiguous_ws},
         },
-        http::{DeriveHttpClient, client::DeriveCredentials},
-        websocket::handler::RequestRegistration,
+        http::{DeriveHttpClient, client::DeriveCredentials, query::DeriveSignedEnvelope},
+        websocket::{error::RequestFailure, handler::RequestRegistration},
     };
 
     #[rstest]
@@ -3234,12 +3090,12 @@ mod tests {
         server.abort();
         let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let params = serde_json::json!({});
-        let request = send_raw(
-            &ws.rate_limiter,
-            &cmd_tx,
+        let rpc = WsRpc::new(&ws.rate_limiter, &cmd_tx, Duration::from_secs(1));
+        let request = rpc.send_raw(
             methods::PRIVATE_CANCEL,
             &params,
-            Duration::from_secs(1),
+            RequestRateLimit::Await(None),
+            None,
         );
         tokio::pin!(request);
         assert!(futures_util::poll!(&mut request).is_pending());
@@ -3441,22 +3297,23 @@ mod tests {
         ws.connect().await.unwrap();
         let cmd_tx = ws.cmd_tx.read().await.clone();
         let params = serde_json::json!({"channels": ["ticker_slim.ETH-PERP.1000"]});
-        let subscribe = send_raw(
-            &ws.rate_limiter,
-            &cmd_tx,
-            methods::PUBLIC_SUBSCRIBE,
-            &params,
-            Duration::from_secs(15),
-        )
-        .await;
-        let unsubscribe = send_raw(
-            &ws.rate_limiter,
-            &cmd_tx,
-            methods::PUBLIC_UNSUBSCRIBE,
-            &params,
-            Duration::from_secs(15),
-        )
-        .await;
+        let rpc = WsRpc::new(&ws.rate_limiter, &cmd_tx, Duration::from_secs(15));
+        let subscribe = rpc
+            .send_raw(
+                methods::PUBLIC_SUBSCRIBE,
+                &params,
+                RequestRateLimit::Await(None),
+                None,
+            )
+            .await;
+        let unsubscribe = rpc
+            .send_raw(
+                methods::PUBLIC_UNSUBSCRIBE,
+                &params,
+                RequestRateLimit::Await(None),
+                None,
+            )
+            .await;
         ws.subscribe_ticker("ETH-PERP", "1000").await.unwrap();
         assert!(
             ws.subscription_handle()
@@ -3515,15 +3372,16 @@ mod tests {
             .send_private("public/getRateLimits", &serde_json::json!({}))
             .await
             .expect("authenticated HTTP budget query succeeds");
-        let ws_limits = send_raw(
-            &ws.rate_limiter,
-            &cmd_tx,
-            "public/getRateLimits",
-            &serde_json::json!({}),
-            Duration::from_secs(15),
-        )
-        .await
-        .expect("authenticated WebSocket budget query succeeds");
+        let rpc = WsRpc::new(&ws.rate_limiter, &cmd_tx, Duration::from_secs(15));
+        let ws_limits = rpc
+            .send_raw(
+                "public/getRateLimits",
+                &serde_json::json!({}),
+                RequestRateLimit::Await(None),
+                None,
+            )
+            .await
+            .expect("authenticated WebSocket budget query succeeds");
         println!("Testnet authenticated HTTP budgets: {before}");
         println!(
             "Testnet authenticated WebSocket budgets: {}",
@@ -3546,15 +3404,15 @@ mod tests {
                 .await
                 .unwrap();
             println!("Testnet cancel-by-label scoped={scoped}: {result}; budgets={budgets}");
-            let ws_budgets = send_raw(
-                &ws.rate_limiter,
-                &cmd_tx,
-                "public/getRateLimits",
-                &serde_json::json!({}),
-                Duration::from_secs(15),
-            )
-            .await
-            .unwrap();
+            let ws_budgets = rpc
+                .send_raw(
+                    "public/getRateLimits",
+                    &serde_json::json!({}),
+                    RequestRateLimit::Await(None),
+                    None,
+                )
+                .await
+                .unwrap();
             println!(
                 "Testnet wallet budgets after HTTP scoped={scoped}: {}",
                 ws_budgets.get()
@@ -3566,16 +3424,15 @@ mod tests {
         let params = serde_json::json!({"subaccount_id": subaccount, "label": label, "instrument_name": name});
 
         for _ in 0..6 {
-            let result = send_raw_for_instrument(
-                &ws.rate_limiter,
-                &cmd_tx,
-                methods::PRIVATE_CANCEL_BY_LABEL,
-                &params,
-                Duration::from_secs(15),
-                name,
-            )
-            .await
-            .expect("paced testnet WebSocket scoped cancellation succeeds");
+            let result = rpc
+                .send_raw(
+                    methods::PRIVATE_CANCEL_BY_LABEL,
+                    &params,
+                    RequestRateLimit::Await(Some(name)),
+                    None,
+                )
+                .await
+                .expect("paced testnet WebSocket scoped cancellation succeeds");
             let result: Value = serde_json::from_str(result.get()).unwrap();
             assert_eq!(result["cancelled_orders"], 0);
         }
@@ -3588,15 +3445,15 @@ mod tests {
         println!(
             "Testnet six scoped WebSocket cancellations pass with local pacing in {elapsed:?}"
         );
-        let after = send_raw(
-            &ws.rate_limiter,
-            &cmd_tx,
-            "public/getRateLimits",
-            &serde_json::json!({}),
-            Duration::from_secs(15),
-        )
-        .await
-        .unwrap();
+        let after = rpc
+            .send_raw(
+                "public/getRateLimits",
+                &serde_json::json!({}),
+                RequestRateLimit::Await(None),
+                None,
+            )
+            .await
+            .unwrap();
         println!(
             "Testnet wallet budgets after paced WebSocket requests: {}",
             after.get()
@@ -3861,17 +3718,19 @@ mod tests {
         drop(cmd_rx);
         let rate_limiter: WsRateLimiter =
             RequestLimiter::new(RateLimits::new(None, None), MonotonicClock);
-        let error = send_raw(
-            &rate_limiter,
-            &cmd_tx,
-            methods::PRIVATE_REPLACE,
-            &serde_json::json!({}),
-            Duration::from_millis(50),
-        )
-        .await
-        .unwrap_err();
+        let rpc = WsRpc::new(&rate_limiter, &cmd_tx, Duration::from_millis(50));
+        let error: DeriveWsError = rpc
+            .send_raw(
+                methods::PRIVATE_REPLACE,
+                &serde_json::json!({}),
+                RequestRateLimit::Await(None),
+                None,
+            )
+            .await
+            .unwrap_err()
+            .into();
         assert!(matches!(error, DeriveWsError::NotConnected));
-        assert!(!crate::common::retry::is_write_outcome_ambiguous_ws(&error));
+        assert!(!is_write_outcome_ambiguous_ws(&error));
     }
 
     #[rstest]
@@ -3882,15 +3741,17 @@ mod tests {
         let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel::<HandlerCommand>();
         let rate_limiter: WsRateLimiter =
             RequestLimiter::new(RateLimits::new(None, None), MonotonicClock);
-        let err = send_raw(
-            &rate_limiter,
-            &cmd_tx,
-            methods::PRIVATE_ORDER,
-            &serde_json::json!({}),
-            Duration::from_millis(50),
-        )
-        .await
-        .expect_err("must time out");
+        let rpc = WsRpc::new(&rate_limiter, &cmd_tx, Duration::from_millis(50));
+        let err: DeriveWsError = rpc
+            .send_raw(
+                methods::PRIVATE_ORDER,
+                &serde_json::json!({}),
+                RequestRateLimit::Await(None),
+                None,
+            )
+            .await
+            .expect_err("must time out")
+            .into();
 
         match err {
             DeriveWsError::Timeout { method } => assert_eq!(method, methods::PRIVATE_ORDER),
@@ -3913,15 +3774,238 @@ mod tests {
 
         let rate_limiter: WsRateLimiter =
             RequestLimiter::new(RateLimits::new(None, None), MonotonicClock);
-        let result: Result<DeriveOrderResult> = send_request_typed(
-            &rate_limiter,
-            &cmd_tx,
-            methods::PRIVATE_ORDER,
-            &serde_json::json!({}),
-            Duration::from_secs(1),
-        )
-        .await;
+        let rpc = WsRpc::new(&rate_limiter, &cmd_tx, Duration::from_secs(1));
+        let result: Result<DeriveOrderResult> = rpc
+            .send_typed(
+                methods::PRIVATE_ORDER,
+                &serde_json::json!({}),
+                RequestRateLimit::Await(None),
+                None,
+            )
+            .await
+            .map_err(Into::into);
         assert!(matches!(result, Err(DeriveWsError::Serde(_))));
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_send_default_decodes_null_result_as_default() {
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel::<HandlerCommand>();
+
+        tokio::spawn(async move {
+            if let Some(HandlerCommand::Request { response_tx, .. }) = cmd_rx.recv().await {
+                let _ = response_tx.send(Ok(RawValue::NULL.to_owned()));
+            }
+        });
+
+        let rate_limiter: WsRateLimiter =
+            RequestLimiter::new(RateLimits::new(None, None), MonotonicClock);
+        let rpc = WsRpc::new(&rate_limiter, &cmd_tx, Duration::from_secs(1));
+        let result: Vec<String> = rpc
+            .send_default(
+                methods::PRIVATE_CANCEL_ALL,
+                &serde_json::json!({}),
+                RequestRateLimit::Await(None),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(result.is_empty());
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_authenticate_session_fails_when_connection_epoch_changes_mid_login() {
+        let client = DeriveWebSocketClient::new(
+            None,
+            DeriveEnvironment::Testnet,
+            TransportBackend::default(),
+            None,
+        );
+
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel::<HandlerCommand>();
+        let mode = Arc::new(AtomicU8::new(ConnectionMode::Active as u8));
+        let epoch = Arc::new(AtomicU64::new(7));
+        let creds = DeriveWsCredentials::new(
+            "0x000000000000000000000000000000000000ab02",
+            SESSION_KEY_HEX,
+        )
+        .unwrap();
+
+        let epoch_mover = Arc::clone(&epoch);
+
+        tokio::spawn(async move {
+            if let Some(HandlerCommand::Request { response_tx, .. }) = cmd_rx.recv().await {
+                epoch_mover.store(8, Ordering::Release);
+                let _ =
+                    response_tx.send(Ok(serde_json::value::to_raw_value(&serde_json::json!([
+                        42
+                    ]))
+                    .unwrap()));
+            }
+        });
+
+        let err = client
+            .authenticate_session(&cmd_tx, &mode, &epoch, &creds)
+            .await
+            .expect_err("stale epoch must fail session authentication");
+        assert!(
+            matches!(&err, DeriveWsError::Transport(msg) if msg.contains("connection changed")),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(
+            client.authenticated_epoch.load(Ordering::Acquire),
+            UNAUTHENTICATED_CONNECTION_EPOCH
+        );
+        assert!(!client.auth_tracker.is_authenticated());
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_disconnect_reports_failed_worker_and_deregisters_socket_control() {
+        let registry = SocketReconnectRegistry::default();
+        let client_id = ClientId::from("DERIVE");
+        let endpoint = "derive-teardown-failure";
+        let control = SocketControl::with_registry(client_id, None, endpoint, &registry);
+        let _sink = control.sink();
+        control.register(|| SocketReconnectRequestOutcome::Accepted);
+        assert!(registry.handle(client_id, Ustr::from(endpoint)).is_some());
+
+        let mut client = DeriveWebSocketClient::new(
+            None,
+            DeriveEnvironment::Testnet,
+            TransportBackend::default(),
+            None,
+        )
+        .with_socket_control(control);
+
+        client
+            .task_handle
+            .spawn(async {
+                panic!("simulated handler panic");
+            })
+            .unwrap();
+
+        let err = client
+            .disconnect()
+            .await
+            .expect_err("panicking handler must surface as teardown error");
+        assert!(
+            matches!(&err, DeriveWsError::Transport(msg) if msg.contains("WebSocket handler task failed")),
+            "unexpected teardown error: {err:?}"
+        );
+        assert!(registry.handle(client_id, Ustr::from(endpoint)).is_none());
+        assert!(client.shutdown_errors.is_empty());
+        assert!(client.disconnect().await.is_ok());
+    }
+
+    #[rstest]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_disconnect_deregisters_socket_control_on_incomplete_teardown() {
+        let registry = SocketReconnectRegistry::default();
+        let client_id = ClientId::from("DERIVE");
+        let endpoint = "derive-teardown-incomplete";
+        let control = SocketControl::with_registry(client_id, None, endpoint, &registry);
+        let _sink = control.sink();
+        control.register(|| SocketReconnectRequestOutcome::Accepted);
+        assert!(registry.handle(client_id, Ustr::from(endpoint)).is_some());
+
+        let mut client = DeriveWebSocketClient::new(
+            None,
+            DeriveEnvironment::Testnet,
+            TransportBackend::default(),
+            None,
+        )
+        .with_socket_control(control);
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+
+        client
+            .task_handle
+            .spawn(async move {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(10));
+            })
+            .unwrap();
+
+        entered_rx.await.unwrap();
+
+        let err = client
+            .disconnect()
+            .await
+            .expect_err("stalled handler must surface incomplete teardown error");
+        assert!(
+            matches!(&err, DeriveWsError::Transport(msg) if msg.contains("WebSocket handler task did not stop after abort")),
+            "unexpected teardown error: {err:?}"
+        );
+        assert!(registry.handle(client_id, Ustr::from(endpoint)).is_none());
+        assert!(client.shutdown_errors.is_empty());
+
+        let _ = release_tx.send(());
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_prepare_reserved_dispatch_skips_before_enqueue_when_unauthenticated() {
+        let client = DeriveWebSocketClient::new(
+            None,
+            DeriveEnvironment::Testnet,
+            TransportBackend::default(),
+            None,
+        );
+
+        let handle = client.execution_handle();
+        let rate_limiter: WsRateLimiter =
+            RequestLimiter::new(RateLimits::new(None, None), MonotonicClock);
+
+        let reservation = MatchingRateLimitReservation {
+            method: methods::PRIVATE_ORDER,
+            quota: rate_limiter
+                .reserve_matching_ready(&Ustr::from("ETH-PERP"))
+                .await,
+        };
+
+        let params = DeriveOrderParams {
+            envelope: DeriveSignedEnvelope {
+                subaccount_id: 42,
+                nonce: 1,
+                signer: "0xsigner".to_string(),
+                signature_expiry_sec: 1_700_000_000,
+                signature: "0x00".into(),
+            },
+            instrument_name: "ETH-PERP".into(),
+            direction: DeriveOrderSide::Buy,
+            order_type: DeriveOrderType::Limit,
+            time_in_force: DeriveTimeInForce::Gtc,
+            limit_price: Decimal::ONE,
+            amount: Decimal::ONE,
+            max_fee: Decimal::ONE,
+            label: "unauth-test".to_string(),
+            referral_code: "nautilus".to_string(),
+            reduce_only: None,
+            mmp: None,
+            trigger_price: None,
+            trigger_price_type: None,
+            trigger_type: None,
+        };
+
+        let invoked = AtomicBool::new(false);
+        let err = handle
+            .submit_order_after_rate_limit(&params, reservation, || {
+                invoked.store(true, Ordering::Release);
+            })
+            .await
+            .expect_err("unauthenticated submit must fail");
+
+        assert!(matches!(
+            err,
+            RequestFailure::WebSocket(DeriveWsError::Authentication { .. })
+        ));
+        assert!(
+            !invoked.load(Ordering::Acquire),
+            "before_enqueue must not run when authentication fails"
+        );
     }
 
     #[tokio::test]
@@ -4096,14 +4180,14 @@ mod tests {
             }
         });
 
+        let rpc = WsRpc::new(&rate_limiter, &cmd_tx, Duration::from_secs(1));
         let response = tokio::time::timeout(
             Duration::from_millis(100),
-            send_raw_after_rate_limit(
-                &rate_limiter,
-                &cmd_tx,
+            rpc.send_raw(
                 methods::PRIVATE_ORDER,
                 &serde_json::json!({}),
-                Duration::from_secs(1),
+                RequestRateLimit::Reserved,
+                None,
             ),
         )
         .await

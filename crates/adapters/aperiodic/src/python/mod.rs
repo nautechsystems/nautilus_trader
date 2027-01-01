@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -40,22 +40,14 @@ use crate::{
     factories::AperiodicDataClientFactory,
 };
 
-/// Aperiodic Python module exposed as `nautilus_trader._libnautilus.aperiodic`.
+/// Registers Aperiodic custom data codecs and Python extractors.
+///
+/// Safe to call multiple times (idempotent).
 ///
 /// # Errors
 ///
-/// Returns an error if adding a class or registering an extractor fails.
-#[pymodule]
-pub fn aperiodic(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_class::<AperiodicDataClientConfig>()?;
-    m.add_class::<AperiodicDataClientFactory>()?;
-    loaders::register(m)?;
-    m.add_class::<AperiodicDataset>()?;
-    m.add_class::<AperiodicAggregate>()?;
-    m.add_class::<AperiodicFlow>()?;
-    m.add_class::<AperiodicOhlcv>()?;
-    m.add_class::<AperiodicRowSource>()?;
-
+/// Returns an error if registering any custom data codec or extractor fails.
+pub fn register_custom_data() -> PyResult<()> {
     ensure_custom_data_json_registered::<AperiodicAggregate>().map_err(to_pyruntime_err)?;
     ensure_custom_data_json_registered::<AperiodicFlow>().map_err(to_pyruntime_err)?;
     ensure_custom_data_json_registered::<AperiodicOhlcv>().map_err(to_pyruntime_err)?;
@@ -73,6 +65,27 @@ pub fn aperiodic(m: &Bound<'_, PyModule>) -> PyResult<()> {
             ensure_py_extractor_registered(type_name, extractor).map_err(to_pyruntime_err)?;
         }
     }
+
+    Ok(())
+}
+
+/// Aperiodic Python module exposed as `nautilus_trader._libnautilus.aperiodic`.
+///
+/// # Errors
+///
+/// Returns an error if adding a class or registering an extractor fails.
+#[pymodule]
+pub fn aperiodic(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<AperiodicDataClientConfig>()?;
+    m.add_class::<AperiodicDataClientFactory>()?;
+    loaders::register(m)?;
+    m.add_class::<AperiodicDataset>()?;
+    m.add_class::<AperiodicAggregate>()?;
+    m.add_class::<AperiodicFlow>()?;
+    m.add_class::<AperiodicOhlcv>()?;
+    m.add_class::<AperiodicRowSource>()?;
+
+    register_custom_data()?;
 
     let registry = get_global_pyo3_registry();
     let factory = AperiodicDataClientFactory;

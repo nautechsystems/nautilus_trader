@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -119,13 +119,13 @@ pub fn compute_swap_step(
             )
         };
 
-        if U256::from(amount_remaining.unsigned_abs()) >= amount_out {
+        if amount_remaining.unsigned_abs() >= amount_out {
             sqrt_ratio_next_x96 = sqrt_ratio_target_x96;
         } else {
             sqrt_ratio_next_x96 = get_next_sqrt_price_from_output(
                 sqrt_ratio_current_x96,
                 liquidity,
-                U256::from(amount_remaining.unsigned_abs()),
+                amount_remaining.unsigned_abs(),
                 zero_for_one,
             );
         }
@@ -171,13 +171,13 @@ pub fn compute_swap_step(
     }
 
     // cap the output amount to not exceed the remaining output amount
-    if !exact_in && amount_out > U256::from(amount_remaining.unsigned_abs()) {
-        amount_out = U256::from(amount_remaining.unsigned_abs());
+    if !exact_in && amount_out > amount_remaining.unsigned_abs() {
+        amount_out = amount_remaining.unsigned_abs();
     }
 
     let fee_amount: U256 = if exact_in && sqrt_ratio_next_x96 != sqrt_ratio_target_x96 {
         // we didn't reach the target, so take the remainder of the maximum input as fee
-        U256::from(amount_remaining.unsigned_abs()) - amount_in
+        amount_remaining.unsigned_abs() - amount_in
     } else {
         FullMath::mul_div_rounding_up(amount_in, fee_pips, fee_complement)?
     };

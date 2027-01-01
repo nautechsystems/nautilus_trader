@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -19,9 +19,10 @@ use nautilus_common::{
     actor::{
         DataActor, DataActorCore, DataActorNative,
         data_actor::{DataActorConfig, ImportableActorConfig},
-        registry::ActorEntry,
+        registry::{ActorEntry, registration_has_identity, registration_identity},
     },
-    component::Component,
+    component::{Component, component_state, publish_component_state_changed},
+    enums::ComponentState,
     msgbus::{Endpoint, MStr, TypedHandler, get_message_bus},
     nautilus_actor,
 };
@@ -119,10 +120,14 @@ impl Controller {
     where
         T: DataActor + DataActorNative + Component + Debug + 'static,
     {
-        let actor_id = actor.actor_id();
-        self.trader.borrow_mut().add_actor(actor)?;
+        let (actor_id, event) = self.trader.borrow_mut().register_actor_ready(actor)?;
+        let identity = registration_identity(&actor_id.inner());
 
-        self.start_created_actor(actor_id, start)?;
+        if let Some(event) = event {
+            publish_component_state_changed(&event);
+        }
+
+        self.start_created_actor(actor_id, identity.as_ref(), start)?;
 
         Ok(actor_id)
     }
@@ -156,12 +161,15 @@ impl Controller {
         actor_config: &ImportableActorConfig,
         start: bool,
     ) -> anyhow::Result<ActorId> {
-        let actor_id = self
-            .trader
-            .borrow_mut()
-            .add_actor_from_importable_config(actor_config)?;
+        let (actor_id, event) =
+            Trader::register_actor_from_importable_config_ready(&self.trader, actor_config)?;
+        let identity = registration_identity(&actor_id.inner());
 
-        self.start_created_actor(actor_id, start)?;
+        if let Some(event) = event {
+            publish_component_state_changed(&event);
+        }
+
+        self.start_created_actor(actor_id, identity.as_ref(), start)?;
 
         Ok(actor_id)
     }
@@ -185,17 +193,18 @@ impl Controller {
     /// # Errors
     ///
     /// Returns an error if strategy registration or startup fails.
-    pub fn create_strategy<T>(&self, mut strategy: T, start: bool) -> anyhow::Result<StrategyId>
+    pub fn create_strategy<T>(&self, strategy: T, start: bool) -> anyhow::Result<StrategyId>
     where
         T: Strategy + StrategyNative + DataActorNative + Component + Debug + 'static,
     {
-        let strategy_id = self
-            .trader
-            .borrow()
-            .prepare_strategy_for_registration(&mut strategy)?;
-        self.trader.borrow_mut().add_strategy(strategy)?;
+        let (strategy_id, event) = self.trader.borrow_mut().register_strategy_ready(strategy)?;
+        let identity = registration_identity(&strategy_id.inner());
 
-        self.start_created_strategy(strategy_id, start)?;
+        if let Some(event) = event {
+            publish_component_state_changed(&event);
+        }
+
+        self.start_created_strategy(strategy_id, identity.as_ref(), start)?;
 
         Ok(strategy_id)
     }
@@ -229,12 +238,15 @@ impl Controller {
         strategy_config: &ImportableStrategyConfig,
         start: bool,
     ) -> anyhow::Result<StrategyId> {
-        let strategy_id = self
-            .trader
-            .borrow_mut()
-            .add_strategy_from_importable_config(strategy_config)?;
+        let (strategy_id, event) =
+            Trader::register_strategy_from_importable_config_ready(&self.trader, strategy_config)?;
+        let identity = registration_identity(&strategy_id.inner());
 
-        self.start_created_strategy(strategy_id, start)?;
+        if let Some(event) = event {
+            publish_component_state_changed(&event);
+        }
+
+        self.start_created_strategy(strategy_id, identity.as_ref(), start)?;
 
         Ok(strategy_id)
     }
@@ -259,7 +271,7 @@ impl Controller {
     ///
     /// Returns an error if the actor is not registered or cannot be started.
     pub fn start_actor(&self, actor_id: &ActorId) -> anyhow::Result<()> {
-        self.trader.borrow().start_actor(actor_id)
+        Trader::start_actor_with_callbacks(&self.trader, *actor_id)
     }
 
     /// Stops the registered actor with the given identifier.
@@ -268,7 +280,7 @@ impl Controller {
     ///
     /// Returns an error if the actor is not registered or cannot be stopped.
     pub fn stop_actor(&self, actor_id: &ActorId) -> anyhow::Result<()> {
-        self.trader.borrow().stop_actor(actor_id)
+        Trader::stop_actor_with_callbacks(&self.trader, *actor_id)
     }
 
     /// Removes the registered actor with the given identifier.
@@ -281,7 +293,7 @@ impl Controller {
             return Ok(());
         }
 
-        self.trader.borrow_mut().remove_actor(actor_id)
+        Trader::remove_actor_with_callbacks(&self.trader, *actor_id)
     }
 
     /// Starts the registered strategy with the given identifier.
@@ -290,7 +302,7 @@ impl Controller {
     ///
     /// Returns an error if the strategy is not registered or cannot be started.
     pub fn start_strategy(&self, strategy_id: &StrategyId) -> anyhow::Result<()> {
-        self.trader.borrow().start_strategy(strategy_id)
+        Trader::start_strategy_with_callbacks(&self.trader, *strategy_id)
     }
 
     /// Stops the registered strategy with the given identifier.
@@ -299,7 +311,7 @@ impl Controller {
     ///
     /// Returns an error if the strategy is not registered or cannot be stopped.
     pub fn stop_strategy(&self, strategy_id: &StrategyId) -> anyhow::Result<()> {
-        self.trader.borrow_mut().stop_strategy(strategy_id)
+        Trader::stop_strategy_with_callbacks(&self.trader, *strategy_id)
     }
 
     /// Sends an exit-market command to the registered strategy.
@@ -317,28 +329,58 @@ impl Controller {
     ///
     /// Returns an error if the strategy cannot be removed.
     pub fn remove_strategy(&self, strategy_id: &StrategyId) -> anyhow::Result<()> {
-        self.trader.borrow_mut().remove_strategy(strategy_id)
+        Trader::remove_strategy_with_callbacks(&self.trader, *strategy_id)
     }
 
-    fn start_created_actor(&self, actor_id: ActorId, start: bool) -> anyhow::Result<()> {
+    fn start_created_actor(
+        &self,
+        actor_id: ActorId,
+        identity: Option<&Rc<()>>,
+        start: bool,
+    ) -> anyhow::Result<()> {
         if !start {
             return Ok(());
         }
 
+        if let Some(identity) = identity
+            && !registration_has_identity(&actor_id.inner(), identity)
+        {
+            return Ok(());
+        }
+
+        if component_state(&actor_id.inner()).ok() == Some(ComponentState::Running) {
+            return Ok(());
+        }
+
         if let Err(start_err) = self.start_actor(&actor_id) {
-            return Err(self.rollback_actor_start_failure(actor_id, start_err));
+            return Err(self.rollback_actor_start_failure(actor_id, identity, start_err));
         }
 
         Ok(())
     }
 
-    fn start_created_strategy(&self, strategy_id: StrategyId, start: bool) -> anyhow::Result<()> {
+    fn start_created_strategy(
+        &self,
+        strategy_id: StrategyId,
+        identity: Option<&Rc<()>>,
+        start: bool,
+    ) -> anyhow::Result<()> {
         if !start {
             return Ok(());
         }
 
+        if let Some(identity) = identity
+            && !registration_has_identity(&strategy_id.inner(), identity)
+        {
+            return Ok(());
+        }
+
+        if component_state(&strategy_id.inner()).ok() == Some(ComponentState::Running) {
+            return Ok(());
+        }
+
         if let Err(start_err) = self.start_strategy(&strategy_id) {
-            return Err(self.rollback_strategy_start_failure(strategy_id, start_err));
+            return Err(self.rollback_strategy_start_failure(strategy_id, identity, start_err));
         }
 
         Ok(())
@@ -347,8 +389,15 @@ impl Controller {
     fn rollback_actor_start_failure(
         &self,
         actor_id: ActorId,
+        identity: Option<&Rc<()>>,
         start_err: anyhow::Error,
     ) -> anyhow::Error {
+        if let Some(identity) = identity
+            && !registration_has_identity(&actor_id.inner(), identity)
+        {
+            return start_err;
+        }
+
         match self.remove_actor(&actor_id) {
             Ok(()) => start_err,
             Err(rollback_err) => anyhow::anyhow!(
@@ -360,8 +409,15 @@ impl Controller {
     fn rollback_strategy_start_failure(
         &self,
         strategy_id: StrategyId,
+        identity: Option<&Rc<()>>,
         start_err: anyhow::Error,
     ) -> anyhow::Error {
+        if let Some(identity) = identity
+            && !registration_has_identity(&strategy_id.inner(), identity)
+        {
+            return start_err;
+        }
+
         match self.remove_strategy(&strategy_id) {
             Ok(()) => start_err,
             Err(rollback_err) => anyhow::anyhow!(
@@ -474,7 +530,10 @@ mod tests {
         clock::VirtualClock,
         component::component_state,
         enums::{ComponentState, Environment},
-        msgbus::{MessageBus, set_message_bus},
+        messages::system::ComponentStateChanged,
+        msgbus::{
+            self, MessageBus, MessagingSwitchboard, ShareableMessageHandler, set_message_bus,
+        },
     };
     use nautilus_core::{UUID4, UnixNanos};
     use nautilus_model::{
@@ -497,6 +556,7 @@ mod tests {
         types::{PyDict, PyModule},
     };
     use rstest::rstest;
+    use ustr::Ustr;
 
     use super::*;
     use crate::{
@@ -1817,5 +1877,250 @@ class OrderingStrategy(CommandStrategy):
         );
 
         trader.borrow_mut().dispose_components().unwrap();
+    }
+
+    #[rstest]
+    fn test_controller_lifecycle_actions_release_trader_borrow_and_publish_state() {
+        let (trader, controller_id) = create_running_controller();
+        let controller_actor_id = controller_id.inner();
+
+        let actor_id = ActorId::from("ControllerActor-001");
+        let strategy_id = StrategyId::from("ControllerStrat-001");
+
+        let observed = Rc::new(RefCell::new(
+            Vec::<(Ustr, ComponentState, ComponentState)>::new(),
+        ));
+
+        let observed_sink = observed.clone();
+        let trader_reader = trader.clone();
+        msgbus::subscribe_any(
+            MessagingSwitchboard::component_state_changed_pattern(None),
+            ShareableMessageHandler::from_typed(move |event: &ComponentStateChanged| {
+                let trader_state = trader_reader.borrow().state();
+                observed_sink
+                    .borrow_mut()
+                    .push((event.component_id, event.state, trader_state));
+            }),
+            None,
+        );
+
+        {
+            let controller = try_get_actor_unchecked::<Controller>(&controller_actor_id).unwrap();
+            controller
+                .create_actor(
+                    TestDataActor::new(DataActorConfig {
+                        actor_id: Some(actor_id),
+                        ..Default::default()
+                    }),
+                    false,
+                )
+                .unwrap();
+
+            controller
+                .create_strategy(
+                    TestStrategy::new(StrategyConfig {
+                        strategy_id: Some(strategy_id),
+                        ..Default::default()
+                    }),
+                    false,
+                )
+                .unwrap();
+
+            controller.start_actor(&actor_id).unwrap();
+            controller.stop_actor(&actor_id).unwrap();
+            controller.remove_actor(&actor_id).unwrap();
+
+            controller.start_strategy(&strategy_id).unwrap();
+            controller.stop_strategy(&strategy_id).unwrap();
+            controller.remove_strategy(&strategy_id).unwrap();
+        }
+
+        Trader::stop_with_callbacks(&trader).unwrap();
+
+        let events = observed.borrow();
+        assert!(events.contains(&(
+            actor_id.inner(),
+            ComponentState::Ready,
+            ComponentState::Running
+        )));
+        assert!(events.contains(&(
+            strategy_id.inner(),
+            ComponentState::Ready,
+            ComponentState::Running
+        )));
+        assert!(events.contains(&(
+            actor_id.inner(),
+            ComponentState::Running,
+            ComponentState::Running
+        )));
+        assert!(events.contains(&(
+            actor_id.inner(),
+            ComponentState::Disposed,
+            ComponentState::Running
+        )));
+        assert!(events.contains(&(
+            strategy_id.inner(),
+            ComponentState::Stopping,
+            ComponentState::Running
+        )));
+        assert!(events.contains(&(
+            strategy_id.inner(),
+            ComponentState::Disposed,
+            ComponentState::Running
+        )));
+        assert!(events.contains(&(
+            controller_actor_id,
+            ComponentState::Stopping,
+            ComponentState::Stopping
+        )));
+        assert!(events.contains(&(
+            controller_actor_id,
+            ComponentState::Stopped,
+            ComponentState::Stopping
+        )));
+        drop(events);
+
+        Trader::dispose_with_callbacks(&trader).unwrap();
+    }
+
+    #[rstest]
+    fn test_controller_create_actor_start_true_tolerates_ready_subscriber_start() {
+        use nautilus_model::identifiers::ComponentId;
+
+        let (trader, controller_id) = create_running_controller();
+        let auto_actor_id = ActorId::from("AutoStartReadyActor-001");
+        let trader_handle = trader.clone();
+        msgbus::subscribe_any(
+            MessagingSwitchboard::component_state_changed_pattern(Some(ComponentId::from(
+                auto_actor_id,
+            ))),
+            ShareableMessageHandler::from_typed(move |event: &ComponentStateChanged| {
+                if event.state == ComponentState::Ready {
+                    Trader::start_actor_with_callbacks(&trader_handle, auto_actor_id).unwrap();
+                }
+            }),
+            None,
+        );
+
+        {
+            let controller = try_get_actor_unchecked::<Controller>(&controller_id.inner()).unwrap();
+            controller
+                .create_actor(
+                    TestDataActor::new(DataActorConfig {
+                        actor_id: Some(auto_actor_id),
+                        ..Default::default()
+                    }),
+                    true,
+                )
+                .unwrap();
+        }
+
+        assert!(trader.borrow().actor_ids().contains(&auto_actor_id));
+        assert_eq!(
+            component_state(&auto_actor_id.inner()).unwrap(),
+            ComponentState::Running
+        );
+        Trader::stop_with_callbacks(&trader).unwrap();
+        Trader::dispose_with_callbacks(&trader).unwrap();
+    }
+
+    #[rstest]
+    fn test_controller_create_start_true_does_not_start_replacement_actor_or_strategy() {
+        use std::cell::Cell;
+
+        use nautilus_model::identifiers::ComponentId;
+
+        let (trader, controller_id) = create_running_controller();
+        let actor_id = ActorId::from("ReplacedActor-001");
+        let strategy_id = StrategyId::from("ReplacedStrategy-001");
+
+        let replaced_actor = Rc::new(Cell::new(false));
+        let replaced_actor_cb = replaced_actor.clone();
+        msgbus::subscribe_any(
+            MessagingSwitchboard::component_state_changed_pattern(Some(ComponentId::from(
+                actor_id,
+            ))),
+            ShareableMessageHandler::from_typed(move |event: &ComponentStateChanged| {
+                if event.state == ComponentState::Ready && !replaced_actor_cb.get() {
+                    replaced_actor_cb.set(true);
+                    let controller =
+                        try_get_actor_unchecked::<Controller>(&controller_id.inner()).unwrap();
+                    controller.remove_actor(&actor_id).unwrap();
+                    controller
+                        .create_actor(
+                            TestDataActor::new(DataActorConfig {
+                                actor_id: Some(actor_id),
+                                ..Default::default()
+                            }),
+                            false,
+                        )
+                        .unwrap();
+                }
+            }),
+            None,
+        );
+
+        let replaced_strategy = Rc::new(Cell::new(false));
+        let replaced_strategy_cb = replaced_strategy.clone();
+        msgbus::subscribe_any(
+            MessagingSwitchboard::component_state_changed_pattern(Some(ComponentId::from(
+                strategy_id,
+            ))),
+            ShareableMessageHandler::from_typed(move |event: &ComponentStateChanged| {
+                if event.state == ComponentState::Ready && !replaced_strategy_cb.get() {
+                    replaced_strategy_cb.set(true);
+                    let controller =
+                        try_get_actor_unchecked::<Controller>(&controller_id.inner()).unwrap();
+                    controller.remove_strategy(&strategy_id).unwrap();
+                    controller
+                        .create_strategy(
+                            TestStrategy::new(StrategyConfig {
+                                strategy_id: Some(strategy_id),
+                                ..Default::default()
+                            }),
+                            false,
+                        )
+                        .unwrap();
+                }
+            }),
+            None,
+        );
+
+        {
+            let controller = try_get_actor_unchecked::<Controller>(&controller_id.inner()).unwrap();
+            controller
+                .create_actor(
+                    TestDataActor::new(DataActorConfig {
+                        actor_id: Some(actor_id),
+                        ..Default::default()
+                    }),
+                    true,
+                )
+                .unwrap();
+
+            controller
+                .create_strategy(
+                    TestStrategy::new(StrategyConfig {
+                        strategy_id: Some(strategy_id),
+                        ..Default::default()
+                    }),
+                    true,
+                )
+                .unwrap();
+        }
+
+        assert!(replaced_actor.get());
+        assert!(replaced_strategy.get());
+        assert_eq!(
+            component_state(&actor_id.inner()).unwrap(),
+            ComponentState::Ready
+        );
+        assert_eq!(
+            component_state(&strategy_id.inner()).unwrap(),
+            ComponentState::Ready
+        );
+
+        Trader::stop_with_callbacks(&trader).unwrap();
+        Trader::dispose_with_callbacks(&trader).unwrap();
     }
 }
