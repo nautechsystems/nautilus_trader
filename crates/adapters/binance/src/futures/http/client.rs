@@ -65,7 +65,7 @@ use super::{
     error::{BinanceFuturesHttpError, BinanceFuturesHttpResult},
     models::{
         BatchOrderError, BatchOrderResult, BinanceBookTicker, BinanceCancelAllOrdersResponse,
-        BinanceFundingRate, BinanceFundingRateRow, BinanceFuturesAccountInfo,
+        BinanceFundingInfo, BinanceFundingRate, BinanceFundingRateRow, BinanceFuturesAccountInfo,
         BinanceFuturesAggTrade, BinanceFuturesAlgoOrder, BinanceFuturesAlgoOrderCancelResponse,
         BinanceFuturesCoinExchangeInfo, BinanceFuturesCoinSymbol, BinanceFuturesCommissionRate,
         BinanceFuturesKline, BinanceFuturesMarkPrice, BinanceFuturesOrder,
@@ -1062,6 +1062,15 @@ impl BinanceRawFuturesHttpClient {
         params: &BinanceFundingRateParams,
     ) -> BinanceFuturesHttpResult<Vec<T>> {
         self.get("fundingRate", Some(params), false, false).await
+    }
+
+    /// Fetches per-symbol funding settlement interval metadata (`fundingInfo`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the request fails.
+    pub async fn funding_info(&self) -> BinanceFuturesHttpResult<Vec<BinanceFundingInfo>> {
+        self.get("fundingInfo", None::<&()>, false, false).await
     }
 
     /// Fetches current open interest for a symbol.
@@ -2718,6 +2727,15 @@ impl BinanceFuturesHttpClient {
         params: &BinanceFundingRateParams,
     ) -> BinanceFuturesHttpResult<Vec<BinanceFundingRate>> {
         self.inner.funding_rate(params).await
+    }
+
+    /// Fetches per-symbol funding settlement interval metadata (`fundingInfo`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the request fails.
+    pub async fn funding_info(&self) -> BinanceFuturesHttpResult<Vec<BinanceFundingInfo>> {
+        self.inner.funding_info().await
     }
 
     /// Fetches current open interest for a symbol.

@@ -154,6 +154,8 @@ pub struct BinanceFuturesDataClient {
     command_tasks: TaskGroup,
     shutdown_errors: Vec<String>,
     instruments: Arc<AtomicMap<InstrumentId, InstrumentAny>>,
+    // Per-symbol funding settlement interval in minutes (populated from `fundingInfo`).
+    funding_intervals: Arc<AtomicMap<Ustr, u16>>,
     status_cache: Arc<InstrumentStatusCache<SymbolTradingStatus>>,
     instrument_update_lock: Arc<tokio::sync::Mutex<()>>,
     instrument_publish_lock: Arc<parking_lot::Mutex<()>>,
@@ -304,6 +306,7 @@ impl BinanceFuturesDataClient {
             command_tasks,
             shutdown_errors: Vec::new(),
             instruments: Arc::new(AtomicMap::new()),
+            funding_intervals: Arc::new(AtomicMap::new()),
             status_cache: Arc::new(InstrumentStatusCache::new()),
             instrument_update_lock: Arc::new(tokio::sync::Mutex::new(())),
             instrument_publish_lock: Arc::new(parking_lot::Mutex::new(())),
@@ -517,6 +520,7 @@ impl BinanceFuturesDataClient {
         let http = self.http_client.clone();
         let provider = self.config.instrument_provider.clone();
         let instruments = self.instruments.clone();
+        let funding_intervals = self.funding_intervals.clone();
         let statuses = self.status_cache.clone();
         let update_lock = self.instrument_update_lock.clone();
         let publish_lock = self.instrument_publish_lock.clone();
@@ -538,6 +542,7 @@ impl BinanceFuturesDataClient {
                             &http,
                             &provider,
                             &instruments,
+                            &funding_intervals,
                             &statuses,
                             &update_lock,
                             (&publish_lock, &cancel),
@@ -564,6 +569,7 @@ impl BinanceFuturesDataClient {
         http: &BinanceFuturesHttpClient,
         provider: &crate::config::BinanceInstrumentProviderConfig,
         instruments_cache: &Arc<AtomicMap<InstrumentId, InstrumentAny>>,
+        funding_intervals: &Arc<AtomicMap<Ustr, u16>>,
         status_cache: &InstrumentStatusCache<SymbolTradingStatus>,
         instrument_update_lock: &tokio::sync::Mutex<()>,
         publication: (&parking_lot::Mutex<()>, &CancellationToken),
@@ -595,6 +601,27 @@ impl BinanceFuturesDataClient {
             return Ok(());
         };
 
+        // Best-effort refresh of per-symbol funding intervals (hours -> minutes) before
+        // taking the non-Send publish lock; Binance omits interval from `@markPrice@1s`.
+        let fetched_intervals = match cancel
+            .run_until_cancelled(http.funding_info())
+            .await
+        {
+            Some(Ok(rows)) => Some(
+                rows.into_iter()
+                    .filter(|row| row.funding_interval_hours > 0)
+                    .map(|row| (row.symbol, row.funding_interval_hours.saturating_mul(60)))
+                    .collect::<AHashMap<_, _>>(),
+            ),
+            Some(Err(e)) => {
+                log::warn!(
+                    "Failed to refresh Binance Futures fundingInfo intervals; keeping cached values: {e}"
+                );
+                None
+            }
+            None => return Ok(()),
+        };
+
         let _publish_guard = publish_lock.lock();
 
         if cancel.is_cancelled() {
@@ -624,6 +651,9 @@ impl BinanceFuturesDataClient {
             .collect::<AHashMap<_, _>>();
 
         instruments_cache.store(instrument_map);
+        if let Some(intervals) = fetched_intervals {
+            funding_intervals.store(intervals);
+        }
         ws.replace_instruments(&instruments);
         ws_public.replace_instruments(&instruments);
 
@@ -1016,6 +1046,7 @@ impl BinanceFuturesDataClient {
         msg: BinanceFuturesWsStreamsMessage,
         data_sender: &EventSender<DataEvent>,
         instruments: &Arc<AtomicMap<InstrumentId, InstrumentAny>>,
+        funding_intervals: &Arc<AtomicMap<Ustr, u16>>,
         ws_instruments: &Arc<AtomicMap<Ustr, InstrumentAny>>,
         book_sync: &BookSyncTracker,
         book_subscriptions: &Arc<AtomicMap<InstrumentId, u32>>,
@@ -1154,7 +1185,9 @@ impl BinanceFuturesDataClient {
             BinanceFuturesWsStreamsMessage::MarkPrice(ref mark_msg) => {
                 if let Some(instrument) = cache.get(&mark_msg.symbol) {
                     match parse_mark_price(mark_msg, instrument, ts_init) {
-                        Ok((mark_update, index_update, funding_update, custom_update)) => {
+                        Ok((mark_update, index_update, mut funding_update, custom_update)) => {
+                            funding_update.interval =
+                                funding_intervals.load().get(&mark_msg.symbol).copied();
                             Self::send_data(data_sender, Data::MarkPrice(mark_update));
                             Self::send_data(data_sender, Data::IndexPrice(index_update));
 
@@ -1604,6 +1637,7 @@ impl DataClient for BinanceFuturesDataClient {
             &self.http_client,
             &self.config.instrument_provider,
             &self.instruments,
+            &self.funding_intervals,
             &self.status_cache,
             &self.instrument_update_lock,
             (&self.instrument_publish_lock, &self.cancellation_token),
@@ -1631,6 +1665,7 @@ impl DataClient for BinanceFuturesDataClient {
             let stream = self.ws_client.stream();
             let sender = self.data_sender.clone();
             let insts = self.instruments.clone();
+            let funding_intervals = self.funding_intervals.clone();
             let ws_insts = self.ws_client.instruments_cache();
             let book_sync = self.book_sync.clone();
             let book_subs = self.book_subscriptions.clone();
@@ -1661,6 +1696,7 @@ impl DataClient for BinanceFuturesDataClient {
                                 message,
                                 &sender,
                                 &insts,
+                                &funding_intervals,
                                 &ws_insts,
                                 &book_sync,
                                 &book_subs,
@@ -1691,6 +1727,7 @@ impl DataClient for BinanceFuturesDataClient {
             let pub_stream = self.ws_public_client.stream();
             let pub_sender = self.data_sender.clone();
             let pub_insts = self.instruments.clone();
+            let pub_funding_intervals = self.funding_intervals.clone();
             let pub_ws_insts = self.ws_public_client.instruments_cache();
             let pub_book_sync = self.book_sync.clone();
             let pub_book_subs = self.book_subscriptions.clone();
@@ -1719,6 +1756,7 @@ impl DataClient for BinanceFuturesDataClient {
                                 message,
                                 &pub_sender,
                                 &pub_insts,
+                                &pub_funding_intervals,
                                 &pub_ws_insts,
                                 &pub_book_sync,
                                 &pub_book_subs,
