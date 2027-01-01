@@ -784,7 +784,7 @@ impl KrakenSpotExecutionClient {
         self.amend_via_rest(&cmd);
     }
 
-    /// Returns the amend to send for `cmd` and whether it must go over REST, or the reason to deny it.
+    // Returns the amend to send for `cmd` and whether it must go over REST, or the reason to deny it.
     fn prepare_amend<'a>(
         &self,
         cmd: &'a ModifyOrder,

@@ -3851,16 +3851,8 @@ fn trade_balance_currency(asset: Option<&str>) -> Currency {
         .unwrap_or_else(|| Currency::new(normalized, 2, 0, normalized, CurrencyType::Fiat))
 }
 
-/// Returns the relative `price` and `price2` that hold a trailing stop's terms on Kraken Spot.
-///
-/// Kraken measures the limit from the trigger, Nautilus measures both offsets from the market.
-///
-/// # Errors
-///
-/// Returns an error if:
-/// - An initial limit or trigger price is set.
-/// - The trailing offset is missing or not positive.
-/// - The difference between the offsets is not exact.
+// Returns the relative `price` and `price2` of a Kraken Spot trailing stop. Kraken measures the limit
+// from the trigger, Nautilus measures both offsets from the market.
 pub(crate) fn trailing_stop_prices(
     order_side: OrderSide,
     price: Option<Price>,
@@ -4285,10 +4277,10 @@ mod tests {
         )
     }
 
-    /// A trailing order's `price` is its distance from the market with a `+` on both sides, and its
-    /// `price2` leads from the trigger to the limit. `limit_offset` is measured from the market, so
-    /// with the market at 1000 a SELL trailing by 50 with a limit offset of 75 has its trigger at
-    /// 950 and its limit at 925, which is `-25`.
+    // A trailing order's `price` is its distance from the market with a `+` on both sides, and its
+    // `price2` leads from the trigger to the limit. `limit_offset` is measured from the market, so
+    // with the market at 1000 a SELL trailing by 50 with a limit offset of 75 has its trigger at
+    // 950 and its limit at 925, which is `-25`.
     #[rstest]
     #[case::sell_limit_below_trigger(OrderSide::Sell, "50", Some("75"), "+50", Some("-25"))]
     #[case::sell_limit_above_trigger(OrderSide::Sell, "50", Some("25"), "+50", Some("+25"))]
@@ -4350,8 +4342,8 @@ mod tests {
         );
     }
 
-    /// Kraken moves the limit with the trigger from the start, so it cannot hold a limit that only
-    /// gives way once the market has moved far enough.
+    // Kraken moves the limit with the trigger from the start, so it cannot hold a limit that only
+    // gives way once the market has moved far enough.
     #[rstest]
     fn test_build_add_order_params_rejects_a_trailing_stop_with_an_initial_price(
         #[values(OrderSide::Buy, OrderSide::Sell)] order_side: OrderSide,
@@ -4367,8 +4359,8 @@ mod tests {
         );
     }
 
-    /// `Decimal` rounds a difference that needs more digits than it holds, which would move the
-    /// limit, whichever of the two offsets the rounding swallows.
+    // `Decimal` rounds a difference that needs more digits than it holds, which would move the
+    // limit, whichever of the two offsets the rounding swallows.
     #[rstest]
     #[case::out_of_range("1", "-79228162514264337593543950335")]
     #[case::rounds_at_the_boundary("0.1", "-79228162514264337593543950335")]
@@ -4391,7 +4383,7 @@ mod tests {
         );
     }
 
-    /// An order that cannot be built must not take the others of its batch with it.
+    // An order that cannot be built must not take the others of its batch with it.
     #[rstest]
     #[tokio::test]
     async fn test_submit_orders_batch_sends_the_orders_beside_an_invalid_trailing_stop() {

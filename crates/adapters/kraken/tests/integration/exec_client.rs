@@ -12091,9 +12091,9 @@ async fn test_submit_denies_unsupported_order_type(#[case] spot: bool, #[case] l
     assert_eq!(state.batch_submit_request_count.load(Ordering::Relaxed), 0);
 }
 
-/// A Kraken Spot trailing stop trails from submission at a positive distance and takes its limit as an
-/// exact offset from its trigger, so an order on other terms is denied before it is submitted, and the
-/// rest of its list still goes out.
+// A Kraken Spot trailing stop trails from submission at a positive distance and takes its limit as an
+// exact offset from its trigger, so an order on other terms is denied before it is submitted, and the
+// rest of its list still goes out.
 #[rstest]
 #[case::activation_price(
     OrderType::TrailingStopMarket,
@@ -14489,9 +14489,9 @@ fn add_spot_conditional_order_to_cache(
     order
 }
 
-/// A Spot trailing stop reaches Kraken over REST with its distance from the market behind a `+` and,
-/// for a trailing-stop-limit, the offset from its trigger to its limit. The WebSocket route falls
-/// back to REST.
+// A Spot trailing stop reaches Kraken over REST with its distance from the market behind a `+` and,
+// for a trailing-stop-limit, the offset from its trigger to its limit. The WebSocket route falls
+// back to REST.
 #[rstest]
 #[case::market(OrderType::TrailingStopMarket, false, &[("ordertype", "trailing-stop"), ("price", "%2B100")])]
 #[case::limit(
@@ -14533,8 +14533,8 @@ async fn test_spot_submit_sends_trailing_offsets_as_relative_prices(
     assert!(state.ws_submit_requests.lock().unwrap().is_empty());
 }
 
-/// A trailing-stop-limit in an order list goes out in the batch's JSON body with the same relative
-/// prices as a single one.
+// A trailing-stop-limit in an order list goes out in the batch's JSON body with the same relative
+// prices as a single one.
 #[rstest]
 #[tokio::test]
 async fn test_spot_batch_submit_sends_trailing_offsets_as_relative_prices() {
@@ -14773,10 +14773,10 @@ async fn test_spot_modify_denies_a_trailing_stop_trigger(
     assert!(state.ws_amend_requests.lock().unwrap().is_empty());
 }
 
-/// Kraken holds a trailing-stop-limit's limit at an offset from the trigger, so a modify that moves
-/// the limit is denied before either route sends it, also beside a resize, also once the order has
-/// triggered and also when the order holds no limit, as it is submitted. A restated limit alone
-/// changes nothing.
+// Kraken holds a trailing-stop-limit's limit at an offset from the trigger, so a modify that moves
+// the limit is denied before either route sends it, also beside a resize, also once the order has
+// triggered and also when the order holds no limit, as it is submitted. A restated limit alone
+// changes nothing.
 #[rstest]
 #[case::moved(
     Some("47600"),
@@ -14865,10 +14865,10 @@ async fn test_spot_modify_denies_a_trailing_stop_limit_price(
     assert!(state.ws_amend_requests.lock().unwrap().is_empty());
 }
 
-/// Reconciliation holds a trailing-stop-limit as a stop-limit only once it has triggered, when its
-/// limit is an absolute price. A modify of the limit goes over REST whichever route is configured,
-/// since a WebSocket amend would read it as an offset, and so does one of a stop-limit whose Kraken
-/// type the client has not recorded.
+// Reconciliation holds a trailing-stop-limit as a stop-limit only once it has triggered, when its
+// limit is an absolute price. A modify of the limit goes over REST whichever route is configured,
+// since a WebSocket amend would read it as an offset, and so does one of a stop-limit whose Kraken
+// type the client has not recorded.
 #[rstest]
 #[case::moved(true, None)]
 #[case::moved_beside_a_resize(true, Some("0.2"))]
@@ -15041,8 +15041,8 @@ async fn test_spot_modify_denies_an_amend_left_with_nothing_to_change(
     assert!(state.ws_amend_requests.lock().unwrap().is_empty());
 }
 
-/// Over the WebSocket amend too, a modify that restates a trailing stop's trigger or limit goes out
-/// without it, as does a restated trigger on a reconciled stop whose Kraken type is unrecorded.
+// Over the WebSocket amend too, a modify that restates a trailing stop's trigger or limit goes out
+// without it, as does a restated trigger on a reconciled stop whose Kraken type is unrecorded.
 #[rstest]
 #[case::held_as_trailing_stop(OrderType::TrailingStopMarket, false, None)]
 #[case::held_as_trailing_stop_limit(OrderType::TrailingStopLimit, false, Some("47500"))]

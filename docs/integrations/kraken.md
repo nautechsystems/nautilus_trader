@@ -483,6 +483,9 @@ The adapter denies a trailing stop-limit with an initial `price`, so leave it un
 that limit until the offset gives a better one, while Kraken takes the limit from the offsets alone,
 so the order could fill at a worse price than the one it states.
 
+The risk engine values a Spot trailing stop from the last trade it has cached, and denies the order
+without one. Subscribe to trades for the instrument before you submit it.
+
 ### Time in force
 
 | Time in force | Spot | Futures | Notes                                               |

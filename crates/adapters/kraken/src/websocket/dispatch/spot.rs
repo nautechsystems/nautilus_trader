@@ -2849,8 +2849,8 @@ mod tests {
         }
     }
 
-    /// A resized trailing stop takes the new quantity and keeps its prices, since the frame can state
-    /// its limit as an offset from the trigger.
+    // A resized trailing stop takes the new quantity and keeps its prices, since the frame can state
+    // its limit as an offset from the trigger.
     #[rstest]
     #[case::amended(KrakenExecType::Amended)]
     #[case::restated(KrakenExecType::Restated)]
