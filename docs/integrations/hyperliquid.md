@@ -2166,6 +2166,11 @@ Spot state comes from `spotClearinghouseState` over REST and `spotState` over We
   USDC uses the perp summary when collateral, margin, or withdrawable balance is non-zero, otherwise spot USDC.
   Unknown modes log a warning and use this path.
 
+For unified accounts, the adapter sets `balances_are_equity` on each account update.
+[Portfolio equity](../concepts/portfolio.md#reported-equity-balances) and snapshot `total_equity`
+use the latest spot totals in each currency. This assumes the totals already include all open PnL.
+For portfolio margin, equity still adds unrealized PnL and can count it twice if spot totals include it.
+
 Zero spot entries clear sold-out or withdrawn balances, and an account with no USDC reports zero USDC.
 Outside unified and portfolio margin, both zero-balance cases require a perp summary in the snapshot;
 without it, previous balances remain.
