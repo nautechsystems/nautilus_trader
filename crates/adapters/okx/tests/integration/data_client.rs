@@ -1819,8 +1819,8 @@ async fn bar_history_keeps_rows_after_page_one(
 }
 
 #[rstest]
-#[case::malformed_rate("rate", "invalid funding_rate value", Some(480))]
-#[case::limited("limit", "invalid funding_rate value", Some(480))]
+#[case::malformed_rate("rate", "invalid realized_rate value", Some(480))]
+#[case::limited("limit", "invalid realized_rate value", Some(480))]
 #[case::interval_overflow("interval", "interval milliseconds out of bounds", Some(480))]
 #[case::blank_time("blank", "invalid funding timestamp", None)]
 #[case::wide_time("wide", "invalid funding timestamp", None)]
@@ -1867,9 +1867,9 @@ async fn funding_history_keeps_usable_settlements(
     page["data"].as_array_mut().unwrap().push(oldest);
 
     match fault {
-        "rate" => page["data"][1]["fundingRate"] = json!("bad"),
+        "rate" => page["data"][1]["realizedRate"] = json!("bad"),
         "limit" => {
-            page["data"][1]["fundingRate"] = json!("bad");
+            page["data"][1]["realizedRate"] = json!("bad");
             let mut outside = page["data"][0].clone();
             outside["fundingTime"] = json!("1704067200001");
             page["data"].as_array_mut().unwrap().insert(0, outside);
@@ -1895,11 +1895,11 @@ async fn funding_history_keeps_usable_settlements(
     };
 
     let mut expected = vec![
-        (1_704_009_600_000_000_000_u64, dec!(-0.0000236017), None),
-        (1_704_067_200_000_000_000_u64, dec!(0.0001515032), interval),
+        (1_704_009_600_000_000_000_u64, dec!(-0.00002), None),
+        (1_704_067_200_000_000_000_u64, dec!(0.00015), interval),
     ];
 
-    let middle = (1_704_038_400_000_000_000_u64, dec!(-0.0000236017), None);
+    let middle = (1_704_038_400_000_000_000_u64, dec!(-0.00002), None);
     match fault {
         "null_msg" => expected.insert(1, (middle.0, middle.1, Some(480))),
         "order" => expected.insert(1, middle),

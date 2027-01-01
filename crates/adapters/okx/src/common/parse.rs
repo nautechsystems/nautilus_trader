@@ -618,19 +618,18 @@ pub fn parse_funding_rate_msg(
     ))
 }
 
-/// Parses a [`OKXFundingRateHistory`] into a [`FundingRateUpdate`].
+/// Parses the realized rate from an [`OKXFundingRateHistory`] into a [`FundingRateUpdate`].
 ///
 /// # Errors
 ///
-/// Returns an error if the `funding_rate` field fails
-/// to parse into a Decimal value or `interval_millis` fails to parse into a positive, in bounds interval.
+/// Returns an error if `realized_rate` is not a decimal or the interval in minutes exceeds `u16`.
 pub fn parse_funding_rate(
     raw: &OKXFundingRateHistory,
     instrument_id: InstrumentId,
     interval_millis: Option<u64>,
 ) -> anyhow::Result<FundingRateUpdate> {
     let funding_rate =
-        Decimal::from_str(&raw.funding_rate).context("invalid funding_rate value")?;
+        Decimal::from_str(&raw.realized_rate).context("invalid realized_rate value")?;
     let ts_event = UnixNanos::from(raw.funding_time * NANOSECONDS_IN_MILLISECOND);
     let interval = interval_millis
         .map(|ms| u16::try_from(ms / 60_000).context("interval milliseconds out of bounds"))

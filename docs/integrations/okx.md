@@ -1873,11 +1873,17 @@ OKX documents up to three months of history for
 The endpoint can return older records, but do not rely on their availability. The adapter requests
 one page of up to 400 records, the OKX maximum and default. Any explicit `limit` leaves coverage unverified.
 
-The adapter reads `fundingRate` for each settlement. If a row fails to decode or settlement times
-are invalid or out of order, the data client returns usable rates in the failure with `interval`
-unset. With valid, ordered timestamps, it keeps the intervals it can calculate even if a rate fails
-to parse. If an interval exceeds the range of `u16` minutes, the request fails and the client keeps
-that settlement with `interval` unset.
+Rust and Python typed history requests return `realizedRate`, the actual rate at each settlement,
+in `FundingRateUpdate.rate`. The raw REST response contains both `realizedRate` and `fundingRate`,
+the forecast. The live WebSocket subscription continues to report the current-cycle forecast.
+
+Historical updates set `ts_event` and `ts_init` to the settlement time and leave `next_funding_ns`
+unset. The adapter derives `interval` from the preceding settlement in the page, so the oldest
+source row has no interval. If a row fails to decode or settlement times are invalid or out of
+order, the data client returns usable rates in the failure with `interval` unset. With valid,
+ordered timestamps, it keeps the intervals it can calculate even if a rate fails to parse. If an
+interval exceeds the range of `u16` minutes, the request fails and the client keeps that settlement
+with `interval` unset.
 
 The adapter checks **coverage** when you set `start` and omit `limit`. A full page whose oldest record
 falls after `start` indicates truncation. Otherwise, coverage requires at least two source records and an
@@ -1885,6 +1891,32 @@ oldest timestamp strictly earlier than `start` plus the interval between the two
 
 The adapter widens the millisecond query bounds by 1 ms to include settlements at either bound. It
 checks coverage before trimming any record just before a `start` with sub-millisecond precision.
+
+#### Strategy and backtest results
+
+Strategy signals that use historical funding rates can change when the actual rate differs from
+the forecast. [Backtests](../concepts/backtesting/accounts-and-margin.md#funding) settle these
+updates only when `ts_event` falls on a boundary of a nonzero `interval`. For example, the newer
+`BTC-USDT-SWAP` settlement in the OKX history fixture falls on its eight-hour boundary. A long
+with 10,000 USDT of notional pays 1.50 USDT at the actual rate of `0.00015`. The forecast of
+`0.0001515032` would produce a 1.515032 USDT debit before rounding.
+
+#### Existing catalogs
+
+Parquet rows saved from the previous typed REST history path hold the forecast as their single rate.
+Keep the old catalog to reproduce past results. Rebuild the affected history in a clean catalog.
+Writes to existing filenames keep the old file, and the catalog rejects other overlapping ranges
+by default. Consolidation with deduplication keeps rows with different rates at the same timestamp.
+
+1. Fetch the actual rates from OKX. If the endpoint no longer covers the period, use a retained raw
+   capture or another authoritative source. Include the preceding settlement when needed to infer
+   the first target row's interval. On data-engine requests, pass
+   `params={"skip_catalog_data": True, "update_catalog": False}` to fetch directly without writing.
+1. After calculating the intervals, trim any preceding row outside the target window. Write the
+   target rows to the clean catalog, passing each verified window's `start` and `end` explicitly.
+   Use disjoint windows.
+1. Before replay, compare the replacement with the source. Check the covered windows and verify
+   one row with the expected actual rate and interval per instrument and settlement time.
 
 ## Rate limiting
 
