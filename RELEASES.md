@@ -14,11 +14,13 @@ Released on TBD (UTC).
 - Added risk `initial_trading_state` and `LiveNodeHandle.set_trading_state` (#5556), thanks for reporting @raphaelnz
 - Added `ComponentStateChanged` lifecycle events and subscriptions for actors, strategies, execution algorithms, `Controller`, and `Trader`
 - Added optional `max_quote_age_ns` for aggregated spread leg quotes (#6004), thanks @faysou
+- Added an option to disable reduce-only for `ExecTester` bracket exits (#6080), thanks @faysou
 - Added support for Binance Global Spot order book snapshots up to 7,500 levels per side
 - Added FinFeed WebSocket streaming for live Polymarket and Kalshi quotes and trades
 - Added Parquet catalog support and Python constructors for `GridNewsEvent` and `GridNewsSource`
 - Added `GridNewsEvent.withheld` to mark historical items that GridNews withholds from its stream
 - Added value equality, hashing, and `repr` for Python `GridNewsEvent` and `GridNewsSource`
+- Added a dedicated default host for Kalshi REST `GET` requests (#6065), thanks @wangschien
 
 ### Breaking Changes
 
@@ -38,8 +40,10 @@ Released on TBD (UTC).
 - Changed Python `ExecutionMassStatus.to_dict()` to encode nested `avg_px` values as strings when set
 - Changed Python `@customdataclass` `to_dict()` to encode set `Decimal` fields as `str`; parse `str` with `Decimal`
 - Changed `RedbBackend::run_dir` and `run_path` to return `Result`; handle `EventStoreError`
+- Changed exhaustive `ExecTesterConfig` literals to require `bracket_exit_reduce_only` (`true`) (#6080), thanks @faysou
 - Changed exhaustive `FinFeedDataClientConfig` literals to require `ws` (use `..Default::default()`)
 - Changed exhaustive `GridNewsEvent` literals to require `withheld`
+- Changed exhaustive Kalshi client config literals to require `base_url_http_read` (`None`) (#6065), thanks @wangschien
 
 ### Security
 
@@ -68,6 +72,7 @@ Released on TBD (UTC).
 - Fixed Python `AccountState` `to_dict()` encoding unset `base_currency` as `"None"`; `from_dict()` accepts both
 - Fixed Python `InstrumentClose.__repr__` returning `InstrumentStatus` instead of `InstrumentClose`
 - Fixed recurring calendar time bar schedules drifting off the calendar grid (#6002), thanks @faysou
+- Fixed continuous futures to keep the old contract at the roll timestamp (#6032), thanks @faysou
 - Fixed reconciliation replacing valid fills after position flips (#6003), thanks @yutianjiang39
 - Fixed `next_bid_price` and `next_ask_price` to return `None` on decimal overflow without a tick scheme
 - Fixed `SyntheticInstrument` to return a validation error for `price_precision` 128 without `defi`
@@ -124,6 +129,7 @@ Released on TBD (UTC).
 - Fixed OKX event contracts losing their series on partial WebSocket updates and REST lookups by ID
 - Fixed Polymarket session authorizations reusing a failed batch nonce (#6039), thanks @imbolc
 - Fixed Polymarket reporting empty Relayer status lookups as submit errors (#6049), thanks @imbolc
+- Fixed Polymarket ignoring tick size corrections in book snapshots (#6054), thanks @imbolc
 - Fixed Polymarket position wait panicking on large timeouts (#6061), thanks @imbolc
 
 ### Internal Improvements
@@ -134,6 +140,8 @@ Released on TBD (UTC).
 - Refined order, position, order book, account, and DeFi pool internals in the domain model
 - Refined `DataTester` subscriptions, `ExecTester` order handling, and download checksum checks
 - Refined backtest engine, simulated exchange, and simulation module internals
+- Improved the Tokio usage check to recognize split test modules (#6076), thanks @faysou
+- Improved stub formatting for symlinked `TMPDIR` and Ruff outside `PATH` (#6079), thanks @faysou
 - Refined Databento live session handling, historical range queries, and DBN record dispatch
 - Improved test coverage for Hyperliquid compact `l2` depth-only stream recovery
 - Improved Kalshi resting order recovery query reuse and test coverage (#6046), thanks @wangschien
@@ -159,10 +167,12 @@ Released on TBD (UTC).
 - Upgraded `shellcheck-py` pre-commit hook to v0.12.0.1
 - Upgraded `uv` pre-commit hook to v0.14.0
 - Upgraded `alloy` crate to v2.9.1
+- Upgraded `arrow` and `parquet` crates to v60.3.0
 - Upgraded `async-trait` crate to v0.1.95
 - Upgraded `bon` crate to v3.11.0
 - Upgraded `codspeed-criterion-compat` crate to v6.2.0
 - Upgraded `databento` crate to v0.66.0
+- Upgraded `datafusion` crate to v56.1.0
 - Upgraded `flate2` crate to v1.2.0
 - Upgraded `libc` crate to v0.2.192
 - Upgraded `object_store` crate to v0.14.3
@@ -181,6 +191,7 @@ Released on TBD (UTC).
 
 ### Documentation Updates
 
+- Clarified when the data engine warns about skipped catalog write-back (#6078), thanks @faysou
 - Documented Binance snapshot weights, historical request limits, and replay timestamps
 - Added Bybit guidance on endpoint overrides and network selection for `bybit-flatten`
 - Clarified how Hyperliquid recovers stale depth-only streams on `l2` and `l2Book`

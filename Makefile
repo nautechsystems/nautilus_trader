@@ -571,8 +571,21 @@ pre-flight:  #-- Run pre-flight checks (format, tests, build, generated drift, a
 # Adapter environment variables are stripped so tests cannot depend on locally
 # configured venue credentials (see scripts/strip-adapter-env.bash).
 .PHONY: pre-flight-steps
+pre-flight-steps: override MAKEOVERRIDES := $(filter-out \
+	GITHUB_TOKEN=% GITHUB_TOKEN:=% GH_TOKEN=% GH_TOKEN:=%,$(MAKEOVERRIDES))
 pre-flight-steps:
-	@$(timer_start) \
+	@set +x; \
+		pin_token=$${GITHUB_TOKEN:-$${GH_TOKEN:-}}; \
+		unset GITHUB_TOKEN GH_TOKEN; \
+		if [ -z "$$pin_token" ]; then \
+			pin_token=$$(gh auth token --hostname github.com 2>/dev/null) || pin_token=; \
+		fi; \
+		if [ -n "$$pin_token" ]; then \
+			printf "$(BLUE)> Checking GitHub Action pins$(RESET)\n"; \
+			GITHUB_TOKEN="$$pin_token" env -u BASH_ENV -u SHELLOPTS $(check_action_pins); \
+		fi
+	@unset GITHUB_TOKEN GH_TOKEN; \
+	$(timer_start) \
 		$(MAKE) --no-print-directory sync \
 		&& $(MAKE) --no-print-directory format \
 		&& $(MAKE) --no-print-directory check-jiff-features \
@@ -954,15 +967,17 @@ check-docker-toolchain-pins:  #-- Check Docker toolchain pins
 	$(info $(M) Checking Docker toolchain pins)
 	$Q bash scripts/ci/check-docker-toolchain-pins.bash
 
+check_action_pins = bash scripts/ci/check-github-action-shas.sh \
+	$$(git ls-files \
+		'.github/actions/**/action.yml' \
+		'.github/actions/**/action.yaml' \
+		'.github/workflows/*.yml' \
+		'.github/workflows/*.yaml')
+
 .PHONY: check-github-action-pins
 check-github-action-pins:  #-- Check GitHub Action pins
 	$(info $(M) Checking GitHub Action pins)
-	$Q bash scripts/ci/check-github-action-shas.sh \
-		$$(git ls-files \
-			'.github/actions/**/action.yml' \
-			'.github/actions/**/action.yaml' \
-			'.github/workflows/*.yml' \
-			'.github/workflows/*.yaml')
+	$Q $(check_action_pins)
 
 .PHONY: check-jiff-features
 check-jiff-features:  #-- Check jiff features
