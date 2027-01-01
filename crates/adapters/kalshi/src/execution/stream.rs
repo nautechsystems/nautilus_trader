@@ -7530,6 +7530,7 @@ mod tests {
         let (_pending, receiver) = mpsc::unbounded_channel();
         let (started, startup) = oneshot::channel();
         let cancellation = CancellationToken::new();
+        activate(&private, &cancellation);
         let ready = Arc::clone(&private.ready);
         assert!(ready.load(Ordering::Acquire));
         refresh.send(PrivateStreamCommand::Refresh).unwrap();

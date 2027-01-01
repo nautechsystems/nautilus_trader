@@ -164,6 +164,7 @@ impl SingleCreates {
 #[derive(Debug)]
 struct SingleCreateEvidence {
     self_trade_prevention_type: SelfTradePrevention,
+    cancel_order_on_pause: bool,
     ambiguous: bool,
     venue: Option<Arc<str>>,
 }
@@ -188,6 +189,7 @@ impl SingleCreateEvidence {
             && reports::complementary(row.yes_price_dollars, row.no_price_dollars).is_ok()
             && expiry_matches
             && !matches!(row.self_trade_prevention_type, Field::Value(stp) if stp != self.self_trade_prevention_type)
+            && !matches!(row.cancel_order_on_pause, Field::Value(cancel) if cancel != self.cancel_order_on_pause)
             && [
                 row.fill_count_fp,
                 row.remaining_count_fp,
@@ -1124,7 +1126,12 @@ impl PrivateState {
     ) -> anyhow::Result<()> {
         let client = value["client_order_id"].as_str();
         let raw_venue = value["order_id"].as_str();
-        if matches!(value["status"].as_str(), Some("resting" | "executed"))
+        let id = raw_venue
+            .context("private order notification lacks identity")
+            .and_then(|venue| Ok(VenueOrderId::new_checked(venue)?));
+
+        if id.is_err()
+            || matches!(value["status"].as_str(), Some("resting" | "executed"))
             || EXECUTION_AMOUNTS
                 .into_iter()
                 .chain(["fill_count_fp"])
@@ -1136,13 +1143,7 @@ impl PrivateState {
             self.observe_affirmative_order(client, raw_venue);
         }
 
-        let id = VenueOrderId::new_checked(
-            value
-                .get("order_id")
-                .and_then(serde_json::Value::as_str)
-                .context("private order notification lacks identity")?,
-        )?;
-
+        let id = id?;
         let updated = value
             .get("last_updated_ts_ms")
             .and_then(serde_json::Value::as_u64)
@@ -1243,6 +1244,7 @@ impl PrivateState {
                 order.client_order_id(),
                 SingleCreateEvidence {
                     self_trade_prevention_type: request.self_trade_prevention_type,
+                    cancel_order_on_pause: request.cancel_order_on_pause.unwrap_or_default(),
                     ambiguous: false,
                     venue: None,
                 },
@@ -1366,6 +1368,9 @@ impl PrivateState {
                 SelfTradePrevention::deserialize(stp).ok()
                     == Some(evidence.self_trade_prevention_type)
             })
+            && value
+                .get("cancel_order_on_pause")
+                .is_none_or(|cancel| cancel.as_bool() == Some(evidence.cancel_order_on_pause))
             && FixedPoint::deserialize(&value["initial_count_fp"])
                 .is_ok_and(|count| count.0 == order.quantity().as_decimal())
             && EXECUTION_AMOUNTS.into_iter().all(|key| {
@@ -4280,6 +4285,7 @@ pub(super) mod tests {
     #[case::no_taker_fee("no_taker_fees_dollars")]
     #[case::positive_taker_fee("positive_taker_fees_dollars")]
     #[case::conflicting_stp("stp")]
+    #[case::conflicting_cancel_on_pause("pause")]
     fn post_only_cross_terms(#[case] case: &str) {
         let variants = if case == "wrong_expiry" {
             4
@@ -4339,6 +4345,7 @@ pub(super) mod tests {
                 "false_post_only" => Some(("post_only", false.into())),
                 "no_yes" => Some(("yes_price_dollars", Value::Null)),
                 "stp" => Some(("self_trade_prevention_type", "taker_at_cross".into())),
+                "pause" => Some(("cancel_order_on_pause", true.into())),
                 "wrong_expiry" if variant == 3 => Some((
                     "expiration_ts_ms",
                     jiff::Timestamp::now().as_millisecond().into(),
@@ -4602,9 +4609,12 @@ pub(super) mod tests {
     #[case::price("price")]
     #[case::quantity("quantity")]
     #[case::prevention("prevention")]
+    #[case::cancel_on_pause("pause")]
+    #[case::matching_cancel_on_pause("same_pause")]
     fn recovery_identity_survives_failed_pass(#[case] case: &str) {
         let (mut submission, mut output, _refresh) =
             cross_submission("failed-pass", false, false, true);
+        submission.request.cancel_order_on_pause = Some(matches!(case, "pause" | "same_pause"));
         admit_cross(&mut submission);
 
         while output.try_recv().is_ok() {}
@@ -4629,6 +4639,8 @@ pub(super) mod tests {
                 "prevention" => {
                     row.self_trade_prevention_type = Field::Value(SelfTradePrevention::Maker);
                 }
+                "pause" => row.cancel_order_on_pause = Field::Value(false),
+                "same_pause" => row.cancel_order_on_pause = Field::Value(true),
                 "same" => (),
                 _ => unreachable!(),
             }
@@ -4654,7 +4666,7 @@ pub(super) mod tests {
             &mut output,
             &RecoverySources::default(),
             &empty_cross_snapshot(),
-            case == "same",
+            matches!(case, "same" | "same_pause"),
             false,
         );
     }
@@ -4838,6 +4850,8 @@ pub(super) mod tests {
     #[case::prior_zero_report("zero_report")]
     #[case::prior_fill_report("fill_report")]
     #[case::venue_only_fill_report("venue_report")]
+    #[case::venue_only_order_report("order_report")]
+    #[case::unrelated_order_report("unrelated_report")]
     #[case::binding_conflict("binding")]
     #[case::rest_same_client("rest_client")]
     #[case::rest_same_venue("rest_venue")]
@@ -4847,6 +4861,8 @@ pub(super) mod tests {
     #[case::ordinary_then_cross("ordinary")]
     #[case::conflicting_client("client")]
     #[case::conflicting_price("price")]
+    #[case::conflicting_price_without_venue("price_no_venue")]
+    #[case::conflicting_price_invalid_venue("price_invalid_venue")]
     #[case::incomplete_then_complete("incomplete")]
     #[case::non_post_only("non_post")]
     #[case::ws_client_conflicting_venue("ws_client")]
@@ -4864,6 +4880,27 @@ pub(super) mod tests {
         let snapshot = empty_cross_snapshot();
 
         let mut cache = Cache::default();
+
+        if matches!(case, "order_report" | "unrelated_report") {
+            let other = submitted(&submission.definition, OrderSide::Buy, "prior-order");
+            let mut row = source(&submission.definition, OrderSide::Buy);
+            row.client_order_id = other.client_order_id().to_string();
+
+            if case == "order_report" {
+                row.order_id = venue.to_string();
+            }
+
+            let report = reports::order(&row, &submission.definition, account, Some(&other), now)
+                .unwrap()
+                .unwrap();
+            cache.add_order(other, None, None, false).unwrap();
+            submission
+                .state
+                .lock()
+                .unwrap()
+                .admit_checked_reports(&cache, &[report], &[], None)
+                .unwrap();
+        }
 
         if case == "venue_report" {
             let mut row = source(&submission.definition, OrderSide::Buy);
@@ -5115,7 +5152,13 @@ pub(super) mod tests {
                     assert!(state.has_disputed_fill(submission.order.instrument_id(), venue));
                 }
             }
-            "partial" | "ordinary" | "client" | "price" | "incomplete" => {
+            "partial"
+            | "ordinary"
+            | "client"
+            | "price"
+            | "price_no_venue"
+            | "price_invalid_venue"
+            | "incomplete" => {
                 let mut prior = wire.clone();
 
                 match case {
@@ -5124,7 +5167,14 @@ pub(super) mod tests {
                     }
                     "ordinary" => prior["msg"]["last_update_reason"] = "ExpiryCancel".into(),
                     "client" => prior["msg"]["client_order_id"] = "different-client".into(),
-                    "price" => prior["msg"]["yes_price_dollars"] = "0.50".into(),
+                    "price" | "price_no_venue" | "price_invalid_venue" => {
+                        prior["msg"]["yes_price_dollars"] = "0.50".into();
+                        if case == "price_no_venue" {
+                            prior["msg"].as_object_mut().unwrap().remove("order_id");
+                        } else if case == "price_invalid_venue" {
+                            prior["msg"]["order_id"] = "".into();
+                        }
+                    }
                     "incomplete" => {
                         prior["msg"]
                             .as_object_mut()
@@ -5145,7 +5195,7 @@ pub(super) mod tests {
             &mut output,
             &sources,
             &snapshot,
-            matches!(case, "clean" | "warm"),
+            matches!(case, "clean" | "warm" | "unrelated_report"),
             case == "accepted",
         );
     }

@@ -84,7 +84,7 @@ pub(super) struct SettlementBarrier {
     observed: bool,
     blocked: bool,
     tracked: HashSet<InstrumentId>,
-    receipts: HashMap<ClientOrderId, Receipt>,
+    receipts: HashMap<(ClientOrderId, Option<VenueOrderId>), Receipt>,
     reports: HashMap<TradeId, (InstrumentId, VenueOrderId)>,
     seals: HashMap<InstrumentId, Seal>,
 }
@@ -132,7 +132,7 @@ impl SettlementBarrier {
     pub(super) fn receipt(&mut self, order: &OrderAny) {
         self.track(order.instrument_id());
         self.receipts.insert(
-            order.client_order_id(),
+            (order.client_order_id(), order.venue_order_id()),
             Receipt {
                 start: order.ts_init(),
                 instrument_id: order.instrument_id(),
@@ -145,7 +145,10 @@ impl SettlementBarrier {
 
     pub(super) fn cross_conflicts(&self, client: ClientOrderId, venue: VenueOrderId) -> bool {
         self.is_blocked()
-            || self.receipts.contains_key(&client)
+            || self
+                .receipts
+                .keys()
+                .any(|&(id, order)| id == client || order == Some(venue))
             || self.reports.values().any(|(_, id)| *id == venue)
     }
 
@@ -252,7 +255,7 @@ impl SettlementBarrier {
                     == Some(self.session.as_str())
             });
 
-        self.receipts.retain(|id, receipt| {
+        self.receipts.retain(|(id, _), receipt| {
             !cache.order_ref(id).is_some_and(|order| {
                 order.instrument_id() == receipt.instrument_id
                     && order.filled_qty() >= receipt.filled
@@ -317,13 +320,16 @@ impl SettlementBarrier {
     pub(super) fn admit_order(&mut self, report: &OrderStatusReport) {
         self.track(report.instrument_id);
         if let Some(id) = report.client_order_id {
-            let receipt = self.receipts.entry(id).or_insert(Receipt {
-                start: report.ts_accepted,
-                instrument_id: report.instrument_id,
-                trades: HashSet::new(),
-                filled: report.filled_qty,
-                terminal: false,
-            });
+            let receipt = self
+                .receipts
+                .entry((id, Some(report.venue_order_id)))
+                .or_insert(Receipt {
+                    start: report.ts_accepted,
+                    instrument_id: report.instrument_id,
+                    trades: HashSet::new(),
+                    filled: report.filled_qty,
+                    terminal: false,
+                });
 
             receipt.filled = receipt.filled.max(report.filled_qty);
         }
@@ -548,7 +554,7 @@ mod tests {
         assert_eq!(barrier.requested(), Vec::new());
         assert!(barrier.sealed(close.instrument_id));
         barrier.receipts.insert(
-            "pending".into(),
+            ("pending".into(), None),
             Receipt {
                 start: UnixNanos::from(1),
                 instrument_id: close.instrument_id,
