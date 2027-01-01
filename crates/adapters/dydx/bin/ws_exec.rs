@@ -21,16 +21,16 @@
 //! Usage:
 //! ```bash
 //! # Test against testnet (default)
-//! DYDX_TESTNET_PRIVATE_KEY="your hex private key" cargo run --bin dydx-ws-exec -p nautilus-dydx
+//! DYDX_TESTNET_PRIVATE_KEY="your hex private key" cargo run --bin dydx-ws-exec --features examples -p nautilus-dydx
 //!
 //! # Test against mainnet
 //! DYDX_PRIVATE_KEY="your hex private key" \
 //! DYDX_WS_URL=wss://indexer.dydx.trade/v4/ws \
 //! DYDX_HTTP_URL=https://indexer.dydx.trade \
-//! cargo run --bin dydx-ws-exec -p nautilus-dydx -- --mainnet
+//! cargo run --bin dydx-ws-exec --features examples -p nautilus-dydx -- --mainnet
 //!
 //! # With custom subaccount
-//! DYDX_PRIVATE_KEY="your hex private key" cargo run --bin dydx-ws-exec -p nautilus-dydx -- --subaccount 1
+//! DYDX_PRIVATE_KEY="your hex private key" cargo run --bin dydx-ws-exec --features examples -p nautilus-dydx -- --subaccount 1
 //! ```
 
 use std::{env, time::Duration};

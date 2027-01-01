@@ -26,7 +26,7 @@
 //! # Usage
 //!
 //! ```sh
-//! cargo run -p nautilus-polymarket --bin polymarket-composite-filter
+//! cargo run -p nautilus-polymarket --bin polymarket-composite-filter --features examples
 //! ```
 
 use std::sync::Arc;

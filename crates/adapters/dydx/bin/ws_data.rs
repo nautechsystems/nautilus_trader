@@ -21,20 +21,20 @@
 //! Usage:
 //! ```bash
 //! # Test against testnet (default) - subscribe to all data types
-//! cargo run --bin dydx-ws-data -p nautilus-dydx
+//! cargo run --bin dydx-ws-data --features examples -p nautilus-dydx
 //!
 //! # Subscribe to specific channel
-//! cargo run --bin dydx-ws-data -p nautilus-dydx -- trades BTC-USD
-//! cargo run --bin dydx-ws-data -p nautilus-dydx -- orderbook ETH-USD
-//! cargo run --bin dydx-ws-data -p nautilus-dydx -- candles BTC-USD
+//! cargo run --bin dydx-ws-data --features examples -p nautilus-dydx -- trades BTC-USD
+//! cargo run --bin dydx-ws-data --features examples -p nautilus-dydx -- orderbook ETH-USD
+//! cargo run --bin dydx-ws-data --features examples -p nautilus-dydx -- candles BTC-USD
 //!
 //! # Use testnet explicitly
-//! cargo run --bin dydx-ws-data -p nautilus-dydx -- all BTC-USD testnet
+//! cargo run --bin dydx-ws-data --features examples -p nautilus-dydx -- all BTC-USD testnet
 //!
 //! # Override endpoints via environment
 //! DYDX_HTTP_URL=https://indexer.v4testnet.dydx.exchange \
 //! DYDX_WS_URL=wss://indexer.v4testnet.dydx.exchange/v4/ws \
-//! cargo run --bin dydx-ws-data -p nautilus-dydx
+//! cargo run --bin dydx-ws-data --features examples -p nautilus-dydx
 //! ```
 
 use std::{env, time::Duration};

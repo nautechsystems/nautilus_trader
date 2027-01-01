@@ -20,14 +20,14 @@
 //! when a live payload needs verification.
 //!
 //! Public fixture capture:
-//! `cargo run --bin binance-spot-http-capture-fixtures --package nautilus-binance`
+//! `cargo run --bin binance-spot-http-capture-fixtures --features examples --package nautilus-binance`
 //!
 //! Signed read-only capture on Spot testnet:
-//! `cargo run --bin binance-spot-http-capture-fixtures --package nautilus-binance -- \
+//! `cargo run --bin binance-spot-http-capture-fixtures --features examples --package nautilus-binance -- \
 //!   --environment testnet --include-private`
 //!
 //! Signed order-flow capture on Spot testnet or demo:
-//! `cargo run --bin binance-spot-http-capture-fixtures --package nautilus-binance -- \
+//! `cargo run --bin binance-spot-http-capture-fixtures --features examples --package nautilus-binance -- \
 //!   --environment testnet --include-order-flow --order-quantity 0.001 --order-price 10000`
 
 use std::{
@@ -958,7 +958,7 @@ fn sanitized(value: &str) -> String {
 
 fn print_usage() {
     println!(
-        "Usage: cargo run --bin binance-spot-http-capture-fixtures --package nautilus-binance -- [OPTIONS]\n\
+        "Usage: cargo run --bin binance-spot-http-capture-fixtures --features examples --package nautilus-binance -- [OPTIONS]\n\
          \n\
          Options:\n\
            --environment, --env <live|testnet|demo>\n\

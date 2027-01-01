@@ -18,7 +18,7 @@
 //! Run with:
 //!
 //! ```bash
-//! cargo run -p nautilus-coinbase --bin coinbase-http-private
+//! cargo run -p nautilus-coinbase --bin coinbase-http-private --features examples
 //! ```
 //!
 //! Requires `COINBASE_API_KEY` and `COINBASE_API_SECRET` in the environment

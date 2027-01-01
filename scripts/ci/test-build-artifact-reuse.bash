@@ -386,7 +386,7 @@ BASE_FEATURES=$(bash "$REPO_ROOT/scripts/cargo-features.bash")
 
 run_changed_script clippy-changed.sh ""
 grep -Fq \
-  "clippy --locked --workspace --lib --bins --tests --features $BASE_FEATURES --profile nextest -- -D warnings" \
+  "clippy --locked --workspace --lib --bins --tests --features $BASE_FEATURES,examples --profile nextest -- -D warnings" \
   "$CARGO_LOG" || fail "Clippy features do not match the shared feature set"
 
 run_changed_script doc-changed.sh ""
@@ -398,7 +398,7 @@ grep -Fq \
 # to it alone must force a full workspace run rather than be filtered out.
 run_changed_script clippy-changed.sh "scripts/cargo-features.bash"
 grep -Fq \
-  "clippy --locked --workspace --lib --bins --tests --features $BASE_FEATURES --profile nextest -- -D warnings" \
+  "clippy --locked --workspace --lib --bins --tests --features $BASE_FEATURES,examples --profile nextest -- -D warnings" \
   "$CARGO_LOG" || fail "Shared feature change did not force a full workspace Clippy run"
 
 run_changed_script doc-changed.sh "scripts/cargo-features.bash"

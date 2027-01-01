@@ -25,8 +25,8 @@
 //!
 //! Run with:
 //! ```bash
-//! cargo run -p nautilus-hyperliquid --bin hyperliquid-flatten            # mainnet (default)
-//! cargo run -p nautilus-hyperliquid --bin hyperliquid-flatten -- testnet # testnet
+//! cargo run -p nautilus-hyperliquid --bin hyperliquid-flatten --features examples            # mainnet (default)
+//! cargo run -p nautilus-hyperliquid --bin hyperliquid-flatten --features examples -- testnet # testnet
 //! ```
 //!
 //! Environment variables:

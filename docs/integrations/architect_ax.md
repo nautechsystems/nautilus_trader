@@ -815,7 +815,7 @@ credentials are valid and have trading permissions.
   `OrderCanceled` to match NautilusTrader semantics.
 - **One-tick quotes**: Example testers place post-only limits one tick from top of book.
   Those quotes can still fill. Flatten leftovers with
-  `cargo run --bin ax-flatten -p nautilus-architect-ax` (`AX_IS_SANDBOX` defaults to true).
+  `cargo run --bin ax-flatten --features examples -p nautilus-architect-ax` (`AX_IS_SANDBOX` defaults to true).
   That binary cancels all open orders on the account, then closes every position.
 
 ## Contributing

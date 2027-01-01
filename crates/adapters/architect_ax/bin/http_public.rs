@@ -20,7 +20,7 @@
 //!
 //! Usage:
 //! ```bash
-//! cargo run --bin ax-http-public -p nautilus-architect-ax
+//! cargo run --bin ax-http-public --features examples -p nautilus-architect-ax
 //! ```
 
 use nautilus_architect_ax::{common::enums::AxEnvironment, http::client::AxRawHttpClient};

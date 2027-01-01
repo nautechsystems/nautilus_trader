@@ -18,7 +18,7 @@
 //! Run with:
 //!
 //! ```bash
-//! cargo run -p nautilus-coinbase --bin coinbase-cancel-all-open
+//! cargo run -p nautilus-coinbase --bin coinbase-cancel-all-open --features examples
 //! ```
 //!
 //! Reads `COINBASE_API_KEY` and `COINBASE_API_SECRET` from the environment.

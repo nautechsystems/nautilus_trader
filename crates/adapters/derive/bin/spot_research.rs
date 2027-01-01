@@ -19,7 +19,7 @@
 //! module, captures the venue response, cancels, then repeats with
 //! `reduce_only=true` to test the venue's spot reduce-only semantics.
 //!
-//! Run with `cargo run -p nautilus-derive --bin derive-spot-research`.
+//! Run with `cargo run -p nautilus-derive --bin derive-spot-research --features examples`.
 //!
 //! Credentials come from the standard Derive env vars resolved by
 //! [`DeriveCredential::resolve`] (`DERIVE_*` on mainnet, `DERIVE_TESTNET_*` on

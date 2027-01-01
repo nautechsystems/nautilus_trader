@@ -21,8 +21,8 @@
 //!
 //! Run with:
 //! ```bash
-//! cargo run -p nautilus-derive --bin derive-flatten            # mainnet (default)
-//! cargo run -p nautilus-derive --bin derive-flatten -- testnet # testnet
+//! cargo run -p nautilus-derive --bin derive-flatten --features examples            # mainnet (default)
+//! cargo run -p nautilus-derive --bin derive-flatten --features examples -- testnet # testnet
 //! ```
 //!
 //! Environment variables (mainnet / testnet pair):

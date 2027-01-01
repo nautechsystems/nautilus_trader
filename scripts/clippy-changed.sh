@@ -15,7 +15,8 @@ FEATURE_LIST="$(bash "$SCRIPT_DIR/cargo-features.bash")"
   echo "Error: cargo-features.bash produced no features" >&2
   exit 1
 }
-IFS=, read -ra DESIRED_FEATURES <<< "$FEATURE_LIST"
+# Adapter bins that no test runs require the examples feature, so --bins lints them only with it
+IFS=, read -ra DESIRED_FEATURES <<< "$FEATURE_LIST,examples"
 PROFILE="${CARGO_CI_PROFILE:-nextest}"
 export HIGH_PRECISION="${HIGH_PRECISION:-1}"
 resolved_changed_base=0

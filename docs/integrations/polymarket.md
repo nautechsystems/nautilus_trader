@@ -388,7 +388,7 @@ The execution client requires CLOB L2 credentials. Create or derive them with Po
 adapter provides a command that reads `POLYMARKET_PK` and prints the created or derived credentials:
 
 ```bash
-cargo run -p nautilus-polymarket --bin polymarket-create-api-key
+cargo run -p nautilus-polymarket --bin polymarket-create-api-key --features examples
 ```
 
 Set the returned values as:

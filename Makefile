@@ -619,7 +619,7 @@ clippy-fix-nightly: check-cargo-cooldown  #-- Run clippy linter with the pinned 
 .PHONY: clippy-strict-audit
 clippy-strict-audit: check-cargo-cooldown  #-- Report candidate strict Clippy lints without failing on findings
 	python3 -B scripts/clippy-strict-audit.py \
-		--features "$(CARGO_FEATURES)" \
+		--features "$(CARGO_FEATURES),examples" \
 		--profile "$(CARGO_CI_PROFILE)"
 
 .PHONY: clippy-pedantic-crate-%

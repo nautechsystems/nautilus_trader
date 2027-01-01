@@ -26,7 +26,7 @@
 //! # Usage
 //!
 //! ```sh
-//! cargo run -p nautilus-polymarket --bin polymarket-event-discovery
+//! cargo run -p nautilus-polymarket --bin polymarket-event-discovery --features examples
 //! ```
 
 use std::sync::Arc;

@@ -22,7 +22,7 @@
 //! # Usage
 //!
 //! ```sh
-//! POLYMARKET_PK=0x... cargo run -p nautilus-polymarket --bin polymarket-create-api-key
+//! POLYMARKET_PK=0x... cargo run -p nautilus-polymarket --bin polymarket-create-api-key --features examples
 //! ```
 
 use nautilus_core::string::secret::SecretString;

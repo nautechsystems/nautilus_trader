@@ -126,18 +126,21 @@ harness = false
 [[bin]]
 name = "kraken-http-spot-raw"
 path = "bin/http_spot_raw.rs"
+required-features = ["examples"]
 doc = false
 test = false
 
 [[bin]]
 name = "kraken-http-spot-public"
 path = "bin/http_spot_public.rs"
+required-features = ["examples"]
 doc = false
 test = false
 
 [[bin]]
 name = "kraken-ws-spot-data"
 path = "bin/ws_spot_data.rs"
+required-features = ["examples"]
 doc = false
 test = false
 

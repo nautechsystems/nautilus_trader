@@ -21,7 +21,7 @@
 //! # Usage
 //!
 //! ```bash
-//! cargo run --bin binance-spot-http-public --package nautilus-binance
+//! cargo run --bin binance-spot-http-public --features examples --package nautilus-binance
 //! ```
 
 use jiff::{Timestamp, tz::Offset};

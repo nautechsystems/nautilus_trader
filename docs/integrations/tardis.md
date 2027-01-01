@@ -423,7 +423,7 @@ A working example binary is available at `crates/adapters/tardis/bin/example_rep
 This can also be run using cargo:
 
 ```bash
-cargo run -p nautilus-tardis --features replay --bin tardis-replay <path_to_your_config>
+cargo run -p nautilus-tardis --features replay,examples --bin tardis-replay <path_to_your_config>
 ```
 
 ### Option-chain backtest catalog

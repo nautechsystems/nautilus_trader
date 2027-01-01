@@ -1246,7 +1246,7 @@ account hygiene:
   configuring an API key.
 - `coinbase-http-private` lists portfolios, prints wallet balances, runs
   `/orders/preview` for `BTC-USD` and `BTC-USDC`, and surfaces per-product
-  gating flags. Run it with `cargo run --bin coinbase-http-private --package nautilus-coinbase`
+  gating flags. Run it with `cargo run --bin coinbase-http-private --features examples --package nautilus-coinbase`
   when you need order previews.
 - `coinbase-cancel-all-open` sends live cancellation requests. Use it between test runs only
   if you intend to cancel any resting orders the scan finds.

@@ -164,7 +164,7 @@ replace the tester with a strategy:
 - Use [Composite market making on Lighter RWA][lighter-rwa-composite-mm] when you need the full
   Databento signal setup.
 
-For emergency cleanup, `cargo run --bin lighter-flatten -p nautilus-lighter` cancels open orders
+For emergency cleanup, `cargo run --bin lighter-flatten --features examples -p nautilus-lighter` cancels open orders
 and closes positions for the selected deployment account. Stop other account writers and review
 [Emergency account cleanup](../integrations/lighter.md#emergency-account-cleanup) before use. The
 tool submits one account-wide cancellation and one position-close pass. It does not reconcile until

@@ -20,7 +20,7 @@
 //! # Usage
 //!
 //! ```bash
-//! cargo run --bin binance-spot-ws-data --package nautilus-binance
+//! cargo run --bin binance-spot-ws-data --features examples --package nautilus-binance
 //! ```
 //!
 //! # Environment Variables

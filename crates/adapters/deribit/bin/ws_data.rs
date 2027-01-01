@@ -32,10 +32,10 @@
 //!
 //! ```bash
 //! # Aggregated 100ms streams (no auth required)
-//! cargo run -p nautilus-deribit --bin deribit-ws-data
+//! cargo run -p nautilus-deribit --bin deribit-ws-data --features examples
 //!
 //! # Raw streams (requires auth)
-//! cargo run -p nautilus-deribit --bin deribit-ws-data -- --raw --testnet
+//! cargo run -p nautilus-deribit --bin deribit-ws-data --features examples -- --raw --testnet
 //! ```
 
 use std::env;

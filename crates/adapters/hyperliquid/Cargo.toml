@@ -136,55 +136,64 @@ harness = false
 [[bin]]
 name = "hyperliquid-http-public"
 path = "bin/http_public.rs"
+required-features = ["examples"]
 doc = false
 test = false
 
 [[bin]]
 name = "hyperliquid-http-private"
 path = "bin/http_private.rs"
+required-features = ["examples"]
 doc = false
 test = false
 
 [[bin]]
 name = "hyperliquid-ws-data"
 path = "bin/ws_data.rs"
+required-features = ["examples"]
 doc = false
 test = false
 
 [[bin]]
 name = "hyperliquid-ws-exec"
 path = "bin/ws_exec.rs"
+required-features = ["examples"]
 doc = false
 test = false
 
 [[bin]]
 name = "hyperliquid-http-exec"
 path = "bin/http_exec.rs"
+required-features = ["examples"]
 doc = false
 test = false
 
 [[bin]]
 name = "hyperliquid-http-user-outcome"
 path = "bin/http_user_outcome.rs"
+required-features = ["examples"]
 doc = false
 test = false
 
 [[bin]]
 name = "hyperliquid-http-outcome-order"
 path = "bin/http_outcome_order.rs"
+required-features = ["examples"]
 doc = false
 test = false
 
 [[bin]]
 name = "hyperliquid-capture-test-data"
 path = "bin/capture_test_data.rs"
+required-features = ["examples"]
 doc = false
 test = false
 
-# Run with `cargo run -p nautilus-hyperliquid --bin hyperliquid-flatten`.
+# Run with `cargo run -p nautilus-hyperliquid --bin hyperliquid-flatten --features examples`.
 [[bin]]
 name = "hyperliquid-flatten"
 path = "bin/flatten.rs"
+required-features = ["examples"]
 doc = false
 test = false
 
