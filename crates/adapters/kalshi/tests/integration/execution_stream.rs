@@ -11668,23 +11668,24 @@ async fn native_single_mutation_429_preserves_fills_and_recovers(
                 "cancel" => (OrderStatus::Canceled, "1.25", "0.600000", leaves),
                 _ => unreachable!(),
             };
+            let lock = if change == "cancel" {
+                Decimal::ZERO
+            } else {
+                dec(leaves) * dec(price)
+            };
             events.extend(
                 native_wait(&mut output, || {
                     let current = cached();
                     current.status() == status
                         && current.quantity() == Quantity::from(quantity)
                         && current.price() == Some(Price::from(price))
+                        && native_balance(&harness).locked.as_decimal() == lock
                         && connected()
                 })
                 .await,
             );
             let final_order = cached();
             assert_change_429_terms(&final_order, &accepted, quantity, filled, leaves, price);
-            let lock = if change == "cancel" {
-                Decimal::ZERO
-            } else {
-                dec(leaves) * dec(price)
-            };
             assert_change_429_balance(&harness, cash, lock);
             assert_change_429_position(&harness, &accepted, dec(filled));
         }
