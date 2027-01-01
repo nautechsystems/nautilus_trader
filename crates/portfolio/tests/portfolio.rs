@@ -15416,17 +15416,35 @@ fn test_margin_reported_equity_with_cash_balances(
         let mut cache = portfolio.cache().borrow_mut();
         cache.add_instrument(instrument.clone()).unwrap();
         cache
-            .add_mark_price(MarkPriceUpdate::new(
-                instrument.id(),
-                Price::from(mark),
-                0.into(),
-                0.into(),
-            ))
-            .unwrap();
-        cache
             .add_position(&Position::new(&instrument, fill), OmsType::Hedging)
             .unwrap();
     }
+
+    for _ in 0..2 {
+        let snapshot = portfolio.build_snapshot(&account_id).unwrap();
+
+        assert_eq!(snapshot.unpriced_instruments, vec![instrument.id()]);
+        assert_eq!(
+            portfolio.missing_price_instruments(&venue, Some(&account_id)),
+            vec![instrument.id()]
+        );
+        let _ = portfolio.equity(&venue, Some(&account_id));
+        assert_eq!(
+            portfolio.missing_price_instruments(&venue, Some(&account_id)),
+            vec![instrument.id()]
+        );
+    }
+
+    portfolio
+        .cache()
+        .borrow_mut()
+        .add_mark_price(MarkPriceUpdate::new(
+            instrument.id(),
+            Price::from(mark),
+            0.into(),
+            0.into(),
+        ))
+        .unwrap();
 
     let expected = Money::from(if balances_are_cash {
         cash_equity
@@ -15435,6 +15453,11 @@ fn test_margin_reported_equity_with_cash_balances(
     });
     let snapshot = portfolio.build_snapshot(&account_id).unwrap();
 
+    assert!(
+        portfolio
+            .missing_price_instruments(&venue, Some(&account_id))
+            .is_empty()
+    );
     assert_eq!(
         portfolio.equity(&venue, Some(&account_id)),
         IndexMap::from([(Currency::USD(), expected)])
@@ -16167,6 +16190,198 @@ fn test_equity_and_snapshot_keep_the_exact_balance(
 }
 
 #[rstest]
+fn test_margin_cash_equity_rejects_mark_conversion_overflow(
+    mut simple_cache: Cache,
+    clock: VirtualClock,
+) {
+    let account_id = AccountId::new("IB-001");
+    let eur = Currency::EUR();
+    simple_cache.set_mark_xrate(Currency::USD(), eur, 1e20);
+
+    let mut portfolio = Portfolio::new(
+        Rc::new(RefCell::new(clock)),
+        Rc::new(RefCell::new(simple_cache)),
+        Some(PortfolioConfig {
+            use_mark_xrates: true,
+            ..Default::default()
+        }),
+    );
+
+    let state = balance_state(
+        account_id,
+        AccountType::Margin,
+        Money::from("100 EUR"),
+        Some(eur),
+    );
+    portfolio.update_account(&state.with_info(Some(cash_balances_info())));
+    let instrument = InstrumentAny::Equity(equity_aapl());
+    add_marked_position(
+        &portfolio,
+        &instrument,
+        account_id,
+        (OrderSide::Buy, "1000000", "1000.00"),
+        "1000.00",
+        "P-AAPL",
+    );
+
+    assert!(
+        portfolio
+            .equity(&instrument.id().venue, Some(&account_id))
+            .is_empty()
+    );
+    assert_eq!(portfolio.build_snapshot(&account_id), None);
+}
+
+#[rstest]
+fn test_snapshot_keeps_missing_prices_on_unrealized_pnl_overflow(mut portfolio: Portfolio) {
+    let account_id = AccountId::new("IB-001");
+    portfolio.update_account(&get_margin_account(Some(account_id.as_str())));
+    let price = (Money::from_raw(MONEY_RAW_MAX / 4 * 3, Currency::USD()).as_decimal() / dec!(100))
+        .trunc()
+        .to_string();
+
+    for venue in ["XNAS", "XLON"] {
+        let mut priced = equity_aapl();
+        priced.id = InstrumentId::from(format!("ABC.{venue}").as_str());
+        add_marked_position(
+            &portfolio,
+            &InstrumentAny::Equity(priced),
+            account_id,
+            (OrderSide::Buy, "100", "1.00"),
+            &price,
+            &format!("P-{venue}"),
+        );
+        let mut missing = equity_aapl();
+        missing.id = InstrumentId::from(format!("XYZ.{venue}").as_str());
+        let instrument = InstrumentAny::Equity(missing);
+        let fill = make_fill_for_account(
+            &instrument,
+            account_id,
+            OrderSide::Buy,
+            Quantity::from("1"),
+            Price::from("1.00"),
+            PositionId::new(format!("P-MISS-{venue}")),
+        );
+        let mut cache = portfolio.cache().borrow_mut();
+        cache.add_instrument(instrument.clone()).unwrap();
+        cache
+            .add_position(&Position::new(&instrument, fill), OmsType::Hedging)
+            .unwrap();
+    }
+
+    assert_eq!(portfolio.build_snapshot(&account_id), None);
+
+    for venue in ["XNAS", "XLON"] {
+        assert_eq!(
+            portfolio.missing_price_instruments(&Venue::new(venue), Some(&account_id)),
+            vec![InstrumentId::from(format!("XYZ.{venue}").as_str())]
+        );
+    }
+}
+
+#[rstest]
+fn test_margin_cash_equity_keeps_native_balance_precision(mut portfolio: Portfolio) {
+    let account_id = AccountId::new("SIM-001");
+    let usd = Currency::USD();
+    let cash = Money::from_raw(MONEY_RAW_MAX - 1, usd);
+    let state = balance_state(account_id, AccountType::Margin, cash, None);
+    portfolio.update_account(&state.with_info(Some(cash_balances_info())));
+    let instrument = InstrumentAny::Equity(equity_aapl());
+    add_marked_position(
+        &portfolio,
+        &instrument,
+        account_id,
+        (OrderSide::Sell, "1", "1.00"),
+        "1.00",
+        "P-SHORT",
+    );
+    let expected = cash - Money::from("1 USD");
+
+    assert_eq!(
+        portfolio.equity(&instrument.id().venue, Some(&account_id)),
+        IndexMap::from([(usd, expected)])
+    );
+    assert_eq!(
+        portfolio.build_snapshot(&account_id).unwrap().total_equity,
+        vec![expected]
+    );
+}
+
+#[rstest]
+#[case::balance_total(Decimal::MAX.to_string())]
+#[case::decimal_overflow("79228162514264337593543950336".to_string())]
+fn test_margin_equity_rejects_accrued_balance_overflow(
+    mut portfolio: Portfolio,
+    instrument_audusd: InstrumentAny,
+    #[case] accrued: String,
+) {
+    let account_id = AccountId::new("SIM-001");
+
+    let info = Params::new(IndexMap::from([
+        (BALANCES_ARE_CASH_INFO_KEY.to_string(), true.into()),
+        (
+            BALANCES_ACCRUED_INFO_KEY.to_string(),
+            [("USD", accrued)].into_iter().collect(),
+        ),
+    ]));
+
+    let state = get_margin_account(Some(account_id.as_str()));
+    portfolio.update_account(&state.with_info(Some(info)));
+    let fill = make_fill_for_account(
+        &instrument_audusd,
+        account_id,
+        OrderSide::Buy,
+        Quantity::from("1"),
+        Price::from("1.00000"),
+        PositionId::new("P-UNPRICED"),
+    );
+    let position = Position::new(&instrument_audusd, fill);
+    portfolio
+        .cache()
+        .borrow_mut()
+        .add_position(&position, OmsType::Hedging)
+        .unwrap();
+    let venue = instrument_audusd.id().venue;
+
+    assert!(portfolio.equity(&venue, Some(&account_id)).is_empty());
+    assert_eq!(portfolio.build_snapshot(&account_id), None);
+    assert_eq!(
+        portfolio.missing_price_instruments(&venue, Some(&account_id)),
+        vec![instrument_audusd.id()]
+    );
+}
+
+#[rstest]
+fn test_cash_equity_offsets_short_marks_before_checking_bounds(mut portfolio: Portfolio) {
+    let account_id = AccountId::new("SIM-001");
+    let cash = Money::from_raw(MONEY_RAW_MAX / 4 * 3, Currency::USD());
+    let state = balance_state(account_id, AccountType::Cash, cash, None);
+    portfolio.update_account(&state);
+    let instrument = InstrumentAny::Equity(equity_aapl());
+    let price = cash.as_decimal().to_string();
+
+    for id in ["P-1", "P-2"] {
+        add_marked_position(
+            &portfolio,
+            &instrument,
+            account_id,
+            (OrderSide::Sell, "1", &price),
+            &price,
+            id,
+        );
+    }
+
+    assert_eq!(
+        portfolio.equity(&instrument.id().venue, Some(&account_id)),
+        IndexMap::from([(Currency::USD(), -cash)])
+    );
+    assert_eq!(
+        portfolio.build_snapshot(&account_id).unwrap().total_equity,
+        vec![-cash]
+    );
+}
+
+#[rstest]
 #[case::eur_usdt("EUR/USDT", "1110", "890")]
 #[case::btc_usd("BTC/USD", "1110", "890")]
 #[case::usdt_usd("USDT/USD", "1110", "890")]
@@ -16367,6 +16582,107 @@ fn test_venue_queries_keep_unpriced_holdings_of_other_venues(
             .missing_price_instruments(&venue, account)
             .is_empty()
     );
+}
+
+#[rstest]
+#[case::unmarked(None)]
+#[case::equity(equity_balances_state(AccountId::new("IB-001"), AccountType::Margin).info)]
+fn test_equity_clears_cross_venue_missing_prices_when_cash_reporting_ends(
+    mut portfolio: Portfolio,
+    #[case] info: Option<Params>,
+    #[values(false, true)] scoped: bool,
+) {
+    let account_id = AccountId::new("IB-001");
+    let venue = account_id.get_issuer();
+    let account = scoped.then_some(&account_id);
+    let state = get_margin_account(Some(account_id.as_str()));
+    portfolio.update_account(&state.with_info(Some(cash_balances_info())));
+    let instrument = InstrumentAny::Equity(equity_aapl());
+    let fill = make_fill_for_account(
+        &instrument,
+        account_id,
+        OrderSide::Buy,
+        Quantity::from("1"),
+        Price::from("150.00"),
+        PositionId::new("P-AAPL"),
+    );
+
+    {
+        let mut cache = portfolio.cache().borrow_mut();
+        cache.add_instrument(instrument.clone()).unwrap();
+        cache
+            .add_position(&Position::new(&instrument, fill), OmsType::Hedging)
+            .unwrap();
+    }
+
+    let _ = portfolio.equity(&venue, account);
+    assert_eq!(
+        portfolio.missing_price_instruments(&venue, account),
+        vec![instrument.id()]
+    );
+
+    let mut state = get_margin_account(Some(account_id.as_str()));
+    state.event_id = UUID4::new();
+    portfolio.update_account(&state.with_info(info));
+    let _ = portfolio.equity(&venue, account);
+
+    assert!(portfolio.missing_price_instruments(&venue, None).is_empty());
+}
+
+#[rstest]
+fn test_cash_equity_clears_flat_venue_with_other_venues_open(
+    mut portfolio: Portfolio,
+    instrument_audusd: InstrumentAny,
+) {
+    let account_id = AccountId::new("IB-001");
+    let state = get_margin_account(Some(account_id.as_str()));
+    portfolio.update_account(&state.with_info(Some(cash_balances_info())));
+    let instrument = InstrumentAny::Equity(equity_aapl());
+    add_marked_position(
+        &portfolio,
+        &instrument,
+        account_id,
+        (OrderSide::Buy, "1", "150.00"),
+        "160.00",
+        "P-AAPL",
+    );
+    let venue = instrument_audusd.id().venue;
+    let fill = make_fill_for_account(
+        &instrument_audusd,
+        account_id,
+        OrderSide::Buy,
+        Quantity::from("1"),
+        Price::from("1.00000"),
+        PositionId::new("P-FLAT"),
+    );
+    let mut position = Position::new(&instrument_audusd, fill);
+    portfolio
+        .cache()
+        .borrow_mut()
+        .add_position(&position, OmsType::Hedging)
+        .unwrap();
+    let _ = portfolio.mark_values(&venue, None);
+    assert_eq!(
+        portfolio.missing_price_instruments(&venue, None),
+        vec![instrument_audusd.id()]
+    );
+
+    position.apply(&make_fill_for_account(
+        &instrument_audusd,
+        account_id,
+        OrderSide::Sell,
+        Quantity::from("1"),
+        Price::from("1.00000"),
+        position.id,
+    ));
+    portfolio
+        .cache()
+        .borrow_mut()
+        .update_position(&position)
+        .unwrap();
+    let _ = portfolio.equity(&venue, None);
+
+    assert!(portfolio.missing_price_instruments(&venue, None).is_empty());
 }
 
 #[rstest]
