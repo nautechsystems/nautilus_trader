@@ -1045,20 +1045,47 @@ impl KalshiHttpClient {
         .await
     }
 
-    /// Collects live settlement records with shard/ticker deduplication.
+    /// Collects live settlement records, dropping identical repeats.
     ///
     /// # Errors
     ///
-    /// Returns an error if any source fails, the budget is zero, or pagination makes no progress.
+    /// Returns an error if any source fails, the budget is zero, pagination makes no progress, or
+    /// records for one shard and ticker conflict.
+    #[allow(
+        clippy::missing_panics_doc,
+        reason = "settlement record mutex poisoning is not expected"
+    )]
     pub async fn get_all_settlements(
         &self,
         query: SettlementsQuery,
         max_pages: u32,
     ) -> Result<Pages<Settlement>, KalshiHttpError> {
+        // Pagination keeps the first record for an identity, so conflicts are checked before it
+        let recorded = &Mutex::new(HashMap::new());
+
         self.collect_pages(
             query,
             max_pages,
-            |q| async move { self.get_settlements(&q).await },
+            |q| async move {
+                let page = self.get_settlements(&q).await?;
+                let mut recorded = recorded.lock().expect("settlement records lock");
+
+                for record in &page.settlements {
+                    let key = (record.exchange_index, record.ticker.clone());
+
+                    if recorded
+                        .insert(key, record.clone())
+                        .is_some_and(|prior| prior != *record)
+                    {
+                        return Err(KalshiHttpError::Parse(
+                            "conflicting settlement record".into(),
+                        ));
+                    }
+                }
+
+                drop(recorded);
+                Ok(page)
+            },
             |s| format!("{}:{}", s.exchange_index, s.ticker),
         )
         .await

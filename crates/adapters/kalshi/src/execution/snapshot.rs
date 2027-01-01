@@ -320,6 +320,12 @@ async fn recover_order(
         Ok(response) => {
             validate_order_scope(&response.order, account, false)?;
 
+            if response.order.order_id != id {
+                return Err(KalshiHttpError::Parse(
+                    "order lookup identity mismatch".into(),
+                ));
+            }
+
             if let Some(observe) = observe {
                 observe(RecoverySource::Order(&response.order));
             }

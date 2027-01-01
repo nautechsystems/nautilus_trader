@@ -71,6 +71,7 @@ pub(super) struct Mutation {
     pub(super) deadline: Instant,
     pub(super) refresh: tokio::sync::mpsc::UnboundedSender<PrivateStreamCommand>,
     pub(super) cancellation: CancellationToken,
+    pub(super) resolved: AtomicBool,
 }
 
 impl Mutation {
@@ -356,6 +357,8 @@ impl Mutation {
     }
 
     fn resolve_failure(&self, reason: &str, denied: bool) {
+        self.resolved.store(true, Ordering::Relaxed);
+
         if let Err(e) = self
             .state
             .lock()
@@ -371,6 +374,11 @@ impl Mutation {
 
 impl Drop for Mutation {
     fn drop(&mut self) {
+        // A repeat of a denied command can hold a new claim under the same ID
+        if *self.resolved.get_mut() {
+            return;
+        }
+
         let unsent = self
             .state
             .lock()
@@ -608,13 +616,7 @@ fn prepare(
 
     let cmd = match command {
         Command::Modify(cmd) => cmd,
-        Command::Cancel(cmd, _) => {
-            anyhow::ensure!(
-                cmd.params.as_ref().is_none_or(|params| params.is_empty()),
-                "unsupported Kalshi cancel parameters"
-            );
-            return Ok(Prepared::Cancel);
-        }
+        Command::Cancel(..) => return Ok(Prepared::Cancel),
     };
 
     anyhow::ensure!(
@@ -689,7 +691,7 @@ fn prepare(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use nautilus_common::messages::ExecutionEvent;
     use nautilus_core::Params;
     use nautilus_model::{
@@ -873,9 +875,11 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn change_canceled_before_dispatch_is_denied_without_a_write() {
-        let (mut submission, mut output, _) = submit::tests::pending();
+    pub(in crate::execution) fn pending_change() -> (
+        Mutation,
+        tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+    ) {
+        let (mut submission, output, _) = submit::tests::pending();
         let order = &mut submission.order;
 
         let submitted = OrderSubmitted::new(
@@ -944,12 +948,10 @@ mod tests {
         }
 
         let (refresh, _refreshes) = tokio::sync::mpsc::unbounded_channel();
-        let cancellation = CancellationToken::new();
-        cancellation.cancel();
 
         let mutation = Mutation {
             command: Command::Modify(command),
-            order: order.clone(),
+            order,
             definition: submission.definition.clone(),
             shard: 3,
             subaccount: 0,
@@ -961,8 +963,160 @@ mod tests {
             epoch: (0, 0),
             deadline: Instant::now() + ADMISSION_TIMEOUT,
             refresh,
-            cancellation,
+            cancellation: CancellationToken::new(),
+            resolved: AtomicBool::new(false),
         };
+
+        (mutation, output)
+    }
+
+    #[rstest]
+    #[case::not_sent(true, false)]
+    #[case::venue_rejected(false, true)]
+    fn only_a_sent_change_stays_recorded_as_dispatched(
+        #[case] denied: bool,
+        #[case] recorded: bool,
+    ) {
+        let (mutation, mut output) = pending_change();
+        let id = mutation.command.id();
+        mutation
+            .mark_dispatched(&mut mutation.state.lock().unwrap(), None)
+            .unwrap();
+        assert!(
+            mutation
+                .state
+                .lock()
+                .unwrap()
+                .mutations_dispatched
+                .contains(&id)
+        );
+
+        mutation.resolve_failure("resolved", denied);
+
+        let event = output.try_recv().unwrap();
+        assert_eq!(
+            matches!(event, ExecutionEvent::Order(OrderEventAny::ModifyDenied(_))),
+            denied
+        );
+        assert_eq!(
+            matches!(
+                event,
+                ExecutionEvent::Order(OrderEventAny::ModifyRejected(_))
+            ),
+            !denied
+        );
+        assert!(output.try_recv().is_err());
+
+        let (dispatched, pending) = {
+            let state = mutation.state.lock().unwrap();
+
+            (
+                state.mutations_dispatched.contains(&id),
+                state.mutations.len(),
+            )
+        };
+
+        assert_eq!(dispatched, recorded);
+        assert_eq!(pending, 0);
+    }
+
+    #[rstest]
+    fn a_cancel_that_fails_before_its_order_is_admitted_is_denied() {
+        let (mut mutation, mut output) = pending_change();
+        let order = mutation.order.clone();
+        let id = order.client_order_id();
+
+        let cancel = CancelOrder::new(
+            order.trader_id(),
+            None,
+            order.strategy_id(),
+            order.instrument_id(),
+            id,
+            None,
+            mutation.command.id(),
+            UnixNanos::from(3),
+            None,
+            None,
+            None,
+        );
+
+        mutation.command = Command::Cancel(cancel, None);
+
+        {
+            let mut state = mutation.state.lock().unwrap();
+            state.orders.remove(&id);
+            state.submissions.insert(id);
+        }
+
+        mutation.reject_validation("Order was not sent");
+
+        let Ok(ExecutionEvent::Order(OrderEventAny::CancelDenied(denied))) = output.try_recv()
+        else {
+            panic!("expected a cancel denial")
+        };
+
+        assert_eq!(denied.client_order_id, id);
+        assert_eq!(
+            denied.reason.as_str(),
+            "VALIDATION_FAILED: Order was not sent"
+        );
+        assert_eq!(denied.causation_id, Some(mutation.command.id()));
+        assert!(mutation.state.lock().unwrap().mutations.is_empty());
+        drop(mutation);
+        assert!(output.try_recv().is_err());
+    }
+
+    #[rstest]
+    fn dropping_a_denied_change_keeps_the_claim_of_its_repeat(
+        #[values(false, true)] dispatched: bool,
+    ) {
+        let (mutation, mut output) = pending_change();
+        let id = mutation.order.client_order_id();
+        let command_id = mutation.command.id();
+        let state = Arc::clone(&mutation.state);
+
+        if dispatched {
+            mutation
+                .mark_dispatched(&mut state.lock().unwrap(), None)
+                .unwrap();
+        }
+
+        mutation.reject_validation("Order was not sent");
+        let denied = output.try_recv();
+
+        let repeat = PendingMutation {
+            command_id,
+            causation_id: command_id,
+            started: UnixNanos::from(4),
+            dispatched: false,
+            acknowledgement: None,
+            terms: None,
+        };
+
+        state.lock().unwrap().mutations.insert(id, repeat);
+        drop(mutation);
+
+        assert!(matches!(
+            denied,
+            Ok(ExecutionEvent::Order(OrderEventAny::ModifyDenied(_)))
+        ));
+        assert!(output.try_recv().is_err());
+        let claimed = state
+            .lock()
+            .unwrap()
+            .mutations
+            .get(&id)
+            .map(|pending| pending.command_id);
+        assert_eq!(claimed, Some(command_id));
+    }
+
+    #[tokio::test]
+    async fn change_canceled_before_dispatch_is_denied_without_a_write() {
+        let (mutation, mut output) = pending_change();
+        let order = mutation.order.clone();
+        let id = order.client_order_id();
+        let state = Arc::clone(&mutation.state);
+        mutation.cancellation.cancel();
 
         mutation.run().await;
 
@@ -978,7 +1132,7 @@ mod tests {
             "VALIDATION_FAILED: Kalshi change canceled before dispatch"
         );
         assert!(output.try_recv().is_err());
-        let state = submission.state.lock().unwrap();
+        let state = state.lock().unwrap();
         assert_eq!(state.orders[&id].order.status(), OrderStatus::Accepted);
         assert!(state.mutations.is_empty());
     }

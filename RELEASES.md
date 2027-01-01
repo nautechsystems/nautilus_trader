@@ -133,6 +133,10 @@ Released on TBD (UTC).
 - Fixed Kalshi recovery failing after a post-only cross cancel (#6036), thanks @wangschien
 - Fixed Kalshi `trade` subscribe rejections pausing healthy books (#6047), thanks @wangschien
 - Fixed Kalshi WebSocket startup timeouts hiding transport disconnects (#6052), thanks @wangschien
+- Fixed Kalshi batch cancel and cancel-all leaving orders without an outcome when one order failed validation
+- Fixed Kalshi repeated cancel-all and order list commands reporting success after orders were denied
+- Fixed Kalshi recovery accepting conflicting settlement records and responses for the wrong order
+- Fixed Kalshi final closes publishing while recovery detects unapplied fills
 - Fixed Kraken Futures dropping cancels for resting external orders (#6019), thanks @zhaow-de
 - Fixed Kraken Futures batch error and `filled` cancel reply parsing (#6044), thanks @zhaow-de
 - Fixed Kraken Spot sending `displayvol` when `display_qty` is not below the order quantity

@@ -39,7 +39,7 @@ use nautilus_common::{
         execution::{
             BatchCancelOrders, CancelAllOrders, CancelOrder, ExecutionReport, GenerateFillReports,
             GenerateOrderStatusReports, GeneratePositionStatusReports, ModifyOrder, QueryAccount,
-            QueryOrder, SubmitOrder, TradingCommand,
+            QueryOrder, SubmitOrder, SubmitOrderList, TradingCommand,
         },
     },
     msgbus::{
@@ -86,7 +86,7 @@ use nautilus_model::{
         OrderSide, OrderStatus, OrderType, PositionSide, TimeInForce,
     },
     events::{
-        AccountState, OrderAccepted, OrderEventAny, OrderFilled, OrderPendingCancel,
+        AccountState, OrderAccepted, OrderCanceled, OrderEventAny, OrderFilled, OrderPendingCancel,
         OrderPendingUpdate, OrderRejected, OrderSubmitted,
     },
     identifiers::{
@@ -12835,7 +12835,20 @@ impl BatchPeer {
 }
 
 fn native_list(harness: &ExecutionHarness, orders: &[OrderAny]) {
-    use nautilus_common::messages::execution::SubmitOrderList;
+    let cmd = native_list_command(harness, orders);
+    native_send_list(harness, cmd).unwrap();
+}
+
+fn native_send_list(harness: &ExecutionHarness, cmd: SubmitOrderList) -> anyhow::Result<()> {
+    harness
+        .exec_engine()
+        .borrow()
+        .get_client(&harness.client_id())
+        .unwrap()
+        .submit_order_list(cmd)
+}
+
+fn native_list_command(harness: &ExecutionHarness, orders: &[OrderAny]) -> SubmitOrderList {
     use nautilus_model::{events::OrderInitialized, orders::OrderList};
 
     let mut children = orders.to_vec();
@@ -12876,16 +12889,31 @@ fn native_list(harness: &ExecutionHarness, orders: &[OrderAny]) {
             .unwrap();
     }
 
+    cmd
+}
+
+fn native_cancel_batch(harness: &ExecutionHarness, orders: &[OrderAny]) -> BatchCancelOrders {
+    let cmd = native_cancel_batch_command(harness, orders);
+    native_send_cancel_batch(harness, cmd.clone()).unwrap();
+    cmd
+}
+
+fn native_send_cancel_batch(
+    harness: &ExecutionHarness,
+    cmd: BatchCancelOrders,
+) -> anyhow::Result<()> {
     harness
         .exec_engine()
         .borrow()
         .get_client(&harness.client_id())
         .unwrap()
-        .submit_order_list(cmd)
-        .unwrap();
+        .batch_cancel_orders(cmd)
 }
 
-fn native_cancel_batch(harness: &ExecutionHarness, orders: &[OrderAny]) -> BatchCancelOrders {
+fn native_cancel_batch_command(
+    harness: &ExecutionHarness,
+    orders: &[OrderAny],
+) -> BatchCancelOrders {
     let cancels = orders
         .iter()
         .map(|order| {
@@ -12949,13 +12977,6 @@ fn native_cancel_batch(harness: &ExecutionHarness, orders: &[OrderAny]) -> Batch
         )));
     }
 
-    harness
-        .exec_engine()
-        .borrow()
-        .get_client(&harness.client_id())
-        .unwrap()
-        .batch_cancel_orders(cmd.clone())
-        .unwrap();
     cmd
 }
 
@@ -13432,7 +13453,7 @@ async fn batch_submit_429_rejects_both_children_on_headers_and_releases_locked_c
 
 #[rstest]
 #[tokio::test]
-async fn native_batch_cancel_skips_closed_children(#[values(false, true)] closed_first: bool) {
+async fn native_batch_cancel_denies_closed_children(#[values(false, true)] closed_first: bool) {
     tokio::time::timeout(Duration::from_secs(35), async {
         let peer = Peer::with_timeout(None, 10).await;
         peer.batches.ack_gate.add_permits(2);
@@ -13476,7 +13497,8 @@ async fn native_batch_cancel_skips_closed_children(#[values(false, true)] closed
         .await;
 
         let closed = harness.cache().borrow().order(&closed_id).unwrap().clone();
-        native_cancel_batch(&harness, &orders);
+        let cmd = native_cancel_batch(&harness, &orders);
+
         let events = native_wait(&mut output, || {
             native_status(&harness, open_id) == OrderStatus::Canceled
                 && harness
@@ -13488,10 +13510,14 @@ async fn native_batch_cancel_skips_closed_children(#[values(false, true)] closed
         })
         .await;
 
-        assert_eq!(events.len(), 1);
-        assert!(
-            matches!(&events[0], OrderEventAny::Canceled(event) if event.client_order_id == open_id)
+        assert_eq!(events.len(), 2);
+        assert_cancel_denied(
+            &events,
+            closed_id,
+            "VALIDATION_FAILED: Kalshi order is already closed",
+            cmd.cancels[closed_index].command_id,
         );
+        assert_siblings_canceled(&events, &orders, closed_index);
         let writes = peer.batches.writes.lock().unwrap().clone();
         assert_eq!(writes.len(), 2);
         assert!(
@@ -13510,7 +13536,8 @@ async fn native_batch_cancel_skips_closed_children(#[values(false, true)] closed
         );
         assert_eq!(peer.changes.writes.lock().unwrap().len(), 1);
         let cached_closed = harness.cache().borrow().order(&closed_id).unwrap().clone();
-        assert_eq!(cached_closed.events(), closed.events());
+        assert_eq!(cached_closed.status(), OrderStatus::Canceled);
+        assert_eq!(cached_closed.event_count(), closed.event_count() + 1);
         let cached_open = harness.cache().borrow().order(&open_id).unwrap().clone();
         assert_eq!(cached_open.status(), OrderStatus::Canceled);
         assert!(!cached_open.has_pending_cancel_command());
@@ -13518,6 +13545,753 @@ async fn native_batch_cancel_skips_closed_children(#[values(false, true)] closed
         assert_eq!(native_balance(&harness).locked.as_decimal(), Decimal::ZERO);
         assert_eq!(native_balance(&harness).free.as_decimal(), dec("1.0001"));
         native_disconnect(&harness).await;
+    })
+    .await
+    .unwrap();
+}
+
+fn native_connected(harness: &ExecutionHarness) -> bool {
+    harness
+        .exec_engine()
+        .borrow()
+        .get_client(&harness.client_id())
+        .unwrap()
+        .is_connected()
+}
+
+fn native_drain(
+    output: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+) -> Vec<OrderEventAny> {
+    native_dispatch(std::iter::from_fn(|| output.try_recv().ok()))
+}
+
+// Accepts three orders, leaving the one at `unrecovered` without execution context.
+async fn native_batch_orders(
+    harness: &ExecutionHarness,
+    output: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+    unrecovered: Option<usize>,
+) -> Vec<OrderAny> {
+    let mut orders: Vec<_> = (0..3)
+        .map(|i| {
+            native_order_builder(harness, &format!("outcome-{i}"), OrderSide::Buy)
+                .quantity(Quantity::from("0.10"))
+                .build()
+        })
+        .collect();
+
+    let listed: Vec<_> = orders
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| Some(*i) != unrecovered)
+        .map(|(_, order)| order.clone())
+        .collect();
+
+    native_list(harness, &listed);
+    native_wait(output, || {
+        listed
+            .iter()
+            .all(|order| native_status(harness, order.client_order_id()) == OrderStatus::Accepted)
+            && native_connected(harness)
+    })
+    .await;
+
+    if let Some(index) = unrecovered {
+        orders[index] = native_unrecovered_order(harness, orders[index].clone());
+    }
+
+    orders
+}
+
+fn native_unrecovered_order(harness: &ExecutionHarness, mut order: OrderAny) -> OrderAny {
+    order
+        .apply(OrderEventAny::Accepted(OrderAccepted::new(
+            order.trader_id(),
+            order.strategy_id(),
+            order.instrument_id(),
+            order.client_order_id(),
+            VenueOrderId::from("unrecovered-venue"),
+            harness.account_id(),
+            UUID4::new(),
+            UnixNanos::from(1),
+            UnixNanos::from(1),
+            false,
+            None,
+        )))
+        .unwrap();
+    harness
+        .cache()
+        .borrow_mut()
+        .add_order(order.clone(), None, Some(harness.client_id()), true)
+        .unwrap();
+    order
+}
+
+fn assert_cancel_denied(
+    events: &[OrderEventAny],
+    id: ClientOrderId,
+    reason: &str,
+    causation_id: UUID4,
+) {
+    let outcomes: Vec<_> = events
+        .iter()
+        .filter(|event| event.client_order_id() == id)
+        .collect();
+
+    assert_eq!(outcomes.len(), 1, "{outcomes:?}");
+
+    let OrderEventAny::CancelDenied(denied) = outcomes[0] else {
+        panic!("expected a cancel denial, received {outcomes:?}");
+    };
+
+    assert_eq!(denied.reason.as_str(), reason);
+    assert_eq!(denied.causation_id, Some(causation_id));
+}
+
+fn assert_siblings_canceled(events: &[OrderEventAny], orders: &[OrderAny], failed: usize) {
+    for (i, order) in orders.iter().enumerate().filter(|(i, _)| *i != failed) {
+        let outcomes: Vec<_> = events
+            .iter()
+            .filter(|event| event.client_order_id() == order.client_order_id())
+            .collect();
+
+        assert_eq!(outcomes.len(), 1, "order {i}: {outcomes:?}");
+        assert!(matches!(outcomes[0], OrderEventAny::Canceled(_)));
+    }
+}
+
+fn batch_canceled_ids(peer: &Peer) -> Vec<Vec<String>> {
+    peer.batches
+        .writes
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(head, _)| head.starts_with("DELETE "))
+        .map(|(_, body)| {
+            body["orders"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|order| order["order_id"].as_str().unwrap().to_string())
+                .collect()
+        })
+        .collect()
+}
+
+fn venue_ids(harness: &ExecutionHarness, orders: &[OrderAny], omitted: usize) -> Vec<String> {
+    let cache = harness.cache().borrow();
+    orders
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != omitted)
+        .map(|(_, order)| {
+            cache
+                .order(&order.client_order_id())
+                .unwrap()
+                .venue_order_id()
+                .unwrap()
+                .to_string()
+        })
+        .collect()
+}
+
+#[rstest]
+#[case::context(
+    "context",
+    "VALIDATION_FAILED: Kalshi change requires recovered order context"
+)]
+#[case::venue("venue", "VALIDATION_FAILED: Kalshi change venue identity mismatch")]
+#[case::params("params", "VALIDATION_FAILED: unsupported Kalshi cancel parameters")]
+#[case::algorithm(
+    "algorithm",
+    "VALIDATION_FAILED: Kalshi batch cancellation requires a directly routed order"
+)]
+#[tokio::test]
+async fn native_batch_cancel_denies_only_the_child_that_fails_preparation(
+    #[case] failure: &str,
+    #[case] reason: &str,
+    #[values(0, 1, 2)] failed: usize,
+) {
+    tokio::time::timeout(Duration::from_secs(25), async {
+        let peer = Peer::with_timeout(None, 10).await;
+        peer.batches.ack_gate.add_permits(3);
+        let (harness, mut output, _data) = native_consumer(&peer).await;
+        let unrecovered = matches!(failure, "context" | "algorithm").then_some(failed);
+        let mut orders = native_batch_orders(&harness, &mut output, unrecovered).await;
+
+        if failure == "algorithm" {
+            let mut builder =
+                native_order_builder(&harness, &format!("outcome-{failed}"), OrderSide::Buy);
+            builder
+                .quantity(Quantity::from("0.10"))
+                .exec_algorithm_id("TWAP".into())
+                .exec_spawn_id(orders[failed].client_order_id());
+            orders[failed] = native_unrecovered_order(&harness, builder.build());
+        }
+
+        let mut cmd = native_cancel_batch_command(&harness, &orders);
+        match failure {
+            "venue" => cmd.cancels[failed].venue_order_id = Some("other-venue".into()),
+            "params" => {
+                cmd.cancels[failed].params = Some(nautilus_core::Params::new(
+                    [("key".into(), true.into())].into(),
+                ));
+            }
+            _ => {}
+        }
+
+        let failed_id = orders[failed].client_order_id();
+        let result = native_send_cancel_batch(&harness, cmd.clone());
+        let immediate = native_drain(&mut output);
+        assert_eq!(
+            native_status(&harness, failed_id),
+            OrderStatus::Accepted,
+            "client returned {result:?} with events {immediate:?}"
+        );
+        result.unwrap();
+
+        let mut events = immediate;
+        events.extend(
+            native_wait(&mut output, || {
+                orders.iter().enumerate().all(|(i, order)| {
+                    i == failed
+                        || native_status(&harness, order.client_order_id()) == OrderStatus::Canceled
+                }) && native_connected(&harness)
+            })
+            .await,
+        );
+
+        assert_cancel_denied(&events, failed_id, reason, cmd.cancels[failed].command_id);
+        assert_siblings_canceled(&events, &orders, failed);
+        let sent = vec![venue_ids(&harness, &orders, failed)];
+        assert_eq!(batch_canceled_ids(&peer), sent);
+
+        native_send_cancel_batch(&harness, cmd.clone()).unwrap();
+        let repeated = native_drain(&mut output);
+        assert_eq!(repeated.len(), 1, "{repeated:?}");
+        assert_cancel_denied(&repeated, failed_id, reason, cmd.cancels[failed].command_id);
+        native_disconnect(&harness).await;
+        assert!(native_drain(&mut output).is_empty());
+        assert_eq!(batch_canceled_ids(&peer), sent);
+    })
+    .await
+    .unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn native_batch_cancel_sends_siblings_of_an_unowned_child(
+    #[values("strategy", "instrument", "trader", "uncached", "scope")] failure: &str,
+    #[values(0, 1, 2)] failed: usize,
+) {
+    tokio::time::timeout(Duration::from_secs(25), async {
+        let peer = Peer::with_timeout(None, 10).await;
+        peer.batches.ack_gate.add_permits(3);
+        let (harness, mut output, _data) = native_consumer(&peer).await;
+        let orders = native_batch_orders(&harness, &mut output, None).await;
+        let mut cmd = native_cancel_batch_command(&harness, &orders);
+        let child = &mut cmd.cancels[failed];
+        match failure {
+            "strategy" => child.strategy_id = "OTHER-001".into(),
+            "instrument" => child.instrument_id = "OTHER-MARKET.KALSHI".into(),
+            "trader" => child.trader_id = "OTHER-001".into(),
+            "scope" => {
+                let order = native_scope_peers(&harness, orders[0].strategy_id()).remove(0);
+                child.strategy_id = order.strategy_id();
+                child.client_order_id = order.client_order_id();
+                child.venue_order_id = order.venue_order_id();
+            }
+            _ => child.client_order_id = "uncached".into(),
+        }
+
+        let unowned = child.client_order_id;
+        let result = native_send_cancel_batch(&harness, cmd.clone());
+        let expected = format!("Kalshi cancellation ownership cannot be established for {unowned}");
+        assert_eq!(result.unwrap_err().to_string(), expected);
+
+        let events = native_wait(&mut output, || {
+            orders.iter().enumerate().all(|(i, order)| {
+                i == failed
+                    || native_status(&harness, order.client_order_id()) == OrderStatus::Canceled
+            }) && native_connected(&harness)
+        })
+        .await;
+
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert_siblings_canceled(&events, &orders, failed);
+        let sent = vec![venue_ids(&harness, &orders, failed)];
+        assert_eq!(batch_canceled_ids(&peer), sent);
+
+        let repeated = native_send_cancel_batch(&harness, cmd);
+        assert_eq!(repeated.unwrap_err().to_string(), expected);
+        native_disconnect(&harness).await;
+        assert!(native_drain(&mut output).is_empty());
+        assert_eq!(batch_canceled_ids(&peer), sent);
+    })
+    .await
+    .unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn native_batch_cancel_resolves_each_command_for_a_duplicated_order(
+    #[values(0, 2, 3)] position: usize,
+    #[values(false, true)] active: bool,
+) {
+    tokio::time::timeout(Duration::from_secs(25), async {
+        let peer = Peer::with_timeout(None, 10).await;
+        peer.batches.ack_gate.add_permits(3);
+        let (harness, mut output, _data) = native_consumer(&peer).await;
+        let orders = native_batch_orders(&harness, &mut output, None).await;
+        let mut requested = orders.clone();
+        requested.insert(position, orders[1].clone());
+
+        if !active {
+            native_disconnect(&harness).await;
+            native_drain(&mut output);
+        }
+
+        let cmd = native_cancel_batch_command(&harness, &requested);
+        let causations: Vec<_> = cmd.cancels.iter().map(|child| child.command_id).collect();
+        native_send_cancel_batch(&harness, cmd).unwrap();
+
+        if !active {
+            let events = native_drain(&mut output);
+            assert_inactive_denials(&harness, &events, &requested, &causations);
+            assert!(batch_canceled_ids(&peer).is_empty());
+            return;
+        }
+
+        let events = native_wait(&mut output, || {
+            orders.iter().all(|order| {
+                native_status(&harness, order.client_order_id()) == OrderStatus::Canceled
+            }) && native_connected(&harness)
+        })
+        .await;
+
+        assert_eq!(events.len(), requested.len(), "{events:?}");
+        let (denials, cancels): (Vec<_>, Vec<_>) = events
+            .into_iter()
+            .partition(|event| matches!(event, OrderEventAny::CancelDenied(_)));
+        assert_cancel_denied(
+            &denials,
+            orders[1].client_order_id(),
+            "VALIDATION_FAILED: Kalshi order change is already in flight",
+            causations[position.max(2)],
+        );
+        assert_siblings_canceled(&cancels, &orders, orders.len());
+        native_disconnect(&harness).await;
+        let sent = batch_canceled_ids(&peer);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].len(), orders.len());
+    })
+    .await
+    .unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn native_cancel_all_denies_only_the_order_that_fails_preparation(
+    #[values(0, 1, 2)] failed: usize,
+) {
+    tokio::time::timeout(Duration::from_secs(25), async {
+        let peer = Peer::with_timeout(None, 10).await;
+        peer.batches.ack_gate.add_permits(3);
+        let (harness, mut output, _data) = native_consumer(&peer).await;
+        let orders = native_batch_orders(&harness, &mut output, Some(failed)).await;
+        let failed_id = orders[failed].client_order_id();
+        let reason = "VALIDATION_FAILED: Kalshi change requires recovered order context";
+
+        let cmd = native_cancel_all(&harness, orders[0].strategy_id(), None);
+
+        let events = native_wait(&mut output, || {
+            orders.iter().enumerate().all(|(i, order)| {
+                i == failed
+                    || native_status(&harness, order.client_order_id()) == OrderStatus::Canceled
+            }) && native_connected(&harness)
+        })
+        .await;
+
+        assert_cancel_denied(&events, failed_id, reason, cmd.command_id);
+        assert_siblings_canceled(&events, &orders, failed);
+        assert_eq!(native_status(&harness, failed_id), OrderStatus::Accepted);
+        let sent = vec![venue_ids(&harness, &orders, failed)];
+        assert_eq!(batch_canceled_ids(&peer), sent);
+
+        let repeated = native_send_cancel_all(&harness, cmd.clone());
+        assert_eq!(repeated.unwrap_err().to_string(), CANCEL_ALL_REPEAT_ERROR);
+
+        let order = &orders[failed];
+        AsyncRunner::handle_exec_event(ExecutionEvent::Order(OrderEventAny::Canceled(
+            OrderCanceled::new(
+                order.trader_id(),
+                order.strategy_id(),
+                order.instrument_id(),
+                failed_id,
+                UUID4::new(),
+                UnixNanos::from(2),
+                UnixNanos::from(2),
+                false,
+                order.venue_order_id(),
+                order.account_id(),
+                None,
+                None,
+            ),
+        )));
+        assert_eq!(native_status(&harness, failed_id), OrderStatus::Canceled);
+        native_send_cancel_all(&harness, cmd).unwrap();
+        native_disconnect(&harness).await;
+        assert!(native_drain(&mut output).is_empty());
+        assert_eq!(batch_canceled_ids(&peer), sent);
+    })
+    .await
+    .unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn native_batch_cancellation_params_deny_every_order(
+    #[values(false, true)] cancel_all: bool,
+) {
+    tokio::time::timeout(Duration::from_secs(25), async {
+        let peer = Peer::with_timeout(None, 10).await;
+        peer.batches.ack_gate.add_permits(2);
+        let (harness, mut output, _data) = native_consumer(&peer).await;
+        let orders = native_batch_orders(&harness, &mut output, None).await;
+        let params = Some(nautilus_core::Params::new(
+            [("key".into(), true.into())].into(),
+        ));
+
+        let (command, causations) = if cancel_all {
+            let cmd = CancelAllOrders::new(
+                harness.trader_id(),
+                Some(harness.client_id()),
+                orders[0].strategy_id(),
+                harness.instrument_id(),
+                None,
+                UUID4::new(),
+                UnixNanos::default(),
+                params,
+                None,
+                None,
+            );
+
+            let causations = vec![cmd.command_id; orders.len()];
+            (TradingCommand::CancelAllOrders(cmd), causations)
+        } else {
+            let mut cmd = native_cancel_batch_command(&harness, &orders);
+            cmd.params = params;
+            let causations = cmd.cancels.iter().map(|child| child.command_id).collect();
+            (TradingCommand::CancelOrders(cmd), causations)
+        };
+
+        harness.exec_engine().borrow().execute(command);
+        let events = native_drain(&mut output);
+
+        assert_eq!(events.len(), orders.len(), "{events:?}");
+
+        for (order, causation) in orders.iter().zip(causations) {
+            assert_cancel_denied(
+                &events,
+                order.client_order_id(),
+                "VALIDATION_FAILED: unsupported Kalshi cancel parameters",
+                causation,
+            );
+        }
+
+        native_disconnect(&harness).await;
+        assert!(batch_canceled_ids(&peer).is_empty());
+    })
+    .await
+    .unwrap();
+}
+
+fn assert_inactive_denials(
+    harness: &ExecutionHarness,
+    events: &[OrderEventAny],
+    orders: &[OrderAny],
+    causations: &[UUID4],
+) {
+    assert_eq!(events.len(), orders.len(), "{events:?}");
+
+    for (index, (order, causation)) in orders.iter().zip(causations).enumerate() {
+        let id = order.client_order_id();
+        assert_cancel_denied(
+            &events[index..=index],
+            id,
+            "VALIDATION_FAILED: Kalshi private transport missing",
+            *causation,
+        );
+        assert_eq!(native_status(harness, id), OrderStatus::Accepted);
+        let cached = harness.cache().borrow().order(&id).unwrap().clone();
+        assert!(!cached.has_pending_cancel_command());
+    }
+}
+
+#[rstest]
+#[tokio::test]
+async fn native_inactive_cancellation_denies_every_order_and_sends_once_after_reconnect(
+    #[values(false, true)] cancel_all: bool,
+) {
+    tokio::time::timeout(Duration::from_secs(40), async {
+        let peer = Peer::with_timeout(None, 10).await;
+        peer.batches.ack_gate.add_permits(3);
+        let (harness, mut output, _data) = native_consumer(&peer).await;
+        let orders = native_batch_orders(&harness, &mut output, None).await;
+        native_disconnect(&harness).await;
+        native_drain(&mut output);
+
+        let mut command = if cancel_all {
+            let cmd = native_cancel_all(&harness, orders[0].strategy_id(), None);
+            let repeated = native_send_cancel_all(&harness, cmd.clone());
+            assert_eq!(repeated.unwrap_err().to_string(), CANCEL_ALL_REPEAT_ERROR);
+            let events = native_drain(&mut output);
+            assert_inactive_denials(&harness, &events, &orders, &[cmd.command_id; 3]);
+            let repeated = native_send_cancel_all(&harness, cmd.clone());
+            assert_eq!(repeated.unwrap_err().to_string(), CANCEL_ALL_REPEAT_ERROR);
+            assert!(native_drain(&mut output).is_empty());
+            TradingCommand::CancelAllOrders(cmd)
+        } else {
+            let cmd = native_cancel_batch_command(&harness, &orders);
+            let causations: Vec<_> = cmd.cancels.iter().map(|child| child.command_id).collect();
+
+            for _ in 0..2 {
+                native_send_cancel_batch(&harness, cmd.clone()).unwrap();
+                let events = native_drain(&mut output);
+                assert_inactive_denials(&harness, &events, &orders, &causations);
+            }
+
+            TradingCommand::CancelOrders(cmd)
+        };
+
+        assert!(batch_canceled_ids(&peer).is_empty());
+
+        let queued = native_reconnect(&harness, &mut output).await;
+        replay_bootstrap(&queued);
+        native_wait(&mut output, || native_connected(&harness)).await;
+
+        if let TradingCommand::CancelAllOrders(cmd) = &mut command {
+            let repeated = native_send_cancel_all(&harness, cmd.clone());
+            assert_eq!(repeated.unwrap_err().to_string(), CANCEL_ALL_REPEAT_ERROR);
+            assert!(batch_canceled_ids(&peer).is_empty());
+            cmd.command_id = UUID4::new();
+        }
+
+        harness.exec_engine().borrow().execute(command.clone());
+        native_wait(&mut output, || {
+            orders.iter().all(|order| {
+                native_status(&harness, order.client_order_id()) == OrderStatus::Canceled
+            }) && native_connected(&harness)
+        })
+        .await;
+
+        harness.exec_engine().borrow().execute(command);
+        native_disconnect(&harness).await;
+
+        assert!(native_drain(&mut output).is_empty());
+        let sent = vec![venue_ids(&harness, &orders, orders.len())];
+        assert_eq!(batch_canceled_ids(&peer), sent);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn native_cancel_all_skips_an_order_closed_only_in_the_cache() {
+    tokio::time::timeout(Duration::from_secs(25), async {
+        let peer = Peer::with_timeout(None, 10).await;
+        peer.batches.ack_gate.add_permits(2);
+        let (harness, mut output, _data) = native_consumer(&peer).await;
+        let orders = native_batch_orders(&harness, &mut output, None).await;
+        let closed_id = orders[1].client_order_id();
+        let order = harness.cache().borrow().order(&closed_id).unwrap().clone();
+        AsyncRunner::handle_exec_event(ExecutionEvent::Order(OrderEventAny::Canceled(
+            OrderCanceled::new(
+                order.trader_id(),
+                order.strategy_id(),
+                order.instrument_id(),
+                closed_id,
+                UUID4::new(),
+                UnixNanos::from(2),
+                UnixNanos::from(2),
+                false,
+                order.venue_order_id(),
+                order.account_id(),
+                None,
+                None,
+            ),
+        )));
+        assert_eq!(native_status(&harness, closed_id), OrderStatus::Canceled);
+
+        native_cancel_all(&harness, order.strategy_id(), None);
+
+        let events = native_wait(&mut output, || {
+            native_status(&harness, orders[0].client_order_id()) == OrderStatus::Canceled
+                && native_status(&harness, orders[2].client_order_id()) == OrderStatus::Canceled
+                && native_connected(&harness)
+        })
+        .await;
+
+        assert_siblings_canceled(&events, &orders, 1);
+        assert!(
+            events
+                .iter()
+                .all(|event| event.client_order_id() != closed_id)
+        );
+        assert_eq!(batch_canceled_ids(&peer), [["batch-1-0", "batch-1-2"]]);
+        native_disconnect(&harness).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn native_cancel_all_repeat_succeeds_once_private_fills_close_denied_orders() {
+    tokio::time::timeout(Duration::from_secs(25), async {
+        let peer = Peer::with_timeout(None, 10).await;
+        peer.submissions.ack_gate.add_permits(1);
+        let (harness, mut output, _data) = native_consumer(&peer).await;
+        let order = native_order(&harness, "denied-then-filled", OrderSide::Buy, false);
+        let id = order.client_order_id();
+        native_submit(&harness, &order, None);
+        native_wait(&mut output, || {
+            native_status(&harness, id) == OrderStatus::Accepted && native_connected(&harness)
+        })
+        .await;
+
+        let params = nautilus_core::Params::new([("key".into(), true.into())].into());
+
+        let cmd = CancelAllOrders::new(
+            harness.trader_id(),
+            Some(harness.client_id()),
+            order.strategy_id(),
+            harness.instrument_id(),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            Some(params),
+            None,
+            None,
+        );
+
+        native_send_cancel_all(&harness, cmd.clone()).unwrap();
+        let repeated = native_send_cancel_all(&harness, cmd.clone());
+        assert_eq!(repeated.unwrap_err().to_string(), CANCEL_ALL_REPEAT_ERROR);
+
+        native_fill_for_order(&peer, id.as_str(), &order.quantity().to_string(), true);
+
+        loop {
+            let event = output.recv().await.unwrap();
+            if let ExecutionEvent::Order(OrderEventAny::Filled(filled)) = &event
+                && filled.client_order_id == id
+            {
+                break;
+            }
+
+            AsyncRunner::handle_exec_event(event);
+        }
+
+        assert_eq!(native_status(&harness, id), OrderStatus::Accepted);
+        native_send_cancel_all(&harness, cmd).unwrap();
+        native_disconnect(&harness).await;
+        assert!(batch_canceled_ids(&peer).is_empty());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn native_cancel_all_repeat_is_an_error_after_a_later_chunk_is_denied() {
+    tokio::time::timeout(Duration::from_secs(25), async {
+        let peer = Peer::with_timeout(None, 10).await;
+        peer.limits.lock().unwrap()["write"]["bucket_capacity"] = 33.into();
+        let cost =
+            serde_json::from_str::<Value>(include_str!("../../test_data/rest_responses.json"))
+                .unwrap()["batch_cancel_cost"]
+                .clone();
+        peer.costs.lock().unwrap()["endpoint_costs"]
+            .as_array_mut()
+            .unwrap()
+            .push(cost);
+        peer.batches.ack_gate.add_permits(1);
+        let (harness, mut output, _data) = native_consumer(&peer).await;
+        let orders = native_batch_orders(&harness, &mut output, None).await;
+        *peer.batches.mode.lock().unwrap() = "unknown".into();
+
+        let cmd = native_cancel_all(&harness, orders[0].strategy_id(), None);
+
+        while batch_canceled_ids(&peer).is_empty() {
+            peer.batches.written.notified().await;
+        }
+
+        native_send_cancel_all(&harness, cmd.clone()).unwrap();
+        peer.batches.ack_gate.add_permits(1);
+
+        let denied = loop {
+            let event = output.recv().await.unwrap();
+            if let ExecutionEvent::Order(event @ OrderEventAny::CancelDenied(_)) = event {
+                break event;
+            }
+
+            AsyncRunner::handle_exec_event(event);
+        };
+
+        let repeated = native_send_cancel_all(&harness, cmd.clone());
+
+        assert_eq!(repeated.unwrap_err().to_string(), CANCEL_ALL_REPEAT_ERROR);
+        assert_cancel_denied(
+            &[denied],
+            orders[2].client_order_id(),
+            "VALIDATION_FAILED: Order was not sent",
+            cmd.command_id,
+        );
+        native_disconnect(&harness).await;
+        let sent = venue_ids(&harness, &orders, 2);
+        assert_eq!(batch_canceled_ids(&peer), vec![sent]);
+    })
+    .await
+    .unwrap();
+}
+
+#[rstest]
+#[case::validation("validation", "Kalshi order list already failed")]
+#[case::identity("identity", "Kalshi submission command or cached identity mismatch")]
+#[tokio::test]
+async fn native_failed_order_list_repeat_is_an_error(#[case] failure: &str, #[case] reason: &str) {
+    tokio::time::timeout(Duration::from_secs(18), async {
+        let peer = Peer::with_timeout(None, 10).await;
+        let (harness, mut output, _data) = native_consumer(&peer).await;
+
+        let orders: Vec<_> = (0..2)
+            .map(|i| {
+                let mut builder =
+                    native_order_builder(&harness, &format!("repeat-{i}"), OrderSide::Buy);
+                builder.quantity(Quantity::from("0.10"));
+
+                if failure == "validation" && i == 1 {
+                    builder.kind(OrderType::Market);
+                }
+
+                builder.build()
+            })
+            .collect();
+
+        let mut cmd = native_list_command(&harness, &orders);
+        if failure == "identity" {
+            cmd.order_inits[1].quantity = Quantity::from("0.20");
+        }
+
+        let result = native_send_list(&harness, cmd.clone());
+        assert_eq!(result.is_err(), failure == "identity");
+        let events = native_drain(&mut output);
+
+        let denied = if failure == "identity" { 0 } else { 2 };
+        assert_eq!(events.len(), denied, "{events:?}");
+
+        let repeated = native_send_list(&harness, cmd);
+        assert_eq!(repeated.unwrap_err().to_string(), reason);
+        native_disconnect(&harness).await;
+        assert!(native_drain(&mut output).is_empty());
+        assert!(peer.batches.writes.lock().unwrap().is_empty());
     })
     .await
     .unwrap();
@@ -13726,6 +14500,18 @@ fn native_cancel_all(
         .borrow()
         .execute(TradingCommand::CancelAllOrders(cmd.clone()));
     cmd
+}
+
+const CANCEL_ALL_REPEAT_ERROR: &str =
+    "Kalshi cancel-all was denied for an open order; send a new command";
+
+fn native_send_cancel_all(harness: &ExecutionHarness, cmd: CancelAllOrders) -> anyhow::Result<()> {
+    harness
+        .exec_engine()
+        .borrow()
+        .get_client(&harness.client_id())
+        .unwrap()
+        .cancel_all_orders(cmd)
 }
 
 #[tokio::test]

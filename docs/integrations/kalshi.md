@@ -634,7 +634,8 @@ archive fallback after a live-definition 404.
   applies only to trades.
 - **Shard filtering**: Historical orders, fills, positions, and live settlements have no shard-query
   filter. Low-level callers must filter returned records by `exchange_index` before reconciliation.
-  A single-order response must also match the client's account and shard.
+  A single-order response must also match the client's account and shard. Recovery also requires
+  the requested venue order ID.
 - **Atomicity**: Cursor pages and separate source reads do not form an atomic snapshot. Repeat a
   request at the handoff when point-in-time completeness is required.
 - **Position handoff**: For complete position history, page through live positions with
@@ -642,6 +643,8 @@ archive fallback after a live-definition 404.
   and ticker. A settled position can remain live after its last update predates the cutoff.
 - **Settlement records**: `/portfolio/settlements` contains only settled positions still in the live
   data set. Archived positions do not expose the same settlement-record fields.
+- **Conflicting settlement records**: `get_all_settlements` keeps one copy of equal records for a
+  shard and ticker. Records that differ fail the request and any recovery that needs it.
 
 ### Bars
 
@@ -839,7 +842,23 @@ the account net but cannot reserve a strategy position against an external fill.
   until it resolves, the client stops, or the client explicitly reconnects. Stop and explicit
   reconnect fence queued work from the old transport generation; do not assume that cancellation
   survives reconnection.
-- **Command params**: Batch cancel and cancel-all reject nonempty command parameters.
+- **Per-order denial**: In batch cancel and cancel-all, an owned order whose cancellation fails
+  initial validation or preparation receives `OrderCancelDenied`. The other cancellations continue
+  to dispatch. Without an active connection, every owned order is denied and no request is sent.
+- **Closed and duplicate orders**: Batch cancel denies an order that is already closed. It resolves
+  each entry separately, so a second entry for an order whose cancellation is in flight is denied.
+- **Command params**: Batch cancel and cancel-all deny every owned order when the command has
+  nonempty parameters.
+
+Repeating a command never sends the same order or cancellation twice:
+
+- **Repeated batch cancel**: Each child command ID identifies one cancellation. A repeat skips
+  pending and dispatched cancellations, and processes the others again.
+- **Repeated cancel-all**: The `causation_id`, or the command ID when it is unset, identifies the
+  command. A repeat sends nothing, and returns an error while an order that it denied is still open.
+  To cancel that order, send a new command, which takes a new snapshot.
+- **Repeated order list**: A repeat of the command ID sends nothing, and returns an error if every
+  child was denied or rejected.
 
 #### Modification and cancellation
 
@@ -854,7 +873,7 @@ the account net but cannot reserve a strategy position against an external fill.
 - **Price changes and quantity increases**: Use `amend` with the requested total, including fills.
   Expiry and client identity are preserved.
 - **Unsupported changes**: Trigger-price and expiration-only changes are unsupported. Modification
-  and cancellation reject nonempty command parameters.
+  and cancellation deny nonempty command parameters.
 - **Market close**: After `close_time`, Kalshi rejects all order operations, including cancellation,
   with HTTP 409 `market_inactive` and cancels resting orders shortly after close. The adapter
   reports the rejection as `OrderRejected`, `OrderModifyRejected`, or `OrderCancelRejected`.
@@ -896,13 +915,15 @@ managing an uncertain modification or cancellation again.
   or `OrderCancelDenied` with reason `VALIDATION_FAILED: <detail>` and the command ID in
   `causation_id`.
 - **Ownership failures**: Commands whose ownership cannot be established fail without an order
-  event.
+  event. When only some orders in a batch cancel are not owned, the client processes the owned
+  orders and returns an error that lists the others.
 - **Shutdown**: Shutdown denies orders still in admission.
 - **Connection changes**: A connection change before transmission stops the queued write. A
   session change also stops a single reduce-only submission; a reduce-only list child is checked
   only at admission. Submissions receive `OrderRejected`, and modifications or cancellations
   receive matching denials. Retry proven-unsent commands after the client
-  reconnects, or after readiness returns for a reduce-only session change.
+  reconnects, or after readiness returns for a reduce-only session change. To retry cancel-all, send
+  a new command.
 - **Uncertain outcomes**: Timeouts, cancellation after transmission, malformed success responses,
   and other uncertain outcomes retain order identity, command context, and funds for recovery. They
   do not create a rejection. A missing REST order or a `404` response alone never establishes

@@ -1042,11 +1042,11 @@ impl PrivateStream {
 
                 let order = http.get_order(id.as_str()).await?.order;
                 super::validate_order_scope(&order, query, false)?;
-                observe(RecoverySource::Order(&order));
                 anyhow::ensure!(
                     order.order_id == id.as_str(),
                     "external order lookup identity mismatch"
                 );
+                observe(RecoverySource::Order(&order));
                 snapshot.orders.push(order);
             }
 
@@ -5553,13 +5553,20 @@ mod tests {
 
     #[cfg(not(all(feature = "simulation", madsim)))]
     #[rstest]
-    #[case::counted(2, 0, "")]
-    #[case::foreign_shard(3, 0, "settlement lacks unique contract-count authority")]
-    #[case::later_settlement(2, 1, "settlement counts or timestamp disagree")]
+    #[case::counted(2, 0, None, false, "")]
+    #[case::foreign_shard(3, 0, None, false, "settlement lacks unique contract-count authority")]
+    #[case::later_settlement(2, 1, None, false, "settlement counts or timestamp disagree")]
+    #[case::repeat_in_page(2, 0, Some("3.25"), false, "")]
+    #[case::repeat_across_pages(2, 0, Some("3.25"), true, "")]
+    #[case::equal_at_another_scale(2, 0, Some("3.250"), false, "")]
+    #[case::conflict_in_page(2, 0, Some("4.00"), false, "conflicting settlement record")]
+    #[case::conflict_across_pages(2, 0, Some("4.00"), true, "conflicting settlement record")]
     #[tokio::test]
     async fn unknown_settled_position_takes_exposure_from_settlement_counts(
         #[case] shard: i32,
         #[case] delay_secs: i64,
+        #[case] repeat_yes_count: Option<&str>,
+        #[case] paged: bool,
         #[case] error: &str,
     ) {
         let definitions: serde_json::Value =
@@ -5596,6 +5603,12 @@ mod tests {
             .to_string()
             .into();
 
+        let repeat = repeat_yes_count.map(|count| {
+            let mut repeat = settlement.clone();
+            repeat["yes_count_fp"] = count.into();
+            repeat
+        });
+
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 
         let transport = KalshiDataClientConfig {
@@ -5609,9 +5622,18 @@ mod tests {
             let body = match target.split('?').next().unwrap() {
                 "/account/limits" => fixtures["limits"].clone(),
                 "/account/endpoint_costs" => fixtures["costs"].clone(),
-                "/portfolio/settlements" => {
-                    serde_json::json!({"settlements": [settlement], "cursor": ""})
-                }
+                "/portfolio/settlements" => match &repeat {
+                    Some(repeat) if target.contains("cursor=next") => {
+                        serde_json::json!({"settlements": [repeat], "cursor": ""})
+                    }
+                    Some(_) if paged => {
+                        serde_json::json!({"settlements": [settlement], "cursor": "next"})
+                    }
+                    Some(repeat) => {
+                        serde_json::json!({"settlements": [settlement, repeat], "cursor": ""})
+                    }
+                    None => serde_json::json!({"settlements": [settlement], "cursor": ""}),
+                },
                 path if path.starts_with("/markets/") => serde_json::json!({"market": market}),
                 _ => panic!("unexpected target {target}"),
             };
@@ -5632,7 +5654,8 @@ mod tests {
             assert_eq!(settlements.len(), 1);
             assert_eq!(settlements[0].net, Some(Decimal::new(-125, 2)));
         } else {
-            assert_eq!(result.err().unwrap().to_string(), error);
+            let actual = result.err().unwrap().to_string();
+            assert!(actual.ends_with(error), "{actual}");
         }
     }
 
@@ -5640,17 +5663,25 @@ mod tests {
     #[rstest]
     #[case::found("order_id", "old-external".into(), "")]
     #[case::foreign_shard("exchange_index", 4.into(), "order shard mismatch")]
-    #[case::foreign_order(
-        "order_id",
-        "other-order".into(),
-        "external order lookup identity mismatch"
-    )]
+    #[case::foreign_order("order_id", "other-order".into(), "order lookup identity mismatch")]
     #[tokio::test]
-    async fn notified_external_order_absent_from_the_snapshot_is_looked_up(
+    async fn order_absent_from_the_snapshot_is_looked_up(
         #[case] field: &str,
         #[case] value: serde_json::Value,
         #[case] error: &str,
+        #[values(false, true)] owned: bool,
     ) {
+        use nautilus_model::{
+            enums::{OrderType, TimeInForce},
+            events::{OrderAccepted, OrderEventAny},
+            orders::builder::OrderTestBuilder,
+            types::Price,
+        };
+
+        use crate::execution::submit::tests::pending_with_id;
+
+        let (pending, _pending_output, _) = pending_with_id("looked-up-client");
+
         let fixtures: serde_json::Value =
             serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
         let id = VenueOrderId::from("old-external");
@@ -5659,6 +5690,7 @@ mod tests {
         order["status"] = "canceled".into();
         order["fill_count_fp"] = "0.00".into();
         order["remaining_count_fp"] = "0.00".into();
+        order["client_order_id"] = pending.order.client_order_id().as_str().into();
         order[field] = value;
         let expected: crate::http::models::Order = serde_json::from_value(order.clone()).unwrap();
 
@@ -5711,7 +5743,6 @@ mod tests {
 
         {
             let mut state = private.state.lock().unwrap();
-            state.start = UnixNanos::from(20_000_000_000);
             state
                 .ledger
                 .refresh(
@@ -5719,7 +5750,42 @@ mod tests {
                     HashMap::from([(ReservationId::Venue(id), Decimal::new(1, 1))]),
                 )
                 .unwrap();
-            state.notice(&notice, false, None).unwrap();
+
+            if owned {
+                let (accepted, _accepted_output, _) = pending_with_id("accepted-client");
+                let mut order = accepted.order.clone();
+                order
+                    .apply(OrderEventAny::Accepted(OrderAccepted::new(
+                        order.trader_id(),
+                        order.strategy_id(),
+                        order.instrument_id(),
+                        order.client_order_id(),
+                        id,
+                        "KALSHI-007".into(),
+                        UUID4::new(),
+                        UnixNanos::from(1),
+                        UnixNanos::from(1),
+                        false,
+                        None,
+                    )))
+                    .unwrap();
+                state.restore(order);
+            } else {
+                state.notice(&notice, false, None).unwrap();
+            }
+
+            let single = OrderTestBuilder::new(OrderType::Limit)
+                .instrument_id(pending.order.instrument_id())
+                .client_order_id(pending.order.client_order_id())
+                .quantity(pending.order.quantity())
+                .price(Price::from("0.600000"))
+                .time_in_force(TimeInForce::Gtc)
+                .post_only(true)
+                .build();
+            state.restore(single.clone());
+            state.record_single_create(&single, &pending.request);
+            assert!(state.has_single_creates());
+            state.start = UnixNanos::from(20_000_000_000);
         }
 
         let (_sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
@@ -5740,6 +5806,11 @@ mod tests {
             let actual = result.err().unwrap().to_string();
             assert!(actual.contains(error), "{actual}");
         }
+
+        assert_eq!(
+            private.state.lock().unwrap().has_single_creates(),
+            !error.is_empty()
+        );
     }
 
     #[allow(
@@ -7630,7 +7701,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(
             error.to_string(),
-            "private order fill coverage is incomplete"
+            "private order fills exceed the venue filled quantity"
         );
         assert!(!error.is::<IncompleteFillCoverage>());
 

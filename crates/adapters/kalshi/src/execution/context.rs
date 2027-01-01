@@ -82,7 +82,7 @@ pub struct PrivateState {
     pub(super) start: UnixNanos,
     pub(super) startup_cash: Option<StartupCash>,
     pub(super) submissions: HashSet<ClientOrderId>,
-    pub(super) batches: HashSet<UUID4>,
+    pub(super) batches: HashMap<UUID4, Vec<ClientOrderId>>,
     pub(super) batches_blocking_admission: HashSet<ClientOrderId>,
     pub(super) mutations: HashMap<ClientOrderId, PendingMutation>,
     pub(super) mutations_dispatched: HashSet<UUID4>,
@@ -363,7 +363,7 @@ impl PrivateState {
             start: get_atomic_clock_realtime().get_time_ns(),
             startup_cash: None,
             submissions: HashSet::new(),
-            batches: HashSet::new(),
+            batches: HashMap::new(),
             batches_blocking_admission: HashSet::new(),
             mutations: HashMap::new(),
             mutations_dispatched: HashSet::new(),
@@ -802,9 +802,16 @@ impl PrivateState {
             return Ok(());
         }
 
+        if denied {
+            self.mutations_dispatched.remove(&command.id());
+            self.record_denial(command);
+        }
+
+        // A submission that is not admitted yet has no private order
         let Some(context) = self.orders.get_mut(&id) else {
             self.mutations.remove(&id);
-            return Ok(());
+            let event = command.outcome(order, reason, denied, emitter);
+            return emitter.try_send_order_event(event);
         };
 
         if !context.order.is_closed() {
@@ -827,6 +834,12 @@ impl PrivateState {
 
         self.mutations.remove(&id);
         Ok(())
+    }
+
+    pub(super) fn record_denial(&mut self, command: &Command) {
+        if let Some(denied) = self.batches.get_mut(&command.causation_id()) {
+            denied.push(command.client_order_id());
+        }
     }
 
     pub(super) fn reject_submission(
@@ -2171,13 +2184,14 @@ impl PrivateState {
             "invalid executed order counts"
         );
 
+        self.check_settled_order(source, fills.reports, &order, instrument.id)?;
+
         if self.order_is_stale(source, fills.reports, &order, ts_last) {
             return Ok(None);
         }
 
         let held = source.status == VenueStatus::Canceled
             && self.order_awaits_fills(venue_id, source, fills.reports);
-        self.check_settled_order(source, fills.reports, &order, instrument.id)?;
         let mut fresh_fills = Vec::new();
         let mut effective_trades = None;
         let mut filled = order.filled_qty().as_decimal();
@@ -2332,7 +2346,7 @@ impl PrivateState {
         );
         anyhow::ensure!(
             filled <= source.fill_count_fp.0,
-            "private order fill coverage is incomplete"
+            "private order fills exceed the venue filled quantity"
         );
 
         if mapped
@@ -2542,22 +2556,18 @@ impl PrivateState {
     ) -> anyhow::Result<()> {
         let id = order.client_order_id();
 
-        if self
+        let blocked = self
             .barrier
             .lock()
             .expect("settlement barrier lock")
-            .sealed(instrument_id)
-            && (source.fill_count_fp.0 > order.filled_qty().as_decimal()
-                || fills
-                    .iter()
-                    .any(|fill| !self.fill_accounted(id, fill.trade_id)))
-        {
-            self.barrier
-                .lock()
-                .expect("settlement barrier lock")
-                .block();
-            anyhow::bail!("unapplied execution evidence after settlement");
-        }
+            .block_if_sealed(instrument_id, || {
+                source.fill_count_fp.0 > order.filled_qty().as_decimal()
+                    || fills
+                        .iter()
+                        .any(|fill| !self.fill_accounted(id, fill.trade_id))
+            });
+
+        anyhow::ensure!(!blocked, "unapplied execution evidence after settlement");
 
         Ok(())
     }

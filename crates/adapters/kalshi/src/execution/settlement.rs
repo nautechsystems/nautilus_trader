@@ -188,6 +188,20 @@ impl SettlementBarrier {
         self.observed = false;
     }
 
+    // The caller's lock covers both steps, so no close can publish between them
+    pub(super) fn block_if_sealed(
+        &mut self,
+        id: InstrumentId,
+        unapplied: impl FnOnce() -> bool,
+    ) -> bool {
+        let blocked = self.sealed(id) && unapplied();
+        if blocked {
+            self.block();
+        }
+
+        blocked
+    }
+
     pub(super) fn is_blocked(&self) -> bool {
         self.blocked
     }
@@ -484,6 +498,48 @@ mod tests {
         );
         drop(first_registration);
         assert!(output.try_recv().is_err());
+    }
+
+    #[rstest]
+    #[case::unapplied(true)]
+    #[case::applied(false)]
+    fn a_close_waits_for_the_evidence_check_on_a_sealed_instrument(#[case] unapplied: bool) {
+        use std::{sync::TryLockError, thread};
+
+        let (sender, mut output) = tokio::sync::mpsc::unbounded_channel();
+        let sender: EventSender<_> = sender.into();
+        let barrier = Arc::new(Mutex::new(SettlementBarrier::default()));
+        let _registration = Registration::new(sender.clone(), &barrier);
+        let close = close();
+
+        {
+            let mut barrier = barrier.lock().unwrap();
+            barrier
+                .prepare(
+                    close.instrument_id,
+                    close.close_price.as_decimal(),
+                    close.ts_event,
+                    Decimal::ZERO,
+                )
+                .unwrap();
+            barrier.observed = true;
+        }
+
+        let mut publisher = None;
+        let blocked = barrier
+            .lock()
+            .unwrap()
+            .block_if_sealed(close.instrument_id, || {
+                publisher = Some(thread::spawn(move || publish_close(&sender, close)));
+                assert!(matches!(barrier.try_lock(), Err(TryLockError::WouldBlock)));
+                unapplied
+            });
+
+        assert_eq!(blocked, unapplied);
+        let published = publisher.unwrap().join().unwrap().unwrap();
+        assert_eq!(published, !unapplied);
+        assert_eq!(output.try_recv().is_ok(), !unapplied);
+        assert_eq!(barrier.lock().unwrap().is_blocked(), unapplied);
     }
 
     #[rstest]

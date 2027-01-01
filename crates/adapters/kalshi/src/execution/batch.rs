@@ -683,7 +683,10 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
-    use crate::execution::submit::tests::{pending, pending_with_id};
+    use crate::execution::{
+        mutation::tests::pending_change,
+        submit::tests::{pending, pending_with_id},
+    };
 
     #[rstest]
     #[case::whole_request("whole")]
@@ -819,5 +822,39 @@ mod tests {
             assert_eq!(rejected[0].reason.as_str(), "rate limited (HTTP 429)");
             assert!(!rejected[0].due_post_only);
         }
+    }
+
+    #[rstest]
+    #[case::not_sent(KalshiHttpError::Canceled { dispatched: false }, true)]
+    #[case::after_send(
+        KalshiHttpError::AfterSend(Box::new(KalshiHttpError::Canceled { dispatched: false })),
+        false
+    )]
+    #[case::unknown(KalshiHttpError::Status(503), false)]
+    fn failed_batch_cancel_can_repeat_only_when_proven_unsent(
+        #[case] e: KalshiHttpError,
+        #[case] unsent: bool,
+    ) {
+        let (mutation, mut output) = pending_change();
+        let id = mutation.command.id();
+        mutation
+            .mark_dispatched(&mut mutation.state.lock().unwrap(), None)
+            .unwrap();
+
+        assert!(!resolve_cancellations(&[&mutation], Err(e)));
+
+        assert_eq!(output.try_recv().is_ok(), unsent);
+
+        let (dispatched, pending) = {
+            let state = mutation.state.lock().unwrap();
+
+            (
+                state.mutations_dispatched.contains(&id),
+                state.mutations.len(),
+            )
+        };
+
+        assert_eq!(dispatched, !unsent);
+        assert_eq!(pending, usize::from(!unsent));
     }
 }
