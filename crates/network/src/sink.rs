@@ -82,6 +82,27 @@ impl SocketStateSink {
         }
     }
 
+    /// Returns a sink that forwards each state to this sink only when `predicate` returns `true`.
+    #[must_use]
+    pub fn with_filter<F>(self, predicate: F) -> Self
+    where
+        F: Fn(SocketState) -> bool + Send + Sync + 'static,
+    {
+        let Self {
+            callback: forwarded,
+            transition_lock,
+        } = self;
+
+        Self {
+            callback: Arc::new(move |state| {
+                if predicate(state) {
+                    forwarded(state);
+                }
+            }),
+            transition_lock,
+        }
+    }
+
     pub(crate) fn transition(
         &self,
         value: &AtomicU8,
@@ -173,7 +194,7 @@ pub enum SocketState {
 mod tests {
     use std::sync::{
         Barrier,
-        atomic::{AtomicU8, AtomicUsize, Ordering as AtomicOrdering},
+        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering as AtomicOrdering},
     };
 
     use parking_lot::Mutex;
@@ -241,6 +262,48 @@ mod tests {
         );
         assert!(Arc::ptr_eq(&sink.transition_lock, &transition_lock));
         assert_eq!(*calls.lock(), vec!["callback", "forwarded"]);
+    }
+
+    #[rstest]
+    fn state_sink_with_filter_gates_forwarded_states() {
+        let states = Arc::new(Mutex::new(Vec::new()));
+        let states_callback = Arc::clone(&states);
+        let sink = SocketStateSink::new(move |state| {
+            states_callback.lock().push(state);
+        });
+
+        let transition_lock = Arc::clone(&sink.transition_lock);
+        let allow = Arc::new(AtomicBool::new(true));
+        let allow_filter = Arc::clone(&allow);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_filter = Arc::clone(&seen);
+        let sink = sink.with_filter(move |state| {
+            seen_filter.lock().push(state);
+            allow_filter.load(AtomicOrdering::Acquire)
+        });
+
+        let mode = AtomicU8::new(ConnectionMode::Reconnect.as_u8());
+
+        assert_eq!(
+            ConnectionMode::complete_reconnect_with_sink(&mode, Some(&sink)),
+            ReconnectOutcome::Reconnected
+        );
+        allow.store(false, AtomicOrdering::Release);
+        assert!(ConnectionMode::request_reconnect_with_sink(
+            &mode,
+            Some(&sink)
+        ));
+
+        assert!(Arc::ptr_eq(&sink.transition_lock, &transition_lock));
+        assert_eq!(
+            ConnectionMode::from_atomic(&mode),
+            ConnectionMode::Reconnect
+        );
+        assert_eq!(
+            *seen.lock(),
+            vec![SocketState::Connected, SocketState::Disconnected]
+        );
+        assert_eq!(*states.lock(), vec![SocketState::Connected]);
     }
 
     #[rstest]
