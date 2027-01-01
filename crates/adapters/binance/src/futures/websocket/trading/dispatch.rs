@@ -300,6 +300,7 @@ mod tests {
                 client_order_id: ClientOrderId::from("TEST"),
                 venue_order_id: Some(VenueOrderId::from("12345")),
                 operation: PendingOperation::Cancel,
+                cancel_identity: None,
             },
         );
 
@@ -359,6 +360,7 @@ mod tests {
                 client_order_id,
                 venue_order_id: None,
                 operation: PendingOperation::Place,
+                cancel_identity: None,
             },
         );
 
@@ -425,6 +427,7 @@ mod tests {
                 client_order_id,
                 venue_order_id: None,
                 operation: PendingOperation::Place,
+                cancel_identity: None,
             },
         );
 

@@ -2191,12 +2191,13 @@ async fn send_ws_setup_error(
     code: i64,
     msg: &str,
 ) -> Result<(), axum::Error> {
+    let mut response = json!({"id": request_id, "error": {"code": code, "msg": msg}});
+    if code == -2011 {
+        response["status"] = json!(400);
+    }
+
     socket
-        .send(Message::Text(
-            json!({"id": request_id, "error": {"code": code, "msg": msg}})
-                .to_string()
-                .into(),
-        ))
+        .send(Message::Text(response.to_string().into()))
         .await
 }
 
@@ -2296,6 +2297,44 @@ async fn start_exec_command_server(state: CommandResponseState) -> SocketAddr {
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     addr
+}
+
+async fn start_tagged_cancel_lookup_server(cid: ClientOrderId, venue_order_id: i64) -> SocketAddr {
+    let order = build_single_order_response_with_execution(
+        venue_order_id,
+        "BTCUSDT",
+        cid.as_str(),
+        100_000_000_000,
+        10_000_000,
+        0,
+        SbeOrderStatus::Canceled,
+    );
+
+    let router = create_exec_test_router(None).layer(axum::middleware::from_fn(
+        move |request: axum::extract::Request, next: axum::middleware::Next| {
+            let order = order.clone();
+
+            async move {
+                if request.method() == axum::http::Method::GET
+                    && request.uri().path() == "/api/v3/order"
+                    && let Ok(Query(query)) =
+                        Query::<HashMap<String, String>>::try_from_uri(request.uri())
+                    && query.get("origClientOrderId").map(String::as_str) == Some(cid.as_str())
+                {
+                    return sbe_response(order).into_response();
+                }
+
+                next.run(request).await
+            }
+        },
+    ));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_addr = listener.local_addr().unwrap();
+
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    http_addr
 }
 
 async fn start_cancel_reject_servers() -> (SocketAddr, SocketAddr, WsSetupState, CapturedQueries) {
@@ -8879,6 +8918,174 @@ async fn test_explicit_venue_cancel_rejection_emits_cancel_rejected() {
         }
         other => panic!("Expected CancelRejected event, was {other:?}"),
     }
+}
+
+#[rstest]
+#[case::already_canceled(false, "O-SPOT-CANCEL", "12345678")]
+#[case::canceled_while_pending(true, "O-SPOT-CANCEL", "12345678")]
+#[case::stale_venue_id(true, "O-20260922-160119-V2-000-8", "12345")]
+#[tokio::test]
+async fn test_ws_cancel_rejection_after_terminal_cleanup(
+    #[case] cancel_first: bool,
+    #[case] client_order_id: &str,
+    #[case] command_venue_id: &str,
+) {
+    let cid = ClientOrderId::from(client_order_id);
+    let wire_id = encode_broker_id(&cid, BINANCE_NAUTILUS_SPOT_BROKER_ID);
+    let venue_order_id = VenueOrderId::from("12345678");
+    let stale_venue_id = command_venue_id != venue_order_id.as_str();
+    let release = Arc::new(tokio::sync::Notify::new());
+    let requests = CapturedQueries::default();
+    let mut state = WsSetupState::new(WsSetupBehavior::CompleteSetup);
+    let mut report: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../test_data/spot/user_data_json/execution_report_canceled.json"
+    ))
+    .unwrap();
+    report["s"] = json!("BTCUSDT");
+    report["C"] = json!(wire_id);
+    state.execution_reports.push(report);
+    state.execution_reports_release = Some(release.clone());
+    state.cancel_rejections = Some(requests.clone());
+
+    let http_addr = if stale_venue_id {
+        start_tagged_cancel_lookup_server(cid, 12_345_678).await
+    } else {
+        start_exec_test_server().await
+    };
+
+    let ws_addr = start_ws_setup_server(state).await;
+    let (mut client, mut rx, cache) = create_test_execution_client_with_ws_trading(
+        format!("http://{http_addr}"),
+        format!("ws://{ws_addr}/ws-api/v3"),
+    );
+    let account_id = client.account_id();
+    add_test_account_to_cache(&cache, account_id);
+    let order = OrderTestBuilder::new(OrderType::Limit)
+        .trader_id(test_trader_id())
+        .strategy_id(test_strategy_id())
+        .instrument_id(test_instrument_id())
+        .client_order_id(cid)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("1.00000000"))
+        .price(Price::from("2500.00"))
+        .build();
+    let accepted = TestOrderEventStubs::accepted(&order, account_id, venue_order_id);
+    cache
+        .borrow_mut()
+        .add_order(order, None, Some(*BINANCE_CLIENT_ID), false)
+        .unwrap();
+    cache.borrow_mut().update_order(&accepted).unwrap();
+
+    client.start().unwrap();
+    client.connect().await.unwrap();
+    let mut command = cancel_order_command(cid);
+    command.venue_order_id = Some(VenueOrderId::from(command_venue_id));
+    command.strategy_id = StrategyId::from("CANCELER-002");
+
+    if cancel_first {
+        client.cancel_order(command.clone()).unwrap();
+    }
+
+    release.notify_one();
+
+    let event = recv_until(&mut rx, |e| !matches!(e, ExecutionEvent::Account(_))).await;
+
+    let ExecutionEvent::Order(OrderEventAny::Canceled(canceled)) = event else {
+        panic!("Expected OrderCanceled, received {event:?}");
+    };
+
+    assert_eq!(canceled.client_order_id, cid);
+    assert_eq!(canceled.venue_order_id, Some(venue_order_id));
+    assert_eq!(canceled.strategy_id, test_strategy_id());
+
+    if !cancel_first {
+        client.cancel_order(command.clone()).unwrap();
+    }
+
+    let event = recv_until(&mut rx, |e| !matches!(e, ExecutionEvent::Account(_))).await;
+
+    let ExecutionEvent::Order(OrderEventAny::CancelRejected(rejected)) = event else {
+        panic!("Expected OrderCancelRejected, received {event:?}");
+    };
+
+    client.disconnect().await.unwrap();
+
+    let expected = if cancel_first {
+        test_strategy_id()
+    } else {
+        command.strategy_id
+    };
+
+    assert_eq!(rejected.trader_id, command.trader_id);
+    assert_eq!(rejected.strategy_id, expected);
+    assert_eq!(rejected.instrument_id, command.instrument_id);
+    assert_eq!(rejected.client_order_id, cid);
+    assert_eq!(rejected.venue_order_id, Some(venue_order_id));
+    assert_eq!(rejected.account_id, Some(account_id));
+    assert_eq!(rejected.causation_id, Some(command.command_id));
+    assert_eq!(rejected.reason.as_str(), "code=-2011: Unknown order sent");
+    assert!(!rejected.reconciliation);
+
+    while let Ok(event) = rx.try_recv() {
+        assert!(matches!(event, ExecutionEvent::Account(_)));
+    }
+
+    let requests = requests.lock();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].path, "order.cancel");
+    let params = &requests[0].query;
+    assert_eq!(params["symbol"], "BTCUSDT");
+
+    if cancel_first && !stale_venue_id {
+        assert_eq!(params["origClientOrderId"], wire_id);
+        assert!(!params.contains_key("orderId"));
+    } else {
+        assert_eq!(params["orderId"], venue_order_id.as_str());
+        assert!(!params.contains_key("origClientOrderId"));
+    }
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_ws_cancel_rejection_preserves_order_id_from_tagged_lookup() {
+    let cid = ClientOrderId::new("O-20260922-160119-V2-000-8");
+    let http_addr = start_tagged_cancel_lookup_server(cid, 67890).await;
+    let requests = CapturedQueries::default();
+    let mut state = WsSetupState::new(WsSetupBehavior::CompleteSetup);
+    state.cancel_rejections = Some(requests.clone());
+    let ws_addr = start_ws_setup_server(state).await;
+    let (mut client, mut rx, cache) = create_test_execution_client_with_ws_trading(
+        format!("http://{http_addr}"),
+        format!("ws://{ws_addr}/ws-api/v3"),
+    );
+    add_test_account_to_cache(&cache, client.account_id());
+    client.start().unwrap();
+    client.connect().await.unwrap();
+    let mut cmd = cancel_order_command(cid);
+    cmd.venue_order_id = None;
+    client.cancel_order(cmd.clone()).unwrap();
+
+    let event = recv_until(&mut rx, |e| !matches!(e, ExecutionEvent::Account(_))).await;
+
+    let ExecutionEvent::Order(OrderEventAny::CancelRejected(rejected)) = event else {
+        panic!("Expected OrderCancelRejected, received {event:?}");
+    };
+
+    client.disconnect().await.unwrap();
+
+    assert_eq!(rejected.client_order_id, cid);
+    assert_eq!(rejected.venue_order_id, Some(VenueOrderId::from("67890")));
+    assert_eq!(rejected.trader_id, cmd.trader_id);
+    assert_eq!(rejected.strategy_id, cmd.strategy_id);
+    assert_eq!(rejected.instrument_id, cmd.instrument_id);
+    assert_eq!(rejected.account_id, Some(client.account_id()));
+    assert_eq!(rejected.causation_id, Some(cmd.command_id));
+    assert_eq!(rejected.reason.as_str(), "code=-2011: Unknown order sent");
+    assert!(!rejected.reconciliation);
+    let requests = requests.lock();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].query["orderId"], "67890");
+    assert!(!requests[0].query.contains_key("origClientOrderId"));
 }
 
 #[rstest]

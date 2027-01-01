@@ -57,15 +57,18 @@ pub enum PendingOperation {
 
 /// A pending WS API request awaiting a response.
 ///
-/// Stored in [`WsDispatchState::pending_requests`] after the WS client
-/// returns a request ID. When the venue responds (accepted or rejected),
-/// the pending request is removed and used to emit the correct order event.
+/// The client registers the request in [`WsDispatchState::pending_requests`] before
+/// sending it. Spot cancels retain the strategy, instrument, and optional target
+/// venue order ID in [`Self::cancel_identity`]. The client uses this fallback
+/// for definitive rejections only when [`WsDispatchState::order_identities`]
+/// has no entry for the order at reply time.
 #[derive(Clone, Debug)]
 pub struct PendingRequest {
     pub command_id: Option<UUID4>,
     pub client_order_id: ClientOrderId,
     pub venue_order_id: Option<VenueOrderId>,
     pub operation: PendingOperation,
+    pub cancel_identity: Option<(StrategyId, InstrumentId, Option<VenueOrderId>)>,
 }
 
 /// Outcome of a cancel-replace request, tracked by its `cancelNewClientOrderId`.

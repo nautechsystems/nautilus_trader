@@ -712,6 +712,7 @@ impl BinanceFuturesExecutionClient {
                     client_order_id,
                     venue_order_id: None,
                     operation: PendingOperation::Place,
+                    cancel_identity: None,
                 },
             );
 
@@ -919,6 +920,7 @@ impl BinanceFuturesExecutionClient {
                     client_order_id,
                     venue_order_id,
                     operation: PendingOperation::Cancel,
+                    cancel_identity: None,
                 },
             );
 
