@@ -907,6 +907,7 @@ impl FanoutDispatchContext {
             plan.price_precision,
             plan.base_amount,
             plan.reduced_amount,
+            plan.reduce_only,
         )?;
         let new_price = decimal_from_ticks(plan.price, plan.price_precision);
         let current_price = plan.current_price.unwrap_or(new_price);
@@ -1090,6 +1091,7 @@ impl FanoutDispatchContext {
                 plan.order.quantity(),
                 plan.price,
                 plan.price_precision,
+                plan.order.is_reduce_only(),
             )?;
 
             let price = decimal_from_ticks(plan.price, plan.price_precision);
@@ -2066,6 +2068,7 @@ pub(super) struct ModifyOrderPlan {
     pub(super) instrument_id: InstrumentId,
     pub(super) venue_order_id: Option<VenueOrderId>,
     pub(super) order_side: OrderSide,
+    pub(super) reduce_only: bool,
     pub(super) market_index: i64,
     pub(super) venue_index: i64,
     pub(super) base_amount: i64,

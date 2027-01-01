@@ -235,7 +235,13 @@ impl LighterExecutionClient {
             0
         };
 
-        validate_order_amount(&instrument, order.quantity(), price_ticks, price_precision)?;
+        validate_order_amount(
+            &instrument,
+            order.quantity(),
+            price_ticks,
+            price_precision,
+            order.is_reduce_only(),
+        )?;
 
         Ok(CreateOrderPlan {
             command_id: None,
@@ -861,6 +867,7 @@ impl LighterExecutionClient {
             price_precision,
             base_amount,
             reduced_amount,
+            order.is_reduce_only(),
         )?;
         let own_delay_ms = binary_option_market
             .as_ref()
@@ -893,6 +900,7 @@ impl LighterExecutionClient {
         let current_leaves_qty = order.leaves_qty().as_decimal();
         let current_price = order.price().map(|p| p.as_decimal());
         let order_side = order.order_side();
+        let reduce_only = order.is_reduce_only();
         if order_version.is_some() {
             self.dispatch.seed_order_restoration(order);
         }
@@ -904,6 +912,7 @@ impl LighterExecutionClient {
             instrument_id: cmd.instrument_id,
             venue_order_id: Some(voi),
             order_side,
+            reduce_only,
             market_index,
             venue_index,
             base_amount,
@@ -1460,6 +1469,7 @@ pub(super) fn validate_modify_order_amount(
     price_precision: u8,
     base_amount: i64,
     reduced_amount: i64,
+    reduce_only: bool,
 ) -> anyhow::Result<()> {
     if let Some(state) = binary_option_market {
         validate_binary_option_increments_and_price(
@@ -1471,7 +1481,13 @@ pub(super) fn validate_modify_order_amount(
         )?;
     }
 
-    validate_order_amount(instrument, new_qty, price_ticks, price_precision)?;
+    validate_order_amount(
+        instrument,
+        new_qty,
+        price_ticks,
+        price_precision,
+        reduce_only,
+    )?;
     if binary_option_market.is_some() && reduced_amount > 0 {
         let effective_qty = parse_quantity_from_ticks(base_amount, instrument.size_precision())?;
         validate_order_max_notional(instrument, effective_qty, price_ticks, price_precision)?;
@@ -1485,24 +1501,27 @@ pub(super) fn validate_order_amount(
     quantity: Quantity,
     price_ticks: u32,
     price_precision: u8,
+    reduce_only: bool,
 ) -> anyhow::Result<()> {
-    if let Some(min_quantity) = instrument.min_quantity() {
-        anyhow::ensure!(
-            quantity >= min_quantity,
-            "quantity `{quantity}` below Lighter min_base_amount `{min_quantity}` for {}",
-            instrument.id(),
-        );
-    }
+    if !reduce_only {
+        if let Some(min_quantity) = instrument.min_quantity() {
+            anyhow::ensure!(
+                quantity >= min_quantity,
+                "quantity `{quantity}` below Lighter min_base_amount `{min_quantity}` for {}",
+                instrument.id(),
+            );
+        }
 
-    if let Some(min_notional) = instrument.min_notional() {
-        let price = decimal_from_ticks(price_ticks, price_precision);
-        let notional = quantity.as_decimal() * price;
-        anyhow::ensure!(
-            notional >= min_notional.as_decimal(),
-            "order notional `{notional}` below Lighter min_quote_amount `{}` for {}",
-            min_notional.as_decimal(),
-            instrument.id(),
-        );
+        if let Some(min_notional) = instrument.min_notional() {
+            let price = decimal_from_ticks(price_ticks, price_precision);
+            let notional = quantity.as_decimal() * price;
+            anyhow::ensure!(
+                notional >= min_notional.as_decimal(),
+                "order notional `{notional}` below Lighter min_quote_amount `{}` for {}",
+                min_notional.as_decimal(),
+                instrument.id(),
+            );
+        }
     }
 
     if matches!(instrument, InstrumentAny::BinaryOption(_)) {
@@ -5920,7 +5939,7 @@ mod tests {
 
         // Qty 2.0 @ 2500.00 exceeds both max_quantity (1.0) and max_notional (50.0)
         for inst in [&perp, &spot] {
-            validate_order_amount(inst, Quantity::from("2.0000"), 250_000, 2)
+            validate_order_amount(inst, Quantity::from("2.0000"), 250_000, 2, false)
                 .expect("non-binary create must preserve pre-existing upper-bound behavior");
             validate_modify_order_amount(
                 inst,
@@ -5931,8 +5950,63 @@ mod tests {
                 2,
                 30_000,
                 10_000,
+                false,
             )
             .expect("non-binary modify must preserve pre-existing upper-bound behavior");
         }
+    }
+
+    #[rstest]
+    fn test_reduce_only_skips_min_quantity_and_min_notional() {
+        let perp = InstrumentAny::CryptoPerpetual(
+            CryptoPerpetual::builder()
+                .instrument_id(InstrumentId::from("ETH-USD.LIGHTER"))
+                .raw_symbol(Symbol::new("ETH-USD"))
+                .base_currency(Currency::from("ETH"))
+                .quote_currency(Currency::from("USDC"))
+                .settlement_currency(Currency::from("USDC"))
+                .is_inverse(false)
+                .price_precision(2)
+                .size_precision(4)
+                .price_increment(Price::from("0.01"))
+                .size_increment(Quantity::from("0.0001"))
+                .min_quantity(Quantity::from("0.0100"))
+                .min_notional(Money::from("10.000000 USDC"))
+                .ts_event(UnixNanos::default())
+                .ts_init(UnixNanos::default())
+                .build()
+                .unwrap(),
+        );
+
+        // Qty 0.0010 @ 2500.00 ($2.50) violates both min_quantity (0.01) and min_notional ($10)
+        assert!(validate_order_amount(&perp, Quantity::from("0.0010"), 250_000, 2, false).is_err());
+        validate_order_amount(&perp, Quantity::from("0.0010"), 250_000, 2, true)
+            .expect("reduce-only create must bypass min_quantity and min_notional");
+        assert!(
+            validate_modify_order_amount(
+                &perp,
+                None,
+                Quantity::from("0.0010"),
+                Some(Price::from("2500.00")),
+                250_000,
+                2,
+                10,
+                0,
+                false,
+            )
+            .is_err()
+        );
+        validate_modify_order_amount(
+            &perp,
+            None,
+            Quantity::from("0.0010"),
+            Some(Price::from("2500.00")),
+            250_000,
+            2,
+            10,
+            0,
+            true,
+        )
+        .expect("reduce-only modify must bypass min_quantity and min_notional");
     }
 }
