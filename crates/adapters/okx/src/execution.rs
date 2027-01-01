@@ -5184,12 +5184,27 @@ mod tests {
     }
 
     #[rstest]
-    #[case::cash("BTC-USDT.OKX", OKXTradeMode::Cash)]
-    #[case::option("BTC-USD-241217-92000-C.OKX", OKXTradeMode::Cross)]
-    #[case::event("BTC-ABOVE-DAILY-260224-1600-65000.OKX", OKXTradeMode::Cross)]
-    fn test_validate_order_denies_unsupported_reduce_only(
+    #[case::cash(
+        "BTC-USDT.OKX",
+        OKXTradeMode::Cash,
+        OrderDeniedReason::UnsupportedReduceOnly
+    )]
+    #[case::option(
+        "BTC-USD-241217-92000-C.OKX",
+        OKXTradeMode::Cross,
+        OrderDeniedReason::UnsupportedReduceOnly
+    )]
+    #[case::event(
+        "BTC-ABOVE-DAILY-260224-1600-65000.OKX",
+        OKXTradeMode::Cross,
+        OrderDeniedReason::ValidationFailed {
+            detail: "OKX EVENTS execution is disabled".to_string(),
+        }
+    )]
+    fn test_validate_order_denies_reduce_only(
         #[case] instrument_id: &str,
         #[case] trade_mode: OKXTradeMode,
+        #[case] expected: OrderDeniedReason,
     ) {
         let order = OrderTestBuilder::new(OrderType::Limit)
             .instrument_id(InstrumentId::from(instrument_id))
@@ -5207,7 +5222,7 @@ mod tests {
                 OrderSubmission::Single,
                 None
             ),
-            Err(OrderDeniedReason::UnsupportedReduceOnly)
+            Err(expected)
         );
     }
 
