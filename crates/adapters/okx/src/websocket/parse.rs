@@ -2430,7 +2430,7 @@ fn parse_fill_commission(
 
     if !msg.fill_sz.is_empty()
         && msg.fill_sz != "0"
-        && let Some(fee) = msg.fill_fee.as_deref().filter(|fee| !fee.trim().is_empty())
+        && let Some(fee) = per_fill_fee(msg)
     {
         let amount = Decimal::from_str(fee)?;
         let currency = msg
@@ -2486,6 +2486,10 @@ fn parse_fill_commission(
     }
 
     Ok(incremental)
+}
+
+pub(super) fn per_fill_fee(msg: &OKXOrderMsg) -> Option<&str> {
+    msg.fill_fee.as_deref().filter(|fee| !fee.trim().is_empty())
 }
 
 /// Parses an option summary payload into [`OptionGreeks`].

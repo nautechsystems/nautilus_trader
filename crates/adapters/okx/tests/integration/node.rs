@@ -1631,6 +1631,102 @@ async fn regular_market_order_applies_all_late_trades(
 }
 
 #[rstest]
+#[case::missing(false)]
+#[case::repaired(true)]
+#[tokio::test]
+async fn regular_market_order_recovers_missing_late_commission(#[case] repaired: bool) {
+    let market = market_replay_updates(false, "70");
+    let mut missing = market[3].clone();
+    missing["data"][0]["fillFee"] = json!("");
+    let mut sequence = vec![
+        market[0].clone(),
+        market[1].clone(),
+        market[4].clone(),
+        market[2].clone(),
+        missing,
+    ];
+
+    if repaired {
+        sequence.extend([market[3].clone(), market[3].clone(), market[5].clone()]);
+    }
+
+    let submitted = quote_order_builder(OrderType::Market, OrderSide::Sell)
+        .quantity(Quantity::from("70"))
+        .quote_quantity(false)
+        .build();
+    let (_, events, cache) = run_orders(vec![submitted], sequence).await;
+
+    let cache = cache.borrow();
+    if repaired {
+        assert_market_replay(&events, &cache, [1, 4, 2, 3]);
+    } else {
+        assert_eq!(
+            events,
+            [
+                "accepted",
+                "filled 1 10.00 @ 0.05100 fee 0.01000000 USDC",
+                "filled 4 25.00 @ 0.01900 fee 0.04000000 USDC",
+                "filled 2 10.00 @ 0.04900 fee 0.02000000 USDC",
+            ]
+        );
+        assert_order(
+            &cache,
+            QUOTE_ORDER_IDS,
+            (OrderStatus::PartiallyFilled, "70", "45"),
+            Some((PositionSide::Short, "45")),
+        );
+    }
+}
+
+#[rstest]
+#[case::charge(false, "filled 2 10.00 @ 0.04900 fee 0.02000000 USDC")]
+#[case::rebate(true, "filled 2 10.00 @ 0.04900 fee -0.01000000 USDC")]
+#[tokio::test]
+async fn regular_market_order_applies_late_first_fill_without_fee(
+    #[case] later_rebate: bool,
+    #[case] later_fill: &str,
+) {
+    let mut market = market_replay_updates(false, "70");
+    market[1]["data"][0]["fillFee"] = json!("");
+    market[1]["data"][0]["fillFeeCcy"] = json!("");
+
+    if later_rebate {
+        market[2]["data"][0]["fillFee"] = json!("0.01");
+        market[2]["data"][0]["fee"] = json!("0");
+        market[3]["data"][0]["fee"] = json!("-0.03");
+        market[4]["data"][0]["fee"] = json!("-0.07");
+        market[5]["data"][0]["fee"] = json!("-0.07");
+    }
+
+    let sequence = [0, 2, 1, 3, 4, 5]
+        .into_iter()
+        .map(|index| market[index].clone())
+        .collect();
+    let submitted = quote_order_builder(OrderType::Market, OrderSide::Sell)
+        .quantity(Quantity::from("70"))
+        .quote_quantity(false)
+        .build();
+    let (_, events, cache) = run_orders(vec![submitted], sequence).await;
+
+    assert_eq!(
+        events,
+        [
+            "accepted",
+            later_fill,
+            "filled 1 10.00 @ 0.05100 fee 0.01000000 USDC",
+            "filled 3 25.00 @ 0.02100 fee 0.03000000 USDC",
+            "filled 4 25.00 @ 0.01900 fee 0.04000000 USDC",
+        ]
+    );
+    assert_order(
+        &cache.borrow(),
+        QUOTE_ORDER_IDS,
+        (OrderStatus::Filled, "70", "70"),
+        Some((PositionSide::Short, "70")),
+    );
+}
+
+#[rstest]
 #[case::first_fill_after_live(false)]
 #[case::late_fill_after_resize_without_target(true)]
 #[tokio::test]

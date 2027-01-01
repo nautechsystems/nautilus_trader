@@ -88,8 +88,8 @@ use crate::{
             is_terminal_order_state, parse_algo_order_msg, parse_algo_order_status_report,
             parse_cumulative_fill_quantity, parse_order_event, parse_order_msg,
             parse_order_status_report, parse_quote_order_quantity, parse_spread_order_event,
-            parse_spread_order_msg, update_fee_fill_caches, update_fee_fill_caches_if_increased,
-            update_fee_fill_caches_with_quantity,
+            parse_spread_order_msg, per_fill_fee, update_fee_fill_caches,
+            update_fee_fill_caches_if_increased, update_fee_fill_caches_with_quantity,
         },
     },
 };
@@ -2527,11 +2527,31 @@ fn dispatch_tracked_order_update(
     order_state_cache: &mut AHashMap<ClientOrderId, OrderStateSnapshot>,
     ts_init: UnixNanos,
 ) {
-    let previous_fee = fee_cache.get(&msg.ord_id).copied();
     let previous_filled_qty = filled_qty_cache.get(&msg.ord_id).copied();
     let previous_state = order_state_cache
         .get(&client_order_id)
         .filter(|_| chase_context.is_none());
+    let filled_qty = parse_cumulative_fill_quantity(msg, instrument.size_precision());
+    let is_regular_order =
+        chase_context.is_none() && !OKX_CONDITIONAL_ORDER_TYPES.contains(&ident.order_type);
+
+    let late_qty_without_fee = filled_qty.filter(|current| {
+        is_regular_order
+            && previous_filled_qty.is_some_and(|previous| *current < previous)
+            && per_fill_fee(msg).is_none()
+    });
+
+    // The first trade's cumulative fee already describes that trade alone
+    let previous_fee = if late_qty_without_fee.is_some_and(|qty| qty.is_positive())
+        && let Some(cumulative) = msg.acc_fill_sz.as_deref()
+        && let Ok(cumulative) = cumulative.parse::<Decimal>()
+        && let Ok(last_qty) = msg.fill_sz.parse::<Decimal>()
+        && last_qty == cumulative
+    {
+        None
+    } else {
+        fee_cache.get(&msg.ord_id).copied()
+    };
 
     let event = parse_order_event(
         msg,
@@ -2554,16 +2574,27 @@ fn dispatch_tracked_order_update(
         }
     };
 
+    // A cumulative fee spanning several trades needs the preceding snapshot
+    if let ParsedOrderEvent::Fill(report) = &event
+        && let Some(current) = late_qty_without_fee
+        && report.last_qty < current
+        && !state.contains_trade(report.instrument_id, report.trade_id)
+    {
+        log::error!(
+            "Missing per-fill fee for late OKX fill: order_id={}, trade_id={}",
+            msg.ord_id,
+            report.trade_id,
+        );
+        return;
+    }
+
     let update = RegularOrderUpdate {
         ord_id: msg.ord_id,
         ts_last: parse_millisecond_timestamp(msg.u_time),
         wire_size: msg.sz.parse::<Decimal>().ok(),
     };
 
-    let filled_qty = parse_cumulative_fill_quantity(msg, instrument.size_precision());
-
-    if chase_context.is_none()
-        && !OKX_CONDITIONAL_ORDER_TYPES.contains(&ident.order_type)
+    if is_regular_order
         && !is_terminal_order_state(msg.state)
         && let ControlFlow::Break(quote_quantity) = record_regular_order_update(
             state,
