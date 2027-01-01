@@ -808,6 +808,20 @@ pub enum LighterAssetRouteType {
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, Hash, AsRefStr, Display, Serialize_repr, Deserialize_repr,
 )]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.adapters.lighter")
+)]
+#[cfg_attr(
+    feature = "python",
+    pyo3::pyclass(
+        eq,
+        eq_int,
+        module = "nautilus_trader.adapters.lighter",
+        from_py_object,
+        rename_all = "SCREAMING_SNAKE_CASE",
+    )
+)]
 #[repr(u8)]
 pub enum LighterPositionMarginMode {
     Cross = 0,
