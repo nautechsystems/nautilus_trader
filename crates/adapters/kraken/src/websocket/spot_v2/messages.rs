@@ -39,7 +39,7 @@ use crate::{
     websocket::spot_v2::level_3::messages::{KrakenL3Snapshot, KrakenL3UpdateData},
 };
 
-/// Output message types from the Kraken Spot v2 WebSocket handler.
+/// Messages from the Kraken Spot v2 and Unified WebSocket feeds.
 #[derive(Clone, Debug)]
 pub enum KrakenSpotWsMessage {
     Ticker(Vec<KrakenWsTickerData>),

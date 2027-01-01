@@ -115,9 +115,9 @@ pub struct KrakenFuturesDataClient {
     last_quotes: Arc<DashMap<InstrumentId, QuoteTick>>,
     book_instruments: Arc<AtomicSet<InstrumentId>>,
     mark_instruments: Arc<AtomicSet<InstrumentId>>,
-    funding_instruments: Arc<AtomicSet<InstrumentId>>,
     index_instruments: Arc<AtomicSet<InstrumentId>>,
-    /// Books held for deltas that joined after the snapshot (Unified feed only).
+    funding_instruments: Arc<AtomicSet<InstrumentId>>,
+    // Books held for deltas that joined after the snapshot (Unified feed only).
     unseeded_books: Arc<Mutex<AHashSet<InstrumentId>>>,
     stream_align: Arc<tokio::sync::Mutex<()>>,
     book_sync: Arc<Mutex<BookSyncTracker>>,
@@ -174,8 +174,8 @@ impl KrakenFuturesDataClient {
             last_quotes: Arc::new(DashMap::new()),
             book_instruments: Arc::new(AtomicSet::new()),
             mark_instruments: Arc::new(AtomicSet::new()),
-            funding_instruments: Arc::new(AtomicSet::new()),
             index_instruments: Arc::new(AtomicSet::new()),
+            funding_instruments: Arc::new(AtomicSet::new()),
             unseeded_books: Arc::new(Mutex::new(AHashSet::new())),
             stream_align: Arc::new(tokio::sync::Mutex::new(())),
             book_sync: Arc::new(Mutex::new(BookSyncTracker::new(snapshot_timeout))),
@@ -244,11 +244,11 @@ impl KrakenFuturesDataClient {
 
     fn spawn_ws<F>(&self, fut: F, context: &'static str)
     where
-        F: Future<Output = anyhow::Result<()>> + Send + 'static,
+        F: Future<Output = Result<(), KrakenWsError>> + Send + 'static,
     {
         let future = async move {
             if let Err(e) = fut.await {
-                log::error!("{context}: {e:?}");
+                log::error!("{context}: {e}");
             }
         };
 
@@ -471,8 +471,8 @@ impl KrakenFuturesDataClient {
         self.quote_instruments.store(AHashSet::new());
         self.book_instruments.store(AHashSet::new());
         self.mark_instruments.store(AHashSet::new());
-        self.funding_instruments.store(AHashSet::new());
         self.index_instruments.store(AHashSet::new());
+        self.funding_instruments.store(AHashSet::new());
         self.unseeded_books.lock().clear();
     }
 
@@ -957,7 +957,6 @@ impl DataClient for KrakenFuturesDataClient {
 
     fn subscribe_book_deltas(&mut self, cmd: SubscribeBookDeltas) -> anyhow::Result<()> {
         execute_instrument_subscriptions(&cmd.instrument_ids, |instrument_id| {
-            let cmd = cmd.with_instrument_ids(instrument_id);
             if cmd.book_type != BookType::L2_MBP {
                 log::warn!(
                     "Book type {:?} not supported by Kraken, skipping subscription",
@@ -1022,14 +1021,10 @@ impl DataClient for KrakenFuturesDataClient {
     }
 
     fn subscribe_trades(&mut self, cmd: SubscribeTrades) -> anyhow::Result<()> {
-        execute_instrument_subscriptions(&cmd.instrument_ids, |instrument_id| {
-            let ws = self.ws.clone();
+        execute_instrument_subscriptions(&cmd.instrument_ids, |id| {
+            let ws_client = self.ws.clone();
             self.spawn_ws(
-                async move {
-                    ws.subscribe_trades(instrument_id)
-                        .await
-                        .map_err(|e| anyhow::anyhow!("{e}"))
-                },
+                async move { ws_client.subscribe_trades(id).await },
                 "subscribe trades",
             );
 
@@ -1038,65 +1033,59 @@ impl DataClient for KrakenFuturesDataClient {
     }
 
     fn subscribe_mark_prices(&mut self, cmd: SubscribeMarkPrices) -> anyhow::Result<()> {
-        execute_instrument_subscriptions(&cmd.instrument_ids, |instrument_id| {
-            let ws = match &self.ws {
-                FuturesFeed::V1(ws) => ws.clone(),
-                FuturesFeed::Unified(ws) => {
-                    self.mark_instruments.insert(instrument_id);
-                    self.align_ticker(ws, instrument_id);
-                    return Ok(());
+        execute_instrument_subscriptions(&cmd.instrument_ids, |id| {
+            match &self.ws {
+                FuturesFeed::Unified(ws_client) => {
+                    self.mark_instruments.insert(id);
+                    self.align_ticker(ws_client, id);
                 }
-            };
-
-            self.spawn_ws(
-                async move {
-                    ws.subscribe_mark_price(instrument_id)
-                        .await
-                        .map_err(|e| anyhow::anyhow!("{e}"))
-                },
-                "subscribe mark price",
-            );
+                FuturesFeed::V1(ws_client) => {
+                    let ws_client = ws_client.clone();
+                    self.spawn_ws(
+                        async move { ws_client.subscribe_mark_price(id).await },
+                        "subscribe mark price",
+                    );
+                }
+            }
 
             Ok(())
         })
     }
 
     fn subscribe_index_prices(&mut self, cmd: SubscribeIndexPrices) -> anyhow::Result<()> {
-        execute_instrument_subscriptions(&cmd.instrument_ids, |instrument_id| {
-            self.index_instruments.insert(instrument_id);
-            let ws = self.ws.clone();
-            self.spawn_ws(
-                async move {
-                    ws.subscribe_index_price(instrument_id)
-                        .await
-                        .map_err(|e| anyhow::anyhow!("{e}"))
-                },
-                "subscribe index price",
-            );
+        execute_instrument_subscriptions(&cmd.instrument_ids, |id| {
+            match &self.ws {
+                FuturesFeed::Unified(_) => {
+                    self.index_instruments.insert(id);
+                }
+                FuturesFeed::V1(ws_client) => {
+                    let ws_client = ws_client.clone();
+                    self.spawn_ws(
+                        async move { ws_client.subscribe_index_price(id).await },
+                        "subscribe index price",
+                    );
+                }
+            }
 
             Ok(())
         })
     }
 
     fn subscribe_funding_rates(&mut self, cmd: SubscribeFundingRates) -> anyhow::Result<()> {
-        execute_instrument_subscriptions(&cmd.instrument_ids, |instrument_id| {
-            let ws = match &self.ws {
-                FuturesFeed::V1(ws) => ws.clone(),
-                FuturesFeed::Unified(ws) => {
-                    self.funding_instruments.insert(instrument_id);
-                    self.align_ticker(ws, instrument_id);
-                    return Ok(());
+        execute_instrument_subscriptions(&cmd.instrument_ids, |id| {
+            match &self.ws {
+                FuturesFeed::Unified(ws_client) => {
+                    self.funding_instruments.insert(id);
+                    self.align_ticker(ws_client, id);
                 }
-            };
-
-            self.spawn_ws(
-                async move {
-                    ws.subscribe_funding_rate(instrument_id)
-                        .await
-                        .map_err(|e| anyhow::anyhow!("{e}"))
-                },
-                "subscribe funding rate",
-            );
+                FuturesFeed::V1(ws_client) => {
+                    let ws_client = ws_client.clone();
+                    self.spawn_ws(
+                        async move { ws_client.subscribe_funding_rate(id).await },
+                        "subscribe funding rate",
+                    );
+                }
+            }
 
             Ok(())
         })
@@ -1152,14 +1141,10 @@ impl DataClient for KrakenFuturesDataClient {
     }
 
     fn unsubscribe_trades(&mut self, cmd: &UnsubscribeTrades) -> anyhow::Result<()> {
-        execute_instrument_subscriptions(&cmd.instrument_ids, |instrument_id| {
-            let ws = self.ws.clone();
+        execute_instrument_subscriptions(&cmd.instrument_ids, |id| {
+            let ws_client = self.ws.clone();
             self.spawn_ws(
-                async move {
-                    ws.unsubscribe_trades(instrument_id)
-                        .await
-                        .map_err(|e| anyhow::anyhow!("{e}"))
-                },
+                async move { ws_client.unsubscribe_trades(id).await },
                 "unsubscribe trades",
             );
 
@@ -1168,65 +1153,59 @@ impl DataClient for KrakenFuturesDataClient {
     }
 
     fn unsubscribe_mark_prices(&mut self, cmd: &UnsubscribeMarkPrices) -> anyhow::Result<()> {
-        execute_instrument_subscriptions(&cmd.instrument_ids, |instrument_id| {
-            let ws = match &self.ws {
-                FuturesFeed::V1(ws) => ws.clone(),
-                FuturesFeed::Unified(ws) => {
-                    self.mark_instruments.remove(&instrument_id);
-                    self.align_ticker(ws, instrument_id);
-                    return Ok(());
+        execute_instrument_subscriptions(&cmd.instrument_ids, |id| {
+            match &self.ws {
+                FuturesFeed::Unified(ws_client) => {
+                    self.mark_instruments.remove(&id);
+                    self.align_ticker(ws_client, id);
                 }
-            };
-
-            self.spawn_ws(
-                async move {
-                    ws.unsubscribe_mark_price(instrument_id)
-                        .await
-                        .map_err(|e| anyhow::anyhow!("{e}"))
-                },
-                "unsubscribe mark price",
-            );
+                FuturesFeed::V1(ws_client) => {
+                    let ws_client = ws_client.clone();
+                    self.spawn_ws(
+                        async move { ws_client.unsubscribe_mark_price(id).await },
+                        "unsubscribe mark price",
+                    );
+                }
+            }
 
             Ok(())
         })
     }
 
     fn unsubscribe_index_prices(&mut self, cmd: &UnsubscribeIndexPrices) -> anyhow::Result<()> {
-        execute_instrument_subscriptions(&cmd.instrument_ids, |instrument_id| {
-            self.index_instruments.remove(&instrument_id);
-            let ws = self.ws.clone();
-            self.spawn_ws(
-                async move {
-                    ws.unsubscribe_index_price(instrument_id)
-                        .await
-                        .map_err(|e| anyhow::anyhow!("{e}"))
-                },
-                "unsubscribe index price",
-            );
+        execute_instrument_subscriptions(&cmd.instrument_ids, |id| {
+            match &self.ws {
+                FuturesFeed::Unified(_) => {
+                    self.index_instruments.remove(&id);
+                }
+                FuturesFeed::V1(ws_client) => {
+                    let ws_client = ws_client.clone();
+                    self.spawn_ws(
+                        async move { ws_client.unsubscribe_index_price(id).await },
+                        "unsubscribe index price",
+                    );
+                }
+            }
 
             Ok(())
         })
     }
 
     fn unsubscribe_funding_rates(&mut self, cmd: &UnsubscribeFundingRates) -> anyhow::Result<()> {
-        execute_instrument_subscriptions(&cmd.instrument_ids, |instrument_id| {
-            let ws = match &self.ws {
-                FuturesFeed::V1(ws) => ws.clone(),
-                FuturesFeed::Unified(ws) => {
-                    self.funding_instruments.remove(&instrument_id);
-                    self.align_ticker(ws, instrument_id);
-                    return Ok(());
+        execute_instrument_subscriptions(&cmd.instrument_ids, |id| {
+            match &self.ws {
+                FuturesFeed::Unified(ws_client) => {
+                    self.funding_instruments.remove(&id);
+                    self.align_ticker(ws_client, id);
                 }
-            };
-
-            self.spawn_ws(
-                async move {
-                    ws.unsubscribe_funding_rate(instrument_id)
-                        .await
-                        .map_err(|e| anyhow::anyhow!("{e}"))
-                },
-                "unsubscribe funding rate",
-            );
+                FuturesFeed::V1(ws_client) => {
+                    let ws_client = ws_client.clone();
+                    self.spawn_ws(
+                        async move { ws_client.unsubscribe_funding_rate(id).await },
+                        "unsubscribe funding rate",
+                    );
+                }
+            }
 
             Ok(())
         })

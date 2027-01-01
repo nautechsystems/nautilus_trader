@@ -83,10 +83,8 @@ pub static KRAKEN_SPOT_WS_SUBSCRIPTION_QUOTA: LazyLock<Quota> = LazyLock::new(||
         .allow_burst(NonZeroU32::new(10).expect("non-zero"))
 });
 
-/// Kraken Unified WebSocket request rate limit (conservative).
-///
-/// Kraken documents no number for this feed and refuses the requests past a limit measured near 25
-/// in a second. The refusal names no request, so a refused subscribe cannot be found and sent again.
+// Kraken has refused Unified requests near 25 per second without identifying which request
+// failed. Unanswered trade and ticker subscriptions retry after a timeout.
 pub(crate) static KRAKEN_UNIFIED_WS_SUBSCRIPTION_QUOTA: LazyLock<Quota> = LazyLock::new(|| {
     Quota::per_second(NonZeroU32::new(15).expect("non-zero"))
         .expect("valid constant")

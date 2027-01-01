@@ -61,7 +61,7 @@ pub const KRAKEN_SPOT_WS_TOPIC_DELIMITER: char = ':';
 use super::{
     enums::{KrakenWsChannel, KrakenWsMethod},
     handler::{SpotBookOperation, SpotBookWrite, SpotFeedHandler, SpotHandlerCommand},
-    level_2::{BookRequest, BookRequestWrite, BookRequests, L2Depths},
+    level_2::{BookRequest, BookRequestWrite, BookRequests, BookWriteEnd, L2Depths},
     messages::{KrakenSpotWsMessage, KrakenWsChannelParams, KrakenWsParams, KrakenWsRequest},
 };
 use crate::{
@@ -88,7 +88,7 @@ const TOKEN_RETRY_DELAY_MAX: Duration = Duration::from_secs(60);
 
 type BookWriteResponse = tokio::sync::oneshot::Receiver<Result<(), KrakenWsError>>;
 
-/// WebSocket client for the Kraken Spot v2 streaming API.
+/// WebSocket client for Kraken Spot v2 and Unified Futures market data.
 #[derive(Debug)]
 pub struct KrakenSpotWebSocketClient {
     url: ConnectionUrl,
@@ -258,14 +258,14 @@ impl KrakenSpotWebSocketClient {
         })
     }
 
-    /// The market named on each request, which only the Unified WebSocket defines.
+    // The market named on each request, which only the Unified WebSocket defines.
     fn asset_class(&self) -> Option<KrakenAssetClass> {
         (self.config.product_type == KrakenProductType::Futures)
             .then_some(KrakenAssetClass::Derivatives)
     }
 
-    /// Holds off a replay on the Unified WebSocket, whose handler drops the requests it still has
-    /// queued when it reconnects. The replay must find the stored payload of each.
+    // Holds off a replay on the Unified WebSocket, whose handler drops the requests it still has
+    // queued when it reconnects. The replay must find the stored payload of each.
     async fn exclude_replay(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
         if self.asset_class().is_some() {
             Some(self.book_commands.lock().await)
@@ -981,6 +981,11 @@ impl KrakenSpotWebSocketClient {
         self.subscriptions.all_topics().iter().any(|t| t == topic)
     }
 
+    pub(crate) fn is_subscribed(&self, channel: KrakenWsChannel, symbol: Ustr) -> bool {
+        self.subscriptions
+            .is_subscribed(&Ustr::from(channel.as_ref()), &symbol)
+    }
+
     /// Sets the account ID for execution report parsing.
     pub fn set_account_id(&self, account_id: AccountId) {
         *self.account_id.write() = Some(account_id);
@@ -1499,8 +1504,6 @@ impl KrakenSpotWebSocketClient {
     ) -> Result<(), KrakenWsError> {
         let book_commands = self.book_commands.lock().await;
         let symbol = to_ws_v2_symbol(instrument_id.symbol.inner());
-        let channel_str = KrakenWsChannel::Book.as_ref();
-        let key = format!("{channel_str}:{symbol}");
         let req_id = self.get_next_req_id();
 
         let epoch = epoch.or_else(|| {
@@ -1510,7 +1513,7 @@ impl KrakenSpotWebSocketClient {
         });
 
         if let Some(cancel) = &recovery
-            && let Some(write) = self.queued_l2_write(symbol, generation)
+            && let Some((id, mut write)) = self.l2_write(symbol, generation)
         {
             drop(book_commands);
 
@@ -1519,12 +1522,17 @@ impl KrakenSpotWebSocketClient {
                 () = cancel.cancelled() => {
                     Err(KrakenWsError::Disconnected("Book recovery canceled".into()))
                 }
-                () = write.cancelled() => Ok(()),
+                _ = write.changed() => {
+                    if let Some(request) = self.book_requests.lock().get_mut(&id) {
+                        request.write = None;
+                    }
+                    Ok(())
+                },
             };
         }
 
         let live = self
-            .subscriptions_contains(&key)
+            .is_subscribed(KrakenWsChannel::Book, symbol)
             .then(|| {
                 epoch.and_then(|epoch| match &recovery {
                     Some(cancel) => self
@@ -1598,10 +1606,9 @@ impl KrakenSpotWebSocketClient {
         .await
     }
 
-    /// Returns the queued write that already asks the Unified WebSocket for the book, if any.
-    ///
-    /// A replacement would only drop that request and wait at the back of the queue.
-    fn queued_l2_write(&self, symbol: Ustr, generation: u64) -> Option<CancellationToken> {
+    // A retry can race the reply to a replay already sent. Give that replay one
+    // snapshot wait, then allow a replacement if Kraken never answers.
+    fn l2_write(&self, symbol: Ustr, generation: u64) -> Option<(u64, BookWriteEnd)> {
         self.asset_class()?;
 
         let subscription = self
@@ -1609,11 +1616,9 @@ impl KrakenSpotWebSocketClient {
             .subscription(symbol.as_str())
             .filter(|subscription| subscription.generation == generation)?;
 
-        self.book_requests
-            .lock()
-            .get(&subscription.latest_request)
-            .and_then(BookRequest::queued_write)
-            .cloned()
+        let id = subscription.latest_request;
+        let write = self.book_requests.lock().get(&id)?.write.clone()?;
+        Some((id, write))
     }
 
     async fn send_book_replacement(
@@ -2080,6 +2085,9 @@ impl SpotReplay {
                 self.l2_depths.retire_requests(reserved);
                 self.l3_subscriptions.retire_requests(reserved);
 
+                let _books = self.book_commands.lock().await;
+                handler.discard_replayed_requests().await;
+
                 if self
                     .replay_subscriptions(handler.book_epoch(), &cmd_tx)
                     .await
@@ -2117,7 +2125,6 @@ impl SpotReplay {
         cmd_tx: &tokio::sync::mpsc::UnboundedSender<SpotHandlerCommand>,
     ) -> bool {
         log::info!("WebSocket reconnected, resubscribing");
-        let _books = self.book_commands.lock().await;
         self.book_writer.epoch.store(epoch, Ordering::Release);
         begin_resubscribe(&self.subscriptions, &self.book_requests);
 
@@ -2315,10 +2322,13 @@ fn record_book_replay(
     let payload = serde_json::to_string(&request)
         .inspect_err(|e| log::error!("Failed to serialize book replay for {symbol}: {e}"))
         .ok()?;
-    held.begin_replay(symbol, req_id)?;
     let mut request = BookRequest::new(Ustr::from(symbol));
     let write = request.start_write();
-    requests.lock().insert(req_id, request);
+
+    // The watchdog must see the queued write as soon as it sees the replay ID.
+    let mut requests = requests.lock();
+    held.begin_replay(symbol, req_id)?;
+    requests.insert(req_id, request);
 
     Some((SecretString::from(payload), write))
 }
@@ -3356,6 +3366,75 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
+    async fn test_unified_recovery_waits_once_for_a_sent_replay() {
+        let client = KrakenSpotWebSocketClient::new(
+            KrakenDataClientConfig {
+                product_type: KrakenProductType::Futures,
+                ..Default::default()
+            },
+            CancellationToken::new(),
+            None,
+        )
+        .unwrap();
+
+        let instrument = InstrumentId::from("PF_XBTUSD.KRAKEN");
+        let symbol = instrument.symbol.as_str();
+        let mut book_rx = book_queue(&client);
+        client
+            .subscribe_book(instrument, Some(1_000))
+            .await
+            .unwrap();
+        drop(book_rx.try_recv().unwrap());
+        let held = client.l2_depths.subscription(symbol).unwrap();
+        let episode = Arc::new(BookRecovery::default());
+        client.register_l2_recovery(instrument, held.generation, &episode);
+        let writer = client.book_writer.read().as_ref().unwrap().clone();
+        let replay = SpotReplay::new(&client, writer);
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        set_connection(&client, ConnectionMode::Active, 1);
+        replay.replay_subscriptions(1, &tx).await;
+        let write = book_rx.try_recv().unwrap();
+        assert_eq!(write.epoch, 1);
+
+        let recover = || {
+            assert!(episode.begin_replacement());
+            client.recover_l2_book(
+                instrument,
+                held.generation,
+                episode.cancellation.child_token(),
+            )
+        };
+
+        // The retry budget ends while the replay still waits for its turn.
+        {
+            let mut interrupted = std::pin::pin!(recover());
+            assert!(futures_util::poll!(&mut interrupted).is_pending());
+        }
+
+        assert!(book_rx.try_recv().is_err());
+        drop(write);
+
+        let mut first = std::pin::pin!(recover());
+        assert!(matches!(
+            futures_util::poll!(&mut first),
+            std::task::Poll::Ready(Ok(()))
+        ));
+        assert!(book_rx.try_recv().is_err());
+
+        assert!(episode.gate.lock().is_closed());
+
+        let mut retry = std::pin::pin!(recover());
+        assert!(futures_util::poll!(&mut retry).is_pending());
+        let replacement = book_rx.try_recv().unwrap();
+        assert_eq!(replacement.epoch, 1);
+        assert!(matches!(
+            replacement.operation,
+            SpotBookOperation::Replace { .. }
+        ));
+    }
+
+    #[rstest]
+    #[tokio::test]
     async fn test_managed_spot_replacement_skips_a_snapshot_accepted_before_admission() {
         let client = test_client_without_credentials();
         let instrument = InstrumentId::from("BTC/USD.KRAKEN");
@@ -3877,8 +3956,8 @@ mod tests {
         rx
     }
 
-    /// The Unified handler drops its queued requests on a reconnect, so one that is sent while the
-    /// replay reads the payloads would be lost. Spot requests are not dropped and need no wait.
+    // The Unified handler drops its queued requests on a reconnect, so one that is sent while the
+    // replay reads the payloads would be lost. Spot requests are not dropped and need no wait.
     #[rstest]
     #[case::unified(KrakenProductType::Futures, true)]
     #[case::spot(KrakenProductType::Spot, false)]
@@ -3925,8 +4004,8 @@ mod tests {
         }
     }
 
-    /// Kraken selects the market by `asset_class` on the Unified WebSocket and defines no such field
-    /// for Spot, on the first request for a topic as on a recovery, a replay and an unsubscribe.
+    // Kraken selects the market by `asset_class` on the Unified WebSocket and defines no such field
+    // for Spot, on the first request for a topic as on a recovery, a replay and an unsubscribe.
     #[rstest]
     #[case::futures(KrakenProductType::Futures, "PF_XBTUSD", serde_json::json!("derivatives"))]
     #[case::spot(KrakenProductType::Spot, "BTC/USD", serde_json::Value::Null)]

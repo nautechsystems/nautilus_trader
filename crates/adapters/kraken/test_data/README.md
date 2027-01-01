@@ -99,15 +99,15 @@ and indented.
 - `ws_unified_book_snapshot.json` and `ws_unified_book_updates.json` hold a `PF_XBTUSD` book at depth 100
   and the first six updates after it, as a JSON array. Kraken stamped the first update earlier than the
   snapshot.
-- `ws_unified_ticker_perpetual.json`, `ws_unified_ticker_fixed_maturity.json` and
+- `ws_unified_ticker_perpetual.json`, `ws_unified_ticker_fixed_maturity.json`, and
   `ws_unified_ticker_no_ask.json` hold a perpetual, a fixed-maturity contract without funding fields, and a
   perpetual without an ask or a last trade.
 - `ws_unified_trade.json` holds one `PF_ADAUSD` trade.
 - `http_futures_instruments_unified.json` and `http_futures_tickers_unified.json` hold the rows of
-  `PF_XBTUSD`, `PF_ADAUSD` and `FF_ETHUSD_270326`.
-- `http_futures_executions_unified.json` holds three `PF_XBTUSD` trades with one timestamp, and
-  `http_futures_trade_history.json` the last two of them and the next trade, from the endpoint that returns
-  both of Kraken's trade IDs.
+  `PF_XBTUSD`, `PF_ADAUSD`, and `FF_ETHUSD_270326`.
+- `http_futures_executions_unified.json` holds three `PF_XBTUSD` trades with one timestamp.
+  `http_futures_trade_history.json` holds the last two and the next trade from `/derivatives/api/v3/history`.
+  The history row's `uid` matches the nested execution's `uid`. Its `sequence_id` matches the live `trade_id`.
 
 ## Futures split amendment
 

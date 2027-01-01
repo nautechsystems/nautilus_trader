@@ -251,7 +251,7 @@ InstrumentId.from_str("PF_XBTUSD.KRAKEN")  # Perpetual linear multi-collateral B
 | `OrderBookDepth`    | -    | -       | Use `OrderBookDeltas` with depth `10`.   |
 | `Bar`               | ✓    | -       | Spot WS OHLC channel. See bar section.   |
 | `MarkPriceUpdate`   | -    | ✓       | From futures ticker feed.                |
-| `IndexPriceUpdate`  | -    | ✓       | Futures REST tickers, once a second.     |
+| `IndexPriceUpdate`  | -    | ✓       | Live REST tickers at 1 Hz, demo via v1.  |
 | `FundingRateUpdate` | -    | ✓       | Perpetuals only.                         |
 | `InstrumentStatus`  | -    | -       | Live clients do not emit status updates. |
 
@@ -269,33 +269,36 @@ InstrumentId.from_str("PF_XBTUSD.KRAKEN")  # Perpetual linear multi-collateral B
 Live Futures market data comes from Kraken's
 [Unified WebSocket](https://docs.kraken.com/exchange/api-reference/unified-websocket) at
 `wss://uws.kraken.com/v2/public`. The demo environment and Futures execution use the Futures WebSocket v1.
-On the live feed:
 
-- Quotes and order book deltas for an instrument share one L2 stream of 1,000 levels a side, the most
-  Kraken offers. The adapter ignores a requested `depth`. Deltas subscribed while quotes already hold
-  the stream start with a snapshot of the local book.
-- Kraken can stamp the first updates after a snapshot earlier than the snapshot. The adapter applies them
-  in arrival order with Kraken's timestamps, so an order book can log `Out-of-order update` warnings
-  just after a subscription, a reconnect, or a recovery.
-- `TradeTick.trade_id` is Kraken's numeric trade ID. The endpoint behind `request_trades()` returns a UUID
-  instead, so the adapter also reads the contract's trade history and gives at least the trades of the last
-  30 seconds the ID and timestamp of the live feed. Older trades can keep the UUID and a millisecond
-  timestamp, so they do not match the same trades received live. If the lookup fails, or more than 100
-  trades share one timestamp, the adapter logs a warning and the trades it did not reach keep the UUID.
-  A `request_trades()` call that returns trades of the last 30 seconds takes at least one extra HTTP
-  request, which counts toward `max_requests_per_second`.
-- Kraken refuses clients that send more than about 25 requests a second, so the adapter sends 15. A
-  contract takes one request for its book, one for trades, and one for mark prices and funding rates.
-  Subscribing to 200 contracts, or restoring them after a reconnect, takes about 40 seconds. If Kraken
-  does not answer a subscription to trades, mark prices, or funding rates within 30 seconds, the adapter
-  logs a warning and sends it again.
-- Updates of a busy book can arrive several seconds late. A connection that streams the books of every
-  listed contract falls further behind, and Kraken can close it. Subscribe only to the books you need.
-- A replacement snapshot that arrives after `book_snapshot_timeout_secs` is dropped and requested again.
-  Raise the setting if recoveries keep timing out while data arrives late.
-- The ticker feed has no index price. While an index price subscription exists, the adapter requests all
-  Futures tickers over HTTP once a second. These requests count toward `max_requests_per_second`.
-  `IndexPriceUpdate.ts_event` is the server time of the response.
+On the live feed, the following limits apply.
+
+- **Book depth.** Quotes and deltas share one L2 stream per instrument at Kraken's maximum depth of 1,000
+  levels per side. The adapter ignores the requested `depth`. If quotes already hold the stream, a delta
+  subscription starts with a snapshot of the local book.
+- **Timestamps.** Kraken can timestamp the first updates earlier than the snapshot. The adapter applies
+  updates in arrival order and preserves Kraken's timestamps. The book can log `Out-of-order update`
+  warnings after a subscription, reconnect, or recovery.
+- **Book lag.** Updates to busy books can arrive several seconds late. A connection streaming every listed
+  book can fall further behind until Kraken closes it. Subscribe only to the books you need.
+- **Subscription rate.** Kraken has refused requests at about 25 per second. The adapter sends 15 per
+  second with bursts of up to five. Each contract needs one request for its book, one for trades, and one
+  for the ticker that carries mark prices and funding rates. Subscribing to all three streams for 200
+  contracts takes about 40 seconds, including on reconnect. If Kraken leaves a trade or ticker subscription
+  unanswered for 30 seconds, the adapter logs a warning and repeats the request.
+- **Index prices.** The ticker feed omits index prices. While any index subscription exists, the adapter
+  requests all Futures tickers over HTTP once a second. These requests count toward `max_requests_per_second`.
+  `IndexPriceUpdate.ts_event` uses the response's server time or, if missing or invalid, `ts_init`.
+
+#### Matching requested and live trades
+
+Live `TradeTick.trade_id` values use Kraken's numeric IDs. The public executions endpoint behind
+`request_trades()` returns UUIDs and millisecond timestamps. If the newest trade is at most 30 seconds
+old when the request starts, the adapter looks up the contract's trade history. Each lookup
+takes at least one extra HTTP request and counts toward `max_requests_per_second`.
+
+The adapter applies the live ID and timestamp to each match. Older or unmatched trades retain their UUIDs
+and millisecond timestamps, so they can duplicate live trades. The adapter logs a warning if the lookup fails
+or a full page of 100 trades shares a timestamp. Kraken cannot return additional trades at that instant.
 
 ### L2 book checksum validation
 
@@ -332,20 +335,22 @@ last subscription cancels recovery and skips replacement writes still queued in 
 Writes already handed to the WebSocket can complete before the final unsubscribe.
 
 `book_snapshot_timeout_secs` defaults to `10`. If a snapshot misses its deadline, the adapter
-starts recovery or retries the current replacement. On live Futures, the first deadline starts once the
-adapter has sent the subscription. Set it to `0` to disable snapshot deadlines.
-Checksum failures and sequence gaps can still start recovery, while a silent subscription waits
-for a reconnect or subscription change.
-Spot L3 token refresh uses the HTTP request timeout. The snapshot deadline starts after the
-replacement subscription is sent.
-With a nonzero timeout, demo Futures waits up to the greater of 10 seconds and
-`book_snapshot_timeout_secs` for replacement confirmation. At zero, the shared retry budget
-still bounds that wait. The snapshot deadline starts after confirmation. A written subscribe that remains
-unacknowledged for 10 seconds can force a reconnect on the next recovery attempt. A retiring
-subscription also reconnects if its written transition remains unacknowledged after 10 seconds.
-A feed-less invalid-product alert leaves the affected product's transition pending until a
-feed-specific reply arrives or the socket reconnects for another reason.
-Other products keep streaming on the same socket.
+starts recovery or retries the current replacement. Set `book_snapshot_timeout_secs` to `0` to disable
+snapshot deadlines. Checksum failures and sequence gaps can still start recovery, while a silent subscription
+waits for a reconnect or subscription change.
+
+- **Live Futures.** The initial deadline excludes time in the write queue. It runs after the write finishes,
+  fails, or drops, even without an acknowledgement. A late snapshot can still complete recovery until the
+  next replacement starts. Raise the timeout if data keeps arriving late.
+- **Spot L3.** Token refresh uses the HTTP request timeout. The snapshot deadline starts after the adapter
+  sends the replacement subscription.
+- **Demo Futures.** With a nonzero timeout, the adapter waits up to the greater of 10 seconds and
+  `book_snapshot_timeout_secs` for replacement confirmation. At zero, the shared retry budget still bounds
+  that wait. The snapshot deadline starts after confirmation. A written subscribe that remains unacknowledged
+  for 10 seconds can force a reconnect on the next recovery attempt. A retiring subscription also reconnects
+  if its written transition remains unacknowledged after 10 seconds. A feed-less invalid-product alert leaves
+  the affected product's transition pending until a feed-specific reply arrives or the socket reconnects for
+  another reason. Other products keep streaming on the same socket.
 
 Recovery makes up to eight attempts within 180 seconds. After that, it retries at intervals that
 grow from one minute to fifteen minutes until a snapshot arrives or the subscription ends. See
@@ -1677,10 +1682,9 @@ apply eligible explicit closing fills under the
 
 ## Funding rates
 
-The adapter receives funding rate data from the
-[Unified ticker](https://docs.kraken.com/exchange/api-reference/unified-ws/ticker)
-WebSocket feed, which provides `relative_funding_rate` and
-`next_funding_rate_time` for perpetual futures.
+For perpetual futures, the adapter reads `relative_funding_rate` and `next_funding_rate_time` from the
+[Unified ticker](https://docs.kraken.com/exchange/api-reference/unified-ws/ticker) on live connections
+and the Futures v1 ticker on demo connections.
 
 The adapter leaves `FundingRateUpdate.interval` as `None` because the ticker feed does not include a funding
 interval field. This does not mean the contract has no defined funding period. Kraken's

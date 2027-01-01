@@ -316,6 +316,7 @@ async fn boundaries(
     let id = ids[0];
     session.expect_snapshot(id);
     let previous = session.book(&id).snapshots;
+
     // Four attempts precede reconnect. Fail nine replacement snapshots in
     // total, plus the automatic replay, so the next retry must wait at the ceiling.
     let base = {
@@ -773,6 +774,7 @@ impl WireConnection for KrakenConnection {
     fn reject(&mut self, message: &Message) -> Option<(String, Message)> {
         let value: Value = serde_json::from_str(message.to_text().ok()?).ok()?;
         let command = value["method"].as_str();
+
         if value["params"]["channel"] != "book"
             || !matches!(command, Some("subscribe" | "unsubscribe"))
         {
@@ -822,7 +824,6 @@ impl KrakenConnection {
 
     fn record(&mut self, frame: Frame) {
         let book = self.books.entry(frame.key.clone()).or_default();
-
         if frame.kind == FrameKind::Snapshot {
             *book = WireBook::default();
         }

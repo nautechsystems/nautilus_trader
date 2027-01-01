@@ -321,7 +321,7 @@ impl KrakenFuturesRawHttpClient {
             .await
     }
 
-    /// Sends a request whose every attempt ends `timeout_secs` after the rate limit admits it.
+    // Sends a request whose every attempt ends `timeout_secs` after the rate limit admits it.
     async fn send_request_within<T: DeserializeOwned>(
         &self,
         method: Method,
@@ -780,8 +780,8 @@ impl KrakenFuturesRawHttpClient {
         self.send_request(Method::GET, &endpoint, url, false).await
     }
 
-    /// Gets up to 100 trades of a futures symbol with their live feed identifiers: the most recent
-    /// ones, or the ones just before `last_time`.
+    // Gets up to 100 trades of a futures symbol with their live feed identifiers: the most recent
+    // ones, or the ones just before `last_time`.
     pub(crate) async fn get_trade_history(
         &self,
         symbol: &str,

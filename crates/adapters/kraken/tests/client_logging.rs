@@ -127,7 +127,7 @@ async fn test_spot_connection_logging(#[case] backend: TransportBackend) {
     );
 }
 
-/// Kraken's rate limit refusal names no request, so the log is the only trace of a lost subscribe.
+// Kraken's rate limit refusal names no request, so the log is the only trace of a lost subscribe.
 #[tokio::test]
 async fn test_unnamed_refusals_log_a_warning() {
     use futures_util::{SinkExt, StreamExt};

@@ -56,7 +56,7 @@ use crate::{
     },
 };
 
-/// How long Kraken may take to answer a trade or ticker subscribe before it is sent again.
+// How long Kraken may take to answer a trade or ticker subscribe before it is sent again.
 const REQUEST_ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Commands sent from the outer client to the inner message handler.
@@ -87,7 +87,7 @@ pub(super) enum SpotBookOperation {
     },
 }
 
-/// A derivatives subscribe that Kraken has not answered.
+// A derivatives subscribe that Kraken has not answered.
 struct UnansweredRequest {
     req_id: u64,
     topics: Vec<String>,
@@ -98,7 +98,7 @@ struct UnansweredRequest {
 /// WebSocket message handler for Kraken Spot v2.
 pub(super) struct SpotFeedHandler {
     signal: Arc<AtomicBool>,
-    /// Whether the feed is the Unified WebSocket with derivatives contracts.
+    // Whether the feed is the Unified WebSocket with derivatives contracts.
     derivatives: bool,
     inner: Option<Arc<WebSocketClient>>,
     cmd_rx: tokio::sync::mpsc::UnboundedReceiver<SpotHandlerCommand>,
@@ -108,10 +108,10 @@ pub(super) struct SpotFeedHandler {
     book_rx: Option<tokio::sync::mpsc::UnboundedReceiver<SpotBookWrite>>,
     book_requests: BookRequests,
     book_write: Option<BoxFuture<'static, ()>>,
-    /// Derivatives requests waiting for the venue's limit, which must not hold up the feed.
+    // Derivatives requests waiting for the venue's limit, which must not hold up the feed.
     queued_requests: VecDeque<SecretString>,
     request_write: Option<BoxFuture<'static, ()>>,
-    /// Subscribes without an answer, in the order of their deadlines.
+    // Subscribes without an answer, in the order of their deadlines.
     unanswered: VecDeque<UnansweredRequest>,
     /// Restores the executions subscription beside the feed; a new connection retires it.
     executions_recovery: Option<BoxFuture<'static, ()>>,
@@ -218,70 +218,7 @@ impl SpotFeedHandler {
                     }
                 }
                 Some(cmd) = self.cmd_rx.recv() => {
-                    match cmd {
-                        SpotHandlerCommand::SetClient(client) => {
-                            log::debug!("WebSocketClient received by handler");
-                            self.inner = Some(Arc::new(client));
-                        }
-                        SpotHandlerCommand::Disconnect => {
-                            log::debug!("Disconnect command received");
-                            self.book_write = None;
-                            self.queued_requests.clear();
-                            self.request_write = None;
-
-                            if let Some(client) = self.inner.take() {
-                                client.disconnect().await;
-                            }
-                        }
-                        SpotHandlerCommand::Subscribe { payload }
-                        | SpotHandlerCommand::Unsubscribe { payload }
-                            if self.derivatives =>
-                        {
-                            self.queue_request(payload);
-                        }
-                        SpotHandlerCommand::Subscribe { payload }
-                        | SpotHandlerCommand::Unsubscribe { payload } => {
-                            if let Some(client) = &self.inner {
-                                if let Err(e) = client
-                                    .send_text(
-                                        payload.expose_secret().to_owned(),
-                                        Some(KRAKEN_RATE_LIMIT_KEY_SUBSCRIPTION.as_slice()),
-                                    )
-                                    .await
-                                {
-                                    log::error!("Failed to send text: {e}");
-                                }
-                            } else {
-                                log::error!(
-                                    "Kraken WS subscribe or unsubscribe dropped, no active client"
-                                );
-                            }
-                        }
-                        SpotHandlerCommand::Ping { payload } => {
-                            if let Some(client) = &self.inner
-                                && let Err(e) = client.send_text(payload.expose_secret().to_owned(), None).await
-                            {
-                                log::error!("Failed to send text: {e}");
-                            }
-                        }
-                        SpotHandlerCommand::SendOrderRequest { req_id, payload } => {
-                            if let Some(client) = &self.inner {
-                                if let Err(e) = client.send_text(payload.expose_secret().to_owned(), Some(KRAKEN_RATE_LIMIT_KEY_ORDER.as_slice())).await {
-                                    log::error!(
-                                        "Kraken WS send_order_request failed req_id={req_id}: {e}"
-                                    );
-                                } else {
-                                    log::debug!(
-                                        "Kraken WS send_order_request enqueued req_id={req_id}"
-                                    );
-                                }
-                            } else {
-                                log::error!(
-                                    "Kraken WS send_order_request without active client req_id={req_id}"
-                                );
-                            }
-                        }
-                    }
+                    self.handle_command(cmd).await;
                 }
 
                 msg = self.raw_rx.recv() => {
@@ -358,6 +295,94 @@ impl SpotFeedHandler {
 
                         return Some(msg);
                     }
+                }
+            }
+        }
+    }
+
+    // The caller holds the subscription lock, so the replay covers every queued change.
+    pub(super) async fn discard_replayed_requests(&mut self) {
+        if !self.derivatives {
+            return;
+        }
+
+        for _ in 0..self.cmd_rx.len() {
+            match self.cmd_rx.try_recv() {
+                Ok(
+                    SpotHandlerCommand::Subscribe { .. } | SpotHandlerCommand::Unsubscribe { .. },
+                ) => {}
+                Ok(command) => self.handle_command(command).await,
+                Err(_) => break,
+            }
+        }
+    }
+
+    async fn handle_command(&mut self, cmd: SpotHandlerCommand) {
+        match cmd {
+            SpotHandlerCommand::SetClient(client) => {
+                log::debug!("WebSocketClient received by handler");
+                self.inner = Some(Arc::new(client));
+            }
+            SpotHandlerCommand::Disconnect => {
+                log::debug!("Disconnect command received");
+                self.book_write = None;
+                self.queued_requests.clear();
+                self.request_write = None;
+
+                if let Some(client) = self.inner.take() {
+                    client.disconnect().await;
+                }
+            }
+            SpotHandlerCommand::Subscribe { payload }
+            | SpotHandlerCommand::Unsubscribe { payload }
+                if self.derivatives =>
+            {
+                self.queue_request(payload);
+            }
+            SpotHandlerCommand::Subscribe { payload }
+            | SpotHandlerCommand::Unsubscribe { payload } => {
+                let Some(client) = &self.inner else {
+                    log::error!("Kraken WS subscribe or unsubscribe dropped, no active client");
+                    return;
+                };
+
+                if let Err(e) = client
+                    .send_text(
+                        payload.expose_secret().to_owned(),
+                        Some(KRAKEN_RATE_LIMIT_KEY_SUBSCRIPTION.as_slice()),
+                    )
+                    .await
+                {
+                    log::error!("Failed to send text: {e}");
+                }
+            }
+            SpotHandlerCommand::Ping { payload } => {
+                if let Some(client) = &self.inner
+                    && let Err(e) = client
+                        .send_text(payload.expose_secret().to_owned(), None)
+                        .await
+                {
+                    log::error!("Failed to send text: {e}");
+                }
+            }
+            SpotHandlerCommand::SendOrderRequest { req_id, payload } => {
+                let Some(client) = &self.inner else {
+                    log::error!(
+                        "Kraken WS send_order_request without active client req_id={req_id}"
+                    );
+                    return;
+                };
+
+                if let Err(e) = client
+                    .send_text(
+                        payload.expose_secret().to_owned(),
+                        Some(KRAKEN_RATE_LIMIT_KEY_ORDER.as_slice()),
+                    )
+                    .await
+                {
+                    log::error!("Kraken WS send_order_request failed req_id={req_id}: {e}");
+                } else {
+                    log::debug!("Kraken WS send_order_request enqueued req_id={req_id}");
                 }
             }
         }
@@ -506,13 +531,9 @@ impl SpotFeedHandler {
             return self.handle_l3_message(msg);
         }
 
-        let value: Value = match serde_json::from_str(text) {
-            Ok(v) => v,
-            Err(e) => {
-                log::warn!("Failed to parse message: {e}");
-                return None;
-            }
-        };
+        let value: Value = serde_json::from_str(text)
+            .inspect_err(|e| log::warn!("Failed to parse message: {e}"))
+            .ok()?;
 
         if value.get("method").is_some() {
             match parse_order_response(text) {
@@ -525,13 +546,10 @@ impl SpotFeedHandler {
         }
 
         if value.get("channel").is_some() && value.get("data").is_some() {
-            match serde_json::from_str::<KrakenWsRawMessage>(text) {
-                Ok(msg) => return self.handle_data_message(msg),
-                Err(e) => {
-                    log::debug!("Failed to parse data message: {e}");
-                    return None;
-                }
-            }
+            let msg = serde_json::from_str(text)
+                .inspect_err(|e| log::debug!("Failed to parse data message: {e}"))
+                .ok()?;
+            return self.handle_data_message(msg);
         }
 
         if value.get("error").is_some() {
@@ -558,57 +576,55 @@ impl SpotFeedHandler {
         }
 
         match response {
-            Ok(response) => match response {
-                KrakenWsResponse::Subscribe(sub) => {
-                    if sub.success {
-                        if let Some(result) = &sub.result {
-                            log::debug!(
-                                "Subscription confirmed: channel={:?}, req_id={:?}",
-                                result.channel,
-                                sub.req_id
-                            );
-                        } else {
-                            log::debug!("Subscription confirmed: req_id={:?}", sub.req_id);
-                        }
-                    } else {
-                        log::warn!(
-                            "Subscription failed: error={:?}, req_id={:?}, symbol={:?}",
-                            sub.error,
-                            sub.req_id,
-                            sub.symbol
+            Ok(KrakenWsResponse::Subscribe(sub)) => {
+                if sub.success {
+                    if let Some(result) = &sub.result {
+                        log::debug!(
+                            "Subscription confirmed: channel={:?}, req_id={:?}",
+                            result.channel,
+                            sub.req_id
                         );
-                    }
-
-                    Some(KrakenSpotWsMessage::SubscriptionAck {
-                        req_id: sub.req_id,
-                        symbol: sub.symbol,
-                        success: sub.success,
-                        error: sub.error,
-                    })
-                }
-                KrakenWsResponse::Unsubscribe(unsub) => {
-                    if unsub.success {
-                        log::debug!("Unsubscription confirmed: req_id={:?}", unsub.req_id);
                     } else {
-                        log::warn!(
-                            "Unsubscription failed: error={:?}, req_id={:?}, symbol={:?}",
-                            unsub.error,
-                            unsub.req_id,
-                            unsub.symbol
-                        );
+                        log::debug!("Subscription confirmed: req_id={:?}", sub.req_id);
                     }
+                } else {
+                    log::warn!(
+                        "Subscription failed: error={:?}, req_id={:?}, symbol={:?}",
+                        sub.error,
+                        sub.req_id,
+                        sub.symbol
+                    );
+                }
 
-                    None
+                Some(KrakenSpotWsMessage::SubscriptionAck {
+                    req_id: sub.req_id,
+                    symbol: sub.symbol,
+                    success: sub.success,
+                    error: sub.error,
+                })
+            }
+            Ok(KrakenWsResponse::Unsubscribe(unsub)) => {
+                if unsub.success {
+                    log::debug!("Unsubscription confirmed: req_id={:?}", unsub.req_id);
+                } else {
+                    log::warn!(
+                        "Unsubscription failed: error={:?}, req_id={:?}, symbol={:?}",
+                        unsub.error,
+                        unsub.req_id,
+                        unsub.symbol
+                    );
                 }
-                KrakenWsResponse::Pong(pong) => {
-                    log::trace!("Received pong: req_id={:?}", pong.req_id);
-                    None
-                }
-                KrakenWsResponse::Other => {
-                    log::debug!("Received unknown control response");
-                    None
-                }
-            },
+
+                None
+            }
+            Ok(KrakenWsResponse::Pong(pong)) => {
+                log::trace!("Received pong: req_id={:?}", pong.req_id);
+                None
+            }
+            Ok(KrakenWsResponse::Other) => {
+                log::debug!("Received unknown control response");
+                None
+            }
             Err(_) => {
                 log::debug!("Received control message (failed to parse details)");
                 None
@@ -646,7 +662,10 @@ impl SpotFeedHandler {
         for data in msg.data {
             match serde_json::from_str::<KrakenWsBookData>(data.get()) {
                 Ok(bd) => {
-                    if !self.is_subscribed(&format!("book:{}", bd.symbol)) {
+                    if !self
+                        .subscriptions
+                        .is_subscribed(&Ustr::from("book"), &bd.symbol)
+                    {
                         continue;
                     }
 
@@ -700,7 +719,11 @@ impl SpotFeedHandler {
 
         for data in msg.data {
             match serde_json::from_str::<KrakenWsDerivativesTickerData>(data.get()) {
-                Ok(ticker) if self.is_subscribed(&format!("ticker:{}", ticker.symbol)) => {
+                Ok(ticker)
+                    if self
+                        .subscriptions
+                        .is_subscribed(&Ustr::from("ticker"), &ticker.symbol) =>
+                {
                     tickers.push(ticker);
                 }
                 Ok(_) => {}
@@ -717,8 +740,10 @@ impl SpotFeedHandler {
         for data in msg.data {
             match serde_json::from_str::<KrakenWsTradeData>(data.get()) {
                 Ok(td)
-                    if self.derivatives && !self.is_subscribed(&format!("trade:{}", td.symbol)) => {
-                }
+                    if self.derivatives
+                        && !self
+                            .subscriptions
+                            .is_subscribed(&Ustr::from("trade"), &td.symbol) => {}
                 Ok(td) => trades.push(td),
                 Err(e) => log::error!("Failed to deserialize trade data: {e}"),
             }
@@ -877,7 +902,7 @@ mod tests {
         SpotFeedHandler::new(signal, cmd_rx, raw_rx, subscriptions)
     }
 
-    /// A channel-wide topic has no symbol.
+    // A channel-wide topic has no symbol.
     #[rstest]
     #[case("book:BTC/USD", true)]
     #[case("instrument", true)]
@@ -896,7 +921,7 @@ mod tests {
         assert_eq!(handler.is_subscribed(topic), expected);
     }
 
-    /// A row can still arrive after the last holder of its topic has left.
+    // A row can still arrive after the last holder of its topic has left.
     #[rstest]
     #[case::ticker(
         include_str!("../../../test_data/ws_unified_ticker_perpetual.json"),
@@ -1526,7 +1551,7 @@ mod tests {
         handler: SpotFeedHandler,
         commands: tokio::sync::mpsc::UnboundedSender<SpotHandlerCommand>,
         raw: tokio::sync::mpsc::UnboundedSender<(u64, Message)>,
-        /// Frames the venue received.
+        // Frames the venue received.
         frames: tokio::sync::mpsc::UnboundedReceiver<String>,
         epoch: u64,
     }
@@ -1583,7 +1608,7 @@ mod tests {
             }
         }
 
-        /// Runs the handler for a moment and returns the frames the venue received.
+        // Runs the handler for a moment and returns the frames the venue received.
         async fn run(&mut self) -> Vec<String> {
             let _ = tokio::time::timeout(Duration::from_millis(200), async {
                 while self.handler.next().await.is_some() {}
@@ -1593,7 +1618,7 @@ mod tests {
             std::iter::from_fn(|| self.frames.try_recv().ok()).collect()
         }
 
-        /// Lets the wait for Kraken's answers run out.
+        // Lets the wait for Kraken's answers run out.
         async fn wait_out_answers(&self) {
             tokio::time::pause();
             tokio::time::advance(REQUEST_ANSWER_TIMEOUT).await;
@@ -1601,7 +1626,35 @@ mod tests {
         }
     }
 
-    /// A request whose turn comes after its connection was replaced belongs to the replay.
+    #[rstest]
+    #[tokio::test]
+    async fn test_replay_discards_only_pending_derivatives_subscriptions() {
+        let mut feed = DerivativesFeed::start().await;
+        for command in [
+            SpotHandlerCommand::Subscribe {
+                payload: SecretString::from("old"),
+            },
+            SpotHandlerCommand::Ping {
+                payload: SecretString::from("ping"),
+            },
+            SpotHandlerCommand::Unsubscribe {
+                payload: SecretString::from("stale"),
+            },
+        ] {
+            feed.commands.send(command).unwrap();
+        }
+
+        feed.handler.discard_replayed_requests().await;
+        feed.commands
+            .send(SpotHandlerCommand::Subscribe {
+                payload: SecretString::from("replayed"),
+            })
+            .unwrap();
+
+        assert_eq!(feed.run().await, ["ping", "replayed"]);
+    }
+
+    // A request whose turn comes after its connection was replaced belongs to the replay.
     #[rstest]
     #[case::same_connection(0, true)]
     #[case::replaced_connection(1, false)]
@@ -1624,7 +1677,7 @@ mod tests {
 
     const TRADE_SUBSCRIBE: &str = r#"{"method":"subscribe","params":{"channel":"trade","asset_class":"derivatives","symbol":["PF_XBTUSD"]},"req_id":7}"#;
 
-    /// Kraken's rate limit refusal names no request, so a refused one only lacks an answer.
+    // Kraken's rate limit refusal names no request, so a refused one only lacks an answer.
     #[rstest]
     #[tokio::test]
     async fn test_unanswered_derivatives_subscribe_is_repeated() {
@@ -1686,7 +1739,7 @@ mod tests {
         assert!(feed.run().await.is_empty());
     }
 
-    /// The feed drops the rows of a released topic, so nothing is lost if Kraken refuses this.
+    // The feed drops the rows of a released topic, so nothing is lost if Kraken refuses this.
     #[rstest]
     #[tokio::test]
     async fn test_unanswered_derivatives_unsubscribe_is_not_repeated() {

@@ -1340,7 +1340,7 @@ pub struct FuturesTradeHistoryResponse {
     pub history: Vec<FuturesHistoryTrade>,
 }
 
-/// The identifiers of one trade from the trade history endpoint.
+/// The RFC 3339 timestamp and identifiers of a trade in Kraken Futures history.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FuturesHistoryTrade {
     pub time: String,
@@ -1557,8 +1557,8 @@ mod tests {
             .unwrap_or_else(|e| panic!("Failed to load test data from {path}: {e}"))
     }
 
-    /// Kraken documents index rows with no field but `symbol` guaranteed, and one of those must not
-    /// cost the prices of every contract.
+    // Kraken documents index rows with no field but `symbol` guaranteed, and one of those must not
+    // cost the prices of every contract.
     #[rstest]
     fn test_parse_futures_tickers_accepts_a_row_without_tag_and_pair() {
         let mut data: serde_json::Value =

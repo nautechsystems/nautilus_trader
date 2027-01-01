@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -33,7 +33,7 @@ use nautilus_core::{
     nanos::{DurationNanos, UnixNanos},
     time::AtomicTime,
 };
-use nautilus_live::{SocketControl, task::TaskSpawner};
+use nautilus_live::SocketControl;
 use nautilus_model::{
     data::{Data, IndexPriceUpdate, OrderBookDeltas, QuoteTick, TradeTick},
     identifiers::{ClientId, InstrumentId, TradeId},
@@ -46,7 +46,6 @@ use ustr::Ustr;
 
 use super::KrakenFuturesDataClient;
 use crate::{
-    book::sync::spawn_recovery,
     common::{
         consts::{KRAKEN_FUTURES_WS_PUBLIC_URL, KRAKEN_VENUE},
         enums::KrakenEnvironment,
@@ -54,6 +53,7 @@ use crate::{
         parse::parse_rfc3339_timestamp,
     },
     config::KrakenDataClientConfig,
+    data::{held_l2_subscriptions, spawn_l2_resyncs},
     http::{KrakenFuturesHttpClient, models::FuturesHistoryTrade},
     websocket::{
         error::KrakenWsError,
@@ -61,10 +61,11 @@ use crate::{
         spot_v2::{
             client::KrakenSpotWebSocketClient,
             enums::KrakenWsChannel,
-            level_2::{
-                BookRequest, BookRequests, L2BookState, L2Depths, L2ResyncRequest, L2Subscription,
+            level_2::{BookRequests, L2BookState, L2Depths, L2ResyncRequest, L2Subscription},
+            messages::{
+                KrakenSpotWsMessage, KrakenWsBookData, KrakenWsDerivativesTickerData,
+                KrakenWsTradeData,
             },
-            messages::{KrakenSpotWsMessage, KrakenWsBookData, KrakenWsDerivativesTickerData},
             parse::{
                 parse_derivatives_funding_rate, parse_derivatives_mark_price, parse_trade_tick,
             },
@@ -72,22 +73,22 @@ use crate::{
     },
 };
 
-/// The deepest book Kraken offers. Quotes and deltas share one stream and Kraken refuses a second
-/// depth for a symbol, so every book uses the same one.
+// The deepest book Kraken offers. Quotes and deltas share one stream and Kraken refuses a second
+// depth for a symbol, so every book uses the same one.
 const BOOK_DEPTH: u32 = 1_000;
 
 const INDEX_PRICE_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
-/// Ends an attempt that hangs well before the client's own timeout, so that a retry can replace it.
-/// The wait for the client's rate limit does not count.
+// Ends an attempt that hangs well before the client's own timeout, so that a retry can replace it.
+// The wait for the client's rate limit does not count.
 const REST_ATTEMPT_TIMEOUT_SECS: u64 = 3;
 
 const TRADE_HISTORY_PAGE: usize = 100;
 
-/// How long before a request a trade can print and still reach the live feed after it.
+// How long before a request a trade can print and still reach the live feed after it.
 const LIVE_TRADE_DELAY: DurationNanos = DurationNanos::from_secs(30);
 
-/// The public feed of the configured environment.
+// The public feed of the configured environment.
 #[derive(Clone, Debug)]
 pub(super) enum FuturesFeed {
     Unified(Box<KrakenSpotWebSocketClient>),
@@ -112,7 +113,7 @@ impl FuturesFeed {
         );
 
         if config.environment == KrakenEnvironment::Demo {
-            let ws = KrakenFuturesWebSocketClient::with_credentials(
+            let ws_client = KrakenFuturesWebSocketClient::with_credentials(
                 config.ws_public_url(),
                 config.heartbeat_interval_secs,
                 None,
@@ -122,7 +123,7 @@ impl FuturesFeed {
             )
             .with_socket_control(control);
 
-            return Ok(Self::V1(Box::new(ws)));
+            return Ok(Self::V1(Box::new(ws_client)));
         }
 
         // The v1 endpoint accepts the connection and then sends no data
@@ -142,77 +143,56 @@ impl FuturesFeed {
             ..config.clone()
         };
 
-        let ws = KrakenSpotWebSocketClient::new(config, cancellation_token, proxy_url)?
+        let ws_client = KrakenSpotWebSocketClient::new(config, cancellation_token, proxy_url)?
             .with_socket_control(control);
 
-        Ok(Self::Unified(Box::new(ws)))
+        Ok(Self::Unified(Box::new(ws_client)))
     }
 
     pub(super) async fn connect(&mut self) -> Result<(), KrakenWsError> {
         match self {
-            Self::Unified(ws) => ws.connect().await,
-            Self::V1(ws) => ws.connect_books().await,
+            Self::Unified(ws_client) => ws_client.connect().await,
+            Self::V1(ws_client) => ws_client.connect_books().await,
         }
     }
 
     pub(super) async fn wait_until_active(&self, timeout_secs: f64) -> Result<(), KrakenWsError> {
         match self {
-            Self::Unified(ws) => ws.wait_until_active(timeout_secs).await,
-            Self::V1(ws) => ws.wait_until_active(timeout_secs).await,
+            Self::Unified(ws_client) => ws_client.wait_until_active(timeout_secs).await,
+            Self::V1(ws_client) => ws_client.wait_until_active(timeout_secs).await,
         }
     }
 
     pub(super) async fn close(&mut self) -> Result<(), KrakenWsError> {
         match self {
-            Self::Unified(ws) => ws.close().await,
-            Self::V1(ws) => ws.close().await,
+            Self::Unified(ws_client) => ws_client.close().await,
+            Self::V1(ws_client) => ws_client.close().await,
         }
     }
 
     pub(super) fn begin_shutdown(&self) {
         match self {
-            Self::Unified(ws) => ws.begin_shutdown(),
-            Self::V1(ws) => ws.begin_shutdown(),
+            Self::Unified(ws_client) => ws_client.begin_shutdown(),
+            Self::V1(ws_client) => ws_client.begin_shutdown(),
         }
     }
 
     pub(super) async fn subscribe_trades(&self, id: InstrumentId) -> Result<(), KrakenWsError> {
         match self {
-            Self::Unified(ws) => ws.subscribe_trades(id).await,
-            Self::V1(ws) => ws.subscribe_trades(id).await,
+            Self::Unified(ws_client) => ws_client.subscribe_trades(id).await,
+            Self::V1(ws_client) => ws_client.subscribe_trades(id).await,
         }
     }
 
     pub(super) async fn unsubscribe_trades(&self, id: InstrumentId) -> Result<(), KrakenWsError> {
         match self {
-            Self::Unified(ws) => ws.unsubscribe_trades(id).await,
-            Self::V1(ws) => ws.unsubscribe_trades(id).await,
-        }
-    }
-
-    /// The Unified ticker carries no index price, which comes from the REST poll instead.
-    pub(super) async fn subscribe_index_price(
-        &self,
-        id: InstrumentId,
-    ) -> Result<(), KrakenWsError> {
-        match self {
-            Self::Unified(_) => Ok(()),
-            Self::V1(ws) => ws.subscribe_index_price(id).await,
-        }
-    }
-
-    pub(super) async fn unsubscribe_index_price(
-        &self,
-        id: InstrumentId,
-    ) -> Result<(), KrakenWsError> {
-        match self {
-            Self::Unified(_) => Ok(()),
-            Self::V1(ws) => ws.unsubscribe_index_price(id).await,
+            Self::Unified(ws_client) => ws_client.unsubscribe_trades(id).await,
+            Self::V1(ws_client) => ws_client.unsubscribe_trades(id).await,
         }
     }
 }
 
-/// Turns the frames of one Unified connection into data events.
+// Turns the frames of one Unified connection into data events.
 struct UnifiedSession {
     sender: EventSender<DataEvent>,
     instruments: Arc<AtomicMap<InstrumentId, InstrumentAny>>,
@@ -237,23 +217,7 @@ impl UnifiedSession {
                     self.publish_ticker(ticker, ts_init);
                 }
             }
-            KrakenSpotWsMessage::Trade(trades) => {
-                let instruments = self.instruments.load();
-
-                for trade in &trades {
-                    let Some(instrument) =
-                        lookup_instrument_in_snapshot(&instruments, trade.symbol.as_str())
-                    else {
-                        log::warn!("No instrument for symbol: {}", trade.symbol);
-                        continue;
-                    };
-
-                    match parse_trade_tick(trade, instrument, ts_init) {
-                        Ok(tick) => send(&self.sender, Data::Trade(tick)),
-                        Err(e) => log::error!("Failed to parse futures trade tick: {e}"),
-                    }
-                }
-            }
+            KrakenSpotWsMessage::Trade(trades) => self.publish_trades(&trades, ts_init),
             KrakenSpotWsMessage::Book { data, is_snapshot } => {
                 return data
                     .iter()
@@ -266,13 +230,10 @@ impl UnifiedSession {
                 error,
                 ..
             } => {
-                let request = self.book_requests.lock().remove(&req_id);
-                if let Some(request) = request {
-                    return self
-                        .handle_book_answer(req_id, request.symbol, success, error.as_deref())
-                        .into_iter()
-                        .collect();
-                }
+                return self
+                    .handle_book_answer(req_id, success, error.as_deref())
+                    .into_iter()
+                    .collect();
             }
             KrakenSpotWsMessage::Reconnected => {
                 self.books.reset_after_reconnect(Instant::now());
@@ -283,6 +244,24 @@ impl UnifiedSession {
         }
 
         Vec::new()
+    }
+
+    fn publish_trades(&self, trades: &[KrakenWsTradeData], ts_init: UnixNanos) {
+        let instruments = self.instruments.load();
+
+        for trade in trades {
+            let Some(instrument) =
+                lookup_instrument_in_snapshot(&instruments, trade.symbol.as_str())
+            else {
+                log::warn!("No instrument for symbol: {}", trade.symbol);
+                continue;
+            };
+
+            match parse_trade_tick(trade, instrument, ts_init) {
+                Ok(tick) => send(&self.sender, Data::Trade(tick)),
+                Err(e) => log::error!("Failed to parse futures trade tick: {e}"),
+            }
+        }
     }
 
     fn publish_ticker(&self, ticker: &KrakenWsDerivativesTickerData, ts_init: UnixNanos) {
@@ -321,6 +300,16 @@ impl UnifiedSession {
             return None;
         };
 
+        // A retry can close the gate between the replay acknowledgement and its snapshot.
+        let request = self.books.live_request.get(&instrument.id()).copied();
+
+        if is_snapshot
+            && let Some(req_id) = request
+            && self.book_requests.lock().contains_key(&req_id)
+        {
+            self.l2_depths.confirm_recovery(book.symbol, req_id)?;
+        }
+
         let outcome = self
             .books
             .process_book(
@@ -333,6 +322,12 @@ impl UnifiedSession {
             )
             .inspect_err(|e| log::error!("Failed to parse futures book: {e}"))
             .ok()?;
+
+        if (is_snapshot || outcome.resync.is_some())
+            && let Some(req_id) = request
+        {
+            self.book_requests.lock().remove(&req_id);
+        }
 
         if let Some(batch) = outcome.deltas {
             self.publish_book(book.symbol, batch, is_snapshot, ts_init);
@@ -392,7 +387,6 @@ impl UnifiedSession {
     fn handle_book_answer(
         &mut self,
         req_id: u64,
-        symbol: Ustr,
         success: bool,
         error: Option<&str>,
     ) -> Option<L2ResyncRequest> {
@@ -400,12 +394,15 @@ impl UnifiedSession {
         let now = Instant::now();
 
         if success {
+            // A recovery can retry between the acknowledgement and the replay snapshot.
+            let symbol = self.book_requests.lock().get(&req_id)?.symbol;
             let subscription = self.l2_depths.confirm_recovery(symbol, req_id)?;
             let instrument = lookup_instrument_in_snapshot(&instruments, symbol.as_str())?;
             self.books.start_stream(instrument.id(), subscription, now);
             return None;
         }
 
+        let symbol = self.book_requests.lock().remove(&req_id)?.symbol;
         let instrument = lookup_instrument_in_snapshot(&instruments, symbol.as_str())?;
         let reason = error.unwrap_or("no reason given");
 
@@ -418,45 +415,55 @@ impl UnifiedSession {
             .flatten()
     }
 
-    /// Returns the books whose snapshot is overdue and seeds the deltas of quiet ones.
+    // Returns the books whose snapshot is overdue and seeds the deltas of quiet ones.
     fn check_books(&mut self, now: Instant) -> Vec<L2ResyncRequest> {
-        let instruments = self.instruments.load();
-        let held: AHashMap<InstrumentId, L2Subscription> = self
-            .l2_depths
-            .held()
-            .into_iter()
-            .filter_map(|(symbol, subscription)| {
-                lookup_instrument_in_snapshot(&instruments, &symbol)
-                    .map(|instrument| (instrument.id(), subscription))
-            })
-            .collect();
+        let held = held_l2_subscriptions(&self.l2_depths, &self.instruments);
 
         {
-            let requests = self.book_requests.lock();
+            let mut requests = self.book_requests.lock();
             for (&id, subscription) in &held {
-                if requests
-                    .get(&subscription.latest_request)
-                    .is_some_and(BookRequest::is_queued)
+                if let Some(start) = requests
+                    .get_mut(&subscription.latest_request)
+                    .and_then(|request| request.snapshot_wait_start(now))
                 {
-                    self.books.sync.postpone(id, subscription.generation, now);
+                    self.books.sync.postpone(id, subscription.generation, start);
                 }
             }
         }
 
-        // Leaves only the books of current requests
         let overdue = self.books.overdue_snapshots(now, &held);
-        let ts_init = self.clock.get_time_ns();
 
-        for (instrument_id, book) in &self.books.books {
-            if self.book_instruments.contains(instrument_id)
-                && self.unseeded_books.lock().remove(instrument_id)
-            {
-                let deltas = book.to_deltas(book.ts_last, ts_init);
-                send(&self.sender, Data::BookDeltas(Box::new(deltas)));
+        // A new recovery has already waited for the initial write's snapshot.
+        if !overdue.is_empty() {
+            let mut requests = self.book_requests.lock();
+            for request in &overdue {
+                requests.remove(&held[&request.instrument_id].latest_request);
             }
         }
 
+        self.seed_books(&held);
         overdue
+    }
+
+    fn seed_books(&self, held: &AHashMap<InstrumentId, L2Subscription>) {
+        let ts_init = self.clock.get_time_ns();
+
+        for (id, book) in &self.books.books {
+            if !self.book_instruments.contains(id) {
+                continue;
+            }
+
+            self.l2_depths.with_current_request(
+                id.symbol.as_str(),
+                held[id].latest_request,
+                |_| {
+                    if self.unseeded_books.lock().remove(id) {
+                        let deltas = book.to_deltas(book.ts_last, ts_init);
+                        send(&self.sender, Data::BookDeltas(Box::new(deltas)));
+                    }
+                },
+            );
+        }
     }
 }
 
@@ -468,15 +475,15 @@ fn send(sender: &EventSender<DataEvent>, data: Data) {
 
 impl KrakenFuturesDataClient {
     pub(super) fn spawn_unified_handler(&mut self) -> anyhow::Result<()> {
-        let FuturesFeed::Unified(ws) = &mut self.ws else {
+        let FuturesFeed::Unified(ws_client) = &mut self.ws else {
             anyhow::bail!("The configured environment has no Unified WebSocket");
         };
 
         // Fails while a command holds a clone of the client, so held books are replayed after it
-        let stream = ws
+        let stream = ws_client
             .stream()
             .context("Failed to take futures WebSocket output receiver")?;
-        let ws = ws.clone();
+        let ws_client = ws_client.clone();
         let snapshot_timeout = Duration::from_secs(self.config.book_snapshot_timeout_secs);
 
         let mut session = UnifiedSession {
@@ -486,9 +493,9 @@ impl KrakenFuturesDataClient {
             book_instruments: Arc::clone(&self.book_instruments),
             unseeded_books: Arc::clone(&self.unseeded_books),
             last_quotes: Arc::clone(&self.last_quotes),
-            l2_depths: ws.l2_depths_handle(),
-            book_requests: ws.book_requests_handle(),
-            books: L2BookState::new(ws.validate_l2_checksum())
+            l2_depths: ws_client.l2_depths_handle(),
+            book_requests: ws_client.book_requests_handle(),
+            books: L2BookState::new(ws_client.validate_l2_checksum())
                 .with_snapshot_timeout(snapshot_timeout)
                 .with_arrival_order(),
             book_sequence: 0,
@@ -520,7 +527,15 @@ impl KrakenFuturesDataClient {
                     _ = watchdog.tick() => session.check_books(Instant::now()),
                 };
 
-                spawn_resyncs(&spawner, &ws, &mut session.books, snapshot_timeout, resyncs);
+                // Timing out a rate-limited write would put it at the back of the queue
+                spawn_l2_resyncs(
+                    &spawner,
+                    &ws_client,
+                    &mut session.books,
+                    snapshot_timeout,
+                    Duration::ZERO,
+                    resyncs,
+                );
             }
         };
 
@@ -529,12 +544,12 @@ impl KrakenFuturesDataClient {
             .context("failed to register Kraken Futures message handler")
     }
 
-    /// Opens or closes the book stream of `id` to match whether deltas or quotes hold it.
-    ///
-    /// The commands run in no fixed order, so each reads the holders when it runs. They take turns,
-    /// since two that both found the stream missing would each count as a holder of it.
-    pub(super) fn align_book(&self, ws: &KrakenSpotWebSocketClient, id: InstrumentId) {
-        let ws = ws.clone();
+    // Opens or closes the book stream of `id` to match whether deltas or quotes hold it.
+    //
+    // The commands run in no fixed order, so each reads the holders when it runs. They take turns,
+    // since two that both found the stream missing would each count as a holder of it.
+    pub(super) fn align_book(&self, ws_client: &KrakenSpotWebSocketClient, id: InstrumentId) {
+        let ws_client = ws_client.clone();
         let stream_align = Arc::clone(&self.stream_align);
         let quote_instruments = Arc::clone(&self.quote_instruments);
         let book_instruments = Arc::clone(&self.book_instruments);
@@ -543,29 +558,31 @@ impl KrakenFuturesDataClient {
             async move {
                 let _turn = stream_align.lock().await;
                 let wanted = quote_instruments.contains(&id) || book_instruments.contains(&id);
-                let held = ws.l2_depths_handle().get(id.symbol.as_str()).is_some();
-                match (wanted, held) {
-                    (true, false) => ws.subscribe_book(id, Some(BOOK_DEPTH)).await?,
-                    (false, true) => ws.unsubscribe_book(id).await?,
-                    _ => {}
-                }
+                let held = ws_client
+                    .l2_depths_handle()
+                    .get(id.symbol.as_str())
+                    .is_some();
 
-                Ok(())
+                match (wanted, held) {
+                    (true, false) => ws_client.subscribe_book(id, Some(BOOK_DEPTH)).await,
+                    (false, true) => ws_client.unsubscribe_book(id).await,
+                    _ => Ok(()),
+                }
             },
             "align book",
         );
     }
 
-    /// Opens or closes the ticker of `id` to match whether mark prices or funding rates hold it.
-    ///
-    /// Takes turns as [`Self::align_book`] does. Without a session this does nothing, since the next
-    /// connect aligns every held ticker.
-    pub(super) fn align_ticker(&self, ws: &KrakenSpotWebSocketClient, id: InstrumentId) {
+    // Opens or closes the ticker of `id` to match whether mark prices or funding rates hold it.
+    //
+    // Takes turns as [`Self::align_book`] does. Without a session this does nothing, since the next
+    // connect aligns every held ticker.
+    pub(super) fn align_ticker(&self, ws_client: &KrakenSpotWebSocketClient, id: InstrumentId) {
         if !self.is_connected() {
             return;
         }
 
-        let ws = ws.clone();
+        let ws_client = ws_client.clone();
         let stream_align = Arc::clone(&self.stream_align);
         let mark_instruments = Arc::clone(&self.mark_instruments);
         let funding_instruments = Arc::clone(&self.funding_instruments);
@@ -574,21 +591,20 @@ impl KrakenFuturesDataClient {
             async move {
                 let _turn = stream_align.lock().await;
                 let wanted = mark_instruments.contains(&id) || funding_instruments.contains(&id);
-                let held = ws.subscriptions_contains(&format!("ticker:{}", id.symbol));
-                let symbols = vec![id.symbol.inner()];
+                let channel = KrakenWsChannel::Ticker;
+                let symbol = id.symbol.inner();
+                let held = ws_client.is_subscribed(channel, symbol);
                 match (wanted, held) {
-                    (true, false) => ws.subscribe(KrakenWsChannel::Ticker, symbols, None).await?,
-                    (false, true) => ws.unsubscribe(KrakenWsChannel::Ticker, symbols).await?,
-                    _ => {}
+                    (true, false) => ws_client.subscribe(channel, vec![symbol], None).await,
+                    (false, true) => ws_client.unsubscribe(channel, vec![symbol]).await,
+                    _ => Ok(()),
                 }
-
-                Ok(())
             },
             "align ticker",
         );
     }
 
-    /// Serves index price subscriptions from one REST request for all contracts.
+    // Serves index price subscriptions from one REST request for all contracts.
     pub(super) fn spawn_index_price_poll(&self) -> anyhow::Result<()> {
         let http = self.http.clone();
         let sender = self.data_sender.clone();
@@ -639,6 +655,13 @@ impl KrakenFuturesDataClient {
                 };
 
                 failing = false;
+                let mut prices = AHashMap::with_capacity(response.tickers.len());
+                for ticker in &response.tickers {
+                    prices
+                        .entry(ticker.symbol.as_str())
+                        .or_insert(ticker.index_price);
+                }
+
                 let _publish_guard = instrument_publish_lock.lock();
 
                 if cancel.is_cancelled() {
@@ -654,14 +677,8 @@ impl KrakenFuturesDataClient {
                 let instruments = instruments.load();
                 for id in index_instruments.load().iter() {
                     let price = instruments.get(id).and_then(|instrument| {
-                        response
-                            .tickers
-                            .iter()
-                            .find(|ticker| ticker.symbol == id.symbol.as_str())
-                            .and_then(|ticker| ticker.index_price)
-                            .and_then(|index| {
-                                Price::from_decimal_dp(index, instrument.price_precision()).ok()
-                            })
+                        let index = prices.get(id.symbol.as_str()).copied().flatten()?;
+                        Price::from_decimal_dp(index, instrument.price_precision()).ok()
                     });
 
                     let Some(price) = price else {
@@ -684,11 +701,11 @@ impl KrakenFuturesDataClient {
     }
 }
 
-/// Gives requested trades the ID and time the Unified WebSocket has for them.
-///
-/// The data engine drops a live trade that a warm-up request also returns by these two fields, and
-/// the endpoint behind `request_trades` has neither. Trades too old to have a live copy after
-/// `requested_at` can keep what they came with.
+// Gives requested trades the ID and time the Unified WebSocket has for them.
+//
+// The data engine drops a live trade that a warm-up request also returns by these two fields, and
+// the endpoint behind `request_trades` has neither. Trades too old to have a live copy after
+// `requested_at` can keep what they came with.
 pub(super) async fn match_trades_to_feed(
     http: &KrakenFuturesHttpClient,
     instrument_id: InstrumentId,
@@ -713,7 +730,7 @@ pub(super) async fn match_trades_to_feed(
     }
 }
 
-/// Reads the trade history back to `from`, newest page first.
+// Reads the trade history back to `from`, newest page first.
 async fn read_feed_ids(
     http: &KrakenFuturesHttpClient,
     symbol: &str,
@@ -727,13 +744,7 @@ async fn read_feed_ids(
             .inner
             .get_trade_history(symbol, last_time, Some(REST_ATTEMPT_TIMEOUT_SECS))
             .await?;
-        apply_feed_ids(&page.history, trades);
-
-        let oldest = page
-            .history
-            .iter()
-            .filter_map(|trade| parse_rfc3339_timestamp(&trade.time, "history.time").ok())
-            .min()
+        let oldest = apply_feed_ids(&page.history, trades)
             .filter(|oldest| *oldest >= from && page.history.len() >= TRADE_HISTORY_PAGE);
 
         let Some(oldest) = oldest else {
@@ -760,16 +771,26 @@ async fn read_feed_ids(
     }
 }
 
-fn apply_feed_ids(history: &[FuturesHistoryTrade], trades: &mut [TradeTick]) {
-    let streamed: AHashMap<TradeId, (TradeId, UnixNanos)> = history
-        .iter()
-        .filter_map(|trade| {
-            let uid = TradeId::new_checked(trade.uid.as_deref()?).ok()?;
-            let trade_id = TradeId::new_checked(trade.sequence_id.as_deref()?).ok()?;
-            let ts_event = parse_rfc3339_timestamp(&trade.time, "history.time").ok()?;
-            Some((uid, (trade_id, ts_event)))
-        })
-        .collect();
+fn apply_feed_ids(history: &[FuturesHistoryTrade], trades: &mut [TradeTick]) -> Option<UnixNanos> {
+    let mut streamed = AHashMap::with_capacity(history.len());
+    let mut oldest = None;
+
+    for trade in history {
+        let Ok(time) = parse_rfc3339_timestamp(&trade.time, "history.time") else {
+            continue;
+        };
+
+        // A row without identifiers still advances the history cursor
+        oldest = Some(time.min(oldest.unwrap_or(time)));
+
+        if let Some(uid) = trade.uid.as_deref()
+            && let Some(sequence) = trade.sequence_id.as_deref()
+            && let Ok(uid) = TradeId::new_checked(uid)
+            && let Ok(id) = TradeId::new_checked(sequence)
+        {
+            streamed.insert(uid, (id, time));
+        }
+    }
 
     for trade in trades {
         if let Some((trade_id, ts_event)) = streamed.get(&trade.trade_id) {
@@ -777,47 +798,8 @@ fn apply_feed_ids(history: &[FuturesHistoryTrade], trades: &mut [TradeTick]) {
             trade.ts_event = *ts_event;
         }
     }
-}
 
-fn spawn_resyncs(
-    spawner: &TaskSpawner,
-    ws: &KrakenSpotWebSocketClient,
-    books: &mut L2BookState,
-    timeout: Duration,
-    requests: Vec<L2ResyncRequest>,
-) {
-    for request in requests {
-        let id = request.instrument_id;
-
-        let Some(recovery) = books
-            .sync
-            .get_mut(id)
-            .filter(|book| book.position().is_none())
-            .and_then(|book| book.claim())
-        else {
-            continue;
-        };
-
-        ws.register_l2_recovery(id, request.generation, &recovery);
-        let ws = ws.clone();
-
-        // The write waits for the venue limit behind other requests, and a timeout there would send
-        // it to the back of the queue. The queue ends every write.
-        let write_timeout = Duration::ZERO;
-
-        spawn_recovery(
-            spawner,
-            recovery,
-            id,
-            timeout,
-            write_timeout,
-            move |cancel, _| {
-                let ws = ws.clone();
-
-                async move { ws.recover_l2_book(id, request.generation, cancel).await }
-            },
-        );
-    }
+    oldest
 }
 
 #[cfg(test)]
@@ -865,7 +847,10 @@ mod tests {
             parse::parse_futures_instrument,
         },
         http::models::FuturesInstrumentsResponse,
-        websocket::spot_v2::{level_2::compute_checksum, messages::KrakenWsRawMessage},
+        websocket::spot_v2::{
+            level_2::{BookRequest, compute_checksum},
+            messages::KrakenWsRawMessage,
+        },
     };
 
     const XBT: &str = "PF_XBTUSD";
@@ -932,7 +917,7 @@ mod tests {
         }
     }
 
-    /// The kinds of a run of events, with the deltas marked as a snapshot or an update.
+    // The kinds of a run of events, with the deltas marked as a snapshot or an update.
     fn kinds(events: &[Data]) -> Vec<&'static str> {
         events
             .iter()
@@ -951,7 +936,7 @@ mod tests {
             .collect()
     }
 
-    /// A session without a socket, fed the messages the handler would pass on.
+    // A session without a socket, fed the messages the handler would pass on.
     struct Harness {
         session: UnifiedSession,
         receiver: tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
@@ -1002,7 +987,7 @@ mod tests {
             harness
         }
 
-        /// Holds the book for deltas, as `subscribe_book_deltas` does.
+        // Holds the book for deltas, as `subscribe_book_deltas` does.
         fn join_deltas(&self) {
             self.session.unseeded_books.lock().insert(xbt());
             self.session.book_instruments.insert(xbt());
@@ -1034,7 +1019,7 @@ mod tests {
             self.session.handle(book_data(message))
         }
 
-        /// An update with the checksum the local book has once `bids` and `asks` are applied.
+        // An update with the checksum the local book has once `bids` and `asks` are applied.
         fn valid_update(&self, bids: Value, asks: Value) -> Value {
             let mut update = captured_updates().pop().unwrap();
             update["data"][0]["bids"] = bids;
@@ -1193,8 +1178,37 @@ mod tests {
         assert_eq!(kinds(&harness.events()), ["quote", "snapshot"]);
     }
 
-    /// The quote is sent again with the replacement book even when it has not changed, since
-    /// consumers cannot tell a quote that still holds from one that went stale.
+    #[rstest]
+    #[case::corrupt_snapshot(captured_snapshot())]
+    #[case::missing_snapshot(captured_updates().remove(0))]
+    fn test_failed_initial_book_releases_the_request(#[case] mut frame: Value) {
+        let mut harness = Harness::new(true, true);
+        harness.session.books = L2BookState::new(true)
+            .with_snapshot_timeout(Duration::ZERO)
+            .with_arrival_order();
+        harness.subscribe(1);
+        drop(
+            harness
+                .session
+                .book_requests
+                .lock()
+                .get_mut(&1)
+                .unwrap()
+                .start_write(),
+        );
+        harness.answer(1, None);
+        frame["data"][0]["checksum"] = json!(1);
+
+        let requests = harness.book(&frame);
+
+        assert!(harness.session.book_requests.lock().is_empty());
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].instrument_id, xbt());
+        assert!(harness.events().is_empty());
+    }
+
+    // The quote is sent again with the replacement book even when it has not changed, since
+    // consumers cannot tell a quote that still holds from one that went stale.
     #[rstest]
     fn test_checksum_mismatch_stops_the_book_until_a_new_snapshot() {
         let mut harness = Harness::synced(true, true);
@@ -1258,12 +1272,13 @@ mod tests {
         assert_eq!(harness.session.check_books(late).len(), expected);
     }
 
-    /// The write ends when it is sent, fails or is dropped. Kraken may never answer it, so the
-    /// deadline must run from there.
+    // The write ends when it is sent, fails or is dropped. Kraken may never answer it, so the
+    // deadline must run from there.
     #[rstest]
     #[case::bounded(10, 1)]
     #[case::disabled(0, 0)]
-    fn test_snapshot_deadline_starts_when_the_write_ends(
+    #[tokio::test(start_paused = true)]
+    async fn test_snapshot_deadline_starts_when_the_write_ends(
         #[case] timeout: u64,
         #[case] expected: usize,
     ) {
@@ -1279,24 +1294,23 @@ mod tests {
             .get_mut(&1)
             .unwrap()
             .start_write();
-        let now = Instant::now();
-        let ended = now + Duration::from_secs(60);
-
-        assert!(harness.session.check_books(now).is_empty());
-        assert!(harness.session.check_books(ended).is_empty());
+        assert!(harness.session.check_books(Instant::now()).is_empty());
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert!(harness.session.check_books(Instant::now()).is_empty());
+        tokio::time::advance(Duration::from_millis(90)).await;
         drop(write);
+        let deadline = Instant::now() + Duration::from_secs(10);
+
         assert!(
             harness
                 .session
-                .check_books(ended + Duration::from_secs(9))
+                .check_books(deadline - Duration::from_nanos(1))
                 .is_empty()
         );
+        assert_eq!(harness.session.check_books(deadline).len(), expected);
         assert_eq!(
-            harness
-                .session
-                .check_books(ended + Duration::from_secs(11))
-                .len(),
-            expected
+            harness.session.book_requests.lock().contains_key(&1),
+            timeout == 0
         );
     }
 
@@ -1309,7 +1323,7 @@ mod tests {
         Recovering,
     }
 
-    /// Deltas that join a book held for quotes must start from a whole book, whatever its state.
+    // Deltas that join a book held for quotes must start from a whole book, whatever its state.
     #[rstest]
     #[case::pending(Join::Pending)]
     #[case::busy(Join::Busy)]
@@ -1403,6 +1417,20 @@ mod tests {
     }
 
     #[rstest]
+    fn test_quiet_book_seed_requires_the_current_request() {
+        let mut harness = Harness::synced(true, false);
+        harness.join_deltas();
+        let session = &harness.session;
+        let held = held_l2_subscriptions(&session.l2_depths, &session.instruments);
+        session.l2_depths.retire_requests(2);
+
+        session.seed_books(&held);
+
+        assert!(session.unseeded_books.lock().contains(&xbt()));
+        assert!(harness.events().is_empty());
+    }
+
+    #[rstest]
     fn test_reconnect_drops_the_books_and_quotes_of_the_old_connection() {
         let mut harness = Harness::synced(true, true);
 
@@ -1412,7 +1440,63 @@ mod tests {
 
         harness.subscribe(2);
         harness.answer(2, None);
+        assert!(harness.session.book_requests.lock().contains_key(&2));
+
         harness.book(&captured_snapshot());
+        assert!(harness.session.book_requests.lock().is_empty());
+        assert_eq!(kinds(&harness.events()), ["quote", "snapshot"]);
+
+        // The eleventh bid is outside the ten levels covered by the checksum.
+        let update = harness.valid_update(json!([{"price": 48239, "qty": 3.25}]), json!([]));
+        assert!(harness.book(&update).is_empty());
+        let events = harness.events();
+        assert_eq!(kinds(&events), ["update"]);
+
+        let Data::BookDeltas(deltas) = &events[0] else {
+            unreachable!()
+        };
+
+        assert_eq!(deltas.deltas.len(), 1);
+        assert_eq!(deltas.deltas[0].order.price, Price::from("48239"));
+        assert_eq!(deltas.deltas[0].order.size, Quantity::from("3.25"));
+    }
+
+    #[rstest]
+    fn test_retry_between_replay_ack_and_snapshot_accepts_the_book() {
+        let mut harness = Harness::new(true, true);
+        harness.subscribe(1);
+        harness.answer(1, None);
+        let generation = harness
+            .session
+            .l2_depths
+            .subscription(XBT)
+            .unwrap()
+            .generation;
+        let episode = harness
+            .session
+            .books
+            .sync
+            .get_mut(xbt())
+            .unwrap()
+            .claim()
+            .unwrap();
+        harness
+            .session
+            .l2_depths
+            .register_recovery(Ustr::from(XBT), generation, &episode);
+        harness.session.handle(KrakenSpotWsMessage::Reconnected);
+        harness.session.l2_depths.begin_replay(XBT, 2).unwrap();
+        harness
+            .session
+            .book_requests
+            .lock()
+            .insert(2, BookRequest::new(Ustr::from(XBT)));
+        harness.answer(2, None);
+        assert!(episode.begin_replacement());
+
+        harness.book(&captured_snapshot());
+
+        assert!(episode.is_accepted());
         assert_eq!(kinds(&harness.events()), ["quote", "snapshot"]);
     }
 
@@ -1475,9 +1559,9 @@ mod tests {
     enum History {
         Served,
         Refused,
-        /// Never answers the first request.
+        // Never answers the first request.
         HangingOnce,
-        /// Answers every request with the newest trades.
+        // Answers every request with the newest trades.
         Unpaged,
     }
 
@@ -1494,16 +1578,16 @@ mod tests {
     }
 
     struct VenueState {
-        /// Each request with the number of the connection it came on.
-        requests: tokio::sync::mpsc::UnboundedSender<(usize, Value)>,
-        /// Frames for the open connection; dropping the sender closes it.
+        // Each request with the number of the connection it came on.
+        requests: tokio::sync::mpsc::UnboundedSender<(usize, Value, Instant)>,
+        // Frames for the open connection; dropping the sender closes it.
         socket: Mutex<Option<tokio::sync::mpsc::UnboundedSender<String>>>,
         instruments: Mutex<Value>,
         tickers: Mutex<Value>,
-        /// Answers with a status the HTTP client does not retry.
+        // Answers with a status the HTTP client does not retry.
         fail_tickers: AtomicBool,
         history: Mutex<History>,
-        /// Replaces the captured trades of both trade endpoints unless it is empty.
+        // Replaces the captured trades of both trade endpoints unless it is empty.
         recent_trades: Mutex<Vec<RecentTrade>>,
         history_requests: AtomicUsize,
         hold_executions: AtomicBool,
@@ -1513,11 +1597,11 @@ mod tests {
         connections: AtomicUsize,
     }
 
-    /// Kraken's Futures REST and Unified WebSocket endpoints on one local port.
+    // Kraken's Futures REST and Unified WebSocket endpoints on one local port.
     struct Venue {
         url: String,
         state: Arc<VenueState>,
-        requests: tokio::sync::mpsc::UnboundedReceiver<(usize, Value)>,
+        requests: tokio::sync::mpsc::UnboundedReceiver<(usize, Value, Instant)>,
     }
 
     async fn serve_tickers(State(state): State<Arc<VenueState>>) -> Response {
@@ -1562,10 +1646,9 @@ mod tests {
         Json(response).into_response()
     }
 
-    /// Serves the 100 newest trades before `lastTime`, as Kraken does.
+    // Serves the 100 newest trades before `lastTime`, as Kraken does.
     fn history_page(recent: &[RecentTrade], last_time: Option<&String>) -> Value {
         let before = last_time.map(|time| time.parse::<Timestamp>().unwrap());
-
         let mut page: Vec<_> = recent
             .iter()
             .rev()
@@ -1628,7 +1711,7 @@ mod tests {
                         && let Ok(request) = serde_json::from_str::<Value>(&text)
                         && request["method"] != "ping"
                     {
-                        let _ = state.requests.send((connection, request));
+                        let _ = state.requests.send((connection, request, Instant::now()));
                     }
                 }
             }
@@ -1728,14 +1811,14 @@ mod tests {
             self.numbered_request().await.1
         }
 
-        async fn numbered_request(&mut self) -> (usize, Value) {
+        async fn numbered_request(&mut self) -> (usize, Value, Instant) {
             tokio::time::timeout(WAIT, self.requests.recv())
                 .await
                 .expect("no request in time")
                 .unwrap()
         }
 
-        /// Confirms a book `request` and, if it subscribes, answers with a snapshot.
+        // Confirms a book `request` and, if it subscribes, answers with a snapshot.
         fn serve_book(&self, request: &Value) {
             let symbol = &request["params"]["symbol"][0];
             self.send(&json!({
@@ -1754,7 +1837,7 @@ mod tests {
             }
         }
 
-        /// The next request, which must be `method` for the XBT book, confirmed as Kraken does.
+        // The next request, which must be `method` for the XBT book, confirmed as Kraken does.
         async fn book_request(&mut self, method: &str) -> u64 {
             let request = self.request().await;
             assert_eq!(request["method"], method, "{request}");
@@ -1784,7 +1867,7 @@ mod tests {
             socket.as_ref().unwrap().send(frame.to_string()).unwrap();
         }
 
-        /// Lists `count` more contracts with the terms of XBT.
+        // Lists `count` more contracts with the terms of XBT.
         fn list_contracts(&self, count: usize) -> Vec<InstrumentId> {
             let mut page = self.state.instruments.lock();
             let rows = page["instruments"].as_array_mut().unwrap();
@@ -1810,7 +1893,7 @@ mod tests {
         }
     }
 
-    /// Sets the client's clock to when the captured trades are `age` old.
+    // Sets the client's clock to when the captured trades are `age` old.
     fn age_captured_trades(client: &mut KrakenFuturesDataClient, age: DurationNanos) {
         let now = UnixNanos::from(CAPTURED_TRADE_TIME) + age;
         client.clock = Box::leak(Box::new(AtomicTime::new(false, now)));
@@ -1823,7 +1906,7 @@ mod tests {
             .collect()
     }
 
-    /// The next `count` data events, ignoring instrument definitions.
+    // The next `count` data events, ignoring instrument definitions.
     async fn next_data(
         receiver: &mut tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
         count: usize,
@@ -1913,8 +1996,8 @@ mod tests {
         client.disconnect().await.unwrap();
     }
 
-    /// The v1 endpoint accepts the connection and answers no Unified request, so an override kept
-    /// from v1 would leave the client connected without data.
+    // The v1 endpoint accepts the connection and answers no Unified request, so an override kept
+    // from v1 would leave the client connected without data.
     #[rstest]
     #[case::kraken(KrakenEnvironment::Live, KRAKEN_FUTURES_WS_URL, false)]
     #[case::proxied(KrakenEnvironment::Live, "ws://localhost:9000/kraken/ws/v1/", false)]
@@ -1952,8 +2035,8 @@ mod tests {
         }
     }
 
-    /// Kraken sends no heartbeat until something is subscribed, so silence must not cost the
-    /// connection, whatever timeout is set for Spot.
+    // Kraken sends no heartbeat until something is subscribed, so silence must not cost the
+    // connection, whatever timeout is set for Spot.
     #[rstest]
     #[tokio::test]
     async fn test_silent_feed_keeps_its_connection() {
@@ -2038,9 +2121,9 @@ mod tests {
         }
     }
 
-    /// An unsubscribe can come without its subscribe or run ahead of it. Neither may close the
-    /// ticker the other data type still holds. The v1 feed counts per command, so only the first
-    /// has a fixed outcome there.
+    // An unsubscribe can come without its subscribe or run ahead of it. Neither may close the
+    // ticker the other data type still holds. The v1 feed counts per command, so only the first
+    // has a fixed outcome there.
     #[rstest]
     #[case::mark_leaves_funding(TickerHolder::Funding, TickerHolder::Mark)]
     #[case::funding_leaves_mark(TickerHolder::Mark, TickerHolder::Funding)]
@@ -2086,7 +2169,7 @@ mod tests {
         client.disconnect().await.unwrap();
     }
 
-    /// Kraken refuses requests past about 25 in a second without naming them, so none may be sent.
+    // Kraken refuses requests past about 25 in a second without naming them, so none may be sent.
     #[rstest]
     #[tokio::test]
     async fn test_subscriptions_stay_below_the_venue_limit() {
@@ -2106,10 +2189,8 @@ mod tests {
         }
 
         let mut arrivals = Vec::new();
-
         for _ in 0..2 * LIMIT {
-            venue.request().await;
-            arrivals.push(Instant::now());
+            arrivals.push(venue.numbered_request().await.2);
         }
 
         let fastest = arrivals
@@ -2121,7 +2202,7 @@ mod tests {
         client.disconnect().await.unwrap();
     }
 
-    /// Requests wait for the venue limit, which must not delay the frames of the open streams.
+    // Requests wait for the venue limit, which must not delay the frames of the open streams.
     #[rstest]
     #[tokio::test]
     async fn test_requests_waiting_for_the_limit_do_not_hold_up_market_data() {
@@ -2164,8 +2245,8 @@ mod tests {
         client.disconnect().await.unwrap();
     }
 
-    /// A book whose request still waits for the venue limit has no snapshot to miss, on the first
-    /// connection or on a replacement.
+    // A book whose request still waits for the venue limit has no snapshot to miss, on the first
+    // connection or on a replacement.
     #[rstest]
     #[tokio::test]
     async fn test_queued_books_are_requested_once_a_connection() {
@@ -2203,7 +2284,7 @@ mod tests {
         client.disconnect().await.unwrap();
     }
 
-    /// The replay covers every request the old connection still queued.
+    // The replay covers every request the old connection still queued.
     #[rstest]
     #[tokio::test]
     async fn test_queued_requests_are_not_repeated_after_a_reconnect() {
@@ -2226,7 +2307,7 @@ mod tests {
         venue.drop_connection();
         let mut replayed = Vec::new();
         while replayed.len() < TRADES {
-            if let (2, request) = venue.numbered_request().await {
+            if let (2, request, _) = venue.numbered_request().await {
                 replayed.push(request["params"]["symbol"][0].to_string());
             }
         }
@@ -2238,7 +2319,7 @@ mod tests {
         client.disconnect().await.unwrap();
     }
 
-    /// A replacement that waits for the venue limit keeps its place, however long the queue takes.
+    // A replacement that waits for the venue limit keeps its place, however long the queue takes.
     #[rstest]
     #[tokio::test]
     async fn test_queued_replacement_keeps_its_place() {
@@ -2305,8 +2386,8 @@ mod tests {
         client.disconnect().await.unwrap();
     }
 
-    /// A recovery that finds its book in the replay queue waits for that request instead of
-    /// replacing it.
+    // A recovery that finds its book in the replay queue waits for that request instead of
+    // replacing it.
     #[rstest]
     #[tokio::test]
     async fn test_recovering_books_keep_their_place_in_the_replay() {
@@ -2337,6 +2418,7 @@ mod tests {
 
         let mut corrupt = captured_updates().remove(0);
         corrupt["data"][0]["checksum"] = json!(1);
+
         for index in 0..BOOKS {
             corrupt["data"][0]["symbol"] = json!(format!("PF_T{index}USD"));
             venue.send(&corrupt);
@@ -2347,7 +2429,7 @@ mod tests {
         venue.drop_connection();
         let mut replayed = Vec::new();
         while replayed.len() < BOOKS {
-            if let (2, request) = venue.numbered_request().await {
+            if let (2, request, _) = venue.numbered_request().await {
                 assert_eq!(request["method"], "subscribe", "{request}");
                 venue.serve_book(&request);
                 replayed.push(request["params"]["symbol"][0].to_string());
@@ -2363,7 +2445,7 @@ mod tests {
         client.disconnect().await.unwrap();
     }
 
-    /// Kraken refuses a second depth for a symbol, so the requested one must not reach the wire.
+    // Kraken refuses a second depth for a symbol, so the requested one must not reach the wire.
     #[rstest]
     #[case(None)]
     #[case(Some(10))]
@@ -2425,7 +2507,7 @@ mod tests {
 
         let mut open = false;
 
-        while let Ok(Some((_, request))) =
+        while let Ok(Some((_, request, _))) =
             tokio::time::timeout(Duration::from_millis(300), venue.requests.recv()).await
         {
             let subscribe = request["method"] == "subscribe";
@@ -2478,8 +2560,8 @@ mod tests {
         Reconnect,
     }
 
-    /// A recovery that lost its reason must neither reopen a released book nor request a replayed
-    /// one twice.
+    // A recovery that lost its reason must neither reopen a released book nor request a replayed
+    // one twice.
     #[rstest]
     #[case::unsubscribe(Interruption::Unsubscribe)]
     #[case::reconnect(Interruption::Reconnect)]
@@ -2582,7 +2664,7 @@ mod tests {
         Reset,
     }
 
-    /// A stopped client resumes what it held, while a disconnect or a reset lets go of it.
+    // A stopped client resumes what it held, while a disconnect or a reset lets go of it.
     #[rstest]
     #[case::stop(Ending::Stop)]
     #[case::disconnect(Ending::Disconnect)]
@@ -2627,8 +2709,8 @@ mod tests {
         client.disconnect().await.unwrap();
     }
 
-    /// A stopped client resumes the ticker it still holds when it connects again, while a disconnect
-    /// or a reset lets go of it.
+    // A stopped client resumes the ticker it still holds when it connects again, while a disconnect
+    // or a reset lets go of it.
     #[rstest]
     #[case::stop(Ending::Stop)]
     #[case::disconnect(Ending::Disconnect)]
@@ -2735,7 +2817,7 @@ mod tests {
         MissingPrice,
     }
 
-    /// One bad answer or contract must not stop the prices of the others.
+    // One bad answer or contract must not stop the prices of the others.
     #[rstest]
     #[case::refused(Outage::Refused)]
     #[case::hanging(Outage::Hanging)]
@@ -2858,8 +2940,8 @@ mod tests {
         }
     }
 
-    /// The data engine drops a live trade that a warm-up request also returns by its ID and event
-    /// time, so a requested trade must carry both as the feed does.
+    // The data engine drops a live trade that a warm-up request also returns by its ID and event
+    // time, so a requested trade must carry both as the feed does.
     #[rstest]
     #[case::live(KrakenEnvironment::Live, History::Served, true)]
     #[case::history_refused(KrakenEnvironment::Live, History::Refused, false)]
@@ -2918,8 +3000,8 @@ mod tests {
         client.disconnect().await.unwrap();
     }
 
-    /// Many contracts can warm up at once, and the wait for the client's own request limit must not
-    /// count as an answer that is late.
+    // Many contracts can warm up at once, and the wait for the client's own request limit must not
+    // count as an answer that is late.
     #[rstest]
     #[tokio::test]
     async fn test_requested_trades_match_the_feed_in_a_burst() {
@@ -3030,8 +3112,8 @@ mod tests {
         next_trades(receiver).await
     }
 
-    /// Requests the trades in `sent`, and checks that all but the `unmatched` ones carry the ID and
-    /// time of the feed.
+    // Requests the trades in `sent`, and checks that all but the `unmatched` ones carry the ID and
+    // time of the feed.
     async fn assert_requested_trades_match(
         history: History,
         sent: &[RecentTrade],
@@ -3040,11 +3122,12 @@ mod tests {
     ) {
         let venue = Venue::start().await;
         let (mut client, mut receiver) = venue.client(KrakenEnvironment::Live);
+        client.clock = Box::leak(Box::new(AtomicTime::new(false, START)));
         client.connect().await.unwrap();
         *venue.state.history.lock() = history;
         venue.state.recent_trades.lock().extend_from_slice(sent);
 
-        let start = Timestamp::now() - Duration::from_secs(120);
+        let start = Timestamp::from(START) - Duration::from_secs(120);
         let trades = requested_trades(&client, &mut receiver, start).await;
         assert_eq!(trades.len(), sent.len());
 
@@ -3069,8 +3152,28 @@ mod tests {
         client.disconnect().await.unwrap();
     }
 
-    /// Every trade a live copy can still follow needs the feed's ID, also when one history page is
-    /// too short and when trades of one instant fall on two pages.
+    #[rstest]
+    fn test_history_cursor_includes_trades_without_identifiers() {
+        let history = [
+            FuturesHistoryTrade {
+                time: "2026-12-28T12:29:15Z".to_string(),
+                uid: Some("abc".to_string()),
+                sequence_id: Some("123".to_string()),
+            },
+            FuturesHistoryTrade {
+                time: CAPTURED_TRADE_TIME.to_string(),
+                uid: None,
+                sequence_id: None,
+            },
+        ];
+
+        let oldest = apply_feed_ids(&history, &mut []);
+
+        assert_eq!(oldest, Some(UnixNanos::from(CAPTURED_TRADE_TIME)));
+    }
+
+    // Every trade a live copy can still follow needs the feed's ID, also when one history page is
+    // too short and when trades of one instant fall on two pages.
     #[rstest]
     #[case::several_pages(600, 3, 4, 203)]
     #[case::part_of_a_page(50, 3, 1, 0)]
@@ -3081,7 +3184,7 @@ mod tests {
         #[case] pages: usize,
         #[case] unmatched: usize,
     ) {
-        let now = Timestamp::now();
+        let now = Timestamp::from(START) - Duration::from_nanos(123_456);
 
         let sent: Vec<_> = (0..count)
             .map(|index| RecentTrade {
@@ -3093,8 +3196,8 @@ mod tests {
         assert_requested_trades_match(History::Served, &sent, 0..unmatched, pages).await;
     }
 
-    /// Kraken lists at most a page of trades for one instant. Only what is beyond that keeps its
-    /// UUID, not the trades before it.
+    // Kraken lists at most a page of trades for one instant. Only what is beyond that keeps its
+    // UUID, not the trades before it.
     #[rstest]
     #[case::one_instant(&[150], Duration::ZERO, 5..55, 3)]
     #[case::exactly_a_page(&[100], Duration::ZERO, 0..0, 3)]
@@ -3107,7 +3210,7 @@ mod tests {
         #[case] unmatched: Range<usize>,
         #[case] pages: usize,
     ) {
-        let whole_millisecond = Timestamp::now().as_millisecond() - 1_000;
+        let whole_millisecond = Timestamp::from(START).as_millisecond() - 1_000;
         let burst = Timestamp::from_millisecond(whole_millisecond).unwrap();
         let mut times = vec![burst - Duration::from_secs(1); 5];
 
@@ -3126,11 +3229,11 @@ mod tests {
         assert_requested_trades_match(History::Served, &sent, unmatched, pages).await;
     }
 
-    /// The lookup must end when a page does not lead further back.
+    // The lookup must end when a page does not lead further back.
     #[rstest]
     #[tokio::test]
     async fn test_unpaged_history_ends_the_lookup() {
-        let now = Timestamp::now();
+        let now = Timestamp::from(START) - Duration::from_nanos(123_456);
 
         let sent: Vec<_> = (0..150)
             .map(|index| RecentTrade {

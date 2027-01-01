@@ -875,7 +875,7 @@ mod tests {
         )
     }
 
-    /// Kraken names only the fields a contract has a value for, so a missing one is no error.
+    // Kraken names only the fields a contract has a value for, so a missing one is no error.
     #[rstest]
     #[case::perpetual(
         include_str!("../../../test_data/ws_unified_ticker_perpetual.json"),

@@ -47,6 +47,11 @@ Released on TBD (UTC).
 - Changed exhaustive `FinFeedDataClientConfig` literals to require `ws` (use `..Default::default()`)
 - Changed exhaustive `GridNewsEvent` literals to require `withheld`
 - Changed exhaustive Kalshi client config literals to require `base_url_http_read` (`None`) (#6065), thanks @wangschien
+- Changed live Kraken Futures to Unified WebSocket. Remove v1 `ws_public_url` overrides (#6056), thanks @zhaow-de
+- Changed `KrakenWsChannelParams` literals to require `asset_class`. Use `None` for Spot (#6056), thanks @zhaow-de
+- Changed live Kraken Futures `TradeTick.trade_id` to use numeric feed IDs (#6056), thanks @zhaow-de
+- Changed exhaustive matches to cover `KrakenAssetClass::Derivatives` (#6056), thanks @zhaow-de
+- Changed exhaustive matches to cover `KrakenSpotWsMessage::DerivativesTicker` (#6056), thanks @zhaow-de
 
 ### Security
 

@@ -35,7 +35,7 @@ use nautilus_model::{
     orderbook::{OrderBook, analysis::book_check_integrity},
 };
 use parking_lot::Mutex;
-use tokio_util::sync::{CancellationToken, DropGuard};
+use tokio_util::sync::CancellationToken;
 use ustr::Ustr;
 
 use super::{
@@ -277,21 +277,29 @@ impl L2Depths {
     }
 }
 
-/// Book subscription symbols keyed by the request IDs awaiting a venue acknowledgement.
+// Book subscriptions awaiting acknowledgement or, on Unified, their first snapshot.
 pub(crate) type BookRequests = Arc<Mutex<AHashMap<u64, BookRequest>>>;
+
+pub(super) type BookWriteEnd = tokio::sync::watch::Receiver<Option<Instant>>;
 
 #[derive(Debug)]
 pub(crate) struct BookRequest {
     pub(crate) symbol: Ustr,
     pub(crate) cancel: CancellationToken,
-    write: Option<CancellationToken>,
+    pub(super) write: Option<BookWriteEnd>,
 }
 
-/// The queued write of a [`BookRequest`], which counts as queued until this is dropped.
+// The queued write of a `BookRequest`, which counts as queued until this is dropped.
 #[derive(Debug)]
 pub(crate) struct BookRequestWrite {
     pub(crate) cancel: CancellationToken,
-    _end: DropGuard,
+    end: tokio::sync::watch::Sender<Option<Instant>>,
+}
+
+impl Drop for BookRequestWrite {
+    fn drop(&mut self) {
+        self.end.send_replace(Some(Instant::now()));
+    }
 }
 
 impl BookRequest {
@@ -303,25 +311,24 @@ impl BookRequest {
         }
     }
 
-    /// Returns the handle that goes with this request through the write queue.
+    // Returns the handle that goes with this request through the write queue.
     pub(crate) fn start_write(&mut self) -> BookRequestWrite {
-        let end = CancellationToken::new();
-        self.write = Some(end.clone());
+        let (end, write) = tokio::sync::watch::channel(None);
+        self.write = Some(write);
 
         BookRequestWrite {
             cancel: self.cancel.clone(),
-            _end: end.drop_guard(),
+            end,
         }
     }
 
-    /// Returns `true` while the write waits in the queue or for the venue's request limit.
-    pub(crate) fn is_queued(&self) -> bool {
-        self.queued_write().is_some()
-    }
-
-    /// Returns the token that the end of the write cancels, or `None` if no write is queued.
-    pub(crate) fn queued_write(&self) -> Option<&CancellationToken> {
-        self.write.as_ref().filter(|end| !end.is_cancelled())
+    // Postpone while queued, then arm the deadline once from the actual write completion.
+    pub(crate) fn snapshot_wait_start(&mut self, now: Instant) -> Option<Instant> {
+        let end = self.write.as_mut()?.borrow_and_update();
+        match *end {
+            None => Some(now),
+            Some(at) => end.has_changed().then_some(at),
+        }
     }
 }
 
@@ -357,9 +364,9 @@ struct ChecksumMismatch {
 pub(crate) struct L2BookState {
     pub(crate) books: AHashMap<InstrumentId, OrderBook>,
     pub(crate) sync: BookSyncTracker,
+    pub(crate) live_request: AHashMap<InstrumentId, u64>,
     validate_checksum: bool,
     arrival_order: bool,
-    live_request: AHashMap<InstrumentId, u64>,
     checksum_buffer: String,
     checksum_scratch: String,
 }
@@ -369,9 +376,9 @@ impl L2BookState {
         Self {
             books: AHashMap::new(),
             sync: BookSyncTracker::new(Duration::from_secs(DEFAULT_BOOK_SNAPSHOT_TIMEOUT_SECS)),
+            live_request: AHashMap::new(),
             validate_checksum,
             arrival_order: false,
-            live_request: AHashMap::new(),
             checksum_buffer: String::with_capacity(512),
             checksum_scratch: String::with_capacity(32),
         }
@@ -382,8 +389,8 @@ impl L2BookState {
         self
     }
 
-    /// Applies every update in the order it arrives instead of skipping one stamped before the
-    /// book: the Unified WebSocket can stamp the first updates before their snapshot.
+    // Applies every update in the order it arrives instead of skipping one stamped before the
+    // book: the Unified WebSocket can stamp the first updates before their snapshot.
     pub(crate) fn with_arrival_order(mut self) -> Self {
         self.arrival_order = true;
         self
@@ -1182,9 +1189,9 @@ mod tests {
         )
     }
 
-    /// The Unified WebSocket can stamp the first updates of a stream before its snapshot, although
-    /// they carry levels the snapshot lacks. The first one here changes a bid below the ten
-    /// checksummed levels, so no checksum reveals its loss.
+    // The Unified WebSocket can stamp the first updates of a stream before its snapshot, although
+    // they carry levels the snapshot lacks. The first one here changes a bid below the ten
+    // checksummed levels, so no checksum reveals its loss.
     #[rstest]
     fn test_updates_apply_in_arrival_order() {
         let snapshot = book_data(include_str!(
@@ -1242,6 +1249,7 @@ mod tests {
         feed(&mut state, &instrument, &depths, 0, TS);
         let mut older = book_data(GUIDE_SNAPSHOT);
         older.timestamp -= Duration::from_nanos(1);
+
         if is_snapshot {
             older.bids = Some(Vec::new());
         } else {
