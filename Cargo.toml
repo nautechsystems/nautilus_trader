@@ -212,6 +212,8 @@ log = { version = "0.4.35", features = [
 ] }
 madsim = { version = "0.2.34", default-features = false, features = ["macros"] }
 mimalloc = "0.1.52"
+num-bigint = "0.5.1"
+num-integer = "0.1.47"
 object_store = { version = "0.14.3", default-features = false, features = [
   "fs",
 ] }

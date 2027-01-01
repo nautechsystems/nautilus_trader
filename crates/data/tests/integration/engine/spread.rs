@@ -18,7 +18,7 @@ use nautilus_core::datetime::NANOSECONDS_IN_DAY;
 use nautilus_model::{
     data::greeks::GreeksData,
     instruments::{
-        TickScheme, TieredTickScheme,
+        FixedTickScheme, TickScheme, TieredTickScheme,
         stubs::{equity_aapl, option_contract_appl, option_spread},
         tick_scheme::register_tick_scheme,
     },
@@ -170,6 +170,11 @@ const fn scheme_grid(increment: &'static str, scheme: &'static str) -> SpreadGri
     }
 }
 
+fn sparse_grid(name: &'static str, scheme: TickScheme) -> SpreadGrid {
+    register_tick_scheme(name, scheme).unwrap();
+    scheme_grid("1", name)
+}
+
 const fn bounded_grid(
     increment: &'static str,
     scheme: Option<&'static str>,
@@ -248,6 +253,28 @@ fn prices(expected: Option<(&str, &str)>) -> Vec<(Price, Price)> {
 #[case::unrepresentable_ask_tick(scheme_grid("1", "TOPIX100"), [("1020.2", "1020.3"), ("20.0", "20.0")], Some(("1000", "1001")))]
 #[case::unrepresentable_negative_tick(scheme_grid("1", "TOPIX100"), [("20.0", "20.0"), ("1020.2", "1020.7")], Some(("-1001", "-1000")))]
 #[case::unrepresentable_across_zero(scheme_grid("1", "TOPIX100"), [("20.7", "20.8"), ("20.0", "20.0")], Some(("-1", "1")))]
+#[case::sparse_fixed(
+    sparse_grid(
+        "TEST_SPREAD_SPARSE_FIXED",
+        TickScheme::Fixed(FixedTickScheme::new(Price::from("0.100001")).unwrap()),
+    ),
+    [("2", "3"), ("2", "2")],
+    Some(("0", "100001"))
+)]
+#[case::sparse_tiered(
+    sparse_grid(
+        "TEST_SPREAD_SPARSE_TIERED",
+        TickScheme::Tiered(TieredTickScheme::new(
+            &[(1.0, 2.0, 0.5), (2.5, 100_002.0, 1.0), (100_002.0, 100_004.0, 1.0)],
+            1,
+            100_000,
+        ).unwrap()),
+    ),
+    [("100002.5", "100004.0"), ("2", "2")],
+    Some(("1", "100002"))
+)]
+#[case::significant_figures(scheme_grid("0.001", "SIGNIFICANT_FIGURES_5"), [("143.451", "143.459"), ("20.000", "20.000")], Some(("123.450", "123.460")))]
+#[case::betfair(scheme_grid("0.01", "BETFAIR"), [("22.01", "22.01"), ("20.00", "20.00")], Some(("2.00", "2.02")))]
 #[case::finer_fixed_scheme(scheme_grid("0.01", "FIXED_PRECISION_3"), [("19.80", "19.90"), ("20.00", "20.00")], Some(("-0.20", "-0.10")))]
 #[case::above_max_price(bounded_grid("0.25", Some(TIERED_GRID), None, Some("10.10")), [("30.00", "30.10"), ("20.00", "20.10")], None)]
 #[case::at_max_price(bounded_grid("0.25", Some(TIERED_GRID), None, Some("10.25")), [("30.00", "30.10"), ("20.00", "20.10")], Some(("9.90", "10.25")))]
@@ -277,6 +304,51 @@ fn test_engine_spread_grid_edges(
     }
 
     assert_eq!(published(), prices(expected));
+}
+
+#[cfg(feature = "defi")]
+#[rstest]
+fn test_engine_spread_suppresses_unsupported_grid_until_replaced(
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+    client_id: ClientId,
+    venue: Venue,
+    #[values(true, false)] initially_unsupported: bool,
+) {
+    let engine = create_snapshot_test_engine(Rc::clone(&clock), Rc::clone(&cache));
+    let mut engine = engine.borrow_mut();
+    let recorder = Rc::new(RefCell::new(Vec::new()));
+    register_mock_client(clock, cache, client_id, venue, None, &recorder, &mut engine);
+    let mut spread = generic_futures_spread();
+    spread.price_precision = 18;
+    spread.price_increment = Price::from_raw(1, 18);
+    spread.max_price = Some(Price::from("3"));
+    let unsupported = InstrumentAny::FuturesSpread(spread);
+    let supported = grid("1").instrument();
+    let initial = if initially_unsupported {
+        &unsupported
+    } else {
+        &supported
+    };
+    let published = subscribe_grid_spread(&mut engine, client_id, venue, initial);
+    let (leg_a, leg_b) = generic_futures_spread_legs();
+    process_leg(&mut engine, leg_a, "5", "5", 1);
+    process_leg(&mut engine, leg_b, "2", "2", 2);
+
+    if !initially_unsupported {
+        engine.process(&unsupported as &dyn Any);
+    }
+    process_leg(&mut engine, leg_a, "6", "6", 3);
+
+    engine.process(&grid("0.05").instrument() as &dyn Any);
+    process_leg(&mut engine, leg_a, "7.02", "7.02", 4);
+
+    let mut expected = Vec::new();
+    if !initially_unsupported {
+        expected.push((Price::from("3"), Price::from("3")));
+    }
+    expected.push((Price::from("5.00"), Price::from("5.05")));
+    assert_eq!(published(), expected);
 }
 
 #[rstest]

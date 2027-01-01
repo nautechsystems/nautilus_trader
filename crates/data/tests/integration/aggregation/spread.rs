@@ -24,7 +24,10 @@ use nautilus_model::{
     data::QuoteTick,
     identifiers::InstrumentId,
     instruments::{Equity, Instrument, InstrumentAny, stubs::equity_aapl},
-    types::{Price, Quantity, fixed::FIXED_PRECISION},
+    types::{
+        Price, Quantity,
+        fixed::{FIXED_PRECISION, FIXED_PRECISION_STANDARD},
+    },
 };
 use rstest::rstest;
 
@@ -681,7 +684,151 @@ fn test_spread_quote_vega_preserves_cancelling_midpoint(
     assert_eq!(*handler.lock(), vec![expected]);
 }
 
+#[cfg(feature = "high-precision")]
 #[rstest]
+fn test_spread_quote_vega_equal_vegas_preserve_grid_bid() {
+    let [a, b] = ["A.XNAS", "B.XNAS"].map(InstrumentId::from);
+    let spread_id = InstrumentId::from("SPREAD.XNAS");
+    let (handler, record) = recording_handler();
+    let mut provider = MapVegaProvider::new();
+    for leg in [a, b] {
+        provider.insert(leg, 0.732452392578125);
+    }
+
+    let mut agg = SpreadQuoteAggregator::new(
+        spread_id,
+        &[(a, 2), (b, -1)],
+        false,
+        2,
+        0,
+        Box::new(record),
+        Rc::new(RefCell::new(VirtualClock::new())),
+        false,
+        None,
+        0,
+        false,
+        60,
+        Some(Box::new(provider)),
+        None,
+    );
+
+    agg.handle_quote_tick(quote_at(a, "2.0", "2.4", 1));
+    agg.handle_quote_tick(quote_at(b, "2.7749999999999991", "3.4750000000000003", 1));
+
+    let expected = QuoteTick::new(
+        spread_id,
+        Price::from("1.00"),
+        Price::from("1.56"),
+        Quantity::from(50),
+        Quantity::from(50),
+        UnixNanos::from(1),
+        UnixNanos::from(1),
+    );
+
+    assert_eq!(*handler.lock(), [expected]);
+}
+
+#[rstest]
+fn test_spread_quote_vega_averages_recurring_leg_widths() {
+    let [a, b, c, d] = ["A.XNAS", "B.XNAS", "C.XNAS", "D.XNAS"].map(InstrumentId::from);
+    let spread_id = InstrumentId::from("SPREAD.XNAS");
+    let (handler, record) = recording_handler();
+    let mut provider = MapVegaProvider::new();
+    for leg in [a, b, c] {
+        provider.insert(leg, 3.0);
+    }
+    provider.insert(d, 8.0);
+
+    let mut agg = SpreadQuoteAggregator::new(
+        spread_id,
+        &[(a, 1), (b, 1), (c, 1), (d, -1)],
+        false,
+        2,
+        0,
+        Box::new(record),
+        Rc::new(RefCell::new(VirtualClock::new())),
+        false,
+        None,
+        0,
+        false,
+        60,
+        Some(Box::new(provider)),
+        None,
+    );
+
+    for (leg, ask) in [
+        (a, "1.269999999"),
+        (b, "1.269999999"),
+        (c, "1.000000002"),
+        (d, "1.000000000"),
+    ] {
+        agg.handle_quote_tick(quote_at(leg, "1.000000000", ask, 1));
+    }
+
+    assert_eq!(*handler.lock(), [quote_at(spread_id, "2.24", "2.30", 1)]);
+}
+
+#[rstest]
+#[case::half_raw_unit(
+    2,
+    "0.01",
+    if FIXED_PRECISION == FIXED_PRECISION_STANDARD {
+        [("2.000000000", "2.000000002"), ("1.000000000", "1.000000001")]
+    } else {
+        [("2.0000000000000000", "2.0000000000000002"), ("1.0000000000000000", "1.0000000000000001")]
+    },
+    (2.0, 1.0),
+    ("1.00", "1.01")
+)]
+#[cfg_attr(
+    feature = "high-precision",
+    case::exact_width_off_grid_midpoint(
+        2,
+        "0.01",
+        [("2.00", "2.50"), ("1.1250000000000001", "1.1250000000000001")],
+        (1.0, 0.5),
+        ("0.99", "1.25")
+    )
+)]
+#[cfg_attr(
+    feature = "high-precision",
+    case::fractional_raw_width(
+        2,
+        "0.01",
+        [("2.0000000000000000", "2.0200042724609375"), ("1.0050010681152344", "1.0050010681152344")],
+        (1.0, 0.5),
+        ("0.99", "1.02")
+    )
+)]
+#[case::exact_raw_width(
+    2, "0.01", [("2.00", "3.12"), ("1.00", "1.00")], (1.0, 2.0), ("1.00", "2.12")
+)]
+#[case::mixed_scale_vegas(
+    2, "0.01", [("2.00", "2.08"), ("1.00", "1.04")], (-0.125, 0.25), ("0.94", "1.10")
+)]
+#[cfg_attr(
+    feature = "high-precision",
+    case::beyond_decimal_width(
+        2,
+        "0.01",
+        [("0.00", "10000000000000.00"), ("1.00", "1.00")],
+        (1.0, 2.0),
+        ("-1.00", "9999999999999.00")
+    )
+)]
+#[case::recurring_vega_ratio(
+    2, "0.01", [("2.00", "3.40"), ("1.00", "1.00")], (0.4375, 0.15625), ("1.25", "2.15")
+)]
+#[cfg_attr(
+    feature = "high-precision",
+    case::wide_raw_width(
+        2,
+        "0.01",
+        [("1.9999999999999999", "4.0000000000000001"), ("1.00", "1.00")],
+        (1.0, 2.0),
+        ("0.99", "3.01")
+    )
+)]
 #[case::noisy_bid(
     2, "0.01", [("2.01", "2.05"), ("1.04", "1.06")], (0.30, 0.15), ("0.97", "0.99")
 )]

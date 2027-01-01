@@ -14,7 +14,7 @@
 // -------------------------------------------------------------------------------------------------
 
 use nautilus_common::{greeks::GreeksCalculator, messages::data::SpreadQuoteParams};
-use nautilus_model::instruments::tick_scheme::tick_scheme_rule_from_name;
+use nautilus_model::instruments::get_tick_scheme;
 
 use super::{
     BAR_AGGREGATOR_PRIORITY, DataCommand, DataEngine, Debug, GENERIC_SPREAD_ID_SEPARATOR,
@@ -69,14 +69,6 @@ impl DataEngine {
             return Ok(());
         }
 
-        let rounder = match spread_price_rounder(&instrument) {
-            Ok(rounder) => rounder,
-            Err(e) => {
-                log::error!("Cannot create spread quote aggregator for {instrument_id}: {e}");
-                return Ok(());
-            }
-        };
-
         let cache = Rc::clone(&self.cache);
 
         let handler = Box::new(move |quote: QuoteTick| {
@@ -118,8 +110,9 @@ impl DataEngine {
                 cache: Rc::clone(&self.cache),
                 leg_ids: legs.iter().map(|(leg_id, _)| *leg_id).collect(),
             })),
-            Some(rounder),
+            None,
         );
+        set_spread_grid(&mut aggregator, &instrument);
         aggregator.set_max_quote_age_ns(params.max_quote_age_ns);
         let aggregator = Rc::new(RefCell::new(aggregator));
 
@@ -170,24 +163,13 @@ impl DataEngine {
         Ok(())
     }
 
-    // An active aggregator rounds on the latest instrument. One that yields no grid leaves the
-    // previous grid in place.
     pub(super) fn update_spread_quote_instrument(&self, instrument: &InstrumentAny) {
         let instrument_id = instrument.id();
         let Some(state) = self.spread_quote_states.get(&instrument_id) else {
             return;
         };
 
-        match spread_price_rounder(instrument) {
-            Ok(rounder) => state.aggregator.borrow_mut().set_instrument_grid(
-                instrument.price_precision(),
-                instrument.size_precision(),
-                rounder,
-            ),
-            Err(e) => {
-                log::error!("Cannot update spread quote aggregator for {instrument_id}: {e}");
-            }
-        }
+        set_spread_grid(&mut state.aggregator.borrow_mut(), instrument);
     }
 
     pub(super) fn unsubscribe_spread_quotes(&mut self, cmd: &UnsubscribeQuotes) {
@@ -250,12 +232,29 @@ fn spread_instrument_legs(instrument: &InstrumentAny) -> Option<Vec<(InstrumentI
     parse_generic_spread_id_legs(&instrument_id).ok()
 }
 
+fn set_spread_grid(aggregator: &mut SpreadQuoteAggregator, instrument: &InstrumentAny) {
+    let rounder = spread_price_rounder(instrument)
+        .inspect_err(|e| {
+            log::error!("Cannot set spread quote grid for {}: {e}", instrument.id());
+        })
+        .ok();
+    aggregator.set_instrument_grid(
+        instrument.price_precision(),
+        instrument.size_precision(),
+        rounder,
+    );
+}
+
 fn spread_price_rounder(instrument: &InstrumentAny) -> anyhow::Result<Box<dyn SpreadPriceRounder>> {
     let scheme = instrument
         .tick_scheme()
-        .and_then(|name| tick_scheme_rule_from_name(name.as_str()));
+        .and_then(|name| get_tick_scheme(name.as_str()));
+
     let grid: Box<dyn SpreadPriceRounder> = match scheme {
-        Some(scheme) => Box::new(TickSchemePriceRounder::new(scheme)),
+        Some(scheme) => Box::new(TickSchemePriceRounder::new(
+            &scheme,
+            instrument.price_precision(),
+        )?),
         None => Box::new(FixedTickSchemeRounder::new(
             instrument.price_increment(),
             instrument.price_precision(),
