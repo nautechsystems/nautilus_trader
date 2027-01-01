@@ -138,6 +138,7 @@ pub struct WsDispatchState {
     pub pending_cancel_all_requests: DashMap<String, UUID4>,
     pub(crate) cancels_unresolved: Arc<AtomicSet<ClientOrderId>>,
     pub(crate) order_lists: DashMap<ClientOrderId, OrderListIdentity>,
+    pub(crate) algo_order_resolved: tokio::sync::Notify,
     algo_order_ids: DashMap<ClientOrderId, AlgoOrderIds>,
     order_updates: DashMap<ClientOrderId, OrderBinding>,
     orders_restored: DashMap<ClientOrderId, RestoredOrderState>,
@@ -159,6 +160,7 @@ impl Default for WsDispatchState {
             pending_cancel_all_requests: DashMap::new(),
             cancels_unresolved: Arc::new(AtomicSet::new()),
             order_lists: DashMap::new(),
+            algo_order_resolved: tokio::sync::Notify::new(),
             algo_order_ids: DashMap::new(),
             order_updates: DashMap::new(),
             orders_restored: DashMap::new(),
@@ -197,6 +199,7 @@ impl WsDispatchState {
                 trade_ids: order.trade_ids().into_iter().copied().collect(),
                 accepted,
                 filled: order.filled_qty().is_positive(),
+                recovered_qty: None,
             },
         );
 
@@ -221,7 +224,9 @@ impl WsDispatchState {
             self.order_updates.insert(
                 cid,
                 OrderBinding {
-                    published: None,
+                    published: Self::latest_order_update(order)
+                        .filter(|update| update.venue_order_id == Some(venue_order_id))
+                        .map(|update| (update.event_id, update.ts_event)),
                     current,
                     superseded,
                 },
@@ -328,6 +333,39 @@ impl WsDispatchState {
 
     pub(crate) fn seen_trade_ids(&self) -> Arc<Mutex<FifoCache<(Ustr, i64), DEDUP_CAPACITY>>> {
         self.seen_trade_ids.clone()
+    }
+
+    pub(crate) fn record_stream_fills(
+        &self,
+        cid: ClientOrderId,
+        quantity: Quantity,
+        trades: Vec<TradeId>,
+    ) {
+        let mut order = self
+            .orders_restored
+            .entry(cid)
+            .or_insert_with(|| RestoredOrderState {
+                recovered_qty: None,
+                trade_ids: AHashSet::new(),
+                accepted: true,
+                filled: true,
+            });
+
+        order.accepted = true;
+        order.filled = true;
+        order.trade_ids.extend(trades);
+        // A buffered amendment cannot reduce an open order below trades already reconciled.
+        order.recovered_qty = Some(
+            order
+                .recovered_qty
+                .map_or(quantity, |prior| prior.max(quantity)),
+        );
+    }
+
+    pub(crate) fn recovered_order_qty(&self, cid: &ClientOrderId) -> Option<Quantity> {
+        self.orders_restored
+            .get(cid)
+            .and_then(|order| order.recovered_qty)
     }
 
     pub(crate) fn has_trade(
@@ -464,6 +502,25 @@ impl WsDispatchState {
                 });
         };
 
+        let changed =
+            self.recover_active_algo_order_id(cid, parent, child, quantity, executed, identity)?;
+
+        if changed {
+            self.algo_order_resolved.notify_one();
+        }
+
+        Ok(changed)
+    }
+
+    pub(crate) fn recover_active_algo_order_id(
+        &self,
+        cid: ClientOrderId,
+        parent: Option<VenueOrderId>,
+        child: VenueOrderId,
+        quantity: Quantity,
+        executed: bool,
+        identity: &OrderIdentity,
+    ) -> anyhow::Result<bool> {
         match self.algo_order_ids.entry(cid) {
             Entry::Occupied(mut entry) => {
                 let ids = entry.get_mut();
@@ -525,6 +582,24 @@ impl WsDispatchState {
     /// Returns the matching-engine venue order ID for a promoted Algo order.
     pub fn promoted_algo_order_id(&self, cid: &ClientOrderId) -> Option<VenueOrderId> {
         self.promoted_algo_order(cid).map(|(id, _)| id)
+    }
+
+    pub(crate) fn terminal_algo_client_order_id(
+        &self,
+        instrument_id: InstrumentId,
+        child: VenueOrderId,
+    ) -> Option<ClientOrderId> {
+        self.orders_terminal.lock().iter().find_map(|(&id, order)| {
+            let binding = order.cancel_binding?;
+            let ids = binding.algo_order_ids?;
+
+            // A pending terminal quantity alone does not establish child ownership.
+            (binding.instrument_id == instrument_id
+                && (ids.algo.is_some() || ids.recovered)
+                && ids.algo != Some(child)
+                && (binding.venue_order_id == Some(child) || ids.current == child))
+                .then_some(id)
+        })
     }
 
     pub(crate) fn bound_algo_order_id(&self, target: CancelTarget) -> Option<VenueOrderId> {
@@ -600,6 +675,17 @@ impl WsDispatchState {
         self.last_order_update_ts(cid).is_some_and(|last| last > ts)
     }
 
+    fn latest_order_update(order: &OrderAny) -> Option<&OrderUpdated> {
+        order
+            .events_ref()
+            .iter()
+            .rev()
+            .find_map(|event| match event {
+                OrderEventAny::Updated(update) => Some(update),
+                _ => None,
+            })
+    }
+
     pub(crate) fn sync_reconciled_limit(&self, order: &OrderAny) {
         if order.order_type() != OrderType::Limit || order.is_closed() {
             return;
@@ -609,14 +695,7 @@ impl WsDispatchState {
             return;
         };
 
-        let latest = order
-            .events_ref()
-            .iter()
-            .rev()
-            .find_map(|event| match event {
-                OrderEventAny::Updated(update) => Some(update),
-                _ => None,
-            });
+        let latest = Self::latest_order_update(order);
 
         let Some(update) =
             latest.filter(|u| u.reconciliation && u.venue_order_id == Some(venue_id))
@@ -887,6 +966,35 @@ impl WsDispatchState {
         self.cleanup_terminal_bound(cid, Some(binding));
     }
 
+    pub(crate) fn cleanup_unfilled_algo_order(
+        &self,
+        client_order_id: Option<ClientOrderId>,
+        algo_order_id: Option<VenueOrderId>,
+        report: &OrderStatusReport,
+    ) {
+        let (Some(id), Some(parent)) = (client_order_id, algo_order_id) else {
+            return;
+        };
+
+        if report.client_order_id == Some(id)
+            && report.venue_order_id == parent
+            && report.order_status.is_closed()
+            && report.filled_qty.is_zero()
+            && self
+                .current_venue_order_id(&id)
+                .is_none_or(|known| known == parent)
+            && self
+                .algo_order_ids
+                .get(&id)
+                .is_none_or(|ids| ids.algo == Some(parent) && ids.current == parent)
+            && self.order_identities.get(&id).is_some_and(|order| {
+                order.instrument_id == report.instrument_id && order.order_type == report.order_type
+            })
+        {
+            self.cleanup_terminal_with_algo_order(id, report.instrument_id, parent, None);
+        }
+    }
+
     pub(crate) fn cleanup_terminal_with_algo_order(
         &self,
         cid: ClientOrderId,
@@ -953,6 +1061,7 @@ impl WsDispatchState {
 
             self.mark_terminal_status(cid, Some(binding), None, None);
             entry.remove();
+            self.algo_order_resolved.notify_one();
         }
 
         if self.cancels_unresolved.contains(&cid) {
@@ -1035,6 +1144,7 @@ impl WsDispatchState {
         cid: &ClientOrderId,
         child: VenueOrderId,
         quantity: Quantity,
+        restored: Option<OrderUpdate>,
     ) -> Option<StrategyId> {
         let mut terminal = self.orders_terminal.lock();
         let order = terminal.get_mut(cid)?;
@@ -1044,11 +1154,15 @@ impl WsDispatchState {
             .cancel_binding
             .as_mut()
             .and_then(|binding| binding.algo_order_ids.as_mut())
-            && ids.algo == Some(ids.current)
-            && ids.current != child
         {
-            ids.current = child;
-            return Some(strategy_id);
+            if ids.algo == Some(ids.current) && ids.current != child {
+                ids.current = child;
+                return Some(strategy_id);
+            }
+
+            if restored.is_some_and(|update| update.venue_order_id != child) {
+                return Some(strategy_id);
+            }
         }
 
         (previous != quantity).then_some(strategy_id)
@@ -1210,6 +1324,7 @@ impl From<&OrderAny> for CancelTarget {
 
 #[derive(Debug)]
 struct RestoredOrderState {
+    recovered_qty: Option<Quantity>,
     trade_ids: AHashSet<TradeId>,
     accepted: bool,
     filled: bool,
@@ -1262,10 +1377,10 @@ struct PendingReplacement {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct OrderUpdate {
-    venue_order_id: VenueOrderId,
-    quantity: Quantity,
-    price: Price,
-    trigger_price: Option<Price>,
+    pub(crate) venue_order_id: VenueOrderId,
+    pub(crate) quantity: Quantity,
+    pub(crate) price: Price,
+    pub(crate) trigger_price: Option<Price>,
 }
 
 #[derive(Debug)]
@@ -1522,6 +1637,33 @@ mod tests {
                 None
             ),
             Some(quote_quantity)
+        );
+    }
+
+    #[rstest]
+    fn test_terminal_child_without_parent_id_retains_owner() {
+        let order = OrderTestBuilder::new(OrderType::StopMarket)
+            .instrument_id(InstrumentId::from("BTCUSDT-PERP.BINANCE"))
+            .quantity(Quantity::from("0.003"))
+            .trigger_price(Price::from("7100.50"))
+            .build();
+        let id = order.client_order_id();
+        let child = VenueOrderId::from("801");
+        let state = WsDispatchState::default();
+        state.restore_order(&order, None, 2);
+
+        {
+            let identity = state.order_identities.get(&id).unwrap();
+            state
+                .recover_active_algo_order_id(id, None, child, order.quantity(), true, &identity)
+                .unwrap();
+        }
+
+        state.cleanup_terminal_with_venue_order(id, order.instrument_id(), child);
+
+        assert_eq!(
+            state.terminal_algo_client_order_id(order.instrument_id(), child),
+            Some(id)
         );
     }
 
