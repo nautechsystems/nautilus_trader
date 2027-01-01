@@ -5157,6 +5157,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(all(feature = "simulation", madsim)))]
     fn activate(private: &PrivateStream, token: &CancellationToken) {
         private
             .state
@@ -5166,6 +5167,7 @@ mod tests {
             .unwrap();
     }
 
+    #[cfg(not(all(feature = "simulation", madsim)))]
     async fn recover_fixture(
         private: &PrivateStream,
         receiver: &mut PrivateReceiver,
