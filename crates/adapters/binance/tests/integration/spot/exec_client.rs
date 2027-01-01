@@ -930,6 +930,7 @@ enum WsSetupBehavior {
 struct WsSetupState {
     behavior: WsSetupBehavior,
     received_methods: Arc<tokio::sync::Mutex<Vec<String>>>,
+    placement_ids: Arc<parking_lot::Mutex<Vec<(String, String)>>>,
     session_logon_requests: Arc<AtomicUsize>,
     user_data_subscription_rejections: Arc<AtomicUsize>,
     user_data_subscription_acks: Arc<AtomicUsize>,
@@ -946,6 +947,7 @@ impl WsSetupState {
         Self {
             behavior,
             received_methods: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            placement_ids: Arc::default(),
             session_logon_requests: Arc::new(AtomicUsize::new(0)),
             user_data_subscription_rejections: Arc::new(AtomicUsize::new(0)),
             user_data_subscription_acks: Arc::new(AtomicUsize::new(0)),
@@ -2107,6 +2109,13 @@ async fn send_ws_order_response(
             (name.clone(), value)
         })
         .collect();
+
+    if method == "order.place" {
+        state
+            .placement_ids
+            .lock()
+            .push((request_id.to_string(), params["newClientOrderId"].clone()));
+    }
 
     if method == "order.cancel"
         && let Some(requests) = &state.cancel_rejections
@@ -5258,6 +5267,88 @@ async fn test_submit_spot_native_gtd_rejects_before_submission() {
     assert_eq!(denied.reason.as_str(), "UNSUPPORTED_TIME_IN_FORCE: GTD");
     assert!(captured_queries.lock().is_empty());
     assert!(rx.try_recv().is_err());
+}
+
+#[rstest]
+#[case::stop_limit(OrderType::StopLimit)]
+#[case::limit_if_touched(OrderType::LimitIfTouched)]
+#[tokio::test]
+async fn test_submit_conditional_post_only_denied_before_request(
+    #[case] post_only_type: OrderType,
+    #[values(OrderSide::Buy, OrderSide::Sell)] side: OrderSide,
+    #[values(false, true)] as_list: bool,
+    #[values(false, true)] use_ws_trading: bool,
+) {
+    let (http_addr, request_count) =
+        start_exec_test_server_with_command_responses(CommandResponses::default()).await;
+    let (ws_addr, ws_state) = start_ws_setup_test_server(WsSetupBehavior::CompleteSetup).await;
+    let (mut client, mut rx, cache) = create_test_execution_client_with_transport(
+        format!("http://{http_addr}"),
+        use_ws_trading,
+        Some(format!("ws://{ws_addr}/ws-api/v3")),
+    );
+    add_test_account_to_cache(&cache, AccountId::from("BINANCE-001"));
+    client.start().unwrap();
+    client.connect().await.unwrap();
+
+    while rx.try_recv().is_ok() {}
+
+    let orders = add_conditional_orders_to_cache(&cache, side, post_only_type, as_list);
+    let command_id = if as_list {
+        let cmd = submit_order_list_command(&orders);
+        let command_id = cmd.command_id;
+        client.submit_order_list(cmd).unwrap();
+        command_id
+    } else {
+        let cmd = submit_order_command(&orders[0]);
+        let command_id = cmd.command_id;
+        client.submit_order(cmd).unwrap();
+        command_id
+    };
+
+    for order in orders {
+        let ExecutionEvent::Order(OrderEventAny::Denied(denied)) = rx.try_recv().unwrap() else {
+            panic!("Expected OrderDenied");
+        };
+
+        assert_eq!(denied.client_order_id, order.client_order_id());
+        assert_eq!(denied.trader_id, order.trader_id());
+        assert_eq!(denied.strategy_id, order.strategy_id());
+        assert_eq!(denied.instrument_id, order.instrument_id());
+        assert_eq!(denied.causation_id, Some(command_id));
+        assert_eq!(denied.reason.as_str(), "UNSUPPORTED_POST_ONLY");
+    }
+
+    assert_eq!(
+        rx.try_recv().unwrap_err(),
+        tokio::sync::mpsc::error::TryRecvError::Empty
+    );
+    assert_eq!(
+        ws_state.received_methods().await,
+        ["session.logon", "userDataStream.subscribe"]
+    );
+
+    if use_ws_trading {
+        // The client reserves a request ID before spawning the send task
+        let id = ClientOrderId::from("maker-control");
+        let maker = add_limit_order_to_cache(&cache, id);
+        client.submit_order(submit_order_command(&maker)).unwrap();
+        wait_until_async(
+            || async { !ws_state.placement_ids.lock().is_empty() },
+            Duration::from_secs(5),
+        )
+        .await;
+
+        let wire_id = encode_broker_id(&id, BINANCE_NAUTILUS_SPOT_BROKER_ID);
+        assert_eq!(
+            *ws_state.placement_ids.lock(),
+            [("req-1".to_string(), wire_id)]
+        );
+    }
+
+    // Disconnect stops the WebSocket handler before draining HTTP tasks
+    client.disconnect().await.unwrap();
+    assert_eq!(request_count.load(Ordering::Relaxed), 0);
 }
 
 #[rstest]
@@ -9699,6 +9790,59 @@ fn add_open_order_to_cache(
         .borrow_mut()
         .update_order(&OrderEventAny::Accepted(accepted))
         .unwrap();
+}
+
+fn add_conditional_orders_to_cache(
+    cache: &Rc<RefCell<Cache>>,
+    side: OrderSide,
+    post_only_type: OrderType,
+    as_list: bool,
+) -> Vec<OrderAny> {
+    let tp = ClientOrderId::from("conditional-tp");
+    let sl = ClientOrderId::from("conditional-sl");
+    let mut orders = Vec::new();
+
+    for (order_type, id, sibling) in [
+        (OrderType::LimitIfTouched, tp, sl),
+        (OrderType::StopLimit, sl, tp),
+    ] {
+        if !as_list && order_type != post_only_type {
+            continue;
+        }
+
+        let price = match (side, order_type) {
+            (OrderSide::Buy, OrderType::StopLimit)
+            | (OrderSide::Sell, OrderType::LimitIfTouched) => Price::from("60000.00"),
+            _ => Price::from("49000.00"),
+        };
+
+        let mut builder = OrderTestBuilder::new(order_type);
+        if as_list {
+            builder
+                .contingency_type(ContingencyType::Oco)
+                .order_list_id(OrderListId::from("OL-SPOT-TEST"))
+                .linked_order_ids(vec![sibling]);
+        }
+
+        let order = builder
+            .trader_id(test_trader_id())
+            .strategy_id(test_strategy_id())
+            .instrument_id(test_instrument_id())
+            .client_order_id(id)
+            .side(side)
+            .quantity(Quantity::from("0.001"))
+            .price(price)
+            .trigger_price(price)
+            .post_only(order_type == post_only_type)
+            .build();
+        cache
+            .borrow_mut()
+            .add_order(order.clone(), None, None, false)
+            .unwrap();
+        orders.push(order);
+    }
+
+    orders
 }
 
 fn add_spot_oco_orders_to_cache(cache: &Rc<RefCell<Cache>>) -> Vec<OrderAny> {

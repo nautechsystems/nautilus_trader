@@ -118,7 +118,7 @@ use crate::{
     spot::{
         enums::{
             BinanceOrderResponseType, BinanceSpotOrderType, order_type_to_binance_spot,
-            time_in_force_to_binance_spot,
+            time_in_force_to_binance_spot, validate_conditional_post_only,
         },
         http::{
             client::BinanceSpotHttpClient,
@@ -3891,7 +3891,8 @@ fn validate_order(order: &impl Order, use_gtd: bool) -> Result<(), OrderDeniedRe
         return Err(OrderDeniedReason::UnsupportedOrderType { order_type });
     }
 
-    let venue_type = order_type_to_binance_spot(order_type, order.is_post_only())
+    let post_only = order.is_post_only();
+    let venue_type = order_type_to_binance_spot(order_type, post_only)
         .map_err(|_| OrderDeniedReason::UnsupportedOrderType { order_type })?;
 
     if matches!(
@@ -3921,7 +3922,7 @@ fn validate_order(order: &impl Order, use_gtd: bool) -> Result<(), OrderDeniedRe
         return Err(OrderDeniedReason::unsupported_quote_quantity());
     }
 
-    Ok(())
+    validate_conditional_post_only(order_type, post_only)
 }
 
 fn max_trade_id(reports: &[FillReport]) -> anyhow::Result<i64> {
@@ -6268,6 +6269,23 @@ mod tests {
             .quote_quantity(quote_quantity)
             .build();
         assert_eq!(validate_order(&order, false).err(), expected);
+    }
+
+    #[rstest]
+    fn test_validate_order_rejects_quote_quantity_before_conditional_post_only() {
+        let order = OrderTestBuilder::new(OrderType::StopLimit)
+            .instrument_id(InstrumentId::from("BTCUSDT.BINANCE"))
+            .quantity(Quantity::from("1"))
+            .price(Price::from("100"))
+            .trigger_price(Price::from("101"))
+            .post_only(true)
+            .quote_quantity(true)
+            .build();
+
+        assert_eq!(
+            validate_order(&order, false),
+            Err(OrderDeniedReason::unsupported_quote_quantity())
+        );
     }
 
     #[rstest]

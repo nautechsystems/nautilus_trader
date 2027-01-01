@@ -237,6 +237,11 @@ Only *limit* order types support `post_only`.
 | `STOP_LIMIT`       | -    | ✓            | ✓            | Futures send `STOP` with `GTX`.                                                     |
 | `LIMIT_IF_TOUCHED` | -    | ✓            | ✓            | Futures send `TAKE_PROFIT` with `GTX`.                                              |
 
+On **Spot**, the adapter denies `STOP_LIMIT` and `LIMIT_IF_TOUCHED` orders with `post_only=True` before submission.
+If this check fails first, the adapter emits `OrderDenied` with `UNSUPPORTED_POST_ONLY`. In an OCO list, both legs
+receive the denial if either leg fails the check. Set `post_only=False` only if your strategy can accept a taker
+fill when the order triggers.
+
 Submit each post-only Futures conditional limit separately with `GTC` or [locally managed `GTD`](#gtd-policy).
 The adapter denies `IOC`, `FOK`, and native `GTD` for these orders before submission.
 
