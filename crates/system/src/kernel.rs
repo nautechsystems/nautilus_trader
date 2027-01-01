@@ -1058,10 +1058,9 @@ impl NautilusKernel {
     /// Returns an error if a managed stop misses the deadline, a component fails to stop,
     /// state collection fails, the backing reports a DeFi currency integrity error, or the
     /// streaming writer fails to flush.
-    #[allow(unknown_lints)]
+    #[allow(clippy::unused_async_trait_impl, reason = "inherent method")]
     #[expect(
         clippy::unused_async,
-        clippy::unused_async_trait_impl,
         reason = "keeps the public async kernel API shape stable"
     )]
     pub async fn finalize_stop(&mut self) -> anyhow::Result<()> {
