@@ -341,6 +341,24 @@ pub struct KrakenSpotAmendOrderParams {
     pub trigger_price: Option<String>,
 }
 
+/// Filters for Kraken Spot `OpenOrders` and `ClosedOrders`.
+#[derive(Debug, Default, Serialize)]
+pub(super) struct SpotOrderParams<'a> {
+    pub(super) trades: Option<bool>,
+    pub(super) userref: Option<i64>,
+    pub(super) start: Option<i64>,
+    pub(super) end: Option<i64>,
+    pub(super) ofs: Option<i32>,
+    pub(super) closetime: Option<&'a str>,
+    pub(super) cl_ord_id: Option<&'a str>,
+}
+
+/// Parameters for Kraken Spot `QueryTrades`.
+#[derive(Debug, Serialize)]
+pub(super) struct SpotQueryTradesParams<'a> {
+    pub(super) txid: &'a str,
+}
+
 /// Parameters for `POST /0/private/OpenPositions`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SpotOpenPositionsParams {

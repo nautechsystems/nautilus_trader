@@ -653,12 +653,16 @@ impl OrderRequestState {
         causation_id: Option<UUID4>,
         link_order: &impl Fn(VenueOrderId, ClientOrderId),
     ) {
-        let Some(identity) = self.dispatch_state.lookup_identity(&client_order_id) else {
+        if self
+            .dispatch_state
+            .lookup_identity(&client_order_id)
+            .is_none()
+        {
             log::warn!(
                 "Kraken WS add_order response for untracked order client_order_id={client_order_id}",
             );
             return;
-        };
+        }
 
         let Ok(venue_order_id) = order_id
             .map(|id| {
@@ -680,33 +684,32 @@ impl OrderRequestState {
             return;
         };
 
-        if !self
-            .dispatch_state
-            .is_current_submit_ack(venue_order_id.as_str(), client_order_id)
-        {
-            return;
+        let accepted = self.dispatch_state.accept_pending_submission(
+            venue_order_id.as_str(),
+            client_order_id,
+            |identity| {
+                let event = OrderAccepted::new(
+                    self.trader_id,
+                    identity.strategy_id,
+                    identity.instrument_id,
+                    client_order_id,
+                    venue_order_id,
+                    self.account_id,
+                    UUID4::new(),
+                    ts_event_ns.into(),
+                    ts_event_ns.into(),
+                    false,
+                    causation_id,
+                );
+
+                self.emitter
+                    .send_order_event(OrderEventAny::Accepted(event));
+            },
+        );
+
+        if accepted {
+            link_order(venue_order_id, client_order_id);
         }
-
-        if self.dispatch_state.insert_accepted(client_order_id) {
-            let event = OrderAccepted::new(
-                self.trader_id,
-                identity.strategy_id,
-                identity.instrument_id,
-                client_order_id,
-                venue_order_id,
-                self.account_id,
-                UUID4::new(),
-                ts_event_ns.into(),
-                ts_event_ns.into(),
-                false,
-                causation_id,
-            );
-
-            self.emitter
-                .send_order_event(OrderEventAny::Accepted(event));
-        }
-
-        link_order(venue_order_id, client_order_id);
     }
 
     fn emit_order_rejected(
@@ -716,40 +719,35 @@ impl OrderRequestState {
         ts_event_ns: u64,
         causation_id: Option<UUID4>,
     ) {
-        if !self.dispatch_state.is_pending_submission(&client_order_id) {
-            return;
-        }
+        self.dispatch_state
+            .reject_pending_submission(&client_order_id, |identity| {
+                let Some(identity) = identity else {
+                    log::warn!(
+                        "Kraken WS add_order rejection for untracked order client_order_id={client_order_id}",
+                    );
+                    return;
+                };
 
-        let identity = self.dispatch_state.lookup_identity(&client_order_id);
-        // A rejected submission names no order, as on the REST path
-        self.dispatch_state.cleanup_terminal(&client_order_id);
+                let reason = reason.filter(|s| !s.is_empty()).unwrap_or("UNKNOWN");
 
-        let Some(identity) = identity else {
-            log::warn!(
-                "Kraken WS add_order rejection for untracked order client_order_id={client_order_id}",
-            );
-            return;
-        };
+                let event = OrderRejected::new(
+                    self.trader_id,
+                    identity.strategy_id,
+                    identity.instrument_id,
+                    client_order_id,
+                    self.account_id,
+                    Ustr::from(reason),
+                    UUID4::new(),
+                    ts_event_ns.into(),
+                    ts_event_ns.into(),
+                    false,
+                    false,
+                    causation_id,
+                );
 
-        let reason = reason.filter(|s| !s.is_empty()).unwrap_or("UNKNOWN");
-
-        let event = OrderRejected::new(
-            self.trader_id,
-            identity.strategy_id,
-            identity.instrument_id,
-            client_order_id,
-            self.account_id,
-            Ustr::from(reason),
-            UUID4::new(),
-            ts_event_ns.into(),
-            ts_event_ns.into(),
-            false,
-            false,
-            causation_id,
-        );
-
-        self.emitter
-            .send_order_event(OrderEventAny::Rejected(event));
+                self.emitter
+                    .send_order_event(OrderEventAny::Rejected(event));
+            });
     }
 
     fn emit_order_updated(

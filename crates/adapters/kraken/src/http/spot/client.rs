@@ -41,7 +41,7 @@ use nautilus_model::{
         OrderType, PositionSide, TimeInForce, TriggerType,
     },
     events::AccountState,
-    identifiers::{AccountId, ClientOrderId, InstrumentId, Symbol, VenueOrderId},
+    identifiers::{AccountId, ClientOrderId, InstrumentId, Symbol, TradeId, VenueOrderId},
     instruments::{Instrument, InstrumentAny},
     orderbook::OrderBook,
     reports::{FillReport, OrderStatusReport, PositionStatusReport},
@@ -75,10 +75,10 @@ use crate::{
             KrakenProductType, product_type_from_symbol,
         },
         parse::{
-            bar_type_to_spot_interval, normalize_currency_code, normalize_spot_symbol, parse_bar,
-            parse_fill_report, parse_order_status_report, parse_spot_instrument,
-            parse_tokenized_instrument, parse_trade_tick_from_array, parse_venue_order_id,
-            truncate_cl_ord_id,
+            bar_type_to_spot_interval, echoed_client_order_id, normalize_currency_code,
+            normalize_spot_symbol, parse_bar, parse_fill_report, parse_order_status_report,
+            parse_spot_instrument, parse_tokenized_instrument, parse_trade_tick_from_array,
+            parse_venue_order_id, truncate_cl_ord_id,
         },
         urls::get_kraken_http_base_url,
     },
@@ -109,6 +109,12 @@ const BATCH_CANCEL_LIMIT: usize = 50;
 
 /// Maximum orders per batch submit request for Kraken Spot API.
 const BATCH_SUBMIT_LIMIT: usize = 15;
+
+/// Maximum trade IDs per `QueryTrades` request for Kraken Spot API.
+const QUERY_TRADES_LIMIT: usize = 20;
+
+/// Padding around an order's open/close timestamps when falling back to `TradesHistory`.
+const ORDER_FILL_LOOKBACK_PAD_SECS: u64 = 60;
 
 /// Raw HTTP client for low-level Kraken Spot API operations.
 ///
@@ -826,26 +832,25 @@ impl KrakenSpotRawHttpClient {
         trades: Option<bool>,
         userref: Option<i64>,
     ) -> anyhow::Result<IndexMap<String, SpotOrder>, KrakenHttpError> {
+        self.get_open_orders_filtered(SpotOrderParams {
+            trades,
+            userref,
+            ..Default::default()
+        })
+        .await
+    }
+
+    async fn get_open_orders_filtered(
+        &self,
+        params: SpotOrderParams<'_>,
+    ) -> anyhow::Result<IndexMap<String, SpotOrder>, KrakenHttpError> {
         if self.credential.is_none() {
             return Err(KrakenHttpError::AuthenticationError(
                 "API credentials required for OpenOrders".to_string(),
             ));
         }
 
-        let mut params = vec![];
-        if let Some(trades_flag) = trades {
-            params.push(format!("trades={trades_flag}"));
-        }
-
-        if let Some(userref_val) = userref {
-            params.push(format!("userref={userref_val}"));
-        }
-
-        let body = if params.is_empty() {
-            None
-        } else {
-            Some(params.join("&").into_bytes())
-        };
+        let body = params.body()?;
 
         let response: KrakenResponse<SpotOpenOrdersResult> = self
             .send_request(Method::POST, "/0/private/OpenOrders", body, true)
@@ -868,42 +873,29 @@ impl KrakenSpotRawHttpClient {
         ofs: Option<i32>,
         closetime: Option<String>,
     ) -> anyhow::Result<IndexMap<String, SpotOrder>, KrakenHttpError> {
+        self.get_closed_orders_filtered(SpotOrderParams {
+            trades,
+            userref,
+            start,
+            end,
+            ofs,
+            closetime: closetime.as_deref(),
+            cl_ord_id: None,
+        })
+        .await
+    }
+
+    async fn get_closed_orders_filtered(
+        &self,
+        params: SpotOrderParams<'_>,
+    ) -> anyhow::Result<IndexMap<String, SpotOrder>, KrakenHttpError> {
         if self.credential.is_none() {
             return Err(KrakenHttpError::AuthenticationError(
                 "API credentials required for ClosedOrders".to_string(),
             ));
         }
 
-        let mut params = vec![];
-        if let Some(trades_flag) = trades {
-            params.push(format!("trades={trades_flag}"));
-        }
-
-        if let Some(userref_val) = userref {
-            params.push(format!("userref={userref_val}"));
-        }
-
-        if let Some(start_val) = start {
-            params.push(format!("start={start_val}"));
-        }
-
-        if let Some(end_val) = end {
-            params.push(format!("end={end_val}"));
-        }
-
-        if let Some(ofs_val) = ofs {
-            params.push(format!("ofs={ofs_val}"));
-        }
-
-        if let Some(closetime_val) = closetime {
-            params.push(format!("closetime={closetime_val}"));
-        }
-
-        let body = if params.is_empty() {
-            None
-        } else {
-            Some(params.join("&").into_bytes())
-        };
+        let body = params.body()?;
 
         let response: KrakenResponse<SpotClosedOrdersResult> = self
             .send_request(Method::POST, "/0/private/ClosedOrders", body, true)
@@ -967,6 +959,39 @@ impl KrakenSpotRawHttpClient {
         })?;
 
         Ok(result.trades)
+    }
+
+    /// Requests trade details for up to 20 trade IDs (requires authentication).
+    async fn get_query_trades(
+        &self,
+        txids: &[&str],
+    ) -> anyhow::Result<IndexMap<String, SpotTrade>, KrakenHttpError> {
+        if self.credential.is_none() {
+            return Err(KrakenHttpError::AuthenticationError(
+                "API credentials required for QueryTrades".to_string(),
+            ));
+        }
+
+        let joined = txids.join(",");
+        let params = SpotQueryTradesParams { txid: &joined };
+        let encoded = serde_urlencoded::to_string(&params).map_err(|e| {
+            KrakenHttpError::RequestNotStarted(format!(
+                "Failed to serialize QueryTrades params: {e}"
+            ))
+        })?;
+
+        let response: KrakenResponse<IndexMap<String, SpotTrade>> = self
+            .send_request(
+                Method::POST,
+                "/0/private/QueryTrades",
+                Some(encoded.into_bytes()),
+                true,
+            )
+            .await?;
+
+        response.result.ok_or_else(|| {
+            KrakenHttpError::ParseError("Missing result in query trades response".to_string())
+        })
     }
 
     /// Submits a new order (requires authentication).
@@ -1363,6 +1388,15 @@ impl KrakenSpotRawHttpClient {
     }
 }
 
+impl SpotOrderParams<'_> {
+    fn body(&self) -> Result<Option<Vec<u8>>, KrakenHttpError> {
+        let encoded = serde_urlencoded::to_string(self).map_err(|e| {
+            KrakenHttpError::RequestNotStarted(format!("Failed to serialize order filters: {e}"))
+        })?;
+        Ok((!encoded.is_empty()).then(|| encoded.into_bytes()))
+    }
+}
+
 #[derive(Clone)]
 enum RequestBody {
     Form(Option<Vec<u8>>),
@@ -1429,13 +1463,123 @@ pub(crate) type SpotBatchOrder = (
     Option<u16>,
 );
 
+/// How much of `ClosedOrders` a spot order read requested.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ClosedOrdersScope {
+    /// Every closed order was requested without time bounds.
+    #[default]
+    All,
+    /// `ClosedOrders` was bounded by `start` and/or `end`.
+    Window {
+        /// Earliest `opentm` guaranteed not to be excluded by `start` (`None` when `start` is
+        /// omitted or negative).
+        start_included_from: Option<UnixNanos>,
+        /// Whether an `end` bound was sent (can hide newer closed orders).
+        has_end: bool,
+    },
+    /// `ClosedOrders` was not read (`open_only = true`).
+    Skipped,
+}
+
+impl ClosedOrdersScope {
+    fn from_bounds(start_ts: Option<i64>, end_ts: Option<i64>) -> Self {
+        if start_ts.is_none() && end_ts.is_none() {
+            return Self::All;
+        }
+
+        // Kraken's `start` is an exclusive whole-second Unix timestamp, so orders placed at or
+        // before `start_ts` (and up to the end of that second if truncated) can be omitted.
+        let start_included_from = start_ts.and_then(|secs| {
+            u64::try_from(secs).ok().map(|secs| {
+                UnixNanos::from(secs.saturating_add(1).saturating_mul(NANOSECONDS_IN_SECOND))
+            })
+        });
+
+        Self::Window {
+            start_included_from,
+            has_end: end_ts.is_some(),
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn could_miss_order_from(self, earliest_match: UnixNanos) -> bool {
+        match self {
+            Self::All => false,
+            Self::Skipped => true,
+            Self::Window {
+                start_included_from,
+                has_end,
+            } => has_end || start_included_from.is_some_and(|bound| earliest_match < bound),
+        }
+    }
+}
+
 /// Order status reports from a spot read, with what the read covered.
+#[derive(Default)]
 pub(crate) struct SpotOrderReports {
     pub(crate) reports: Vec<OrderStatusReport>,
+    report_indices: AHashMap<VenueOrderId, usize>,
+    /// A `cl_ord_id` is only a hint until the execution client checks the order cache.
+    pub(crate) echoes: AHashMap<VenueOrderId, ClientOrderId>,
+    /// Trade IDs carried on each order row (`trades=true`), keyed by venue order ID.
+    pub(crate) order_trades: AHashMap<VenueOrderId, Vec<String>>,
+    /// Venue order IDs whose row carried a positive `closetm` timestamp.
+    pub(crate) order_has_close_time: AHashSet<VenueOrderId>,
     pub(crate) coverage: ReportCoverage,
+    pub(crate) closed_scope: ClosedOrdersScope,
     /// The Kraken order type of each open order read. A report's order type cannot tell a
     /// trailing stop from a fixed one.
     pub(crate) open_order_types: Vec<(VenueOrderId, KrakenOrderType)>,
+}
+
+impl SpotOrderReports {
+    fn push(&mut self, report: OrderStatusReport, order: SpotOrder) {
+        let txid = report.venue_order_id;
+
+        if let Some(echoed) = echoed_client_order_id(order.cl_ord_id.as_deref()) {
+            self.echoes.insert(txid, echoed);
+        }
+
+        if let Some(trades) = order.trades
+            && !trades.is_empty()
+        {
+            self.order_trades.insert(txid, trades);
+        } else if report.order_status.is_closed() {
+            self.order_trades.remove(&txid);
+        }
+
+        if order.closetm.is_some_and(|t| t > 0.0) {
+            self.order_has_close_time.insert(txid);
+        } else if report.order_status.is_closed() {
+            self.order_has_close_time.remove(&txid);
+        }
+
+        if let Some(&idx) = self.report_indices.get(&txid) {
+            self.reports[idx] = report;
+        } else {
+            self.report_indices.insert(txid, self.reports.len());
+            self.reports.push(report);
+        }
+    }
+
+    fn skip(&mut self, order_id: &str) {
+        self.coverage.skip(order_id);
+
+        if let Ok(txid) = VenueOrderId::new_checked(order_id)
+            && let Some(idx) = self.report_indices.remove(&txid)
+        {
+            self.reports.swap_remove(idx);
+
+            if let Some(moved) = self.reports.get(idx) {
+                self.report_indices.insert(moved.venue_order_id, idx);
+            }
+
+            self.echoes.remove(&txid);
+            self.order_trades.remove(&txid);
+            self.order_has_close_time.remove(&txid);
+            self.open_order_types.retain(|(id, _)| *id != txid);
+        }
+    }
 }
 
 /// High-level HTTP client for the Kraken Spot REST API.
@@ -2383,13 +2527,23 @@ impl KrakenSpotHttpClient {
         end: Option<Timestamp>,
         open_only: bool,
     ) -> anyhow::Result<Vec<OrderStatusReport>> {
-        self.request_order_status_reports_checked(account_id, instrument_id, start, end, open_only)
-            .await
-            .map(|read| read.reports)
+        self.request_order_status_reports_checked(
+            account_id,
+            instrument_id,
+            start,
+            end,
+            open_only,
+            None,
+        )
+        .await
+        .map(|read| read.reports)
     }
 
     /// Requests order status reports, also reporting what the read covered and the Kraken order
     /// type of each open order it read.
+    ///
+    /// When `cl_ord_id` is provided, both `OpenOrders` and `ClosedOrders` are filtered server-side
+    /// by that client order ID.
     ///
     /// An in-scope open order whose pair cannot be resolved, or that cannot be parsed, fails the
     /// read, except that a read scoped to one instrument skips an order whose pair it cannot
@@ -2406,13 +2560,12 @@ impl KrakenSpotHttpClient {
         start: Option<Timestamp>,
         end: Option<Timestamp>,
         open_only: bool,
+        cl_ord_id: Option<&str>,
     ) -> anyhow::Result<SpotOrderReports> {
         const PAGE_SIZE: i32 = 50;
 
         let ts_init = self.generate_ts_init();
-        let mut all_reports = Vec::new();
-        let mut coverage = ReportCoverage::default();
-        let mut open_order_types = Vec::new();
+        let mut read = SpotOrderReports::default();
 
         // A scoped read for an instrument this client does not hold can match nothing, so return
         // before the request rather than falling through and reporting every instrument's rows.
@@ -2424,27 +2577,32 @@ impl KrakenSpotHttpClient {
                 .is_none()
         {
             if product_type_from_symbol(target_id.symbol.as_str()) == KrakenProductType::Spot {
-                coverage.truncate(None);
+                read.coverage.truncate(None);
             }
 
-            return Ok(SpotOrderReports {
-                reports: all_reports,
-                coverage,
-                open_order_types,
-            });
+            return Ok(read);
         }
 
-        let open_orders = self.inner.get_open_orders(Some(true), None).await?;
-        for (order_id, order) in &open_orders {
+        let open_orders = self
+            .inner
+            .get_open_orders_filtered(SpotOrderParams {
+                trades: Some(true),
+                cl_ord_id,
+                ..Default::default()
+            })
+            .await?;
+
+        for (order_id, order) in open_orders {
             // Kraken spells a pair two ways, so resolve the row and compare instrument ids rather
             // than the row's spelling against the cached `raw_symbol`.
             let resolved = self.get_instrument_by_raw_symbol(order.descr.pair.as_str());
+
             if let Some(ref target_id) = instrument_id {
                 match &resolved {
                     Some(inst) if inst.id() != *target_id => continue,
                     // Unresolved, the row may be the scoped instrument's own
                     None => {
-                        coverage.skip(order_id);
+                        read.coverage.skip(&order_id);
                         continue;
                     }
                     Some(_) => {}
@@ -2461,26 +2619,25 @@ impl KrakenSpotHttpClient {
             // An in-scope open order the client cannot parse fails the read: dropped, it reads to
             // reconciliation as an order the venue does not have.
             let report =
-                parse_order_status_report(order_id, order, &instrument, account_id, ts_init)
+                parse_order_status_report(&order_id, &order, &instrument, account_id, ts_init)
                     .map_err(|e| {
                         anyhow::anyhow!("OpenOrders: failed to parse order {order_id}: {e}")
                     })?;
 
-            open_order_types.push((report.venue_order_id, order.descr.ordertype));
-            all_reports.push(report);
+            read.open_order_types
+                .push((report.venue_order_id, order.descr.ordertype));
+            read.push(report, order);
         }
 
         if open_only {
-            return Ok(SpotOrderReports {
-                reports: all_reports,
-                coverage,
-                open_order_types,
-            });
+            read.closed_scope = ClosedOrdersScope::Skipped;
+            return Ok(read);
         }
 
         // Kraken API expects Unix timestamps in seconds
         let start_ts = start.map(|dt| dt.as_second());
         let end_ts = end.map(|dt| dt.as_second());
+        read.closed_scope = ClosedOrdersScope::from_bounds(start_ts, end_ts);
 
         let mut offset = 0;
         let mut pages = 0;
@@ -2489,13 +2646,20 @@ impl KrakenSpotHttpClient {
                 log::warn!(
                     "ClosedOrders pagination hit the cap of {MAX_REPORT_PAGES} pages; returning a truncated set and marking it incomplete"
                 );
-                coverage.truncate(None);
+                read.coverage.truncate(None);
                 break;
             }
 
             let closed_orders = self
                 .inner
-                .get_closed_orders(Some(true), None, start_ts, end_ts, Some(offset), None)
+                .get_closed_orders_filtered(SpotOrderParams {
+                    trades: Some(true),
+                    start: start_ts,
+                    end: end_ts,
+                    ofs: Some(offset),
+                    cl_ord_id,
+                    ..Default::default()
+                })
                 .await?;
 
             if closed_orders.is_empty() {
@@ -2504,14 +2668,15 @@ impl KrakenSpotHttpClient {
 
             pages += 1;
 
-            for (order_id, order) in &closed_orders {
+            for (order_id, order) in closed_orders {
                 let resolved = self.get_instrument_by_raw_symbol(order.descr.pair.as_str());
+
                 if let Some(ref target_id) = instrument_id {
                     match &resolved {
                         Some(inst) if inst.id() != *target_id => continue,
                         // Unresolved, the row may be the scoped instrument's own
                         None => {
-                            coverage.skip(order_id);
+                            read.skip(&order_id);
                             continue;
                         }
                         Some(_) => {}
@@ -2525,15 +2690,16 @@ impl KrakenSpotHttpClient {
                         "ClosedOrders: instrument not in cache for pair {}, skipping order {order_id}",
                         order.descr.pair
                     );
-                    coverage.skip(order_id);
+                    read.skip(&order_id);
                     continue;
                 };
 
-                match parse_order_status_report(order_id, order, &instrument, account_id, ts_init) {
-                    Ok(report) => all_reports.push(report),
+                match parse_order_status_report(&order_id, &order, &instrument, account_id, ts_init)
+                {
+                    Ok(report) => read.push(report, order),
                     Err(e) => {
                         log::warn!("Failed to parse order {order_id}: {e}");
-                        coverage.skip(order_id);
+                        read.skip(&order_id);
                     }
                 }
             }
@@ -2541,11 +2707,7 @@ impl KrakenSpotHttpClient {
             offset += PAGE_SIZE;
         }
 
-        Ok(SpotOrderReports {
-            reports: all_reports,
-            coverage,
-            open_order_types,
-        })
+        Ok(read)
     }
 
     /// Requests fill/trade reports from Kraken.
@@ -2584,6 +2746,10 @@ impl KrakenSpotHttpClient {
                 .get_cached_instrument(&target_id.symbol.inner())
                 .is_none()
         {
+            if product_type_from_symbol(target_id.symbol.as_str()) == KrakenProductType::Spot {
+                complete = false;
+            }
+
             return Ok((all_reports, complete));
         }
 
@@ -2616,10 +2782,16 @@ impl KrakenSpotHttpClient {
             for (trade_id, trade) in &trades {
                 let resolved = self.get_instrument_by_raw_symbol(trade.pair.as_str());
 
-                if let Some(ref target_id) = instrument_id
-                    && resolved.as_ref().is_none_or(|inst| inst.id() != *target_id)
-                {
-                    continue;
+                if let Some(ref target_id) = instrument_id {
+                    match &resolved {
+                        Some(inst) if inst.id() != *target_id => continue,
+                        // Unresolved, the row may belong to the scoped instrument
+                        None => {
+                            complete = false;
+                            continue;
+                        }
+                        Some(_) => {}
+                    }
                 }
 
                 // As above: historical fills outlive the listing, so preserve the usable rows.
@@ -2645,6 +2817,147 @@ impl KrakenSpotHttpClient {
         }
 
         Ok((all_reports, complete))
+    }
+
+    /// Requests the real fill reports belonging to a single spot order.
+    ///
+    /// Uses `QueryTrades` directly when the order row carried its trade IDs (`trades=true`),
+    /// chunking to Kraken's 20-ID limit, and falls back to a time-bounded `TradesHistory` read
+    /// filtered to the order's venue order ID when the row omitted `trades`.
+    pub(crate) async fn request_order_fill_reports(
+        &self,
+        account_id: AccountId,
+        report: &OrderStatusReport,
+        trade_ids: Option<&[String]>,
+        has_close_time: bool,
+    ) -> anyhow::Result<Vec<FillReport>> {
+        let ts_init = self.generate_ts_init();
+
+        if let Some(ids) = trade_ids
+            && !ids.is_empty()
+        {
+            let mut seen = AHashSet::with_capacity(ids.len());
+            let mut unique_ids = Vec::with_capacity(ids.len());
+
+            for id in ids {
+                TradeId::new_checked(id.as_str()).with_context(|| {
+                    format!(
+                        "invalid trade_id '{id}' on Kraken spot order {}",
+                        report.venue_order_id
+                    )
+                })?;
+
+                if seen.insert(id.as_str()) {
+                    unique_ids.push(id.as_str());
+                }
+            }
+
+            let mut fills = Vec::with_capacity(unique_ids.len());
+
+            for chunk in unique_ids.chunks(QUERY_TRADES_LIMIT) {
+                let trades = self.inner.get_query_trades(chunk).await?;
+
+                for &trade_id in chunk {
+                    let trade = trades.get(trade_id).ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "QueryTrades omitted trade {trade_id} for order {}",
+                            report.venue_order_id
+                        )
+                    })?;
+                    anyhow::ensure!(
+                        trade.ordertxid == report.venue_order_id.as_str(),
+                        "QueryTrades returned trade {trade_id} for order {}, expected {}",
+                        trade.ordertxid,
+                        report.venue_order_id,
+                    );
+                    let instrument = self
+                        .get_instrument_by_raw_symbol(trade.pair.as_str())
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "QueryTrades: instrument not in cache for pair {} on trade {trade_id}",
+                                trade.pair
+                            )
+                        })?;
+                    anyhow::ensure!(
+                        instrument.id() == report.instrument_id,
+                        "QueryTrades: trade {trade_id} pair {} resolved to {}, expected {}",
+                        trade.pair,
+                        instrument.id(),
+                        report.instrument_id,
+                    );
+                    let mut fill =
+                        parse_fill_report(trade_id, trade, &instrument, account_id, ts_init)?;
+
+                    if let Some(expected_side) = report.order_side {
+                        anyhow::ensure!(
+                            fill.order_side == expected_side,
+                            "QueryTrades: trade {trade_id} side {} did not match order side {expected_side}",
+                            fill.order_side,
+                        );
+                    }
+
+                    anyhow::ensure!(
+                        fill.last_qty.is_positive(),
+                        "QueryTrades: trade {trade_id} reported non-positive quantity {}",
+                        fill.last_qty,
+                    );
+                    fill.client_order_id = report.client_order_id;
+                    fills.push(fill);
+                }
+            }
+
+            fills.sort_by_key(|fill| (fill.ts_event, fill.trade_id));
+            return Ok(fills);
+        }
+
+        let ts_from_secs = |secs: u64| {
+            i64::try_from(secs)
+                .ok()
+                .and_then(|s| Timestamp::from_second(s).ok())
+        };
+        let start_secs = (report.ts_accepted.as_u64() / NANOSECONDS_IN_SECOND)
+            .saturating_sub(ORDER_FILL_LOOKBACK_PAD_SECS);
+        let start = (start_secs > 0)
+            .then_some(start_secs)
+            .and_then(ts_from_secs);
+        let end = (has_close_time && report.ts_last.as_u64() > 0)
+            .then(|| {
+                (report.ts_last.max(report.ts_accepted).as_u64() / NANOSECONDS_IN_SECOND)
+                    .saturating_add(ORDER_FILL_LOOKBACK_PAD_SECS)
+            })
+            .and_then(ts_from_secs);
+
+        let (all_fills, complete) = self
+            .request_fill_reports_checked(account_id, Some(report.instrument_id), start, end)
+            .await?;
+
+        let mut seen = AHashSet::new();
+        let mut fills: Vec<FillReport> = all_fills
+            .into_iter()
+            .filter(|fill| {
+                fill.venue_order_id == report.venue_order_id
+                    && fill.last_qty.is_positive()
+                    && report
+                        .order_side
+                        .is_none_or(|expected_side| fill.order_side == expected_side)
+                    && seen.insert(fill.trade_id)
+            })
+            .map(|mut fill| {
+                fill.client_order_id = report.client_order_id;
+                fill
+            })
+            .collect();
+
+        fills.sort_by_key(|fill| (fill.ts_event, fill.trade_id));
+
+        let fills_qty: Decimal = fills.iter().map(|fill| fill.last_qty.as_decimal()).sum();
+        anyhow::ensure!(
+            complete || fills_qty >= report.filled_qty.as_decimal(),
+            "Incomplete TradesHistory read for order {}",
+            report.venue_order_id,
+        );
+
+        Ok(fills)
     }
 
     /// Requests position status reports for SPOT instruments.
@@ -3888,7 +4201,7 @@ mod tests {
     };
 
     use axum::{Router, http::header, routing::post};
-    use nautilus_model::instruments::CurrencyPair;
+    use nautilus_model::{enums::OrderStatus, instruments::CurrencyPair};
     use nautilus_testkit::http::assert_http_redirect_rejected;
     use rstest::rstest;
 
@@ -5120,5 +5433,393 @@ mod tests {
                 .contains("Either client_order_id or venue_order_id must be provided"),
             "expected missing ID rejection: {err}"
         );
+    }
+
+    #[rstest]
+    #[case::unbounded(None, None, 100_000_000_000, false)]
+    #[case::start_excludes_same_second(Some(100), None, 100_999_999_999, true)]
+    #[case::start_includes_next_second(Some(100), None, 101_000_000_000, false)]
+    #[case::negative_start_includes_all(Some(-1), None, 0, false)]
+    #[case::end_bound_can_hide_newer(None, Some(200), 101_000_000_000, true)]
+    fn test_closed_orders_scope_window_bounds(
+        #[case] start_ts: Option<i64>,
+        #[case] end_ts: Option<i64>,
+        #[case] earliest_match_ns: u64,
+        #[case] expected_could_miss: bool,
+    ) {
+        let scope = ClosedOrdersScope::from_bounds(start_ts, end_ts);
+        assert_eq!(
+            scope.could_miss_order_from(UnixNanos::from(earliest_match_ns)),
+            expected_could_miss
+        );
+        assert!(
+            ClosedOrdersScope::Skipped.could_miss_order_from(UnixNanos::from(earliest_match_ns))
+        );
+    }
+
+    async fn spawn_spot_http_client(app: Router) -> (KrakenSpotHttpClient, InstrumentId) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = KrakenSpotHttpClient::with_credentials(
+            "test".to_string(),
+            "c2VjcmV0".to_string(),
+            KrakenEnvironment::Live,
+            Some(format!("http://{addr}")),
+            10,
+            None,
+            None,
+            None,
+            None,
+            100,
+        )
+        .unwrap();
+        let instrument_id = cache_test_spot_instrument(&client);
+        (client, instrument_id)
+    }
+
+    fn spot_order_report(
+        account_id: AccountId,
+        instrument_id: InstrumentId,
+        client_order_id: &str,
+        venue_order_id: &str,
+        status: OrderStatus,
+        qty: &str,
+        filled_qty: &str,
+    ) -> OrderStatusReport {
+        OrderStatusReport::new(
+            account_id,
+            instrument_id,
+            Some(ClientOrderId::new(client_order_id)),
+            VenueOrderId::from(venue_order_id),
+            Some(OrderSide::Buy),
+            OrderType::Limit,
+            TimeInForce::Gtc,
+            status,
+            Quantity::from(qty),
+            Quantity::from(filled_qty),
+            UnixNanos::from(1_700_000_099_000_000_000_u64),
+            UnixNanos::from(1_700_000_130_000_000_000_u64),
+            UnixNanos::default(),
+            None,
+        )
+    }
+
+    fn spot_trade_json(ordertxid: &str, pair: &str, side: &str, time: f64) -> serde_json::Value {
+        serde_json::json!({
+            "ordertxid": ordertxid,
+            "pair": pair,
+            "time": time,
+            "type": side,
+            "ordertype": "limit",
+            "price": "50000.0",
+            "cost": "500.0",
+            "fee": "0.5",
+            "vol": "0.01000000",
+        })
+    }
+
+    #[tokio::test]
+    async fn test_request_order_fill_reports_chunks_query_trades_and_handles_minimal_payload() {
+        let bodies = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&bodies);
+        let app = Router::new().route(
+            "/0/private/QueryTrades",
+            post(move |body: String| {
+                let recorded = Arc::clone(&recorded);
+                async move {
+                    let fields: AHashMap<String, String> =
+                        serde_urlencoded::from_str(&body).unwrap();
+                    assert!(!fields.contains_key("trades"));
+                    let txids: Vec<&str> = fields["txid"].split(',').collect();
+                    let mut result = serde_json::Map::new();
+
+                    for (idx, txid) in txids.iter().enumerate() {
+                        let mut trade = spot_trade_json(
+                            "O-CHUNK-1",
+                            "XBTUSD",
+                            "buy",
+                            1_700_000_100.0 + (idx as f64),
+                        );
+                        trade["postxid"] = serde_json::Value::Null;
+                        trade["margin"] = serde_json::Value::Null;
+                        trade["misc"] = serde_json::Value::Null;
+                        result.insert((*txid).to_string(), trade);
+                    }
+
+                    recorded.lock().await.push(txids.len());
+                    axum::Json(serde_json::json!({"error": [], "result": result}))
+                }
+            }),
+        );
+
+        let (client, instrument_id) = spawn_spot_http_client(app).await;
+        let account_id = AccountId::from("KRAKEN-001");
+        let client_order_id = ClientOrderId::new("O-CLIENT-CHUNK");
+        let report = spot_order_report(
+            account_id,
+            instrument_id,
+            client_order_id.as_str(),
+            "O-CHUNK-1",
+            OrderStatus::Filled,
+            "0.25000000",
+            "0.25000000",
+        );
+
+        let mut ids: Vec<String> = (0..25).map(|i| format!("T-CHUNK-{i:02}")).collect();
+        ids.push("T-CHUNK-00".to_string());
+
+        let fills = client
+            .request_order_fill_reports(account_id, &report, Some(&ids), true)
+            .await
+            .unwrap();
+
+        assert_eq!(*bodies.lock().await, vec![20, 5]);
+        assert_eq!(fills.len(), 25);
+        assert!(
+            fills
+                .iter()
+                .all(|fill| fill.client_order_id == Some(client_order_id))
+        );
+    }
+
+    #[rstest]
+    #[case::missing_trade(None, "omitted trade")]
+    #[case::wrong_order(Some(("O-OTHER", "XBTUSD", "buy")), "for order O-OTHER")]
+    #[case::unknown_pair(Some(("O-EXPECTED", "SOLUSD", "buy")), "not in cache for pair SOLUSD")]
+    #[case::mismatched_pair(
+        Some(("O-EXPECTED", "ETHUSD", "buy")),
+        "resolved to ETH/USD.KRAKEN"
+    )]
+    #[case::wrong_side(Some(("O-EXPECTED", "XBTUSD", "sell")), "did not match order side")]
+    #[tokio::test]
+    async fn test_request_order_fill_reports_rejects_invalid_query_trades_response(
+        #[case] trade: Option<(&str, &str, &str)>,
+        #[case] expected_err: &str,
+    ) {
+        let result = match trade {
+            Some((ordertxid, pair, side)) => serde_json::json!({
+                "T-BAD-1": spot_trade_json(ordertxid, pair, side, 1_700_000_100.0)
+            }),
+            None => serde_json::json!({}),
+        };
+        let app = Router::new().route(
+            "/0/private/QueryTrades",
+            post(move || {
+                let result = result.clone();
+                async move { axum::Json(serde_json::json!({"error": [], "result": result})) }
+            }),
+        );
+
+        let (client, instrument_id) = spawn_spot_http_client(app).await;
+        client.cache_instrument(InstrumentAny::CurrencyPair(
+            CurrencyPair::builder()
+                .instrument_id(InstrumentId::from("ETH/USD.KRAKEN"))
+                .raw_symbol(Symbol::new("ETHUSD"))
+                .base_currency(Currency::ETH())
+                .quote_currency(Currency::USD())
+                .price_precision(2)
+                .size_precision(8)
+                .price_increment(Price::from("0.01"))
+                .size_increment(Quantity::from("0.00000001"))
+                .ts_event(0.into())
+                .ts_init(0.into())
+                .build()
+                .unwrap(),
+        ));
+        let account_id = AccountId::from("KRAKEN-001");
+        let report = spot_order_report(
+            account_id,
+            instrument_id,
+            "O-CLIENT",
+            "O-EXPECTED",
+            OrderStatus::Filled,
+            "0.01000000",
+            "0.01000000",
+        );
+
+        let err = client
+            .request_order_fill_reports(account_id, &report, Some(&["T-BAD-1".to_string()]), true)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains(expected_err),
+            "expected '{expected_err}', received: {err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_request_order_fill_reports_marks_unresolved_scoped_trade_incomplete() {
+        let app = Router::new().route(
+            "/0/private/TradesHistory",
+            post(|body: String| async move {
+                let result = if body.contains("ofs=0") {
+                    serde_json::json!({
+                        "trades": {
+                            "T-UNKNOWN": spot_trade_json("O-EXPECTED", "NOSUCHPAIR", "buy", 1_700_000_100.0)
+                        },
+                        "count": 1,
+                    })
+                } else {
+                    serde_json::json!({"trades": {}, "count": 0})
+                };
+                axum::Json(serde_json::json!({"error": [], "result": result}))
+            }),
+        );
+
+        let (client, instrument_id) = spawn_spot_http_client(app).await;
+        let account_id = AccountId::from("KRAKEN-001");
+        let report = spot_order_report(
+            account_id,
+            instrument_id,
+            "O-CLIENT",
+            "O-EXPECTED",
+            OrderStatus::Canceled,
+            "0.10000000",
+            "0.01000000",
+        );
+
+        let err = client
+            .request_order_fill_reports(account_id, &report, None, false)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("Incomplete TradesHistory"),
+            "{err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_request_order_status_reports_deduplicates_and_drops_skipped_open_row() {
+        let open_row = |vol_exec: &str, trades: serde_json::Value| {
+            serde_json::json!({
+                "status": "open",
+                "opentm": 1_700_000_000.0,
+                "descr": {
+                    "pair": "XBTUSD",
+                    "type": "buy",
+                    "ordertype": "limit",
+                    "price": "50000.0",
+                    "price2": "0",
+                    "leverage": "none",
+                    "order": "buy 1.0 XBTUSD @ limit 50000.0"
+                },
+                "vol": "1.00000000",
+                "vol_exec": vol_exec,
+                "cost": "0.00000",
+                "fee": "0.00000",
+                "price": "0.00000",
+                "misc": "",
+                "oflags": "",
+                "trades": trades
+            })
+        };
+        let closed_ok = serde_json::json!({
+            "status": "closed",
+            "opentm": 1_700_000_000.0,
+            "closetm": 1_700_000_005.0,
+            "descr": {
+                "pair": "XBTUSD",
+                "type": "buy",
+                "ordertype": "limit",
+                "price": "50000.0",
+                "price2": "0",
+                "leverage": "none",
+                "order": "buy 1.0 XBTUSD @ limit 50000.0"
+            },
+            "vol": "1.00000000",
+            "vol_exec": "1.00000000",
+            "cost": "50000.00000",
+            "fee": "10.00000",
+            "price": "50000.00000",
+            "misc": "",
+            "oflags": ""
+        });
+        let closed_unparsable = serde_json::json!({
+            "status": "closed",
+            "opentm": 1_700_000_000.0,
+            "closetm": 1_700_000_006.0,
+            "descr": {
+                "pair": "XBTUSD",
+                "type": "buy",
+                "ordertype": "limit",
+                "price": "50000.0",
+                "price2": "0",
+                "leverage": "none",
+                "order": "buy 1.0 XBTUSD @ limit 50000.0"
+            },
+            "vol": "not-a-number",
+            "vol_exec": "1.00000000",
+            "cost": "50000.00000",
+            "fee": "10.00000",
+            "price": "50000.00000",
+            "misc": "",
+            "oflags": ""
+        });
+        let app = Router::new()
+            .route(
+                "/0/private/OpenOrders",
+                post({
+                    let open = serde_json::json!({
+                        "O-DEDUP": open_row("0.40000000", serde_json::json!(["T-OPEN-ONLY"])),
+                        "O-SKIP": open_row("0.00000000", serde_json::json!([])),
+                    });
+                    move || {
+                        let open = open.clone();
+                        async move {
+                            axum::Json(serde_json::json!({"error": [], "result": {"open": open}}))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/0/private/ClosedOrders",
+                post({
+                    let closed = serde_json::json!({
+                        "O-DEDUP": closed_ok,
+                        "O-SKIP": closed_unparsable,
+                    });
+                    move |body: String| {
+                        let closed = closed.clone();
+                        async move {
+                            let result = if body.contains("ofs=0") {
+                                serde_json::json!({"closed": closed, "count": 2})
+                            } else {
+                                serde_json::json!({"closed": {}, "count": 0})
+                            };
+                            axum::Json(serde_json::json!({"error": [], "result": result}))
+                        }
+                    }
+                }),
+            );
+
+        let (client, instrument_id) = spawn_spot_http_client(app).await;
+        let read = client
+            .request_order_status_reports_checked(
+                AccountId::from("KRAKEN-001"),
+                Some(instrument_id),
+                None,
+                None,
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(read.reports.len(), 1);
+        assert_eq!(
+            read.reports[0].venue_order_id,
+            VenueOrderId::from("O-DEDUP")
+        );
+        assert_eq!(read.reports[0].order_status, OrderStatus::Filled);
+        assert!(
+            !read
+                .order_trades
+                .contains_key(&VenueOrderId::from("O-DEDUP"))
+        );
+        assert!(!read.coverage.is_complete());
     }
 }

@@ -2123,6 +2123,32 @@ mod tests {
         assert_eq!(report.quantity, Quantity::from("0.50000000"));
     }
 
+    #[rstest]
+    #[case::short_id(Some("O-SPOT-001"))]
+    #[case::truncated_id(Some("O26022700232100400"))]
+    #[case::absent(None)]
+    #[case::empty(Some(""))]
+    #[case::whitespace(Some("   "))]
+    #[case::non_ascii(Some("\u{e9}"))]
+    fn test_spot_order_echo_alone_does_not_identify_an_order(#[case] cl_ord_id: Option<&str>) {
+        let order_id = "OCAP08-LIMIT-000008";
+        let mut order = spot_order_rows("http_open_orders_conditional.json")
+            .swap_remove(order_id)
+            .unwrap();
+        order.cl_ord_id = cl_ord_id.map(str::to_string);
+
+        let report = parse_order_status_report(
+            order_id,
+            &order,
+            &usdc_eur_instrument(),
+            AccountId::new("KRAKEN-001"),
+            TS,
+        )
+        .unwrap();
+
+        assert_eq!(report.client_order_id, None);
+    }
+
     /// An order ID with the price, trigger price and average fill price its report carries.
     type ExpectedPrices<'a> = (&'a str, Option<&'a str>, Option<&'a str>, Option<Decimal>);
 

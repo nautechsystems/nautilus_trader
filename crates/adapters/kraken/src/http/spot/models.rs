@@ -415,9 +415,17 @@ pub struct SpotClosedOrdersResult {
     pub closed: IndexMap<String, SpotOrder>,
 }
 
+fn deserialize_null_string<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SpotTrade {
     pub ordertxid: String,
+    #[serde(default, deserialize_with = "deserialize_null_string")]
     pub postxid: String,
     pub pair: String,
     pub time: f64,
@@ -430,8 +438,11 @@ pub struct SpotTrade {
     pub cost: String,
     pub fee: String,
     pub vol: String,
+    #[serde(default, deserialize_with = "deserialize_null_string")]
     pub margin: String,
+    #[serde(default)]
     pub leverage: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_null_string")]
     pub misc: String,
     #[serde(default)]
     pub trade_id: Option<i64>,

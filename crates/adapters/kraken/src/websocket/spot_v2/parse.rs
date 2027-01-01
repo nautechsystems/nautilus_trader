@@ -25,7 +25,7 @@ use nautilus_model::{
     },
     enums::{
         AggregationSource, AggressorSide, BarAggregation, BookAction, LiquiditySide, OrderSide,
-        OrderStatus, OrderType, PriceType, RecordFlag, TimeInForce,
+        OrderStatus, OrderType, PriceType, RecordFlag, TimeInForce, TriggerType,
     },
     identifiers::{AccountId, InstrumentId, TradeId},
     instruments::{Instrument, any::InstrumentAny},
@@ -469,10 +469,126 @@ pub(crate) struct RetainedOrderFields {
     reduce_only: Option<bool>,
     triggers: KrakenWsExecutionTriggers,
     filled_qty: Decimal,
-    filled_cost: Decimal,
+    filled_cost: Option<Decimal>,
 }
 
 impl RetainedOrderFields {
+    /// Seeds retained non-fill fields from an open REST [`OrderStatusReport`] with zero fills,
+    /// allowing explicit [`FillReport`]s to be recorded before applying any cumulative fill floor.
+    pub(crate) fn from_order_status_report_terms(
+        report: &OrderStatusReport,
+        kraken_order_type: Option<KrakenOrderType>,
+    ) -> Self {
+        let side = report.order_side.map(|side| match side {
+            OrderSide::Buy => KrakenOrderSide::Buy,
+            OrderSide::Sell => KrakenOrderSide::Sell,
+        });
+        let order_type = kraken_order_type.or(match report.order_type {
+            OrderType::Market => Some(KrakenOrderType::Market),
+            OrderType::Limit => Some(KrakenOrderType::Limit),
+            OrderType::StopMarket => Some(KrakenOrderType::StopLoss),
+            OrderType::StopLimit => Some(KrakenOrderType::StopLossLimit),
+            OrderType::MarketIfTouched => Some(KrakenOrderType::TakeProfit),
+            OrderType::LimitIfTouched => Some(KrakenOrderType::TakeProfitLimit),
+            OrderType::TrailingStopMarket => Some(KrakenOrderType::TrailingStop),
+            OrderType::TrailingStopLimit => Some(KrakenOrderType::TrailingStopLimit),
+            _ => None,
+        });
+        let time_in_force = match report.time_in_force {
+            TimeInForce::Gtc => Some(KrakenTimeInForce::GoodTilCancelled),
+            TimeInForce::Ioc => Some(KrakenTimeInForce::ImmediateOrCancel),
+            TimeInForce::Gtd => Some(KrakenTimeInForce::GoodTilDate),
+            _ => None,
+        };
+        let expire_time = report
+            .expire_time
+            .filter(|ts| ts.as_u64() > 0)
+            .and_then(|ts| i64::try_from(ts.as_u64()).ok())
+            .and_then(|nanos| Timestamp::from_nanosecond(i128::from(nanos)).ok());
+        let order_qty = report
+            .quantity
+            .is_positive()
+            .then(|| report.quantity.as_decimal());
+        let display_qty = report
+            .display_qty
+            .filter(|qty| qty.is_positive())
+            .map(|qty| qty.as_decimal());
+        let limit_price = report
+            .price
+            .filter(|px| px.as_decimal() > Decimal::ZERO)
+            .map(|px| px.as_decimal());
+        let mut triggers = KrakenWsExecutionTriggers::default();
+
+        if let Some(trigger_price) = report
+            .trigger_price
+            .filter(|px| px.as_decimal() > Decimal::ZERO)
+        {
+            triggers.price = Some(trigger_price.as_decimal());
+            triggers.price_type = Some("static".to_string());
+            triggers.reference = match report.trigger_type {
+                Some(TriggerType::IndexPrice) => Some("index".to_string()),
+                Some(TriggerType::LastPrice | TriggerType::Default) => Some("last".to_string()),
+                _ => None,
+            };
+        }
+
+        Self {
+            side,
+            order_type,
+            order_qty,
+            display_qty,
+            limit_price,
+            time_in_force,
+            expire_time,
+            post_only: Some(report.post_only),
+            reduce_only: Some(report.reduce_only),
+            triggers,
+            filled_qty: Decimal::ZERO,
+            filled_cost: Some(Decimal::ZERO),
+        }
+    }
+
+    /// Merges non-fill terms from an open REST [`OrderStatusReport`] into an existing retained
+    /// shape without clobbering stream-stated quantity, prices, or triggers.
+    pub(crate) fn merge_order_status_report(
+        &mut self,
+        report: &OrderStatusReport,
+        kraken_order_type: Option<KrakenOrderType>,
+    ) {
+        let seeded = Self::from_order_status_report_terms(report, kraken_order_type);
+        self.side = self.side.or(seeded.side);
+        self.order_type = kraken_order_type.or(self.order_type).or(seeded.order_type);
+        self.time_in_force = self.time_in_force.or(seeded.time_in_force);
+        self.expire_time = self.expire_time.or(seeded.expire_time);
+        self.display_qty = self.display_qty.or(seeded.display_qty);
+        self.post_only = self.post_only.or(seeded.post_only);
+        self.order_qty = self.order_qty.or(seeded.order_qty);
+        self.limit_price = self.limit_price.or(seeded.limit_price);
+
+        if self.triggers.price.is_none() && seeded.triggers.price.is_some() {
+            self.triggers.price = seeded.triggers.price;
+            self.triggers.price_type = seeded.triggers.price_type;
+            self.triggers.reference = seeded.triggers.reference.or(self.triggers.reference.take());
+        }
+    }
+
+    pub(crate) fn order_qty(&self) -> Option<Decimal> {
+        self.order_qty
+    }
+
+    pub(crate) fn filled_qty(&self) -> Decimal {
+        self.filled_qty
+    }
+
+    pub(crate) fn raise_filled(&mut self, filled_qty: Decimal, avg_px: Option<Decimal>) {
+        if filled_qty > self.filled_qty {
+            self.filled_qty = filled_qty;
+            self.filled_cost = avg_px
+                .filter(|px| *px > Decimal::ZERO)
+                .map(|px| filled_qty * px);
+        }
+    }
+
     /// Retains the fields `exec` states.
     pub(crate) fn merge(&mut self, exec: &KrakenWsExecutionData) {
         self.side = exec.side.or(self.side);
@@ -499,12 +615,21 @@ impl RetainedOrderFields {
 
     pub(crate) fn record_fill(&mut self, fill: &FillReport) {
         let last_qty = fill.last_qty.as_decimal();
+        let fill_cost = last_qty * fill.last_px.as_decimal();
+
+        if self.filled_qty.is_zero() {
+            self.filled_cost = Some(fill_cost);
+        } else if let Some(cost) = &mut self.filled_cost {
+            *cost += fill_cost;
+        }
+
         self.filled_qty += last_qty;
-        self.filled_cost += last_qty * fill.last_px.as_decimal();
     }
 
     fn average_fill_price(&self) -> Option<Decimal> {
-        (!self.filled_qty.is_zero()).then(|| self.filled_cost / self.filled_qty)
+        (!self.filled_qty.is_zero())
+            .then(|| self.filled_cost.map(|cost| cost / self.filled_qty))
+            .flatten()
     }
 }
 
