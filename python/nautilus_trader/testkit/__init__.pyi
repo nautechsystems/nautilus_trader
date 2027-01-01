@@ -225,6 +225,8 @@ class ExecTesterConfig:
     @property
     def bracket_tp_order_type(self) -> model.OrderType: ...
     @property
+    def bracket_exit_reduce_only(self) -> bool: ...
+    @property
     def bracket_offset_ticks(self) -> int: ...
     @property
     def modify_orders_to_maintain_tob_offset(self) -> bool: ...
@@ -343,6 +345,7 @@ class ExecTesterConfig:
         log_commands: bool | None = None,
         bracket_contingency_type: model.ContingencyType | None = None,
         bracket_tp_order_type: model.OrderType | None = None,
+        bracket_exit_reduce_only: bool | None = None,
     ) -> ExecTesterConfig: ...
 
 def ensure_file_exists_or_download_http(

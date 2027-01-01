@@ -1583,7 +1583,56 @@ fn test_config_bracket_defaults(config: ExecTesterConfig) {
     for config in [config, ExecTesterConfig::default(), legacy] {
         assert_eq!(config.bracket_contingency_type, ContingencyType::Ouo);
         assert_eq!(config.bracket_tp_order_type, OrderType::Limit);
+        assert!(config.bracket_exit_reduce_only);
     }
+}
+
+#[rstest]
+#[case::reduce_only(true)]
+#[case::not_reduce_only(false)]
+fn test_submit_bracket_order_exit_reduce_only(
+    mut config: ExecTesterConfig,
+    instrument: InstrumentAny,
+    #[case] exit_reduce_only: bool,
+) {
+    config.enable_brackets = true;
+    config.bracket_exit_reduce_only = exit_reduce_only;
+    let instrument_id = instrument.id();
+    let cache = create_cache_with_instrument(&instrument);
+    let mut tester = ExecTester::new(config);
+    register_exec_tester(&mut tester, cache.clone());
+    tester.instrument = Some(instrument);
+
+    tester
+        .submit_bracket_order(OrderSide::Buy, Price::from("3035.00"))
+        .expect("bracket submission");
+
+    let cache = cache.borrow();
+    let orders = cache.orders(None, Some(&instrument_id), None, None, None);
+    let mut reduce_only: Vec<(OrderType, OrderSide, bool)> = orders
+        .iter()
+        .map(|order| {
+            (
+                order.order_type(),
+                order.order_side(),
+                order.is_reduce_only(),
+            )
+        })
+        .collect();
+    reduce_only.sort_by_key(|(order_type, order_side, _)| {
+        (
+            *order_side != OrderSide::Buy,
+            *order_type != OrderType::Limit,
+        )
+    });
+    assert_eq!(
+        reduce_only,
+        vec![
+            (OrderType::Limit, OrderSide::Buy, false),
+            (OrderType::Limit, OrderSide::Sell, exit_reduce_only),
+            (OrderType::StopMarket, OrderSide::Sell, exit_reduce_only),
+        ]
+    );
 }
 
 #[rstest]

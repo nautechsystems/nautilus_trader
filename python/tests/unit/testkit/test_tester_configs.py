@@ -205,6 +205,7 @@ def test_exec_tester_config_readback() -> None:
         enable_stop_sells=True,
         bracket_contingency_type=ContingencyType.OCO,
         bracket_tp_order_type=OrderType.MARKET_IF_TOUCHED,
+        bracket_exit_reduce_only=False,
         tob_offset_ticks=2,
         limit_time_in_force=TimeInForce.FOK,
         use_post_only=True,
@@ -244,6 +245,7 @@ def test_exec_tester_config_readback() -> None:
     assert config.enable_stop_sells is True
     assert config.bracket_contingency_type == ContingencyType.OCO
     assert config.bracket_tp_order_type == OrderType.MARKET_IF_TOUCHED
+    assert config.bracket_exit_reduce_only is False
     assert config.tob_offset_ticks == 2
     assert config.limit_time_in_force == TimeInForce.FOK
     assert config.use_post_only is True
@@ -271,6 +273,7 @@ def test_exec_tester_config_bracket_defaults() -> None:
 
     assert config.bracket_contingency_type == ContingencyType.OUO
     assert config.bracket_tp_order_type == OrderType.LIMIT
+    assert config.bracket_exit_reduce_only is True
 
 
 def test_exec_tester_config_legacy_positional_arguments() -> None:
@@ -287,6 +290,7 @@ def test_exec_tester_config_legacy_positional_arguments() -> None:
     assert config.log_commands is True
     assert config.bracket_contingency_type == ContingencyType.OUO
     assert config.bracket_tp_order_type == OrderType.LIMIT
+    assert config.bracket_exit_reduce_only is True
 
 
 def test_exec_tester_config_defaults_to_hyphenated_client_order_ids() -> None:

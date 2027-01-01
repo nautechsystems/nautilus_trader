@@ -1794,6 +1794,7 @@ impl ExecTester {
         let stop_trigger_type = self.config.stop_trigger_type;
         let contingency_type = self.config.bracket_contingency_type;
         let tp_order_type = self.config.bracket_tp_order_type;
+        let exit_reduce_only = self.config.bracket_exit_reduce_only;
         let orders = self
             .order_factory()
             .bracket()
@@ -1813,9 +1814,11 @@ impl ExecTester {
             .tp_trigger_price(tp_price)
             .tp_post_only(entry_post_only)
             .tp_time_in_force(time_in_force)
+            .tp_reduce_only(exit_reduce_only)
             .sl_trigger_price(sl_trigger_price)
             .sl_trigger_type(stop_trigger_type)
             .sl_time_in_force(sl_time_in_force)
+            .sl_reduce_only(exit_reduce_only)
             .call();
 
         let entry_order = &orders[0];

@@ -220,6 +220,9 @@ pub struct ExecTesterConfig {
     /// Take-profit order type (`LIMIT`, `MARKET_IF_TOUCHED`, or `LIMIT_IF_TOUCHED`).
     #[builder(default = OrderType::Limit)]
     pub bracket_tp_order_type: OrderType,
+    /// Mark bracket take-profit and stop-loss orders `reduce_only`.
+    #[builder(default = true)]
+    pub bracket_exit_reduce_only: bool,
 }
 
 impl<S: exec_tester_config_builder::IsComplete> ExecTesterConfigBuilder<S> {

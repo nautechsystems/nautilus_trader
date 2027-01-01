@@ -507,6 +507,7 @@ impl ExecTesterConfig {
         log_commands = None,
         bracket_contingency_type = None,
         bracket_tp_order_type = None,
+        bracket_exit_reduce_only = None,
     ))]
     fn py_new(
         py: Python<'_>,
@@ -575,6 +576,7 @@ impl ExecTesterConfig {
         log_commands: Option<bool>,
         bracket_contingency_type: Option<ContingencyType>,
         bracket_tp_order_type: Option<OrderType>,
+        bracket_exit_reduce_only: Option<bool>,
     ) -> PyResult<Self> {
         let defaults = Self::default();
         let order_params = match order_params {
@@ -669,6 +671,8 @@ impl ExecTesterConfig {
             bracket_contingency_type: bracket_contingency_type
                 .unwrap_or(defaults.bracket_contingency_type),
             bracket_tp_order_type: bracket_tp_order_type.unwrap_or(defaults.bracket_tp_order_type),
+            bracket_exit_reduce_only: bracket_exit_reduce_only
+                .unwrap_or(defaults.bracket_exit_reduce_only),
         };
         config.validate().map_err(config_error_to_pyvalue_err)?;
         Ok(config)
@@ -909,6 +913,12 @@ impl ExecTesterConfig {
     #[pyo3(name = "bracket_tp_order_type")]
     const fn py_bracket_tp_order_type(&self) -> OrderType {
         self.bracket_tp_order_type
+    }
+
+    #[getter]
+    #[pyo3(name = "bracket_exit_reduce_only")]
+    const fn py_bracket_exit_reduce_only(&self) -> bool {
+        self.bracket_exit_reduce_only
     }
 
     #[getter]
