@@ -342,7 +342,9 @@ fn parse_quantity(mantissa: i64, exponent: i8, precision: u8) -> anyhow::Result<
 
 #[cfg(test)]
 mod tests {
+    use nautilus_model::{enums::BookType, orderbook::OrderBook};
     use rstest::rstest;
+    use rust_decimal_macros::dec;
     use ustr::Ustr;
 
     use super::*;
@@ -733,6 +735,79 @@ mod tests {
         );
         assert_eq!(deltas.ts_init, ts_init);
         assert!(deltas.deltas.iter().all(|delta| delta.ts_init == ts_init));
+    }
+
+    #[rstest]
+    fn test_parse_depth_keeps_prices_finer_than_tick_separate() {
+        let instrument = sample_instrument();
+        let mut book = OrderBook::new(instrument.id(), BookType::L2_MBP);
+        let level = |price_mantissa, qty_mantissa| PriceLevel {
+            price_mantissa,
+            qty_mantissa,
+        };
+        let diff = |update_id, bids, asks| DepthDiffStreamEvent {
+            event_time_us: 1_700_000_000_000_000,
+            first_book_update_id: update_id,
+            last_book_update_id: update_id,
+            price_exponent: -3,
+            qty_exponent: -1,
+            bids,
+            asks,
+            symbol: Ustr::from("ETHUSDT"),
+        };
+        let snapshot = DepthSnapshotStreamEvent {
+            event_time_us: 1_700_000_000_000_000,
+            book_update_id: 1,
+            price_exponent: -3,
+            qty_exponent: -1,
+            bids: vec![level(100_000, 50), level(99_997, 1)],
+            asks: vec![level(100_010, 30), level(100_013, 2)],
+            symbol: Ustr::from("ETHUSDT"),
+        };
+        let update = diff(2, vec![level(99_997, 4)], vec![level(100_013, 5)]);
+        let cancel = diff(3, vec![level(99_997, 0)], vec![level(100_013, 0)]);
+
+        book.apply_deltas(
+            &parse_depth_snapshot(&snapshot, &instrument, UnixNanos::from(1)).unwrap(),
+        )
+        .unwrap();
+        let after_snapshot = (book.bids_as_map(None), book.asks_as_map(None));
+        book.apply_deltas(
+            &parse_depth_diff(&update, &instrument, UnixNanos::from(2))
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        let after_update = (book.bids_as_map(None), book.asks_as_map(None));
+        book.apply_deltas(
+            &parse_depth_diff(&cancel, &instrument, UnixNanos::from(3))
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        let after_cancel = (book.bids_as_map(None), book.asks_as_map(None));
+
+        assert_eq!(
+            after_snapshot,
+            (
+                [(dec!(100), dec!(5)), (dec!(99.997), dec!(0.1))].into(),
+                [(dec!(100.01), dec!(3)), (dec!(100.013), dec!(0.2))].into(),
+            )
+        );
+        assert_eq!(
+            after_update,
+            (
+                [(dec!(100), dec!(5)), (dec!(99.997), dec!(0.4))].into(),
+                [(dec!(100.01), dec!(3)), (dec!(100.013), dec!(0.5))].into(),
+            )
+        );
+        assert_eq!(
+            after_cancel,
+            (
+                [(dec!(100), dec!(5))].into(),
+                [(dec!(100.01), dec!(3))].into(),
+            )
+        );
     }
 
     #[rstest]

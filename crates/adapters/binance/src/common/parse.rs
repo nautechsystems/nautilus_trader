@@ -702,11 +702,41 @@ fn sbe_mantissa_precision(mantissa: i64, exponent: i8) -> u8 {
     (-exponent - trailing_zeros).max(0) as u8
 }
 
+/// Returns the price precision for a Spot instrument.
+///
+/// Binance sends Spot prices at the quote asset precision. This can be finer than the tick, because
+/// orders resting before a tick change keep their original price.
+///
+/// A whole-number tick keeps its own precision. An increment of `1.00000000` reads as 8 decimals, so
+/// `make_price` would stop rounding to the tick.
+fn spot_price_precision(quote_asset_precision: u8, tick_precision: u8) -> u8 {
+    if tick_precision == 0 {
+        return 0;
+    }
+
+    quote_asset_precision.max(tick_precision)
+}
+
+/// Formats a Spot order price at the scale of the tick, keeping any decimals beyond it.
+pub(crate) fn format_spot_order_price(price: Price, instrument: &InstrumentAny) -> String {
+    let value = price.as_decimal();
+    let decimals = value
+        .normalize()
+        .scale()
+        .max(u32::from(instrument.min_price_increment_precision()))
+        .min(u32::from(price.precision)) as usize;
+    format!("{value:.decimals$}")
+}
+
 /// Parses an SBE price filter into `tick_size`, `max_price`, `min_price`.
 fn parse_sbe_price_filter(
     filter: &BinancePriceFilterSbe,
+    quote_asset_precision: u8,
 ) -> anyhow::Result<(Price, Option<Price>, Option<Price>)> {
-    let precision = sbe_mantissa_precision(filter.tick_size, filter.price_exponent);
+    let precision = spot_price_precision(
+        quote_asset_precision,
+        sbe_mantissa_precision(filter.tick_size, filter.price_exponent),
+    );
 
     let tick_size =
         Price::from_mantissa_exponent_checked(filter.tick_size, filter.price_exponent, precision)?;
@@ -811,7 +841,8 @@ pub(crate) fn parse_spot_instrument_sbe_with_fees(
         .as_ref()
         .context("Missing PRICE_FILTER in symbol filters")?;
 
-    let (tick_size, max_price, min_price) = parse_sbe_price_filter(price_filter)?;
+    let (tick_size, max_price, min_price) =
+        parse_sbe_price_filter(price_filter, symbol.quote_asset_precision)?;
 
     let lot_filter = symbol
         .filters
@@ -882,6 +913,10 @@ pub(crate) fn parse_spot_instrument_json_with_fees(
             .context("Missing PRICE_FILTER tickSize")?,
     )?;
     anyhow::ensure!(!tick_size.is_zero(), "Invalid tickSize of 0");
+    let tick_size = Price::from_decimal_dp(
+        tick_size.as_decimal(),
+        spot_price_precision(symbol.quote_asset_precision, tick_size.precision),
+    )?;
     let step_size = decimal_quantity(
         lot_filter
             .step_size
@@ -2553,6 +2588,57 @@ mod tests {
     }
 
     #[rstest]
+    #[case::finer_than_tick(8, dec!(0.01), 8, dec!(1234.57))]
+    #[case::equal_to_tick(2, dec!(0.01), 2, dec!(1234.57))]
+    #[case::coarser_than_tick(0, dec!(0.01), 2, dec!(1234.57))]
+    #[case::whole_number_tick(8, dec!(1), 0, dec!(1235))]
+    fn test_spot_price_precision_keeps_make_price_on_tick(
+        #[case] quote_asset_precision: u8,
+        #[case] tick_size: Decimal,
+        #[case] expected_precision: u8,
+        #[case] expected_price: Decimal,
+    ) {
+        let mut symbol_sbe = sample_spot_symbol_sbe();
+        symbol_sbe.quote_asset_precision = quote_asset_precision;
+        symbol_sbe.filters.price_filter.as_mut().unwrap().tick_size =
+            (tick_size * dec!(100000000)).try_into().unwrap();
+        let mut symbol_json: BinanceSymbolJson = serde_json::from_str(include_str!(
+            "../../test_data/spot/http_json/notional_min.json"
+        ))
+        .unwrap();
+        symbol_json.quote_asset_precision = quote_asset_precision;
+        symbol_json.filters[0].tick_size = Some(format!("{tick_size:.8}"));
+        let ts = UnixNanos::from(1_700_000_000_000_000_000_u64);
+
+        let instruments = [
+            parse_spot_instrument_sbe(&symbol_sbe, ts, ts).unwrap(),
+            parse_spot_instrument_json_with_fees(&symbol_json, ts, ts).unwrap(),
+        ];
+
+        for instrument in instruments {
+            assert_eq!(instrument.price_precision(), expected_precision);
+            assert_eq!(instrument.price_increment().precision, expected_precision);
+            assert_eq!(instrument.price_increment().as_decimal(), tick_size);
+            assert_eq!(instrument.make_price(1234.567).as_decimal(), expected_price);
+        }
+    }
+
+    #[rstest]
+    #[case::price_precision("1234.50000000", "1234.50")]
+    #[case::tick_precision("1234.50", "1234.50")]
+    #[case::fewer_decimals("1234.5", "1234.5")]
+    #[case::off_tick("1234.56700000", "1234.567")]
+    fn test_format_spot_order_price(#[case] price: &str, #[case] expected: &str) {
+        let ts = UnixNanos::from(1_700_000_000_000_000_000_u64);
+        let instrument = parse_spot_instrument_sbe(&sample_spot_symbol_sbe(), ts, ts).unwrap();
+
+        assert_eq!(
+            format_spot_order_price(Price::from(price), &instrument),
+            expected
+        );
+    }
+
+    #[rstest]
     fn test_not_trading_parse_errors_stay_debug_for_bulk_loads() {
         let mut symbol = sample_spot_symbol_sbe();
         symbol.status = 3;
@@ -2743,7 +2829,7 @@ mod tests {
         assert_eq!(report.filled_qty.as_f64(), 1.0);
         assert_eq!(report.order_list_id, Some(OrderListId::new("77")));
         assert_eq!(report.price, Some(Price::new(123.45, 2)));
-        assert_eq!(report.avg_px.unwrap().to_string(), "123.45");
+        assert_eq!(report.avg_px.unwrap().to_string(), "123.45000000");
         assert_eq!(report.post_only, order_type == SbeOrderType::LimitMaker);
         assert_eq!(
             report.trigger_price,
@@ -2827,7 +2913,7 @@ mod tests {
         assert_eq!(report.trigger_type, Some(TriggerType::LastPrice));
         // `as_decimal()` carries the price precision, where the old `as_f64()` hop dropped it
         assert_eq!(report.avg_px, Some(dec!(121.00)));
-        assert_eq!(report.avg_px.unwrap().to_string(), "121.00");
+        assert_eq!(report.avg_px.unwrap().to_string(), "121.00000000");
         assert!(!report.post_only);
         assert_eq!(
             report.ts_accepted,
@@ -3084,7 +3170,7 @@ mod tests {
                 tick_size: 1_000_000,
             };
 
-            let (tick_size, max_price, min_price) = parse_sbe_price_filter(&filter).unwrap();
+            let (tick_size, max_price, min_price) = parse_sbe_price_filter(&filter, 2).unwrap();
             let max_price = max_price.unwrap();
             let min_price = min_price.unwrap();
 
@@ -3105,7 +3191,7 @@ mod tests {
                 tick_size: 1,
             };
 
-            let (tick_size, _, _) = parse_sbe_price_filter(&filter).unwrap();
+            let (tick_size, _, _) = parse_sbe_price_filter(&filter, 8).unwrap();
 
             assert_eq!(tick_size.precision, 8);
             assert_eq!(tick_size.as_decimal(), dec!(0.00000001));

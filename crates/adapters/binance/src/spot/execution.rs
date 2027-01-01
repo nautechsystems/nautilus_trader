@@ -108,9 +108,9 @@ use crate::{
         failure::{classify_spot_http_failure, classify_venue_failure, sanitize_reason},
         instruments::BinanceInstrumentSelector,
         parse::{
-            parse_micros, parse_micros_or_init, parse_millis_or_init, parse_required_decimal,
-            parse_required_price_at_precision, parse_required_quantity_at_precision,
-            sbe_mantissa_to_decimal,
+            format_spot_order_price, parse_micros, parse_micros_or_init, parse_millis_or_init,
+            parse_required_decimal, parse_required_price_at_precision,
+            parse_required_quantity_at_precision, sbe_mantissa_to_decimal,
         },
         urls::{get_http_base_url_with_us, get_spot_user_stream_url},
     },
@@ -626,6 +626,27 @@ impl BinanceSpotExecutionClient {
         self.config.use_ws_trading && self.ws_trading_client.is_some() && self.ws_user_data_active()
     }
 
+    fn order_instrument(&self, order: &impl Order) -> Option<InstrumentAny> {
+        let instrument_id = order.instrument_id();
+        self.http_client
+            .get_instrument(&instrument_id.symbol.inner())
+            .or_else(|| self.core.cache().instrument(&instrument_id).cloned())
+    }
+
+    fn validate_submission(
+        &self,
+        order: &impl Order,
+        instrument: Option<&InstrumentAny>,
+    ) -> Result<(), OrderDeniedReason> {
+        validate_order(order, self.config.use_gtd)?;
+
+        if let Some(instrument) = instrument {
+            validate_order_prices(instrument, order.price(), order.trigger_price())?;
+        }
+
+        Ok(())
+    }
+
     fn submit_order_internal(
         &self,
         cmd: &SubmitOrder,
@@ -809,16 +830,18 @@ impl BinanceSpotExecutionClient {
             .context("Instrument not found for modify")?;
         let price = cmd.price.or_else(|| order.price());
         let trigger_price = cmd.trigger_price.or_else(|| order.trigger_price());
+        validate_order_prices(&instrument, price, trigger_price)?;
         let quantity = cmd.quantity.unwrap_or_else(|| order.quantity());
         let mut params = build_new_order_params(
             order,
+            Some(&instrument),
             cmd.client_order_id,
             order.is_post_only(),
             false,
             self.config.use_gtd,
         )?;
-        params.price = price.map(|price| price.to_string());
-        params.stop_price = trigger_price.map(|price| price.to_string());
+        params.price = price.map(|price| format_spot_order_price(price, &instrument));
+        params.stop_price = trigger_price.map(|price| format_spot_order_price(price, &instrument));
         let mut previous_orders: Vec<_> = order.venue_order_ids().into_iter().copied().collect();
         if !previous_orders.contains(&venue_order_id) {
             previous_orders.push(venue_order_id);
@@ -2234,7 +2257,8 @@ impl ExecutionClient for BinanceSpotExecutionClient {
             return Ok(());
         }
 
-        if let Err(reason) = validate_order(&order, self.config.use_gtd) {
+        let instrument = self.order_instrument(&order);
+        if let Err(reason) = self.validate_submission(&order, instrument.as_ref()) {
             self.emitter
                 .emit_order_denied(&order, &reason.to_string(), Some(cmd.command_id));
             return Ok(());
@@ -2245,6 +2269,7 @@ impl ExecutionClient for BinanceSpotExecutionClient {
         let params = if self.ws_order_transport_active() {
             match build_new_order_params(
                 &order,
+                instrument.as_ref(),
                 order.client_order_id(),
                 order.is_post_only(),
                 order.is_quote_quantity(),
@@ -2286,9 +2311,13 @@ impl ExecutionClient for BinanceSpotExecutionClient {
         let orders = self.core.get_orders_for_list(&cmd.order_list)?;
         let command_id = cmd.command_id;
 
+        let instrument = orders
+            .first()
+            .and_then(|order| self.order_instrument(order));
+
         if let Some(reason) = orders
             .iter()
-            .find_map(|order| validate_order(order, self.config.use_gtd).err())
+            .find_map(|order| self.validate_submission(order, instrument.as_ref()).err())
         {
             let reason = reason.to_string();
 
@@ -2313,6 +2342,7 @@ impl ExecutionClient for BinanceSpotExecutionClient {
         let params = match build_spot_order_list_params(
             cmd.order_list.id.as_ref(),
             &orders,
+            instrument.as_ref(),
             self.config.use_gtd,
         ) {
             Ok(request) => request,
@@ -3918,6 +3948,23 @@ fn validate_order(order: &impl Order, use_gtd: bool) -> Result<(), OrderDeniedRe
     Ok(())
 }
 
+// The price precision can be finer than the tick, so a price within it may still be off the tick
+fn validate_order_prices(
+    instrument: &InstrumentAny,
+    price: Option<Price>,
+    trigger_price: Option<Price>,
+) -> Result<(), OrderDeniedReason> {
+    for price in [price, trigger_price].into_iter().flatten() {
+        instrument
+            .try_normalize_price(price)
+            .map_err(|e| OrderDeniedReason::ValidationFailed {
+                detail: e.to_string(),
+            })?;
+    }
+
+    Ok(())
+}
+
 fn max_trade_id(reports: &[FillReport]) -> anyhow::Result<i64> {
     let mut max_trade_id = None;
 
@@ -5084,6 +5131,7 @@ fn dispatch_order_list_canceled(
 
 fn build_new_order_params(
     order: &impl Order,
+    instrument: Option<&InstrumentAny>,
     client_order_id: ClientOrderId,
     is_post_only: bool,
     is_quote_quantity: bool,
@@ -5128,6 +5176,12 @@ fn build_new_order_params(
     };
 
     let client_id_str = encode_broker_id(&client_order_id, BINANCE_NAUTILUS_SPOT_BROKER_ID);
+    let format_price = |price: Price| {
+        instrument.map_or_else(
+            || price.to_string(),
+            |instrument| format_spot_order_price(price, instrument),
+        )
+    };
 
     Ok(NewOrderParams {
         symbol: order.instrument_id().symbol.to_string(),
@@ -5136,9 +5190,9 @@ fn build_new_order_params(
         time_in_force: binance_tif,
         quantity: base_qty,
         quote_order_qty: quote_qty,
-        price: order.price().map(|p| p.to_string()),
+        price: order.price().map(format_price),
         new_client_order_id: Some(client_id_str),
-        stop_price: order.trigger_price().map(|p| p.to_string()),
+        stop_price: order.trigger_price().map(format_price),
         trailing_delta: None,
         iceberg_qty: order
             .display_qty()
@@ -5154,11 +5208,12 @@ fn build_new_order_params(
 fn build_spot_order_list_params(
     order_list_id: &str,
     orders: &[OrderAny],
+    instrument: Option<&InstrumentAny>,
     use_gtd: bool,
 ) -> Result<NewOcoOrderListParams, String> {
     let has_grouped_order = orders.iter().any(is_grouped_order);
     if has_grouped_order {
-        return build_spot_oco_order_list_params(order_list_id, orders, use_gtd);
+        return build_spot_oco_order_list_params(order_list_id, orders, instrument, use_gtd);
     }
 
     Err("Binance Spot order-list submission currently supports only OCO lists".to_string())
@@ -5167,6 +5222,7 @@ fn build_spot_order_list_params(
 fn build_spot_oco_order_list_params(
     order_list_id: &str,
     orders: &[OrderAny],
+    instrument: Option<&InstrumentAny>,
     use_gtd: bool,
 ) -> Result<NewOcoOrderListParams, String> {
     if orders.len() != 2 {
@@ -5210,6 +5266,7 @@ fn build_spot_oco_order_list_params(
     for order in orders {
         let params = build_new_order_params(
             order,
+            instrument,
             order.client_order_id(),
             order.is_post_only(),
             false,
@@ -6199,10 +6256,13 @@ mod tests {
     use nautilus_live::ExecutionClientCore;
     use nautilus_model::{
         enums::{
-            AccountType, LiquiditySide, OmsType, OrderSide, OrderStatus, OrderType, TimeInForce,
+            AccountType, ContingencyType, LiquiditySide, OmsType, OrderSide, OrderStatus,
+            OrderType, TimeInForce,
         },
         events::{OrderEventAny, order::spec::OrderFilledSpec},
-        identifiers::{AccountId, ClientOrderId, InstrumentId, StrategyId, TraderId, VenueOrderId},
+        identifiers::{
+            AccountId, ClientOrderId, InstrumentId, OrderListId, StrategyId, TraderId, VenueOrderId,
+        },
         instruments::{InstrumentAny, stubs::currency_pair_ethusdt},
         orders::{Order, OrderTestBuilder, stubs::TestOrderEventStubs},
         types::{Price, Quantity},
@@ -6285,7 +6345,7 @@ mod tests {
 
         if post_only {
             let params =
-                build_new_order_params(&order, order.client_order_id(), true, false, false)
+                build_new_order_params(&order, None, order.client_order_id(), true, false, false)
                     .unwrap();
             assert_eq!(params.time_in_force, None);
         }
@@ -6308,10 +6368,47 @@ mod tests {
         order.set_quantity(Quantity::from(quantity));
 
         let params =
-            build_new_order_params(&order, order.client_order_id(), false, false, false).unwrap();
+            build_new_order_params(&order, None, order.client_order_id(), false, false, false)
+                .unwrap();
 
         assert_eq!(params.quantity.as_deref(), Some(quantity));
         assert_eq!(params.iceberg_qty.as_deref(), expected);
+    }
+
+    #[rstest]
+    fn test_build_spot_order_list_params_sends_prices_at_tick_scale() {
+        let mut pair = nautilus_model::instruments::stubs::currency_pair_btcusdt();
+        pair.price_precision = 8;
+        pair.price_increment = Price::from("0.01000000");
+        let order = |order_type, client_order_id: &str, linked_order_id: &str| {
+            let mut builder = OrderTestBuilder::new(order_type);
+            builder
+                .instrument_id(pair.id)
+                .client_order_id(ClientOrderId::from(client_order_id))
+                .side(OrderSide::Sell)
+                .quantity(Quantity::from("1"))
+                .contingency_type(ContingencyType::Oco)
+                .order_list_id(OrderListId::from("OL-1"))
+                .linked_order_ids(vec![ClientOrderId::from(linked_order_id)]);
+            builder
+        };
+        let orders = [
+            order(OrderType::Limit, "O-1", "O-2")
+                .price(Price::from("60000.50000000"))
+                .post_only(true)
+                .build(),
+            order(OrderType::StopLimit, "O-2", "O-1")
+                .price(Price::from("49000.00000000"))
+                .trigger_price(Price::from("50000.01000000"))
+                .build(),
+        ];
+
+        let params =
+            build_spot_order_list_params("OL-1", &orders, Some(&pair.into()), false).unwrap();
+
+        assert_eq!(params.above_price.as_deref(), Some("60000.50"));
+        assert_eq!(params.below_price.as_deref(), Some("49000.00"));
+        assert_eq!(params.below_stop_price.as_deref(), Some("50000.01"));
     }
 
     #[rstest]

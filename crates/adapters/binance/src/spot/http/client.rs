@@ -121,10 +121,11 @@ use crate::{
         instruments::{BinanceInstrumentSelector, find_instrument_symbol},
         models::BinanceErrorResponse,
         parse::{
-            get_currency, parse_fill_report_sbe, parse_klines_into_binance_bars,
-            parse_new_order_response_sbe, parse_order_status_report_sbe,
-            parse_spot_instrument_json_with_fees, parse_spot_instrument_sbe_with_fees,
-            parse_spot_trades_sbe_with_ts_init, should_warn_on_instrument_parse_error,
+            format_spot_order_price, get_currency, parse_fill_report_sbe,
+            parse_klines_into_binance_bars, parse_new_order_response_sbe,
+            parse_order_status_report_sbe, parse_spot_instrument_json_with_fees,
+            parse_spot_instrument_sbe_with_fees, parse_spot_trades_sbe_with_ts_init,
+            should_warn_on_instrument_parse_error,
         },
         symbol::format_instrument_id,
         urls::get_http_base_url,
@@ -4192,8 +4193,8 @@ impl BinanceSpotHttpClient {
         };
 
         let qty_str = quantity.to_string();
-        let price_str = price.map(|p| p.to_string());
-        let stop_price_str = trigger_price.map(|p| p.to_string());
+        let price_str = price.map(|p| format_spot_order_price(p, &instrument));
+        let stop_price_str = trigger_price.map(|p| format_spot_order_price(p, &instrument));
         let iceberg_qty_str = display_qty
             .filter(|qty| *qty < quantity)
             .map(|qty| qty.to_string());
@@ -4515,6 +4516,7 @@ mod tests {
     use nautilus_testkit::http::assert_http_redirect_rejected;
     use parking_lot::Mutex;
     use rstest::rstest;
+    use rust_decimal_macros::dec;
 
     use super::*;
 
@@ -5232,6 +5234,43 @@ mod tests {
         .unwrap_err();
 
         assert_eq!(error.to_string(), "invalid negative bid quantity");
+    }
+
+    #[rstest]
+    fn test_parse_book_snapshot_response_keeps_prices_finer_than_tick_separate() {
+        let symbol = serde_json::from_str(include_str!(
+            "../../../test_data/spot/http_json/notional_min.json"
+        ))
+        .unwrap();
+        let ts = UnixNanos::from(1_700_000_000_000_000_001_u64);
+        let instrument = parse_spot_instrument_json_with_fees(&symbol, ts, ts).unwrap();
+        let level = |price_mantissa, qty_mantissa| BinancePriceLevel {
+            price_mantissa,
+            qty_mantissa,
+        };
+        let snapshot = BinanceDepth {
+            last_update_id: 12345,
+            price_exponent: -3,
+            qty_exponent: -1,
+            bids: vec![level(100_000, 50), level(99_997, 1)],
+            asks: vec![level(100_010, 30), level(100_013, 2)],
+        };
+
+        let book = BinanceSpotHttpClient::parse_book_snapshot_response(
+            instrument.id(),
+            &instrument,
+            &snapshot,
+            ts,
+        )
+        .unwrap();
+
+        assert_eq!(
+            (book.bids_as_map(None), book.asks_as_map(None)),
+            (
+                [(dec!(100), dec!(5)), (dec!(99.997), dec!(0.1))].into(),
+                [(dec!(100.01), dec!(3)), (dec!(100.013), dec!(0.2))].into(),
+            )
+        );
     }
 
     #[rstest]
