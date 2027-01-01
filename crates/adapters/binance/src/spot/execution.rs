@@ -2428,7 +2428,13 @@ impl ExecutionClient for BinanceSpotExecutionClient {
             let cancels: Vec<CancelOrder> = {
                 let cache = self.core.cache();
                 cache
-                    .orders_open(None, Some(&cmd.instrument_id), None, None, cmd.order_side)
+                    .orders_open(
+                        None,
+                        Some(&cmd.instrument_id),
+                        None,
+                        Some(&self.core.account_id),
+                        cmd.order_side,
+                    )
                     .into_iter()
                     .map(|order| CancelOrder {
                         trader_id: order.trader_id(),

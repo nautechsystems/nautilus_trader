@@ -313,21 +313,16 @@ It still sends the other valid cancels in the batch.
 
 #### Cancel all orders behavior
 
-By default, `Strategy.cancel_all_orders()` sends individual cancels for orders associated with that
-strategy. When `strategy_only=False` is used, the strategy sends a broad `CancelAllOrders` command
-to the adapter. The adapter includes orders in both open and inflight (SUBMITTED) states so that it
-also cancels orders not yet acknowledged by Binance.
+By default, `Strategy.cancel_all_orders()` sends individual cancels only for that strategy's orders.
+With `strategy_only=False`, the strategy sends a broad `CancelAllOrders` command that includes
+other strategies' orders in the execution client's account.
 
-**Multi-strategy safety**: When multiple strategies trade the same instrument,
-the adapter compares orders associated with the requesting strategy against all orders
-for that instrument. If all orders are associated with the strategy, a single cancel-all API
-call is used. Otherwise, per-strategy cancels are sent (batch for regular
-orders, individual for algo orders) to avoid affecting other strategies.
+For a broad command without `order_side`, the adapter asks Binance to cancel all open orders for the instrument.
+This can include orders that Binance has accepted but the cache still shows as `SUBMITTED`.
 
-**Side filter**: A `CancelAllOrders` command with `order_side` set cancels only open orders on that side for
-the instrument. Spot sends one cancel per matching order, while Futures batches regular orders and cancels
-algo orders individually. A side-filtered request selects from open orders only, so an inflight (`SUBMITTED`)
-order not yet acknowledged by Binance survives one. Use an unfiltered cancel-all to include it.
+With a **side filter** (`order_side`) on the broad command, the Binance adapter selects only open orders
+in the cache for that account, instrument, and side. It skips `SUBMITTED` orders. Spot sends one cancel per
+matching order. Futures batches regular orders and cancels algo orders individually.
 
 **Futures algo orders**: Conditional order types (`STOP_MARKET`, `STOP_LIMIT`,
 `TAKE_PROFIT`, `TAKE_PROFIT_MARKET`, `TRAILING_STOP_MARKET`) require a
