@@ -55,7 +55,7 @@ impl From<i32> for IbOrderOrigin {
             0 => Self::Customer,
             1 => Self::Firm,
             _ => {
-                tracing::warn!("Unknown IB order origin code {value}; using the default");
+                log::warn!("Unknown IB order origin code {value}; using the default");
                 Self::default()
             }
         }
@@ -116,7 +116,7 @@ impl From<i32> for IbShortSaleSlot {
             1 => Self::Broker,
             2 => Self::ThirdParty,
             _ => {
-                tracing::warn!("Unknown IB short-sale slot code {value}; using the default");
+                log::warn!("Unknown IB short-sale slot code {value}; using the default");
                 Self::default()
             }
         }
@@ -132,7 +132,13 @@ impl Display for IbShortSaleSlot {
 impl IbShortSaleSlot {
     #[must_use]
     pub fn ibapi_short_sale_slot(self) -> ibapi::orders::ShortSaleSlot {
-        ibapi::orders::ShortSaleSlot::from(self.as_i32())
+        match self {
+            Self::None => ibapi::orders::ShortSaleSlot::None,
+            Self::Broker => ibapi::orders::ShortSaleSlot::Broker,
+            Self::ThirdParty => ibapi::orders::ShortSaleSlot::ThirdParty {
+                designated_location: String::new(),
+            },
+        }
     }
 }
 
@@ -174,7 +180,7 @@ impl From<i32> for IbVolatilityType {
             1 => Self::Daily,
             2 => Self::Annual,
             _ => {
-                tracing::warn!("Unknown IB volatility type code {value}; using the default");
+                log::warn!("Unknown IB volatility type code {value}; using the default");
                 Self::default()
             }
         }
@@ -232,7 +238,7 @@ impl From<i32> for IbReferencePriceType {
             1 => Self::AverageOfNbbo,
             2 => Self::Nbbo,
             _ => {
-                tracing::warn!("Unknown IB reference price type code {value}; using the default");
+                log::warn!("Unknown IB reference price type code {value}; using the default");
                 Self::default()
             }
         }
@@ -252,234 +258,7 @@ impl IbReferencePriceType {
     }
 }
 
-/// Interactive Brokers BOX auction strategy values.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(
-        module = "nautilus_trader.adapters.interactive_brokers"
-    )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3::pyclass(
-        module = "nautilus_trader.adapters.interactive_brokers",
-        from_py_object,
-        rename_all = "SCREAMING_SNAKE_CASE"
-    )
-)]
-pub enum IbAuctionStrategy {
-    #[default]
-    Match,
-    Improvement,
-    Transparent,
-}
-
-impl IbAuctionStrategy {
-    #[must_use]
-    pub const fn as_i32(self) -> i32 {
-        match self {
-            Self::Match => 1,
-            Self::Improvement => 2,
-            Self::Transparent => 3,
-        }
-    }
-}
-
-impl From<i32> for IbAuctionStrategy {
-    fn from(value: i32) -> Self {
-        match value {
-            1 => Self::Match,
-            2 => Self::Improvement,
-            3 => Self::Transparent,
-            _ => {
-                tracing::warn!("Unknown IB auction strategy code {value}; using the default");
-                Self::default()
-            }
-        }
-    }
-}
-
-impl Display for IbAuctionStrategy {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.as_i32())
-    }
-}
-
-/// Interactive Brokers option exercise action values.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(
-        module = "nautilus_trader.adapters.interactive_brokers"
-    )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3::pyclass(
-        module = "nautilus_trader.adapters.interactive_brokers",
-        from_py_object,
-        rename_all = "SCREAMING_SNAKE_CASE"
-    )
-)]
-pub enum IbExerciseAction {
-    #[default]
-    Exercise,
-    Lapse,
-}
-
-impl IbExerciseAction {
-    #[must_use]
-    pub const fn as_i32(self) -> i32 {
-        match self {
-            Self::Exercise => 1,
-            Self::Lapse => 2,
-        }
-    }
-}
-
-impl From<i32> for IbExerciseAction {
-    fn from(value: i32) -> Self {
-        match value {
-            1 => Self::Exercise,
-            2 => Self::Lapse,
-            _ => {
-                tracing::warn!("Unknown IB exercise action code {value}; using the default");
-                Self::default()
-            }
-        }
-    }
-}
-
-impl Display for IbExerciseAction {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.as_i32())
-    }
-}
-
-impl IbExerciseAction {
-    #[must_use]
-    pub const fn ibapi_exercise_action(self) -> ibapi::orders::ExerciseAction {
-        match self {
-            Self::Exercise => ibapi::orders::ExerciseAction::Exercise,
-            Self::Lapse => ibapi::orders::ExerciseAction::Lapse,
-        }
-    }
-}
-
-/// Interactive Brokers news article type values.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(
-        module = "nautilus_trader.adapters.interactive_brokers"
-    )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3::pyclass(
-        module = "nautilus_trader.adapters.interactive_brokers",
-        from_py_object,
-        rename_all = "SCREAMING_SNAKE_CASE"
-    )
-)]
-pub enum IbArticleType {
-    #[default]
-    Text,
-    Binary,
-}
-
-impl IbArticleType {
-    #[must_use]
-    pub const fn as_i32(self) -> i32 {
-        match self {
-            Self::Text => 0,
-            Self::Binary => 1,
-        }
-    }
-}
-
-impl From<i32> for IbArticleType {
-    fn from(value: i32) -> Self {
-        match value {
-            0 => Self::Text,
-            1 => Self::Binary,
-            _ => {
-                tracing::warn!("Unknown IB article type code {value}; using the default");
-                Self::default()
-            }
-        }
-    }
-}
-
-impl Display for IbArticleType {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.as_i32())
-    }
-}
-
-impl IbArticleType {
-    #[must_use]
-    pub fn ibapi_article_type(self) -> ibapi::news::ArticleType {
-        ibapi::news::ArticleType::from(self.as_i32())
-    }
-}
-
-/// Interactive Brokers builder auction type values.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(
-        module = "nautilus_trader.adapters.interactive_brokers"
-    )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3::pyclass(
-        module = "nautilus_trader.adapters.interactive_brokers",
-        from_py_object,
-        rename_all = "SCREAMING_SNAKE_CASE"
-    )
-)]
-pub enum IbAuctionType {
-    #[default]
-    Opening,
-    Closing,
-    Volatility,
-}
-
-impl IbAuctionType {
-    #[must_use]
-    pub const fn as_i32(self) -> i32 {
-        match self {
-            Self::Opening => 1,
-            Self::Closing => 2,
-            Self::Volatility => 4,
-        }
-    }
-}
-
-impl From<i32> for IbAuctionType {
-    fn from(value: i32) -> Self {
-        match value {
-            1 => Self::Opening,
-            2 => Self::Closing,
-            4 => Self::Volatility,
-            _ => {
-                tracing::warn!("Unknown IB auction type code {value}; using the default");
-                Self::default()
-            }
-        }
-    }
-}
-
-impl Display for IbAuctionType {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.as_i32())
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::Display, strum::IntoStaticStr)]
 #[cfg_attr(
     feature = "python",
     pyo3_stub_gen::derive::gen_stub_pyclass_enum(
@@ -495,41 +274,34 @@ impl Display for IbAuctionType {
     )
 )]
 pub enum IbRule80A {
+    #[strum(serialize = "I")]
     Individual,
+    #[strum(serialize = "A")]
     Agency,
+    #[strum(serialize = "W")]
     AgentOtherMember,
+    #[strum(serialize = "J")]
     IndividualPtia,
+    #[strum(serialize = "U")]
     AgencyPtia,
+    #[strum(serialize = "M")]
     AgentOtherMemberPtia,
+    #[strum(serialize = "K")]
     IndividualPt,
+    #[strum(serialize = "Y")]
     AgencyPt,
+    #[strum(serialize = "N")]
     AgentOtherMemberPt,
 }
 
 impl IbRule80A {
     #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Individual => "I",
-            Self::Agency => "A",
-            Self::AgentOtherMember => "W",
-            Self::IndividualPtia => "J",
-            Self::AgencyPtia => "U",
-            Self::AgentOtherMemberPtia => "M",
-            Self::IndividualPt => "K",
-            Self::AgencyPt => "Y",
-            Self::AgentOtherMemberPt => "N",
-        }
+    pub fn as_str(self) -> &'static str {
+        self.into()
     }
 }
 
-impl Display for IbRule80A {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::Display, strum::IntoStaticStr)]
 #[cfg_attr(
     feature = "python",
     pyo3_stub_gen::derive::gen_stub_pyclass_enum(
@@ -545,27 +317,20 @@ impl Display for IbRule80A {
     )
 )]
 pub enum IbOrderOpenClose {
+    #[strum(serialize = "O")]
     Open,
+    #[strum(serialize = "C")]
     Close,
 }
 
 impl IbOrderOpenClose {
     #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Open => "O",
-            Self::Close => "C",
-        }
+    pub fn as_str(self) -> &'static str {
+        self.into()
     }
 }
 
-impl Display for IbOrderOpenClose {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::Display, strum::IntoStaticStr)]
 #[cfg_attr(
     feature = "python",
     pyo3_stub_gen::derive::gen_stub_pyclass_enum(
@@ -581,31 +346,24 @@ impl Display for IbOrderOpenClose {
     )
 )]
 pub enum IbTwapStrategyType {
+    #[strum(serialize = "Marketable")]
     Marketable,
+    #[strum(serialize = "Matching Midpoint")]
     MatchingMidpoint,
+    #[strum(serialize = "Matching Same Side")]
     MatchingSameSide,
+    #[strum(serialize = "Matching Last")]
     MatchingLast,
 }
 
 impl IbTwapStrategyType {
     #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Marketable => "Marketable",
-            Self::MatchingMidpoint => "Matching Midpoint",
-            Self::MatchingSameSide => "Matching Same Side",
-            Self::MatchingLast => "Matching Last",
-        }
+    pub fn as_str(self) -> &'static str {
+        self.into()
     }
 }
 
-impl Display for IbTwapStrategyType {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::Display, strum::IntoStaticStr)]
 #[cfg_attr(
     feature = "python",
     pyo3_stub_gen::derive::gen_stub_pyclass_enum(
@@ -621,187 +379,19 @@ impl Display for IbTwapStrategyType {
     )
 )]
 pub enum IbRiskAversion {
+    #[strum(serialize = "Get Done")]
     GetDone,
+    #[strum(serialize = "Aggressive")]
     Aggressive,
+    #[strum(serialize = "Neutral")]
     Neutral,
+    #[strum(serialize = "Passive")]
     Passive,
 }
 
 impl IbRiskAversion {
     #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::GetDone => "Get Done",
-            Self::Aggressive => "Aggressive",
-            Self::Neutral => "Neutral",
-            Self::Passive => "Passive",
-        }
-    }
-}
-
-impl Display for IbRiskAversion {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(
-        module = "nautilus_trader.adapters.interactive_brokers"
-    )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3::pyclass(
-        module = "nautilus_trader.adapters.interactive_brokers",
-        from_py_object,
-        rename_all = "SCREAMING_SNAKE_CASE"
-    )
-)]
-pub enum IbLegAction {
-    Buy,
-    Sell,
-}
-
-impl IbLegAction {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Buy => "BUY",
-            Self::Sell => "SELL",
-        }
-    }
-}
-
-impl Display for IbLegAction {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(
-        module = "nautilus_trader.adapters.interactive_brokers"
-    )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3::pyclass(
-        module = "nautilus_trader.adapters.interactive_brokers",
-        from_py_object,
-        rename_all = "SCREAMING_SNAKE_CASE"
-    )
-)]
-pub enum IbFundDistributionPolicyIndicator {
-    None,
-    AccumulationFund,
-    IncomeFund,
-}
-
-impl IbFundDistributionPolicyIndicator {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::None => "",
-            Self::AccumulationFund => "N",
-            Self::IncomeFund => "Y",
-        }
-    }
-}
-
-impl Display for IbFundDistributionPolicyIndicator {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(
-        module = "nautilus_trader.adapters.interactive_brokers"
-    )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3::pyclass(
-        module = "nautilus_trader.adapters.interactive_brokers",
-        from_py_object,
-        rename_all = "SCREAMING_SNAKE_CASE"
-    )
-)]
-pub enum IbFundAssetType {
-    None,
-    Others,
-    MoneyMarket,
-    FixedIncome,
-    MultiAsset,
-    Equity,
-    Sector,
-    Guaranteed,
-    Alternative,
-}
-
-impl IbFundAssetType {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::None => "",
-            Self::Others => "000",
-            Self::MoneyMarket => "001",
-            Self::FixedIncome => "002",
-            Self::MultiAsset => "003",
-            Self::Equity => "004",
-            Self::Sector => "005",
-            Self::Guaranteed => "006",
-            Self::Alternative => "007",
-        }
-    }
-}
-
-impl Display for IbFundAssetType {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-/// Bond identifier discriminator for the rust-ibapi payload enum.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(
-    feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass_enum(
-        module = "nautilus_trader.adapters.interactive_brokers"
-    )
-)]
-#[cfg_attr(
-    feature = "python",
-    pyo3::pyclass(
-        module = "nautilus_trader.adapters.interactive_brokers",
-        from_py_object,
-        rename_all = "SCREAMING_SNAKE_CASE"
-    )
-)]
-pub enum IbBondIdentifierKind {
-    Cusip,
-    Isin,
-}
-
-impl IbBondIdentifierKind {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Cusip => "CUSIP",
-            Self::Isin => "ISIN",
-        }
-    }
-}
-
-impl Display for IbBondIdentifierKind {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
+    pub fn as_str(self) -> &'static str {
+        self.into()
     }
 }

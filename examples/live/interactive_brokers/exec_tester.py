@@ -17,7 +17,7 @@ Test Interactive Brokers execution with the built-in ExecTester strategy.
 
 WARNING: This example connects to TWS or IB Gateway and places live orders on the
 configured account (paper port 7497 by default). On start it opens a position with
-an IOC order, then maintains post-only limit quotes on both sides of the book. On
+an IOC order, then maintains limit quotes on both sides of the book. On
 stop it cancels all orders and closes all positions. Run only against an account
 you intend to test. The strategy has no alpha advantage whatsoever and is not
 intended for production trading.
@@ -41,7 +41,6 @@ from nautilus_trader.adapters.interactive_brokers import MarketDataType
 from nautilus_trader.common import Environment
 from nautilus_trader.config import LiveRiskEngineConfig
 from nautilus_trader.live import LiveNode
-from nautilus_trader.model import AccountId
 from nautilus_trader.model import ClientId
 from nautilus_trader.model import InstrumentId
 from nautilus_trader.model import Quantity
@@ -58,7 +57,6 @@ from nautilus_trader.testkit import ExecTesterConfig
 DRY_RUN = False
 IB = "IB"
 TRADER_ID = TraderId.from_str("TESTER-001")
-ACCOUNT_ID = AccountId.from_str("IB-001")
 STRATEGY_ID = StrategyId.from_str("EXEC_TESTER-001")
 HOST = "127.0.0.1"
 PORT = 7497

@@ -17,7 +17,11 @@
 
 use std::{collections::HashMap, str::FromStr, sync::LazyLock};
 
-use ibapi::contracts::{Contract, Currency, Exchange, OptionRight, SecurityType, Symbol};
+use anyhow::Context;
+use ibapi::contracts::{
+    Contract, ContractMonth, Currency, Exchange, ExpirationDate, Expiry, OptionRight, SecurityType,
+    Symbol,
+};
 use jiff::{Timestamp, tz::Offset};
 use nautilus_model::identifiers::{
     InstrumentId, Symbol as NautilusSymbol, Venue,
@@ -81,7 +85,14 @@ impl Symbology {
         contract: &Contract,
         venue: Option<Venue>,
     ) -> anyhow::Result<InstrumentId> {
-        if contract.security_type == SecurityType::Stock {
+        let security_type = contract.security_type.as_ref().with_context(|| {
+            format!(
+                "IB reported no security type for contract {}",
+                contract.contract_id
+            )
+        })?;
+
+        if *security_type == SecurityType::Stock {
             let symbol = if contract.local_symbol.is_empty() {
                 contract.symbol.as_str()
             } else {
@@ -102,7 +113,22 @@ impl Symbology {
             }
         };
 
-        Ok(instrument_id)
+        anyhow::ensure!(
+            instrument_id.venue.as_str() != SMART_ROUTER
+                || (venue.is_some()
+                    && *security_type == SecurityType::Option
+                    && is_canonical_occ_option_symbol(instrument_id.symbol.as_str())),
+            "IB {} contract {} ({}) names no listing exchange, and SMART is the order router, \
+             not a venue",
+            security_type,
+            contract.contract_id,
+            contract.symbol.as_str(),
+        );
+
+        Ok(InstrumentId::new(
+            instrument_id.symbol,
+            exchange_venue(instrument_id.venue.as_str()),
+        ))
     }
 
     /// Converts a Nautilus instrument ID to an IB contract.
@@ -124,7 +150,7 @@ impl Symbology {
         exchange: Option<&str>,
         currency: Option<&str>,
     ) -> anyhow::Result<Contract> {
-        if instrument_id.venue.as_str() == "OPRA" {
+        if instrument_id.venue.as_str() == OPRA_VENUE {
             let symbol = instrument_id
                 .symbol
                 .as_str()
@@ -137,13 +163,26 @@ impl Symbology {
         }
 
         let reference_year = i32::from(Offset::UTC.to_datetime(Timestamp::now()).year());
-        Ok(instrument_id_to_contract(
+        let contract = instrument_id_to_contract(
             instrument_id,
             exchange,
             self.futures_year_digits,
             reference_year,
             currency,
-        ))
+        );
+
+        anyhow::ensure!(
+            instrument_id.venue.as_str() != SMART_ROUTER
+                || is_canonical_occ_option_symbol(instrument_id.symbol.as_str()),
+            "Invalid instrument ID {instrument_id}: SMART is the Interactive Brokers order router, not a venue. \
+             Use the market: the MIC of a stock's primary exchange, such as AAPL.XNAS, or its IB \
+             code, such as AAPL.NASDAQ; OPRA for a US option, such as \
+             AAPL  261218C00350000.OPRA; the listing exchange for other contracts. These route orders \
+             by SMART where IB offers it. A venue of another exchange routes orders to that exchange, \
+             and the `exchange` order parameter overrides routing per order"
+        );
+
+        Ok(contract)
     }
 }
 
@@ -164,11 +203,11 @@ fn ib_option_right_to_option_right(right: IbOptionRight) -> OptionRight {
 ///
 /// This implements `IB_SIMPLIFIED` symbology: clean, readable symbols.
 /// For example:
-/// - STK: "AAPL" -> "AAPL.SMART"
+/// - STK: "AAPL" on SMART with primary exchange NASDAQ -> "AAPL.NASDAQ"
 /// - CASH: "EUR.USD" -> "EUR/USD.IDEALPRO"
 /// - FUT: "ESM23" -> "ESM23.GLOBEX"
-/// - OPT: "AAPL230120C00150000" -> "AAPL230120C00150000.SMART"
-/// - IND: "SPX" -> "^SPX.SMART"
+/// - OPT: "AAPL  230120C00150000" on SMART in USD -> "AAPL  230120C00150000.OPRA"
+/// - IND: "SPX" on CBOE -> "^SPX.CBOE"
 fn contract_to_instrument_id_simplified(
     contract: &Contract,
     venue: Option<Venue>,
@@ -178,42 +217,32 @@ fn contract_to_instrument_id_simplified(
     let venue = venue.unwrap_or_else(|| {
         // For Index and Future, use contract exchange when set (e.g. ESTX50 -> EUREX, FESX -> EUREX).
         match contract.security_type {
-            SecurityType::Index => {
-                if !contract.exchange.as_str().is_empty() && contract.exchange.as_str() != "SMART" {
-                    Venue::from(contract.exchange.as_str())
-                } else {
-                    Venue::from("SMART")
-                }
-            }
-            SecurityType::Future => {
+            Some(SecurityType::Future) => {
                 if !contract.exchange.as_str().is_empty() && contract.exchange.as_str() != "SMART" {
                     Venue::from(contract.exchange.as_str())
                 } else {
                     Venue::from("GLOBEX")
                 }
             }
-            SecurityType::ForexPair => Venue::from("IDEALPRO"),
-            SecurityType::Crypto => derive_crypto_venue(contract),
-            SecurityType::Stock => Venue::from("SMART"),
-            SecurityType::Option | SecurityType::FuturesOption => {
-                if !contract.exchange.as_str().is_empty() && contract.exchange.as_str() != "SMART" {
-                    Venue::from(contract.exchange.as_str())
-                } else {
-                    Venue::from("SMART")
-                }
-            }
-            SecurityType::CFD => Venue::from("IBCFD"),
-            SecurityType::Commodity => Venue::from("IBCMDTY"),
-            SecurityType::Bond => Venue::from("SMART"),
-            _ => Venue::from("SMART"),
+            Some(SecurityType::ForexPair) => Venue::from("IDEALPRO"),
+            Some(SecurityType::Crypto) => derive_crypto_venue(contract),
+            Some(SecurityType::CFD) => Venue::from("IBCFD"),
+            Some(SecurityType::Commodity) => Venue::from("IBCMDTY"),
+            _ => listing_venue(contract),
         }
     });
 
     let symbol = match contract.security_type {
-        SecurityType::Stock => {
+        Some(SecurityType::Stock) => {
             // STK: Use localSymbol, keeping a share-class space (BRK B) unless configured to
-            // use a hyphen (BRK-B); fallback to symbol
-            let symbol_str = if contract.local_symbol.is_empty() {
+            // use a hyphen (BRK-B); fallback to symbol. KRX and TSEJ local symbols add a market
+            // suffix to the stock code (005930.KS, 247540.KQ, 7203.T), which IB does not accept
+            // as the symbol
+            let market_suffix = contract
+                .local_symbol
+                .strip_prefix(contract.symbol.as_str())
+                .is_some_and(|suffix| matches!(suffix, ".KS" | ".KQ" | ".T"));
+            let symbol_str = if contract.local_symbol.is_empty() || market_suffix {
                 contract.symbol.as_str().to_string()
             } else if share_class_space {
                 contract.local_symbol.as_str().to_string()
@@ -223,7 +252,7 @@ fn contract_to_instrument_id_simplified(
 
             NautilusSymbol::from(symbol_str.as_str())
         }
-        SecurityType::Index => {
+        Some(SecurityType::Index) => {
             // IND: Prefix with ^
             let base = if contract.local_symbol.is_empty() {
                 contract.symbol.as_str()
@@ -233,15 +262,15 @@ fn contract_to_instrument_id_simplified(
 
             NautilusSymbol::from(format!("^{base}").as_str())
         }
-        SecurityType::Option => {
+        Some(SecurityType::Option) => {
             // OPT: Preserve OCC 6-character root padding when present.
             let symbol_str = if contract.local_symbol.is_empty() {
                 format!(
                     "{} {} {} {}",
                     contract.right.map_or("", |right| right.as_str()),
                     contract.trading_class.as_str(),
-                    contract.last_trade_date_or_contract_month.as_str(),
-                    format_option_strike(contract.strike),
+                    expiry_text(&contract.last_trade_date_or_contract_month),
+                    format_option_strike(contract.strike.unwrap_or_default()),
                 )
             } else {
                 normalize_option_symbol(contract.local_symbol.as_str())
@@ -249,7 +278,7 @@ fn contract_to_instrument_id_simplified(
 
             NautilusSymbol::from(symbol_str.as_str())
         }
-        SecurityType::ForexPair | SecurityType::Crypto => {
+        Some(SecurityType::ForexPair | SecurityType::Crypto) => {
             // CASH/CRYPTO: Replace dots with slashes (e.g., "EUR.USD" -> "EUR/USD")
             let symbol_str = if contract.local_symbol.is_empty() {
                 format!(
@@ -263,13 +292,13 @@ fn contract_to_instrument_id_simplified(
 
             NautilusSymbol::from(symbol_str.as_str())
         }
-        SecurityType::Future => {
+        Some(SecurityType::Future) => {
             if futures_year_digits == FuturesYearDigits::Two {
                 match futures_symbol_from_contract(contract, futures_year_digits) {
                     Ok(symbol) => {
                         return InstrumentId::new(NautilusSymbol::from(symbol), venue);
                     }
-                    Err(e) => tracing::warn!(
+                    Err(e) => log::warn!(
                         "Falling back to legacy futures symbol for local symbol '{}': {e}",
                         contract.local_symbol
                     ),
@@ -279,18 +308,16 @@ fn contract_to_instrument_id_simplified(
             // FUT: Use localSymbol if available; else symbol + trading_class + expiry (e.g. ESTX50 FESX 20240315).
             if contract.local_symbol.is_empty() {
                 if !contract.trading_class.is_empty()
-                    && !contract.last_trade_date_or_contract_month.is_empty()
+                    && let Some(expiry) = &contract.last_trade_date_or_contract_month
                 {
                     let symbol_str = format!(
-                        "{} {} {}",
+                        "{} {} {expiry}",
                         contract.symbol.as_str(),
                         contract.trading_class.as_str(),
-                        contract.last_trade_date_or_contract_month.as_str()
                     );
                     NautilusSymbol::from(symbol_str.as_str())
-                } else if !contract.last_trade_date_or_contract_month.is_empty() {
-                    let expiry = contract.last_trade_date_or_contract_month.as_str();
-                    let symbol_str = format!("{}{}", contract.symbol.as_str(), expiry);
+                } else if let Some(expiry) = &contract.last_trade_date_or_contract_month {
+                    let symbol_str = format!("{}{expiry}", contract.symbol.as_str());
                     NautilusSymbol::from(symbol_str.as_str())
                 } else {
                     NautilusSymbol::from(contract.symbol.as_str())
@@ -299,25 +326,45 @@ fn contract_to_instrument_id_simplified(
                 NautilusSymbol::from(contract.local_symbol.as_str())
             }
         }
-        SecurityType::FuturesOption => {
+        Some(SecurityType::FuturesOption) => {
+            if is_hkfe_futures_option_symbol(&contract.local_symbol) {
+                return InstrumentId::new(
+                    NautilusSymbol::from(contract.local_symbol.as_str()),
+                    venue,
+                );
+            }
+
+            // Any other local symbol without the futures month and strike keeps its security
+            // type so the ID maps back to it
+            if !contract.local_symbol.is_empty()
+                && validate_futures_option_symbol(&contract.local_symbol).is_none()
+            {
+                let symbol_str = format!(
+                    "{}={}",
+                    contract.local_symbol,
+                    IbSecurityType::FuturesOption
+                );
+                return InstrumentId::new(NautilusSymbol::from(symbol_str.as_str()), venue);
+            }
+
             if futures_year_digits == FuturesYearDigits::Two {
                 match futures_symbol_from_contract(contract, futures_year_digits) {
                     Ok(symbol) => {
                         return InstrumentId::new(NautilusSymbol::from(symbol), venue);
                     }
-                    Err(e) => tracing::warn!(
+                    Err(e) => log::warn!(
                         "Falling back to legacy futures option symbol for local symbol '{}': {e}",
                         contract.local_symbol
                     ),
                 }
             }
 
-            // FOP: Preserve IB local symbol spacing, matching Python simplified symbology.
+            // FOP: Preserve IB local symbol spacing
             if contract.local_symbol.is_empty() {
                 // Fallback construction
-                let expiry = contract.last_trade_date_or_contract_month.as_str();
+                let expiry = expiry_text(&contract.last_trade_date_or_contract_month);
                 let right = contract.right.map_or("P", |right| right.as_str());
-                let strike_str = format!("{}", contract.strike as i64);
+                let strike_str = format!("{}", contract.strike.unwrap_or_default() as i64);
                 let symbol_str = format!(
                     "{}{} {}{}",
                     contract.symbol.as_str(),
@@ -330,7 +377,7 @@ fn contract_to_instrument_id_simplified(
                 NautilusSymbol::from(contract.local_symbol.as_str())
             }
         }
-        SecurityType::CFD => {
+        Some(SecurityType::CFD) => {
             // CFD: If localSymbol matches EUR.USD pattern, convert to EUR/USD, else use symbol with spaces as hyphens
             if !contract.local_symbol.is_empty() && contract.local_symbol.contains('.') {
                 let cash_like = contract.local_symbol.as_str().replace('.', "/");
@@ -340,12 +387,14 @@ fn contract_to_instrument_id_simplified(
                 NautilusSymbol::from(symbol_str.as_str())
             }
         }
-        SecurityType::Commodity => {
+        // CONTFUT: the root symbol; IB reports the front-month future's localSymbol for it
+        Some(SecurityType::ContinuousFuture) => NautilusSymbol::from(contract.symbol.as_str()),
+        Some(SecurityType::Commodity) => {
             // CMDTY: Replace spaces with hyphens
             let symbol_str = contract.symbol.as_str().replace(' ', "-");
             NautilusSymbol::from(symbol_str.as_str())
         }
-        SecurityType::Bond => {
+        Some(SecurityType::Bond) => {
             // BOND: Use localSymbol or symbol
             let symbol_str = if contract.local_symbol.is_empty() {
                 contract.symbol.as_str()
@@ -374,7 +423,7 @@ fn contract_to_instrument_id_simplified(
 ///
 /// This implements `IB_RAW` symbology: preserves IB raw format with security type suffix.
 /// For example:
-/// - "AAPL=STK.SMART"
+/// - "AAPL=STK.NASDAQ"
 /// - "EUR.USD=CASH.IDEALPRO"
 /// - "ESM23=FUT.GLOBEX"
 fn contract_to_instrument_id_raw(
@@ -383,44 +432,45 @@ fn contract_to_instrument_id_raw(
     futures_year_digits: FuturesYearDigits,
 ) -> InstrumentId {
     let venue = venue.unwrap_or_else(|| match contract.security_type {
-        SecurityType::ForexPair => Venue::from("IDEALPRO"),
-        SecurityType::Crypto => derive_crypto_venue(contract),
-        SecurityType::Stock => Venue::from("SMART"),
-        SecurityType::Option => Venue::from("SMART"),
-        SecurityType::FuturesOption => Venue::from("SMART"),
-        SecurityType::Future => Venue::from("GLOBEX"),
-        SecurityType::Index => Venue::from("SMART"),
-        SecurityType::CFD => Venue::from("IBCFD"),
-        SecurityType::Commodity => Venue::from("IBCMDTY"),
-        SecurityType::Bond => Venue::from("SMART"),
-        _ => Venue::from("SMART"),
+        Some(SecurityType::ForexPair) => Venue::from("IDEALPRO"),
+        Some(SecurityType::Crypto) => derive_crypto_venue(contract),
+        Some(SecurityType::Future) => Venue::from("GLOBEX"),
+        Some(SecurityType::CFD) => Venue::from("IBCFD"),
+        Some(SecurityType::Commodity) => Venue::from("IBCMDTY"),
+        _ => listing_venue(contract),
     });
 
     let local_symbol = if futures_year_digits == FuturesYearDigits::Two
         && matches!(
             contract.security_type,
-            SecurityType::Future | SecurityType::FuturesOption
+            Some(SecurityType::Future | SecurityType::FuturesOption)
         ) {
         match futures_symbol_from_contract(contract, futures_year_digits) {
             Ok(symbol) => symbol,
             Err(e) => {
-                tracing::warn!(
+                log::warn!(
                     "Falling back to legacy futures symbol for local symbol '{}': {e}",
                     contract.local_symbol
                 );
                 legacy_raw_local_symbol(contract)
             }
         }
-    } else if contract.local_symbol.is_empty() {
+    } else if contract.local_symbol.is_empty()
+        || contract.security_type == Some(SecurityType::ContinuousFuture)
+    {
         contract.symbol.as_str().to_string()
     } else {
         contract.local_symbol.as_str().to_string()
     };
 
-    let sec_type_str = IbSecurityType::try_from(&contract.security_type).map_or_else(
-        |_| "OTHER".to_string(),
-        |security_type| security_type.to_string(),
-    );
+    let sec_type_str = contract
+        .security_type
+        .as_ref()
+        .and_then(|security_type| IbSecurityType::try_from(security_type).ok())
+        .map_or_else(
+            || "OTHER".to_string(),
+            |security_type| security_type.to_string(),
+        );
 
     let symbol_str = format!("{local_symbol}={sec_type_str}");
     let symbol = NautilusSymbol::from(symbol_str.as_str());
@@ -435,98 +485,108 @@ fn legacy_raw_local_symbol(contract: &Contract) -> String {
     }
 }
 
+/// MIC venues and the IB exchange codes each lists, in order of preference.
+///
+/// Several MICs list some exchanges, such as CME under XCME, XCEC, XFXS, and GLBX. Converting an
+/// exchange to a MIC takes the first MIC that lists it.
+const VENUE_MEMBER_EXCHANGES: &[(&str, &[&str])] = &[
+    // ICE Endex
+    ("NDEX", &["ENDEX"]),
+    // CME Group Exchanges
+    ("XCME", &["CME"]),
+    // COMEX
+    ("XCEC", &["COMEX"]),
+    ("XFXS", &["CME"]),
+    // Chicago Board of Trade Segments
+    ("XCBT", &["CBOT"]),
+    ("CBCM", &["CBOT"]),
+    // New York Mercantile Exchange Segments
+    ("XNYM", &["NYMEX"]),
+    ("NYUM", &["NYMEX"]),
+    // ICE Futures US (formerly NYBOT)
+    ("IFUS", &["NYBOT"]),
+    // CME Globex, the name Databento uses; an ID on GLBX loads, but contracts take the
+    // exchange MICs above
+    ("GLBX", &["CBOT", "CME", "NYBOT", "NYMEX"]),
+    // US Major Exchanges & Index Venues
+    ("XNAS", &["NASDAQ"]),
+    ("XNYS", &["NYSE"]),
+    ("XASE", &["AMEX"]),
+    ("ARCX", &["ARCA"]),
+    ("BATS", &["BATS"]),
+    ("IEXG", &["IEX"]),
+    ("XCBO", &["CBOE"]),
+    ("XCBF", &["CFE"]),
+    // IB lists US stocks and options on ISE, such as AAPL
+    ("XISX", &["ISE"]),
+    // Canadian Exchanges
+    ("XTSE", &["TSE"]),
+    // Montreal Exchange derivatives, such as the 10-year Government of Canada bond future
+    ("XMOD", &["CDE"]),
+    // ICE Europe Exchanges
+    ("IFEU", &["ICEEU", "ICEEUSOFT", "IPE"]),
+    // European Exchanges
+    ("XLON", &["LSE"]),
+    ("XPAR", &["SBF"]),
+    ("XETR", &["IBIS"]),
+    ("XFRA", &["FWB"]),
+    ("XSTU", &["SWB"]),
+    ("XEUR", &["DTB", "EUREX", "SOFFEX"]),
+    ("XMON", &["MONEP"]),
+    ("XMRV", &["MEFFRV"]),
+    ("XAMS", &["AEB"]),
+    ("XBRU", &["ENEXT.BE"]),
+    ("XBRD", &["BELFOX"]),
+    ("XLIS", &["BVL"]),
+    ("XDUB", &["ISED"]),
+    ("XOSL", &["OSE"]),
+    ("XSWX", &["EBS", "SIX", "SWX"]),
+    ("XSVX", &["VRTX"]),
+    ("XMIL", &["BIT", "BVME", "IDEM"]),
+    ("XMAD", &["BM"]),
+    ("DXEX", &["BATEEN"]),
+    ("XWBO", &["VSE"]),
+    ("XBUD", &["BUX"]),
+    ("XPRA", &["PRA"]),
+    ("XWAR", &["WSE"]),
+    // Nasdaq Nordic Exchanges
+    ("XSTO", &["SFB"]),
+    ("XCSE", &["CPH"]),
+    ("XHEL", &["HEX"]),
+    ("XICE", &["ISB"]),
+    // Asia-Pacific Exchanges
+    ("XASX", &["ASX"]),
+    ("XHKG", &["SEHK"]),
+    ("XHKF", &["HKFE"]),
+    ("XSES", &["SGX"]),
+    ("XOSE", &["OSE.JPN"]),
+    ("XTKS", &["TSEJ", "TSE.JPN"]),
+    ("XKRX", &["KSE", "KRX"]),
+    ("XTAI", &["TWSE"]),
+    ("XSHG", &["SEHKNTL", "SSE"]),
+    ("XSHE", &["SEHKSZSE"]),
+    ("XNSE", &["NSE"]),
+    ("XBOM", &["BSE"]),
+    // Other Derivatives Exchanges
+    ("XSFE", &["SNFE"]),
+    ("XEMD", &["MEXDER"]),
+    // African, Middle Eastern, South American Exchanges
+    ("XMEX", &["MEXI"]),
+    ("XJSE", &["JSE"]),
+    ("XBOG", &["BVC"]),
+    ("XTAE", &["TASE"]),
+    ("BVMF", &["BVMF"]),
+];
+
 /// Venue to IB exchange mappings.
 /// Maps MIC venue codes to lists of IB exchange codes used by Interactive Brokers.
 pub static VENUE_MEMBERS: LazyLock<HashMap<&'static str, Vec<&'static str>>> =
     LazyLock::new(|| {
-        let mut map = HashMap::new();
-        // ICE Endex
-        map.insert("NDEX", vec!["ENDEX"]);
-        // CME Group Exchanges
-        map.insert("XCME", vec!["CME"]);
-        map.insert("XCEC", vec!["COMEX"]);
-        map.insert("XFXS", vec!["CME"]);
-        // Chicago Board of Trade Segments
-        map.insert("XCBT", vec!["CBOT"]);
-        map.insert("CBCM", vec!["CBOT"]);
-        // New York Mercantile Exchange Segments
-        map.insert("XNYM", vec!["NYMEX"]);
-        map.insert("NYUM", vec!["NYMEX"]);
-        // ICE Futures US (formerly NYBOT)
-        map.insert("IFUS", vec!["NYBOT"]);
-        // GLBX, Name used by databento
-        map.insert("GLBX", vec!["CBOT", "CME", "NYBOT", "NYMEX"]);
-        // US Major Exchanges & Index Venues
-        map.insert("XNAS", vec!["NASDAQ"]);
-        map.insert("XNYS", vec!["NYSE"]);
-        map.insert("ARCX", vec!["ARCA"]);
-        map.insert("BATS", vec!["BATS"]);
-        map.insert("IEXG", vec!["IEX"]);
-        map.insert("XCBO", vec!["CBOE"]);
-        map.insert("XCBF", vec!["CFE"]);
-        // Canadian Exchanges
-        map.insert("XTSE", vec!["TSX"]);
-        // ICE Europe Exchanges
-        map.insert("IFEU", vec!["ICEEU", "ICEEUSOFT", "IPE"]);
-        // European Exchanges
-        map.insert("XLON", vec!["LSE"]);
-        map.insert("XPAR", vec!["SBF"]);
-        map.insert("XETR", vec!["IBIS"]);
-        map.insert("XEUR", vec!["DTB", "EUREX", "SOFFEX"]);
-        map.insert("XAMS", vec!["AEB"]);
-        map.insert("XBRU", vec!["EBS"]);
-        map.insert("XBRD", vec!["BELFOX"]);
-        map.insert("XLIS", vec!["BVLP"]);
-        map.insert("XDUB", vec!["IRE"]);
-        map.insert("XOSL", vec!["OSL"]);
-        map.insert("XSWX", vec!["EBS", "SIX", "SWX"]);
-        map.insert("XSVX", vec!["VRTX"]);
-        map.insert("XMIL", vec!["BIT", "BVME", "IDEM"]);
-        map.insert("XMAD", vec!["MDRD", "BME"]);
-        map.insert("DXEX", vec!["BATEEN"]);
-        map.insert("XWBO", vec!["WBAG"]);
-        map.insert("XBUD", vec!["BUX"]);
-        map.insert("XPRA", vec!["PRA"]);
-        map.insert("XWAR", vec!["WSE"]);
-        map.insert("XIST", vec!["ISE"]);
-        // Nasdaq Nordic Exchanges
-        map.insert("XSTO", vec!["SFB"]);
-        map.insert("XCSE", vec!["KFB"]);
-        map.insert("XHEL", vec!["HMB"]);
-        map.insert("XICE", vec!["ISB"]);
-        // Asia-Pacific Exchanges
-        map.insert("XASX", vec!["ASX"]);
-        map.insert("XHKG", vec!["SEHK"]);
-        map.insert("XHKF", vec!["HKFE"]);
-        map.insert("XSES", vec!["SGX"]);
-        map.insert("XOSE", vec!["OSE.JPN"]);
-        map.insert("XTKS", vec!["TSEJ", "TSE.JPN"]);
-        map.insert("XKRX", vec!["KSE", "KRX"]);
-        map.insert("XTAI", vec!["TASE", "TWSE"]);
-        map.insert("XSHG", vec!["SEHKNTL", "SSE"]);
-        map.insert("XSHE", vec!["SEHKSZSE"]);
-        map.insert("XNSE", vec!["NSE"]);
-        map.insert("XBOM", vec!["BSE"]);
-        // Other Derivatives Exchanges
-        map.insert("XSFE", vec!["SNFE"]);
-        map.insert("XMEX", vec!["MEXDER"]);
-        // African, Middle Eastern, South American Exchanges
-        map.insert("XJSE", vec!["JSE"]);
-        map.insert("XBOG", vec!["BVC"]);
-        map.insert("XTAE", vec!["TASE"]);
-        map.insert("BVMF", vec!["BVMF"]);
-        map
+        VENUE_MEMBER_EXCHANGES
+            .iter()
+            .map(|(venue, exchanges)| (*venue, exchanges.to_vec()))
+            .collect()
     });
-
-/// Returns `true` if the contract is a cryptocurrency contract.
-///
-/// Centralizes the crypto check used to gate crypto-specific request handling
-/// (e.g. the `AGGTRADES` `whatToShow` rule - see
-/// [`crate::data::convert::price_type_to_ib_what_to_show_for_security`]).
-#[must_use]
-pub fn is_crypto_contract(contract: &Contract) -> bool {
-    matches!(contract.security_type, SecurityType::Crypto)
-}
 
 /// Derives the venue for a crypto contract.
 ///
@@ -544,7 +604,9 @@ pub fn derive_crypto_venue(contract: &Contract) -> Venue {
 
 #[must_use]
 pub fn possible_exchanges_for_venue(venue: &str) -> Vec<String> {
-    if venue == "OPRA" {
+    let venue = venue_exchange(venue);
+    let venue = venue.as_str();
+    if venue == OPRA_VENUE {
         return vec!["SMART".to_string()];
     }
 
@@ -558,17 +620,50 @@ pub fn possible_exchanges_for_venue(venue: &str) -> Vec<String> {
     vec![venue.to_string()]
 }
 
-/// Returns the IB exchanges to request an instrument's contract details on.
-///
-/// An OCC option is requested on SMART, as an OPRA option is, since its venue can map to an IB
-/// exchange code that carries no options (XNAS to NASDAQ). Other instruments go by their venue.
-#[must_use]
 pub(crate) fn possible_exchanges_for_instrument(instrument_id: &InstrumentId) -> Vec<String> {
     if is_canonical_occ_option_symbol(instrument_id.symbol.as_str()) {
-        return vec!["SMART".to_string()];
+        return vec![SMART_ROUTER.to_string()];
     }
 
     possible_exchanges_for_venue(instrument_id.venue.as_str())
+}
+
+/// The IB exchange code of SMART routing, which names no market.
+pub(crate) const SMART_ROUTER: &str = "SMART";
+
+/// The venue of US options, whose quotes and trades on every US option exchange OPRA disseminates.
+const OPRA_VENUE: &str = "OPRA";
+
+// The venue of a contract's exchange, or of the market a contract routed by SMART lives on
+fn listing_venue(contract: &Contract) -> Venue {
+    let exchange = contract.exchange.as_str();
+    if !exchange.is_empty() && exchange != SMART_ROUTER {
+        return Venue::from(exchange);
+    }
+
+    Venue::from(smart_contract_market(contract, &[]).unwrap_or(SMART_ROUTER))
+}
+
+// The market of a contract routed by SMART: OPRA for a US option, including an index option such
+// as SPXW, otherwise the primary exchange, else the first other exchange `valid_exchanges` names.
+// None when IB names no market
+fn smart_contract_market<'a>(
+    contract: &'a Contract,
+    valid_exchanges: &[&'a str],
+) -> Option<&'a str> {
+    if contract.security_type == Some(SecurityType::Option) && contract.currency.as_str() == "USD" {
+        return Some(OPRA_VENUE);
+    }
+
+    let primary_exchange = contract.primary_exchange.as_str();
+    if !primary_exchange.is_empty() && primary_exchange != SMART_ROUTER {
+        return Some(primary_exchange);
+    }
+
+    valid_exchanges
+        .iter()
+        .copied()
+        .find(|exchange| *exchange != SMART_ROUTER)
 }
 
 /// Venue lists for different asset classes
@@ -576,7 +671,7 @@ const VENUES_CASH: &[&str] = &["IDEALPRO"];
 // IB routes crypto to both PAXOS and ZEROHASH (which one applies depends on the
 // account/region); accept both.
 const VENUES_CRYPTO: &[&str] = &["PAXOS", "ZEROHASH"];
-const VENUES_OPT: &[&str] = &["SMART", "EUREX"];
+const VENUES_OPT: &[&str] = &["EUREX"];
 const VENUES_FUT: &[&str] = &[
     "BELFOX",
     "GLOBEX",
@@ -621,9 +716,27 @@ const VENUES_FUT: &[&str] = &[
     "NYMEXOPTIONS",
     "NYBOTOPTIONS",
     "ECBOT",
+    // Euronext Paris and Amsterdam, MEFF, Nasdaq Stockholm, ICE Endex, and Montreal Exchange
+    // derivatives
+    "MONEP",
+    "FTA",
+    "MEFFRV",
+    "OMS",
+    "ENDEX",
+    "CDE",
 ];
 const VENUES_CFD: &[&str] = &["IBCFD"];
 const VENUES_CMDTY: &[&str] = &["IBCMDTY"];
+
+// An instrument ID string splits at its last dot, so an IB exchange code with a dot, such as
+// OSE.JPN, is the venue OSE/JPN
+fn exchange_venue(exchange: &str) -> Venue {
+    Venue::from(exchange.replace('.', "/").as_str())
+}
+
+fn venue_exchange(venue: &str) -> String {
+    venue.replace('/', ".")
+}
 
 fn venue_matches(venue_str: &str, venues: &[&str]) -> bool {
     venues.contains(&venue_str)
@@ -633,7 +746,7 @@ fn venue_matches(venue_str: &str, venues: &[&str]) -> bool {
 }
 
 fn is_option_venue(venue: &str) -> bool {
-    venue == "OPRA" || venue_matches(venue, VENUES_OPT)
+    venue_matches(venue, VENUES_OPT)
 }
 
 pub(crate) fn is_canonical_occ_option_symbol(symbol: &str) -> bool {
@@ -653,25 +766,8 @@ pub(crate) fn is_canonical_occ_option_symbol(symbol: &str) -> bool {
         && bytes[13..].iter().all(u8::is_ascii_digit)
 }
 
-/// Futures month codes mapping (F=Jan, G=Feb, H=Mar, J=Apr, K=May, M=Jun, N=Jul, Q=Aug, U=Sep, V=Oct, X=Nov, Z=Dec)
-/// This constant is kept for potential future use in more complex parsing scenarios.
-#[allow(dead_code)]
-const FUTURES_MONTH_CODES: &[(char, &str)] = &[
-    ('F', "01"),
-    ('G', "02"),
-    ('H', "03"),
-    ('J', "04"),
-    ('K', "05"),
-    ('M', "06"),
-    ('N', "07"),
-    ('Q', "08"),
-    ('U', "09"),
-    ('V', "10"),
-    ('X', "11"),
-    ('Z', "12"),
-];
-
-/// Returns the venue for the longest `symbol_to_mic_venue` prefix that matches the contract symbol.
+/// Returns the venue `symbol_to_mic_venue` maps the contract's symbol to, by the longest
+/// matching prefix.
 #[must_use]
 pub fn symbol_mic_venue(
     contract: &Contract,
@@ -687,7 +783,6 @@ pub fn symbol_mic_venue(
 
 /// Determine venue from contract using provider configuration.
 ///
-/// This implements the same logic as Python's `determine_venue_from_contract`:
 /// 1. Check symbol-specific venue mapping first (prefix matching)
 /// 2. Use `VENUE_MEMBERS` mapping if `convert_exchange_to_mic_venue` is enabled
 /// 3. Fall back to exchange
@@ -697,11 +792,11 @@ pub fn determine_venue_from_contract(
     convert_exchange_to_mic_venue: bool,
     valid_exchanges: Option<&str>,
 ) -> String {
-    if matches!(contract.security_type, SecurityType::CFD) {
+    if matches!(contract.security_type, Some(SecurityType::CFD)) {
         return "IBCFD".to_string();
     }
 
-    if matches!(contract.security_type, SecurityType::Commodity) {
+    if matches!(contract.security_type, Some(SecurityType::Commodity)) {
         return "IBCMDTY".to_string();
     }
 
@@ -710,28 +805,19 @@ pub fn determine_venue_from_contract(
     }
 
     // Use the exchange from the contract (primaryExchange if exchange is SMART)
-    let mut exchange = if contract.exchange.as_str() == "SMART"
-        && !contract.primary_exchange.as_str().is_empty()
-        && contract.primary_exchange.as_str() != "SMART"
-    {
-        contract.primary_exchange.as_str().to_string()
-    } else {
-        contract.exchange.as_str().to_string()
-    };
+    let mut exchange = contract.exchange.as_str().to_string();
 
-    if exchange == "SMART"
-        && let Some(valid_exchanges) = valid_exchanges
-    {
-        let parts: Vec<&str> = valid_exchanges
-            .split(',')
-            .map(str::trim)
-            .filter(|part| !part.is_empty())
-            .collect();
+    if exchange == SMART_ROUTER {
+        let valid_exchanges: Vec<&str> = valid_exchanges.map_or_default(|valid_exchanges| {
+            valid_exchanges
+                .split(',')
+                .map(str::trim)
+                .filter(|part| !part.is_empty())
+                .collect()
+        });
 
-        if let Some(chosen) = parts.iter().find(|part| **part != "SMART") {
-            exchange = (*chosen).to_string();
-        } else if let Some(first) = parts.first() {
-            exchange = (*first).to_string();
+        if let Some(market) = smart_contract_market(contract, &valid_exchanges) {
+            exchange = market.to_string();
         }
     }
 
@@ -745,15 +831,10 @@ pub fn determine_venue_from_contract(
 /// Convert an Interactive Brokers exchange code to a MIC venue when known.
 #[must_use]
 pub fn exchange_to_mic_venue(exchange: &str) -> Option<String> {
-    // Prefer operating MICs where CME Group exchanges have multiple venue entries
-    ["XCME", "XCBT", "XNYM"]
+    VENUE_MEMBER_EXCHANGES
         .iter()
-        .chain(VENUE_MEMBERS.keys())
-        .find_map(|venue| {
-            VENUE_MEMBERS[*venue]
-                .contains(&exchange)
-                .then(|| (*venue).to_string())
-        })
+        .find(|(_, exchanges)| exchanges.contains(&exchange))
+        .map(|(venue_member, _)| (*venue_member).to_string())
 }
 
 /// Convert a NautilusTrader `InstrumentId` to an Interactive Brokers `Contract`.
@@ -776,9 +857,9 @@ fn instrument_id_to_contract(
     reference_year: i32,
     currency: Option<&str>,
 ) -> Contract {
-    let venue_str = instrument_id.venue.to_string();
+    let venue_str = venue_exchange(instrument_id.venue.as_str());
 
-    let derived_exchange = if venue_str == "OPRA" {
+    let derived_exchange = if venue_str == OPRA_VENUE {
         "SMART"
     } else {
         VENUE_MEMBERS
@@ -811,19 +892,12 @@ fn instrument_id_to_contract(
         return contract;
     }
 
-    // Handle spreads (BAG contracts) - requires contract details, so we skip for now
-    // This should be handled by the instrument provider which has access to contract details
-    // if symbol_str.contains(":") {
-    //     return create_bag_contract(instrument_id, exchange_str);
-    // }
-
-    // Handle Forex (CASH)
     if venue_matches(venue_str.as_str(), VENUES_CASH)
         && let Some(captures) = parse_cash_symbol(symbol_str)
     {
         return Contract {
             symbol: Symbol::from(&captures.base),
-            security_type: SecurityType::ForexPair,
+            security_type: Some(SecurityType::ForexPair),
             exchange: Exchange::from(exchange_str),
             currency: Currency::from(&captures.quote),
             local_symbol: format!("{}.{}", captures.base, captures.quote),
@@ -831,13 +905,12 @@ fn instrument_id_to_contract(
         };
     }
 
-    // Handle Crypto
     if venue_matches(venue_str.as_str(), VENUES_CRYPTO)
         && let Some(captures) = parse_crypto_symbol(symbol_str)
     {
         return Contract {
             symbol: Symbol::from(&captures.base),
-            security_type: SecurityType::Crypto,
+            security_type: Some(SecurityType::Crypto),
             exchange: Exchange::from(exchange_str),
             currency: Currency::from(&captures.quote),
             local_symbol: format!("{}.{}", captures.base, captures.quote),
@@ -845,62 +918,91 @@ fn instrument_id_to_contract(
         };
     }
 
-    // IB resolves an OCC option by its local symbol alone on SMART, so a symbol in OCC form is
-    // requested there whatever its venue unless an exchange is passed. Its venue can map to an
-    // exchange that also lists futures (CBOE) or carries no options (NASDAQ). Its root is the
-    // trading class and its date the expiration, which IB does not match when the last trade
-    // date differs (an AM-settled index option), so nothing is derived.
-    if venue_str == "OPRA" || is_canonical_occ_option_symbol(symbol_str) {
+    // The OCC date can differ from the last trading date on an AM-settled index option.
+    if venue_str == OPRA_VENUE || is_canonical_occ_option_symbol(symbol_str) {
         return Contract {
-            security_type: SecurityType::Option,
-            exchange: Exchange::from(exchange.unwrap_or("SMART")),
+            security_type: Some(SecurityType::Option),
+            exchange: Exchange::from(exchange.unwrap_or(SMART_ROUTER)),
             currency: Currency::from("USD"),
             local_symbol: symbol_str.to_string(),
             ..Default::default()
         };
     }
 
-    // Handle Options (OPT)
-    if is_option_venue(venue_str.as_str()) {
-        if let Some(opt) = parse_option_symbol(symbol_str) {
-            return Contract {
-                symbol: Symbol::from(&opt.symbol),
-                security_type: SecurityType::Option,
-                exchange: Exchange::from(exchange_str),
-                currency: Currency::from("USD"), // Will be resolved from contract details
-                local_symbol: opt.local_symbol,
-                last_trade_date_or_contract_month: opt.expiry,
-                strike: opt.strike_value,
-                right: Some(opt.right),
-                ..Default::default()
-            };
-        }
+    // The OCC layout names an option on any venue: SMART, or one of the option's exchanges,
+    // such as AMEX or CBOE, which routes its orders to that exchange
+    if let Some(opt) = parse_option_symbol(symbol_str) {
+        let option_exchange = exchange.unwrap_or_else(|| {
+            VENUE_MEMBERS
+                .get(venue_str.as_str())
+                .and_then(|exchanges| exchanges.first().copied())
+                .unwrap_or(venue_str.as_str())
+        });
 
-        if let Some(opt) = parse_named_option_symbol(symbol_str) {
-            return Contract {
-                symbol: Symbol::from(&opt.trading_class),
-                security_type: SecurityType::Option,
-                exchange: Exchange::from(exchange_str),
-                currency: Currency::from("USD"),
-                trading_class: opt.trading_class,
-                last_trade_date_or_contract_month: opt.expiry,
-                strike: opt.strike_value,
-                right: Some(opt.right),
-                ..Default::default()
-            };
-        }
+        return Contract {
+            symbol: Symbol::from(&opt.symbol),
+            security_type: Some(SecurityType::Option),
+            exchange: Exchange::from(option_exchange),
+            currency: Currency::from(currency.unwrap_or_default()),
+            local_symbol: opt.local_symbol,
+            last_trade_date_or_contract_month: Some(opt.expiry.into()),
+            strike: Some(opt.strike_value),
+            right: Some(opt.right),
+            ..Default::default()
+        };
     }
 
-    // Handle Futures and Futures Options
-    if venue_matches(venue_str.as_str(), VENUES_FUT) {
+    if is_option_venue(venue_str.as_str())
+        && let Some(opt) = parse_named_option_symbol(symbol_str)
+    {
+        return Contract {
+            symbol: Symbol::from(&opt.trading_class),
+            security_type: Some(SecurityType::Option),
+            exchange: Exchange::from(exchange_str),
+            currency: Currency::from(currency.unwrap_or_default()),
+            trading_class: opt.trading_class,
+            last_trade_date_or_contract_month: Some(opt.expiry.into()),
+            strike: Some(opt.strike_value),
+            right: Some(opt.right),
+            ..Default::default()
+        };
+    }
+
+    // Before the futures forms: index symbols such as N225 and ESTX50 read as futures codes
+    // The ID names IB's local symbol, and IB finds nothing when the symbol differs from it, as
+    // ESTX50 does from SX5E
+    if let Some(local_symbol) = symbol_str.strip_prefix('^') {
+        return Contract {
+            security_type: Some(SecurityType::Index),
+            exchange: Exchange::from(exchange_str),
+            currency: Currency::from(currency.unwrap_or_default()),
+            local_symbol: local_symbol.into(),
+            ..Default::default()
+        };
+    }
+
+    // Handle Futures and Futures Options. A MIC can list stock and futures exchanges, such as
+    // XMIL with BIT, BVME, and IDEM, so the requested exchange decides
+    if VENUES_FUT.contains(&exchange_str) {
+        // Before the futures forms, which would read PHS25000F7 as a June future
+        if exchange_str == "HKFE" && is_hkfe_futures_option_symbol(symbol_str) {
+            return Contract {
+                security_type: Some(SecurityType::FuturesOption),
+                exchange: Exchange::from(exchange_str),
+                currency: Currency::from(currency.unwrap_or_default()),
+                local_symbol: symbol_str.to_string(),
+                ..Default::default()
+            };
+        }
+
         if let Some(fut) = parse_named_futures_symbol(symbol_str) {
             return Contract {
                 symbol: Symbol::from(&fut.underlying),
-                security_type: SecurityType::Future,
+                security_type: Some(SecurityType::Future),
                 exchange: Exchange::from(exchange_str),
-                currency: Currency::from("USD"),
+                currency: Currency::from(currency.unwrap_or_default()),
                 trading_class: fut.trading_class,
-                last_trade_date_or_contract_month: fut.expiry,
+                last_trade_date_or_contract_month: Some(fut.expiry.into()),
                 ..Default::default()
             };
         }
@@ -910,9 +1012,9 @@ fn instrument_id_to_contract(
         if is_futures_underlying(symbol_str) {
             return Contract {
                 symbol: Symbol::from(symbol_str),
-                security_type: SecurityType::ContinuousFuture,
+                security_type: Some(SecurityType::ContinuousFuture),
                 exchange: Exchange::from(exchange_str),
-                currency: Currency::from("USD"), // Will be resolved from contract details
+                currency: Currency::from(currency.unwrap_or_default()),
                 ..Default::default()
             };
         }
@@ -932,9 +1034,9 @@ fn instrument_id_to_contract(
         // Check for Futures Options (FOP)
         if validate_futures_option_symbol(symbol_str).is_some() {
             return Contract {
-                security_type: SecurityType::FuturesOption,
+                security_type: Some(SecurityType::FuturesOption),
                 exchange: Exchange::from(exchange_str),
-                currency: Currency::from("USD"),
+                currency: Currency::from(currency.unwrap_or_default()),
                 local_symbol: symbol_str.to_string(),
                 ..Default::default()
             };
@@ -952,26 +1054,28 @@ fn instrument_id_to_contract(
             return contract;
         }
 
-        // Check for regular Futures (FUT)
-        if parse_futures_month_and_year(symbol_str).is_some() {
+        // Check for regular Futures (FUT). OSE and KSE local symbols name no root or month
+        // (161120019, 016Z), so any other symbol on a futures venue is a futures local symbol
+        if parse_futures_month_and_year(symbol_str).is_some()
+            || symbol_str.chars().any(|c| c.is_ascii_digit())
+        {
             return Contract {
-                security_type: SecurityType::Future,
+                security_type: Some(SecurityType::Future),
                 exchange: Exchange::from(exchange_str),
-                currency: Currency::from("USD"),
+                currency: Currency::from(currency.unwrap_or_default()),
                 local_symbol: symbol_str.to_string(),
                 ..Default::default()
             };
         }
     }
 
-    // Handle CFDs
     if venue_matches(venue_str.as_str(), VENUES_CFD) {
         if let Some(captures) =
             parse_cash_symbol(symbol_str).or_else(|| parse_cfd_cash_symbol(symbol_str))
         {
             return Contract {
                 symbol: Symbol::from(&captures.base),
-                security_type: SecurityType::CFD,
+                security_type: Some(SecurityType::CFD),
                 exchange: Exchange::from("SMART"),
                 currency: Currency::from(&captures.quote),
                 local_symbol: format!("{}.{}", captures.base, captures.quote),
@@ -983,7 +1087,7 @@ fn instrument_id_to_contract(
 
             return Contract {
                 symbol: Symbol::from(&symbol_clean),
-                security_type: SecurityType::CFD,
+                security_type: Some(SecurityType::CFD),
                 exchange: Exchange::from("SMART"),
                 currency: Currency::from(""),
                 ..Default::default()
@@ -991,27 +1095,14 @@ fn instrument_id_to_contract(
         }
     }
 
-    // Handle Commodities
     if VENUES_CMDTY.contains(&venue_str.as_str()) {
         let symbol_clean = symbol_str.replace('-', " ");
 
         return Contract {
             symbol: Symbol::from(&symbol_clean),
-            security_type: SecurityType::Commodity,
+            security_type: Some(SecurityType::Commodity),
             exchange: Exchange::from("SMART"),
             currency: Currency::from(""),
-            ..Default::default()
-        };
-    }
-
-    // Handle Indices (symbols starting with ^)
-    if let Some(local_symbol) = symbol_str.strip_prefix('^') {
-        return Contract {
-            symbol: Symbol::from(local_symbol),
-            security_type: SecurityType::Index,
-            exchange: Exchange::from(exchange_str),
-            currency: Currency::from("USD"),
-            local_symbol: local_symbol.into(),
             ..Default::default()
         };
     }
@@ -1021,10 +1112,10 @@ fn instrument_id_to_contract(
 
     Contract {
         symbol: Symbol::from(&symbol_clean),
-        security_type: SecurityType::Stock,
+        security_type: Some(SecurityType::Stock),
         exchange: Exchange::from("SMART"),
         currency: Currency::from(""), // Will be resolved from contract details
-        primary_exchange: stock_primary_exchange(exchange_str),
+        primary_exchange: Exchange::from(stock_primary_exchange(exchange_str)),
         ..Default::default()
     }
 }
@@ -1038,13 +1129,13 @@ fn instrument_id_to_ib_contract_raw(
 ) -> Option<Contract> {
     let (local_symbol, sec_type_code) = instrument_id.symbol.as_str().rsplit_once('=')?;
 
-    let venue_exchange = instrument_id.venue.as_str().replace('/', ".");
+    let venue_exchange = venue_exchange(instrument_id.venue.as_str());
     let security_type = IbSecurityType::from_str(sec_type_code)
         .ok()
         .map(IbSecurityType::ibapi_security_type)?;
 
     let default_exchange =
-        if security_type == SecurityType::Option && instrument_id.venue.as_str() == "OPRA" {
+        if security_type == SecurityType::Option && instrument_id.venue.as_str() == OPRA_VENUE {
             "SMART"
         } else {
             venue_exchange.as_str()
@@ -1070,28 +1161,31 @@ fn instrument_id_to_ib_contract_raw(
 
     let contract = match security_type {
         SecurityType::Stock => Contract {
-            security_type,
+            security_type: Some(security_type),
             exchange: Exchange::from("SMART"),
-            primary_exchange: stock_primary_exchange(exchange_str),
+            primary_exchange: Exchange::from(stock_primary_exchange(exchange_str)),
+            currency: Currency::from(""),
             local_symbol: local_symbol.to_string(),
             ..Default::default()
         },
         SecurityType::CFD | SecurityType::Commodity => Contract {
-            security_type,
+            security_type: Some(security_type),
             exchange: Exchange::from("SMART"),
             currency: Currency::from(""),
             local_symbol: local_symbol.to_string(),
             ..Default::default()
         },
         SecurityType::Index => Contract {
-            security_type,
+            security_type: Some(security_type),
             exchange: Exchange::from(exchange_str),
+            currency: Currency::from(""),
             local_symbol: local_symbol.to_string(),
             ..Default::default()
         },
         _ => Contract {
-            security_type,
+            security_type: Some(security_type),
             exchange: Exchange::from(exchange_str),
+            currency: Currency::from(""),
             local_symbol: local_symbol.to_string(),
             ..Default::default()
         },
@@ -1100,11 +1194,9 @@ fn instrument_id_to_ib_contract_raw(
     Some(contract)
 }
 
-fn stock_primary_exchange(exchange: &str) -> Exchange {
-    match exchange {
-        "SMART" => Exchange::from(""),
-        exchange => Exchange::from(exchange),
-    }
+// IB finds no stock with SMART as its primary exchange (error 200)
+fn stock_primary_exchange(exchange: &str) -> &str {
+    if exchange == "SMART" { "" } else { exchange }
 }
 
 /// Currency pair captures
@@ -1163,7 +1255,7 @@ fn parse_cfd_cash_symbol(symbol: &str) -> Option<CurrencyPair> {
 /// Option symbol captures
 struct OptionSymbol {
     symbol: String,
-    expiry: String,
+    expiry: ExpirationDate,
     right: OptionRight,
     local_symbol: String,
     strike_value: f64,
@@ -1185,7 +1277,8 @@ fn parse_option_symbol(symbol: &str) -> Option<OptionSymbol> {
         return None;
     }
 
-    let expiry = &remaining[..6];
+    // OCC dates are YYMMDD in the 21st century
+    let expiry: ExpirationDate = format!("20{}", &remaining[..6]).parse().ok()?;
     let right_char = remaining.chars().nth(6)?;
     let right = IbOptionRight::from_str(&right_char.to_string()).ok()?;
 
@@ -1205,7 +1298,7 @@ fn parse_option_symbol(symbol: &str) -> Option<OptionSymbol> {
 
     Some(OptionSymbol {
         symbol: symbol_part.to_string(),
-        expiry: expiry.to_string(),
+        expiry,
         right: ib_option_right_to_option_right(right),
         local_symbol: symbol.to_string(),
         strike_value,
@@ -1215,7 +1308,7 @@ fn parse_option_symbol(symbol: &str) -> Option<OptionSymbol> {
 /// Named option symbol captures for formats like "C OESX 20260213 4775".
 struct NamedOptionSymbol {
     trading_class: String,
-    expiry: String,
+    expiry: ExpirationDate,
     right: OptionRight,
     strike_value: f64,
 }
@@ -1224,7 +1317,7 @@ struct NamedOptionSymbol {
 struct NamedFuturesSymbol {
     underlying: String,
     trading_class: String,
-    expiry: String,
+    expiry: ExpirationDate,
 }
 
 fn parse_named_futures_symbol(symbol: &str) -> Option<NamedFuturesSymbol> {
@@ -1233,15 +1326,12 @@ fn parse_named_futures_symbol(symbol: &str) -> Option<NamedFuturesSymbol> {
         return None;
     }
 
-    let expiry = parts[2];
-    if expiry.len() != 8 || !expiry.chars().all(|c| c.is_ascii_digit()) {
-        return None;
-    }
+    let expiry: ExpirationDate = parts[2].parse().ok()?;
 
     Some(NamedFuturesSymbol {
         underlying: parts[0].to_string(),
         trading_class: parts[1].to_string(),
-        expiry: expiry.to_string(),
+        expiry,
     })
 }
 
@@ -1253,14 +1343,11 @@ fn parse_named_option_symbol(symbol: &str) -> Option<NamedOptionSymbol> {
 
     let right = IbOptionRight::from_str(parts[0]).ok()?;
 
-    let expiry = parts[2];
-    if expiry.len() != 8 || !expiry.chars().all(|c| c.is_ascii_digit()) {
-        return None;
-    }
+    let expiry: ExpirationDate = parts[2].parse().ok()?;
 
     Some(NamedOptionSymbol {
         trading_class: parts[1].to_string(),
-        expiry: expiry.to_string(),
+        expiry,
         right: ib_option_right_to_option_right(right),
         strike_value: parts[3].parse::<f64>().ok()?,
     })
@@ -1281,6 +1368,13 @@ fn normalize_option_symbol(local_symbol: &str) -> String {
     local_symbol.to_string()
 }
 
+/// Returns the expiry as TWS sends and reads it (`20261218`, `202612`), or an empty string.
+pub(crate) fn expiry_text(expiry: &Option<Expiry>) -> String {
+    expiry
+        .as_ref()
+        .map_or_else(String::new, ToString::to_string)
+}
+
 fn format_option_strike(strike: f64) -> String {
     if strike.fract() == 0.0 {
         format!("{strike:.0}")
@@ -1294,14 +1388,13 @@ fn futures_symbol_from_contract(
     futures_year_digits: FuturesYearDigits,
 ) -> anyhow::Result<String> {
     let futures_year_digits = u8::from(futures_year_digits);
-    let expiry = contract.last_trade_date_or_contract_month.as_str();
-    let year = expiry
-        .get(..4)
-        .filter(|value| value.bytes().all(|b| b.is_ascii_digit()))
-        .and_then(|value| value.parse::<i32>().ok())
-        .ok_or_else(|| anyhow::anyhow!("Invalid futures contract month '{expiry}'"))?;
+    let (year, month) = match &contract.last_trade_date_or_contract_month {
+        Some(Expiry::Date(date)) => (i32::from(date.year()), date.month()),
+        Some(Expiry::Month(month)) => (i32::from(month.year()), month.month()),
+        expiry => anyhow::bail!("Invalid futures contract month '{}'", expiry_text(expiry)),
+    };
 
-    let (futures_symbol, suffix) = if contract.security_type == SecurityType::FuturesOption {
+    let (futures_symbol, suffix) = if contract.security_type == Some(SecurityType::FuturesOption) {
         contract
             .local_symbol
             .split_once(' ')
@@ -1312,18 +1405,14 @@ fn futures_symbol_from_contract(
                     contract.local_symbol
                 )
             })?
-    } else if contract.local_symbol.is_empty() {
-        let month = expiry
-            .get(4..6)
-            .and_then(|value| value.parse::<u8>().ok())
-            .and_then(futures_month_code)
-            .ok_or_else(|| anyhow::anyhow!("Invalid futures contract month '{expiry}'"))?;
+    } else if let Some(root) = futures_root_without_local_code(contract) {
+        let month = futures_month_code(month)
+            .ok_or_else(|| anyhow::anyhow!("Invalid futures contract month {month}"))?;
 
         let formatted =
-            format_futures_symbol(contract.symbol.as_str(), month, year, futures_year_digits)
-                .ok_or_else(|| {
-                    anyhow::anyhow!("Invalid futures year digit count {futures_year_digits}")
-                })?;
+            format_futures_symbol(root, month, year, futures_year_digits).ok_or_else(|| {
+                anyhow::anyhow!("Invalid futures year digit count {futures_year_digits}")
+            })?;
 
         return Ok(formatted);
     } else {
@@ -1342,6 +1431,25 @@ fn futures_symbol_from_contract(
             })?;
 
     Ok(suffix.map_or(formatted.clone(), |suffix| format!("{formatted} {suffix}")))
+}
+
+// A future without a local symbol takes its symbol as the root, and one whose local symbol names
+// its trading class and last trade date, such as FESX 20261218 M on EUREX, takes the class
+fn futures_root_without_local_code(contract: &Contract) -> Option<&str> {
+    if contract.local_symbol.is_empty() {
+        return Some(contract.symbol.as_str());
+    }
+
+    let class = contract.trading_class.as_str();
+    let date = contract
+        .local_symbol
+        .strip_prefix(class)?
+        .strip_prefix(' ')?
+        .split(' ')
+        .next()?;
+
+    (!class.is_empty() && date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit()))
+        .then_some(class)
 }
 
 fn futures_contract_from_symbol(
@@ -1363,25 +1471,26 @@ fn futures_contract_from_symbol(
     let year = resolve_futures_year(parsed.year_digits, reference_year)?;
     let month = futures_month(parsed.month_code)?;
 
-    let currency = currency.unwrap_or_else(|| {
-        log::warn!("Falling back to USD for unresolved IB futures contract {symbol} on {exchange}");
-        "USD"
-    });
-
     let native = format_futures_symbol(parsed.root, parsed.month_code, year, 1)?;
     let local_symbol = suffix.map_or_else(|| native.clone(), |suffix| format!("{native} {suffix}"));
 
     let mut contract = Contract {
         local_symbol,
-        security_type,
+        security_type: Some(security_type),
         exchange: Exchange::from(exchange),
-        currency: Currency::from(currency),
+        // Without a currency IB matches the contract in any currency; a wrong one finds
+        // nothing, such as HSIZ6 on HKFE requested in USD (error 200)
+        currency: Currency::from(currency.unwrap_or_default()),
         ..Default::default()
     };
 
-    if contract.security_type == SecurityType::Future {
+    if contract.security_type == Some(SecurityType::Future) {
         contract.trading_class = parsed.root.to_string();
-        contract.last_trade_date_or_contract_month = format!("{year:04}{month:02}");
+        contract.last_trade_date_or_contract_month = Some(
+            ContractMonth::new(u16::try_from(year).ok()?, month)
+                .ok()?
+                .into(),
+        );
     }
 
     Some(contract)
@@ -1400,6 +1509,188 @@ fn parse_futures_month_and_year(symbol: &str) -> Option<(usize, char, String)> {
     ))
 }
 
+/// Whether `symbol` has the layout of an HKFE option local symbol: the trading class, the
+/// strike, a letter for the month and right (A to L are calls from January to December, M to X
+/// puts), the last digit of the year, and for a weekly option `W` and the week (`W04`).
+///
+/// Futures options (classes PHS and PHH, such as PHS11600L6) and index options (classes HSI,
+/// HHI, and MHI, such as HSI11600L6 and HSI25100L6W04) share it, so the layout alone does not
+/// tell the security type; see [`hkfe_index_option_request`].
+fn is_hkfe_futures_option_symbol(symbol: &str) -> bool {
+    let bytes = symbol.as_bytes();
+    let class_len = bytes.iter().take_while(|b| b.is_ascii_uppercase()).count();
+    let strike_len = bytes[class_len..]
+        .iter()
+        .take_while(|b| b.is_ascii_digit())
+        .count();
+    let month = &bytes[class_len + strike_len..];
+    let week = month.get(2..).unwrap_or_default();
+
+    (2..=4).contains(&class_len)
+        && strike_len >= 3
+        && matches!(month, [b'A'..=b'X', year, ..] if year.is_ascii_digit())
+        && (week.is_empty()
+            || matches!(week, [b'W', digits @ ..] if !digits.is_empty() && digits.iter().all(u8::is_ascii_digit)))
+}
+
+/// Returns the index option request for an HKFE futures option request by local symbol, such as
+/// `HSI25600L6` or `HSI25100L6W04`, whose layout is that of a futures option. An HKFE ID of that
+/// layout maps to the futures option request, and to this request when IB finds no futures
+/// option.
+pub(crate) fn hkfe_index_option_request(contract: &Contract) -> Option<Contract> {
+    (contract.security_type == Some(SecurityType::FuturesOption)
+        && contract.exchange.as_str() == "HKFE"
+        && is_hkfe_futures_option_symbol(&contract.local_symbol))
+    .then(|| Contract {
+        security_type: Some(SecurityType::Option),
+        ..contract.clone()
+    })
+}
+
+// Exchanges listing stocks and futures whose IDs share one form: KSE futures by local symbols
+// such as 016Z, and SGX futures such as CNZ26 beside stocks such as BN4 and D05
+const VENUES_STK_FUT: &[&str] = &["KSE", "SGX"];
+
+/// Returns the futures request by local symbol for a stock request on an exchange that lists
+/// futures under IDs of the stock form, such as `016Z.KSE` or `CNZ26.SGX`. An ID on that exchange
+/// maps to the stock request, and to this request when IB finds no stock.
+pub(crate) fn futures_local_symbol_request(contract: &Contract) -> Option<Contract> {
+    let exchange = contract.primary_exchange.as_str();
+
+    (contract.security_type == Some(SecurityType::Stock) && VENUES_STK_FUT.contains(&exchange))
+        .then(|| Contract {
+            security_type: Some(SecurityType::Future),
+            exchange: contract.primary_exchange.clone(),
+            currency: contract.currency.clone(),
+            local_symbol: contract.symbol.to_string(),
+            ..Default::default()
+        })
+}
+
+/// Returns the continuous-future request by the instrument ID's symbol for a futures or stock
+/// request on an exchange that lists futures, such as `ESTX50.EUREX`, `N225.OSE/JPN`, or
+/// `K200.KSE`. IB continuous-future symbols can be longer than three letters or hold digits, so
+/// such an ID maps to a futures or stock request, and to this request when IB finds neither.
+pub(crate) fn continuous_future_request(
+    instrument_id: &InstrumentId,
+    contract: &Contract,
+) -> Option<Contract> {
+    let exchange = match contract.security_type {
+        Some(SecurityType::Future) => &contract.exchange,
+        Some(SecurityType::Stock) => &contract.primary_exchange,
+        _ => return None,
+    };
+    let symbol = instrument_id.symbol.as_str();
+
+    ((VENUES_FUT.contains(&exchange.as_str()) || VENUES_STK_FUT.contains(&exchange.as_str()))
+        && symbol.bytes().all(|b| b.is_ascii_alphanumeric()))
+    .then(|| Contract {
+        symbol: Symbol::from(symbol),
+        security_type: Some(SecurityType::ContinuousFuture),
+        exchange: exchange.clone(),
+        currency: contract.currency.clone(),
+        ..Default::default()
+    })
+}
+
+// Exchanges naming options by local symbols that read as stock or futures symbols, such as
+// K200220L6.KS on KSE, 131127718 on OSE.JPN, and TCH DEC26 640 P on SEHK
+const VENUES_LOCAL_SYMBOL_OPT: &[&str] = &["KSE", "OSE.JPN", "SEHK"];
+
+/// Returns the option request by local symbol for a stock request, or a futures request by a
+/// local symbol in no futures form, on an exchange that names options by such local symbols,
+/// such as `K200220L6.KS.KSE`, `131127718.OSE/JPN`, or `TCH DEC26 640 P.SEHK`. Such an ID maps to
+/// the stock or futures request, and to this request when IB finds neither.
+pub(crate) fn option_local_symbol_request(contract: &Contract) -> Option<Contract> {
+    let (exchange, local_symbol) = match contract.security_type {
+        Some(SecurityType::Stock) => (&contract.primary_exchange, contract.symbol.as_str()),
+        Some(SecurityType::Future) if contract.trading_class.is_empty() => {
+            (&contract.exchange, contract.local_symbol.as_str())
+        }
+        _ => return None,
+    };
+
+    (VENUES_LOCAL_SYMBOL_OPT.contains(&exchange.as_str()) && !local_symbol.is_empty()).then(|| {
+        Contract {
+            security_type: Some(SecurityType::Option),
+            exchange: exchange.clone(),
+            currency: contract.currency.clone(),
+            local_symbol: local_symbol.to_string(),
+            ..Default::default()
+        }
+    })
+}
+
+/// Returns the request by local symbol for a stock request whose symbol is IB's local symbol of
+/// the stock, such as `NOA3` for Nokia, whose symbol is `NOKIA`. IB finds the stock by its local
+/// symbol on SMART only without a primary exchange: Nokia's local symbol `NOA3` with its primary
+/// exchange HEX draws error 200.
+pub(crate) fn stock_local_symbol_request(contract: &Contract) -> Option<Contract> {
+    (contract.security_type == Some(SecurityType::Stock)
+        && !contract.symbol.as_str().is_empty()
+        && !contract.primary_exchange.as_str().is_empty())
+    .then(|| Contract {
+        security_type: Some(SecurityType::Stock),
+        exchange: Exchange::from(SMART_ROUTER),
+        currency: contract.currency.clone(),
+        local_symbol: contract.symbol.as_str().to_string(),
+        ..Default::default()
+    })
+}
+
+/// Returns the request by trading class and contract month for a futures request by a root and
+/// month local symbol, such as `FESXZ6` for `FESXZ26.EUREX`. EUREX local symbols name the last
+/// trade date instead, such as `FESX 20261218 M`, and IB finds the contract when the symbol
+/// repeats the trading class.
+pub(crate) fn futures_class_month_request(contract: &Contract) -> Option<Contract> {
+    (contract.security_type == Some(SecurityType::Future)
+        && !contract.local_symbol.is_empty()
+        && !contract.trading_class.is_empty()
+        && contract.last_trade_date_or_contract_month.is_some())
+    .then(|| Contract {
+        symbol: Symbol::from(contract.trading_class.as_str()),
+        local_symbol: String::new(),
+        ..contract.clone()
+    })
+}
+
+/// Returns the requests by local symbol and contract month without a trading class for a
+/// futures request by a local symbol and the trading class read from it: the local symbol with a
+/// one-digit year, then with a two-digit year. The contract month keeps IB from answering the
+/// local symbol's contract of another decade, such as `ESZ6` for `ESZ36.CME`. The mini IBEX future's trading class is `MIX`, not the root `M3FMIX` of its local
+/// symbol, and IB finds `M3FMIXZ26.MEFFRV` by `M3FMIXZ6` on MEFFRV without a trading class. IB
+/// gives futures on CDE local symbols with a two-digit year, such as `CGBZ26`, and finds none by
+/// `CGBZ6` or by its trading class and contract month.
+pub(crate) fn futures_classless_requests(contract: &Contract) -> Vec<Contract> {
+    if contract.security_type != Some(SecurityType::Future)
+        || contract.local_symbol.is_empty()
+        || contract.trading_class.is_empty()
+    {
+        return Vec::new();
+    }
+
+    let two_digit = parse_futures_code(&contract.local_symbol).and_then(|parsed| {
+        let year = match contract.last_trade_date_or_contract_month.as_ref()? {
+            Expiry::Date(date) => i32::from(date.year()),
+            Expiry::Month(month) => i32::from(month.year()),
+            Expiry::Unknown(_) => return None,
+        };
+        format_futures_symbol(parsed.root, parsed.month_code, year, 2)
+    });
+
+    std::iter::once(contract.local_symbol.clone())
+        .chain(two_digit)
+        .map(|local_symbol| Contract {
+            security_type: Some(SecurityType::Future),
+            exchange: contract.exchange.clone(),
+            currency: contract.currency.clone(),
+            local_symbol,
+            last_trade_date_or_contract_month: contract.last_trade_date_or_contract_month.clone(),
+            ..Default::default()
+        })
+        .collect()
+}
+
 fn validate_futures_option_symbol(symbol: &str) -> Option<()> {
     let (futures_symbol, rest) = symbol.split_once(' ')?;
     parse_futures_month_and_year(futures_symbol)?;
@@ -1415,29 +1706,131 @@ fn validate_futures_option_symbol(symbol: &str) -> Option<()> {
 
 #[cfg(test)]
 mod tests {
-    use ibapi::contracts::{Contract, Currency, Exchange, OptionRight, SecurityType, Symbol};
+    use ibapi::contracts::{
+        Contract, Currency, Exchange, Expiry, OptionRight, SecurityType, Symbol,
+    };
     use nautilus_model::identifiers::{
         InstrumentId, Symbol as NautilusSymbol, Venue, futures::FuturesYearDigits,
     };
     use rstest::rstest;
 
     use super::{
-        Symbology, exchange_to_mic_venue, instrument_id_to_contract,
+        Symbology, continuous_future_request, exchange_to_mic_venue, expiry_text,
+        futures_class_month_request, futures_classless_requests, futures_local_symbol_request,
+        hkfe_index_option_request, instrument_id_to_contract, option_local_symbol_request,
         possible_exchanges_for_instrument, possible_exchanges_for_venue, symbol_mic_venue,
     };
     use crate::config::SymbologyMethod;
+
+    // EUREX local symbols name the trading class and the last trade date, such as FESX 20261218 M
+    // for the ESTX50 future, and IB finds the contract by trading class and month, not by
+    // a root and month local symbol
+    #[rstest]
+    #[case::fesx(
+        "ESTX50",
+        "FESX 20261218 M",
+        "FESX",
+        "20261218",
+        "FESXZ26.EUREX",
+        "FESXZ6"
+    )]
+    #[case::fgbl(
+        "GBL",
+        "FGBL 20261208 M",
+        "FGBL",
+        "20261208",
+        "FGBLZ26.EUREX",
+        "FGBLZ6"
+    )]
+    fn test_eurex_futures_round_trip(
+        #[case] symbol: &str,
+        #[case] local_symbol: &str,
+        #[case] trading_class: &str,
+        #[case] last_trade_date: &str,
+        #[case] expected_id: InstrumentId,
+        #[case] requested_local_symbol: &str,
+    ) {
+        let symbology = Symbology::new(SymbologyMethod::Simplified);
+        let contract = Contract {
+            symbol: Symbol::from(symbol),
+            security_type: Some(SecurityType::Future),
+            exchange: Exchange::from("EUREX"),
+            local_symbol: local_symbol.to_string(),
+            trading_class: trading_class.to_string(),
+            last_trade_date_or_contract_month: last_trade_date.parse().ok(),
+            ..Default::default()
+        };
+
+        let instrument_id = symbology.instrument_id(&contract, None).unwrap();
+        let request = symbology.contract(expected_id, None).unwrap();
+        let fallback = futures_class_month_request(&request);
+
+        assert_eq!(instrument_id, expected_id);
+        assert_eq!(request.local_symbol, requested_local_symbol);
+        assert_eq!(
+            fallback,
+            Some(Contract {
+                symbol: Symbol::from(trading_class),
+                security_type: Some(SecurityType::Future),
+                exchange: Exchange::from("EUREX"),
+                currency: Currency::from(""),
+                trading_class: trading_class.to_string(),
+                last_trade_date_or_contract_month: "202612".parse().ok(),
+                ..Default::default()
+            })
+        );
+    }
+
+    // OSE futures have local symbols that name no root or month, such as the N225 161120018 and
+    // N225 mini 161120019 on paper TWS, and OSE's exchange code has a dot, which an instrument ID
+    // string splits at
+    #[rstest]
+    #[case::ose_n225("N225", "OSE.JPN", "161120018", "225", "161120018.OSE/JPN")]
+    #[case::ose_n225_mini("N225M", "OSE.JPN", "161120019", "225M", "161120019.OSE/JPN")]
+    fn test_futures_with_opaque_local_symbol_round_trip(
+        #[case] symbol: &str,
+        #[case] exchange: &str,
+        #[case] local_symbol: &str,
+        #[case] trading_class: &str,
+        #[case] expected_id: &str,
+    ) {
+        let symbology = Symbology::new(SymbologyMethod::Simplified);
+        let contract = Contract {
+            symbol: Symbol::from(symbol),
+            security_type: Some(SecurityType::Future),
+            exchange: Exchange::from(exchange),
+            local_symbol: local_symbol.to_string(),
+            trading_class: trading_class.to_string(),
+            last_trade_date_or_contract_month: "20261210".parse().ok(),
+            ..Default::default()
+        };
+
+        let instrument_id = symbology.instrument_id(&contract, None).unwrap();
+        let parsed = InstrumentId::from(instrument_id.to_string().as_str());
+        let request = symbology.contract(parsed, None).unwrap();
+
+        assert_eq!(instrument_id.to_string(), expected_id);
+        assert_eq!(parsed, instrument_id);
+        assert_eq!(request.security_type, Some(SecurityType::Future));
+        assert_eq!(request.exchange.as_str(), exchange);
+        assert_eq!(request.local_symbol, local_symbol);
+        assert_eq!(
+            possible_exchanges_for_venue(parsed.venue.as_str()),
+            vec![exchange]
+        );
+    }
 
     #[rstest]
     fn test_ib_contract_to_instrument_id_simplified_normalizes_occ_option_root() {
         let contract = Contract {
             symbol: Symbol::from("SPXW"),
-            security_type: SecurityType::Option,
+            security_type: Some(SecurityType::Option),
             exchange: Exchange::from("SMART"),
             currency: Currency::from("USD"),
             local_symbol: "SPXW260313P06630000".to_string(),
-            last_trade_date_or_contract_month: "260313".to_string(),
+            last_trade_date_or_contract_month: "260313".parse().ok(),
             right: Some(OptionRight::Put),
-            strike: 6630.0,
+            strike: Some(6630.0),
             ..Default::default()
         };
 
@@ -1447,7 +1840,7 @@ mod tests {
 
         assert_eq!(
             instrument_id,
-            InstrumentId::from("SPXW  260313P06630000.SMART")
+            InstrumentId::from("SPXW  260313P06630000.OPRA")
         );
     }
 
@@ -1455,14 +1848,14 @@ mod tests {
     fn test_ib_contract_to_instrument_id_simplified_formats_named_option_without_local_symbol() {
         let contract = Contract {
             symbol: Symbol::from("OESX"),
-            security_type: SecurityType::Option,
+            security_type: Some(SecurityType::Option),
             exchange: Exchange::from("EUREX"),
             currency: Currency::from("EUR"),
             trading_class: "OESX".to_string(),
             local_symbol: String::new(),
-            last_trade_date_or_contract_month: "20260213".to_string(),
+            last_trade_date_or_contract_month: "20260213".parse().ok(),
             right: Some(OptionRight::Call),
-            strike: 4775.0,
+            strike: Some(4775.0),
             ..Default::default()
         };
 
@@ -1480,7 +1873,7 @@ mod tests {
     fn test_ib_contract_to_instrument_id_simplified_preserves_fop_spacing() {
         let contract = Contract {
             symbol: Symbol::from("EX2"),
-            security_type: SecurityType::FuturesOption,
+            security_type: Some(SecurityType::FuturesOption),
             exchange: Exchange::from("NYBOT"),
             currency: Currency::from("USD"),
             local_symbol: "EX2G3 P4080".to_string(),
@@ -1495,6 +1888,32 @@ mod tests {
     }
 
     #[rstest]
+    #[case(SymbologyMethod::Simplified, "ES.XCME")]
+    #[case(SymbologyMethod::Raw, "ES=CONTFUT.XCME")]
+    fn test_ib_contract_to_instrument_id_names_continuous_future_by_root(
+        #[case] method: SymbologyMethod,
+        #[case] expected: &str,
+    ) {
+        // Contract details for ES CONTFUT, which carry the front-month future's local symbol
+        let contract = Contract {
+            contract_id: 515_416_632,
+            symbol: Symbol::from("ES"),
+            security_type: Some(SecurityType::ContinuousFuture),
+            exchange: Exchange::from("CME"),
+            currency: Currency::from("USD"),
+            local_symbol: "ESZ6".to_string(),
+            last_trade_date_or_contract_month: "20261218".parse().ok(),
+            ..Default::default()
+        };
+
+        let instrument_id = Symbology::new(method)
+            .instrument_id(&contract, Some(Venue::from("XCME")))
+            .unwrap();
+
+        assert_eq!(instrument_id, InstrumentId::from(expected));
+    }
+
+    #[rstest]
     #[case(SecurityType::Future, "ESZ6", "ESZ6.XCME")]
     #[case(SecurityType::FuturesOption, "ESZ6 P5000", "ESZ6 P5000.XCME")]
     fn test_ib_contract_to_instrument_id_keeps_the_local_symbol_year(
@@ -1504,11 +1923,11 @@ mod tests {
     ) {
         let contract = Contract {
             symbol: Symbol::from("ES"),
-            security_type,
+            security_type: Some(security_type),
             exchange: Exchange::from("CME"),
             currency: Currency::from("USD"),
             local_symbol: local_symbol.to_string(),
-            last_trade_date_or_contract_month: "202612".to_string(),
+            last_trade_date_or_contract_month: "202612".parse().ok(),
             ..Default::default()
         };
 
@@ -1518,6 +1937,112 @@ mod tests {
             .unwrap();
 
         assert_eq!(instrument_id, InstrumentId::from(expected));
+    }
+
+    // Local symbols, months, and rights as paper TWS listed them for HSI (PHS) and HHI (PHH)
+    // futures options on 2026-11-24
+    #[rstest]
+    #[case("PHS11600L6", "HSI", "20261218", 11_600.0, OptionRight::Call)]
+    #[case("PHS23000X6", "HSI", "20261218", 23_000.0, OptionRight::Put)]
+    #[case("PHS25000F7", "HSI", "20270618", 25_000.0, OptionRight::Call)]
+    #[case("PHS25000R7", "HSI", "20270618", 25_000.0, OptionRight::Put)]
+    #[case("PHH9900A7", "HHI.HK", "20270115", 9_900.0, OptionRight::Call)]
+    #[case("PHH10000U7", "HHI.HK", "20270917", 10_000.0, OptionRight::Put)]
+    fn test_hkfe_futures_option_round_trips_local_symbol(
+        #[values(FuturesYearDigits::One, FuturesYearDigits::Two)] digits: FuturesYearDigits,
+        #[case] local_symbol: &str,
+        #[case] symbol: &str,
+        #[case] expiry: &str,
+        #[case] strike: f64,
+        #[case] right: OptionRight,
+    ) {
+        let symbology =
+            Symbology::new(SymbologyMethod::Simplified).with_futures_year_digits(digits);
+        let contract = Contract {
+            symbol: Symbol::from(symbol),
+            security_type: Some(SecurityType::FuturesOption),
+            exchange: Exchange::from("HKFE"),
+            currency: Currency::from("HKD"),
+            local_symbol: local_symbol.to_string(),
+            trading_class: local_symbol[..3].to_string(),
+            last_trade_date_or_contract_month: expiry.parse().ok(),
+            strike: Some(strike),
+            right: Some(right),
+            ..Default::default()
+        };
+
+        let instrument_id = symbology
+            .instrument_id(&contract, Some(Venue::from("HKFE")))
+            .unwrap();
+        let request = symbology.contract(instrument_id, Some("HKFE")).unwrap();
+
+        assert_eq!(
+            instrument_id,
+            InstrumentId::from(format!("{local_symbol}.HKFE").as_str())
+        );
+        assert_eq!(request.security_type, Some(SecurityType::FuturesOption));
+        assert_eq!(request.local_symbol, local_symbol);
+        assert_eq!(request.exchange.as_str(), "HKFE");
+        assert_eq!(request.currency.as_str(), "");
+        assert_eq!(request.symbol.as_str(), "");
+        assert_eq!(request.strike, None);
+        assert_eq!(request.right, None);
+    }
+
+    // HKFE futures and other symbols keep their forms; another symbol on a futures venue is a
+    // futures local symbol
+    #[rstest]
+    #[case("HSIZ6", "HKFE", SecurityType::Future)]
+    #[case("HHIF7", "HKFE", SecurityType::Future)]
+    #[case("HSI25100L6W04", "HKFE", SecurityType::FuturesOption)]
+    #[case("HSI25100L6W", "HKFE", SecurityType::Future)]
+    #[case("PHS11600Z6", "HKFE", SecurityType::Future)]
+    #[case("PHS11600L6", "NYSE", SecurityType::Stock)]
+    fn test_hkfe_futures_option_form_needs_its_layout_and_exchange(
+        #[case] symbol: &str,
+        #[case] venue: &str,
+        #[case] expected: SecurityType,
+    ) {
+        let instrument_id = InstrumentId::new(NautilusSymbol::from(symbol), Venue::from(venue));
+
+        let request = Symbology::new(SymbologyMethod::Simplified)
+            .with_futures_year_digits(FuturesYearDigits::One)
+            .contract(instrument_id, None)
+            .unwrap();
+
+        assert_eq!(request.security_type, Some(expected));
+    }
+
+    // A futures option local symbol in no known form keeps the raw form
+    #[rstest]
+    fn test_futures_option_local_symbol_in_no_form_keeps_raw_form(
+        #[values(FuturesYearDigits::One, FuturesYearDigits::Two)] digits: FuturesYearDigits,
+    ) {
+        let symbology =
+            Symbology::new(SymbologyMethod::Simplified).with_futures_year_digits(digits);
+        let contract = Contract {
+            symbol: Symbol::from("HSI"),
+            security_type: Some(SecurityType::FuturesOption),
+            exchange: Exchange::from("HKFE"),
+            currency: Currency::from("HKD"),
+            local_symbol: "PHS11600L".to_string(),
+            trading_class: "PHS".to_string(),
+            last_trade_date_or_contract_month: "20261204".parse().ok(),
+            strike: Some(11_600.0),
+            right: Some(OptionRight::Call),
+            ..Default::default()
+        };
+
+        let instrument_id = symbology
+            .instrument_id(&contract, Some(Venue::from("HKFE")))
+            .unwrap();
+        let request = symbology.contract(instrument_id, Some("HKFE")).unwrap();
+
+        assert_eq!(instrument_id, InstrumentId::from("PHS11600L=FOP.HKFE"));
+        assert_eq!(request.security_type, Some(SecurityType::FuturesOption));
+        assert_eq!(request.local_symbol, "PHS11600L");
+        assert_eq!(request.exchange.as_str(), "HKFE");
+        assert_eq!(request.currency.as_str(), "");
     }
 
     #[rstest]
@@ -1537,11 +2062,11 @@ mod tests {
     ) {
         let contract = Contract {
             symbol: Symbol::from("CL"),
-            security_type,
+            security_type: Some(security_type),
             exchange: Exchange::from("NYMEX"),
             currency: Currency::from("USD"),
             local_symbol: local_symbol.to_string(),
-            last_trade_date_or_contract_month: last_trade_date.to_string(),
+            last_trade_date_or_contract_month: last_trade_date.parse().ok(),
             ..Default::default()
         };
 
@@ -1557,11 +2082,11 @@ mod tests {
     fn test_non_grammar_local_symbol_is_emitted_verbatim() {
         let contract = Contract {
             symbol: Symbol::from("ZC"),
-            security_type: SecurityType::Future,
+            security_type: Some(SecurityType::Future),
             exchange: Exchange::from("CBOT"),
             currency: Currency::from("USD"),
             local_symbol: "ZC   DEC 26".to_string(),
-            last_trade_date_or_contract_month: "20261214".to_string(),
+            last_trade_date_or_contract_month: "20261214".parse().ok(),
             ..Default::default()
         };
 
@@ -1580,13 +2105,13 @@ mod tests {
     fn test_fop_without_local_symbol_falls_back_to_contract_fields() {
         let contract = Contract {
             symbol: Symbol::from("ES"),
-            security_type: SecurityType::FuturesOption,
+            security_type: Some(SecurityType::FuturesOption),
             exchange: Exchange::from("CME"),
             currency: Currency::from("USD"),
             local_symbol: String::new(),
-            last_trade_date_or_contract_month: "20261218".to_string(),
+            last_trade_date_or_contract_month: "20261218".parse().ok(),
             right: Some(OptionRight::Put),
-            strike: 5000.0,
+            strike: Some(5000.0),
             ..Default::default()
         };
 
@@ -1613,15 +2138,15 @@ mod tests {
             .contract(instrument_id, None)
             .unwrap();
 
-        assert_eq!(contract.security_type, security_type);
+        assert_eq!(contract.security_type, Some(security_type));
         assert_eq!(contract.local_symbol.as_str(), symbol);
         assert_eq!(contract.exchange.as_str(), "CME");
-        assert_eq!(contract.currency.as_str(), "USD");
+        assert_eq!(contract.currency.as_str(), "");
         assert!(contract.symbol.as_str().is_empty());
         assert!(contract.trading_class.is_empty());
-        assert!(contract.last_trade_date_or_contract_month.is_empty());
+        assert!(contract.last_trade_date_or_contract_month.is_none());
         assert_eq!(contract.right, None);
-        assert_eq!(contract.strike, 0.0);
+        assert_eq!(contract.strike, None);
     }
 
     #[rstest]
@@ -1632,16 +2157,405 @@ mod tests {
             .contract(instrument_id, None)
             .unwrap();
 
-        assert_eq!(contract.security_type, SecurityType::Option);
+        assert_eq!(contract.security_type, Some(SecurityType::Option));
         assert_eq!(contract.exchange.as_str(), "EUREX");
         assert_eq!(contract.symbol.as_str(), "OESX");
         assert_eq!(contract.trading_class.as_str(), "OESX");
         assert_eq!(
-            contract.last_trade_date_or_contract_month.as_str(),
+            expiry_text(&contract.last_trade_date_or_contract_month),
             "20260213"
         );
         assert_eq!(contract.right.map(|right| right.as_str()), Some("C"));
-        assert_eq!(contract.strike, 4775.0);
+        assert_eq!(contract.strike, Some(4775.0));
+    }
+
+    #[rstest]
+    #[case::amex("AMEX", "AMEX")]
+    #[case::cboe("CBOE", "CBOE")]
+    #[case::phlx("PHLX", "PHLX")]
+    #[case::ise("ISE", "ISE")]
+    #[case::box_exchange("BOX", "BOX")]
+    #[case::pse("PSE", "PSE")]
+    #[case::bats("BATS", "BATS")]
+    #[case::nasdaqom("NASDAQOM", "NASDAQOM")]
+    #[case::cboe_mic("XCBO", "CBOE")]
+    fn test_instrument_id_to_ib_contract_uses_explicit_occ_exchange(
+        #[case] venue: &str,
+        #[case] exchange: &str,
+    ) {
+        let symbology = Symbology::new(SymbologyMethod::Simplified);
+        let instrument_id = InstrumentId::from(format!("AAPL  261218C00350000.{venue}").as_str());
+
+        let contract = symbology.contract(instrument_id, None).unwrap();
+        let requested = symbology.contract(instrument_id, Some(exchange)).unwrap();
+
+        assert_eq!(contract.security_type, Some(SecurityType::Option));
+        assert_eq!(contract.exchange.as_str(), "SMART");
+        assert_eq!(contract.local_symbol, "AAPL  261218C00350000");
+        assert_eq!(requested.local_symbol, contract.local_symbol);
+        assert_eq!(requested.security_type, Some(SecurityType::Option));
+        assert_eq!(requested.exchange.as_str(), exchange);
+    }
+
+    #[rstest]
+    fn test_direct_option_contract_round_trips_on_its_exchange() {
+        let symbology = Symbology::new(SymbologyMethod::Simplified);
+        let contract = Contract {
+            symbol: Symbol::from("AAPL"),
+            security_type: Some(SecurityType::Option),
+            exchange: Exchange::from("CBOE"),
+            currency: Currency::from("USD"),
+            local_symbol: "AAPL  261218C00350000".to_string(),
+            ..Default::default()
+        };
+
+        let instrument_id = symbology
+            .instrument_id(&contract, Some(Venue::from("CBOE")))
+            .unwrap();
+        let request = symbology.contract(instrument_id, Some("CBOE")).unwrap();
+
+        assert_eq!(
+            instrument_id,
+            InstrumentId::from("AAPL  261218C00350000.CBOE")
+        );
+        assert_eq!(request.security_type, Some(SecurityType::Option));
+        assert_eq!(request.exchange.as_str(), "CBOE");
+        assert_eq!(request.local_symbol.as_str(), "AAPL  261218C00350000");
+    }
+
+    #[rstest]
+    #[case::futures_option(SecurityType::FuturesOption, "HKFE", "PHS25600L6", true)]
+    #[case::index_option(SecurityType::FuturesOption, "HKFE", "HSI25600X6", true)]
+    #[case::weekly_index_option(SecurityType::FuturesOption, "HKFE", "HSI25100L6W04", true)]
+    #[case::week_without_number(SecurityType::FuturesOption, "HKFE", "HSI25100L6W", false)]
+    #[case::future(SecurityType::Future, "HKFE", "HSIZ6", false)]
+    #[case::other_exchange(SecurityType::FuturesOption, "CME", "PHS25600L6", false)]
+    #[case::option_request(SecurityType::Option, "HKFE", "HSI25600L6", false)]
+    fn test_hkfe_index_option_request(
+        #[case] security_type: SecurityType,
+        #[case] exchange: &str,
+        #[case] local_symbol: &str,
+        #[case] expected: bool,
+    ) {
+        let contract = Contract {
+            security_type: Some(security_type),
+            exchange: Exchange::from(exchange),
+            currency: Currency::from("HKD"),
+            local_symbol: local_symbol.to_string(),
+            ..Default::default()
+        };
+
+        let request = hkfe_index_option_request(&contract);
+
+        let expected = expected.then(|| Contract {
+            security_type: Some(SecurityType::Option),
+            ..contract.clone()
+        });
+        assert_eq!(request, expected);
+    }
+
+    // KSE, OSE.JPN, and SEHK name options by local symbols that read as stock or futures symbols;
+    // on paper TWS an option request by each local symbol finds the option
+    #[rstest]
+    #[case::kse("K200220L6.KS.KSE", Some(("KSE", "K200220L6.KS")))]
+    #[case::ose("131127718.OSE/JPN", Some(("OSE.JPN", "131127718")))]
+    #[case::sehk("TCH DEC26 640 P.SEHK", Some(("SEHK", "TCH DEC26 640 P")))]
+    #[case::other_stock("AAPL.NASDAQ", None)]
+    #[case::futures_code("ESZ26.CME", None)]
+    #[case::ose_futures_code("NKZ26.OSE/JPN", None)]
+    fn test_option_local_symbol_request(
+        #[case] instrument_id: InstrumentId,
+        #[case] expected: Option<(&str, &str)>,
+    ) {
+        let symbology = Symbology::new(SymbologyMethod::Simplified);
+        let contract = symbology
+            .contract(
+                instrument_id,
+                Some(instrument_id.venue.as_str().replace('/', ".").as_str()),
+            )
+            .unwrap();
+
+        let request = option_local_symbol_request(&contract);
+
+        let expected = expected.map(|(exchange, local_symbol)| Contract {
+            security_type: Some(SecurityType::Option),
+            exchange: Exchange::from(exchange),
+            currency: Currency::from(""),
+            local_symbol: local_symbol.to_string(),
+            ..Default::default()
+        });
+        assert_eq!(request, expected);
+    }
+
+    // Futures on these exchanges, as paper TWS lists them, are requested as futures, on the
+    // exchange or its MIC, not as stocks: the CAC 40 future FCEZ6 on MONEP, the IBEX future
+    // M3FMIXZ6 on MEFFRV, the OMXS30 future OMXS306L on OMS, the AEX future FTIZ6 on FTA, the
+    // TTF gas future TFMF7 on ENDEX, and the Canadian 10-year bond future CGBZ26 on CDE
+    #[rstest]
+    #[case::monep("FCEZ26.MONEP", "MONEP")]
+    #[case::monep_mic("FCEZ26.XMON", "MONEP")]
+    #[case::meffrv("M3FMIXZ26.MEFFRV", "MEFFRV")]
+    #[case::meffrv_mic("M3FMIXZ26.XMRV", "MEFFRV")]
+    #[case::oms("OMXS306L.OMS", "OMS")]
+    #[case::fta("FTIZ26.FTA", "FTA")]
+    #[case::endex("TFMF27.ENDEX", "ENDEX")]
+    #[case::endex_mic("TFMF27.NDEX", "ENDEX")]
+    #[case::cde("CGBZ26.CDE", "CDE")]
+    #[case::cde_mic("CGBZ26.XMOD", "CDE")]
+    fn test_futures_exchange_ids_request_futures(
+        #[case] instrument_id: InstrumentId,
+        #[case] exchange: &str,
+    ) {
+        let symbology = Symbology::new(SymbologyMethod::Simplified);
+
+        let contract = symbology.contract(instrument_id, None).unwrap();
+
+        assert_eq!(
+            (contract.security_type, contract.exchange.as_str()),
+            (Some(SecurityType::Future), exchange)
+        );
+    }
+
+    // CFDs take the IBCFD pseudo-venue, so SMART selects no CFD: on paper TWS a CFD request for
+    // AAPL on SMART finds the AAPL CFD (AAPLn)
+    #[rstest]
+    #[case::stock_on_listing("AAPL.NASDAQ", SecurityType::Stock, "NASDAQ")]
+    #[case::index_cfd("IBDE30.IBCFD", SecurityType::CFD, "")]
+    #[case::cash_cfd("EUR/USD.IBCFD", SecurityType::CFD, "")]
+    fn test_smart_id_is_not_a_cfd(
+        #[case] instrument_id: InstrumentId,
+        #[case] security_type: SecurityType,
+        #[case] primary_exchange: &str,
+    ) {
+        let contract = instrument_id_to_contract(
+            instrument_id,
+            Some(instrument_id.venue.as_str()),
+            FuturesYearDigits::Two,
+            2026,
+            None,
+        );
+
+        assert_eq!(contract.security_type, Some(security_type));
+        assert_eq!(contract.exchange.as_str(), "SMART");
+        assert_eq!(contract.primary_exchange.as_str(), primary_exchange);
+    }
+
+    // XMIL lists the stock exchanges BIT and BVME and the futures exchange IDEM, so the exchange
+    // a request goes to decides between a stock and a future: ENI loads as a stock on BVME
+    // and as the ENI stock future on IDEM
+    #[rstest]
+    #[case::derived("ENI.XMIL", None, SecurityType::Stock, "BIT")]
+    #[case::stock_exchange("ENI.XMIL", Some("BVME"), SecurityType::Stock, "BVME")]
+    #[case::digit_symbol("A2A.XMIL", Some("BVME"), SecurityType::Stock, "BVME")]
+    #[case::futures_exchange("ENI.XMIL", Some("IDEM"), SecurityType::ContinuousFuture, "IDEM")]
+    #[case::futures_mic("ESZ26.XCME", None, SecurityType::Future, "CME")]
+    fn test_mixed_mic_request_follows_the_exchange(
+        #[case] instrument_id: InstrumentId,
+        #[case] exchange: Option<&str>,
+        #[case] security_type: SecurityType,
+        #[case] expected_exchange: &str,
+    ) {
+        let contract =
+            instrument_id_to_contract(instrument_id, exchange, FuturesYearDigits::Two, 2026, None);
+
+        let request_exchange = if security_type == SecurityType::Stock {
+            contract.primary_exchange.as_str()
+        } else {
+            contract.exchange.as_str()
+        };
+        assert_eq!(contract.security_type, Some(security_type));
+        assert_eq!(request_exchange, expected_exchange);
+    }
+
+    // IB index symbols can hold digits or read as a futures code, such as N225 and ESTX50 (root
+    // EST, November 2050), so the index prefix decides before the futures forms. An index ID
+    // names IB's local symbol, which can differ from its symbol: on paper TWS a request for SX5E
+    // on EUREX finds the Euro STOXX 50 (symbol ESTX50) by local symbol alone and nothing with
+    // SX5E as its symbol too
+    #[rstest]
+    #[case::ose("^N225.OSE/JPN", "OSE.JPN", "N225")]
+    #[case::cboe_digits("^VIX9D.CBOE", "CBOE", "VIX9D")]
+    #[case::cboe_month_code("^VIX3M.CBOE", "CBOE", "VIX3M")]
+    #[case::eurex_local_symbol("^SX5E.EUREX", "EUREX", "SX5E")]
+    #[case::eurex_futures_code("^ESTX50.EUREX", "EUREX", "ESTX50")]
+    #[case::ose_mic("^N225.XOSE", "OSE.JPN", "N225")]
+    fn test_index_on_futures_venue_maps_to_index(
+        #[case] instrument_id: InstrumentId,
+        #[case] exchange: &str,
+        #[case] local_symbol: &str,
+    ) {
+        let contract =
+            instrument_id_to_contract(instrument_id, None, FuturesYearDigits::Two, 2026, None);
+
+        assert_eq!(contract.security_type, Some(SecurityType::Index));
+        assert_eq!(contract.exchange.as_str(), exchange);
+        assert_eq!(contract.local_symbol, local_symbol);
+        assert_eq!(contract.symbol.as_str(), "");
+    }
+
+    // IB continuous-future symbols can be longer than three letters or hold digits, such as
+    // ESTX50 on EUREX, N225 on OSE.JPN, and K200 on KSE, which read as a future or a stock
+    #[rstest]
+    #[case::eurex("ESTX50.EUREX", Some(("EUREX", "ESTX50")))]
+    #[case::ose("N225.OSE/JPN", Some(("OSE.JPN", "N225")))]
+    #[case::kse("K200.KSE", Some(("KSE", "K200")))]
+    #[case::stock("AAPL.NASDAQ", None)]
+    #[case::index("^DAX.EUREX", None)]
+    #[case::continuous_future("ES.CME", None)]
+    #[case::futures_option("ESZ26 P5000.CME", None)]
+    fn test_continuous_future_request(
+        #[case] instrument_id: InstrumentId,
+        #[case] expected: Option<(&str, &str)>,
+    ) {
+        let symbology = Symbology::new(SymbologyMethod::Simplified);
+        let contract = symbology
+            .contract(
+                instrument_id,
+                Some(instrument_id.venue.as_str().replace('/', ".").as_str()),
+            )
+            .unwrap();
+
+        let request = continuous_future_request(&instrument_id, &contract);
+
+        let expected = expected.map(|(exchange, symbol)| Contract {
+            symbol: Symbol::from(symbol),
+            security_type: Some(SecurityType::ContinuousFuture),
+            exchange: Exchange::from(exchange),
+            currency: Currency::from(""),
+            ..Default::default()
+        });
+        assert_eq!(request, expected);
+    }
+
+    // KSE and SGX list futures by local symbols that read as stock symbols, and SGX stock
+    // symbols such as BN4 read as futures symbols, so a stock request falls back to a futures one
+    #[rstest]
+    #[case::kse_future("016Z.KSE", Some(("KSE", "016Z")))]
+    #[case::sgx_future("CNZ26.SGX", Some(("SGX", "CNZ26")))]
+    #[case::sgx_stock("BN4.SGX", Some(("SGX", "BN4")))]
+    #[case::other_venue("AAPL.NASDAQ", None)]
+    #[case::futures_venue("ESZ26.CME", None)]
+    fn test_futures_local_symbol_request(
+        #[case] instrument_id: InstrumentId,
+        #[case] expected: Option<(&str, &str)>,
+    ) {
+        let symbology = Symbology::new(SymbologyMethod::Simplified);
+        let contract = symbology
+            .contract(instrument_id, Some(instrument_id.venue.as_str()))
+            .unwrap();
+
+        let request = futures_local_symbol_request(&contract);
+
+        let expected = expected.map(|(exchange, local_symbol)| Contract {
+            security_type: Some(SecurityType::Future),
+            exchange: Exchange::from(exchange),
+            currency: Currency::from(""),
+            local_symbol: local_symbol.to_string(),
+            ..Default::default()
+        });
+        assert_eq!(request, expected);
+    }
+
+    // The one- and two-digit years take the decade of the contract month, also across a decade
+    // boundary, and a contract month of no known form leaves the two-digit request out
+    #[rstest]
+    #[case::cde("CGBZ6", "202612", &["CGBZ6", "CGBZ26"])]
+    #[case::decade_end("ESZ9", "202912", &["ESZ9", "ESZ29"])]
+    #[case::decade_start("ESH0", "203003", &["ESH0", "ESH30"])]
+    #[case::last_trade_date("ESZ6", "20261218", &["ESZ6", "ESZ26"])]
+    #[case::unknown_month("ESZ6", "20430504 16:00 Europe/London", &["ESZ6"])]
+    fn test_futures_classless_requests(
+        #[case] local_symbol: &str,
+        #[case] month: &str,
+        #[case] expected: &[&str],
+    ) {
+        let month: Expiry = month
+            .parse()
+            .unwrap_or_else(|_| Expiry::Unknown(month.to_string()));
+        let contract = Contract {
+            symbol: Symbol::from("ES"),
+            security_type: Some(SecurityType::Future),
+            exchange: Exchange::from("CDE"),
+            currency: Currency::from("CAD"),
+            local_symbol: local_symbol.to_string(),
+            trading_class: "ES".to_string(),
+            last_trade_date_or_contract_month: Some(month.clone()),
+            ..Default::default()
+        };
+
+        let requests = futures_classless_requests(&contract);
+
+        let expected: Vec<Contract> = expected
+            .iter()
+            .map(|local_symbol| Contract {
+                security_type: Some(SecurityType::Future),
+                exchange: Exchange::from("CDE"),
+                currency: Currency::from("CAD"),
+                local_symbol: (*local_symbol).to_string(),
+                last_trade_date_or_contract_month: Some(month.clone()),
+                ..Default::default()
+            })
+            .collect();
+        assert_eq!(requests, expected);
+    }
+
+    // Only a futures request by a local symbol and a trading class has classless requests
+    #[rstest]
+    #[case::stock(SecurityType::Stock, "ESZ6", "ES")]
+    #[case::no_local_symbol(SecurityType::Future, "", "ES")]
+    #[case::no_trading_class(SecurityType::Future, "ESZ6", "")]
+    fn test_futures_classless_requests_need_a_classed_future(
+        #[case] security_type: SecurityType,
+        #[case] local_symbol: &str,
+        #[case] trading_class: &str,
+    ) {
+        let contract = Contract {
+            security_type: Some(security_type),
+            exchange: Exchange::from("CME"),
+            local_symbol: local_symbol.to_string(),
+            trading_class: trading_class.to_string(),
+            last_trade_date_or_contract_month: "202612".parse().ok(),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            futures_classless_requests(&contract),
+            Vec::<Contract>::new()
+        );
+    }
+
+    #[rstest]
+    #[case::monthly_call("HSI25600L6", OptionRight::Call)]
+    #[case::monthly_put("HSI25600X6", OptionRight::Put)]
+    #[case::weekly("HSI25100L6W04", OptionRight::Call)]
+    fn test_hkfe_index_option_id_maps_to_futures_option_request(
+        #[case] local_symbol: &str,
+        #[case] right: OptionRight,
+    ) {
+        let symbology = Symbology::new(SymbologyMethod::Simplified);
+        let contract = Contract {
+            symbol: Symbol::from("HSI"),
+            security_type: Some(SecurityType::Option),
+            exchange: Exchange::from("HKFE"),
+            currency: Currency::from("HKD"),
+            local_symbol: local_symbol.to_string(),
+            trading_class: "HSI".to_string(),
+            right: Some(right),
+            ..Default::default()
+        };
+
+        let instrument_id = symbology
+            .instrument_id(&contract, Some(Venue::from("HKFE")))
+            .unwrap();
+        let request = symbology.contract(instrument_id, Some("HKFE")).unwrap();
+
+        assert_eq!(
+            instrument_id,
+            InstrumentId::from(format!("{local_symbol}.HKFE").as_str())
+        );
+        assert_eq!(request.security_type, Some(SecurityType::FuturesOption));
+        assert_eq!(request.local_symbol, local_symbol);
+        assert_eq!(request.exchange.as_str(), "HKFE");
     }
 
     #[rstest]
@@ -1662,17 +2576,14 @@ mod tests {
         assert_eq!(
             contract,
             Contract {
-                security_type: SecurityType::Option,
+                security_type: Some(SecurityType::Option),
                 exchange: Exchange::from("SMART"),
                 currency: Currency::from("USD"),
                 local_symbol: symbol.to_string(),
                 ..Default::default()
             }
         );
-        assert_eq!(
-            possible_exchanges_for_instrument(&instrument_id),
-            vec!["SMART".to_string()]
-        );
+        assert_eq!(possible_exchanges_for_instrument(&instrument_id), ["SMART"]);
     }
 
     #[rstest]
@@ -1692,11 +2603,15 @@ mod tests {
     }
 
     #[rstest]
-    #[case("OPRA", &["SMART"])]
-    #[case("XCEC", &["COMEX"])]
-    #[case("GLBX", &["CBOT", "CME", "NYBOT", "NYMEX"])]
-    fn test_possible_exchanges_for_venue(#[case] venue: &str, #[case] expected: &[&str]) {
-        assert_eq!(possible_exchanges_for_venue(venue), expected);
+    #[case::cboe_mic("SPXW  261216C07100000.XCBO")]
+    #[case::nasdaq_mic("IBIT  261209C00023000.XNAS")]
+    fn test_occ_option_respects_exchange_override(#[case] value: &str) {
+        let contract = Symbology::new(SymbologyMethod::Simplified)
+            .contract(InstrumentId::from(value), Some("CBOE"))
+            .unwrap();
+
+        assert_eq!(contract.security_type, Some(SecurityType::Option));
+        assert_eq!(contract.exchange.as_str(), "CBOE");
     }
 
     #[rstest]
@@ -1707,14 +2622,14 @@ mod tests {
             .contract(instrument_id, None)
             .unwrap();
 
-        assert_eq!(contract.security_type, SecurityType::Option);
+        assert_eq!(contract.security_type, Some(SecurityType::Option));
         assert_eq!(contract.exchange.as_str(), "SMART");
         assert!(contract.symbol.as_str().is_empty());
         assert_eq!(contract.currency.as_str(), "USD");
         assert_eq!(contract.local_symbol.as_str(), "SPY   240319P00511000");
-        assert!(contract.last_trade_date_or_contract_month.is_empty());
+        assert!(contract.last_trade_date_or_contract_month.is_none());
         assert!(contract.right.is_none());
-        assert_eq!(contract.strike, 0.0);
+        assert_eq!(contract.strike, None);
     }
 
     #[rstest]
@@ -1728,14 +2643,14 @@ mod tests {
             .contract(instrument_id, exchanges.first().map(String::as_str))
             .unwrap();
 
-        assert_eq!(contract.security_type, SecurityType::Option);
+        assert_eq!(contract.security_type, Some(SecurityType::Option));
         assert_eq!(contract.exchange.as_str(), "SMART");
         assert!(contract.symbol.as_str().is_empty());
         assert_eq!(contract.currency.as_str(), "USD");
         assert_eq!(contract.local_symbol.as_str(), "SPY   240319P00511000");
-        assert!(contract.last_trade_date_or_contract_month.is_empty());
+        assert!(contract.last_trade_date_or_contract_month.is_none());
         assert!(contract.right.is_none());
-        assert_eq!(contract.strike, 0.0);
+        assert_eq!(contract.strike, None);
     }
 
     #[rstest]
@@ -1746,21 +2661,9 @@ mod tests {
             .contract(instrument_id, None)
             .unwrap();
 
-        assert_eq!(contract.security_type, SecurityType::Option);
+        assert_eq!(contract.security_type, Some(SecurityType::Option));
         assert_eq!(contract.exchange.as_str(), "SMART");
         assert_eq!(contract.local_symbol.as_str(), "SPY   240319P00511000");
-    }
-
-    #[rstest]
-    #[case::cboe_mic("SPXW  261216C07100000.XCBO")]
-    #[case::nasdaq_mic("IBIT  261209C00023000.XNAS")]
-    fn test_occ_option_respects_exchange_override(#[case] value: &str) {
-        let contract = Symbology::new(SymbologyMethod::Simplified)
-            .contract(InstrumentId::from(value), Some("CBOE"))
-            .unwrap();
-
-        assert_eq!(contract.security_type, SecurityType::Option);
-        assert_eq!(contract.exchange.as_str(), "CBOE");
     }
 
     #[rstest]
@@ -1779,7 +2682,7 @@ mod tests {
             .contract(instrument_id, Some("CBOE"))
             .unwrap();
 
-        assert_eq!(contract.security_type, SecurityType::Option);
+        assert_eq!(contract.security_type, Some(SecurityType::Option));
         assert_eq!(contract.exchange.as_str(), "CBOE");
     }
 
@@ -1795,35 +2698,117 @@ mod tests {
         assert!(result.is_err());
     }
 
+    // Several MICs list these exchanges, and the first MIC listing one is its venue
     #[rstest]
-    #[case("SMART", None)]
-    #[case("COMEX", Some("XCEC"))]
-    #[case("CME", Some("XCME"))]
-    #[case("CBOT", Some("XCBT"))]
-    #[case("NYMEX", Some("XNYM"))]
-    fn test_exchange_to_mic_venue(#[case] exchange: &str, #[case] expected: Option<&str>) {
-        assert_eq!(exchange_to_mic_venue(exchange).as_deref(), expected);
+    #[case("CME", "XCME")]
+    #[case("CBOT", "XCBT")]
+    #[case("NYMEX", "XNYM")]
+    #[case("NYBOT", "IFUS")]
+    #[case("COMEX", "XCEC")]
+    #[case("NASDAQ", "XNAS")]
+    fn test_exchange_to_mic_venue_prefers_first_listing_mic(
+        #[case] exchange: &str,
+        #[case] expected: &str,
+    ) {
+        assert_eq!(exchange_to_mic_venue(exchange).as_deref(), Some(expected));
     }
 
     #[rstest]
-    fn test_overlapping_symbol_prefixes_resolve_to_the_longest_match() {
+    fn test_exchange_to_mic_venue_ignores_smart_routing() {
+        assert_eq!(exchange_to_mic_venue("SMART"), None);
+    }
+
+    #[rstest]
+    #[case("EBS", "XSWX")]
+    #[case("SWX", "XSWX")]
+    #[case("ENEXT.BE", "XBRU")]
+    #[case("TASE", "XTAE")]
+    #[case("TWSE", "XTAI")]
+    #[case::us_options_exchange("ISE", "XISX")]
+    #[case::nyse_american("AMEX", "XASE")]
+    #[case::toronto("TSE", "XTSE")]
+    #[case::mexico_stocks("MEXI", "XMEX")]
+    #[case::mexico_derivatives("MEXDER", "XEMD")]
+    #[case::montreal_derivatives("CDE", "XMOD")]
+    #[case::oslo("OSE", "XOSL")]
+    #[case::osaka("OSE.JPN", "XOSE")]
+    #[case::copenhagen("CPH", "XCSE")]
+    #[case::helsinki("HEX", "XHEL")]
+    #[case::dublin("ISED", "XDUB")]
+    #[case::madrid("BM", "XMAD")]
+    #[case::lisbon("BVL", "XLIS")]
+    #[case::vienna("VSE", "XWBO")]
+    #[case::frankfurt("FWB", "XFRA")]
+    #[case::stuttgart("SWB", "XSTU")]
+    #[case::euronext_paris_derivatives("MONEP", "XMON")]
+    #[case::meff("MEFFRV", "XMRV")]
+    fn test_exchange_to_mic_venue_maps_exchange_to_its_country_mic(
+        #[case] exchange: &str,
+        #[case] expected: &str,
+    ) {
+        assert_eq!(exchange_to_mic_venue(exchange).as_deref(), Some(expected));
+    }
+
+    #[rstest]
+    #[case("XBRU", vec!["ENEXT.BE"])]
+    #[case("XTAI", vec!["TWSE"])]
+    #[case("XTAE", vec!["TASE"])]
+    #[case("XSWX", vec!["EBS", "SIX", "SWX"])]
+    #[case("XISX", vec!["ISE"])]
+    #[case::opra("OPRA", vec!["SMART"])]
+    #[case::comex("XCEC", vec!["COMEX"])]
+    #[case::globex("GLBX", vec!["CBOT", "CME", "NYBOT", "NYMEX"])]
+    #[case::toronto("XTSE", vec!["TSE"])]
+    #[case::mexico_stocks("XMEX", vec!["MEXI"])]
+    #[case::montreal_derivatives("XMOD", vec!["CDE"])]
+    fn test_possible_exchanges_for_venue_lists_only_its_exchanges(
+        #[case] venue: &str,
+        #[case] expected: Vec<&str>,
+    ) {
+        assert_eq!(possible_exchanges_for_venue(venue), expected);
+    }
+
+    // Every exchange the MIC table lists converts to a MIC whose requests go to that exchange,
+    // and no exchange converts to GLBX, which only names CME Globex for input IDs
+    #[rstest]
+    fn test_mic_table_round_trips_every_exchange() {
+        for (_, exchanges) in super::VENUE_MEMBER_EXCHANGES {
+            for exchange in *exchanges {
+                let mic = exchange_to_mic_venue(exchange).unwrap();
+
+                assert_ne!(mic, "GLBX", "{exchange}");
+                assert!(
+                    possible_exchanges_for_venue(&mic).contains(&(*exchange).to_string()),
+                    "{exchange} converts to {mic}, which does not request it"
+                );
+            }
+        }
+    }
+
+    #[rstest]
+    #[case("ESTX50", Some("XEUR"))]
+    #[case("ESZ6", Some("XCME"))]
+    #[case("NQZ6", None)]
+    fn test_symbol_mic_venue_takes_longest_prefix(
+        #[case] symbol: &str,
+        #[case] expected: Option<&str>,
+    ) {
         let contract = Contract {
-            symbol: Symbol::from("SPYG"),
-            security_type: SecurityType::Stock,
+            symbol: Symbol::from(symbol),
             ..Default::default()
         };
 
-        // Repeat with independently seeded maps to catch first-match lookup
         for _ in 0..64 {
-            let overrides = std::collections::HashMap::from([
-                ("SP".to_string(), "XNYS".to_string()),
-                ("SPY".to_string(), "ARCX".to_string()),
-                ("S".to_string(), "XNAS".to_string()),
-            ]);
-
+            let symbol_to_mic_venue = [
+                ("E".to_string(), "XEUR".to_string()),
+                ("ES".to_string(), "XCME".to_string()),
+                ("ESTX".to_string(), "XEUR".to_string()),
+            ]
+            .into_iter()
+            .collect();
             assert_eq!(
-                symbol_mic_venue(&contract, &overrides).as_deref(),
-                Some("ARCX")
+                symbol_mic_venue(&contract, &symbol_to_mic_venue).as_deref(),
+                expected
             );
         }
     }
@@ -1836,12 +2821,12 @@ mod tests {
             .contract(instrument_id, None)
             .unwrap();
 
-        assert_eq!(contract.security_type, SecurityType::Future);
+        assert_eq!(contract.security_type, Some(SecurityType::Future));
         assert_eq!(contract.exchange.as_str(), "EUREX");
         assert_eq!(contract.symbol.as_str(), "ESTX50");
         assert_eq!(contract.trading_class.as_str(), "FESX");
         assert_eq!(
-            contract.last_trade_date_or_contract_month.as_str(),
+            expiry_text(&contract.last_trade_date_or_contract_month),
             "20240315"
         );
     }
@@ -1855,11 +2840,11 @@ mod tests {
             .contract(instrument_id, None)
             .unwrap();
 
-        assert_eq!(contract.security_type, SecurityType::Future);
+        assert_eq!(contract.security_type, Some(SecurityType::Future));
         assert_eq!(contract.exchange.as_str(), "CBOT");
         assert_eq!(contract.local_symbol.as_str(), "YMM6");
         assert!(contract.symbol.as_str().is_empty());
-        assert!(contract.last_trade_date_or_contract_month.is_empty());
+        assert!(contract.last_trade_date_or_contract_month.is_none());
     }
 
     #[rstest]
@@ -1871,11 +2856,11 @@ mod tests {
             .contract(instrument_id, None)
             .unwrap();
 
-        assert_eq!(contract.security_type, SecurityType::Future);
+        assert_eq!(contract.security_type, Some(SecurityType::Future));
         assert_eq!(contract.exchange.as_str(), "DTB");
         assert_eq!(contract.local_symbol.as_str(), "OESXH6");
         assert!(contract.symbol.as_str().is_empty());
-        assert!(contract.last_trade_date_or_contract_month.is_empty());
+        assert!(contract.last_trade_date_or_contract_month.is_none());
     }
 
     #[rstest]
@@ -1887,13 +2872,13 @@ mod tests {
             .contract(instrument_id, None)
             .unwrap();
 
-        assert_eq!(contract.security_type, SecurityType::FuturesOption);
+        assert_eq!(contract.security_type, Some(SecurityType::FuturesOption));
         assert_eq!(contract.exchange.as_str(), "CBOT");
         assert_eq!(contract.local_symbol.as_str(), "YMM6 C45000");
         assert!(contract.symbol.as_str().is_empty());
-        assert!(contract.last_trade_date_or_contract_month.is_empty());
+        assert!(contract.last_trade_date_or_contract_month.is_none());
         assert_eq!(contract.right, None);
-        assert_eq!(contract.strike, 0.0);
+        assert_eq!(contract.strike, None);
     }
 
     #[rstest]
@@ -1904,33 +2889,11 @@ mod tests {
             .contract(instrument_id, None)
             .unwrap();
 
-        assert_eq!(contract.security_type, SecurityType::CFD);
+        assert_eq!(contract.security_type, Some(SecurityType::CFD));
         assert_eq!(contract.exchange.as_str(), "SMART");
         assert_eq!(contract.symbol.as_str(), "EUR");
         assert_eq!(contract.currency.as_str(), "USD");
         assert_eq!(contract.local_symbol.as_str(), "EUR.USD");
-    }
-
-    #[rstest]
-    #[case::default_routing(None, "")]
-    #[case::provider_routing(Some("SMART"), "")]
-    #[case::explicit_listing(Some("ARCA"), "ARCA")]
-    fn test_plain_symbol_on_smart_builds_a_stock(
-        #[case] exchange: Option<&str>,
-        #[case] primary_exchange: &str,
-    ) {
-        let instrument_id = InstrumentId::from("SPY.SMART");
-
-        let contract = Symbology::new(SymbologyMethod::Simplified)
-            .contract(instrument_id, exchange)
-            .unwrap();
-
-        assert_eq!(contract.security_type, SecurityType::Stock);
-        assert_eq!(contract.symbol.as_str(), "SPY");
-        assert_eq!(contract.exchange.as_str(), "SMART");
-        assert_eq!(contract.primary_exchange.as_str(), primary_exchange);
-        assert_eq!(contract.currency.as_str(), "");
-        assert_eq!(contract.local_symbol, "");
     }
 
     #[rstest]
@@ -1971,7 +2934,7 @@ mod tests {
     ) {
         let contract = Contract {
             symbol: Symbol::from(symbol),
-            security_type: security_type.clone(),
+            security_type: Some(security_type.clone()),
             exchange: Exchange::from("SMART"),
             currency: Currency::from(currency),
             local_symbol: symbol.to_string(),
@@ -1985,7 +2948,7 @@ mod tests {
         let round_trip_id = symbology.instrument_id(&unresolved, None).unwrap();
 
         assert_eq!(instrument_id, InstrumentId::from(expected_instrument_id));
-        assert_eq!(unresolved.security_type, security_type);
+        assert_eq!(unresolved.security_type, Some(security_type));
         assert_eq!(unresolved.exchange.as_str(), "SMART");
         assert!(unresolved.currency.as_str().is_empty());
         assert_eq!(round_trip_id, instrument_id);
@@ -1999,7 +2962,7 @@ mod tests {
             .contract(instrument_id, None)
             .unwrap();
 
-        assert_eq!(contract.security_type, SecurityType::Crypto);
+        assert_eq!(contract.security_type, Some(SecurityType::Crypto));
         assert_eq!(contract.exchange.as_str(), "PAXOS");
         assert_eq!(contract.symbol.as_str(), "DOGE");
         assert_eq!(contract.currency.as_str(), "USD");
@@ -2015,7 +2978,7 @@ mod tests {
             .contract(instrument_id, None)
             .unwrap();
 
-        assert_eq!(contract.security_type, SecurityType::Crypto);
+        assert_eq!(contract.security_type, Some(SecurityType::Crypto));
         assert_eq!(contract.exchange.as_str(), "ZEROHASH");
         assert_eq!(contract.symbol.as_str(), "BTC");
         assert_eq!(contract.currency.as_str(), "USD");
@@ -2027,7 +2990,7 @@ mod tests {
         // Contract -> InstrumentId derives the venue from the ZEROHASH exchange.
         let contract = Contract {
             symbol: Symbol::from("BTC"),
-            security_type: SecurityType::Crypto,
+            security_type: Some(SecurityType::Crypto),
             exchange: Exchange::from("ZEROHASH"),
             currency: Currency::from("USD"),
             local_symbol: "BTC.USD".to_string(),
@@ -2047,7 +3010,7 @@ mod tests {
         // preserving backwards compatibility.
         let contract = Contract {
             symbol: Symbol::from("DOGE"),
-            security_type: SecurityType::Crypto,
+            security_type: Some(SecurityType::Crypto),
             currency: Currency::from("USD"),
             local_symbol: "DOGE.USD".to_string(),
             ..Default::default()
@@ -2069,7 +3032,7 @@ mod tests {
             .contract(instrument_id, None)
             .unwrap();
 
-        assert_eq!(contract.security_type, SecurityType::Crypto);
+        assert_eq!(contract.security_type, Some(SecurityType::Crypto));
         assert_eq!(contract.exchange.as_str(), "PAXOS");
         assert_eq!(contract.symbol.as_str(), "BTC");
         assert_eq!(contract.currency.as_str(), "USD");
@@ -2082,7 +3045,7 @@ mod tests {
         // fallback), proving both venues are honored when explicitly set.
         let contract = Contract {
             symbol: Symbol::from("BTC"),
-            security_type: SecurityType::Crypto,
+            security_type: Some(SecurityType::Crypto),
             exchange: Exchange::from("PAXOS"),
             currency: Currency::from("USD"),
             local_symbol: "BTC.USD".to_string(),
@@ -2104,30 +3067,85 @@ mod tests {
             .contract(instrument_id, None)
             .unwrap();
 
-        assert_eq!(contract.security_type, SecurityType::ContinuousFuture);
+        assert_eq!(contract.security_type, Some(SecurityType::ContinuousFuture));
         assert_eq!(contract.exchange.as_str(), "CME");
         assert_eq!(contract.symbol.as_str(), "ES");
     }
 
     #[rstest]
-    #[case::listing("AAPL=STK.NASDAQ", "AAPL", "NASDAQ")]
-    #[case::smart("SPY=STK.SMART", "SPY", "")]
-    fn test_instrument_id_to_ib_contract_parses_raw_stock_symbol(
-        #[case] instrument_id: &str,
-        #[case] local_symbol: &str,
-        #[case] primary_exchange: &str,
-    ) {
-        let instrument_id = InstrumentId::from(instrument_id);
-
+    fn test_instrument_id_to_ib_contract_parses_raw_stock_symbol() {
         let contract = Symbology::new(SymbologyMethod::Simplified)
-            .contract(instrument_id, None)
+            .contract(InstrumentId::from("AAPL=STK.NASDAQ"), None)
             .unwrap();
 
-        assert_eq!(contract.security_type, SecurityType::Stock);
+        assert_eq!(contract.security_type, Some(SecurityType::Stock));
         assert_eq!(contract.exchange.as_str(), "SMART");
-        assert_eq!(contract.primary_exchange.as_str(), primary_exchange);
-        assert_eq!(contract.local_symbol, local_symbol);
+        assert_eq!(contract.primary_exchange.as_str(), "NASDAQ");
+        assert_eq!(contract.local_symbol.as_str(), "AAPL");
         assert!(contract.symbol.as_str().is_empty());
+    }
+
+    // SMART routes orders and names no market. Only canonical OCC aliases may name it.
+    #[rstest]
+    #[case::stock("AAPL.SMART")]
+    #[case::raw_stock("AAPL=STK.SMART")]
+    #[case::raw_option("AAPL  261218C00350000=OPT.SMART")]
+    #[case::index("^SPX.SMART")]
+    #[case::bond("IBCID598796519=BOND.SMART")]
+    fn test_id_on_smart_is_invalid(
+        #[case] instrument_id: InstrumentId,
+        #[values(SymbologyMethod::Simplified, SymbologyMethod::Raw)] method: SymbologyMethod,
+    ) {
+        let error = Symbology::new(method)
+            .contract(instrument_id, None)
+            .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Invalid instrument ID {instrument_id}: SMART is the Interactive Brokers order router, not a venue. \
+                 Use the market: the MIC of a stock's primary exchange, such as AAPL.XNAS, or its IB \
+                 code, such as AAPL.NASDAQ; OPRA for a US option, such as \
+                 AAPL  261218C00350000.OPRA; the listing exchange for other contracts. These route orders \
+                 by SMART where IB offers it. A venue of another exchange routes orders to that exchange, \
+                 and the `exchange` order parameter overrides routing per order"
+            )
+        );
+    }
+
+    // A stock routed by SMART takes its primary exchange as its venue, and one that names none
+    // gets no ID rather than one on SMART
+    #[rstest]
+    #[case::primary("NASDAQ", Some("AAPL.NASDAQ"))]
+    #[case::no_primary("", None)]
+    fn test_smart_stock_contract_takes_primary_exchange_venue(
+        #[case] primary_exchange: &str,
+        #[case] expected: Option<&str>,
+        #[values(SymbologyMethod::Simplified, SymbologyMethod::Raw)] method: SymbologyMethod,
+    ) {
+        let contract = Contract {
+            contract_id: 265_598,
+            symbol: Symbol::from("AAPL"),
+            security_type: Some(SecurityType::Stock),
+            exchange: Exchange::from("SMART"),
+            primary_exchange: Exchange::from(primary_exchange),
+            local_symbol: "AAPL".to_string(),
+            ..Default::default()
+        };
+
+        let symbology = Symbology::new(method);
+        let from_contract = symbology.instrument_id(&contract, None);
+        let with_venue = symbology.instrument_id(&contract, Some(Venue::from("SMART")));
+
+        let expected = expected.map(|id| match method {
+            SymbologyMethod::Simplified => InstrumentId::from(id),
+            SymbologyMethod::Raw => InstrumentId::from(id.replace('.', "=STK.").as_str()),
+        });
+        assert_eq!(from_contract.ok(), expected);
+        assert_eq!(
+            with_venue.unwrap_err().to_string(),
+            "IB STK contract 265598 (AAPL) names no listing exchange, and SMART is the order router, not a venue"
+        );
     }
 
     #[rstest]
@@ -2138,7 +3156,7 @@ mod tests {
             .contract(instrument_id, None)
             .unwrap();
 
-        assert_eq!(contract.security_type, SecurityType::ForexPair);
+        assert_eq!(contract.security_type, Some(SecurityType::ForexPair));
         assert_eq!(contract.exchange.as_str(), "IDEALPRO");
         assert_eq!(contract.local_symbol.as_str(), "EUR.USD");
         assert!(contract.symbol.as_str().is_empty());
@@ -2153,17 +3171,17 @@ mod tests {
             .contract(instrument_id, Some("CBOT"))
             .unwrap();
 
-        assert_eq!(contract.security_type, SecurityType::Future);
+        assert_eq!(contract.security_type, Some(SecurityType::Future));
         assert_eq!(contract.exchange.as_str(), "CBOT");
         assert_eq!(contract.local_symbol.as_str(), "YMM6");
         assert!(contract.symbol.as_str().is_empty());
-        assert!(contract.last_trade_date_or_contract_month.is_empty());
+        assert!(contract.last_trade_date_or_contract_month.is_none());
     }
 
     fn share_class_stock() -> Contract {
         Contract {
             symbol: Symbol::from("BRK B"),
-            security_type: SecurityType::Stock,
+            security_type: Some(SecurityType::Stock),
             exchange: Exchange::from("SMART"),
             primary_exchange: Exchange::from("NYSE"),
             currency: Currency::from("USD"),
@@ -2187,6 +3205,37 @@ mod tests {
         assert_eq!(instrument_id, InstrumentId::from(expected));
     }
 
+    // IB names KRX stocks by code with a KOSPI (.KS) or KOSDAQ (.KQ) suffix in the local symbol,
+    // and TSEJ stocks with a .T suffix, as paper TWS answered for 005930, 247540, and 7203 on
+    // 2026-11-25
+    #[rstest]
+    #[case::kospi("005930", "005930.KS", "KRX", "KRW", "005930.KRX")]
+    #[case::kosdaq("247540", "247540.KQ", "KRX", "KRW", "247540.KRX")]
+    #[case::tsej("7203", "7203.T", "TSEJ", "JPY", "7203.TSEJ")]
+    fn test_ib_contract_to_instrument_id_simplified_names_stock_by_code(
+        #[case] symbol: &str,
+        #[case] local_symbol: &str,
+        #[case] primary_exchange: &str,
+        #[case] currency: &str,
+        #[case] expected: &str,
+    ) {
+        let contract = Contract {
+            symbol: Symbol::from(symbol),
+            security_type: Some(SecurityType::Stock),
+            exchange: Exchange::from("SMART"),
+            primary_exchange: Exchange::from(primary_exchange),
+            currency: Currency::from(currency),
+            local_symbol: local_symbol.to_string(),
+            ..Default::default()
+        };
+
+        let instrument_id = Symbology::new(SymbologyMethod::Simplified)
+            .instrument_id(&contract, Some(Venue::from(primary_exchange)))
+            .unwrap();
+
+        assert_eq!(instrument_id, InstrumentId::from(expected));
+    }
+
     #[rstest]
     #[case("BRK B.NYSE")]
     #[case("BRK-B.NYSE")]
@@ -2197,7 +3246,7 @@ mod tests {
             .contract(InstrumentId::from(instrument_id), Some("NYSE"))
             .unwrap();
 
-        assert_eq!(contract.security_type, SecurityType::Stock);
+        assert_eq!(contract.security_type, Some(SecurityType::Stock));
         assert_eq!(contract.symbol.as_str(), "BRK B");
         assert_eq!(contract.primary_exchange.as_str(), "NYSE");
     }
@@ -2210,7 +3259,7 @@ mod tests {
             .contract(instrument_id, Some("IBIS"))
             .unwrap();
 
-        assert_eq!(contract.security_type, SecurityType::Stock);
+        assert_eq!(contract.security_type, Some(SecurityType::Stock));
         assert_eq!(contract.symbol.as_str(), "IUSA");
         assert_eq!(contract.exchange.as_str(), "SMART");
         assert_eq!(contract.primary_exchange.as_str(), "IBIS");
@@ -2234,9 +3283,9 @@ mod tests {
     ) {
         let contract = Contract {
             symbol: Symbol::from("ROOT"),
-            security_type: SecurityType::Future,
+            security_type: Some(SecurityType::Future),
             local_symbol: symbol.to_string(),
-            last_trade_date_or_contract_month: expiry.to_string(),
+            last_trade_date_or_contract_month: expiry.parse().ok(),
             ..Default::default()
         };
 
@@ -2262,19 +3311,22 @@ mod tests {
         );
         assert_eq!(contract.symbol.as_str(), "");
         assert_eq!(contract.trading_class, "CL");
-        assert_eq!(contract.security_type, SecurityType::Future);
+        assert_eq!(contract.security_type, Some(SecurityType::Future));
         assert_eq!(contract.exchange.as_str(), "NYMEX");
         assert_eq!(contract.currency.as_str(), "USD");
-        assert_eq!(contract.last_trade_date_or_contract_month, "203001");
+        assert_eq!(
+            expiry_text(&contract.last_trade_date_or_contract_month),
+            "203001"
+        );
         assert_eq!(contract.local_symbol, "CLF0");
         assert_eq!(contract.right, None);
-        assert_eq!(contract.strike, 0.0);
+        assert_eq!(contract.strike, None);
 
         let inbound = Symbology::new(method)
             .instrument_id(
                 &Contract {
                     local_symbol: "CLF0".to_string(),
-                    last_trade_date_or_contract_month: "20291219".to_string(),
+                    last_trade_date_or_contract_month: "20291219".parse().ok(),
                     ..contract
                 },
                 Some(Venue::from("XNYM")),
@@ -2285,7 +3337,7 @@ mod tests {
     }
 
     #[rstest]
-    #[case("6EH26.XCME", "6EH6", "6E", SecurityType::Future, "202603", None, 0.0)]
+    #[case("6EH26.XCME", "6EH6", "6E", SecurityType::Future, "202603", None, None)]
     #[case(
         "VXH26=FUT.CFE",
         "VXH6",
@@ -2293,7 +3345,7 @@ mod tests {
         SecurityType::Future,
         "202603",
         None,
-        0.0
+        None
     )]
     #[case(
         "EW1F26 P5000.XCME",
@@ -2302,7 +3354,7 @@ mod tests {
         SecurityType::FuturesOption,
         "",
         None,
-        0.0
+        None
     )]
     fn test_two_digit_lookup_preserves_native_symbols(
         #[case] id: InstrumentId,
@@ -2311,18 +3363,63 @@ mod tests {
         #[case] kind: SecurityType,
         #[case] month: &str,
         #[case] right: Option<OptionRight>,
-        #[case] strike: f64,
+        #[case] strike: Option<f64>,
     ) {
         let contract =
             instrument_id_to_contract(id, Some("CME"), FuturesYearDigits::Two, 2026, Some("USD"));
         assert_eq!(contract.symbol.as_str(), "");
         assert_eq!(contract.local_symbol, native);
         assert_eq!(contract.trading_class, trading_class);
-        assert_eq!(contract.security_type, kind);
+        assert_eq!(contract.security_type, Some(kind));
         assert_eq!(contract.exchange.as_str(), "CME");
         assert_eq!(contract.currency.as_str(), "USD");
-        assert_eq!(contract.last_trade_date_or_contract_month, month);
+        assert_eq!(
+            expiry_text(&contract.last_trade_date_or_contract_month),
+            month
+        );
         assert_eq!(contract.right, right);
         assert_eq!(contract.strike, strike);
+    }
+
+    #[rstest]
+    #[case::future("HSIZ26.HKFE", "HKFE", "HSIZ6")]
+    #[case::futures_option("ESZ26 P5000.XCME", "CME", "ESZ6 P5000")]
+    fn test_two_digit_futures_request_without_known_currency_leaves_it_unset(
+        #[case] id: InstrumentId,
+        #[case] exchange: &str,
+        #[case] native: &str,
+    ) {
+        let contract =
+            instrument_id_to_contract(id, Some(exchange), FuturesYearDigits::Two, 2026, None);
+
+        assert_eq!(contract.local_symbol, native);
+        assert_eq!(contract.exchange.as_str(), exchange);
+        assert_eq!(contract.currency.as_str(), "");
+    }
+
+    #[rstest]
+    #[case::continuous_future("HSI.HKFE", "HKFE", None, SecurityType::ContinuousFuture, "")]
+    #[case::continuous_future_known(
+        "HSI.HKFE",
+        "HKFE",
+        Some("HKD"),
+        SecurityType::ContinuousFuture,
+        "HKD"
+    )]
+    #[case::index("^DAX.EUREX", "EUREX", None, SecurityType::Index, "")]
+    #[case::futures_local_symbol("ESZ6.XCME", "CME", None, SecurityType::Future, "")]
+    fn test_request_without_known_currency_leaves_it_to_ib(
+        #[case] id: InstrumentId,
+        #[case] exchange: &str,
+        #[case] currency: Option<&str>,
+        #[case] security_type: SecurityType,
+        #[case] expected: &str,
+    ) {
+        let contract =
+            instrument_id_to_contract(id, Some(exchange), FuturesYearDigits::One, 2026, currency);
+
+        assert_eq!(contract.security_type, Some(security_type));
+        assert_eq!(contract.exchange.as_str(), exchange);
+        assert_eq!(contract.currency.as_str(), expected);
     }
 }

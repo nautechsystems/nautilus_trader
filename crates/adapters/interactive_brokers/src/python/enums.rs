@@ -12,14 +12,11 @@
 use pyo3::prelude::*;
 
 use crate::common::enums::{
-    IbAction, IbArticleType, IbAuctionStrategy, IbAuctionType, IbBondIdentifierKind,
-    IbBuilderTimeInForce, IbComboLegOpenClose, IbConditionConjunction, IbConditionKind,
-    IbExerciseAction, IbFundAssetType, IbFundDistributionPolicyIndicator, IbHistoricalBarSize,
-    IbHistoricalTickType, IbHistoricalWhatToShow, IbLegAction, IbLiquidity, IbOcaType,
-    IbOptionRight, IbOrderOpenClose, IbOrderOrigin, IbOrderStatus, IbOrderType, IbRealtimeBarSize,
-    IbRealtimeWhatToShow, IbReferencePriceType, IbRiskAversion, IbRule80A, IbSecurityType,
-    IbShortSaleSlot, IbTickType, IbTimeInForce, IbTradingHours, IbTriggerMethod,
-    IbTwapStrategyType, IbVolatilityType,
+    IbAction, IbBuilderTimeInForce, IbComboLegOpenClose, IbConditionConjunction, IbConditionKind,
+    IbHistoricalTickType, IbHistoricalWhatToShow, IbOcaType, IbOptionRight, IbOrderOpenClose,
+    IbOrderOrigin, IbOrderStatus, IbOrderType, IbRealtimeWhatToShow, IbReferencePriceType,
+    IbRiskAversion, IbRule80A, IbSecurityType, IbShortSaleSlot, IbTimeInForce, IbTradingHours,
+    IbTriggerMethod, IbTwapStrategyType, IbVolatilityType,
 };
 
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
@@ -105,28 +102,10 @@ impl IbTradingHours {
 
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pymethods]
-impl IbHistoricalBarSize {
-    #[pyo3(name = "as_str")]
-    fn py_as_str(&self) -> String {
-        self.to_string()
-    }
-}
-
-#[pyo3_stub_gen::derive::gen_stub_pymethods]
-#[pymethods]
 impl IbHistoricalWhatToShow {
     #[pyo3(name = "as_str")]
     fn py_as_str(&self) -> &'static str {
         self.as_str()
-    }
-}
-
-#[pyo3_stub_gen::derive::gen_stub_pymethods]
-#[pymethods]
-impl IbRealtimeBarSize {
-    #[pyo3(name = "as_str")]
-    fn py_as_str(&self) -> String {
-        self.to_string()
     }
 }
 
@@ -189,15 +168,6 @@ impl IbOcaType {
     }
 }
 
-#[pyo3_stub_gen::derive::gen_stub_pymethods]
-#[pymethods]
-impl IbLiquidity {
-    #[pyo3(name = "as_i32")]
-    fn py_as_i32(&self) -> i32 {
-        self.as_i32()
-    }
-}
-
 macro_rules! py_i32_enum {
     ($ty:ty) => {
         #[pyo3_stub_gen::derive::gen_stub_pymethods]
@@ -224,22 +194,12 @@ macro_rules! py_str_enum {
     };
 }
 
-py_i32_enum!(IbTickType);
-
 py_i32_enum!(IbOrderOrigin);
 py_i32_enum!(IbShortSaleSlot);
 py_i32_enum!(IbVolatilityType);
 py_i32_enum!(IbReferencePriceType);
-py_i32_enum!(IbAuctionStrategy);
-py_i32_enum!(IbExerciseAction);
-py_i32_enum!(IbArticleType);
-py_i32_enum!(IbAuctionType);
 
 py_str_enum!(IbRule80A);
 py_str_enum!(IbOrderOpenClose);
 py_str_enum!(IbTwapStrategyType);
 py_str_enum!(IbRiskAversion);
-py_str_enum!(IbLegAction);
-py_str_enum!(IbFundDistributionPolicyIndicator);
-py_str_enum!(IbFundAssetType);
-py_str_enum!(IbBondIdentifierKind);

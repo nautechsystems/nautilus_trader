@@ -22,6 +22,7 @@ use std::{
 
 use nautilus_common::config::{ConfigResult, check_unique_values};
 use nautilus_core::string::secret::SecretString;
+use nautilus_live::book::DEFAULT_BOOK_SNAPSHOT_TIMEOUT_SECS;
 use nautilus_model::{
     identifiers::{InstrumentId, futures::FuturesYearDigits},
     types::Currency,
@@ -113,15 +114,20 @@ pub struct InteractiveBrokersDataClientConfig {
     /// Connection timeout in seconds.
     #[builder(default = 300)]
     pub connection_timeout: u64,
-    /// Request timeout in seconds. Applied to IB API requests (open orders, executions, positions,
-    /// account summary, order update stream, next order id). See execution/core.rs and
-    /// execution/account.rs for call sites.
-    #[builder(default = 60)]
+    /// Request timeout in seconds. Bounds each IB request answered with one reply, such as a
+    /// historical bars request; a bars range IB serves in several requests bounds each of them.
+    /// A request IB has not answered in time fails. A bars subscription IB has sent no bars for
+    /// within this time logs a warning. When data and exec share a connection, the first
+    /// creator's value wins for requests.
+    ///
+    /// IB answers a long bars request in one reply only after it has built every bar, which took
+    /// over 160 seconds for 5 years of hourly bars, so the default is 300 seconds.
+    #[builder(default = 300)]
     pub request_timeout: u64,
     /// Whether to publish every revision of an open bar.
     ///
     /// When `false`, a bar that IB keeps up to date is published once it completes: on IB's
-    /// update after the bar closes, 2 seconds after the close, or on the next bar's first update,
+    /// update after the bar closes, 10 seconds after the close, or on the next bar's first update,
     /// whichever comes first.
     #[builder(default)]
     pub handle_revised_bars: bool,
@@ -133,6 +139,10 @@ pub struct InteractiveBrokersDataClientConfig {
     pub all_last_trades: bool,
     /// Optional interval without incoming market data before emitting a subscription idle event.
     pub subscription_idle_timeout_secs: Option<u64>,
+    /// Seconds to wait for the first row of a market depth request before requesting the depth
+    /// again. Zero disables the retry.
+    #[builder(default = DEFAULT_BOOK_SNAPSHOT_TIMEOUT_SECS)]
+    pub book_snapshot_timeout_secs: u64,
     /// Bound on ibapi's automatic reconnect attempts for the shared client connection
     /// (`ClientBuilder::max_reconnect_attempts`). `None` keeps ibapi's default. `Some(0)`
     /// disables reconnection; `Some(u32::MAX)` retries for practical purposes forever.
@@ -209,12 +219,14 @@ pub struct InteractiveBrokersExecutionClientConfig {
     /// Request timeout in seconds for IB API requests (open orders, executions, positions, etc.).
     #[builder(default = 60)]
     pub request_timeout: u64,
-    /// Whether to fetch all open orders (reqAllOpenOrders vs reqOpenOrders).
+    /// Whether to read every client's open orders (`reqAllOpenOrders`) rather than this client's
+    /// (`reqOpenOrders`).
+    ///
+    /// Reading every client's open orders raises this client's next valid order ID above the
+    /// highest listed, and IB keeps the raise. The execution client then numbers its orders
+    /// from the raised ID, also when that lies above its partition.
     #[builder(default)]
     pub fetch_all_open_orders: bool,
-    /// Whether to track option exercise from position updates.
-    #[builder(default)]
-    pub track_option_exercise_from_position_update: bool,
     /// Bound on ibapi's automatic reconnect attempts, see the field of the same name on
     /// [`InteractiveBrokersDataClientConfig`]. The shared-client registry connects once
     /// per `(host, port, client_id)`, so when data and exec share a connection the first
@@ -299,8 +311,9 @@ pub struct InteractiveBrokersInstrumentProviderConfig {
     pub build_futures_chain: Option<bool>,
     /// Cache validity in days (None means no caching).
     pub cache_validity_days: Option<u32>,
-    /// Whether to convert IB exchanges to MIC venues.
-    #[builder(default)]
+    /// Whether IDs take the MIC of a known IB exchange as their venue, such as `AAPL.XNAS`,
+    /// true by default, or keep IB's exchange code, such as `AAPL.NASDAQ`.
+    #[builder(default = true)]
     pub convert_exchange_to_mic_venue: bool,
     /// Symbol to MIC venue mapping override.
     #[builder(default)]
@@ -312,7 +325,7 @@ pub struct InteractiveBrokersInstrumentProviderConfig {
     ///
     /// Configuring this without the Python feature enabled is an error.
     pub filter_callable: Option<String>,
-    /// Path to cache file for persistent instrument caching (equivalent to `pickle_path` in Python).
+    /// Path to cache file for persistent instrument caching.
     /// If provided, instruments will be cached to disk and loaded from cache if still valid.
     pub cache_path: Option<String>,
     /// Year digits in futures IDs: 2 by default, or 1 for existing catalogs and caches.
@@ -506,7 +519,7 @@ mod tests {
         DockerizedIBGatewayConfig, InteractiveBrokersExecutionClientConfig,
         InteractiveBrokersInstrumentProviderConfig,
     };
-    use crate::common::enums::IbSecurityType;
+    use crate::{common::enums::IbSecurityType, stubs::default_provider};
 
     #[rstest]
     fn test_gateway_password_is_redacted_from_debug_and_serialization() {
@@ -554,7 +567,7 @@ mod tests {
         assert_eq!(config.load_contracts[0].contract.contract_id, 265_598);
         assert_eq!(
             config.load_contracts[0].contract.security_type,
-            ibapi::contracts::SecurityType::Stock
+            Some(ibapi::contracts::SecurityType::Stock)
         );
         assert!(config.filter_sec_types.contains(&IbSecurityType::Option));
     }
@@ -626,10 +639,10 @@ mod tests {
             .unwrap();
 
         assert_eq!(config.load_contracts[0].contract.contract_id, 265_598);
-        assert_eq!(
-            config.load_contracts[0].contract.security_type,
-            ibapi::contracts::SecurityType::Stock
-        );
+        assert_eq!(config.load_contracts[0].contract.security_type, None);
+        let round_trip: InteractiveBrokersInstrumentProviderConfig =
+            serde_json::from_value(serde_json::to_value(&config).unwrap()).unwrap();
+        assert_eq!(round_trip.load_contracts, config.load_contracts);
     }
 
     #[rstest]
@@ -644,6 +657,10 @@ mod tests {
     #[case(
         serde_json::json!({"load_contracts": [{"symbol": "SPY"}]}),
         "Configured contract requires 'secType' as a known IB security type string, or a positive 'conId'"
+    )]
+    #[case(
+        serde_json::json!({"load_contracts": [{"conId": 265_598, "secType": 1}]}),
+        "Configured contract field 'secType' must be a string"
     )]
     #[case(
         serde_json::json!({"load_contracts": [{"secType": "STK", "build_options_chain": "yes"}]}),
@@ -739,7 +756,6 @@ mod tests {
 
         use crate::{
             data::InteractiveBrokersDataClient, execution::InteractiveBrokersExecutionClient,
-            providers::instruments::InteractiveBrokersInstrumentProvider,
         };
 
         let duplicate_config: InteractiveBrokersInstrumentProviderConfig =
@@ -748,12 +764,7 @@ mod tests {
             }))
             .unwrap();
 
-        let provider = Arc::new(
-            InteractiveBrokersInstrumentProvider::new(
-                InteractiveBrokersInstrumentProviderConfig::default(),
-            )
-            .unwrap(),
-        );
+        let provider = Arc::new(default_provider());
 
         let error = if execution {
             let core = ExecutionClientCore::new(
@@ -845,6 +856,24 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "`futures_year_digits` must be either 1 or 2"
+        );
+    }
+
+    #[rstest]
+    fn test_provider_mic_venues_default_on_and_round_trip() {
+        let default = InteractiveBrokersInstrumentProviderConfig::default();
+        let decoded: InteractiveBrokersInstrumentProviderConfig =
+            serde_json::from_value(serde_json::json!({"convert_exchange_to_mic_venue": false}))
+                .unwrap();
+        let empty: InteractiveBrokersInstrumentProviderConfig =
+            serde_json::from_value(serde_json::json!({})).unwrap();
+
+        assert!(default.convert_exchange_to_mic_venue);
+        assert!(empty.convert_exchange_to_mic_venue);
+        assert!(!decoded.convert_exchange_to_mic_venue);
+        assert_eq!(
+            serde_json::to_value(&decoded).unwrap()["convert_exchange_to_mic_venue"],
+            serde_json::json!(false)
         );
     }
 

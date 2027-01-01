@@ -37,7 +37,7 @@ pub(super) async fn start<C>(container: &C, wait_time: u64) -> anyhow::Result<()
 where
     C: GatewayContainer + Sync,
 {
-    tracing::debug!("Ensuring gateway is running");
+    log::debug!("Ensuring gateway is running");
 
     let status = container.status().await?;
 
@@ -50,20 +50,20 @@ where
 
     match status {
         ContainerStatus::NoContainer => {
-            tracing::debug!("No container, starting");
+            log::debug!("No container, starting");
         }
         status if broken_statuses.contains(&status) => {
-            tracing::debug!("Status {:?}, removing existing container", status);
+            log::debug!("Status {status:?}, removing existing container");
             container.remove().await?;
         }
         ContainerStatus::Ready | ContainerStatus::ContainerStarting => {
-            tracing::debug!("Status {:?}, using existing container", status);
+            log::debug!("Status {status:?}, using existing container");
             return wait_until_ready(container, wait_time).await;
         }
         _ => {}
     }
 
-    tracing::debug!("Starting new container");
+    log::debug!("Starting new container");
 
     container.create().await?;
 
@@ -77,7 +77,7 @@ where
     match start(container, wait_time).await {
         Ok(()) => Ok(()),
         Err(e) if C::is_conflict(&e) => {
-            tracing::warn!("Container already exists, continuing");
+            log::warn!("Container already exists, continuing");
             wait_until_ready(container, wait_time).await
         }
         Err(e) => Err(e),
@@ -90,7 +90,7 @@ where
 {
     tokio::time::timeout(Duration::from_secs(wait_time), async {
         while !matches!(container.status().await, Ok(ContainerStatus::Ready)) {
-            tracing::debug!("Waiting for IB Gateway to start");
+            log::debug!("Waiting for IB Gateway to start");
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
     })
@@ -102,7 +102,7 @@ where
         )
     })?;
 
-    tracing::debug!("Gateway `{}` ready", container.name());
+    log::debug!("Gateway `{}` ready", container.name());
     Ok(())
 }
 

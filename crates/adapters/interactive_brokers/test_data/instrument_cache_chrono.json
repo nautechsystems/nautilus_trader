@@ -1,4 +1,5 @@
 {
+  "version": 6,
   "cache_timestamp": "2099-01-02T03:04:05.123456789Z",
   "contract_id_to_instrument_id": [],
   "price_magnifiers": [],

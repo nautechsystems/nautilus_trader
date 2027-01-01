@@ -15,7 +15,10 @@
 
 //! Python conversion utilities for Interactive Brokers types.
 
-use ibapi::contracts::{Contract, ContractDetails, SecurityType};
+use ibapi::{
+    contracts::{Contract, ContractDetails},
+    orders::ShortSaleSlot,
+};
 use nautilus_core::python::{to_pytype_err, to_pyvalue_err};
 use pyo3::{
     prelude::*,
@@ -23,8 +26,9 @@ use pyo3::{
 };
 
 use crate::common::{
-    contracts::parse_contract_from_json,
-    enums::{IbComboLegOpenClose, IbSecurityType},
+    contracts::{parse_contract_with_legs, security_type_to_code},
+    enums::IbComboLegOpenClose,
+    symbology::expiry_text,
 };
 
 /// Convert a Python object to a JSON value.
@@ -65,7 +69,7 @@ pub fn py_to_json_value(obj: &Bound<'_, PyAny>) -> PyResult<serde_json::Value> {
 /// Returns an error if conversion fails.
 pub fn py_to_contract(obj: &Bound<'_, PyAny>) -> PyResult<Contract> {
     let value = py_to_json_value(obj)?;
-    parse_contract_from_json(&value)
+    parse_contract_with_legs(&value)
         .map_err(|e| to_pyvalue_err(format!("Failed to parse contract: {e}")))
 }
 
@@ -91,13 +95,6 @@ pub fn py_list_to_json_values(obj: &Bound<'_, PyAny>) -> PyResult<Vec<serde_json
     Ok(values)
 }
 
-fn security_type_to_ib_str(security_type: &SecurityType) -> String {
-    IbSecurityType::try_from(security_type).map_or_else(
-        |_| security_type.to_string(),
-        |security_type| security_type.to_string(),
-    )
-}
-
 fn combo_leg_open_close_to_i32(open_close: ibapi::contracts::ComboLegOpenClose) -> i32 {
     IbComboLegOpenClose::from(open_close).as_i32()
 }
@@ -107,7 +104,10 @@ pub fn contract_to_pydict<'py>(
     contract: &Contract,
 ) -> PyResult<Bound<'py, PyDict>> {
     let dict = PyDict::new(py);
-    dict.set_item("secType", security_type_to_ib_str(&contract.security_type))?;
+    dict.set_item(
+        "secType",
+        contract.security_type.as_ref().map(security_type_to_code),
+    )?;
     dict.set_item("conId", contract.contract_id)?;
     dict.set_item("exchange", contract.exchange.as_str())?;
     dict.set_item("primaryExchange", contract.primary_exchange.as_str())?;
@@ -117,7 +117,7 @@ pub fn contract_to_pydict<'py>(
     dict.set_item("tradingClass", &contract.trading_class)?;
     dict.set_item(
         "lastTradeDateOrContractMonth",
-        &contract.last_trade_date_or_contract_month,
+        expiry_text(&contract.last_trade_date_or_contract_month),
     )?;
     dict.set_item(
         "lastTradeDate",
@@ -126,8 +126,13 @@ pub fn contract_to_pydict<'py>(
             .as_ref()
             .map_or_default(ToString::to_string),
     )?;
-    dict.set_item("multiplier", &contract.multiplier)?;
-    dict.set_item("strike", contract.strike)?;
+    dict.set_item(
+        "multiplier",
+        contract
+            .multiplier
+            .map_or_else(String::new, |multiplier| multiplier.to_string()),
+    )?;
+    dict.set_item("strike", contract.strike.unwrap_or_default())?;
     dict.set_item(
         "right",
         contract.right.as_ref().map_or("", |right| right.as_str()),
@@ -154,8 +159,19 @@ pub fn contract_to_pydict<'py>(
             leg_dict.set_item("action", leg.action.as_str())?;
             leg_dict.set_item("exchange", &leg.exchange)?;
             leg_dict.set_item("openClose", combo_leg_open_close_to_i32(leg.open_close))?;
-            leg_dict.set_item("shortSaleSlot", leg.short_sale_slot)?;
-            leg_dict.set_item("designatedLocation", &leg.designated_location)?;
+            let (short_sale_slot, designated_location) = match &leg.short_sale_slot {
+                ShortSaleSlot::None => (0, ""),
+                ShortSaleSlot::Broker => (1, ""),
+                ShortSaleSlot::ThirdParty {
+                    designated_location,
+                } => (2, designated_location.as_str()),
+                ShortSaleSlot::Unknown {
+                    slot,
+                    designated_location,
+                } => (*slot, designated_location.as_str()),
+            };
+            leg_dict.set_item("shortSaleSlot", short_sale_slot)?;
+            leg_dict.set_item("designatedLocation", designated_location)?;
             leg_dict.set_item("exemptCode", leg.exempt_code)?;
             combo_legs.append(leg_dict)?;
         }
@@ -186,9 +202,9 @@ pub fn contract_details_to_pyobject(
     details_dict.set_item("orderTypes", details.order_types.join(","))?;
     details_dict.set_item("validExchanges", details.valid_exchanges.join(","))?;
     details_dict.set_item("priceMagnifier", details.price_magnifier)?;
-    details_dict.set_item("underConId", details.under_contract_id)?;
+    details_dict.set_item("underConId", details.underlying_contract_id)?;
     details_dict.set_item("longName", &details.long_name)?;
-    details_dict.set_item("contractMonth", &details.contract_month)?;
+    details_dict.set_item("contractMonth", expiry_text(&details.contract_month))?;
     details_dict.set_item("industry", &details.industry)?;
     details_dict.set_item("category", &details.category)?;
     details_dict.set_item("subcategory", &details.subcategory)?;
@@ -198,10 +214,27 @@ pub fn contract_details_to_pyobject(
     details_dict.set_item("evRule", &details.ev_rule)?;
     details_dict.set_item("evMultiplier", details.ev_multiplier)?;
     details_dict.set_item("aggGroup", details.agg_group)?;
-    details_dict.set_item("underSymbol", &details.under_symbol)?;
-    details_dict.set_item("underSecType", &details.under_security_type)?;
-    details_dict.set_item("marketRuleIds", details.market_rule_ids.join(","))?;
-    details_dict.set_item("realExpirationDate", &details.real_expiration_date)?;
+    details_dict.set_item("underSymbol", &details.underlying_symbol)?;
+    details_dict.set_item(
+        "underSecType",
+        details
+            .underlying_security_type
+            .as_ref()
+            .map_or_else(String::new, security_type_to_code),
+    )?;
+    details_dict.set_item(
+        "marketRuleIds",
+        details
+            .market_rule_ids
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(","),
+    )?;
+    details_dict.set_item(
+        "realExpirationDate",
+        expiry_text(&details.real_expiration_date),
+    )?;
     details_dict.set_item("lastTradeTime", &details.last_trade_time)?;
     details_dict.set_item("stockType", &details.stock_type)?;
     details_dict.set_item("cusip", &details.cusip)?;
@@ -210,7 +243,7 @@ pub fn contract_details_to_pyobject(
     details_dict.set_item("bondType", &details.bond_type)?;
     details_dict.set_item("couponType", &details.coupon_type)?;
     details_dict.set_item("callable", details.callable)?;
-    details_dict.set_item("putable", details.putable)?;
+    details_dict.set_item("putable", details.puttable)?;
     details_dict.set_item("coupon", details.coupon)?;
     details_dict.set_item("convertible", details.convertible)?;
     details_dict.set_item("maturity", &details.maturity)?;

@@ -41,11 +41,30 @@ pub const DEFAULT_TWS_PORT: u16 = 7497;
 /// Default client ID.
 pub const DEFAULT_CLIENT_ID: i32 = 1;
 
+pub(crate) const HISTORICAL_TICK_DEFAULT_LIMIT: usize = 10_000;
+
+/// The most ticks IB is asked for in one historical tick page.
+pub(crate) const HISTORICAL_TICK_PAGE_SIZE: usize = 1_000;
+
 /// Seconds the execution client waits before re-binding `order_update_stream` after
 /// the stream ended or yielded a terminal error (in ibapi a decode error ends the
-/// subscription), or reopening the account summary.
+/// subscription).
 pub const ORDER_UPDATE_REBIND_DELAY_SECS: u64 = 2;
 
 /// Seconds the execution client waits before retrying a failed `order_update_stream`
-/// bind or account summary reopen.
+/// bind.
 pub const ORDER_UPDATE_BIND_RETRY_DELAY_SECS: u64 = 5;
+
+/// TWS notice code for its link to IB lost.
+pub const CONNECTIVITY_LOST_CODE: i32 = 1100;
+
+/// TWS notice code for its link to IB restored with market and account data lost: TWS has
+/// dropped those requests, and they must be sent again.
+pub const CONNECTIVITY_RESTORED_DATA_LOST_CODE: i32 = 1101;
+
+/// TWS notice code for its link to IB restored with market and account data kept.
+pub const CONNECTIVITY_RESTORED_DATA_KEPT_CODE: i32 = 1102;
+
+/// TWS notice code for a paper account whose disclaimer dialog waits for acceptance in TWS:
+/// TWS sends it, then resets the connection, on every connect until a person accepts the dialog.
+pub const PAPER_DISCLAIMER_CODE: i32 = 10141;

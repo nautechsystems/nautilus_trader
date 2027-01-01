@@ -59,11 +59,6 @@ This crate defaults to `4002`, which matches paper-trading IB Gateway and the
 default Dockerized IB Gateway paper setup. If you are connecting to TWS or to a
 live Gateway session, set the port explicitly in your config.
 
-### Market data timestamps
-
-Configure TWS or IB Gateway to return market data timestamps in UTC before connecting
-NautilusTrader. The adapter does not convert these timestamps automatically at runtime.
-
 ## Feature flags
 
 Feature flags control code inclusion for Rust builds and Python bindings:

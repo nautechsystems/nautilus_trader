@@ -31,11 +31,13 @@ from nautilus_trader.adapters.interactive_brokers import InteractiveBrokersExecu
 from nautilus_trader.adapters.interactive_brokers import InteractiveBrokersInstrumentProvider
 from nautilus_trader.adapters.interactive_brokers import InteractiveBrokersInstrumentProviderConfig
 from nautilus_trader.adapters.interactive_brokers import InteractiveBrokersSubscriptionIdle
+from nautilus_trader.adapters.interactive_brokers import InteractiveBrokersVolatilityBar
 from nautilus_trader.adapters.interactive_brokers import MarketDataType
 from nautilus_trader.adapters.interactive_brokers import SymbologyMethod
 from nautilus_trader.common import Environment
 from nautilus_trader.live import LiveNode
 from nautilus_trader.live import LiveRiskEngineConfig
+from nautilus_trader.model import BarType
 from nautilus_trader.model import ClientId
 from nautilus_trader.model import CustomData
 from nautilus_trader.model import DataType
@@ -389,5 +391,41 @@ def test_subscription_idle_custom_data_preserves_fields(last_received: int | Non
     assert payload.subscription == "trades"
     assert payload.idle_timeout_secs == 17
     assert payload.last_data_received_ns == last_received
+    assert payload.ts_event == 456
+    assert payload.ts_init == 789
+
+
+def test_volatility_bar_custom_data_preserves_fields() -> None:
+    """
+    Test volatility bar custom data, as a data request names it, preserves fields.
+    """
+    bar_type = BarType.from_str("AAPL.XNAS-1-DAY-LAST-EXTERNAL")
+
+    data_type = DataType(
+        "InteractiveBrokersVolatilityBar",
+        metadata={"bar_type": str(bar_type), "what_to_show": "HISTORICAL_VOLATILITY"},
+    )
+
+    bar = InteractiveBrokersVolatilityBar(
+        bar_type,
+        "HISTORICAL_VOLATILITY",
+        0.21,
+        0.24,
+        0.19,
+        0.22,
+        456,
+        789,
+    )
+
+    custom = CustomData(data_type, bar)
+    payload = custom.data
+    assert custom.data_type == data_type
+    assert isinstance(payload, InteractiveBrokersVolatilityBar)
+    assert payload.bar_type == bar_type
+    assert payload.what_to_show == "HISTORICAL_VOLATILITY"
+    assert payload.open == 0.21
+    assert payload.high == 0.24
+    assert payload.low == 0.19
+    assert payload.close == 0.22
     assert payload.ts_event == 456
     assert payload.ts_init == 789

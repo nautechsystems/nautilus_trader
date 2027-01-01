@@ -5498,6 +5498,12 @@ criteria = "safe-to-deploy"
 version = "5.0.0"
 notes = "Recorded at the PR author's direction, who states they vetted this release."
 
+[[audits.ibapi]]
+who = "Faysal Aberkane <faysal.aberkane@gmail.com>"
+criteria = "safe-to-deploy"
+version = "6.3.0"
+notes = "Recorded at the PR author's direction, who states they vetted this release."
+
 [[audits.icu_collections]]
 who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-deploy"

@@ -11,11 +11,74 @@
 
 use nautilus_common::live::sender::EventSender;
 
-use super::{core::*, incarnations::duplicate_client_order_id};
+use super::{
+    core::*,
+    incarnations::duplicate_client_order_id,
+    order_meaning::is_working,
+    unconfirmed_orders::{OrderFacts, Report, TrackerEvent as UnconfirmedTrackerEvent},
+};
 use crate::{
     common::spreads::{is_spread_instrument_id, parse_spread_instrument_id_to_legs},
-    providers::instruments::HELD_LEG_DETAILS_TIMEOUT,
+    providers::instruments::contract_id_identifies,
 };
+
+/// The reason of the `OrderCancelRejected` that answers a cancel TWS did not confirm.
+pub(super) const UNCONFIRMED_CANCEL_REASON: &str = "TWS has not confirmed the cancel and can still send the order; the adapter cancels it when TWS works it";
+
+/// Whether the cached history of an open order never accepted shows a cancel that TWS has not
+/// confirmed: one still pending, or one rejected for that reason.
+pub(super) fn shows_unconfirmed_cancel(order: &OrderAny) -> bool {
+    !order.is_closed()
+        && order.ts_accepted().is_none()
+        && order.filled_qty().is_zero()
+        && (order.status() == OrderStatus::PendingCancel
+            || order.events().iter().any(|event| {
+                matches!(
+                    event,
+                    OrderEventAny::CancelRejected(rejected)
+                        if rejected.reason.as_str() == UNCONFIRMED_CANCEL_REASON
+                )
+            }))
+}
+
+/// A cancel a restart forgot, on its way to TWS. Unless [`Self::sent`] is called, dropping it marks
+/// the cancel unsent, so a send that fails or is aborted leaves it to the next working row. TWS may
+/// then receive it twice.
+pub(super) struct CancelWhenWorked {
+    orders: OrderTracker,
+    client_order_id: ClientOrderId,
+    sent: bool,
+}
+
+impl CancelWhenWorked {
+    pub(super) fn new(orders: OrderTracker, client_order_id: ClientOrderId) -> Self {
+        Self {
+            orders,
+            client_order_id,
+            sent: false,
+        }
+    }
+
+    pub(super) fn sent(mut self) {
+        self.sent = true;
+    }
+}
+
+impl Drop for CancelWhenWorked {
+    fn drop(&mut self) {
+        if self.sent {
+            return;
+        }
+
+        match self.orders.lock() {
+            Ok(mut state) => state.restore_cancel_when_worked(self.client_order_id),
+            Err(e) => log::error!(
+                "Cannot keep the cancel of order {}: {e}",
+                self.client_order_id
+            ),
+        }
+    }
+}
 
 impl TrackedOrder {
     pub(super) fn new(
@@ -33,26 +96,454 @@ impl TrackedOrder {
             instrument_id,
             order_side,
             order_type,
-            accepted: false,
+            acknowledged: false,
+            acceptance_sent: false,
             avg_px: None,
             pending_cancel: false,
             pending_cancel_command_id: None,
             pending_cancel_ambiguous: false,
+            pending_cleanup_cancel: false,
             pending_modify: None,
+            cancels_sent: 0,
+            modifies_sent: 0,
+            api_pending_seen: false,
+            cancel_unconfirmed: false,
+            unconfirmed_cancel_rejected: false,
             perm_id: 0,
             spread_fill_ids: ahash::AHashSet::new(),
-            spread_fills_held: HeldSpreadFills::default(),
             last_update: None,
+            inactive_since: None,
+            last_status: None,
+            pending: Some(OrderRequest::Place),
+            modify_echoed_at: None,
+            modify_echoed_command_id: None,
+            presence_check_at: None,
+            status_check_failed: false,
+            deferred_open_order: None,
+            fill_seen: false,
+            filled: Decimal::ZERO,
+            filled_trade_ids: ahash::AHashSet::new(),
+            live_fills: Vec::new(),
+            terminal_pending: None,
+        }
+    }
+
+    /// Tracking for an order the cache holds and IB accepted, under `perm_id`, with the fills
+    /// the cache booked.
+    pub(super) fn recovered(order: &OrderAny, perm_id: i64) -> Self {
+        Self {
+            acknowledged: true,
+            acceptance_sent: order.ts_accepted().is_some(),
+            perm_id,
+            last_update: Some((order.quantity(), order.price(), order.trigger_price())),
+            pending: None,
+            filled: order.filled_qty().as_decimal(),
+            filled_trade_ids: order.trade_ids().into_iter().copied().collect(),
+            ..Self::new(
+                order.client_order_id(),
+                order.trader_id(),
+                order.strategy_id(),
+                order.instrument_id(),
+                order.order_side(),
+                order.order_type(),
+            )
+        }
+    }
+
+    /// Whether the order, tracked under IB order ID `id`, shares any of the identities given: the
+    /// IB order ID, the client order ID, or a positive permanent ID.
+    pub(super) fn shares_identity(
+        &self,
+        id: i32,
+        order_id: Option<i32>,
+        client_order_id: Option<ClientOrderId>,
+        perm_id: i64,
+    ) -> bool {
+        order_id == Some(id)
+            || client_order_id == Some(self.client_order_id)
+            || (perm_id > 0 && self.perm_id == perm_id)
+    }
+
+    /// Whether the client order ID is the order's `PERM-` venue order ID, which an external order
+    /// takes when its order reference identifies no order. IB keeps sending the reference.
+    pub(super) fn named_by_venue_order_id(&self) -> bool {
+        self.perm_id > 0
+            && self.client_order_id.as_str() == ib_venue_order_id(0, self.perm_id).as_str()
+    }
+
+    /// Whether the order is the one a report with these identities names: it shares one of them,
+    /// and neither the IB order ID nor the permanent ID, where both sides know it, differs.
+    pub(super) fn named_by(
+        &self,
+        id: i32,
+        order_id: Option<i32>,
+        client_order_id: Option<ClientOrderId>,
+        perm_id: i64,
+    ) -> bool {
+        self.shares_identity(id, order_id, client_order_id, perm_id)
+            && order_id.is_none_or(|order_id| order_id == id)
+            && (perm_id <= 0 || self.perm_id == 0 || self.perm_id == perm_id)
+    }
+
+    /// Whether IB's last status held the order Inactive for a short-sale locate, which leaves it
+    /// working at IB. A list row carries no such reason, so only a status shows it.
+    pub(super) fn locate_held(&self) -> bool {
+        self.last_status.as_ref().is_some_and(|status| {
+            status.status == OrderStatusKind::Inactive && status.why_held == "locate"
+        })
+    }
+
+    /// Whether TWS has shown the order working, which it never does for one it holds
+    /// untransmitted.
+    pub(super) fn transmitted(&self) -> bool {
+        self.acknowledged
+            || !self.filled.is_zero()
+            || self.locate_held()
+            || is_working(self.last_status.as_ref().map(|status| &status.status))
+    }
+
+    /// Whether TWS holds the order with its cancel unconfirmed, so no absence shows it ended.
+    pub(super) fn keeps_unconfirmed_cancel(&self) -> bool {
+        self.cancel_unconfirmed && self.api_pending_seen && self.perm_id == 0
+    }
+
+    /// The request open for the order at `now`, as `order_meaning` reads it. A modify stays open
+    /// for [`MODIFY_REFUSAL_WAIT`] after its echo. A strategy cancel or a cleanup cancel the
+    /// order's flags record is open too when the slot holds no modify or cancel and no status has
+    /// come, as a status ends the cancel's request while its flag waits for the confirmation.
+    pub(super) fn open_request_at(&self, now: tokio::time::Instant) -> Option<OrderRequest> {
+        let slot = match self.pending {
+            Some(OrderRequest::Modify)
+                if self.modify_echoed_at.is_some_and(|echoed| {
+                    now.saturating_duration_since(echoed) > MODIFY_REFUSAL_WAIT
+                }) =>
+            {
+                None
+            }
+            slot => slot,
+        };
+
+        match slot {
+            Some(OrderRequest::Modify | OrderRequest::Cancel) => slot,
+            _ if self.last_status.is_none()
+                && (self.pending_cancel || self.pending_cleanup_cancel) =>
+            {
+                Some(OrderRequest::Cancel)
+            }
+            _ => slot,
+        }
+    }
+
+    /// What `order_meaning` reads of the order at `now`.
+    pub(super) fn order_context(&self, now: tokio::time::Instant) -> OrderContext<'_> {
+        OrderContext {
+            last_status: self.last_status.as_ref(),
+            pending: self.open_request_at(now),
+        }
+    }
+
+    /// Records an `orderStatus` frame and ends the requests it settles: a first status ends
+    /// `Place`, `Cancelled`, `ApiCancelled`, and `Inactive` end `Modify`, and `Filled`,
+    /// `Cancelled`, and `ApiCancelled` end `Cancel`. A working status ends the wait for the
+    /// rejection notice of an `Inactive` order.
+    pub(super) fn note_status(&mut self, status: &IBOrderStatus) {
+        let settled = match self.pending {
+            Some(OrderRequest::Place) => true,
+            Some(OrderRequest::Modify) => matches!(
+                status.status,
+                OrderStatusKind::Cancelled
+                    | OrderStatusKind::ApiCancelled
+                    | OrderStatusKind::Inactive
+            ),
+            Some(OrderRequest::Cancel) => matches!(
+                status.status,
+                OrderStatusKind::Filled
+                    | OrderStatusKind::Cancelled
+                    | OrderStatusKind::ApiCancelled
+            ),
+            None => false,
+        };
+
+        if settled {
+            self.pending = None;
+        }
+
+        // A working status after `Inactive` shows the order was not rejected, so the wait for the
+        // rejection notice ends
+        if matches!(
+            status.status,
+            OrderStatusKind::PendingSubmit
+                | OrderStatusKind::PreSubmitted
+                | OrderStatusKind::Submitted
+        ) {
+            self.inactive_since = None;
+        }
+        self.api_pending_seen |= status.status == OrderStatusKind::ApiPending;
+        self.last_status = Some(status.clone());
+    }
+
+    /// Ends the request a routed notice settles: any notice ends `Place`, and a notice that
+    /// refuses a request ends it.
+    pub(super) fn note_notice(&mut self, meaning: Option<&OrderMeaning>) {
+        let settled = matches!(
+            (self.pending, meaning),
+            (Some(OrderRequest::Place), _)
+                | (
+                    Some(OrderRequest::Modify),
+                    Some(OrderMeaning::ModifyRefused { .. })
+                )
+                | (
+                    Some(OrderRequest::Cancel),
+                    Some(OrderMeaning::CancelRefused(_))
+                )
+        );
+
+        if settled {
+            self.pending = None;
+        }
+    }
+
+    /// Ends a modify whose wait after its echo has passed at `now`.
+    pub(super) fn end_expired_modify(&mut self, now: tokio::time::Instant) {
+        if self.pending == Some(OrderRequest::Modify)
+            && self.open_request_at(now) != Some(OrderRequest::Modify)
+            && self.pending_modify.is_none()
+        {
+            self.pending = None;
+        }
+    }
+
+    /// Opens `request`, which replaces an earlier one.
+    /// A modify sent while a cancel is pending leaves the cancel in the slot, as the cancel's
+    /// flag stays set until IB answers it and a notice then answers the cancel first.
+    pub(super) fn open_request(&mut self, request: OrderRequest) {
+        if request == OrderRequest::Modify
+            && self.pending == Some(OrderRequest::Cancel)
+            && self.cancel_flagged()
+        {
+            return;
+        }
+        self.pending = Some(request);
+        self.modify_echoed_at = None;
+        self.modify_echoed_command_id = None;
+    }
+
+    // Whether the strategy's cancel or a cleanup cancel waits for an answer
+    pub(super) fn cancel_flagged(&self) -> bool {
+        self.pending_cancel || self.pending_cleanup_cancel
+    }
+
+    /// Clears `request` when it is still open, as its send did not go out or IB answered it. A
+    /// cancel stays open while the other cancel, strategy's or cleanup, still waits for an answer.
+    pub(super) fn close_unsent_request(&mut self, request: OrderRequest) {
+        if self.pending == Some(request)
+            && !(request == OrderRequest::Cancel && self.cancel_flagged())
+        {
+            self.pending = None;
+        }
+    }
+
+    /// Whether the order can be one TWS never created: Nautilus neither accepted it nor applied
+    /// fills to it, and IB does not hold it for a short-sale locate, which leaves it working.
+    pub(super) fn pending_creation_possible(&self) -> bool {
+        self.terminal_pending.is_none()
+            && !self.acknowledged
+            && !self.locate_held()
+            && self.filled.is_zero()
+            && !self.keeps_unconfirmed_cancel()
+    }
+
+    /// Returns the `OrderCanceled` IB's report of the order's end infers.
+    pub(super) fn canceled(
+        &self,
+        venue_order_id: Option<VenueOrderId>,
+        account_id: AccountId,
+        ts_event: UnixNanos,
+        ts_init: UnixNanos,
+        causation_id: Option<UUID4>,
+    ) -> OrderCanceled {
+        OrderCanceled::new(
+            self.trader_id,
+            self.strategy_id,
+            self.instrument_id,
+            self.client_order_id,
+            UUID4::new(),
+            ts_event,
+            ts_init,
+            false,
+            venue_order_id,
+            Some(account_id),
+            None,
+            causation_id,
+        )
+    }
+
+    /// Returns the `OrderRejected` for `reason`.
+    pub(super) fn rejected(
+        &self,
+        account_id: AccountId,
+        reason: Ustr,
+        ts_event: UnixNanos,
+        ts_init: UnixNanos,
+        causation_id: Option<UUID4>,
+    ) -> OrderRejected {
+        OrderRejected::new(
+            self.trader_id,
+            self.strategy_id,
+            self.instrument_id,
+            self.client_order_id,
+            account_id,
+            reason,
+            UUID4::new(),
+            ts_event,
+            ts_init,
+            false,
+            false,
+            causation_id,
+        )
+    }
+
+    /// Returns the `OrderFilled` of the order for `fill`, priced in `quote_currency`.
+    pub(super) fn filled(&self, fill: &FillReport, quote_currency: Currency) -> OrderFilled {
+        OrderFilled::new(
+            self.trader_id,
+            self.strategy_id,
+            self.instrument_id,
+            self.client_order_id,
+            fill.venue_order_id,
+            fill.account_id,
+            fill.trade_id,
+            self.order_side,
+            self.order_type,
+            fill.last_qty,
+            fill.last_px,
+            quote_currency,
+            fill.liquidity_side,
+            UUID4::new(),
+            fill.ts_event,
+            fill.ts_init,
+            false,
+            fill.venue_position_id,
+            Some(fill.commission),
+            None,
+            None,
+        )
+    }
+}
+
+impl From<&TrackedOrder> for OrderFacts {
+    fn from(order: &TrackedOrder) -> Self {
+        Self {
+            accepted: order.acknowledged,
+            has_fills: !order.filled.is_zero(),
+            strategy_cancel_pending: order.pending_cancel,
+            cleanup_cancel_pending: order.pending_cleanup_cancel,
+            locate_held: order.locate_held(),
         }
     }
 }
 
+/// The tracked orders by the IDs IB rows name them by, indexed once so that no row scans them.
+pub(super) struct TrackedIndex<'a> {
+    pub(super) state: &'a OrderTrackerState,
+    // Each with its API order ID when it has its own
+    by_client_order_id: AHashMap<ClientOrderId, Vec<(Option<i32>, &'a TrackedOrder)>>,
+    by_perm_id: AHashMap<i64, ClientOrderId>,
+}
+
+impl<'a> TrackedIndex<'a> {
+    /// The tracked orders with `client_order_id`, each with its API order ID when it has its own.
+    pub(super) fn orders_with_client_order_id(
+        &self,
+        client_order_id: ClientOrderId,
+    ) -> &[(Option<i32>, &'a TrackedOrder)] {
+        self.by_client_order_id
+            .get(&client_order_id)
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// The client order ID of the tracked order IB knows under `perm_id`, a duplicate's own.
+    pub(super) fn client_order_id_by_perm_id(&self, perm_id: i64) -> Option<ClientOrderId> {
+        if let Some((_, context, account_id)) = self.state.group_context(perm_id) {
+            return if perm_id == context.perm_id {
+                Some(context.client_order_id)
+            } else {
+                duplicate_client_order_id(account_id, perm_id).ok()
+            };
+        }
+        self.by_perm_id.get(&perm_id).copied()
+    }
+}
+
 impl OrderTrackerState {
+    // Returns the order when this row shows TWS working one whose cancel a restart forgot, and
+    // marks it so no later row or connect sends the cancel again
+    pub(super) fn take_cancel_when_worked(
+        &mut self,
+        data: &ibapi::orders::OrderData,
+    ) -> Option<ClientOrderId> {
+        if data.order.client_id != self.client_id
+            || data.order.perm_id <= 0
+            || !is_working(Some(&data.order_state.status))
+        {
+            return None;
+        }
+
+        // An external order can be named by its venue order ID, while the row has its reference
+        let venue_name = ClientOrderId::from(ib_venue_order_id(0, data.order.perm_id).as_str());
+        let id = if self.cancel_when_worked.contains_key(&venue_name) {
+            venue_name
+        } else {
+            let reference = parse::order_reference(&data.order.order_ref)?;
+            *self
+                .cancel_when_worked
+                .keys()
+                .find(|id| reference.names(**id))?
+        };
+        let sent = self.cancel_when_worked.get_mut(&id)?;
+
+        (!std::mem::replace(sent, true)).then_some(id)
+    }
+
+    // The cancel may not have gone out, so the next working row sends it
+    pub(super) fn restore_cancel_when_worked(&mut self, client_order_id: ClientOrderId) {
+        if let Some(sent) = self.cancel_when_worked.get_mut(&client_order_id) {
+            *sent = false;
+        }
+    }
+
+    // Whether the strategy sent a modify of the order after `read` was taken from it
+    pub(super) fn is_modified_since(&self, ib_order_id: i32, read: &TrackedOrder) -> bool {
+        self.order(ib_order_id)
+            .is_some_and(|order| order.modifies_sent != read.modifies_sent)
+    }
+
+    // Takes the pending modify of the order, returning it when one was pending
+    pub(super) fn take_pending_modify(&mut self, ib_order_id: i32) -> Option<PendingModifyValues> {
+        self.active_orders.get_mut(&ib_order_id).and_then(|order| {
+            order.close_unsent_request(OrderRequest::Modify);
+            order.pending_modify.take()
+        })
+    }
+
+    pub(super) fn open_request(&mut self, ib_order_id: i32, request: OrderRequest) {
+        if let Some(order) = self.active_orders.get_mut(&ib_order_id) {
+            order.open_request(request);
+        }
+    }
+
+    pub(super) fn close_unsent_request(&mut self, ib_order_id: i32, request: OrderRequest) {
+        if let Some(order) = self.active_orders.get_mut(&ib_order_id) {
+            order.close_unsent_request(request);
+        }
+    }
+
     pub(super) fn track_order(&mut self, ib_order_id: i32, order: TrackedOrder) {
         self.order_id_map.insert(order.client_order_id, ib_order_id);
         self.venue_order_id_map
             .insert(ib_order_id, order.client_order_id);
         self.terminal_orders.remove(&ib_order_id);
+        self.step_unconfirmed(UnconfirmedTrackerEvent::OrderClosed(ib_order_id));
         self.active_orders.insert(ib_order_id, order);
     }
 
@@ -88,11 +579,65 @@ impl OrderTrackerState {
         taken
     }
 
-    // Holds `fill` for `target` and returns whether the caller starts the resolution
-    pub(super) fn hold_fill(&mut self, target: IbOrderSelector, fill: Option<FillReport>) -> bool {
-        let starts = !self.fills_held.contains_key(&target);
+    // Holds `fill` for `target` and returns whether the caller starts the resolution: none runs
+    // for `target`, or every fill held for it has had its order queried already. A key with no fill
+    // marks a resolution that holds nothing yet
+    pub(super) fn hold_fill(&mut self, target: IbOrderSelector, fill: Option<HeldFill>) -> bool {
+        let starts = self
+            .fills_held
+            .get(&target)
+            .is_none_or(|held| !held.is_empty() && held.iter().all(|fill| fill.queried));
         self.fills_held.entry(target).or_default().extend(fill);
         starts
+    }
+
+    // Sets the fee of the held fill of `execution_id`, returning whether one was held
+    pub(super) fn amend_held_fill_commission(
+        &mut self,
+        execution_id: &str,
+        commission: f64,
+        commission_currency: &str,
+    ) -> bool {
+        self.fills_held
+            .values_mut()
+            .flatten()
+            .find(|fill| fill.execution.execution.execution_id == execution_id)
+            .map(|fill| {
+                fill.commission = commission;
+                fill.commission_currency = commission_currency.to_string();
+            })
+            .is_some()
+    }
+
+    /// Indexes the tracked orders by the IDs IB rows name them by.
+    pub(super) fn index(&self) -> TrackedIndex<'_> {
+        let mut index = TrackedIndex {
+            state: self,
+            by_client_order_id: AHashMap::new(),
+            by_perm_id: AHashMap::new(),
+        };
+        let orders = self
+            .active_orders
+            .iter()
+            .chain(self.terminal_orders.iter())
+            .map(|(id, order)| (Some(*id), order))
+            .chain(self.auxiliary_orders.values().map(|order| (None, order)));
+
+        for (order_id, order) in orders {
+            index
+                .by_client_order_id
+                .entry(order.client_order_id)
+                .or_default()
+                .push((order_id, order));
+
+            if order.perm_id > 0 {
+                index
+                    .by_perm_id
+                    .entry(order.perm_id)
+                    .or_insert(order.client_order_id);
+            }
+        }
+        index
     }
 
     pub(super) fn correlate(
@@ -102,12 +647,14 @@ impl OrderTrackerState {
         perm_id: i64,
         order_ref: &str,
     ) -> anyhow::Result<OrderCorrelation> {
-        let reference = parse::normalized_order_ref(order_ref).map(ClientOrderId::from);
+        let reference = parse::order_reference(order_ref);
 
         if let Some((primary_order_id, context, account_id)) = self.group_context(perm_id) {
             let child_id = duplicate_client_order_id(account_id, perm_id)?;
             anyhow::ensure!(
-                reference.is_none_or(|id| id == context.client_order_id || id == child_id),
+                reference.is_none_or(|reference| {
+                    reference.names(context.client_order_id) || reference.names(child_id)
+                }),
                 "IB permanent ID {perm_id} has a conflicting order reference {order_ref}"
             );
 
@@ -138,15 +685,21 @@ impl OrderTrackerState {
             None
         };
 
+        let reference = reference.filter(|_| {
+            !by_perm
+                .as_ref()
+                .is_some_and(|(_, order)| order.named_by_venue_order_id())
+        });
+
         let by_ref = reference.and_then(|reference| {
-            self.order_id_map
-                .get(&reference)
+            reference
+                .find_in(&self.order_id_map)
                 .and_then(|id| self.order(*id).map(|order| (*id, order.clone())))
                 .or_else(|| {
                     self.active_orders
                         .iter()
                         .chain(self.terminal_orders.iter())
-                        .find(|(_, order)| order.client_order_id == reference)
+                        .find(|(_, order)| reference.names(order.client_order_id))
                         .map(|(id, order)| (*id, order.clone()))
                 })
         });
@@ -163,23 +716,27 @@ impl OrderTrackerState {
                     .all(|(_, order)| order.client_order_id == first.client_order_id),
                 "Conflicting IB order identities for client {client_id}, order {order_id}, permanent ID {perm_id}"
             );
+            // Callers scope broker references to the account. With the same API client and
+            // permanent ID, keep the identity cached by versions that stripped text suffixes.
+            let matches_legacy_ref = by_perm.is_some()
+                && client_id == self.client_id
+                && order_ref
+                    .rsplit_once(':')
+                    .is_some_and(|(base, _)| base == first.client_order_id.as_str());
             anyhow::ensure!(
-                reference.is_none_or(|id| id == first.client_order_id),
+                reference.is_none_or(|reference| reference.names(first.client_order_id))
+                    || matches_legacy_ref,
                 "IB order reference {order_ref} conflicts with tracked order {}",
                 first.client_order_id
             );
         }
 
         if client_id != self.client_id && by_ref.is_some() && by_perm.is_none() {
-            return Ok(OrderCorrelation::Untracked {
-                client_order_id: None,
-            });
+            return Ok(OrderCorrelation::Untracked { reference: None });
         }
 
         let Some((tracking_id, mut context)) = by_ref.or(by_perm).or(raw) else {
-            return Ok(OrderCorrelation::Untracked {
-                client_order_id: reference,
-            });
+            return Ok(OrderCorrelation::Untracked { reference });
         };
 
         if context.perm_id > 0 && perm_id > 0 && context.perm_id != perm_id {
@@ -197,6 +754,93 @@ impl OrderTrackerState {
             order_id: tracking_id,
             context,
         })
+    }
+
+    pub(super) fn accept_pending_creation_evidence(
+        &mut self,
+        order_id: i32,
+        context: &TrackedOrder,
+        client_id: i32,
+        reported_order_id: i32,
+        reported_perm_id: i64,
+        report: Report,
+    ) -> bool {
+        if !self.unconfirmed.contains(order_id) {
+            return true;
+        }
+        let same_route = client_id == self.client_id
+            && reported_order_id == order_id
+            && !self.pending_creation_raw_id_ambiguous(
+                client_id,
+                reported_order_id,
+                reported_perm_id,
+            );
+        let matches = self.active_orders.get(&order_id).is_some_and(|active| {
+            active.client_order_id == context.client_order_id
+                && (active.perm_id == 0 || active.perm_id == context.perm_id)
+                && ((reported_perm_id > 0 && active.perm_id == reported_perm_id) || same_route)
+        });
+
+        // A status that confirms a cancel reaches the unconfirmed orders once, as the confirmation
+        // the status handler feeds
+        if matches && !report.confirms_cancel() {
+            self.step_unconfirmed(UnconfirmedTrackerEvent::OrderReported { order_id, report });
+        }
+        matches
+    }
+
+    /// Whether the order can be one TWS never created: it is no what-if analysis, which is never
+    /// sent as an order, and [`TrackedOrder::pending_creation_possible`].
+    pub(super) fn pending_creation_possible(&self, order_id: i32) -> bool {
+        self.active_orders
+            .get(&order_id)
+            .is_some_and(TrackedOrder::pending_creation_possible)
+            && !self.what_if_order_ids.contains(&order_id)
+    }
+
+    /// Why a recovery pass leaves an order that no list showed to the state it is in, or `None`
+    /// when it hands the order over: tracking changed during the pass, IB acknowledged the order,
+    /// the order cannot be one TWS never created, it is a what-if analysis, or the unconfirmed
+    /// orders hold it already.
+    pub(super) fn unlisted_order_kept(
+        &self,
+        order_id: i32,
+        client_order_id: ClientOrderId,
+    ) -> Option<&'static str> {
+        let Some(order) = self
+            .active_orders
+            .get(&order_id)
+            .filter(|order| order.client_order_id == client_order_id)
+        else {
+            return Some("its tracking changed during the pass");
+        };
+
+        if order.perm_id != 0 {
+            Some("IB acknowledged it during the pass")
+        } else if order.keeps_unconfirmed_cancel() {
+            Some("TWS has not confirmed its cancel")
+        } else if !order.pending_creation_possible() {
+            Some("it was accepted, filled, or held for a locate during the pass")
+        } else if self.what_if_order_ids.contains(&order_id) {
+            Some("it is a what-if analysis")
+        } else if self.unconfirmed.contains(order_id) {
+            Some("the unconfirmed orders hold it already")
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn pending_creation_raw_id_ambiguous(
+        &self,
+        client_id: i32,
+        order_id: i32,
+        perm_id: i64,
+    ) -> bool {
+        client_id == self.client_id
+            && perm_id <= 0
+            && self.unconfirmed.contains(order_id)
+            && (self.what_if_order_ids.contains(&order_id)
+                || self.order_notice_route_ambiguous(order_id))
     }
 }
 
@@ -241,28 +885,31 @@ impl InteractiveBrokersExecutionClient {
         instrument_ids: impl IntoIterator<Item = InstrumentId>,
     ) {
         let cache = self.core.cache();
-
-        let instruments = instrument_ids.into_iter().filter_map(|instrument_id| {
-            self.instrument_provider
-                .seed_occ_listing_from_cache(&cache, &instrument_id);
-            if let Ok(legs) = parse_spread_instrument_id_to_legs(&instrument_id) {
-                for (leg_id, _) in legs {
-                    self.instrument_provider
-                        .seed_occ_listing_from_cache(&cache, &leg_id);
+        let instruments: Vec<_> = instrument_ids
+            .into_iter()
+            // Building a spread's BAG resolves each leg's contract
+            .flat_map(|instrument_id| {
+                let legs = parse_spread_instrument_id_to_legs(&instrument_id)
+                    .into_iter()
+                    .flatten()
+                    .map(|(leg, _)| leg);
+                std::iter::once(instrument_id).chain(legs)
+            })
+            .filter(|instrument_id| {
+                // A request response caches an instrument without publishing it
+                if cache.instrument(instrument_id).is_some() {
+                    self.report_hold.instrument_cached(*instrument_id);
                 }
-            }
-
-            if self.instrument_provider.find(&instrument_id).is_some() {
-                return None;
-            }
-
-            cache.instrument(&instrument_id).cloned()
-        });
-
+                self.instrument_provider
+                    .seed_occ_listing_from_cache(&cache, *instrument_id);
+                self.instrument_provider.find(instrument_id).is_none()
+            })
+            .filter_map(|instrument_id| cache.instrument(&instrument_id).cloned())
+            .collect();
         self.instrument_provider.add_cached_instruments(instruments);
     }
 
-    pub(super) async fn preload_cached_instruments(&self, client: &Client) -> anyhow::Result<()> {
+    pub(super) async fn preload_cached_instruments(&self, client: &Client) {
         let instrument_ids = {
             let cache = self.core.cache();
             self.instrument_provider.seed_from_cache(&cache);
@@ -274,26 +921,17 @@ impl InteractiveBrokersExecutionClient {
             )
         };
 
-        // Spreads whose legs are restored from the cache wait for the legs' contract details,
-        // which IB can leave unanswered, so their builds share one deadline.
-        let held_leg_deadline = tokio::time::Instant::now() + HELD_LEG_DETAILS_TIMEOUT;
+        let deadline =
+            tokio::time::Instant::now() + Duration::from_secs(self.config.request_timeout);
 
         for instrument_id in instrument_ids {
+            self.instrument_provider
+                .forget_instrument_lookup(&instrument_id);
             let loaded = if is_spread_instrument_id(&instrument_id) {
                 self.instrument_provider
-                    .fetch_spread_instrument_within(
-                        client,
-                        instrument_id,
-                        false,
-                        None,
-                        held_leg_deadline,
-                    )
+                    .fetch_spread_instrument_before(client, instrument_id, false, None, deadline)
                     .await
-                    .map(|_| {
-                        self.instrument_provider
-                            .find(&instrument_id)
-                            .map(|_| instrument_id)
-                    })
+                    .map(|loaded| loaded.then_some(instrument_id))
             } else {
                 self.instrument_provider
                     .load_with_return_async(client, instrument_id, None)
@@ -302,66 +940,41 @@ impl InteractiveBrokersExecutionClient {
 
             match loaded {
                 Ok(Some(loaded)) if loaded == instrument_id => {
-                    tracing::debug!("Preloaded cached IB instrument {instrument_id}");
+                    log::debug!("Preloaded cached IB instrument {instrument_id}");
                 }
-                Ok(_) => tracing::warn!(
+                Ok(_) => log::warn!(
                     "Cached IB instrument {instrument_id} is unavailable, its cached orders cannot be reconciled"
                 ),
-                Err(e) => tracing::warn!(
+                Err(e) => log::warn!(
                     "Failed to preload cached IB instrument {instrument_id}, its cached orders cannot be reconciled: {e:#}"
                 ),
             }
         }
-
-        self.validate_cached_occ_listings()
     }
 
-    pub(super) fn validate_cached_occ_listings(&self) -> anyhow::Result<()> {
-        let cache = self.core.cache();
-        let account_id = &self.core.account_id;
-        let positions = cache.positions_open_refs(None, None, None, Some(account_id), None);
-        let orders = cache.orders_open_refs(None, None, None, Some(account_id), None);
-        let inflight = cache.orders_inflight_refs(None, None, None, Some(account_id), None);
-        let position_ids = positions.iter().map(|position| position.instrument_id);
-
-        let order_ids = orders
-            .iter()
-            .chain(&inflight)
-            .map(|order| order.instrument_id());
-
-        // A fresh provider can see cached aliases in a different order from the prior session
-        for id in position_ids.chain(order_ids) {
-            if let Some((id, contract_id, owner)) =
-                self.instrument_provider.conflicting_occ_execution_owner(id)
-            {
-                anyhow::bail!(
-                    "Cannot reconcile cached IB exposure for {id}: contract ID {contract_id} is reported under {owner}",
-                );
-            }
-        }
-
-        Ok(())
-    }
-
-    // A combo order's report resolves only once its spread is cached, and startup
-    // reconciliation needs the spread and its legs in the cache, which the data client fills
-    // from its own load set alone. Published here at connect, they reach the cache before
-    // reconciliation runs.
-    pub(super) async fn publish_combo_order_instruments(&self, client: &Client) {
+    // An order's or fill's report resolves only once its instrument is cached, a combo's only
+    // once its spread and legs are, and startup reconciliation needs them in the cache, which the
+    // data client fills from its own load set alone. Published here at connect, they reach the
+    // cache before reconciliation runs.
+    pub(super) async fn publish_order_and_fill_instruments(
+        &self,
+        client: &Client,
+        executions: &[Executions],
+    ) {
         let mut contracts = Vec::new();
         let timeout_dur = Duration::from_secs(self.config.request_timeout);
 
         let queries = tokio::time::timeout(timeout_dur, async {
-            let mut open = client.all_open_orders().await?;
+            let mut open = request_open_orders(client, self.config.fetch_all_open_orders).await?;
             while let Some(item) = open.next().await {
-                if let SubscriptionItem::Data(Orders::OrderData(data)) = item? {
+                if let SubscriptionItem::Data(Orders::OpenOrder(data)) = item? {
                     contracts.push(data.contract);
                 }
             }
 
-            let mut completed = client.completed_orders(false).await?;
+            let mut completed = client.completed_orders(ibapi::orders::ApiOnly::No).await?;
             while let Some(item) = completed.next().await {
-                if let SubscriptionItem::Data(Orders::OrderData(data)) = item? {
+                if let SubscriptionItem::Data(data) = item? {
                     contracts.push(data.contract);
                 }
             }
@@ -372,26 +985,87 @@ impl InteractiveBrokersExecutionClient {
 
         match queries {
             Ok(Ok(())) => {}
-            Ok(Err(e)) => tracing::warn!("Failed to read IB orders for combo instruments: {e:#}"),
-            Err(_) => tracing::warn!("Timed out reading IB orders for combo instruments"),
+            Ok(Err(e)) => {
+                log::warn!("Failed to read IB orders for combo instruments: {e:#}");
+            }
+            Err(_) => log::warn!("Timed out reading IB orders for combo instruments"),
         }
 
-        let held_leg_deadline = tokio::time::Instant::now() + HELD_LEG_DETAILS_TIMEOUT;
+        // Completed orders cover the current session only, while reconciliation reads fills as far
+        // back as IB serves executions
+        let (fills, unpaired) = parse::fill_matcher().pair_executions(executions.iter().cloned());
+        contracts.extend(fills.iter().chain(&unpaired.fills).map(|fill| {
+            if parse::is_combo_execution(&fill.execution) {
+                parse::combo_contract(fill)
+            } else {
+                fill.execution.contract.clone()
+            }
+        }));
+        contracts.extend(unpaired.executions.into_iter().map(|data| data.contract));
+
+        // Reconciliation skips an order or fill whose instrument the cache does not hold, such
+        // as another client's order on a contract the node never loaded; loading publishes it,
+        // and an instrument the provider held already is published here
+        let held: Vec<_> = contracts
+            .iter()
+            .filter(|contract| {
+                !contract_id_identifies(contract)
+                    || self
+                        .instrument_provider
+                        .get_instrument_id_by_contract_id(contract.contract_id)
+                        .is_some()
+            })
+            .collect();
+        self.instrument_provider
+            .load_reported_contracts(client, contracts.iter(), timeout_dur)
+            .await;
+        let data_sender = get_data_event_sender();
+        let mut published = AHashSet::new();
+
+        for contract in held {
+            let Some(instrument) = self
+                .instrument_provider
+                .resolve_instrument_id_for_contract(contract, ContractSource::OrderEcho)
+                .ok()
+                .filter(|_| contract.security_type != Some(SecurityType::Spread))
+                .and_then(|instrument_id| self.instrument_provider.find(&instrument_id))
+            else {
+                continue;
+            };
+
+            if published.insert(instrument.id())
+                && self.core.cache().instrument(&instrument.id()).is_none()
+                && let Err(e) = data_sender.send(DataEvent::Data(instrument.into()))
+            {
+                log::warn!("Failed to publish IB order or fill instrument: {e}");
+            }
+        }
+
+        // IB reports one BAG contract ID for every combo on an exchange, so the legs identify
+        // the spread
         let mut loaded = AHashSet::new();
+        let deadline = tokio::time::Instant::now() + timeout_dur;
+
         for contract in contracts
             .iter()
-            .filter(|contract| contract.security_type == SecurityType::Spread)
+            .filter(|contract| contract.security_type == Some(SecurityType::Spread))
         {
-            if !loaded.insert(contract.contract_id) {
+            let legs: Vec<_> = contract
+                .combo_legs
+                .iter()
+                .map(|leg| (leg.contract_id, leg.ratio, leg.action))
+                .collect();
+
+            if !loaded.insert(legs) {
                 continue;
             }
 
             if let Err(e) = self
-                .publish_combo_instruments(client, contract, held_leg_deadline)
+                .publish_combo_instruments(client, contract, deadline)
                 .await
             {
-                tracing::warn!(
-                    "Failed to load IB combo contract ID {}, its orders cannot be reconciled: {e:#}",
+                log::warn!(
+                    "Failed to load IB combo contract ID {}, its orders and fills cannot be reconciled: {e:#}",
                     contract.contract_id
                 );
             }
@@ -402,7 +1076,7 @@ impl InteractiveBrokersExecutionClient {
         &self,
         client: &Client,
         contract: &Contract,
-        held_leg_deadline: tokio::time::Instant,
+        deadline: tokio::time::Instant,
     ) -> anyhow::Result<()> {
         // IB serves contract details for the legs but not for a BAG itself
         for combo_leg in &contract.combo_legs {
@@ -414,6 +1088,7 @@ impl InteractiveBrokersExecutionClient {
                 let leg_contract = Contract {
                     contract_id: combo_leg.contract_id,
                     exchange: Exchange::from(combo_leg.exchange.as_str()),
+                    currency: ibapi::contracts::Currency::from(""),
                     ..Default::default()
                 };
 
@@ -431,9 +1106,9 @@ impl InteractiveBrokersExecutionClient {
 
         let spread_id = self
             .instrument_provider
-            .spread_instrument_id_with_cached_definitions(contract, &self.core.cache())?;
+            .spread_instrument_id_with_cached_definitions(contract, Some(&self.core.cache()))?;
         self.instrument_provider
-            .fetch_spread_instrument_within(client, spread_id, false, None, held_leg_deadline)
+            .fetch_spread_instrument_before(client, spread_id, false, None, deadline)
             .await?;
         let spread = self
             .instrument_provider
@@ -450,7 +1125,7 @@ impl InteractiveBrokersExecutionClient {
             if self.core.cache().instrument(&instrument.id()).is_none()
                 && let Err(e) = data_sender.send(DataEvent::Data(instrument.into()))
             {
-                tracing::warn!("Failed to publish IB spread instrument: {e}");
+                log::warn!("Failed to publish IB spread instrument: {e}");
             }
         }
 
@@ -466,22 +1141,39 @@ impl InteractiveBrokersExecutionClient {
     ) {
         let data_sender = get_data_event_sender();
 
-        for contract in contracts {
-            let instrument = match self
-                .instrument_provider
-                .get_instrument(client, &contract)
-                .await
-            {
+        // TWS can leave a contract details request unanswered for ever, also during an outage,
+        // so connect waits for all positions within one request timeout. The mass status after
+        // it fails on an unresolved position anyway
+        let deadline =
+            tokio::time::Instant::now() + Duration::from_secs(self.config.request_timeout);
+        let count = contracts.len();
+
+        for (index, contract) in contracts.into_iter().enumerate() {
+            let Ok(resolved) = tokio::time::timeout_at(
+                deadline,
+                self.instrument_provider
+                    .get_position_instrument(client, &contract),
+            )
+            .await
+            else {
+                log::warn!(
+                    "Timeout requesting contract details for IB position contract ID {}; {} positions cannot be reconciled",
+                    contract.contract_id,
+                    count - index,
+                );
+                break;
+            };
+            let instrument = match resolved {
                 Ok(Some(instrument)) => instrument,
                 Ok(None) => {
-                    tracing::warn!(
+                    log::warn!(
                         "Cannot resolve instrument for IB position contract ID {}, its position cannot be reconciled",
                         contract.contract_id
                     );
                     continue;
                 }
                 Err(e) => {
-                    tracing::warn!(
+                    log::warn!(
                         "Failed to resolve instrument for IB position contract ID {}, its position cannot be reconciled: {e:#}",
                         contract.contract_id
                     );
@@ -494,43 +1186,15 @@ impl InteractiveBrokersExecutionClient {
             }
 
             if let Err(e) = data_sender.send(DataEvent::Data(instrument.into())) {
-                tracing::warn!("Failed to publish IB position instrument: {e}");
+                log::warn!("Failed to publish IB position instrument: {e}");
             }
         }
-    }
-
-    pub(super) fn get_mapped_instrument_id(
-        order_id: i32,
-        orders: &OrderTracker,
-    ) -> anyhow::Result<Option<InstrumentId>> {
-        Ok(orders
-            .lock()?
-            .active_orders
-            .get(&order_id)
-            .map(|order| order.instrument_id))
-    }
-
-    pub(super) fn get_required_order_actor_ids(
-        order_id: i32,
-        orders: &OrderTracker,
-    ) -> anyhow::Result<(TraderId, StrategyId)> {
-        let state = orders.lock()?;
-
-        let order = state.active_orders.get(&order_id).with_context(|| {
-            format!("Tracked state not found for Interactive Brokers order {order_id}")
-        })?;
-
-        Ok((order.trader_id, order.strategy_id))
     }
 
     pub(super) fn resolve_contract_for_instrument(
         instrument_id: InstrumentId,
         instrument_provider: &Arc<InteractiveBrokersInstrumentProvider>,
     ) -> anyhow::Result<ibapi::contracts::Contract> {
-        let contract = instrument_provider
-            .resolve_contract_for_instrument(instrument_id)
-            .context("Failed to convert instrument ID to IB contract")?;
-
         if let Some((_, contract_id, owner)) =
             instrument_provider.conflicting_occ_execution_owner(instrument_id)
         {
@@ -538,8 +1202,46 @@ impl InteractiveBrokersExecutionClient {
                 "Cannot submit {instrument_id}: IB contract ID {contract_id} is reported under {owner}",
             );
         }
-
+        let contract = instrument_provider
+            .resolve_contract_for_instrument(instrument_id)
+            .context("Failed to convert instrument ID to IB contract")?;
+        anyhow::ensure!(
+            contract.security_type.is_some(),
+            "IB order contract for {instrument_id} has no security type",
+        );
         Ok(contract)
+    }
+
+    pub(super) fn validate_cached_occ_listings(&self) {
+        let cache = self.core.cache();
+        let positions = cache.positions_open(None, None, None, Some(&self.core.account_id), None);
+        let position_ids = positions.iter().map(|position| position.instrument_id);
+        let orders = cache.orders_refs(None, None, None, None, None);
+        let order_ids = orders
+            .iter()
+            .filter(|order| {
+                (order.is_open() || order.is_inflight())
+                    && order
+                        .account_id()
+                        .is_none_or(|id| id == self.core.account_id)
+                    && cache
+                        .client_id(&order.client_order_id())
+                        .is_none_or(|id| *id == self.core.client_id)
+            })
+            .map(|order| order.instrument_id());
+        let mut validated = AHashSet::new();
+
+        for instrument_id in position_ids.chain(order_ids) {
+            if validated.insert(instrument_id)
+                && let Some((id, contract_id, owner)) = self
+                    .instrument_provider
+                    .conflicting_occ_execution_owner(instrument_id)
+            {
+                log::warn!(
+                    "Cannot reconcile cached IB exposure for {id}: contract ID {contract_id} is reported under {owner}"
+                );
+            }
+        }
     }
 
     pub(super) fn contract_with_order_exchange_param(
@@ -596,6 +1298,16 @@ impl InteractiveBrokersExecutionClient {
             return Ok(false);
         }
 
+        anyhow::ensure!(
+            state
+                .pending_terminal_sharing(
+                    Some(ib_order_id),
+                    Some(order.client_order_id),
+                    order.perm_id
+                )
+                .is_none(),
+            "IB order ID {ib_order_id} is pending terminal recovery"
+        );
         state.track_order(ib_order_id, order);
         Ok(true)
     }
@@ -619,6 +1331,19 @@ impl InteractiveBrokersExecutionClient {
         }
 
         if canceled.is_empty() {
+            for (ib_order_id, order) in &tracked {
+                anyhow::ensure!(
+                    state
+                        .pending_terminal_sharing(
+                            Some(*ib_order_id),
+                            Some(order.client_order_id),
+                            order.perm_id
+                        )
+                        .is_none(),
+                    "IB order ID {ib_order_id} is pending terminal recovery"
+                );
+            }
+
             for (ib_order_id, order) in tracked {
                 state.track_order(ib_order_id, order);
             }
@@ -675,6 +1400,29 @@ impl InteractiveBrokersExecutionClient {
             })
             .unwrap_or(0);
 
+        // A delayed open-order snapshot can come back after live tracking has closed the order
+        if let Some((_, pending)) =
+            state.pending_terminal_sharing(Some(ib_order_id), Some(client_order_id), perm_id)
+        {
+            anyhow::ensure!(
+                pending.client_order_id == client_order_id
+                    && (perm_id == 0 || pending.perm_id == 0 || pending.perm_id == perm_id),
+                "IB order ID {ib_order_id} is pending terminal recovery"
+            );
+            return Ok(());
+        }
+
+        if state
+            .terminal_orders
+            .get(&ib_order_id)
+            .is_some_and(|order| {
+                order.client_order_id == client_order_id
+                    && (order.perm_id == 0 || perm_id == 0 || order.perm_id == perm_id)
+            })
+        {
+            return Ok(());
+        }
+
         if let Some(existing) = state.venue_order_id_map.get(&ib_order_id).copied()
             && existing != client_order_id
         {
@@ -687,22 +1435,8 @@ impl InteractiveBrokersExecutionClient {
                 .auxiliary_orders
                 .entry(client_order_id)
                 .or_insert_with(|| TrackedOrder {
-                    client_order_id: target_order.client_order_id(),
-                    trader_id: target_order.trader_id(),
-                    strategy_id: target_order.strategy_id(),
-                    instrument_id: target_order.instrument_id(),
-                    order_side: target_order.order_side(),
-                    order_type: target_order.order_type(),
-                    accepted: true,
-                    avg_px: None,
-                    pending_cancel: false,
-                    pending_cancel_command_id: None,
-                    pending_cancel_ambiguous: false,
-                    pending_modify: None,
-                    perm_id,
-                    spread_fill_ids: ahash::AHashSet::new(),
-                    spread_fills_held: HeldSpreadFills::default(),
                     last_update: None,
+                    ..TrackedOrder::recovered(target_order, perm_id)
                 });
 
             return Ok(());
@@ -710,31 +1444,16 @@ impl InteractiveBrokersExecutionClient {
 
         state.order_id_map.insert(client_order_id, ib_order_id);
         state.terminal_orders.remove(&ib_order_id);
+
+        if let Some(parent) = target_order.parent_order_id()
+            && !state.active_orders.contains_key(&ib_order_id)
+        {
+            state.restored_parents.insert(ib_order_id, parent);
+        }
         state
             .active_orders
             .entry(ib_order_id)
-            .or_insert_with(|| TrackedOrder {
-                client_order_id: target_order.client_order_id(),
-                trader_id: target_order.trader_id(),
-                strategy_id: target_order.strategy_id(),
-                instrument_id: target_order.instrument_id(),
-                order_side: target_order.order_side(),
-                order_type: target_order.order_type(),
-                accepted: true,
-                avg_px: None,
-                pending_cancel: false,
-                pending_cancel_command_id: None,
-                pending_cancel_ambiguous: false,
-                pending_modify: None,
-                perm_id,
-                spread_fill_ids: ahash::AHashSet::new(),
-                spread_fills_held: HeldSpreadFills::default(),
-                last_update: Some((
-                    target_order.quantity(),
-                    target_order.price(),
-                    target_order.trigger_price(),
-                )),
-            });
+            .or_insert_with(|| TrackedOrder::recovered(target_order, perm_id));
 
         state
             .venue_order_id_map
@@ -748,59 +1467,76 @@ impl InteractiveBrokersExecutionClient {
         orders: &OrderTracker,
     ) -> anyhow::Result<Option<TrackedOrder>> {
         let state = orders.lock()?;
-        if let Some(context) = state.active_orders.get(&ib_order_id).cloned() {
-            return Ok(Some(context));
-        }
-
-        Ok(state.terminal_orders.get(&ib_order_id).cloned())
+        Ok(state.order(ib_order_id).cloned())
     }
 
+    pub(super) fn remove_order_tracking(
+        ib_order_id: i32,
+        client_order_id: ClientOrderId,
+        orders: &OrderTracker,
+    ) -> anyhow::Result<()> {
+        let mut state = orders.lock()?;
+        anyhow::ensure!(
+            state.pending_terminal(ib_order_id).is_none(),
+            "IB order ID {ib_order_id} is pending terminal recovery"
+        );
+        state.order_id_map.remove(&client_order_id);
+        state.venue_order_id_map.remove(&ib_order_id);
+        state.active_orders.remove(&ib_order_id);
+        state.terminal_orders.remove(&ib_order_id);
+        state.list_entries.remove(&ib_order_id);
+        state.list_entry_ends.remove(&ib_order_id);
+        state.restored_parents.remove(&ib_order_id);
+        state.step_unconfirmed(UnconfirmedTrackerEvent::OrderClosed(ib_order_id));
+
+        Ok(())
+    }
+}
+
+impl ExecutionSession {
     pub(super) fn emit_order_accepted_if_needed(
+        &self,
         ib_order_id: i32,
         venue_order_id: VenueOrderId,
-        account_id: AccountId,
         ts_event: UnixNanos,
-        orders: &OrderTracker,
-        exec_sender: &EventSender<ExecutionEvent>,
     ) -> anyhow::Result<bool> {
-        let mut state = orders.lock()?;
+        let mut state = self.orders.lock()?;
 
         let Some(context) = state.active_orders.get_mut(&ib_order_id) else {
             return Ok(false);
         };
 
-        Self::emit_order_accepted(context, venue_order_id, account_id, ts_event, exec_sender)
+        self.emit_order_accepted_and_replay(context, venue_order_id, ts_event, ts_event)
     }
 
     pub(super) fn emit_order_accepted_for_fill_if_needed(
+        &self,
         ib_order_id: i32,
         venue_order_id: VenueOrderId,
-        account_id: AccountId,
         ts_event: UnixNanos,
-        orders: &OrderTracker,
-        exec_sender: &EventSender<ExecutionEvent>,
-    ) -> anyhow::Result<bool> {
-        let mut state = orders.lock()?;
+        ts_init: UnixNanos,
+    ) -> anyhow::Result<()> {
+        let mut state = self.orders.lock()?;
 
-        let context = if let Some(context) = state.active_orders.get_mut(&ib_order_id) {
-            context
-        } else if let Some(context) = state.terminal_orders.get_mut(&ib_order_id) {
-            context
-        } else {
-            return Ok(false);
-        };
-
-        Self::emit_order_accepted(context, venue_order_id, account_id, ts_event, exec_sender)
+        if let Some(context) = state
+            .active_orders
+            .get_mut(&ib_order_id)
+            .filter(|order| order.terminal_pending.is_none())
+        {
+            self.emit_order_accepted_and_replay(context, venue_order_id, ts_event, ts_init)?;
+        } else if let Some(context) = state.order_mut(ib_order_id) {
+            self.emit_order_accepted(context, venue_order_id, ts_event)?;
+        }
+        Ok(())
     }
 
-    fn emit_order_accepted(
+    pub(super) fn emit_order_accepted(
+        &self,
         context: &mut TrackedOrder,
         venue_order_id: VenueOrderId,
-        account_id: AccountId,
         ts_event: UnixNanos,
-        exec_sender: &EventSender<ExecutionEvent>,
     ) -> anyhow::Result<bool> {
-        if context.accepted {
+        if context.acceptance_sent {
             return Ok(false);
         }
 
@@ -810,33 +1546,20 @@ impl InteractiveBrokersExecutionClient {
             context.instrument_id,
             context.client_order_id,
             venue_order_id,
-            account_id,
+            self.account_id,
             UUID4::new(),
             ts_event,
             ts_event,
             false,
             None,
         );
-        exec_sender
-            .send(ExecutionEvent::Order(OrderEventAny::Accepted(event)))
+        self.exec_sender
+            .send(ExecutionEvent::OrderAcknowledged(event))
             .map_err(|e| anyhow::anyhow!("Failed to send order accepted event: {e}"))?;
-        context.accepted = true;
+        context.acknowledged = true;
+        context.acceptance_sent = true;
 
         Ok(true)
-    }
-
-    pub(super) fn remove_order_tracking(
-        ib_order_id: i32,
-        client_order_id: ClientOrderId,
-        orders: &OrderTracker,
-    ) -> anyhow::Result<()> {
-        let mut state = orders.lock()?;
-        state.order_id_map.remove(&client_order_id);
-        state.venue_order_id_map.remove(&ib_order_id);
-        state.active_orders.remove(&ib_order_id);
-        state.terminal_orders.remove(&ib_order_id);
-
-        Ok(())
     }
 }
 

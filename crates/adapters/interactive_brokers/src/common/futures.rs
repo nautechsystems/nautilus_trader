@@ -16,6 +16,6 @@
 //! Futures symbol parsing and formatting.
 
 pub use nautilus_model::identifiers::futures::{
-    FuturesSymbol, format_futures_symbol, futures_month, futures_month_code, parse_futures_symbol,
+    format_futures_symbol, futures_month, futures_month_code, parse_futures_symbol,
     resolve_futures_year,
 };

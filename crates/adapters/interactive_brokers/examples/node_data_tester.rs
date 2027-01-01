@@ -193,11 +193,11 @@ mod tests {
     use super::*;
 
     fn instrument_id() -> InstrumentId {
-        InstrumentId::from("AAPL=STK.SMART")
+        InstrumentId::from("AAPL=STK.XNAS")
     }
 
     fn bar_type() -> BarType {
-        BarType::from("AAPL=STK.SMART-1-MINUTE-LAST-EXTERNAL")
+        BarType::from("AAPL=STK.XNAS-1-MINUTE-LAST-EXTERNAL")
     }
 
     #[rstest::rstest]

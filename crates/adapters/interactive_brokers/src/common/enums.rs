@@ -29,6 +29,10 @@ pub use order::*;
 mod tests {
     use std::str::FromStr;
 
+    use ibapi::{
+        contracts::{LegAction, OptionRight},
+        orders::{ExecutionSide, OrderStatusKind},
+    };
     use nautilus_model::enums::{
         OptionKind, OrderSide, OrderStatus as NautilusOrderStatus, OrderType as NautilusOrderType,
         TimeInForce as NautilusTimeInForce,
@@ -96,7 +100,8 @@ mod tests {
         #[case] expected_status: IbOrderStatus,
         #[case] expected_nautilus_status: NautilusOrderStatus,
     ) {
-        let status = IbOrderStatus::from_str(value).unwrap();
+        let wire_status = OrderStatusKind::from_str(value).unwrap();
+        let status = IbOrderStatus::try_from(&wire_status).unwrap();
         assert_eq!(status, expected_status);
         assert_eq!(status.nautilus_status(), expected_nautilus_status);
         assert_eq!(status.to_string(), value);
@@ -225,6 +230,19 @@ mod tests {
     }
 
     #[rstest]
+    #[case::crypto_minutes("Minutes", IbTimeInForce::Day)]
+    #[case::unknown("XYZ", IbTimeInForce::Day)]
+    #[case::good_till_crossing("GTX", IbTimeInForce::Day)]
+    fn test_ib_time_in_force_from_unmodeled_value(
+        #[case] raw: &str,
+        #[case] expected: IbTimeInForce,
+    ) {
+        let time_in_force = ibapi::orders::TimeInForce::from(raw);
+
+        assert_eq!(IbTimeInForce::from(time_in_force), expected);
+    }
+
+    #[rstest]
     #[case("STK", IbSecurityType::Stock)]
     #[case("OPT", IbSecurityType::Option)]
     #[case("FUT", IbSecurityType::Future)]
@@ -269,6 +287,64 @@ mod tests {
     }
 
     #[rstest]
+    #[case(ExecutionSide::Bought, IbAction::Bought)]
+    #[case(ExecutionSide::Sold, IbAction::Sold)]
+    fn test_ib_action_from_execution_side(#[case] side: ExecutionSide, #[case] expected: IbAction) {
+        assert_eq!(IbAction::from(side), expected);
+    }
+
+    #[rstest]
+    #[case(LegAction::Buy, IbAction::Buy, 1)]
+    #[case(LegAction::Sell, IbAction::Sell, -1)]
+    #[case(LegAction::SellShort, IbAction::SellShort, -1)]
+    fn test_ib_action_from_leg_action(
+        #[case] action: LegAction,
+        #[case] expected: IbAction,
+        #[case] expected_multiplier: i32,
+    ) {
+        let ib_action = IbAction::from(action);
+        assert_eq!(ib_action, expected);
+        assert_eq!(ib_action.signed_multiplier(), expected_multiplier);
+    }
+
+    #[rstest]
+    #[case(OptionRight::Call, IbOptionRight::Call)]
+    #[case(OptionRight::Put, IbOptionRight::Put)]
+    fn test_ib_option_right_from_ibapi(
+        #[case] right: OptionRight,
+        #[case] expected: IbOptionRight,
+    ) {
+        assert_eq!(IbOptionRight::from(right), expected);
+    }
+
+    #[rstest]
+    #[case(OrderStatusKind::ApiPending, IbOrderStatus::ApiPending)]
+    #[case(OrderStatusKind::PendingSubmit, IbOrderStatus::PendingSubmit)]
+    #[case(OrderStatusKind::PreSubmitted, IbOrderStatus::PreSubmitted)]
+    #[case(OrderStatusKind::Submitted, IbOrderStatus::Submitted)]
+    #[case(OrderStatusKind::PendingCancel, IbOrderStatus::PendingCancel)]
+    #[case(OrderStatusKind::ApiCancelled, IbOrderStatus::ApiCancelled)]
+    #[case(OrderStatusKind::Cancelled, IbOrderStatus::Cancelled)]
+    #[case(OrderStatusKind::Filled, IbOrderStatus::Filled)]
+    #[case(OrderStatusKind::Inactive, IbOrderStatus::Inactive)]
+    fn test_ib_order_status_from_ibapi(
+        #[case] status: OrderStatusKind,
+        #[case] expected: IbOrderStatus,
+    ) {
+        assert_eq!(IbOrderStatus::try_from(&status).unwrap(), expected);
+    }
+
+    #[rstest]
+    fn test_ib_order_status_rejects_unknown_ibapi_status() {
+        let status = OrderStatusKind::Unknown(String::from("Held"));
+
+        assert_eq!(
+            IbOrderStatus::try_from(&status).unwrap_err().to_string(),
+            "Unknown IB order status: Held"
+        );
+    }
+
+    #[rstest]
     #[case("TRADES", IbHistoricalTickType::Trades)]
     #[case("BID_ASK", IbHistoricalTickType::BidAsk)]
     fn test_ib_historical_tick_type_parse(
@@ -297,18 +373,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case(IbHistoricalBarSize::Sec, "1 secs")]
-    #[case(IbHistoricalBarSize::Min5, "5 mins")]
-    #[case(IbHistoricalBarSize::Hour2, "2 hours")]
-    #[case(IbHistoricalBarSize::Day, "1 day")]
-    fn test_ib_historical_bar_size_display(
-        #[case] bar_size: IbHistoricalBarSize,
-        #[case] expected_display: &str,
-    ) {
-        assert_eq!(bar_size.to_string(), expected_display);
-    }
-
-    #[rstest]
     #[case(IbHistoricalWhatToShow::Trades, "TRADES")]
     #[case(IbHistoricalWhatToShow::Midpoint, "MIDPOINT")]
     #[case(IbHistoricalWhatToShow::BidAsk, "BID_ASK")]
@@ -319,15 +383,6 @@ mod tests {
     ) {
         assert_eq!(what_to_show.as_str(), expected_display);
         assert_eq!(what_to_show.to_string(), expected_display);
-    }
-
-    #[rstest]
-    #[case(IbRealtimeBarSize::Sec5, "5 secs")]
-    fn test_ib_realtime_bar_size_display(
-        #[case] bar_size: IbRealtimeBarSize,
-        #[case] expected_display: &str,
-    ) {
-        assert_eq!(bar_size.to_string(), expected_display);
     }
 
     #[rstest]
@@ -424,21 +479,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case(0, IbLiquidity::None)]
-    #[case(1, IbLiquidity::AddedLiquidity)]
-    #[case(2, IbLiquidity::RemovedLiquidity)]
-    #[case(3, IbLiquidity::LiquidityRoutedOut)]
-    fn test_ib_liquidity_parse(#[case] value: i32, #[case] expected_liquidity: IbLiquidity) {
-        let liquidity = IbLiquidity::from(value);
-        assert_eq!(liquidity, expected_liquidity);
-        assert_eq!(liquidity.as_i32(), value);
-        assert_eq!(
-            IbLiquidity::from(liquidity.ibapi_liquidity()),
-            expected_liquidity
-        );
-    }
-
-    #[rstest]
     fn test_strict_order_enums_reject_unknown_codes() {
         assert_eq!(
             IbTriggerMethod::try_from(6).unwrap_err().to_string(),
@@ -448,6 +488,5 @@ mod tests {
             IbOcaType::try_from(4).unwrap_err().to_string(),
             "Unknown IB OCA type: 4"
         );
-        assert_eq!(IbLiquidity::from(99), IbLiquidity::Unknown);
     }
 }

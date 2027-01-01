@@ -15,27 +15,41 @@
 
 //! Conversion utilities for Interactive Brokers data types.
 
-use std::str::FromStr;
+use std::{str::FromStr, sync::Arc, time::Duration};
 
-use ibapi::market_data::{
-    historical::{
-        BarSize as HistoricalBarSize, BarTimestamp, Duration as IBDuration, HistoricalDataBuilder,
-        ToDuration, WhatToShow as HistoricalWhatToShow,
+use anyhow::Context;
+use futures_util::StreamExt;
+use ibapi::{
+    Client, Error,
+    contracts::{Contract, SecurityType},
+    market_data::{
+        TradingHours,
+        historical::{
+            BarSize as HistoricalBarSize, BarTimestamp, Duration as IBDuration,
+            HistoricalDataBuilder, HistoricalDataFrame, HistoricalTickRows,
+            HistoricalTicksBetweenBuilder, TickBidAsk, TickLast, TicksBetweenError, ToDuration,
+            WhatToShow as HistoricalWhatToShow,
+        },
+        realtime::WhatToShow as RealtimeWhatToShow,
     },
-    realtime::WhatToShow as RealtimeWhatToShow,
+    subscriptions::{Subscription, SubscriptionItem},
 };
-use jiff::{RoundMode, SignedDuration, Timestamp, TimestampRound, Unit};
+use jiff::{
+    RoundMode, SignedDuration, Timestamp, TimestampRound, Unit,
+    civil::{Date, Weekday},
+    tz::{Offset, TimeZone},
+};
 use nautilus_core::{DurationNanos, UnixNanos};
 use nautilus_model::{
-    data::{Bar, BarSpecification, BarType},
+    data::{Bar, BarSpecification, BarType, CustomData, DataType},
     enums::{AssetClass, BarAggregation, PriceType},
     instruments::{Instrument, InstrumentAny},
-    types::{Price, Quantity},
+    types::{Price, Quantity, fixed::FIXED_PRECISION},
 };
 use rust_decimal::{Decimal, RoundingStrategy};
 use time::OffsetDateTime;
 
-use super::cache::is_sentinel_price;
+use crate::{common::enums::IbHistoricalWhatToShow, data_types::InteractiveBrokersVolatilityBar};
 
 /// Converts the prices IB reports for an instrument into the instrument's prices.
 ///
@@ -94,15 +108,6 @@ impl IbPriceConverter {
     #[must_use]
     pub const fn precision(&self) -> u8 {
         self.precision
-    }
-
-    /// Returns whether `ib_price` is IB's no-quote value for a side: -1 without a size, which IB
-    /// reports multiplied by the price magnifier for a magnified contract (-100 for a ZC
-    /// option on delayed data).
-    #[must_use]
-    pub fn is_sentinel(&self, ib_price: f64, size: Option<f64>) -> bool {
-        is_sentinel_price(ib_price, size)
-            || is_sentinel_price(ib_price / f64::from(self.magnifier), size)
     }
 
     /// Converts a price reported by IB into the instrument's price, rounding to the nearest
@@ -214,12 +219,14 @@ pub fn bar_type_to_ib_bar_size(bar_type: &BarType) -> anyhow::Result<HistoricalB
         // Seconds
         (BarAggregation::Second, 1) => HistoricalBarSize::Sec,
         (BarAggregation::Second, 5) => HistoricalBarSize::Sec5,
+        (BarAggregation::Second, 10) => HistoricalBarSize::Sec10,
         (BarAggregation::Second, 15) => HistoricalBarSize::Sec15,
         (BarAggregation::Second, 30) => HistoricalBarSize::Sec30,
         // Minutes
         (BarAggregation::Minute, 1) => HistoricalBarSize::Min,
         (BarAggregation::Minute, 2) => HistoricalBarSize::Min2,
         (BarAggregation::Minute, 3) => HistoricalBarSize::Min3,
+        (BarAggregation::Minute, 4) => HistoricalBarSize::Min4,
         (BarAggregation::Minute, 5) => HistoricalBarSize::Min5,
         (BarAggregation::Minute, 10) => HistoricalBarSize::Min10,
         (BarAggregation::Minute, 15) => HistoricalBarSize::Min15,
@@ -276,29 +283,80 @@ pub(crate) fn ib_serves_historical_price_type(price_type: PriceType) -> bool {
     )
 }
 
-/// Whether IB requires `AGGTRADES` (not `TRADES`) for this request.
-///
-/// TWS rejects `TRADES` for crypto contracts (ZEROHASH/PAXOS) with error 10299 on
-/// both `reqHistoricalData` and `reqRealTimeBars`; crypto trade-price data is served
-/// only under `AGGTRADES`. Non-crypto contracts and non-trade price types are
-/// unaffected. Mirrors the Java engine's `LiveOneMinBarIngestionService.whatToShowFor`.
-#[must_use]
-fn uses_agg_trades(is_crypto: bool, price_type: PriceType) -> bool {
-    is_crypto && price_type == PriceType::Last
-}
-
-/// Convert Nautilus `PriceType` to IB `WhatToShow` for historical bars, mapping crypto
-/// trade-price (`PriceType::Last`) to `AGGTRADES` (see `uses_agg_trades`).
+/// Convert Nautilus `PriceType` to IB `WhatToShow` for historical bars of `security_type`, or
+/// `None` when IB serves no trade prices for it (see [`HistoricalWhatToShow::trades_for`]).
 #[must_use]
 pub fn price_type_to_ib_what_to_show_for_security(
     price_type: PriceType,
-    is_crypto: bool,
-) -> HistoricalWhatToShow {
-    if uses_agg_trades(is_crypto, price_type) {
-        return HistoricalWhatToShow::AggTrades;
+    security_type: &SecurityType,
+) -> Option<HistoricalWhatToShow> {
+    match price_type_to_ib_what_to_show(price_type) {
+        HistoricalWhatToShow::Trades => HistoricalWhatToShow::trades_for(security_type),
+        what_to_show => Some(what_to_show),
+    }
+}
+
+pub(crate) fn bar_request_what_to_show(
+    bar_type: BarType,
+    security_type: &SecurityType,
+    selector: Option<IbHistoricalWhatToShow>,
+) -> anyhow::Result<HistoricalWhatToShow> {
+    let price_type = bar_type.spec().price_type;
+
+    if let Some(selector) = selector {
+        let required_price_type = match selector {
+            IbHistoricalWhatToShow::Bid => PriceType::Bid,
+            IbHistoricalWhatToShow::Ask => PriceType::Ask,
+            IbHistoricalWhatToShow::Midpoint => PriceType::Mid,
+            IbHistoricalWhatToShow::Trades
+            | IbHistoricalWhatToShow::HistoricalVolatility
+            | IbHistoricalWhatToShow::OptionImpliedVolatility => PriceType::Last,
+            IbHistoricalWhatToShow::BidAsk | IbHistoricalWhatToShow::Schedule => {
+                anyhow::bail!("{selector} does not return a single OHLC series")
+            }
+            IbHistoricalWhatToShow::AdjustedLast => {
+                anyhow::bail!("{selector} requires an IB request without an explicit end time")
+            }
+            IbHistoricalWhatToShow::FeeRate => {
+                anyhow::bail!("{selector} is unsupported for historical bars")
+            }
+        };
+        anyhow::ensure!(
+            price_type == required_price_type && !bar_type.is_internally_aggregated(),
+            "{selector} requires an EXTERNAL {required_price_type} bar type: {bar_type}",
+        );
+
+        if selector != IbHistoricalWhatToShow::Trades {
+            return Ok(selector.ibapi_what_to_show());
+        }
     }
 
-    price_type_to_ib_what_to_show(price_type)
+    price_type_to_ib_what_to_show_for_security(price_type, security_type).with_context(|| {
+        format!("Interactive Brokers serves no trade prices for {security_type:?} instruments: {bar_type}")
+    })
+}
+
+/// Convert Nautilus `PriceType` to IB `WhatToShow` for keepUpToDate bar streams of
+/// `security_type`, or `None` when IB serves no trade prices for it (see
+/// [`HistoricalWhatToShow::trades_for_updates`]).
+#[must_use]
+pub fn price_type_to_ib_streamed_what_to_show_for_security(
+    price_type: PriceType,
+    security_type: &SecurityType,
+) -> Option<HistoricalWhatToShow> {
+    match price_type_to_ib_what_to_show(price_type) {
+        HistoricalWhatToShow::Trades => HistoricalWhatToShow::trades_for_updates(security_type),
+        what_to_show => Some(what_to_show),
+    }
+}
+
+/// Whether IB serves historical trade ticks for `security_type`: wherever it serves trade
+/// prices (see [`HistoricalWhatToShow::trades_for`]) except crypto, whose `TRADES` ticks it
+/// refuses with error 10299.
+#[must_use]
+pub fn ib_serves_historical_trade_ticks(security_type: &SecurityType) -> bool {
+    HistoricalWhatToShow::trades_for(security_type).is_some()
+        && !matches!(security_type, SecurityType::Crypto)
 }
 
 /// Convert Nautilus `PriceType` to IB `WhatToShow` for real-time (5-second) bars.
@@ -315,30 +373,25 @@ pub fn price_type_to_ib_realtime_what_to_show(price_type: PriceType) -> Realtime
     }
 }
 
-/// Convert Nautilus `PriceType` to IB `WhatToShow` for real-time (5-second) bars, mapping
-/// crypto trade-price (`PriceType::Last`) to `AGGTRADES` (see `uses_agg_trades`).
+/// Convert Nautilus `PriceType` to IB `WhatToShow` for real-time (5-second) bars of
+/// `security_type`, or `None` when IB serves no trade prices for it (see
+/// [`RealtimeWhatToShow::trades_for`]).
 #[must_use]
 pub fn price_type_to_ib_realtime_what_to_show_for_security(
     price_type: PriceType,
-    is_crypto: bool,
-) -> RealtimeWhatToShow {
-    if uses_agg_trades(is_crypto, price_type) {
-        return RealtimeWhatToShow::AggTrades;
+    security_type: &SecurityType,
+) -> Option<RealtimeWhatToShow> {
+    match price_type_to_ib_realtime_what_to_show(price_type) {
+        RealtimeWhatToShow::Trades => RealtimeWhatToShow::trades_for(security_type),
+        what_to_show => Some(what_to_show),
     }
-
-    price_type_to_ib_realtime_what_to_show(price_type)
 }
 
-/// Implement bar price validation logic.
-/// Matches Python's `_validate_bar_prices` behavior.
-fn _validate_bar_prices(open: &mut f64, high: &mut f64, low: &mut f64, close: &f64) {
+/// Corrects bar prices that are inconsistent with each other, using the close price.
+fn validate_bar_prices(open: &mut f64, high: &mut f64, low: &mut f64, close: &f64) {
     if *high < *low || *high < *open || *high < *close || *low > *open || *low > *close {
-        tracing::warn!(
-            "Invalid bar prices detected: O:{}, H:{}, L:{}, C:{}. Correcting using close price",
-            open,
-            high,
-            low,
-            close
+        log::warn!(
+            "Invalid bar prices detected: O:{open}, H:{high}, L:{low}, C:{close}. Correcting using close price"
         );
         *open = *close;
         *high = *close;
@@ -365,29 +418,24 @@ pub fn ib_bar_to_nautilus_bar(
     );
     let ts_init = ts_event;
 
-    // Validate and correct prices
     let mut open = ib_bar.open;
     let mut high = ib_bar.high;
     let mut low = ib_bar.low;
     let close = ib_bar.close;
-    _validate_bar_prices(&mut open, &mut high, &mut low, &close);
+    validate_bar_prices(&mut open, &mut high, &mut low, &close);
 
-    // Create prices
     let price_type = bar_type.spec().price_type;
     let open_price = prices.bar_price(price_type, open)?;
     let high_price = prices.bar_price(price_type, high)?;
     let low_price = prices.bar_price(price_type, low)?;
     let close_price = prices.bar_price(price_type, close)?;
 
-    // Volume: IB uses -1 for unavailable volume, convert to 0
-    let volume = if ib_bar.volume == -1.0 {
-        0.0
-    } else {
-        ib_bar.volume
+    // IB sends no volume for MIDPOINT, BID and ASK bars
+    let volume = match ib_bar.volume {
+        Some(volume) => Quantity::new_checked(volume, size_precision)
+            .map_err(|e| anyhow::anyhow!("invalid bar volume={volume}: {e}"))?,
+        None => Quantity::zero(size_precision),
     };
-    let volume = Quantity::new_checked(volume, size_precision)
-        .map_err(|e| anyhow::anyhow!("invalid bar volume={volume}: {e}"))?;
-
     Ok(Bar::new(
         bar_type,
         open_price,
@@ -400,31 +448,100 @@ pub fn ib_bar_to_nautilus_bar(
     ))
 }
 
+pub(crate) fn historical_bar_to_nautilus_bar(
+    ib_bar: &ibapi::market_data::historical::Bar,
+    bar_type: BarType,
+    prices: IbPriceConverter,
+    size_precision: u8,
+    what_to_show: HistoricalWhatToShow,
+) -> anyhow::Result<Bar> {
+    if is_volatility_what_to_show(what_to_show) {
+        let rate_bar = ibapi::market_data::historical::Bar {
+            volume: None,
+            ..*ib_bar
+        };
+        ib_bar_to_nautilus_bar(
+            &rate_bar,
+            bar_type,
+            IbPriceConverter::new(FIXED_PRECISION),
+            size_precision,
+        )
+    } else {
+        ib_bar_to_nautilus_bar(ib_bar, bar_type, prices, size_precision)
+    }
+}
+
+/// Returns whether IB serves volatility ratios rather than prices for `what_to_show`.
+pub(crate) fn is_volatility_what_to_show(what_to_show: HistoricalWhatToShow) -> bool {
+    matches!(
+        what_to_show,
+        HistoricalWhatToShow::HistoricalVolatility | HistoricalWhatToShow::OptionImpliedVolatility
+    )
+}
+
+/// Converts bars of volatility ratios, as [`historical_bar_to_nautilus_bar`] returns them for
+/// `what_to_show`, into custom data of `data_type` that no consumer of ordinary bars receives.
+pub(crate) fn volatility_bars(
+    bars: &[Bar],
+    what_to_show: HistoricalWhatToShow,
+    data_type: &DataType,
+) -> Vec<CustomData> {
+    bars.iter()
+        .map(|bar| {
+            let volatility_bar = Arc::new(InteractiveBrokersVolatilityBar {
+                bar_type: bar.bar_type,
+                what_to_show: what_to_show.to_string(),
+                open: bar.open.as_f64(),
+                high: bar.high.as_f64(),
+                low: bar.low.as_f64(),
+                close: bar.close.as_f64(),
+                ts_event: bar.ts_event,
+                ts_init: bar.ts_init,
+            });
+            CustomData::new(volatility_bar, data_type.clone())
+        })
+        .collect()
+}
+
 /// Compute a bar's close timestamp from its open timestamp and [`BarSpecification`].
 ///
-/// Weekly/monthly bars are returned unchanged (IB stamps these at the period end).
+/// An intraday bar closes at the next multiple of its size counted from the Unix epoch. IB
+/// stamps the partial bar after a session open with the open time and ends it on that UTC
+/// grid for every intraday size, whatever the exchange time zone: live on paper TWS, the
+/// first bars after the 14:30 UTC opens of AAPL RTH and ZC, the 22:15 UTC EUR/USD reopen,
+/// and the 03:45 UTC NSE open (UTC+5:30) were followed by bars stamped at the next UTC
+/// multiple for 30-minute to 8-hour sizes. Every IB intraday size divides a day.
+///
+/// Daily bars close one nanosecond before the next day. Weekly/monthly bars are returned
+/// unchanged (IB stamps these at the period end).
 #[must_use]
 pub fn bar_close_from_open(open: UnixNanos, spec: &BarSpecification) -> UnixNanos {
-    let is_day = spec.aggregation == BarAggregation::Day;
-
-    let duration = match spec.aggregation {
-        BarAggregation::Second
-        | BarAggregation::Minute
-        | BarAggregation::Hour
-        | BarAggregation::Day => spec.timedelta(),
+    let is_day = match spec.aggregation {
+        BarAggregation::Second | BarAggregation::Minute | BarAggregation::Hour => false,
+        BarAggregation::Day => true,
         _ => return open,
     };
 
-    let Ok(duration) = DurationNanos::try_from(duration) else {
+    let Ok(duration) = DurationNanos::try_from(spec.timedelta()) else {
         return open;
     };
 
-    let close = open.saturating_add(duration);
     if is_day {
-        close.saturating_sub(DurationNanos::new(1))
-    } else {
-        close
+        return open
+            .saturating_add(duration)
+            .saturating_sub(DurationNanos::new(1));
     }
+
+    let step = duration.as_u64();
+    if step == 0 {
+        return open;
+    }
+
+    UnixNanos::from(
+        (open.as_u64() / step)
+            .saturating_add(1)
+            .saturating_mul(step),
+    )
 }
 
 /// Convert IB historical bar timestamp to `UnixNanos`.
@@ -443,8 +560,7 @@ pub fn ib_timestamp_to_unix_nanos(dt: &OffsetDateTime) -> UnixNanos {
     UnixNanos::from(timestamp as u64)
 }
 
-/// Converts a historical row timestamp before it can affect paging or range filtering.
-/// ibapi decodes missing or invalid timestamps as a datetime at the Unix epoch.
+/// Converts an IB historical timestamp into the Nautilus timestamp range.
 pub(crate) fn historical_timestamp_to_unix_nanos(
     timestamp: BarTimestamp,
 ) -> anyhow::Result<UnixNanos> {
@@ -463,165 +579,133 @@ pub(crate) fn historical_timestamp_to_unix_nanos(
         .map_err(|_| anyhow::anyhow!("IB historical timestamp {dt} is out of range"))
 }
 
+pub(crate) fn historical_tick_timestamp(
+    timestamp: OffsetDateTime,
+    previous: &mut Option<UnixNanos>,
+) -> anyhow::Result<UnixNanos> {
+    let current = historical_timestamp_to_unix_nanos(timestamp.into())?;
+    anyhow::ensure!(
+        previous.is_none_or(|previous| previous <= current),
+        "IB historical ticks are out of timestamp order"
+    );
+    *previous = Some(current);
+    Ok(current)
+}
+
 /// Convert `Timestamp` to `OffsetDateTime`.
 pub fn jiff_to_ib_datetime(dt: &Timestamp) -> OffsetDateTime {
     OffsetDateTime::from_unix_timestamp_nanos(dt.as_nanosecond())
         .unwrap_or_else(|_| OffsetDateTime::now_utc())
 }
 
-/// Calculate duration segments for IB historical data request.
+/// Builds a request that pages backward through the ticks in `[start, end]`, keeping the latest
+/// `limit` of them when given, or through the latest `limit` ticks at or before `end` without a
+/// start. Without a start or a limit, paging goes back to the earliest tick IB serves.
 ///
-/// Splits the range into year, day and second durations ending at calendar-time
-/// offsets from `end`.
-pub fn calculate_duration_segments(
+/// The pager excludes its upper bound. Moving it one nanosecond past the requested end keeps
+/// the tick at an exact second.
+pub(crate) fn page_historical_ticks<'a>(
+    client: &'a Client,
+    contract: &'a Contract,
     start: Option<Timestamp>,
-    end: Option<Timestamp>,
-    duration: Option<IBDuration>,
-) -> Vec<(Timestamp, IBDuration)> {
-    let end = end.unwrap_or_else(Timestamp::now);
-
-    if let Some(duration) = duration {
-        return vec![(end, duration)];
-    }
-
-    let Some(start) = start else {
-        return vec![(end, 1.days())];
-    };
-
-    let mut results = Vec::new();
-    let duration = end.duration_since(start);
-    let mut total_seconds = duration.as_secs();
-    if duration.subsec_nanos() > 0 {
-        total_seconds += 1;
-    }
-
-    if total_seconds <= 0 {
-        return results;
-    }
-
-    let years = total_seconds / (365 * 24 * 3600);
-    total_seconds %= 365 * 24 * 3600;
-    let days = total_seconds / (24 * 3600);
-    total_seconds %= 24 * 3600;
-    let seconds = total_seconds;
-
-    if years > 0 {
-        results.push((end, (years as i32).years()));
-    }
-
-    if days > 0 {
-        let minus_years_duration = jiff::SignedDuration::from_hours(24 * (years * 365));
-        let minus_years_date = end - minus_years_duration;
-        results.push((minus_years_date, (days as i32).days()));
-    }
-
-    if seconds > 0 {
-        let minus_years_duration = jiff::SignedDuration::from_hours(24 * (years * 365));
-        let minus_days_duration = jiff::SignedDuration::from_hours(24 * (days));
-        let minus_days_date = end - minus_years_duration - minus_days_duration;
-        results.push((minus_days_date, (seconds as i32).seconds()));
-    }
-
-    results
-}
-
-/// Return whether a backward historical tick request needs another page.
-#[must_use]
-pub(crate) fn should_continue_historical_tick_pagination(
-    current_start_date: Option<Timestamp>,
-    current_end_date: Option<Timestamp>,
-    current_len: usize,
+    end: Timestamp,
     limit: Option<usize>,
-) -> bool {
-    limit.is_none_or(|limit| current_len < limit)
-        && current_start_date
-            .zip(current_end_date)
-            .is_none_or(|(start, end)| end > start)
+) -> HistoricalTicksBetweenBuilder<'a, Client> {
+    let end = start.map_or(end, |start| end.max(start));
+    let end = end
+        .checked_add(SignedDuration::from_nanos(1))
+        .unwrap_or(Timestamp::MAX);
+    let end = jiff_to_ib_datetime(&end);
+
+    match start {
+        Some(start) => {
+            let paged = client
+                .historical_ticks(contract)
+                .between(jiff_to_ib_datetime(&start), end);
+
+            match limit {
+                Some(limit) => paged.limit(limit),
+                None => paged,
+            }
+        }
+        None => client
+            .historical_ticks(contract)
+            .latest(limit.unwrap_or(usize::MAX), end),
+    }
 }
 
-/// Returns the end of the first backward historical tick request covering ticks up to `end`.
-///
-/// IB reads a historical ticks end at whole seconds and leaves out ticks in that second, so the
-/// request ends at the second after the one holding `end`.
-pub(crate) fn historical_tick_request_end(end: Timestamp) -> Timestamp {
-    truncate_to_second(end).unwrap_or(end) + SignedDuration::from_secs(1)
-}
-
-/// What a backward historical tick pagination does after adding a page.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TickPageOutcome {
-    /// The next page ends at this page's earliest second.
-    Continue,
-    /// The page reached the start of the window.
-    ReachedStart,
-    /// The ticks reached the record limit.
-    LimitReached,
-    /// IB returned no ticks before the requested end.
-    Empty,
-    /// The page did not precede the requested end, so the end could not move back.
-    Stalled,
-}
-
-/// Add a historical tick page and move the next request's end to its earliest tick's second.
-///
-/// Returns [`TickPageOutcome::Continue`] when the pagination needs another page, otherwise why it
-/// stops.
-#[allow(clippy::too_many_arguments)] // The parameters describe one pagination transition.
-pub(crate) fn extend_historical_tick_batch<T>(
-    all_ticks: &mut Vec<T>,
-    batch_ticks: Vec<T>,
-    current_start_date: Option<Timestamp>,
-    current_end_date: &mut Option<Timestamp>,
-    start_nanos: Option<UnixNanos>,
-    end_nanos: Option<UnixNanos>,
+pub(crate) fn retain_interrupted_bid_ask_ticks(
+    error: &mut TicksBetweenError<TickBidAsk>,
+    start: Option<Timestamp>,
+    end: Timestamp,
     limit: Option<usize>,
-    ts_event: impl Fn(&T) -> UnixNanos,
-) -> TickPageOutcome {
-    // IB returns every tick of a page's earliest second and leaves out the end second of a
-    // request, so the next page ends at that earliest second without overlapping this one
-    let Some(min_ts_nanos) = batch_ticks.iter().map(&ts_event).min() else {
-        return TickPageOutcome::Empty;
-    };
-    let Some(new_end) = Timestamp::from_nanosecond(i128::from(min_ts_nanos.as_u64()))
-        .ok()
-        .and_then(truncate_to_second)
-    else {
-        return TickPageOutcome::Stalled;
-    };
-
-    // A page at or past the requested end cannot move the end back
-    if current_end_date.is_some_and(|end| new_end >= end) {
-        tracing::warn!(
-            "Historical tick pagination stopped: page starting {new_end} does not precede the \
-             requested end"
-        );
-        retain_historical_ticks_in_range(all_ticks, start_nanos, end_nanos, &ts_event);
-        return TickPageOutcome::Stalled;
-    }
-
-    *current_end_date = Some(new_end);
-
-    all_ticks.extend(batch_ticks);
-    if current_start_date.is_some_and(|start| new_end <= start) {
-        retain_historical_ticks_in_range(all_ticks, start_nanos, end_nanos, &ts_event);
-        return TickPageOutcome::ReachedStart;
-    }
-
-    if limit.is_none_or(|limit| all_ticks.len() < limit) {
-        TickPageOutcome::Continue
-    } else {
-        TickPageOutcome::LimitReached
-    }
+) -> Option<&mut Vec<TickBidAsk>> {
+    retain_tick_error(
+        error,
+        start,
+        end,
+        limit,
+        |tick| tick.time,
+        |rows| match rows {
+            HistoricalTickRows::BidAsk(ticks) => Some(ticks),
+            _ => None,
+        },
+    )
 }
 
-fn truncate_to_second(timestamp: Timestamp) -> Option<Timestamp> {
-    timestamp
-        .round(
-            TimestampRound::new()
-                .smallest(Unit::Second)
-                .mode(RoundMode::Trunc),
-        )
-        .ok()
+pub(crate) fn retain_interrupted_trade_ticks(
+    error: &mut TicksBetweenError<TickLast>,
+    start: Option<Timestamp>,
+    end: Timestamp,
+    limit: Option<usize>,
+) -> Option<&mut Vec<TickLast>> {
+    retain_tick_error(
+        error,
+        start,
+        end,
+        limit,
+        |tick| tick.time,
+        |rows| match rows {
+            HistoricalTickRows::Trades(ticks) => Some(ticks),
+            _ => None,
+        },
+    )
+}
+
+fn retain_tick_error<T>(
+    result: &mut TicksBetweenError<T>,
+    start: Option<Timestamp>,
+    end: Timestamp,
+    limit: Option<usize>,
+    timestamp: impl Fn(&T) -> OffsetDateTime,
+    rows: impl FnOnce(&mut HistoricalTickRows) -> Option<&mut Vec<T>>,
+) -> Option<&mut Vec<T>> {
+    let mut interrupted = match &mut result.error {
+        Error::TicksInterrupted(partial) => rows(&mut partial.ticks),
+        _ => None,
+    };
+
+    if let Some(ticks) = interrupted.as_mut() {
+        let start = start.as_ref().map(jiff_to_ib_datetime);
+        let end = jiff_to_ib_datetime(&end);
+        ticks.retain(|tick| {
+            let time = timestamp(tick);
+            start.is_none_or(|start| time >= start)
+                && time <= end
+                && result.from.is_none_or(|from| time < from)
+        });
+    }
+
+    if let Some(limit) = limit {
+        result
+            .ticks
+            .drain(..result.ticks.len().saturating_sub(limit));
+        if let Some(ticks) = interrupted.as_mut() {
+            let remaining = limit - result.ticks.len();
+            ticks.drain(..ticks.len().saturating_sub(remaining));
+        }
+    }
+    interrupted
 }
 
 /// Retain historical ticks within the inclusive requested range.
@@ -653,26 +737,197 @@ pub(crate) enum BarRequestRange {
 }
 
 impl BarRequestRange {
-    /// Returns the requests fetching this range of bars of `spec`, latest first.
-    ///
-    /// Each request keeps only the bars IB stamps within its own bounds, so consecutive requests
-    /// fetch every bar of the range once.
-    #[must_use]
-    pub(crate) fn requests(self, spec: &BarSpecification) -> Vec<BarRequest> {
+    pub(crate) fn validate_duration(self, spec: &BarSpecification) -> anyhow::Result<()> {
+        if let (Self::Ending(_, duration), Some(max_span)) = (self, max_request_span(spec)) {
+            let duration = duration.to_string();
+            if let Some((count, unit)) = duration.split_once(' ')
+                && let Ok(count) = count.parse::<i64>()
+                && (count > max_span.as_secs()
+                    || count > 0 && matches!(unit, "D" | "W" | "M" | "Y"))
+            {
+                let max_seconds = max_span.as_secs();
+                anyhow::bail!(
+                    "One-second historical bars support a duration of at most {max_seconds} S. \
+                     For continuous futures, a start/end range must start within {max_seconds} S of the current time. \
+                     For longer requests on other contracts, use a start/end range"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn requests(self, spec: &BarSpecification, continuous: bool) -> Vec<BarRequest> {
         match self {
             Self::Between(start, end) => {
                 let (from, to) = between_bounds(start, end, spec);
-                between_requests(from, to, max_request_span(spec))
+                if continuous {
+                    (from < to)
+                        .then_some(BarRequest::Continuous(from, to))
+                        .into_iter()
+                        .collect()
+                } else {
+                    between_requests(from, to, max_request_span(spec))
+                }
             }
             Self::Ending(end, duration) => vec![BarRequest::Ending(end, duration)],
         }
     }
 
-    /// Returns whether this range keeps a bar closing at `ts_event`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn download_bars<'a>(
+        self,
+        client: &Client,
+        mut request: impl FnMut() -> HistoricalDataBuilder<'a, Client>,
+        bar_type: BarType,
+        prices: IbPriceConverter,
+        size_precision: u8,
+        what_to_show: HistoricalWhatToShow,
+        requested_at: UnixNanos,
+        trading_hours: TradingHours,
+        security_type: Option<&SecurityType>,
+        us_listing: bool,
+        continuous: bool,
+        timeout: Duration,
+    ) -> anyhow::Result<Vec<Bar>> {
+        self.validate_duration(&bar_type.spec())?;
+        let requests = self.requests(&bar_type.spec(), continuous);
+        let mut bars = Vec::new();
+        let mut no_data = None;
+        let mut has_reply = false;
+
+        for (index, page) in requests.iter().enumerate() {
+            if index > 0 {
+                tokio::time::sleep(BAR_PAGE_INTERVAL).await;
+            }
+            let download = page.download(client, &mut request, timeout).await;
+            match download.end {
+                Ok(_) => has_reply = true,
+                Err(Error::Notice(notice)) if requests.len() > 1 && is_empty_bar_page(&notice) => {
+                    no_data.get_or_insert(notice);
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            }
+
+            for raw in &download.bars {
+                if page.keeps(raw)? {
+                    let bar = historical_bar_to_nautilus_bar(
+                        raw,
+                        bar_type,
+                        prices,
+                        size_precision,
+                        what_to_show,
+                    )?;
+
+                    if self.contains_bar(
+                        &bar,
+                        requested_at,
+                        trading_hours,
+                        security_type,
+                        us_listing,
+                    ) {
+                        bars.push(bar);
+                    }
+                }
+            }
+        }
+
+        if !has_reply && let Some(notice) = no_data {
+            return Err(Error::Notice(notice).into());
+        }
+        Ok(bars)
+    }
+
+    /// Keeps a weekly or monthly bar only once its UTC period is complete at the request time and
+    /// the window end, as IB builds the bar of a period from the part before them. The period is
+    /// complete when it has ended, or, outside crypto, when only Saturdays and Sundays remain. A
+    /// window end includes its last second. The request time counts from an hour earlier, as US
+    /// extended hours run to 01:00 UTC in winter. A window end of a US stock request with extended
+    /// hours completes a day only from 20:00 New York time, where that day's session ends. IB dates
+    /// those bars by session, so their timestamps still use the requested bounds.
+    pub(crate) fn contains_bar(
+        self,
+        bar: &Bar,
+        requested_at: UnixNanos,
+        trading_hours: TradingHours,
+        security_type: Option<&SecurityType>,
+        us_listing: bool,
+    ) -> bool {
+        if !self.contains(bar.ts_event, requested_at) {
+            return false;
+        }
+        let aggregation = bar.bar_type.spec().aggregation;
+        if !matches!(aggregation, BarAggregation::Week | BarAggregation::Month) {
+            return true;
+        }
+
+        let requested_at = Timestamp::from(requested_at);
+        let requested_at = requested_at
+            .checked_sub(SignedDuration::from_hours(1))
+            .unwrap_or(requested_at);
+        let requested_date = Offset::UTC.to_datetime(requested_at).date();
+        // The first day whose data the request may lack
+        let data_end = match self {
+            Self::Between(_, Some(end)) | Self::Ending(Some(end), _) => {
+                let end = end.checked_add(SignedDuration::from_secs(1)).unwrap_or(end);
+                let end_date = if trading_hours == TradingHours::Extended
+                    && security_type == Some(&SecurityType::Stock)
+                    && us_listing
+                {
+                    let new_york = TimeZone::get("America/New_York")
+                        .expect("the bundled time zone database has New York");
+                    // Four hours ahead, the New York clock reaches midnight at 20:00
+                    end.to_zoned(new_york)
+                        .datetime()
+                        .saturating_add(SignedDuration::from_hours(4))
+                        .date()
+                } else {
+                    Offset::UTC.to_datetime(end).date()
+                };
+                requested_date.min(end_date)
+            }
+            Self::Between(_, None) | Self::Ending(None, _) => requested_date,
+        };
+        let date = Offset::UTC
+            .to_datetime(Timestamp::from(bar.ts_event))
+            .date();
+        let in_bar_period = |day: Date| {
+            if aggregation == BarAggregation::Week {
+                let bar_week = date.iso_week_date();
+                let week = day.iso_week_date();
+                (week.year(), week.week()) <= (bar_week.year(), bar_week.week())
+            } else {
+                day.first_of_month() <= date.first_of_month()
+            }
+        };
+        let trades_weekends = security_type == Some(&SecurityType::Crypto);
+        let mut remaining = data_end;
+
+        while in_bar_period(remaining) {
+            if trades_weekends
+                || !matches!(remaining.weekday(), Weekday::Saturday | Weekday::Sunday)
+            {
+                return false;
+            }
+            let Ok(next) = remaining.tomorrow() else {
+                break;
+            };
+            remaining = next;
+        }
+        true
+    }
+
+    /// Returns whether this range, requested at `requested_at`, keeps a bar closing at
+    /// `ts_event`.
     ///
-    /// A duration range keeps every bar IB returns.
+    /// IB also returns the bar still open at the request time, so a bar closing after
+    /// `requested_at` is dropped. A duration range keeps every other bar IB returns.
     #[must_use]
-    pub(crate) fn contains(self, ts_event: UnixNanos) -> bool {
+    pub(crate) fn contains(self, ts_event: UnixNanos, requested_at: UnixNanos) -> bool {
+        if ts_event > requested_at {
+            return false;
+        }
+
         match self {
             Self::Between(start, end) => {
                 let ts_event = Timestamp::from(ts_event);
@@ -687,31 +942,102 @@ impl BarRequestRange {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum BarRequest {
     /// The bars IB stamps in `[from, to)`, fetched as [`HistoricalDataBuilder::between`] fetches
-    /// them (see [`BarRequest::apply`]).
+    /// them, while preserving the bounds IB returns.
     Between(Timestamp, Timestamp),
+    Continuous(Timestamp, Timestamp),
     /// The bars over a duration ending at an end time, or at the current time when `None`.
     Ending(Option<Timestamp>, IBDuration),
 }
 
 impl BarRequest {
-    /// Returns `request` set to fetch these bars.
-    ///
-    /// A `between` request asks for the duration ibapi's `between` asks for, ending at `to`, and
-    /// [`keeps`](Self::keeps) drops the bars outside `[from, to)` as `between` does. Going around
-    /// `between` keeps the window's start and end that IB sends with `HistoricalDataEnd`: `between`
-    /// overwrites them with the requested bounds, which hides a download that ended before it.
-    pub(crate) fn apply<'a, C>(
+    pub(crate) async fn download<'a>(
         self,
-        request: HistoricalDataBuilder<'a, C>,
-    ) -> HistoricalDataBuilder<'a, C> {
-        match self {
-            Self::Between(from, to) => request
-                .duration(covering_duration(to.duration_since(from)))
-                .ending(jiff_to_ib_datetime(&to)),
-            Self::Ending(Some(end), duration) => {
-                request.duration(duration).ending(jiff_to_ib_datetime(&end))
+        client: &Client,
+        mut request: impl FnMut() -> HistoricalDataBuilder<'a, Client>,
+        timeout: Duration,
+    ) -> BarPage {
+        let mut deadline = None;
+        let mut reconnect_deadline = None;
+
+        loop {
+            let (sent_tx, mut sent_rx) = tokio::sync::oneshot::channel();
+            let mut sent = Some(sent_tx);
+            let request = request().on_sent(move |_| {
+                if let Some(sent) = sent.take() {
+                    let _ = sent.send(tokio::time::Instant::now());
+                }
+            });
+            let opened = match deadline {
+                Some(expires) => tokio::time::timeout_at(expires, self.subscribe(request))
+                    .await
+                    .unwrap_or(Err(Error::Timeout)),
+                None => self.subscribe(request).await,
+            };
+
+            if let Ok(sent_at) = sent_rx.try_recv() {
+                deadline.get_or_insert(sent_at + timeout);
             }
-            Self::Ending(None, duration) => request.duration(duration),
+            let expires = deadline.unwrap_or_else(|| {
+                *reconnect_deadline.get_or_insert_with(|| tokio::time::Instant::now() + timeout)
+            });
+            let (bars, end) = match opened {
+                Ok(subscription) => read_bar_page(subscription, expires).await,
+                Err(e) => (None, Err(e)),
+            };
+
+            // Once a page has started, return its rows with any failure. Resend only when the
+            // transport drops before the first frame.
+            if bars.is_some() || !end.as_ref().is_err_and(|e| e.is_connection_lost()) {
+                return BarPage {
+                    bars: bars.unwrap_or_default(),
+                    end,
+                };
+            }
+
+            match tokio::time::timeout_at(expires, client.wait_connected()).await {
+                Ok(Ok(())) if tokio::time::Instant::now() < expires => {}
+                Ok(Err(e)) => {
+                    return BarPage {
+                        bars: Vec::new(),
+                        end: Err(e),
+                    };
+                }
+                _ => {
+                    return BarPage {
+                        bars: Vec::new(),
+                        end: Err(Error::Timeout),
+                    };
+                }
+            }
+        }
+    }
+
+    async fn subscribe(
+        self,
+        request: HistoricalDataBuilder<'_, Client>,
+    ) -> Result<Subscription<HistoricalDataFrame>, Error> {
+        match self {
+            Self::Between(from, to) => {
+                request
+                    .duration(covering_duration(to.duration_since(from)))
+                    .ending(jiff_to_ib_datetime(&to))
+                    .subscribe()
+                    .await
+            }
+            Self::Continuous(from, to) => {
+                request
+                    .between(jiff_to_ib_datetime(&from), jiff_to_ib_datetime(&to))
+                    .subscribe()
+                    .await
+            }
+            Self::Ending(Some(end), duration) => {
+                request
+                    .duration(duration)
+                    .ending(jiff_to_ib_datetime(&end))
+                    .subscribe()
+                    .await
+            }
+            Self::Ending(None, duration) => request.duration(duration).subscribe().await,
         }
     }
 
@@ -719,15 +1045,69 @@ impl BarRequest {
     /// `[from, to)`, and a duration request every bar. A missing or invalid timestamp fails the
     /// row before either request filters it.
     pub(crate) fn keeps(self, bar: &ibapi::market_data::historical::Bar) -> anyhow::Result<bool> {
-        let stamp = historical_timestamp_to_unix_nanos(bar.date)?;
+        let stamp = Timestamp::from(historical_timestamp_to_unix_nanos(bar.date)?);
         Ok(match self {
-            Self::Between(from, to) => {
-                let stamp = Timestamp::from(stamp);
-                from <= stamp && stamp < to
-            }
+            Self::Between(from, to) | Self::Continuous(from, to) => from <= stamp && stamp < to,
             Self::Ending(..) => true,
         })
     }
+}
+
+pub(crate) const BAR_PAGE_INTERVAL: Duration = Duration::from_millis(500);
+
+type BarBounds = (OffsetDateTime, OffsetDateTime);
+
+pub(crate) struct BarPage {
+    pub(crate) bars: Vec<ibapi::market_data::historical::Bar>,
+    pub(crate) end: Result<BarBounds, Error>,
+}
+
+pub(crate) fn is_empty_bar_page(notice: &ibapi::notices::Notice) -> bool {
+    let message = notice
+        .message
+        .strip_prefix("Historical Market Data Service error message:")
+        .unwrap_or(&notice.message)
+        .trim();
+    notice.code == 162 && message.split(':').next() == Some("HMDS query returned no data")
+}
+
+async fn read_bar_page(
+    mut subscription: Subscription<HistoricalDataFrame>,
+    deadline: tokio::time::Instant,
+) -> (
+    Option<Vec<ibapi::market_data::historical::Bar>>,
+    Result<BarBounds, Error>,
+) {
+    let mut bars = None;
+    let end = loop {
+        if tokio::time::Instant::now() >= deadline {
+            break Err(Error::Timeout);
+        }
+
+        match tokio::time::timeout_at(deadline, subscription.next()).await {
+            Ok(Some(Ok(SubscriptionItem::Data(HistoricalDataFrame::Bars(rows)))))
+                if bars.is_none() =>
+            {
+                bars = Some(rows);
+            }
+            Ok(Some(Ok(SubscriptionItem::Data(HistoricalDataFrame::End { start, end }))))
+                if bars.is_some() =>
+            {
+                break Ok((start, end));
+            }
+            Ok(Some(Ok(SubscriptionItem::Notice(_)))) => {}
+            Ok(Some(Ok(SubscriptionItem::Gap(gap)))) => break Err(Error::Gap(gap)),
+            Ok(Some(Ok(_))) => {
+                break Err(Error::UnexpectedResponse(
+                    "Invalid historical bar page".into(),
+                ));
+            }
+            Ok(Some(Err(e))) => break Err(e),
+            Ok(None) => break Err(Error::UnexpectedEndOfStream),
+            Err(_) => break Err(Error::Timeout),
+        }
+    };
+    (bars, end)
 }
 
 /// Returns the IB duration covering a wall-clock `span` that ends at a request's end, as ibapi
@@ -852,16 +1232,16 @@ fn round_to_second(timestamp: Timestamp, mode: RoundMode) -> Timestamp {
         .expect("a request bound rounds to a second within range")
 }
 
-/// Returns the time range of an IB historical bars request, or `None` when there is nothing to
-/// fetch. An absent `end` is the current time.
+/// Returns the time range of an IB historical bars request, or `None` when it holds no time. An
+/// absent `end` is the current time.
 ///
-/// A request with a start fetches the bars closing in `[start, end]` through `between` requests
-/// (see [`BarRequestRange::requests`]): IB counts durations in trading time, so durations ending
-/// at calendar-time offsets leave gaps between them. Equal bounds fetch the bar closing then.
+/// A request with a start fetches the bars closing in `[start, end]` through a `between` request
+/// (see [`BarRequestRange::requests`]): IB counts durations in trading time, so durations ending at
+/// calendar-time offsets leave gaps between them. Equal bounds fetch the bar closing then.
 ///
-/// For continuous futures the end date is dropped and only the first duration segment is
-/// kept (IB rejects an explicit end date with error 10339), logging a warning when the
-/// requested range cannot be honored.
+/// Continuous futures reject an explicit end date with IB error 10339. For a `between` request,
+/// ibapi requests bars from `start` to the current time and drops bars after `end`. A duration
+/// request ends at the current time and logs a warning if the requested end is in the past.
 #[must_use]
 pub(crate) fn bar_request_range(
     start: Option<Timestamp>,
@@ -869,46 +1249,37 @@ pub(crate) fn bar_request_range(
     duration: Option<IBDuration>,
     is_continuous_future: bool,
 ) -> Option<BarRequestRange> {
-    if !is_continuous_future
-        && duration.is_none()
+    if duration.is_none()
         && let Some(start) = start
     {
         return (start <= end.unwrap_or_else(Timestamp::now))
             .then_some(BarRequestRange::Between(start, end));
     }
 
-    let segments = calculate_duration_segments(start, end, duration);
+    let duration = duration.unwrap_or_else(|| 1.days());
 
     if is_continuous_future {
-        // Treat end dates within the last second as "now" so requests whose
-        // end defaults to the current time do not trigger a spurious warning.
-        let now = Timestamp::now();
-        let end_in_past = segments
-            .first()
-            .is_some_and(|(end, _)| *end < now - jiff::SignedDuration::from_secs(1));
-
-        if end_in_past || segments.len() > 1 {
-            tracing::warn!(
+        // Treat end dates within the last second as current for the warning
+        if end.is_some_and(|end| end < Timestamp::now() - SignedDuration::from_secs(1)) {
+            log::warn!(
                 "Continuous futures cannot use an explicit end_date_time (IB error 10339); \
-                 the request is anchored to the current time using only the first duration \
-                 segment, so the returned bars may not cover the full requested range"
+                 the duration request ends at the current time, so the returned bars may not \
+                 cover the requested range"
             );
         }
 
-        return segments
-            .first()
-            .map(|(_, duration)| BarRequestRange::Ending(None, *duration));
+        return Some(BarRequestRange::Ending(None, duration));
     }
 
-    segments
-        .first()
-        .map(|(end, duration)| BarRequestRange::Ending(Some(*end), *duration))
+    let end = end.unwrap_or_else(Timestamp::now);
+    Some(BarRequestRange::Ending(Some(end), duration))
 }
 
 #[cfg(test)]
 mod tests {
     use std::cmp::Ordering;
 
+    use nautilus_core::time::AtomicTime;
     use nautilus_model::{
         data::{BarSpecification, BarType},
         enums::{AggregationSource, BarAggregation, PriceType},
@@ -918,12 +1289,399 @@ mod tests {
     };
     use rstest::rstest;
     use time::macros::datetime;
+    use tokio::io::AsyncWriteExt;
 
     use super::*;
-    use crate::stubs::{IbExchange, currency_pair, with_ib_replay};
+    use crate::stubs::{
+        IbExchange, accept_fake_tws, currency_pair, frame_message_id, historical_batch_frames,
+        proto_varint_value, read_ib_frame, with_ib_replay,
+    };
 
     fn create_test_instrument_id() -> InstrumentId {
         InstrumentId::new(Symbol::from("AAPL"), Venue::from("NASDAQ"))
+    }
+
+    #[rstest]
+    #[case::monday(
+        BarAggregation::Week,
+        "2026-11-23T21:20:00Z",
+        "2026-11-23T21:20:00Z",
+        "2026-11-23T00:00:00Z",
+        false
+    )]
+    #[case::saturday_in_same_week(
+        BarAggregation::Week,
+        "2026-11-21T12:00:00Z",
+        "2026-11-21T12:00:00Z",
+        "2026-11-20T00:00:00Z",
+        true
+    )]
+    #[case::saturday_a_month_later(
+        BarAggregation::Week,
+        "2026-11-21T12:00:00Z",
+        "2026-12-21T12:00:00Z",
+        "2026-11-20T00:00:00Z",
+        true
+    )]
+    #[case::month_end_on_saturday(
+        BarAggregation::Month,
+        "2026-10-31T12:00:00Z",
+        "2026-10-31T12:00:00Z",
+        "2026-10-30T00:00:00Z",
+        true
+    )]
+    #[case::after_month_end(
+        BarAggregation::Month,
+        "2026-10-31T12:00:00Z",
+        "2026-11-01T00:00:00Z",
+        "2026-10-30T00:00:00Z",
+        true
+    )]
+    #[case::weekly_boundary(
+        BarAggregation::Week,
+        "2026-11-21T12:00:00Z",
+        "2026-11-23T00:00:00Z",
+        "2026-11-20T00:00:00Z",
+        true
+    )]
+    #[case::saturday_before_winter_close(
+        BarAggregation::Week,
+        "2026-11-21T00:30:00Z",
+        "2026-11-21T00:30:00Z",
+        "2026-11-20T00:00:00Z",
+        false
+    )]
+    #[case::saturday_at_winter_close(
+        BarAggregation::Week,
+        "2026-11-21T01:00:00Z",
+        "2026-11-21T01:00:00Z",
+        "2026-11-20T00:00:00Z",
+        true
+    )]
+    #[case::saturday_in_summer_before_0100(
+        BarAggregation::Week,
+        "2026-10-24T00:59:59Z",
+        "2026-10-24T00:59:59Z",
+        "2026-10-23T00:00:00Z",
+        false
+    )]
+    #[case::saturday_in_summer_at_0100(
+        BarAggregation::Week,
+        "2026-10-24T01:00:00Z",
+        "2026-10-24T01:00:00Z",
+        "2026-10-23T00:00:00Z",
+        true
+    )]
+    #[case::month_before_last_session_close(
+        BarAggregation::Month,
+        "2026-12-01T00:59:59Z",
+        "2026-12-01T00:59:59Z",
+        "2026-11-30T00:00:00Z",
+        false
+    )]
+    #[case::month_at_last_session_close(
+        BarAggregation::Month,
+        "2026-12-01T01:00:00Z",
+        "2026-12-01T01:00:00Z",
+        "2026-11-30T00:00:00Z",
+        true
+    )]
+    #[case::week_end_mid_week(
+        BarAggregation::Week,
+        "2026-11-18T12:00:00Z",
+        "2026-12-21T12:00:00Z",
+        "2026-11-17T00:00:00Z",
+        false
+    )]
+    #[case::week_end_on_next_monday(
+        BarAggregation::Week,
+        "2026-11-23T00:00:00Z",
+        "2026-12-21T12:00:00Z",
+        "2026-11-20T00:00:00Z",
+        true
+    )]
+    #[case::month_end_mid_month(
+        BarAggregation::Month,
+        "2026-11-14T12:00:00Z",
+        "2026-12-21T12:00:00Z",
+        "2026-11-13T00:00:00Z",
+        false
+    )]
+    #[case::month_end_on_next_first(
+        BarAggregation::Month,
+        "2026-11-01T00:00:00Z",
+        "2026-12-21T12:00:00Z",
+        "2026-10-30T00:00:00Z",
+        true
+    )]
+    #[case::week_end_on_friday_evening(
+        BarAggregation::Week,
+        "2026-11-20T22:00:00Z",
+        "2026-12-21T12:00:00Z",
+        "2026-11-20T00:00:00Z",
+        false
+    )]
+    #[case::week_end_in_last_second_of_friday(
+        BarAggregation::Week,
+        "2026-11-20T23:59:59Z",
+        "2026-12-21T12:00:00Z",
+        "2026-11-20T00:00:00Z",
+        true
+    )]
+    #[case::month_end_in_last_second(
+        BarAggregation::Month,
+        "2026-11-30T23:59:59Z",
+        "2026-12-21T12:00:00Z",
+        "2026-11-30T00:00:00Z",
+        true
+    )]
+    #[case::month_end_a_second_early(
+        BarAggregation::Month,
+        "2026-11-30T23:59:58Z",
+        "2026-12-21T12:00:00Z",
+        "2026-11-30T00:00:00Z",
+        false
+    )]
+    #[case::month_requested_in_last_second(
+        BarAggregation::Month,
+        "2026-11-30T23:59:59Z",
+        "2026-11-30T23:59:59Z",
+        "2026-11-30T00:00:00Z",
+        false
+    )]
+    fn test_regression_calendar_bar_uses_request_clock(
+        #[case] aggregation: BarAggregation,
+        #[case] end: &str,
+        #[case] now: &str,
+        #[case] stamp: &str,
+        #[case] expected: bool,
+    ) {
+        let now = UnixNanos::from(timestamp(now));
+        let clock = AtomicTime::new(false, now);
+        let end = timestamp(end);
+        let start = timestamp("2026-10-01T00:00:00Z");
+        let bar_type = BarType::new(
+            create_test_instrument_id(),
+            BarSpecification::new(1, aggregation, PriceType::Last),
+            AggregationSource::External,
+        );
+        let ts_event = UnixNanos::from(timestamp(stamp));
+        let price = Price::from("200.00");
+        let bar = Bar::new(
+            bar_type,
+            price,
+            price,
+            price,
+            price,
+            Quantity::from(1),
+            ts_event,
+            now,
+        );
+
+        let between = BarRequestRange::Between(start, Some(end));
+        let ending = BarRequestRange::Ending(Some(end), IBDuration::months(3));
+        let security_type = Some(&SecurityType::Stock);
+        assert_eq!(
+            between.contains_bar(
+                &bar,
+                clock.get_time_ns(),
+                TradingHours::Regular,
+                security_type,
+                true
+            ),
+            expected
+        );
+        assert_eq!(
+            ending.contains_bar(
+                &bar,
+                clock.get_time_ns(),
+                TradingHours::Regular,
+                security_type,
+                true
+            ),
+            expected
+        );
+    }
+
+    // US extended hours end at 20:00 New York time: Saturday 01:00 UTC in winter, 00:00 in summer
+    #[rstest]
+    #[case::winter_friday_evening(
+        BarAggregation::Week,
+        "2026-03-06T23:59:59Z",
+        "2026-03-06T00:00:00Z",
+        true,
+        false
+    )]
+    #[case::winter_inside_session(
+        BarAggregation::Week,
+        "2026-03-07T00:30:00Z",
+        "2026-03-06T00:00:00Z",
+        true,
+        false
+    )]
+    #[case::winter_last_second_of_session(
+        BarAggregation::Week,
+        "2026-03-07T00:59:59Z",
+        "2026-03-06T00:00:00Z",
+        true,
+        true
+    )]
+    #[case::after_spring_change(
+        BarAggregation::Week,
+        "2026-03-14T00:30:00Z",
+        "2026-03-13T00:00:00Z",
+        true,
+        true
+    )]
+    #[case::summer_last_second_of_session(
+        BarAggregation::Week,
+        "2026-10-30T23:59:59Z",
+        "2026-10-30T00:00:00Z",
+        true,
+        true
+    )]
+    #[case::summer_a_second_early(
+        BarAggregation::Week,
+        "2026-10-30T23:59:58Z",
+        "2026-10-30T00:00:00Z",
+        false,
+        false
+    )]
+    #[case::after_autumn_change(
+        BarAggregation::Week,
+        "2026-11-07T00:30:00Z",
+        "2026-11-06T00:00:00Z",
+        true,
+        false
+    )]
+    #[case::winter_month_end(
+        BarAggregation::Month,
+        "2026-11-30T23:59:59Z",
+        "2026-11-30T00:00:00Z",
+        true,
+        false
+    )]
+    #[case::winter_month_end_of_session(
+        BarAggregation::Month,
+        "2026-12-01T00:59:59Z",
+        "2026-11-30T00:00:00Z",
+        true,
+        true
+    )]
+    #[case::summer_month_end(
+        BarAggregation::Month,
+        "2026-09-30T23:59:59Z",
+        "2026-09-30T00:00:00Z",
+        true,
+        true
+    )]
+    fn test_calendar_bar_end_inside_extended_session(
+        #[case] aggregation: BarAggregation,
+        #[case] end: &str,
+        #[case] stamp: &str,
+        #[case] complete_by_utc_date: bool,
+        #[case] complete_after_session: bool,
+        #[values(TradingHours::Regular, TradingHours::Extended)] trading_hours: TradingHours,
+        #[values(SecurityType::Stock, SecurityType::Future)] security_type: SecurityType,
+        #[values(true, false)] us_listing: bool,
+    ) {
+        let now = UnixNanos::from(timestamp("2026-12-21T12:00:00Z"));
+        let bar_type = BarType::new(
+            create_test_instrument_id(),
+            BarSpecification::new(1, aggregation, PriceType::Last),
+            AggregationSource::External,
+        );
+        let price = Price::from("200.00");
+        let bar = Bar::new(
+            bar_type,
+            price,
+            price,
+            price,
+            price,
+            Quantity::from(1),
+            UnixNanos::from(timestamp(stamp)),
+            now,
+        );
+        let range =
+            BarRequestRange::Between(timestamp("2026-01-01T00:00:00Z"), Some(timestamp(end)));
+        // Only a US stock has a US extended session to wait for
+        let expected = if trading_hours == TradingHours::Extended
+            && security_type == SecurityType::Stock
+            && us_listing
+        {
+            complete_after_session
+        } else {
+            complete_by_utc_date
+        };
+
+        assert_eq!(
+            range.contains_bar(&bar, now, trading_hours, Some(&security_type), us_listing),
+            expected
+        );
+    }
+
+    // Crypto trades on weekends, so only the end of the period completes its bar
+    #[rstest]
+    #[case::saturday(
+        BarAggregation::Week,
+        "2026-11-21T12:00:00Z",
+        "2026-11-20T00:00:00Z",
+        false
+    )]
+    #[case::last_second_of_sunday(
+        BarAggregation::Week,
+        "2026-11-22T23:59:59Z",
+        "2026-11-20T00:00:00Z",
+        true
+    )]
+    #[case::last_saturday_of_month(
+        BarAggregation::Month,
+        "2026-10-31T12:00:00Z",
+        "2026-10-30T00:00:00Z",
+        false
+    )]
+    #[case::last_second_of_month(
+        BarAggregation::Month,
+        "2026-10-31T23:59:59Z",
+        "2026-10-30T00:00:00Z",
+        true
+    )]
+    fn test_calendar_bar_completion_of_crypto(
+        #[case] aggregation: BarAggregation,
+        #[case] end: &str,
+        #[case] stamp: &str,
+        #[case] expected: bool,
+    ) {
+        let now = UnixNanos::from(timestamp("2026-12-21T12:00:00Z"));
+        let bar_type = BarType::new(
+            create_test_instrument_id(),
+            BarSpecification::new(1, aggregation, PriceType::Last),
+            AggregationSource::External,
+        );
+        let price = Price::from("200.00");
+        let bar = Bar::new(
+            bar_type,
+            price,
+            price,
+            price,
+            price,
+            Quantity::from(1),
+            UnixNanos::from(timestamp(stamp)),
+            now,
+        );
+        let range =
+            BarRequestRange::Between(timestamp("2026-10-01T00:00:00Z"), Some(timestamp(end)));
+
+        assert_eq!(
+            range.contains_bar(
+                &bar,
+                now,
+                TradingHours::Regular,
+                Some(&SecurityType::Crypto),
+                false
+            ),
+            expected
+        );
     }
 
     #[rstest]
@@ -947,6 +1705,23 @@ mod tests {
         let result = bar_type_to_ib_bar_size(&bar_type);
         assert!(result.is_ok());
         assert_eq!(result.unwrap(), HistoricalBarSize::Sec5);
+    }
+
+    #[rstest]
+    #[case::ten_seconds(10, BarAggregation::Second, HistoricalBarSize::Sec10)]
+    #[case::four_minutes(4, BarAggregation::Minute, HistoricalBarSize::Min4)]
+    fn test_bar_type_to_ib_bar_size_maps_every_ib_size(
+        #[case] step: usize,
+        #[case] aggregation: BarAggregation,
+        #[case] expected: HistoricalBarSize,
+    ) {
+        let bar_type = BarType::new(
+            create_test_instrument_id(),
+            BarSpecification::new(step, aggregation, PriceType::Last),
+            AggregationSource::External,
+        );
+
+        assert_eq!(bar_type_to_ib_bar_size(&bar_type).unwrap(), expected);
     }
 
     #[rstest]
@@ -1062,16 +1837,103 @@ mod tests {
                 timestamp("2026-09-24T12:40:00Z"),
             );
             request
-                .apply(ib.historical_data(&contract, HistoricalBarSize::Sec))
-                .fetch()
+                .download(
+                    &ib,
+                    || ib.historical_data(&contract, HistoricalBarSize::Sec),
+                    Duration::from_secs(5),
+                )
                 .await
+                .end
+                .unwrap()
         })
-        .await
-        .unwrap();
+        .await;
 
         // IB reported an earlier start than the requested bound
-        assert_eq!(data.start, datetime!(2026-09-24 12:20 UTC));
-        assert_eq!(data.end, datetime!(2026-09-24 12:40 UTC));
+        assert_eq!(data.0, datetime!(2026-09-24 12:20 UTC));
+        assert_eq!(data.1, datetime!(2026-09-24 12:40 UTC));
+    }
+
+    #[rstest]
+    #[case::week(BarAggregation::Week, IBDuration::months(3), &[20_261_120, 20_261_123],
+        &[datetime!(2026-11-20 0:00 UTC)], 1, None)]
+    #[case::month(BarAggregation::Month, IBDuration::months(3), &[20_261_030, 20_261_123],
+        &[datetime!(2026-10-30 0:00 UTC)], 1, None)]
+    #[case::limit(BarAggregation::Second, IBDuration::seconds(2000), &[], &[], 1, None)]
+    #[case::over_limit(BarAggregation::Second, IBDuration::seconds(2001), &[], &[], 0,
+        Some("One-second historical bars support a duration of at most 2000 S. For continuous futures, a start/end range must start within 2000 S of the current time. For longer requests on other contracts, use a start/end range"))]
+    #[tokio::test]
+    async fn test_regression_historical_bar_duration_request(
+        #[case] aggregation: BarAggregation,
+        #[case] duration: IBDuration,
+        #[case] rows: &[i64],
+        #[case] expected_closes: &[OffsetDateTime],
+        #[case] expected_requests: usize,
+        #[case] expected_error: Option<&str>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let rows: Vec<_> = rows.iter().map(|date| (*date, 200.0)).collect();
+
+        let server = tokio::spawn(async move {
+            let mut socket = accept_fake_tws(&listener).await;
+            let mut requests = 0;
+
+            while let Some(frame) = read_ib_frame(&mut socket).await {
+                if frame_message_id(&frame) == 220 {
+                    requests += 1;
+                    let request_id = proto_varint_value(&frame[5..]);
+                    for reply in historical_batch_frames(request_id, &rows) {
+                        socket.write_all(&reply).await.unwrap();
+                    }
+                }
+            }
+            requests
+        });
+
+        let client = Client::connect(&address.to_string(), 7).await.unwrap();
+        let contract = Contract::stock("AAPL").build();
+        let bar_type = BarType::new(
+            create_test_instrument_id(),
+            BarSpecification::new(1, aggregation, PriceType::Last),
+            AggregationSource::External,
+        );
+        let bar_size = bar_type_to_ib_bar_size(&bar_type).unwrap();
+        let end = timestamp("2026-11-23T21:20:00Z");
+        let result = BarRequestRange::Ending(Some(end), duration)
+            .download_bars(
+                &client,
+                || client.historical_data(&contract, bar_size),
+                bar_type,
+                IbPriceConverter::new(2),
+                0,
+                HistoricalWhatToShow::Trades,
+                UnixNanos::from(end),
+                TradingHours::Regular,
+                Some(&SecurityType::Stock),
+                true,
+                false,
+                Duration::from_secs(5),
+            )
+            .await;
+        client.disconnect().await;
+        let requests = server.await.unwrap();
+
+        if let Some(message) = expected_error {
+            assert_eq!(requests, expected_requests);
+            assert_eq!(result.unwrap_err().to_string(), message);
+        } else {
+            let closes: Vec<_> = result
+                .unwrap()
+                .into_iter()
+                .map(|bar| bar.ts_event)
+                .collect();
+            let expected: Vec<_> = expected_closes
+                .iter()
+                .map(ib_timestamp_to_unix_nanos)
+                .collect();
+            assert_eq!(closes, expected);
+            assert_eq!(requests, expected_requests);
+        }
     }
 
     #[rstest]
@@ -1093,9 +1955,9 @@ mod tests {
             high: 1.0,
             low: 1.0,
             close: 1.0,
-            volume: 1.0,
-            wap: 1.0,
-            count: 1,
+            volume: Some(1.0),
+            wap: Some(1.0),
+            count: Some(1),
         };
 
         assert_eq!(request.keeps(&bar).unwrap(), expected);
@@ -1117,44 +1979,77 @@ mod tests {
     }
 
     #[rstest]
-    fn test_price_type_to_ib_what_to_show_for_security_crypto() {
-        // Crypto trade-price (Last) must map to AGGTRADES, not TRADES - TWS rejects
-        // TRADES for crypto (error 10299). Mirrors the Java whatToShowFor rule.
+    #[case::crypto_trades(
+        PriceType::Last,
+        SecurityType::Crypto,
+        Some(HistoricalWhatToShow::AggTrades)
+    )]
+    #[case::crypto_mid(
+        PriceType::Mid,
+        SecurityType::Crypto,
+        Some(HistoricalWhatToShow::MidPoint)
+    )]
+    #[case::stock_trades(
+        PriceType::Last,
+        SecurityType::Stock,
+        Some(HistoricalWhatToShow::Trades)
+    )]
+    #[case::forex_trades(PriceType::Last, SecurityType::ForexPair, None)]
+    #[case::forex_bid(
+        PriceType::Bid,
+        SecurityType::ForexPair,
+        Some(HistoricalWhatToShow::Bid)
+    )]
+    #[case::cfd_trades(PriceType::Last, SecurityType::CFD, None)]
+    fn test_price_type_to_ib_what_to_show_for_security(
+        #[case] price_type: PriceType,
+        #[case] security_type: SecurityType,
+        #[case] expected: Option<HistoricalWhatToShow>,
+    ) {
         assert_eq!(
-            price_type_to_ib_what_to_show_for_security(PriceType::Last, true),
-            HistoricalWhatToShow::AggTrades
-        );
-        // Non-trade price types are unaffected by the crypto special case.
-        assert_eq!(
-            price_type_to_ib_what_to_show_for_security(PriceType::Bid, true),
-            HistoricalWhatToShow::Bid
-        );
-        assert_eq!(
-            price_type_to_ib_what_to_show_for_security(PriceType::Ask, true),
-            HistoricalWhatToShow::Ask
-        );
-        assert_eq!(
-            price_type_to_ib_what_to_show_for_security(PriceType::Mid, true),
-            HistoricalWhatToShow::MidPoint
+            price_type_to_ib_what_to_show_for_security(price_type, &security_type),
+            expected
         );
     }
 
     #[rstest]
-    fn test_price_type_to_ib_what_to_show_for_security_non_crypto() {
-        // Non-crypto: trade-price stays TRADES (equities/futures), everything else
-        // identical to the plain mapping.
+    #[case::crypto_trades(
+        PriceType::Last,
+        SecurityType::Crypto,
+        Some(HistoricalWhatToShow::Trades)
+    )]
+    #[case::crypto_mid(
+        PriceType::Mid,
+        SecurityType::Crypto,
+        Some(HistoricalWhatToShow::MidPoint)
+    )]
+    #[case::stock_trades(
+        PriceType::Last,
+        SecurityType::Stock,
+        Some(HistoricalWhatToShow::Trades)
+    )]
+    #[case::forex_trades(PriceType::Last, SecurityType::ForexPair, None)]
+    fn test_price_type_to_ib_streamed_what_to_show_for_security(
+        #[case] price_type: PriceType,
+        #[case] security_type: SecurityType,
+        #[case] expected: Option<HistoricalWhatToShow>,
+    ) {
         assert_eq!(
-            price_type_to_ib_what_to_show_for_security(PriceType::Last, false),
-            HistoricalWhatToShow::Trades
+            price_type_to_ib_streamed_what_to_show_for_security(price_type, &security_type),
+            expected
         );
-        assert_eq!(
-            price_type_to_ib_what_to_show_for_security(PriceType::Bid, false),
-            HistoricalWhatToShow::Bid
-        );
-        assert_eq!(
-            price_type_to_ib_what_to_show_for_security(PriceType::Mid, false),
-            HistoricalWhatToShow::MidPoint
-        );
+    }
+
+    #[rstest]
+    #[case::crypto(SecurityType::Crypto, false)]
+    #[case::forex(SecurityType::ForexPair, false)]
+    #[case::stock(SecurityType::Stock, true)]
+    #[case::future(SecurityType::Future, true)]
+    fn test_ib_serves_historical_trade_ticks(
+        #[case] security_type: SecurityType,
+        #[case] expected: bool,
+    ) {
+        assert_eq!(ib_serves_historical_trade_ticks(&security_type), expected);
     }
 
     #[rstest]
@@ -1166,50 +2061,44 @@ mod tests {
     }
 
     #[rstest]
-    fn test_price_type_to_ib_realtime_what_to_show() {
-        // `RealtimeWhatToShow` does not derive `PartialEq`, so match on the variants.
-        assert!(matches!(
-            price_type_to_ib_realtime_what_to_show(PriceType::Last),
-            RealtimeWhatToShow::Trades
-        ));
-        assert!(matches!(
-            price_type_to_ib_realtime_what_to_show(PriceType::Bid),
-            RealtimeWhatToShow::Bid
-        ));
-        assert!(matches!(
-            price_type_to_ib_realtime_what_to_show(PriceType::Ask),
-            RealtimeWhatToShow::Ask
-        ));
-        assert!(matches!(
-            price_type_to_ib_realtime_what_to_show(PriceType::Mid),
-            RealtimeWhatToShow::MidPoint
-        ));
+    #[case::last(PriceType::Last, RealtimeWhatToShow::Trades)]
+    #[case::bid(PriceType::Bid, RealtimeWhatToShow::Bid)]
+    #[case::ask(PriceType::Ask, RealtimeWhatToShow::Ask)]
+    #[case::mid(PriceType::Mid, RealtimeWhatToShow::MidPoint)]
+    fn test_price_type_to_ib_realtime_what_to_show(
+        #[case] price_type: PriceType,
+        #[case] expected: RealtimeWhatToShow,
+    ) {
+        assert_eq!(price_type_to_ib_realtime_what_to_show(price_type), expected);
     }
 
     #[rstest]
-    fn test_price_type_to_ib_realtime_what_to_show_for_security_crypto() {
-        // Crypto trade-price (Last) 5-second bars must request AGGTRADES on the
-        // realtime path too - TWS rejects TRADES for crypto (error 10299) on
-        // reqRealTimeBars, exactly as on the historical path. Mirrors the Java
-        // engine passing whatToShowFor(CRYPTO)="AGGTRADES" to subscribeRealTimeBars.
-        assert!(matches!(
-            price_type_to_ib_realtime_what_to_show_for_security(PriceType::Last, true),
-            RealtimeWhatToShow::AggTrades
-        ));
-        // Non-trade price types unaffected by the crypto special case.
-        assert!(matches!(
-            price_type_to_ib_realtime_what_to_show_for_security(PriceType::Mid, true),
-            RealtimeWhatToShow::MidPoint
-        ));
-        assert!(matches!(
-            price_type_to_ib_realtime_what_to_show_for_security(PriceType::Bid, true),
-            RealtimeWhatToShow::Bid
-        ));
-        // Non-crypto trade-price stays TRADES.
-        assert!(matches!(
-            price_type_to_ib_realtime_what_to_show_for_security(PriceType::Last, false),
-            RealtimeWhatToShow::Trades
-        ));
+    #[case::crypto_trades(
+        PriceType::Last,
+        SecurityType::Crypto,
+        Some(RealtimeWhatToShow::AggTrades)
+    )]
+    #[case::crypto_mid(
+        PriceType::Mid,
+        SecurityType::Crypto,
+        Some(RealtimeWhatToShow::MidPoint)
+    )]
+    #[case::future_trades(
+        PriceType::Last,
+        SecurityType::Future,
+        Some(RealtimeWhatToShow::Trades)
+    )]
+    #[case::commodity_trades(PriceType::Last, SecurityType::Commodity, None)]
+    #[case::commodity_ask(PriceType::Ask, SecurityType::Commodity, Some(RealtimeWhatToShow::Ask))]
+    fn test_price_type_to_ib_realtime_what_to_show_for_security(
+        #[case] price_type: PriceType,
+        #[case] security_type: SecurityType,
+        #[case] expected: Option<RealtimeWhatToShow>,
+    ) {
+        assert_eq!(
+            price_type_to_ib_realtime_what_to_show_for_security(price_type, &security_type),
+            expected
+        );
     }
 
     #[rstest]
@@ -1220,9 +2109,9 @@ mod tests {
             high: 151.0,
             low: 149.0,
             close: 150.5,
-            volume: 1000.0,
-            wap: 150.25,
-            count: 100,
+            volume: Some(1000.0),
+            wap: Some(150.25),
+            count: Some(100),
         };
 
         let instrument_id = create_test_instrument_id();
@@ -1246,29 +2135,28 @@ mod tests {
     }
 
     #[rstest]
-    fn test_ib_bar_to_nautilus_bar_negative_volume() {
+    fn test_ib_bar_to_nautilus_bar_without_volume() {
         let ib_bar = ibapi::market_data::historical::Bar {
             date: datetime!(2024-01-01 10:00:00 UTC).into(),
             open: 150.0,
             high: 151.0,
             low: 149.0,
             close: 150.5,
-            volume: -1.0, // Unavailable volume
-            wap: 150.25,
-            count: 100,
+            volume: None,
+            wap: None,
+            count: None,
         };
 
         let instrument_id = create_test_instrument_id();
 
         let bar_type = BarType::new(
             instrument_id,
-            BarSpecification::new(1, BarAggregation::Minute, PriceType::Last),
+            BarSpecification::new(1, BarAggregation::Minute, PriceType::Mid),
             AggregationSource::External,
         );
         let result = ib_bar_to_nautilus_bar(&ib_bar, bar_type, IbPriceConverter::new(2), 0);
         assert!(result.is_ok());
         let bar = result.unwrap();
-        // Negative volume should be converted to 0
         assert_eq!(bar.volume.as_f64(), 0.0);
     }
 
@@ -1298,6 +2186,35 @@ mod tests {
         assert_eq!(
             bar_close_from_open(open, &spec).as_u64(),
             ib_timestamp_to_unix_nanos(&datetime!(2024-01-01 11:00:00 UTC)).as_u64(),
+        );
+    }
+
+    // Stamps of the first bar after a session open and of the bar after it, from paper TWS
+    #[rstest]
+    #[case::aapl_rth_1h(1, BarAggregation::Hour, datetime!(2026-11-23 14:30:00 UTC), datetime!(2026-11-23 15:00:00 UTC))]
+    #[case::aapl_rth_2h(2, BarAggregation::Hour, datetime!(2026-11-23 14:30:00 UTC), datetime!(2026-11-23 16:00:00 UTC))]
+    #[case::aapl_rth_3h(3, BarAggregation::Hour, datetime!(2026-11-23 14:30:00 UTC), datetime!(2026-11-23 15:00:00 UTC))]
+    #[case::aapl_rth_4h(4, BarAggregation::Hour, datetime!(2026-11-23 14:30:00 UTC), datetime!(2026-11-23 16:00:00 UTC))]
+    #[case::aapl_rth_8h(8, BarAggregation::Hour, datetime!(2026-11-23 14:30:00 UTC), datetime!(2026-11-23 16:00:00 UTC))]
+    #[case::eurusd_reopen_20m(20, BarAggregation::Minute, datetime!(2026-11-23 22:15:00 UTC), datetime!(2026-11-23 22:20:00 UTC))]
+    #[case::eurusd_reopen_30m(30, BarAggregation::Minute, datetime!(2026-11-23 22:15:00 UTC), datetime!(2026-11-23 22:30:00 UTC))]
+    #[case::eurusd_reopen_1h(1, BarAggregation::Hour, datetime!(2026-11-19 22:15:00 UTC), datetime!(2026-11-19 23:00:00 UTC))]
+    #[case::eurusd_reopen_3h(3, BarAggregation::Hour, datetime!(2026-11-19 22:15:00 UTC), datetime!(2026-11-20 00:00:00 UTC))]
+    #[case::eurusd_reopen_8h(8, BarAggregation::Hour, datetime!(2026-11-19 22:15:00 UTC), datetime!(2026-11-20 00:00:00 UTC))]
+    #[case::zc_day_session_4h(4, BarAggregation::Hour, datetime!(2026-11-23 14:30:00 UTC), datetime!(2026-11-23 16:00:00 UTC))]
+    #[case::nse_open_1h(1, BarAggregation::Hour, datetime!(2026-11-23 03:45:00 UTC), datetime!(2026-11-23 04:00:00 UTC))]
+    #[case::nse_open_4h(4, BarAggregation::Hour, datetime!(2026-11-23 03:45:00 UTC), datetime!(2026-11-23 04:00:00 UTC))]
+    fn test_bar_close_from_open_session_open(
+        #[case] step: usize,
+        #[case] aggregation: BarAggregation,
+        #[case] open: OffsetDateTime,
+        #[case] expected: OffsetDateTime,
+    ) {
+        let spec = BarSpecification::new(step, aggregation, PriceType::Last);
+
+        assert_eq!(
+            bar_close_from_open(ib_timestamp_to_unix_nanos(&open), &spec),
+            ib_timestamp_to_unix_nanos(&expected),
         );
     }
 
@@ -1336,203 +2253,6 @@ mod tests {
         assert_eq!(result.year(), 2024);
         assert_eq!(result.month(), time::Month::January);
         assert_eq!(result.day(), 1);
-    }
-
-    #[rstest]
-    fn test_calculate_duration_segments_with_start_and_end() {
-        let start = "2024-01-01T10:00:00Z".parse::<Timestamp>().unwrap();
-        let end = "2024-01-02T10:00:00Z".parse::<Timestamp>().unwrap();
-        let result = calculate_duration_segments(Some(start), Some(end), None);
-
-        assert_eq!(result, vec![(end, IBDuration::days(1))]);
-    }
-
-    #[rstest]
-    fn test_calculate_duration_segments_without_start_defaults_to_one_day() {
-        let end = "2024-01-02T10:00:00Z".parse::<Timestamp>().unwrap();
-        let result = calculate_duration_segments(None, Some(end), None);
-
-        assert_eq!(result, vec![(end, IBDuration::days(1))]);
-    }
-
-    #[rstest]
-    fn test_calculate_duration_segments_with_explicit_duration() {
-        let end = "2024-01-02T10:00:00Z".parse::<Timestamp>().unwrap();
-        let result = calculate_duration_segments(None, Some(end), Some(IBDuration::weeks(2)));
-
-        assert_eq!(result, vec![(end, IBDuration::weeks(2))]);
-    }
-
-    #[rstest]
-    fn test_calculate_duration_segments_splits_years_days_and_seconds() {
-        let end = "2025-07-03T10:00:01Z".parse::<Timestamp>().unwrap();
-        let start = "2024-01-01T10:00:00Z".parse::<Timestamp>().unwrap();
-        let segments = calculate_duration_segments(Some(start), Some(end), None);
-
-        assert_eq!(
-            segments,
-            vec![
-                (end, IBDuration::years(1)),
-                (
-                    "2024-07-03T10:00:01Z".parse::<Timestamp>().unwrap(),
-                    IBDuration::days(184),
-                ),
-                (
-                    "2024-01-01T10:00:01Z".parse::<Timestamp>().unwrap(),
-                    IBDuration::seconds(1),
-                ),
-            ]
-        );
-    }
-
-    #[rstest]
-    fn test_calculate_duration_segments_rounds_subsecond_up() {
-        let start = Timestamp::new(1, 0).unwrap();
-        let end = Timestamp::new(1, 1).unwrap();
-        let segments = calculate_duration_segments(Some(start), Some(end), None);
-
-        assert_eq!(segments, vec![(end, IBDuration::seconds(1))]);
-    }
-
-    #[rstest]
-    #[case(None, Some(Timestamp::from_second(2).unwrap()), 0, Some(10), true)]
-    #[case(Some(Timestamp::from_second(1).unwrap()), Some(Timestamp::from_second(2).unwrap()), 0, Some(10), true)]
-    #[case(Some(Timestamp::from_second(2).unwrap()), Some(Timestamp::from_second(1).unwrap()), 0, Some(10), false)]
-    #[case(Some(Timestamp::from_second(1).unwrap()), Some(Timestamp::from_second(2).unwrap()), 10, Some(10), false)]
-    #[case(Some(Timestamp::from_second(1).unwrap()), Some(Timestamp::from_second(2).unwrap()), 10, None, true)]
-    fn test_should_continue_historical_tick_pagination(
-        #[case] start: Option<Timestamp>,
-        #[case] end: Option<Timestamp>,
-        #[case] current_len: usize,
-        #[case] limit: Option<usize>,
-        #[case] expected: bool,
-    ) {
-        assert_eq!(
-            should_continue_historical_tick_pagination(start, end, current_len, limit),
-            expected
-        );
-    }
-
-    fn seconds(value: i64) -> UnixNanos {
-        UnixNanos::from(u64::try_from(value).unwrap() * 1_000_000_000)
-    }
-
-    #[rstest]
-    #[case::whole_second("2026-11-13T14:30:00Z", "2026-11-13T14:30:01Z")]
-    #[case::within_second("2026-11-13T14:30:00.5Z", "2026-11-13T14:30:01Z")]
-    fn test_historical_tick_request_end(#[case] end: &str, #[case] expected: &str) {
-        assert_eq!(
-            historical_tick_request_end(timestamp(end)),
-            timestamp(expected)
-        );
-    }
-
-    #[rstest]
-    fn test_extend_historical_tick_batch_ends_next_page_at_earliest_second() {
-        let mut ticks = vec![seconds(30)];
-        let mut end = Some(Timestamp::from_second(30).unwrap());
-
-        let outcome = extend_historical_tick_batch(
-            &mut ticks,
-            vec![seconds(20), seconds(10), seconds(10)],
-            Some(Timestamp::from_second(1).unwrap()),
-            &mut end,
-            Some(seconds(1)),
-            Some(seconds(100)),
-            Some(10),
-            |ts| *ts,
-        );
-
-        assert_eq!(outcome, TickPageOutcome::Continue);
-        assert_eq!(
-            ticks,
-            vec![seconds(30), seconds(20), seconds(10), seconds(10)]
-        );
-        assert_eq!(end, Some(Timestamp::from_second(10).unwrap()));
-    }
-
-    #[rstest]
-    fn test_extend_historical_tick_batch_stops_and_trims_at_start() {
-        let mut ticks = Vec::new();
-        let mut end = Some(Timestamp::from_second(100).unwrap());
-
-        let outcome = extend_historical_tick_batch(
-            &mut ticks,
-            vec![seconds(20), seconds(10)],
-            Some(Timestamp::from_second(10).unwrap()),
-            &mut end,
-            Some(seconds(10)),
-            Some(seconds(15)),
-            Some(10),
-            |ts| *ts,
-        );
-
-        assert_eq!(outcome, TickPageOutcome::ReachedStart);
-        assert_eq!(ticks, vec![seconds(10)]);
-        assert_eq!(end, Some(Timestamp::from_second(10).unwrap()));
-    }
-
-    #[rstest]
-    fn test_extend_historical_tick_batch_stops_when_end_cannot_retreat() {
-        let mut ticks = vec![seconds(30)];
-        let mut end = Some(Timestamp::from_second(30).unwrap());
-
-        let outcome = extend_historical_tick_batch(
-            &mut ticks,
-            vec![seconds(35), seconds(30)],
-            None,
-            &mut end,
-            None,
-            None,
-            Some(10),
-            |ts| *ts,
-        );
-
-        assert_eq!(outcome, TickPageOutcome::Stalled);
-        assert_eq!(ticks, vec![seconds(30)]);
-        assert_eq!(end, Some(Timestamp::from_second(30).unwrap()));
-    }
-
-    #[rstest]
-    fn test_extend_historical_tick_batch_stops_on_an_empty_page() {
-        let mut ticks = vec![seconds(30)];
-        let mut end = Some(Timestamp::from_second(30).unwrap());
-
-        let outcome = extend_historical_tick_batch(
-            &mut ticks,
-            Vec::new(),
-            Some(Timestamp::from_second(1).unwrap()),
-            &mut end,
-            Some(seconds(1)),
-            None,
-            None,
-            |ts| *ts,
-        );
-
-        assert_eq!(outcome, TickPageOutcome::Empty);
-        assert_eq!(ticks, vec![seconds(30)]);
-        assert_eq!(end, Some(Timestamp::from_second(30).unwrap()));
-    }
-
-    #[rstest]
-    fn test_extend_historical_tick_batch_stops_at_the_limit() {
-        let mut ticks = vec![seconds(30)];
-        let mut end = Some(Timestamp::from_second(30).unwrap());
-
-        let outcome = extend_historical_tick_batch(
-            &mut ticks,
-            vec![seconds(20), seconds(10)],
-            None,
-            &mut end,
-            None,
-            None,
-            Some(3),
-            |ts| *ts,
-        );
-
-        assert_eq!(outcome, TickPageOutcome::LimitReached);
-        assert_eq!(ticks, vec![seconds(30), seconds(20), seconds(10)]);
-        assert_eq!(end, Some(Timestamp::from_second(10).unwrap()));
     }
 
     fn timestamp(value: &str) -> Timestamp {
@@ -1581,7 +2301,10 @@ mod tests {
         Some(timestamp("2025-07-03T10:00:00Z")),
         None,
         true,
-        Some(BarRequestRange::Ending(None, IBDuration::years(1)))
+        Some(BarRequestRange::Between(
+            timestamp("2025-07-03T10:00:00Z"),
+            Some(timestamp("2026-10-07T18:00:00Z")),
+        ))
     )]
     #[case::continuous_future_no_start(
         None,
@@ -1629,7 +2352,9 @@ mod tests {
     #[case::end(Some(2_000), 2_000, true)]
     #[case::after_end(Some(2_000), 2_000 + 1, false)]
     #[case::no_end_before_start(None, 1_000 - 1, false)]
-    #[case::no_end(None, u64::MAX, true)]
+    #[case::no_end(None, 3_000, true)]
+    #[case::no_end_closing_after_request(None, 3_000 + 1, false)]
+    #[case::end_after_request_closing_after_request(Some(5_000), 3_000 + 1, false)]
     fn test_bar_request_range_between_contains_closes_in_inclusive_range(
         #[case] end: Option<i128>,
         #[case] ts_event: u64,
@@ -1640,7 +2365,10 @@ mod tests {
             end.map(|end| Timestamp::from_nanosecond(end).unwrap()),
         );
 
-        assert_eq!(range.contains(UnixNanos::from(ts_event)), expected);
+        assert_eq!(
+            range.contains(UnixNanos::from(ts_event), UnixNanos::from(3_000)),
+            expected
+        );
     }
 
     #[rstest]
@@ -1660,214 +2388,51 @@ mod tests {
         }
     }
 
-    /// Returns the duration ibapi asks IB for to fetch `request`, a `between` request's span in
-    /// seconds when its bounds are whole seconds up to a day apart.
-    fn ib_duration(request: BarRequest) -> IBDuration {
-        match request {
-            BarRequest::Between(from, to) => {
-                let span = to.duration_since(from);
-                assert!(
-                    span.subsec_nanos() == 0 && span.as_secs() <= 86_400,
-                    "span {span:?} is not whole seconds up to a day"
-                );
-                IBDuration::seconds(i32::try_from(span.as_secs()).unwrap())
-            }
-            BarRequest::Ending(_, duration) => duration,
-        }
-    }
-
-    /// IB serves at most `2000 S` of one-second bars in one request, so a range holding more
-    /// one-second bars is fetched by consecutive requests of equal spans, and no other bar size
-    /// is capped.
+    /// IB answers a request lying wholly after the current time with no data, so the request for
+    /// intraday bars ends by the current time.
     #[rstest]
-    #[case::one_second_2000_bars(
-        1,
-        BarAggregation::Second,
-        "2026-10-07T10:33:19Z",
-        &["2000 S"]
-    )]
-    #[case::one_second_2001_bars(
-        1,
-        BarAggregation::Second,
-        "2026-10-07T10:33:20Z",
-        &["1001 S", "1000 S"]
-    )]
-    #[case::one_second_4001_bars(
-        1,
-        BarAggregation::Second,
-        "2026-10-07T11:06:40Z",
-        &["1334 S", "1334 S", "1333 S"]
-    )]
-    #[case::five_second(5, BarAggregation::Second, "2026-10-07T10:33:20Z", &["2005 S"])]
-    #[case::one_minute(1, BarAggregation::Minute, "2026-10-07T10:33:20Z", &["2060 S"])]
-    fn test_bar_request_range_requests_durations(
-        #[case] step: usize,
-        #[case] aggregation: BarAggregation,
-        #[case] end: &str,
-        #[case] durations: &[&str],
-    ) {
-        let spec = BarSpecification::new(step, aggregation, PriceType::Last);
-        let range =
-            BarRequestRange::Between(timestamp("2026-10-07T10:00:00Z"), Some(timestamp(end)));
-
-        let requests = range.requests(&spec);
-
-        let requested: Vec<String> = requests
-            .into_iter()
-            .map(|request| ib_duration(request).to_string())
-            .collect();
-        assert_eq!(requested, durations);
-    }
-
-    /// IB refuses short durations, so a range spanning under `60 S` starts earlier to span it,
-    /// ending where it did.
-    #[rstest]
-    #[case::one_second_within_seconds(
-        1,
-        "2026-10-07T10:00:00.2Z",
-        "2026-10-07T10:00:29.5Z",
-        "2026-10-07T09:59:29Z",
-        "2026-10-07T10:00:29Z"
-    )]
-    #[case::one_second_on_seconds(
-        1,
-        "2026-10-07T10:00:00Z",
-        "2026-10-07T10:00:10Z",
-        "2026-10-07T09:59:10Z",
-        "2026-10-07T10:00:10Z"
-    )]
-    #[case::five_second(
-        5,
-        "2026-10-07T10:00:00Z",
-        "2026-10-07T10:00:10Z",
-        "2026-10-07T09:59:10Z",
-        "2026-10-07T10:00:10Z"
-    )]
-    fn test_bar_request_range_requests_short_range_spans_minimum(
-        #[case] step: usize,
-        #[case] start: &str,
-        #[case] end: &str,
-        #[case] from: &str,
-        #[case] to: &str,
-    ) {
-        let spec = BarSpecification::new(step, BarAggregation::Second, PriceType::Last);
-        let range = BarRequestRange::Between(timestamp(start), Some(timestamp(end)));
-
-        let requests = range.requests(&spec);
-
-        assert_eq!(
-            requests,
-            vec![BarRequest::Between(timestamp(from), timestamp(to))]
-        );
-        assert_eq!(ib_duration(requests[0]).to_string(), "60 S");
-    }
-
-    const SECOND: i128 = 1_000_000_000;
-
-    /// Sweeps one-second ranges around 2000 and 4000 bars, each bound on, just past, halfway past
-    /// and just before a whole second: the requests, latest first, each span at most `2000 S`,
-    /// within a second of each other, each ends where the next starts, and together they run from
-    /// the open of the first bar closing in the range to its last close, in as few requests as
-    /// IB's limit allows.
-    #[rstest]
-    fn test_bar_request_range_one_second_bars_requests_cover_range_within_ib_limit(
-        #[values(0, 1, SECOND / 2, SECOND - 1)] start_offset: i128,
-        #[values(1998, 1999, 2000, 2001, 3999, 4000, 4001)] seconds: i128,
-        #[values(0, 1, SECOND / 2, SECOND - 1)] end_offset: i128,
-    ) {
-        let spec = BarSpecification::new(1, BarAggregation::Second, PriceType::Last);
-        let base = timestamp("2026-10-07T10:00:00Z").as_nanosecond();
-        let start = base + start_offset;
-        let end = base + seconds * SECOND + end_offset;
-        let first_open = (start + SECOND - 1).div_euclid(SECOND) * SECOND - SECOND;
-        let last_close = end.div_euclid(SECOND) * SECOND;
-        let range = BarRequestRange::Between(
-            Timestamp::from_nanosecond(start).unwrap(),
-            Some(Timestamp::from_nanosecond(end).unwrap()),
-        );
-
-        let bounds: Vec<(i128, i128)> = range
-            .requests(&spec)
-            .into_iter()
-            .map(|request| match request {
-                BarRequest::Between(from, to) => (from.as_nanosecond(), to.as_nanosecond()),
-                BarRequest::Ending(..) => panic!("unexpected {request:?}"),
-            })
-            .collect();
-
-        let bars = usize::try_from((last_close - first_open) / SECOND).unwrap();
-        assert_eq!(bounds.first().map(|b| b.1), Some(last_close));
-        assert_eq!(bounds.last().map(|b| b.0), Some(first_open));
-        assert_eq!(bounds.len(), bars.div_ceil(2000));
-        assert!(
-            bounds
-                .iter()
-                .all(|(from, to)| to > from && to - from <= 2000 * SECOND),
-            "{bounds:?}"
-        );
-        assert!(
-            bounds.windows(2).all(|pair| pair[0].0 == pair[1].1),
-            "{bounds:?}"
-        );
-        let spans = bounds.iter().map(|(from, to)| to - from);
-        assert!(
-            spans.clone().max().unwrap() - spans.min().unwrap() <= SECOND,
-            "{bounds:?}"
-        );
-    }
-
-    /// IB answers a request lying wholly after the current time with no data, so the requests for
-    /// intraday bars end by the current time.
-    #[rstest]
-    fn test_bar_request_range_requests_end_by_now() {
+    fn test_between_bounds_end_by_now() {
         let spec = BarSpecification::new(1, BarAggregation::Second, PriceType::Last);
         let now = Timestamp::now();
-        let range = BarRequestRange::Between(
+
+        let (from, to) = between_bounds(
             now - SignedDuration::from_secs(3000),
             Some(now + SignedDuration::from_secs(3000)),
+            &spec,
         );
-
-        let requests = range.requests(&spec);
 
         let latest = Timestamp::now();
-        assert!(
-            !requests.is_empty()
-                && requests
-                    .iter()
-                    .all(|request| matches!(request, BarRequest::Between(_, to) if *to <= latest)),
-            "{requests:?}"
-        );
+        assert!(from < to && to <= latest, "{from:?} {to:?}");
     }
 
-    /// A range of one-second bars within one second holds no bar, so it is fetched by no request
-    /// rather than by one IB refuses.
+    /// A range of one-second bars within one second holds no bar, so its bounds hold no time and
+    /// it needs no request rather than one IB refuses.
     #[rstest]
-    fn test_bar_request_range_holding_no_bar_is_no_request() {
+    fn test_between_bounds_of_range_holding_no_bar_hold_no_time() {
         let spec = BarSpecification::new(1, BarAggregation::Second, PriceType::Last);
-        let range = BarRequestRange::Between(
+
+        let bounds = between_bounds(
             timestamp("2026-10-07T10:00:00.2Z"),
             Some(timestamp("2026-10-07T10:00:00.7Z")),
+            &spec,
         );
-
-        assert!(range.requests(&spec).is_empty());
-    }
-
-    #[rstest]
-    fn test_bar_request_range_ending_is_one_request() {
-        let spec = BarSpecification::new(1, BarAggregation::Hour, PriceType::Last);
-        let range = BarRequestRange::Ending(None, IBDuration::days(1));
 
         assert_eq!(
-            range.requests(&spec),
-            vec![BarRequest::Ending(None, IBDuration::days(1))]
+            bounds,
+            (
+                timestamp("2026-10-07T10:00:00Z"),
+                timestamp("2026-10-07T10:00:00Z")
+            )
         );
     }
 
     #[rstest]
-    fn test_bar_request_range_ending_contains_every_bar() {
+    fn test_bar_request_range_ending_contains_bars_closed_by_request() {
         let range = BarRequestRange::Ending(None, IBDuration::days(1));
 
-        assert!(range.contains(UnixNanos::from(1)));
+        assert!(range.contains(UnixNanos::from(1), UnixNanos::from(2)));
+        assert!(range.contains(UnixNanos::from(2), UnixNanos::from(2)));
+        assert!(!range.contains(UnixNanos::from(3), UnixNanos::from(2)));
     }
 
     fn create_equity() -> InstrumentAny {
@@ -2039,9 +2604,9 @@ mod tests {
             high: 1.12103,
             low: 1.12091,
             close: 1.12098,
-            volume: 0.0,
-            wap: 0.0,
-            count: 0,
+            volume: Some(0.0),
+            wap: Some(0.0),
+            count: Some(0),
         };
         let instrument = currency_pair("EUR", "USD", 5, "0.00005");
         let bar_type = BarType::new(
@@ -2134,9 +2699,9 @@ mod tests {
             high: 1.12109,
             low: 1.12091,
             close: 1.12096,
-            volume: 0.0,
-            wap: 0.0,
-            count: 0,
+            volume: Some(0.0),
+            wap: Some(0.0),
+            count: Some(0),
         };
         let instrument = currency_pair("EUR", "USD", 5, "0.00005");
         let bar_type = BarType::new(
@@ -2209,26 +2774,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case::magnified_sentinel(100, -100.0, None, true)]
-    #[case::magnified_sentinel_zero_size(100, -100.0, Some(0.0), true)]
-    #[case::magnified_price_with_size(100, -100.0, Some(5.0), false)]
-    #[case::unmagnified_sentinel(100, -1.0, None, true)]
-    #[case::magnified_price(100, 5.5, None, false)]
-    #[case::other_negative_price(100, -1.25, None, false)]
-    #[case::plain_sentinel(1, -1.0, None, true)]
-    #[case::plain_negative_price(1, -100.0, None, false)]
-    fn test_price_converter_detects_magnified_sentinel(
-        #[case] magnifier: i32,
-        #[case] ib_price: f64,
-        #[case] size: Option<f64>,
-        #[case] expected: bool,
-    ) {
-        let prices = IbPriceConverter::new(5).with_price_magnifier(magnifier);
-
-        assert_eq!(prices.is_sentinel(ib_price, size), expected);
-    }
-
-    #[rstest]
     fn test_price_converter_divides_before_rounding_fx_to_increment() {
         let instrument = currency_pair("EUR", "USD", 5, "0.00005");
         let prices = IbPriceConverter::for_instrument(&instrument, 100);
@@ -2244,9 +2789,9 @@ mod tests {
             high: 430.0,
             low: 424.5,
             close: 428.5,
-            volume: 10.0,
-            wap: 0.0,
-            count: 1,
+            volume: Some(10.0),
+            wap: Some(0.0),
+            count: Some(1),
         };
         let bar_type = BarType::new(
             create_test_instrument_id(),

@@ -91,15 +91,15 @@ pub enum ContainerStatus {
 #[derive(Clone)]
 #[cfg_attr(
     feature = "python",
-    pyo3::pyclass(
-        module = "nautilus_trader.adapters.interactive_brokers",
-        from_py_object
+    pyo3_stub_gen::derive::gen_stub_pyclass(
+        module = "nautilus_trader.adapters.interactive_brokers"
     )
 )]
 #[cfg_attr(
     feature = "python",
-    pyo3_stub_gen::derive::gen_stub_pyclass(
-        module = "nautilus_trader.adapters.interactive_brokers"
+    pyo3::pyclass(
+        module = "nautilus_trader.adapters.interactive_brokers",
+        from_py_object
     )
 )]
 #[cfg(feature = "gateway")]
@@ -428,7 +428,7 @@ impl DockerizedIBGateway {
                 .await
                 .context("Failed to remove container")?;
 
-            tracing::debug!("Stopped and removed container `{}`", self.container_name);
+            log::debug!("Stopped and removed container `{}`", self.container_name);
         }
 
         Ok(())
@@ -540,7 +540,7 @@ impl GatewayContainer for DockerizedIBGateway {
             .await
             .context("Failed to start container")?;
 
-        tracing::debug!(
+        log::debug!(
             "Container `{}` starting, waiting for ready. VNC port is {:?}",
             self.container_name,
             self.config.vnc_port

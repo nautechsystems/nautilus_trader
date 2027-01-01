@@ -55,7 +55,7 @@ impl InteractiveBrokersDataClientConfig {
     /// Creates a new `InteractiveBrokersDataClientConfig` instance.
     #[new]
     #[gen_stub(override_return_type(type_repr = "typing.Self", imports = ("typing",)))]
-    #[pyo3(signature = (host=None, port=None, client_id=None, use_regular_trading_hours=None, market_data_type=None, ignore_quote_tick_size_updates=None, connection_timeout=None, request_timeout=None, handle_revised_bars=None, batch_quotes=None, instrument_provider=None, dockerized_gateway=None, all_last_trades=None, subscription_idle_timeout_secs=None, max_reconnect_attempts=None))]
+    #[pyo3(signature = (host=None, port=None, client_id=None, use_regular_trading_hours=None, market_data_type=None, ignore_quote_tick_size_updates=None, connection_timeout=None, request_timeout=None, handle_revised_bars=None, batch_quotes=None, instrument_provider=None, dockerized_gateway=None, all_last_trades=None, subscription_idle_timeout_secs=None, max_reconnect_attempts=None, book_snapshot_timeout_secs=None))]
     #[allow(clippy::too_many_arguments)]
     fn py_new(
         host: Option<String>,
@@ -73,6 +73,7 @@ impl InteractiveBrokersDataClientConfig {
         all_last_trades: Option<bool>,
         subscription_idle_timeout_secs: Option<u64>,
         max_reconnect_attempts: Option<u32>,
+        book_snapshot_timeout_secs: Option<u64>,
     ) -> PyResult<Self> {
         if dockerized_gateway.is_some() {
             return Err(to_pyvalue_err(
@@ -83,7 +84,7 @@ impl InteractiveBrokersDataClientConfig {
         let host = host.unwrap_or_else(|| DEFAULT_HOST.to_string());
         let port = port.unwrap_or(DEFAULT_PORT);
         let client_id = client_id.unwrap_or(DEFAULT_CLIENT_ID);
-        let request_timeout = request_timeout.unwrap_or(60);
+        let request_timeout = request_timeout.unwrap_or_else(|| Self::default().request_timeout);
 
         let config = Self {
             host,
@@ -98,6 +99,8 @@ impl InteractiveBrokersDataClientConfig {
             batch_quotes: batch_quotes.unwrap_or(true),
             all_last_trades: all_last_trades.unwrap_or_else(|| Self::default().all_last_trades),
             subscription_idle_timeout_secs,
+            book_snapshot_timeout_secs: book_snapshot_timeout_secs
+                .unwrap_or_else(|| Self::default().book_snapshot_timeout_secs),
             max_reconnect_attempts,
             instrument_provider: instrument_provider.unwrap_or_default(),
         };
@@ -178,6 +181,12 @@ impl InteractiveBrokersDataClientConfig {
         self.subscription_idle_timeout_secs
     }
 
+    /// Returns the wait for the first market depth row in seconds.
+    #[getter]
+    fn book_snapshot_timeout_secs(&self) -> u64 {
+        self.book_snapshot_timeout_secs
+    }
+
     /// Returns the optional bound on ibapi's automatic reconnect attempts.
     #[getter]
     fn max_reconnect_attempts(&self) -> Option<u32> {
@@ -206,7 +215,7 @@ impl InteractiveBrokersExecutionClientConfig {
     /// Creates a new `InteractiveBrokersExecutionClientConfig` instance.
     #[new]
     #[gen_stub(override_return_type(type_repr = "typing.Self", imports = ("typing",)))]
-    #[pyo3(signature = (host=None, port=None, client_id=None, account_id=None, connection_timeout=None, request_timeout=None, fetch_all_open_orders=None, track_option_exercise_from_position_update=None, instrument_provider=None, dockerized_gateway=None, base_currency=None, max_reconnect_attempts=None))]
+    #[pyo3(signature = (host=None, port=None, client_id=None, account_id=None, connection_timeout=None, request_timeout=None, fetch_all_open_orders=None, instrument_provider=None, dockerized_gateway=None, base_currency=None, max_reconnect_attempts=None))]
     #[allow(clippy::too_many_arguments)]
     fn py_new(
         host: Option<String>,
@@ -216,7 +225,6 @@ impl InteractiveBrokersExecutionClientConfig {
         connection_timeout: Option<u64>,
         request_timeout: Option<u64>,
         fetch_all_open_orders: Option<bool>,
-        track_option_exercise_from_position_update: Option<bool>,
         instrument_provider: Option<InteractiveBrokersInstrumentProviderConfig>,
         dockerized_gateway: Option<&DockerizedIBGatewayConfig>,
         base_currency: Option<Currency>,
@@ -243,8 +251,6 @@ impl InteractiveBrokersExecutionClientConfig {
             connection_timeout: connection_timeout.unwrap_or(300),
             request_timeout,
             fetch_all_open_orders: fetch_all_open_orders.unwrap_or(false),
-            track_option_exercise_from_position_update: track_option_exercise_from_position_update
-                .unwrap_or(false),
             max_reconnect_attempts,
             instrument_provider: instrument_provider.unwrap_or_default(),
         };
@@ -299,12 +305,6 @@ impl InteractiveBrokersExecutionClientConfig {
     #[getter]
     fn fetch_all_open_orders(&self) -> bool {
         self.fetch_all_open_orders
-    }
-
-    /// Returns whether to track option exercise from position updates.
-    #[getter]
-    fn track_option_exercise_from_position_update(&self) -> bool {
-        self.track_option_exercise_from_position_update
     }
 
     /// Returns the optional bound on ibapi's automatic reconnect attempts.
@@ -384,7 +384,7 @@ impl InteractiveBrokersInstrumentProviderConfig {
             build_options_chain,
             build_futures_chain,
             cache_validity_days,
-            convert_exchange_to_mic_venue: convert_exchange_to_mic_venue.unwrap_or(false),
+            convert_exchange_to_mic_venue: convert_exchange_to_mic_venue.unwrap_or(true),
             symbol_to_mic_venue: symbol_to_mic_venue.unwrap_or_default(),
             filter_sec_types: filter_sec_types
                 .unwrap_or_default()
@@ -631,6 +631,38 @@ mod tests {
             assert_eq!(
                 error.value(py).to_string(),
                 "`futures_year_digits` must be either 1 or 2"
+            );
+        });
+    }
+
+    #[rstest]
+    #[case(None, true)]
+    #[case(Some(true), true)]
+    #[case(Some(false), false)]
+    fn test_python_convert_exchange_to_mic_venue(
+        #[case] configured: Option<bool>,
+        #[case] expected: bool,
+    ) {
+        Python::initialize();
+        Python::attach(|py| {
+            let kwargs = PyDict::new(py);
+            if let Some(convert) = configured {
+                kwargs
+                    .set_item("convert_exchange_to_mic_venue", convert)
+                    .unwrap();
+            }
+
+            let config = py
+                .get_type::<InteractiveBrokersInstrumentProviderConfig>()
+                .call((), Some(&kwargs))
+                .unwrap();
+            assert_eq!(
+                config
+                    .getattr("convert_exchange_to_mic_venue")
+                    .unwrap()
+                    .extract::<bool>()
+                    .unwrap(),
+                expected
             );
         });
     }
