@@ -204,6 +204,7 @@ Released on TBD (UTC).
 - Clarified when the data engine warns about skipped catalog write-back (#6078), thanks @faysou
 - Documented Binance snapshot weights, historical request limits, and replay timestamps
 - Added Bybit guidance on endpoint overrides and network selection for `bybit-flatten`
+- Added a GridNews tutorial for detecting NVDA news bursts in a backtest and on the live stream
 - Clarified how Hyperliquid recovers stale depth-only streams on `l2` and `l2Book`
 - Corrected Hyperliquid WebSocket message limit and reconnect documentation (#6041), thanks @imbolc
 - Clarified how OKX data and execution clients use `load_spreads` for discovery and order reporting
