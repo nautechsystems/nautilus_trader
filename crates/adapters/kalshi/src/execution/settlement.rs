@@ -29,6 +29,8 @@ use nautilus_model::{
 };
 use rust_decimal::Decimal;
 
+use super::context::account_session;
+
 static SCOPES: OnceLock<Mutex<Vec<Scope>>> = OnceLock::new();
 
 struct Scope {
@@ -109,6 +111,17 @@ struct Seal {
 }
 
 impl Seal {
+    fn new(value: Decimal, timestamp: UnixNanos) -> Self {
+        Self {
+            value,
+            timestamp,
+            exposure: None,
+            prepared: false,
+            received: false,
+            released: false,
+        }
+    }
+
     fn matches(&self, value: Decimal, timestamp: UnixNanos) -> bool {
         self.value == value && self.timestamp == timestamp
     }
@@ -214,14 +227,10 @@ impl SettlementBarrier {
     ) -> anyhow::Result<()> {
         self.check_signature(id, value, timestamp)?;
 
-        let seal = self.seals.entry(id).or_insert(Seal {
-            value,
-            timestamp,
-            exposure: None,
-            prepared: false,
-            received: false,
-            released: false,
-        });
+        let seal = self
+            .seals
+            .entry(id)
+            .or_insert_with(|| Seal::new(value, timestamp));
 
         if seal.exposure.is_none() {
             seal.exposure = Some(exposure);
@@ -248,12 +257,7 @@ impl SettlementBarrier {
         self.observed = cache
             .account(&account)
             .and_then(|account| account.last_event())
-            .and_then(|event| event.info)
-            .is_some_and(|info| {
-                info.get("kalshi_session")
-                    .and_then(serde_json::Value::as_str)
-                    == Some(self.session.as_str())
-            });
+            .is_some_and(|event| account_session(&event) == Some(self.session.as_str()));
 
         self.receipts.retain(|(id, _), receipt| {
             !cache.order_ref(id).is_some_and(|order| {
@@ -282,30 +286,22 @@ impl SettlementBarrier {
                 .iter()
                 .map(|position| position.signed_decimal_qty())
                 .sum();
-            seal.received = !self
+            let settled = !self
                 .receipts
                 .values()
                 .any(|receipt| receipt.instrument_id == *id)
                 && !self
                     .reports
                     .values()
-                    .any(|(instrument, _)| instrument == id)
-                && seal.exposure == Some(net);
+                    .any(|(instrument, _)| instrument == id);
+            seal.received = settled && seal.exposure == Some(net);
 
             if let Some(close) = cache.instrument_close(id) {
                 if !seal.matches(close.close_price.as_decimal(), close.ts_event) {
                     self.blocked = true;
                 }
 
-                seal.received = net.is_zero()
-                    && !self
-                        .receipts
-                        .values()
-                        .any(|receipt| receipt.instrument_id == *id);
-                seal.received &= !self
-                    .reports
-                    .values()
-                    .any(|(instrument, _)| instrument == id);
+                seal.received = settled && net.is_zero();
                 seal.released = true;
             }
         }
@@ -349,14 +345,10 @@ impl SettlementBarrier {
     fn request(&mut self, close: InstrumentClose) -> anyhow::Result<bool> {
         self.validate_close(close)?;
 
-        let seal = self.seals.entry(close.instrument_id).or_insert(Seal {
-            value: close.close_price.as_decimal(),
-            timestamp: close.ts_event,
-            exposure: None,
-            prepared: false,
-            received: false,
-            released: false,
-        });
+        let seal = self
+            .seals
+            .entry(close.instrument_id)
+            .or_insert_with(|| Seal::new(close.close_price.as_decimal(), close.ts_event));
 
         Ok(!self.blocked
             && self.observed

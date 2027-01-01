@@ -484,7 +484,7 @@ struct Entry {
     settlement_source: Option<(Option<UnixNanos>, Value)>,
     status_demand: usize,
     close_demand: usize,
-    status_sent: Option<(MarketStatusAction, String)>,
+    status_sent: Option<(MarketStatusAction, Option<Ustr>)>,
     close_sent: bool,
 }
 
@@ -853,13 +853,7 @@ impl Entry {
     ) -> anyhow::Result<()> {
         let status = status(market, id, timestamp, now)?;
 
-        let key = (
-            status.action,
-            status
-                .reason
-                .map_or_else(String::new, |reason| reason.to_string()),
-        );
-
+        let key = (status.action, status.reason);
         if self.status_demand > 0 && self.status_sent.as_ref() != Some(&key) {
             sender
                 .send(DataEvent::Data(Data::InstrumentStatus(status)))
@@ -2170,7 +2164,7 @@ mod tests {
         let mut without_result = finalized.clone();
         without_result.result = "".parse().unwrap();
         let resultless_replay = parse_instrument(&without_result, &event, now).unwrap();
-        for replay in [stale, resultless_replay] {
+        for replay in [stale.clone(), resultless_replay] {
             let mut response = replay.clone();
             drop(tracker.response_guard([&mut response], None).unwrap());
             assert_eq!(response.info, published.info);
@@ -2180,6 +2174,28 @@ mod tests {
                 .unwrap();
         }
 
+        assert!(events.try_recv().is_err());
+
+        context.lock().unwrap().clear();
+        tracker
+            .apply(stale, tracker.begin_read(), &context, &sender)
+            .unwrap();
+
+        let DataEvent::Data(Data::Instrument(restored)) = events.try_recv().unwrap() else {
+            panic!("expected restored instrument definition");
+        };
+
+        let accepted = serde_json::to_value(&published).unwrap();
+
+        let InstrumentAny::BinaryOption(restored) = *restored else {
+            panic!("expected a Kalshi binary option");
+        };
+
+        assert_eq!(serde_json::to_value(restored).unwrap(), accepted);
+        assert_eq!(
+            serde_json::to_value(&context.lock().unwrap()[&id]).unwrap(),
+            accepted
+        );
         assert!(events.try_recv().is_err());
 
         finalized.updated_time = Field::Value(market.close_time);

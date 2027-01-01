@@ -49,7 +49,7 @@ use super::{
         RecoveryNotices, RecoverySources, Settlement,
     },
     load_definition, reports,
-    snapshot::RecoverySource,
+    snapshot::{RecoverySource, admit_definition},
     submit::POST_ONLY_CROSS_REASON,
     timestamp,
 };
@@ -58,7 +58,7 @@ use crate::{
     config::KalshiExecutionClientConfig,
     http::{
         client::KalshiHttpClient,
-        models::{Field, OrderStatus as VenueStatus},
+        models::{Field, Market, OrderStatus as VenueStatus},
         query::{AccountQuery, SettlementsQuery},
     },
     websocket::{
@@ -920,12 +920,10 @@ impl PrivateStream {
 
         // Serialize notice invalidation with startup account observation
         self.ready.store(false, Ordering::Release);
-        let result = state.notice(message, recovery.is_some(), Some(&scope));
+        state.notice(message, recovery.is_some(), Some(&scope))?;
+
         if let Some(notices) = recovery {
-            result?;
             notices.record(message)?;
-        } else {
-            result?;
         }
 
         Ok(true)
@@ -1043,10 +1041,8 @@ impl PrivateStream {
                 }
 
                 let order = http.get_order(id.as_str()).await?.order;
-                if super::validate_order_scope(&order, query, false)? {
-                    observe(RecoverySource::Order(&order));
-                }
-
+                super::validate_order_scope(&order, query, false)?;
+                observe(RecoverySource::Order(&order));
                 anyhow::ensure!(
                     order.order_id == id.as_str(),
                     "external order lookup identity mismatch"
@@ -1150,22 +1146,19 @@ impl PrivateStream {
         &self,
         snapshot: &KalshiExecutionSnapshot,
     ) -> anyhow::Result<Vec<Settlement>> {
-        let mut settlement_targets: HashSet<_> = self
-            .state
-            .lock()
-            .expect("private state lock is not poisoned")
-            .positions
-            .keys()
-            .map(|id| id.symbol.to_string())
-            .collect();
-        settlement_targets.extend(
-            self.state
+        let mut settlement_targets: HashSet<_> = {
+            let state = self
+                .state
                 .lock()
-                .expect("private state lock is not poisoned")
-                .recovery_targets()
-                .iter()
-                .map(|id| id.symbol.to_string()),
-        );
+                .expect("private state lock is not poisoned");
+            state
+                .positions
+                .keys()
+                .chain(state.notices_positions.keys())
+                .map(|id| id.symbol.to_string())
+                .collect()
+        };
+
         settlement_targets.extend(snapshot.fills.iter().map(|fill| fill.ticker.clone()));
         let settled: Vec<_> = snapshot
             .positions_settled
@@ -1188,9 +1181,7 @@ impl PrivateStream {
             )
             .await?;
             anyhow::ensure!(
-                market.ticker == position.ticker
-                    && market.status == MarketStatus::Finalized
-                    && matches!(market.exchange_index, Field::Value(shard) if i64::from(shard) == i64::from(self.config.exchange_index)),
+                self.is_finalized_market(&market, &position.ticker),
                 "settlement market identity or shard mismatch"
             );
 
@@ -1211,51 +1202,11 @@ impl PrivateStream {
                 .positions
                 .contains_key(&id);
 
-            let mut net = None;
-
-            if needs_opening {
-                let page = self
-                    .http
-                    .get_all_settlements(
-                        SettlementsQuery {
-                            ticker: Some(position.ticker.clone()),
-                            subaccount: self.config.subaccount,
-                            ..Default::default()
-                        },
-                        100,
-                    )
-                    .await?;
-
-                anyhow::ensure!(page.complete, "settlement pagination is incomplete");
-
-                let records: Vec<_> = page
-                    .records
-                    .iter()
-                    .filter(|record| {
-                        record.ticker == position.ticker
-                            && i64::from(record.exchange_index)
-                                == i64::from(self.config.exchange_index)
-                    })
-                    .collect();
-
-                anyhow::ensure!(
-                    records.len() == 1,
-                    "settlement lacks unique contract-count authority"
-                );
-                let record = records[0];
-                anyhow::ensure!(
-                    record.yes_count_fp.0 >= Decimal::ZERO
-                        && record.no_count_fp.0 >= Decimal::ZERO
-                        && timestamp(&Field::Value(record.settled_time))? == ts_settled,
-                    "settlement counts or timestamp disagree"
-                );
-                let count = record
-                    .yes_count_fp
-                    .0
-                    .checked_sub(record.no_count_fp.0)
-                    .context("settled contract count overflow")?;
-                net = Some(count);
-            }
+            let net = if needs_opening {
+                Some(self.settled_net(&position.ticker, ts_settled).await?)
+            } else {
+                None
+            };
 
             settlements.push(Settlement {
                 instrument_id: id,
@@ -1288,9 +1239,7 @@ impl PrivateStream {
             )
             .await?;
             anyhow::ensure!(
-                market.ticker == id.symbol.as_str()
-                    && market.status == MarketStatus::Finalized
-                    && matches!(market.exchange_index, Field::Value(shard) if i64::from(shard) == i64::from(self.config.exchange_index))
+                self.is_finalized_market(&market, id.symbol.as_str())
                     && matches!(market.settlement_value_dollars, Field::Value(actual) if actual.0 == value)
                     && timestamp(&market.settlement_ts)? == ts_event,
                 "final close lacks authoritative settlement metadata"
@@ -1312,6 +1261,54 @@ impl PrivateStream {
         }
 
         Ok(settlements)
+    }
+
+    fn is_finalized_market(&self, market: &Market, ticker: &str) -> bool {
+        market.ticker == ticker
+            && market.status == MarketStatus::Finalized
+            && matches!(market.exchange_index, Field::Value(shard) if i64::from(shard) == i64::from(self.config.exchange_index))
+    }
+
+    async fn settled_net(&self, ticker: &str, ts_settled: UnixNanos) -> anyhow::Result<Decimal> {
+        let page = self
+            .http
+            .get_all_settlements(
+                SettlementsQuery {
+                    ticker: Some(ticker.to_string()),
+                    subaccount: self.config.subaccount,
+                    ..Default::default()
+                },
+                100,
+            )
+            .await?;
+
+        anyhow::ensure!(page.complete, "settlement pagination is incomplete");
+
+        let records: Vec<_> = page
+            .records
+            .iter()
+            .filter(|record| {
+                record.ticker == ticker
+                    && i64::from(record.exchange_index) == i64::from(self.config.exchange_index)
+            })
+            .collect();
+
+        anyhow::ensure!(
+            records.len() == 1,
+            "settlement lacks unique contract-count authority"
+        );
+        let record = records[0];
+        anyhow::ensure!(
+            record.yes_count_fp.0 >= Decimal::ZERO
+                && record.no_count_fp.0 >= Decimal::ZERO
+                && timestamp(&Field::Value(record.settled_time))? == ts_settled,
+            "settlement counts or timestamp disagree"
+        );
+        record
+            .yes_count_fp
+            .0
+            .checked_sub(record.no_count_fp.0)
+            .context("settled contract count overflow")
     }
 
     async fn load_definitions(
@@ -1363,28 +1360,16 @@ impl PrivateStream {
                         Ok(definition)
                     });
 
-                let mut definitions = self
-                    .definitions
-                    .write()
-                    .expect("instrument definitions lock is not poisoned");
+                admit_definition(&self.definitions, id, definition, |definition| {
+                    if let Some(sender) = &self.data_sender {
+                        let data = InstrumentAny::BinaryOption(definition.clone()).into();
+                        sender
+                            .send(DataEvent::Data(data))
+                            .map_err(|_| anyhow::anyhow!("private instrument receiver closed"))?;
+                    }
 
-                if definitions.get(&id).is_some_and(|current| {
-                    definition
-                        .as_ref()
-                        .map_or(true, |loaded| current.ts_init >= loaded.ts_init)
-                }) {
-                    continue;
-                }
-
-                let definition = definition?;
-                if let Some(sender) = &self.data_sender {
-                    let data = InstrumentAny::BinaryOption(definition.clone()).into();
-                    sender
-                        .send(DataEvent::Data(data))
-                        .map_err(|_| anyhow::anyhow!("private instrument receiver closed"))?;
-                }
-
-                definitions.insert(id, definition);
+                    Ok(())
+                })?;
             }
         }
 
@@ -5564,6 +5549,197 @@ mod tests {
 
         assert_eq!(stream.state.lock().unwrap().positions[&id], Decimal::ZERO);
         assert!(stream.state.lock().unwrap().ledger.total_is_unknown());
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    #[rstest]
+    #[case::counted(2, 0, "")]
+    #[case::foreign_shard(3, 0, "settlement lacks unique contract-count authority")]
+    #[case::later_settlement(2, 1, "settlement counts or timestamp disagree")]
+    #[tokio::test]
+    async fn unknown_settled_position_takes_exposure_from_settlement_counts(
+        #[case] shard: i32,
+        #[case] delay_secs: i64,
+        #[case] error: &str,
+    ) {
+        let definitions: serde_json::Value =
+            serde_json::from_str(include_str!("../../test_data/instruments.json")).unwrap();
+        let market = definitions["definitions"]["settled"]["market"].clone();
+        let ticker = market["ticker"].as_str().unwrap().to_string();
+        let settled: jiff::Timestamp = market["settlement_ts"].as_str().unwrap().parse().unwrap();
+        let fixtures: serde_json::Value =
+            serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+        let mut position: crate::http::models::MarketPosition =
+            serde_json::from_value(fixtures["positions"]["market_positions"][0].clone()).unwrap();
+        position.ticker = ticker.clone();
+        position.last_updated_ts = settled;
+        let mut fill: crate::http::models::Fill =
+            serde_json::from_value(fixtures["fills"]["fills"][0].clone()).unwrap();
+        fill.ticker = ticker.clone();
+
+        let snapshot = KalshiExecutionSnapshot {
+            orders: Vec::new(),
+            fills: vec![fill],
+            positions: Vec::new(),
+            positions_settled: vec![position],
+            cutoff: serde_json::from_value(fixtures["cutoff"].clone()).unwrap(),
+            lookback_start: None,
+            ts_init: UnixNanos::from(1),
+        };
+
+        let mut settlement = fixtures["settlements"]["settlements"][0].clone();
+        settlement["ticker"] = ticker.clone().into();
+        settlement["exchange_index"] = shard.into();
+        settlement["settled_time"] = settled
+            .checked_add(jiff::SignedDuration::from_secs(delay_secs))
+            .unwrap()
+            .to_string()
+            .into();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+
+        let transport = KalshiDataClientConfig {
+            base_url_http: Some(format!("http://{}", listener.local_addr().unwrap()).into()),
+            api_key_id: Some("settled-net-test".into()),
+            private_key: Some(keys::rsa_pkcs8().into()),
+            ..Default::default()
+        };
+
+        let server = serve_recovery(listener, Arc::default(), move |target| {
+            let body = match target.split('?').next().unwrap() {
+                "/account/limits" => fixtures["limits"].clone(),
+                "/account/endpoint_costs" => fixtures["costs"].clone(),
+                "/portfolio/settlements" => {
+                    serde_json::json!({"settlements": [settlement], "cursor": ""})
+                }
+                path if path.starts_with("/markets/") => serde_json::json!({"market": market}),
+                _ => panic!("unexpected target {target}"),
+            };
+
+            (200, body)
+        });
+
+        let server = tokio::spawn(server); // tokio-import-ok
+        let mut stream = stream(&transport);
+        stream.http = KalshiHttpClient::new_authenticated(&transport).unwrap();
+        stream.config.exchange_index = 2;
+
+        let result = stream.prepare_settlements(&snapshot).await;
+        server.abort();
+
+        if error.is_empty() {
+            let settlements = result.unwrap();
+            assert_eq!(settlements.len(), 1);
+            assert_eq!(settlements[0].net, Some(Decimal::new(-125, 2)));
+        } else {
+            assert_eq!(result.err().unwrap().to_string(), error);
+        }
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    #[rstest]
+    #[case::found("order_id", "old-external".into(), "")]
+    #[case::foreign_shard("exchange_index", 4.into(), "order shard mismatch")]
+    #[case::foreign_order(
+        "order_id",
+        "other-order".into(),
+        "external order lookup identity mismatch"
+    )]
+    #[tokio::test]
+    async fn notified_external_order_absent_from_the_snapshot_is_looked_up(
+        #[case] field: &str,
+        #[case] value: serde_json::Value,
+        #[case] error: &str,
+    ) {
+        let fixtures: serde_json::Value =
+            serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+        let id = VenueOrderId::from("old-external");
+        let mut order = fixtures["order"]["order"].clone();
+        order["order_id"] = id.as_str().into();
+        order["status"] = "canceled".into();
+        order["fill_count_fp"] = "0.00".into();
+        order["remaining_count_fp"] = "0.00".into();
+        order[field] = value;
+        let expected: crate::http::models::Order = serde_json::from_value(order.clone()).unwrap();
+
+        let mut notice: serde_json::Value = serde_json::from_str::<serde_json::Value>(
+            include_str!("../../test_data/websocket_messages.json"),
+        )
+        .unwrap()["order_created_payload"]
+            .clone();
+        notice["order_id"] = id.as_str().into();
+
+        let notice = KalshiWsMessage::UserOrder(crate::websocket::messages::KalshiDataMessage {
+            id: None,
+            sid: 1,
+            seq: None,
+            sending_ts_ms: None,
+            msg: notice,
+        });
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+
+        let transport = KalshiDataClientConfig {
+            base_url_http: Some(format!("http://{}", listener.local_addr().unwrap()).into()),
+            api_key_id: Some("external-lookup-test".into()),
+            private_key: Some(keys::rsa_pkcs8().into()),
+            ..Default::default()
+        };
+
+        let peer = RecoveryResponses {
+            fill: fixtures["fills"]["fills"][0].clone(),
+            position: fixtures["positions"]["market_positions"][0].clone(),
+            fixtures,
+            order,
+            archived: false,
+            bound: true,
+        };
+
+        let server = serve_recovery(listener, Arc::default(), move |target| {
+            if target.starts_with("/portfolio/balance") {
+                let mut balance = peer.fixtures["balance"].clone();
+                balance["balance_dollars"] = "1.0000".into();
+                (200, balance)
+            } else {
+                peer.response(target)
+            }
+        });
+
+        let server = tokio::spawn(server); // tokio-import-ok
+        let mut private = stream(&transport);
+        private.http = KalshiHttpClient::new_authenticated(&transport).unwrap();
+
+        {
+            let mut state = private.state.lock().unwrap();
+            state.start = UnixNanos::from(20_000_000_000);
+            state
+                .ledger
+                .refresh(
+                    Decimal::ONE,
+                    HashMap::from([(ReservationId::Venue(id), Decimal::new(1, 1))]),
+                )
+                .unwrap();
+            state.notice(&notice, false, None).unwrap();
+        }
+
+        let (_sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        let query = AccountQuery {
+            subaccount: 0,
+            exchange_index: 3,
+        };
+
+        let result = private
+            .collect(&mut receiver, &query, &mut RecoveryNotices::default())
+            .await;
+        server.abort();
+
+        if error.is_empty() {
+            assert_eq!(result.unwrap().snapshot.orders, vec![expected]);
+        } else {
+            let actual = result.err().unwrap().to_string();
+            assert!(actual.contains(error), "{actual}");
+        }
     }
 
     #[allow(

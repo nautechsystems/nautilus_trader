@@ -94,7 +94,7 @@ impl Mutation {
             &self.state,
             &self.ws_client,
             &self.cancellation,
-            Some(self.epoch),
+            self.epoch,
             None,
         );
         let result = self.send(&prepared).await;
@@ -451,75 +451,61 @@ impl Command {
     ) -> OrderEventAny {
         let now = get_atomic_clock_realtime().get_time_ns();
 
-        match self {
-            Self::Modify(cmd) => {
-                let event = OrderModifyRejected::new(
-                    order.trader_id(),
-                    order.strategy_id(),
-                    order.instrument_id(),
-                    order.client_order_id(),
-                    reason.into(),
-                    UUID4::new(),
-                    ts_event,
-                    now,
-                    false,
-                    order.venue_order_id(),
-                    Some(emitter.account_id()),
-                    Some(cmd.command_id),
-                );
-
-                if denied {
-                    OrderEventAny::ModifyDenied(OrderModifyDenied {
-                        trader_id: event.trader_id,
-                        strategy_id: event.strategy_id,
-                        instrument_id: event.instrument_id,
-                        client_order_id: event.client_order_id,
-                        reason: event.reason,
-                        event_id: event.event_id,
-                        ts_event: event.ts_event,
-                        ts_init: event.ts_init,
-                        venue_order_id: event.venue_order_id,
-                        account_id: event.account_id,
-                        causation_id: event.causation_id,
-                    })
-                } else {
-                    OrderEventAny::ModifyRejected(event)
-                }
-            }
-            Self::Cancel(_, _) => {
-                let event = OrderCancelRejected::new(
-                    order.trader_id(),
-                    order.strategy_id(),
-                    order.instrument_id(),
-                    order.client_order_id(),
-                    reason.into(),
-                    UUID4::new(),
-                    ts_event,
-                    now,
-                    false,
-                    order.venue_order_id(),
-                    Some(emitter.account_id()),
-                    Some(self.causation_id()),
-                );
-
-                if denied {
-                    OrderEventAny::CancelDenied(OrderCancelDenied {
-                        trader_id: event.trader_id,
-                        strategy_id: event.strategy_id,
-                        instrument_id: event.instrument_id,
-                        client_order_id: event.client_order_id,
-                        reason: event.reason,
-                        event_id: event.event_id,
-                        ts_event: event.ts_event,
-                        ts_init: event.ts_init,
-                        venue_order_id: event.venue_order_id,
-                        account_id: event.account_id,
-                        causation_id: event.causation_id,
-                    })
-                } else {
-                    OrderEventAny::CancelRejected(event)
-                }
-            }
+        match (self, denied) {
+            (Self::Modify(_), true) => OrderEventAny::ModifyDenied(OrderModifyDenied::new(
+                order.trader_id(),
+                order.strategy_id(),
+                order.instrument_id(),
+                order.client_order_id(),
+                reason.into(),
+                UUID4::new(),
+                ts_event,
+                now,
+                order.venue_order_id(),
+                Some(emitter.account_id()),
+                Some(self.causation_id()),
+            )),
+            (Self::Modify(_), false) => OrderEventAny::ModifyRejected(OrderModifyRejected::new(
+                order.trader_id(),
+                order.strategy_id(),
+                order.instrument_id(),
+                order.client_order_id(),
+                reason.into(),
+                UUID4::new(),
+                ts_event,
+                now,
+                false,
+                order.venue_order_id(),
+                Some(emitter.account_id()),
+                Some(self.causation_id()),
+            )),
+            (Self::Cancel(..), true) => OrderEventAny::CancelDenied(OrderCancelDenied::new(
+                order.trader_id(),
+                order.strategy_id(),
+                order.instrument_id(),
+                order.client_order_id(),
+                reason.into(),
+                UUID4::new(),
+                ts_event,
+                now,
+                order.venue_order_id(),
+                Some(emitter.account_id()),
+                Some(self.causation_id()),
+            )),
+            (Self::Cancel(..), false) => OrderEventAny::CancelRejected(OrderCancelRejected::new(
+                order.trader_id(),
+                order.strategy_id(),
+                order.instrument_id(),
+                order.client_order_id(),
+                reason.into(),
+                UUID4::new(),
+                ts_event,
+                now,
+                false,
+                order.venue_order_id(),
+                Some(emitter.account_id()),
+                Some(self.causation_id()),
+            )),
         }
     }
 }
@@ -620,16 +606,15 @@ fn prepare(
         "Kalshi change requires an open venue limit order"
     );
 
-    let Command::Modify(cmd) = command else {
-        let Command::Cancel(cmd, _) = command else {
-            unreachable!()
-        };
-
-        anyhow::ensure!(
-            cmd.params.as_ref().is_none_or(|params| params.is_empty()),
-            "unsupported Kalshi cancel parameters"
-        );
-        return Ok(Prepared::Cancel);
+    let cmd = match command {
+        Command::Modify(cmd) => cmd,
+        Command::Cancel(cmd, _) => {
+            anyhow::ensure!(
+                cmd.params.as_ref().is_none_or(|params| params.is_empty()),
+                "unsupported Kalshi cancel parameters"
+            );
+            return Ok(Prepared::Cancel);
+        }
     };
 
     anyhow::ensure!(

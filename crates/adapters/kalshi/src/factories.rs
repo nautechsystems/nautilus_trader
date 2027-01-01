@@ -150,7 +150,7 @@ impl ExecutionClientFactory for KalshiExecutionClientFactory {
         name: &str,
         config: &dyn ClientConfig,
         cache: CacheView,
-        clock: Rc<RefCell<dyn Clock>>,
+        _clock: Rc<RefCell<dyn Clock>>,
     ) -> anyhow::Result<Box<dyn ExecutionClient>> {
         let config = config
             .as_any()
@@ -161,9 +161,7 @@ impl ExecutionClientFactory for KalshiExecutionClientFactory {
                 )
             })?;
 
-        Ok(Box::new(Self::build(
-            trader_id, name, config, cache, clock,
-        )?))
+        Ok(Box::new(Self::build(trader_id, name, config, cache)?))
     }
 
     fn name(&self) -> &'static str {
@@ -181,7 +179,6 @@ impl KalshiExecutionClientFactory {
         name: &str,
         config: &KalshiExecutionClientConfig,
         cache: CacheView,
-        _clock: Rc<RefCell<dyn Clock>>,
     ) -> anyhow::Result<KalshiExecutionClient> {
         config.validate()?;
 
@@ -483,14 +480,11 @@ mod tests {
                 .borrow_mut()
                 .add_account(AccountAny::from(event))
                 .unwrap();
-            let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
-
             let client = KalshiExecutionClientFactory::build(
                 trader_id,
                 "KALSHI-EXEC",
                 &config,
                 cache.into(),
-                Rc::clone(&clock),
             )
             .unwrap();
 
@@ -539,7 +533,7 @@ mod tests {
                 "KALSHI",
                 &data_config(),
                 cache.clone().into(),
-                Rc::clone(&clock),
+                clock,
             );
 
             let Err(e) = wrong else {
@@ -558,7 +552,6 @@ mod tests {
                 "KALSHI",
                 &exec_config(),
                 cache.into(),
-                clock,
             )
             .unwrap();
             let message = client.start().unwrap_err().to_string();
@@ -575,13 +568,11 @@ mod tests {
         std::thread::spawn(|| {
             let mut first = bind_exec_sender();
             let cache = Rc::new(RefCell::new(Cache::default()));
-            let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
             let mut client = KalshiExecutionClientFactory::build(
                 TraderId::from("TRADER-001"),
                 "KALSHI",
                 &exec_config(),
                 cache.into(),
-                clock,
             )
             .unwrap();
             let mut second = bind_exec_sender();

@@ -209,6 +209,8 @@ pub(super) struct CrossCandidate {
     pub(super) venue: VenueOrderId,
 }
 
+const SESSION_INFO_KEY: &str = "kalshi_session";
+
 const EXECUTION_AMOUNTS: [&str; 4] = [
     "maker_fill_cost_dollars",
     "taker_fill_cost_dollars",
@@ -320,6 +322,23 @@ impl<'a> RecoveryFills<'a> {
 
     pub(super) fn matching(&self, report: &FillReport) -> Option<&'a OrderFilled> {
         self.recorded.matching(report)
+    }
+
+    // Accounting for an applied fill keeps the terms its order event recorded
+    fn accounting(&self, report: &FillReport) -> FillReport {
+        let mut accounting = report.clone();
+        if let Some(recorded) = self.matching(report) {
+            accounting.last_qty = recorded.last_qty;
+            accounting.last_px = recorded.last_px;
+            accounting.liquidity_side = recorded.liquidity_side;
+            accounting.ts_event = recorded.ts_event;
+
+            if let Some(commission) = recorded.commission {
+                accounting.commission = commission;
+            }
+        }
+
+        accounting
     }
 }
 
@@ -886,6 +905,10 @@ impl PrivateState {
         self.single_creates.venues.remove(venue.as_str());
     }
 
+    fn bound_order(&self, venue: VenueOrderId) -> Option<&PrivateOrder> {
+        self.orders.get(self.bindings.get(&venue)?)
+    }
+
     pub(super) fn record_cross_rejection(&mut self, candidate: CrossCandidate) {
         self.bind_order(candidate.venue, candidate.client);
         self.notices_orders.remove(&candidate.venue);
@@ -907,7 +930,7 @@ impl PrivateState {
         let info = self.epoch.map(|_| {
             Params::new(
                 [(
-                    "kalshi_session".into(),
+                    SESSION_INFO_KEY.into(),
                     serde_json::Value::String(self.session.clone()),
                 )]
                 .into(),
@@ -1035,25 +1058,10 @@ impl PrivateState {
             .context("private fill notification lacks market identity")
             .and_then(crate::common::parse::parse_instrument_id);
 
-        let start = value
-            .get("ts_ms")
-            .and_then(serde_json::Value::as_u64)
-            .and_then(|time| time.checked_mul(1_000_000))
-            .map(UnixNanos::from)
-            .or_else(|| {
-                value
-                    .get("ts")
-                    .and_then(serde_json::Value::as_u64)
-                    .and_then(|time| time.checked_mul(1_000_000_000))
-                    .map(UnixNanos::from)
-            })
+        let start = notice_ts(value, "ts_ms", 1_000_000)
+            .or_else(|| notice_ts(value, "ts", 1_000_000_000))
             .unwrap_or_default();
-
-        let order = value
-            .get("order_id")
-            .and_then(serde_json::Value::as_str)
-            .map(VenueOrderId::new_checked)
-            .transpose();
+        let order = venue.map(VenueOrderId::new_checked).transpose();
 
         let sequence = self.next_notice();
 
@@ -1205,29 +1213,18 @@ impl PrivateState {
         );
         notice.filled = notice.filled.max(filled.0);
         let terms = notice.retain_terms(value, updated, require_terms);
-
-        let has_new_fills = self
-            .bindings
-            .get(&id)
-            .and_then(|id| self.orders.get(id))
-            .is_some_and(|context| notice.filled > context.order.filled_qty().as_decimal());
+        let filled = notice.filled;
+        let bound = self.bound_order(id);
+        let has_new_fills =
+            bound.is_some_and(|context| filled > context.order.filled_qty().as_decimal());
 
         if self.has_external_order(id) && !has_new_fills {
             return terms;
         }
 
-        let start = self
-            .bindings
-            .get(&id)
-            .and_then(|id| self.orders.get(id))
+        let start = bound
             .map(|context| context.order.ts_init())
-            .or_else(|| {
-                value
-                    .get("created_ts_ms")
-                    .and_then(serde_json::Value::as_u64)
-                    .and_then(|time| time.checked_mul(1_000_000))
-                    .map(UnixNanos::from)
-            })
+            .or_else(|| notice_ts(value, "created_ts_ms", 1_000_000))
             .unwrap_or_default();
 
         self.rewind_recovery(start);
@@ -1544,16 +1541,10 @@ impl PrivateState {
         };
 
         if !amount_matches("initial_count_fp", order.quantity().as_decimal())
-            || [
-                "fill_count_fp",
-                "remaining_count_fp",
-                "maker_fill_cost_dollars",
-                "taker_fill_cost_dollars",
-                "maker_fees_dollars",
-                "taker_fees_dollars",
-            ]
-            .into_iter()
-            .any(|key| !amount_matches(key, Decimal::ZERO))
+            || EXECUTION_AMOUNTS
+                .into_iter()
+                .chain(["fill_count_fp", "remaining_count_fp"])
+                .any(|key| !amount_matches(key, Decimal::ZERO))
         {
             return None;
         }
@@ -1626,9 +1617,7 @@ impl PrivateState {
     fn has_external_order(&self, id: VenueOrderId) -> bool {
         self.ledger.has_external(id)
             || self
-                .bindings
-                .get(&id)
-                .and_then(|id| self.orders.get(id))
+                .bound_order(id)
                 .is_some_and(|context| context.order.strategy_id().is_external())
     }
 
@@ -1727,9 +1716,7 @@ impl PrivateState {
             };
 
             let accounted = self
-                .bindings
-                .get(&venue_id)
-                .and_then(|id| self.orders.get(id))
+                .bound_order(venue_id)
                 .is_some_and(|order| notice.is_accounted(trade_id, order));
             anyhow::ensure!(
                 accounted
@@ -1858,38 +1845,26 @@ impl PrivateState {
                 .values()
                 .any(|notice| notice.sequence <= cutoff && notice.instrument == Some(*id));
 
+            let concurrent = concurrent.contains(id);
+            if fills_notified && !concurrent {
+                continue;
+            }
+
             // Only retained coverage is bounded by newer execution evidence
-            if !concurrent.contains(id) && (fills_notified || self.covered_fills.contains_key(id)) {
-                if fills_notified {
-                    continue;
-                }
-
-                if !self.covered_fills.contains_key(id) {
-                    continue;
-                }
-
-                let latest = self
-                    .covered_fills
-                    .get(id)
-                    .copied()
-                    .into_iter()
-                    .chain(
-                        plans
+            if !concurrent && let Some(&covered) = self.covered_fills.get(id) {
+                let latest = plans
+                    .iter()
+                    .filter(|plan| plan.result.instrument_id() == *id)
+                    .flat_map(|plan| {
+                        plan.fresh
                             .iter()
-                            .filter(|plan| plan.result.instrument_id() == *id)
-                            .flat_map(|plan| &plan.fresh)
-                            .map(|(_, fill)| fill.ts_event),
-                    )
-                    .chain(
-                        plans
-                            .iter()
-                            .filter(|plan| plan.result.instrument_id() == *id)
-                            .map(|plan| plan.source_ts),
-                    )
-                    .max();
+                            .map(|(_, fill)| fill.ts_event)
+                            .chain([plan.source_ts])
+                    })
+                    .fold(covered, Ord::max);
+
                 let updated = timestamp(&Field::Value(position.last_updated_ts))?;
-
-                if latest.is_some_and(|latest| updated <= latest) {
+                if updated <= latest {
                     continue;
                 }
 
@@ -2056,15 +2031,9 @@ impl PrivateState {
 
     pub(super) fn source_order(&self, value: &VenueOrder) -> anyhow::Result<Option<OrderAny>> {
         let venue_id = VenueOrderId::new_checked(&value.order_id)?;
-        let wire_id = (!value.client_order_id.is_empty())
-            .then(|| ClientOrderId::new_checked(&value.client_order_id))
-            .transpose()?;
+        let wire_id = reports::client_order_id(&value.client_order_id)?;
 
-        let by_venue = self
-            .bindings
-            .get(&venue_id)
-            .and_then(|id| self.orders.get(id));
-
+        let by_venue = self.bound_order(venue_id);
         let by_client = wire_id.and_then(|id| self.orders.get(&id));
         anyhow::ensure!(
             by_venue
@@ -2321,17 +2290,7 @@ impl PrivateState {
         if let Some(mut effective_trades) = effective_trades {
             for fill in fresh_fills {
                 if effective_trades.contains(&fill.trade_id) {
-                    let mut accounting = fill.clone();
-                    if let Some(recorded) = fills.matching(fill) {
-                        accounting.last_qty = recorded.last_qty;
-                        accounting.last_px = recorded.last_px;
-                        accounting.liquidity_side = recorded.liquidity_side;
-                        accounting.ts_event = recorded.ts_event;
-                        if let Some(commission) = recorded.commission {
-                            accounting.commission = commission;
-                        }
-                    }
-                    fresh.push((None, accounting));
+                    fresh.push((None, fills.accounting(fill)));
                     continue;
                 }
 
@@ -2405,27 +2364,11 @@ impl PrivateState {
             after.push(event);
         }
 
-        let external = if order.strategy_id().is_external() {
-            // A held cancellation reports the order as still resting
-            let open = (held && !order.is_closed()).then(|| VenueOrder {
-                status: VenueStatus::Resting,
-                remaining_count_fp: FixedPoint(order.leaves_qty().as_decimal()),
-                ..source.clone()
-            });
-
-            Some(
-                reports::order(
-                    open.as_ref().unwrap_or(source),
-                    instrument,
-                    emitter.account_id(),
-                    Some(&order),
-                    ts_init,
-                )?
-                .context("external Kalshi order metadata is incomplete")?,
-            )
-        } else {
-            None
-        };
+        let external = order
+            .strategy_id()
+            .is_external()
+            .then(|| external_report(source, &order, held, instrument, emitter, ts_init))
+            .transpose()?;
 
         let external_before = external
             .as_ref()
@@ -2932,10 +2875,7 @@ impl PrivateState {
         source: &VenueOrder,
         fills: &[FillReport],
     ) -> bool {
-        let order = self
-            .bindings
-            .get(&venue_id)
-            .and_then(|id| self.orders.get(id));
+        let order = self.bound_order(venue_id);
         self.notices_orders
             .get(&venue_id)
             .is_some_and(|notice| notice.filled > source.fill_count_fp.0)
@@ -2973,17 +2913,10 @@ impl PrivateState {
     ) -> anyhow::Result<HashMap<InstrumentId, Decimal>> {
         let mut openings = self.positions.clone();
         let mut deltas = HashMap::new();
-
         for (_, fill) in plans.iter().flat_map(|plan| &plan.fresh) {
-            let signed = if fill.order_side == OrderSide::Buy {
-                fill.last_qty.as_decimal()
-            } else {
-                -fill.last_qty.as_decimal()
-            };
-
             let delta: &mut Decimal = deltas.entry(fill.instrument_id).or_insert(Decimal::ZERO);
             *delta = delta
-                .checked_add(signed)
+                .checked_add(signed_qty(fill))
                 .context("initial position delta overflow")?;
         }
 
@@ -3118,7 +3051,7 @@ impl PrivateState {
         let mut timestamps = self.positions_ts.clone();
 
         for (_, _, fill) in ordered_fills(plans) {
-            apply_fill(&mut positions, fill.instrument_id, &fill)?;
+            apply_fill(&mut positions, fill)?;
             timestamps
                 .entry(fill.instrument_id)
                 .and_modify(|ts| *ts = (*ts).max(fill.ts_event))
@@ -3192,15 +3125,14 @@ impl PrivateState {
 
         let mut positions = self.positions.clone();
         for (_, _, fill) in &fills {
-            apply_fill(&mut positions, fill.instrument_id, fill)?;
+            apply_fill(&mut positions, fill)?;
         }
 
         for plan in &plans {
             self.begin_plan(plan, emitter)?;
         }
 
-        for (index, event, report) in fills {
-            let plan = &plans[index];
+        for (plan, event, report) in fills {
             let id = plan.original.client_order_id();
             if let Some(event) = event {
                 if plan.external.is_some() {
@@ -3215,10 +3147,10 @@ impl PrivateState {
                     .get_mut(&id)
                     .expect("plan owns context")
                     .order
-                    .apply(event)?;
+                    .apply(event.clone())?;
             }
 
-            apply_fill(&mut self.positions, report.instrument_id, &report)?;
+            apply_fill(&mut self.positions, report)?;
             self.flat_settlements.remove(&report.instrument_id);
             self.orders
                 .get_mut(&id)
@@ -3254,22 +3186,16 @@ impl PrivateState {
 
         self.bind_order(plan.venue_id, id);
         self.single_creates.remove(&id);
-        let accounted = self
+
+        let context = self
             .orders
-            .get(&id)
-            .map_or_default(|context| context.accounted.clone());
-        let source_ts = self
-            .orders
-            .get(&id)
-            .map_or(plan.source_ts, |context| context.source_ts);
-        self.orders.insert(
-            id,
-            PrivateOrder {
+            .entry(id)
+            .and_modify(|context| context.order = plan.original.clone())
+            .or_insert_with(|| PrivateOrder {
                 order: plan.original.clone(),
-                accounted,
-                source_ts,
-            },
-        );
+                accounted: HashSet::new(),
+                source_ts: plan.source_ts,
+            });
 
         if let Some(report) = &plan.external_before {
             emitter.try_send_execution_report(ExecutionReport::OrderWithFills(
@@ -3283,11 +3209,7 @@ impl PrivateState {
                 emitter.try_send_order_event(event.clone())?;
             }
 
-            self.orders
-                .get_mut(&id)
-                .expect("plan owns context")
-                .order
-                .apply(event.clone())?;
+            context.order.apply(event.clone())?;
         }
 
         Ok(())
@@ -3309,31 +3231,25 @@ impl PrivateState {
             self.mutations.remove(&id);
         }
 
+        let external = plan.external.is_some();
+
         if let Some(report) = plan.external {
             emitter.try_send_execution_report(ExecutionReport::OrderWithFills(
                 Box::new(report),
                 Vec::new(),
             ))?;
-
-            for event in plan.after {
-                self.orders
-                    .get_mut(&id)
-                    .expect("plan owns context")
-                    .order
-                    .apply(event)?;
-            }
-        } else {
-            for event in plan.after {
-                emitter.try_send_order_event(event.clone())?;
-                self.orders
-                    .get_mut(&id)
-                    .expect("plan owns context")
-                    .order
-                    .apply(event)?;
-            }
         }
 
         let context = self.orders.get_mut(&id).expect("plan owns context");
+
+        for event in plan.after {
+            if !external {
+                emitter.try_send_order_event(event.clone())?;
+            }
+
+            context.order.apply(event)?;
+        }
+
         if authoritative {
             context.source_ts = context.source_ts.max(plan.source_ts);
         }
@@ -3821,12 +3737,49 @@ impl OrderPlan {
     }
 }
 
-fn ordered_fills(plans: &[OrderPlan]) -> Vec<(usize, Option<OrderEventAny>, FillReport)> {
+fn notice_ts(value: &serde_json::Value, key: &str, nanos: u64) -> Option<UnixNanos> {
+    value
+        .get(key)?
+        .as_u64()?
+        .checked_mul(nanos)
+        .map(UnixNanos::from)
+}
+
+fn external_report(
+    source: &VenueOrder,
+    order: &OrderAny,
+    held: bool,
+    instrument: &BinaryOption,
+    emitter: &ExecutionEventEmitter,
+    ts_init: UnixNanos,
+) -> anyhow::Result<OrderStatusReport> {
+    // A held cancellation reports the order as still resting
+    let open = (held && !order.is_closed()).then(|| VenueOrder {
+        status: VenueStatus::Resting,
+        remaining_count_fp: FixedPoint(order.leaves_qty().as_decimal()),
+        ..source.clone()
+    });
+
+    reports::order(
+        open.as_ref().unwrap_or(source),
+        instrument,
+        emitter.account_id(),
+        Some(order),
+        ts_init,
+    )?
+    .context("external Kalshi order metadata is incomplete")
+}
+
+pub(super) fn account_session(account: &AccountState) -> Option<&str> {
+    account.info.as_ref()?.get(SESSION_INFO_KEY)?.as_str()
+}
+
+fn ordered_fills(plans: &[OrderPlan]) -> Vec<(&OrderPlan, Option<&OrderEventAny>, &FillReport)> {
     let mut fills = Vec::new();
 
-    for (index, plan) in plans.iter().enumerate() {
+    for plan in plans {
         for (event, report) in &plan.fresh {
-            fills.push((index, event.clone(), report.clone()));
+            fills.push((plan, event.as_ref(), report));
         }
     }
 
@@ -3863,25 +3816,25 @@ fn apply_settlement(
 
 fn apply_fill(
     positions: &mut HashMap<InstrumentId, Decimal>,
-    instrument_id: InstrumentId,
     fill: &FillReport,
 ) -> anyhow::Result<()> {
     let net = positions
-        .get(&instrument_id)
+        .get(&fill.instrument_id)
         .copied()
         .context("fill lacks opening position authority")?;
 
-    let signed = if fill.order_side == OrderSide::Buy {
-        fill.last_qty.as_decimal()
-    } else {
-        -fill.last_qty.as_decimal()
-    };
-
     let next = net
-        .checked_add(signed)
+        .checked_add(signed_qty(fill))
         .context("private position overflow")?;
-    positions.insert(instrument_id, next);
+    positions.insert(fill.instrument_id, next);
     Ok(())
+}
+
+fn signed_qty(fill: &FillReport) -> Decimal {
+    match fill.order_side {
+        OrderSide::Buy => fill.last_qty.as_decimal(),
+        OrderSide::Sell => -fill.last_qty.as_decimal(),
+    }
 }
 
 #[cfg(test)]
@@ -7306,6 +7259,66 @@ pub(super) mod tests {
             covered.after.as_slice(),
             [OrderEventAny::Canceled(_)]
         ));
+    }
+
+    #[rstest]
+    #[case::covered("0.75", OrderStatus::Canceled)]
+    #[case::held("1.25", OrderStatus::PartiallyFilled)]
+    fn external_cancellation_reports_as_open_until_its_notified_fills_arrive(
+        #[case] notified: &str,
+        #[case] status: OrderStatus,
+    ) {
+        let instrument = instrument();
+        let mut canceled = source(&instrument, OrderSide::Buy);
+        canceled.status = VenueStatus::Canceled;
+        canceled.remaining_count_fp = FixedPoint(Decimal::ZERO);
+        let (emitter, _output) = emitter();
+        let fill = report(&canceled, &instrument, emitter.account_id());
+        let mut order = OrderTestBuilder::new(OrderType::Limit)
+            .strategy_id(StrategyId::external())
+            .instrument_id(instrument.id)
+            .client_order_id(ClientOrderId::from("client-a"))
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("2.00"))
+            .price(Price::from("0.600100"))
+            .time_in_force(TimeInForce::Gtc)
+            .build();
+
+        let submitted = OrderSubmitted::new(
+            order.trader_id(),
+            order.strategy_id(),
+            instrument.id,
+            order.client_order_id(),
+            emitter.account_id(),
+            UUID4::new(),
+            UnixNanos::from(1),
+            UnixNanos::from(2),
+            None,
+        );
+
+        order.apply(OrderEventAny::Submitted(submitted)).unwrap();
+        let mut state = state(order, &instrument);
+        let messages: Value =
+            serde_json::from_str(include_str!("../../test_data/websocket_messages.json")).unwrap();
+        let mut notice = messages["order_updated_payload"].clone();
+        notice["order_id"] = serde_json::json!(canceled.order_id);
+        notice["fill_count_fp"] = serde_json::json!(notified);
+        state.notice_order(&notice, false, None).unwrap();
+
+        let plan = state
+            .plan_order(
+                &canceled,
+                &[fill],
+                &instrument,
+                &emitter,
+                UnixNanos::from(543),
+            )
+            .unwrap()
+            .unwrap();
+
+        let external = plan.external.unwrap();
+        assert_eq!(external.order_status, status);
+        assert_eq!(external.filled_qty, Quantity::from("0.75"));
     }
 
     #[rstest]

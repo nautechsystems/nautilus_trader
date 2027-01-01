@@ -66,6 +66,7 @@ use crate::{
     providers::{KalshiInstrumentProvider, request_bounds},
     websocket::{
         client::{KalshiWebSocketClient, KalshiWsEvent},
+        handler::advance_sid_sequence,
         messages::{KalshiChannel, KalshiDataMessage, KalshiSubscription, KalshiWsMessage},
     },
 };
@@ -199,12 +200,8 @@ impl KalshiDataClient {
         close: bool,
         subscribe: bool,
     ) -> anyhow::Result<()> {
-        anyhow::ensure!(!self.disposed, "Kalshi data client is disposed");
-        anyhow::ensure!(!self.sender.is_closed(), "data event receiver closed");
-        anyhow::ensure!(
-            self.instruments.contains(&id),
-            "instrument is not a selected bootstrap market"
-        );
+        self.ensure_open()?;
+        self.ensure_selected(id)?;
         self.lifecycle.subscribe(
             id,
             close,
@@ -217,10 +214,7 @@ impl KalshiDataClient {
 
     fn subscribe_market(&self, id: InstrumentId, quotes: bool) -> anyhow::Result<()> {
         anyhow::ensure!(!self.disposed, "Kalshi data client is disposed");
-        anyhow::ensure!(
-            self.instruments.contains(&id),
-            "instrument is not a selected bootstrap market"
-        );
+        self.ensure_selected(id)?;
         anyhow::ensure!(!self.sender.is_closed(), "data event receiver closed");
         let mut demand = self.demand.lock().expect("demand lock is not poisoned");
         let first = demand.values().all(|entry| entry.count(quotes) == 0);
@@ -267,12 +261,25 @@ impl KalshiDataClient {
         Ok(())
     }
 
+    fn ensure_open(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.disposed, "Kalshi data client is disposed");
+        anyhow::ensure!(!self.sender.is_closed(), "data event receiver closed");
+        Ok(())
+    }
+
+    fn ensure_selected(&self, id: InstrumentId) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.instruments.contains(&id),
+            "instrument is not a selected bootstrap market"
+        );
+        Ok(())
+    }
+
     fn spawn_request<F>(&self, future: F) -> anyhow::Result<()>
     where
         F: Future<Output = anyhow::Result<()>> + Send + 'static,
     {
-        anyhow::ensure!(!self.disposed, "Kalshi data client is disposed");
-        anyhow::ensure!(!self.sender.is_closed(), "data event receiver closed");
+        self.ensure_open()?;
         let cancellation = self.command_tasks.cancellation_token();
 
         self.command_tasks.spawn(async move {
@@ -523,8 +530,7 @@ impl DataClient for KalshiDataClient {
     }
 
     fn subscribe_book_deltas(&mut self, command: SubscribeBookDeltas) -> anyhow::Result<()> {
-        anyhow::ensure!(!self.disposed, "Kalshi data client is disposed");
-        anyhow::ensure!(!self.sender.is_closed(), "data event receiver closed");
+        self.ensure_open()?;
         anyhow::ensure!(
             command.book_type == BookType::L2_MBP && command.depth.is_none(),
             "Kalshi streams full L2 market-by-price books only"
@@ -537,10 +543,7 @@ impl DataClient for KalshiDataClient {
             "Kalshi book subscription parameters are unsupported"
         );
         execute_instrument_subscriptions(&command.instrument_ids, |id| {
-            anyhow::ensure!(
-                self.instruments.contains(&id),
-                "instrument is not a selected bootstrap market"
-            );
+            self.ensure_selected(id)?;
             self.books.subscribe(id, self.ws_client.as_ref())
         })
     }
@@ -747,11 +750,8 @@ impl DataClient for KalshiDataClient {
         let stamp = lifecycle.begin_read();
         self.spawn_request(async move {
             let mut instrument = provider.load_instrument(&request).await?;
-            if publish {
-                lifecycle.apply(instrument.clone(), stamp, &context, &sender)?;
-            }
-
             let guard = if publish {
+                lifecycle.apply(instrument.clone(), stamp, &context, &sender)?;
                 Some(lifecycle.response_guard([&mut instrument], request.params.as_ref())?)
             } else {
                 None
@@ -1060,7 +1060,10 @@ impl Session {
                 message: KalshiWsMessage::MarketLifecycleV2(data),
                 ..
             } => {
-                let Some(id) = self.selected_instrument(&data) else {
+                let Some(id) = data
+                    .market_ticker()
+                    .and_then(|ticker| self.selected_instrument(ticker))
+                else {
                     return Ok(());
                 };
 
@@ -1101,10 +1104,10 @@ impl Session {
         Ok(())
     }
 
-    fn selected_instrument(&self, data: &KalshiDataMessage) -> Option<InstrumentId> {
+    fn selected_instrument(&self, ticker: &str) -> Option<InstrumentId> {
         self.instruments
             .iter()
-            .find(|id| Some(id.symbol.as_str()) == data.msg["market_ticker"].as_str())
+            .find(|id| id.symbol.as_str() == ticker)
             .copied()
     }
 
@@ -1207,21 +1210,12 @@ impl Session {
             _ => return Ok(()),
         };
 
-        let Some(ticker) = data
-            .msg
-            .get("market_ticker")
-            .and_then(serde_json::Value::as_str)
-        else {
+        let Some(ticker) = data.market_ticker() else {
             log::warn!("Kalshi data frame has no market ticker");
             return Ok(());
         };
 
-        let Some(id) = self
-            .instruments
-            .iter()
-            .find(|id| id.symbol.as_str() == ticker)
-            .copied()
-        else {
+        let Some(id) = self.selected_instrument(ticker) else {
             return Ok(());
         };
 
@@ -1230,13 +1224,7 @@ impl Session {
             .lock()
             .expect("demand lock is not poisoned")
             .get(&id)
-            .is_some_and(|demand| {
-                if quotes {
-                    demand.quotes > 0
-                } else {
-                    demand.trades > 0
-                }
-            });
+            .is_some_and(|demand| demand.count(quotes) > 0);
 
         if !demanded {
             return Ok(());
@@ -1315,11 +1303,11 @@ impl SessionRecovery {
                 .sequence
                 .filter(|(previous_sid, _)| sid == *previous_sid)
             {
-                if seq <= previous {
+                let Some(skipped) = advance_sid_sequence(previous, seq) else {
                     return RecoveryAction::Ignore;
-                }
+                };
 
-                gap = seq != previous + 1;
+                gap = skipped;
             }
 
             self.sequence = Some((sid, seq));
@@ -1383,7 +1371,7 @@ struct RefreshScheduler {
     scan_active: Option<InstrumentId>,
     scan_waiting: HashMap<InstrumentId, u64>,
     pending_full_scan: bool,
-    launches: VecDeque<(InstrumentId, u64)>,
+    launches: Vec<(InstrumentId, u64)>,
     epoch: u64,
     recovery_epoch: u64,
     scan_epoch: u64,
@@ -1403,7 +1391,7 @@ impl RefreshScheduler {
             scan_active: None,
             scan_waiting: HashMap::new(),
             pending_full_scan: false,
-            launches: VecDeque::new(),
+            launches: Vec::new(),
             epoch: 0,
             recovery_epoch: 0,
             scan_epoch: 0,
@@ -1616,7 +1604,7 @@ impl RefreshScheduler {
     }
 
     fn drain_launches(&mut self) -> Vec<(InstrumentId, u64)> {
-        self.launches.drain(..).collect()
+        std::mem::take(&mut self.launches)
     }
 
     fn launch(&mut self, id: InstrumentId, now: time::Instant) {
@@ -1629,7 +1617,7 @@ impl RefreshScheduler {
             entry.settlement_at = None;
         }
 
-        self.launches.push_back((id, self.epoch));
+        self.launches.push((id, self.epoch));
     }
 }
 

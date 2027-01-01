@@ -160,6 +160,7 @@ Released on TBD (UTC).
 - Refined Databento live session handling, historical range queries, and DBN record dispatch
 - Improved test coverage for Hyperliquid compact `l2` depth-only stream recovery
 - Improved Kalshi resting order recovery query reuse and test coverage (#6046), thanks @wangschien
+- Refined Kalshi order and fill recovery, settlement checks, WebSocket handling, and HTTP quota limits
 - Added deterministic simulation tests for Lighter market data and order execution
 - Added fuzz targets for Lighter wire decoding, execution reports, and numeric parsing
 - Standardized the location of OKX algo order acknowledgment models

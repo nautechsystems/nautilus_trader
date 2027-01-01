@@ -104,7 +104,7 @@ impl Submission {
             &self.state,
             &self.ws_client,
             &self.cancellation,
-            Some(self.epoch),
+            self.epoch,
             session,
         );
 
@@ -163,50 +163,32 @@ impl Submission {
         result: Result<CreateOrderResponse, KalshiHttpError>,
         single_body: Option<SingleCreateBody<'_>>,
     ) -> bool {
-        if result.as_ref().is_err_and(is_rate_limited) {
+        if result.as_ref().is_err_and(|e| e.is_rate_limited()) {
             self.reject(RATE_LIMITED_REASON, false);
             return true;
         }
 
-        self.apply_outcome(result, single_body)
-    }
-
-    fn apply_outcome(
-        &self,
-        result: Result<CreateOrderResponse, KalshiHttpError>,
-        single_body: Option<SingleCreateBody<'_>>,
-    ) -> bool {
-        let reason = result.as_ref().err().map(rejection_reason);
-
-        let (outcome, due_post_only) = match &result {
-            Ok(ack) => (
-                self.acknowledge(ack)
-                    .map_err(|e| CommandFailure::ambiguous(e.to_string())),
-                false,
-            ),
-            Err(e) => {
-                let due_post_only = post_only_rejection(e);
-                (Err(classify_failure(e)), due_post_only)
-            }
+        let ambiguity = match &result {
+            Ok(ack) => self.acknowledge(ack).err().map(|e| e.to_string()),
+            Err(e) => match classify_failure(e) {
+                CommandFailure::NotSent(_) | CommandFailure::VenueRejected(_) => {
+                    self.reject(&rejection_reason(e), post_only_rejection(e));
+                    None
+                }
+                CommandFailure::Ambiguous(reason) => Some(reason),
+            },
         };
 
-        let resolved = !matches!(&outcome, Err(CommandFailure::Ambiguous(_)));
+        let resolved = ambiguity.is_none();
 
-        if let Err(failure) = outcome {
-            match failure {
-                CommandFailure::NotSent(_) | CommandFailure::VenueRejected(_) => {
-                    self.reject(reason.as_deref().unwrap_or("Order rejected"), due_post_only);
-                }
-                CommandFailure::Ambiguous(reason) => {
-                    if let Some(SingleCreateBody(body)) = single_body {
-                        self.record_ambiguous_create(result, body);
-                    } else {
-                        self.invalidate();
-                    }
-
-                    log::warn!("Kalshi submission requires recovery: {reason}");
-                }
+        if let Some(reason) = ambiguity {
+            if let Some(SingleCreateBody(body)) = single_body {
+                self.record_ambiguous_create(result, body);
+            } else {
+                self.invalidate();
             }
+
+            log::warn!("Kalshi submission requires recovery: {reason}");
         }
 
         if !self.cancellation.is_cancelled()
@@ -362,7 +344,7 @@ pub(super) fn transport(
     state: &Arc<Mutex<PrivateState>>,
     ws_client: &KalshiWebSocketClient,
     cancellation: &CancellationToken,
-    epoch: Option<(u64, u64)>,
+    epoch: (u64, u64),
     session: Option<String>,
 ) -> KalshiHttpClient {
     let state = Arc::clone(state);
@@ -372,11 +354,10 @@ pub(super) fn transport(
         .with_dispatch_check(cancellation.clone(), move || {
             let state = state.lock().expect("private state lock is not poisoned");
             !cancellation.is_cancelled()
-                && epoch.is_some()
-                && ws_client.connection_epoch() == epoch
+                && ws_client.connection_epoch() == Some(epoch)
                 && session
                     .as_ref()
-                    .is_none_or(|session| state.session == *session && state.epoch == epoch)
+                    .is_none_or(|session| state.session == *session && state.epoch == Some(epoch))
                 && !state
                     .barrier
                     .lock()
@@ -558,15 +539,6 @@ fn flags(params: Option<&Params>) -> anyhow::Result<(SelfTradePrevention, bool)>
     }
 
     Ok((stp, cancel_on_pause))
-}
-
-pub(super) fn is_rate_limited(error: &KalshiHttpError) -> bool {
-    matches!(
-        error,
-        KalshiHttpError::Venue { status: 429, .. }
-            | KalshiHttpError::Http { status: 429, .. }
-            | KalshiHttpError::Status(429)
-    )
 }
 
 pub(super) fn classify_failure(error: &KalshiHttpError) -> CommandFailure {

@@ -79,7 +79,7 @@ use nautilus_live::{
     testing::ExecutionHarness,
 };
 use nautilus_model::{
-    accounts::AccountAny,
+    accounts::{AccountAny, CashAccount},
     data::{Data, InstrumentClose},
     enums::{
         AccountType, BookType, ContingencyType, InstrumentCloseType, LiquiditySide, OmsType,
@@ -2898,6 +2898,48 @@ async fn cold_recovery_applies_fills_that_land_during_collection(#[case] stale: 
         }
 
         client.disconnect().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[rstest]
+#[case::calculated(true, false)]
+#[case::borrowing(false, true)]
+#[tokio::test]
+async fn bootstrap_rejects_a_cached_account_with_a_conflicting_policy(
+    #[case] calculate_account_state: bool,
+    #[case] allow_borrowing: bool,
+) {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let peer = Peer::with_timeout(None, 10).await;
+        let (mut client, cache, mut output) = client(&peer);
+
+        let error = {
+            let connect = client.connect();
+            tokio::pin!(connect);
+            let event = tokio::select! {
+                result = &mut connect => panic!("connect returned before account observation: {result:?}"),
+                event = output.recv() => event.unwrap(),
+            };
+
+            let ExecutionEvent::Account(state) = event else {
+                panic!("expected account state");
+            };
+
+            let account = CashAccount::new(state, calculate_account_state, allow_borrowing);
+            cache
+                .borrow_mut()
+                .add_account(AccountAny::Cash(account))
+                .unwrap();
+            connect.await.unwrap_err()
+        };
+
+        assert_eq!(
+            error.to_string(),
+            "Kalshi bootstrap account policy mismatch"
+        );
+        assert!(!client.is_connected());
     })
     .await
     .unwrap();
@@ -10352,6 +10394,62 @@ fn native_cancel(harness: &ExecutionHarness, order: &OrderAny) -> UUID4 {
         .cancel_order(cmd)
         .unwrap();
     command_id
+}
+
+#[rstest]
+#[tokio::test]
+async fn native_unrecovered_order_changes_are_denied_before_dispatch(
+    #[values(false, true)] modify: bool,
+) {
+    tokio::time::timeout(Duration::from_secs(18), async {
+        let peer = Peer::with_timeout(None, 10).await;
+        let (harness, mut output, _data) = native_consumer(&peer).await;
+        let mut order = native_order(&harness, "unrecovered-change", OrderSide::Buy, false);
+        let id = order.client_order_id();
+        order
+            .apply(OrderEventAny::Accepted(OrderAccepted::new(
+                order.trader_id(),
+                order.strategy_id(),
+                order.instrument_id(),
+                id,
+                VenueOrderId::from("unrecovered-venue"),
+                harness.account_id(),
+                UUID4::new(),
+                UnixNanos::from(1),
+                UnixNanos::from(1),
+                false,
+                None,
+            )))
+            .unwrap();
+        harness
+            .cache()
+            .borrow_mut()
+            .add_order(order.clone(), None, Some(harness.client_id()), false)
+            .unwrap();
+
+        if modify {
+            native_modify(&harness, &order, None, Some(Price::from("0.500000")));
+        } else {
+            native_cancel(&harness, &order);
+        }
+
+        let events = native_wait(&mut output, || {
+            matches!(
+                harness.cache().borrow().order(&id).unwrap().last_event(),
+                OrderEventAny::CancelDenied(_) | OrderEventAny::ModifyDenied(_)
+            )
+        })
+        .await;
+
+        assert_eq!(
+            events.last().unwrap().message().unwrap().as_str(),
+            "VALIDATION_FAILED: Kalshi change requires recovered order context"
+        );
+        assert!(peer.changes.writes.lock().unwrap().is_empty());
+        native_disconnect(&harness).await;
+    })
+    .await
+    .unwrap();
 }
 
 #[rstest]

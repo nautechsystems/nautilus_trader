@@ -33,6 +33,7 @@ use nautilus_network::{
     },
     retry::{RetryConfig, RetryError, RetryManager},
 };
+use rust_decimal::Decimal;
 use serde::{Serialize, de::DeserializeOwned};
 use tokio_util::sync::CancellationToken;
 use url::{Host, Origin, Url};
@@ -698,21 +699,16 @@ impl KalshiHttpClient {
             )
             .await?;
         let response: BatchCreateResponse = decode_response(raw.clone())?;
-        let mut returned = HashSet::new();
 
-        if complete
-            && (response.orders.len() != identities.len()
-                || response
-                    .orders
-                    .iter()
-                    .any(|order| match &order.client_order_id {
-                        Field::Value(identity) => {
-                            !identities.contains(identity.as_str())
-                                || !returned.insert(identity.as_str())
-                        }
-                        _ => true,
-                    }))
-        {
+        let returned = response
+            .orders
+            .iter()
+            .map(|order| match &order.client_order_id {
+                Field::Value(identity) => Some(identity.as_str()),
+                _ => None,
+            });
+
+        if complete && !identities_match(&identities, returned) {
             return Err(unexpected_response(
                 raw,
                 "batch create result identities do not match requests",
@@ -742,7 +738,6 @@ impl KalshiHttpClient {
             &["portfolio", "events", "orders", order_id, "amend"],
             &[("subaccount", subaccount)],
             Some(request),
-            true,
         )
         .await
     }
@@ -763,10 +758,8 @@ impl KalshiHttpClient {
         validate_subaccount(subaccount)?;
 
         match (request.reduce_by, request.reduce_to) {
-            (Some(value), None)
-                if value.0 > rust_decimal::Decimal::ZERO && value.0.scale() <= 2 => {}
-            (None, Some(value))
-                if value.0 >= rust_decimal::Decimal::ZERO && value.0.scale() <= 2 => {}
+            (Some(value), None) if value.0 > Decimal::ZERO && value.0.scale() <= 2 => {}
+            (None, Some(value)) if value.0 >= Decimal::ZERO && value.0.scale() <= 2 => {}
             _ => {
                 return Err(KalshiHttpError::Validation(
                     "exactly one valid decrease selector is required",
@@ -779,7 +772,6 @@ impl KalshiHttpClient {
             &["portfolio", "events", "orders", order_id, "decrease"],
             &[("subaccount", subaccount)],
             Some(request),
-            true,
         )
         .await
     }
@@ -814,7 +806,6 @@ impl KalshiHttpClient {
                 market_ticker: ticker,
             },
             Option::<&()>::None,
-            true,
         )
         .await
     }
@@ -868,15 +859,12 @@ impl KalshiHttpClient {
             )
             .await?;
         let response: BatchCancelResponse = decode_response(raw.clone())?;
-        let mut returned = HashSet::new();
+        let returned = response
+            .orders
+            .iter()
+            .map(|order| Some(order.order_id.as_str()));
 
-        if complete
-            && (response.orders.len() != identities.len()
-                || response.orders.iter().any(|order| {
-                    !identities.contains(order.order_id.as_str())
-                        || !returned.insert(order.order_id.as_str())
-                }))
-        {
+        if complete && !identities_match(&identities, returned) {
             return Err(unexpected_response(
                 raw,
                 "batch cancel result identities do not match requests",
@@ -1112,7 +1100,7 @@ impl KalshiHttpClient {
 
     async fn collect_positions<Q, F, Fut>(
         &self,
-        mut query: Q,
+        query: Q,
         max_pages: u32,
         fetch: F,
     ) -> Result<PositionPages, KalshiHttpError>
@@ -1121,47 +1109,25 @@ impl KalshiHttpClient {
         F: Fn(Q) -> Fut,
         Fut: std::future::Future<Output = Result<PositionsResponse, KalshiHttpError>>,
     {
-        if max_pages == 0 {
-            return Err(KalshiHttpError::Validation("page budget must be positive"));
-        }
-
-        let mut pagination = Pagination::new(query.cursor());
+        let pages = self
+            .collect_pages(query, max_pages, fetch, |record| match record {
+                PositionRecord::Market(p) => format!("market:{}:{}", p.exchange_index, p.ticker),
+                PositionRecord::Event(p) => format!("event:{}", p.event_ticker),
+            })
+            .await?;
 
         let mut result = PositionPages {
             market_positions: Vec::new(),
             event_positions: Vec::new(),
-            complete: false,
-            next_cursor: query.cursor().map(str::to_owned),
+            complete: pages.complete,
+            next_cursor: pages.next_cursor,
         };
 
-        for _ in 0..max_pages {
-            let page = fetch(query.clone()).await?;
-            let empty = page.market_positions.is_empty() && page.event_positions.is_empty();
-            let previous = result.market_positions.len() + result.event_positions.len();
-            result
-                .market_positions
-                .extend(page.market_positions.into_iter().filter(|p| {
-                    pagination.retain(format!("market:{}:{}", p.exchange_index, p.ticker))
-                }));
-
-            result.event_positions.extend(
-                page.event_positions
-                    .into_iter()
-                    .filter(|p| pagination.retain(format!("event:{}", p.event_ticker))),
-            );
-            result.next_cursor = pagination.advance(page.cursor, empty)?;
-            if result.next_cursor.is_none() {
-                result.complete = true;
-                break;
+        for record in pages.records {
+            match record {
+                PositionRecord::Market(position) => result.market_positions.push(position),
+                PositionRecord::Event(position) => result.event_positions.push(position),
             }
-
-            if result.market_positions.len() + result.event_positions.len() == previous {
-                return Err(KalshiHttpError::Pagination(
-                    "page contains no new identities",
-                ));
-            }
-
-            query.set_cursor(result.next_cursor.clone());
         }
 
         Ok(result)
@@ -1243,10 +1209,9 @@ impl KalshiHttpClient {
         path: &[&str],
         query: &Q,
         body: Option<&B>,
-        authenticated: bool,
     ) -> Result<R, KalshiHttpError> {
         let response = self
-            .send_raw(method, path, query, body, authenticated, Operation::Write)
+            .send_raw(method, path, query, body, true, Operation::Write)
             .await?;
         decode_response(response)
     }
@@ -1690,6 +1655,35 @@ macro_rules! cursor_page {
 
 cursor_page!(MarketsResponse => markets: Market, EventsResponse => events: Event, TradesResponse => trades: Trade, FillsResponse => fills: Fill, OrdersResponse => orders: Order, SettlementsResponse => settlements: Settlement);
 
+enum PositionRecord {
+    Market(MarketPosition),
+    Event(EventPosition),
+}
+
+impl CursorPage for PositionsResponse {
+    type Item = PositionRecord;
+
+    fn into_parts(self) -> (Vec<Self::Item>, Field<String>) {
+        let markets = self
+            .market_positions
+            .into_iter()
+            .map(PositionRecord::Market);
+        let events = self.event_positions.into_iter().map(PositionRecord::Event);
+        (markets.chain(events).collect(), self.cursor)
+    }
+}
+
+// Requires each requested identity exactly once
+fn identities_match<'a>(
+    requested: &HashSet<&str>,
+    mut returned: impl ExactSizeIterator<Item = Option<&'a str>>,
+) -> bool {
+    let mut seen = HashSet::with_capacity(requested.len());
+    returned.len() == requested.len()
+        && returned
+            .all(|identity| identity.is_some_and(|id| requested.contains(id) && seen.insert(id)))
+}
+
 fn validate_subaccount(subaccount: u32) -> Result<(), KalshiHttpError> {
     if subaccount > MAX_SUBACCOUNT {
         return Err(KalshiHttpError::Validation("subaccount must be in [0, 63]"));
@@ -1713,8 +1707,6 @@ fn validate_order_values(
     price: FixedPoint,
     count: FixedPoint,
 ) -> Result<(), KalshiHttpError> {
-    use rust_decimal::Decimal;
-
     if ticker.is_empty()
         || price.0 < Decimal::ZERO
         || price.0 > Decimal::ONE

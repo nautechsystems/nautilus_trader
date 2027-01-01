@@ -316,7 +316,7 @@ impl BookSyncTracker {
                 false,
                 instrument,
             )?;
-            let event_time = event_time(data, now)?;
+            let event_time = event_time(data.sending_ts_ms, now)?;
             let batch = levels.snapshot(instrument, seq, event_time, now)?;
             anyhow::Ok((seq, levels, batch))
         })();
@@ -370,16 +370,7 @@ impl BookSyncTracker {
         let parsed = (|| {
             let seq = data.seq.context("book delta sequence missing")?;
             let payload: Delta = serde_json::from_value(data.msg.clone())?;
-
-            let event_time = match payload.ts_ms {
-                Some(value) => UnixNanos::from(
-                    value
-                        .checked_mul(1_000_000)
-                        .context("book timestamp overflow")?,
-                ),
-                None => event_time(data, now)?,
-            };
-
+            let event_time = event_time(payload.ts_ms.or(data.sending_ts_ms), now)?;
             let batch = book
                 .levels
                 .delta(&payload, instrument, seq, event_time, now)?;
@@ -645,11 +636,7 @@ fn selected<'a>(
     state: &'a mut State,
     data: &KalshiDataMessage,
 ) -> Option<(InstrumentId, &'a mut Book)> {
-    let Some(ticker) = data
-        .msg
-        .get("market_ticker")
-        .and_then(serde_json::Value::as_str)
-    else {
+    let Some(ticker) = data.market_ticker() else {
         log::warn!("Kalshi book frame has no market identity");
         state.gap(data.sid);
         return None;
@@ -662,8 +649,8 @@ fn selected<'a>(
         .map(|(id, book)| (*id, book))
 }
 
-fn event_time(data: &KalshiDataMessage, now: UnixNanos) -> anyhow::Result<UnixNanos> {
-    data.sending_ts_ms.map_or(Ok(now), |value| {
+fn event_time(ts_ms: Option<u64>, now: UnixNanos) -> anyhow::Result<UnixNanos> {
+    ts_ms.map_or(Ok(now), |value| {
         value
             .checked_mul(1_000_000)
             .map(UnixNanos::from)
@@ -695,15 +682,12 @@ impl Levels {
     ) -> anyhow::Result<Self> {
         let mut levels = Self::default();
 
-        for (side, values) in [(OrderSide::Buy, yes), (OrderSide::Sell, no)] {
-            let target = if side == OrderSide::Buy {
-                &mut levels.bids
-            } else {
-                &mut levels.asks
-            };
-
+        for (target, values, complement) in [
+            (&mut levels.bids, yes, false),
+            (&mut levels.asks, no, complement_no),
+        ] {
             for [price, qty] in values {
-                let price = if side == OrderSide::Sell && complement_no {
+                let price = if complement {
                     Decimal::ONE
                         .checked_sub(price.0)
                         .context("book price overflow")?
@@ -762,18 +746,12 @@ impl Levels {
         event_time: UnixNanos,
         now: UnixNanos,
     ) -> anyhow::Result<OrderBookDeltas> {
-        let side = match delta.side {
-            OutcomeSide::Yes => OrderSide::Buy,
-            OutcomeSide::No => OrderSide::Sell,
+        let (side, levels) = match delta.side {
+            OutcomeSide::Yes => (OrderSide::Buy, &mut self.bids),
+            OutcomeSide::No => (OrderSide::Sell, &mut self.asks),
         };
 
         let price = parse::price(delta.price_dollars, instrument.price_precision)?;
-
-        let levels = if side == OrderSide::Buy {
-            &mut self.bids
-        } else {
-            &mut self.asks
-        };
 
         let previous = levels
             .get(&delta.price_dollars.0)
@@ -1180,6 +1158,47 @@ mod tests {
             });
 
         assert!(result.is_err());
+    }
+
+    #[rstest]
+    #[case::payload_time(Some(3), Some(2), 3_000_000)]
+    #[case::frame_time(None, Some(2), 2_000_000)]
+    #[case::local_time(None, None, 9)]
+    fn delta_event_time_prefers_the_payload_then_the_frame(
+        #[case] ts_ms: Option<u64>,
+        #[case] sending_ts_ms: Option<u64>,
+        #[case] expected: u64,
+    ) {
+        let instrument = instrument();
+        let id = instrument.id;
+        let instruments = std::collections::HashMap::from([(id, instrument)]);
+        let books = BookSyncTracker::new(&[id], Duration::from_secs(10));
+        books.subscribe(id, None).unwrap();
+        books.state.lock().unwrap().running = true;
+        let (sender, mut output) = tokio::sync::mpsc::unbounded_channel();
+        let sender = sender.into();
+        let now = UnixNanos::from(9);
+        books
+            .event(&subscribed(0, 7), &instruments, &sender, now)
+            .unwrap();
+        books
+            .event(&snapshot(0, 1, None), &instruments, &sender, now)
+            .unwrap();
+        let initial = batch(&mut output);
+        let mut payload = fixtures()["steps"][0].clone();
+        payload["ts_ms"] = ts_ms.into();
+        let mut data = message(payload, 2, None);
+        data.sending_ts_ms = sending_ts_ms;
+
+        let delta = KalshiWsEvent::Message {
+            generation: 0,
+            message: KalshiWsMessage::OrderbookDelta(data),
+        };
+
+        books.event(&delta, &instruments, &sender, now).unwrap();
+
+        assert_eq!(initial.ts_event.as_u64(), 1_700_000_000_001_000_000);
+        assert_eq!(batch(&mut output).ts_event.as_u64(), expected);
     }
 
     #[rstest]
