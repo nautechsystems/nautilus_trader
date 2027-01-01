@@ -22,6 +22,7 @@
 //!
 //! Tracked terminal orders retain bounded replay evidence: order status reports are suppressed,
 //! and unseen late trades produce fill reports.
+//! Fills that Futures `TRADE_LITE` has yet to deliver still produce `OrderFilled`.
 
 use std::sync::Arc;
 
@@ -142,6 +143,7 @@ pub struct WsDispatchState {
     order_updates: DashMap<ClientOrderId, OrderBinding>,
     orders_restored: DashMap<ClientOrderId, RestoredOrderState>,
     orders_terminal: Mutex<FifoCacheMap<ClientOrderId, TerminalOrderState, DEDUP_CAPACITY>>,
+    fills_awaited: Mutex<FifoCacheMap<ClientOrderId, AwaitedFills, DEDUP_CAPACITY>>,
     replacements: DashMap<ClientOrderId, PendingReplacement>,
     seen_trade_ids: Arc<Mutex<FifoCache<(Ustr, i64), DEDUP_CAPACITY>>>,
     emitted_accepted: Mutex<FifoCache<ClientOrderId, DEDUP_CAPACITY>>,
@@ -163,6 +165,7 @@ impl Default for WsDispatchState {
             order_updates: DashMap::new(),
             orders_restored: DashMap::new(),
             orders_terminal: Mutex::new(FifoCacheMap::new()),
+            fills_awaited: Mutex::new(FifoCacheMap::new()),
             replacements: DashMap::new(),
             seen_trade_ids: Arc::new(Mutex::new(FifoCache::new())),
             emitted_accepted: Mutex::new(FifoCache::new()),
@@ -352,6 +355,46 @@ impl WsDispatchState {
         }
 
         self.filled_orders.lock().add(cid);
+    }
+
+    /// Retains the order context for a fill left to `TRADE_LITE`, where a trade `id` of `None`
+    /// stands for executed trades that have not been identified yet.
+    pub(crate) fn await_fill(&self, cid: ClientOrderId, identity: OrderIdentity, id: Option<i64>) {
+        let mut awaited = self.fills_awaited.lock();
+        if let Some(fills) = awaited.get_mut(&cid) {
+            fills.ids.insert(id);
+        } else {
+            let ids = AHashSet::from([id]);
+            awaited.insert(cid, AwaitedFills { identity, ids });
+        }
+    }
+
+    /// Returns the retained context when the order awaits `trade_id` or unidentified trades,
+    /// unless `venue_order_id` conflicts with the terminal order.
+    pub(crate) fn awaited_fill_identity(
+        &self,
+        cid: &ClientOrderId,
+        venue_order_id: VenueOrderId,
+        trade_id: Option<i64>,
+    ) -> Option<OrderIdentity> {
+        self.is_terminal_order(cid, venue_order_id).ok()?;
+        self.fills_awaited
+            .lock()
+            .get(cid)
+            .filter(|fills| fills.ids.contains(&trade_id) || fills.ids.contains(&None))
+            .map(|fills| fills.identity.clone())
+    }
+
+    /// Stops awaiting `trade_id`, keeping any other awaited fills.
+    pub(crate) fn resolve_awaited_fill(&self, cid: &ClientOrderId, trade_id: Option<i64>) {
+        let mut awaited = self.fills_awaited.lock();
+        if let Some(fills) = awaited.get_mut(cid) {
+            fills.ids.remove(&trade_id);
+
+            if fills.ids.is_empty() {
+                awaited.remove(cid);
+            }
+        }
     }
 
     /// Records the `cancelNewClientOrderId` sent with a cancel-replace request.
@@ -1104,6 +1147,12 @@ impl WsDispatchState {
             },
         );
     }
+}
+
+#[derive(Debug)]
+struct AwaitedFills {
+    identity: OrderIdentity,
+    ids: AHashSet<Option<i64>>,
 }
 
 #[derive(Debug)]

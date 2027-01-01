@@ -17258,6 +17258,108 @@ async fn start_injectable_test_server() -> (SocketAddr, WsInjector) {
 }
 
 #[rstest]
+#[case::full_first("0.001", "T1 L1 T1 L1", &["fill 1"])]
+#[case::final_full_first("0.002", "T1 L1 T2 L2", &["fill 1", "fill 2"])]
+#[case::both_full_first("0.002", "T1 T2 L2 L1", &["fill 2", "fill 1"])]
+#[case::canceled_first("0.002", "C L1 T1 L1", &["report 1"])]
+#[case::full_then_canceled("0.002", "T1 C L1", &["fill 1"])]
+#[case::algo_full_first("0.001", "A T1 L1 R F", &["fill 1"])]
+#[case::finished_first("0.001", "A R F L1 T1", &["fill 1"])]
+#[case::finished_both_full_first("0.002", "A R F T1 T2 L1 L2", &["fill 1", "fill 2"])]
+#[case::finished_interleaved("0.002", "A R F T1 L1 T2 L2", &["fill 1", "fill 2"])]
+#[case::finished_full_replayed("0.001", "A R F T1 T1 L1", &["report 1"])]
+#[case::finished_then_canceled("0.002", "A R F T1 C L1", &["fill 1"])]
+#[case::finished_canceled_first("0.002", "A R F C L1 T1 L1", &["report 1"])]
+#[case::close_all_lite_first("0.001", "A R Z L1 T1", &["quantity 0.001", "fill 1"])]
+#[case::close_all_full_first("0.002", "A R Z T1 T2 L1 L2", &["quantity 0.002", "fill 1", "fill 2"])]
+#[tokio::test]
+async fn test_trade_lite_fills_once_around_terminal_update(
+    #[case] qty: &str,
+    #[case] sequence: &str,
+    #[case] expected: &[&str],
+) {
+    let (addr, injector) = start_injectable_test_server().await;
+    let config = BinanceExecutionClientConfig {
+        base_url_http: Some(format!("http://{addr}")),
+        base_url_ws: Some(format!("ws://{addr}/ws-inject")),
+        api_key: Some("test_api_key".into()),
+        api_secret: Some("test_api_secret".into()),
+        product_type: BinanceProductType::UsdM,
+        use_ws_trading: false,
+        use_trade_lite: true,
+        ..Default::default()
+    };
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    set_exec_event_sender(tx);
+    let mut client =
+        create_test_execution_client_from_config(&config, cache.clone(), false).unwrap();
+    let account = config.account_id;
+    add_test_account_to_cache(&cache, account);
+    let child = VenueOrderId::from("8886774");
+    let parent = sequence.starts_with('A').then(|| "2148719".into());
+    let close_all = sequence.contains('Z');
+    let quantity = if close_all { "0.003" } else { qty };
+    let id = ClientOrderId::from("TEST");
+    add_stream_stop_to_cache(&cache, id, account, quantity, parent.or(Some(child)));
+    client.start().unwrap();
+    client.connect().await.unwrap();
+    let mut observed = Vec::new();
+    let common = json!({"caid": id, "s": "BTCUSDT", "ai": child, "aq": "0.001", "q": qty});
+
+    // An untracked order marks the end of the sequence
+    for step in sequence.split_whitespace().chain(["END"]) {
+        let trade_id = step[1..].parse::<i64>().unwrap_or_default();
+        let filled = format!("0.00{trade_id}");
+        let status = ["PARTIALLY_FILLED", "FILLED"][usize::from(filled == qty)];
+        let (algo, trade) = ("algo_update_new", "order_update_trade");
+        let (file, fields) = match &step[..1] {
+            "A" => (algo, json!({"ai": ""})),
+            "R" => (algo, json!({"X": "TRIGGERED"})),
+            "F" => (algo, json!({"X": "FINISHED"})),
+            "Z" => (algo, json!({"X": "FINISHED", "q": "0"})),
+            "L" => ("trade_lite", json!({"t": trade_id})),
+            "C" => (trade, json!({"x": "CANCELED", "X": "CANCELED"})),
+            "T" => (trade, json!({"t": trade_id, "z": filled, "X": status})),
+            _ => ("order_update_new", json!({"c": "END"})),
+        };
+        let mut msg = load_fixture(&format!("../user_data_json/{file}.json"));
+        let path = if file == "trade_lite" { "" } else { "/o" };
+        let data = msg.pointer_mut(path).unwrap().as_object_mut().unwrap();
+        data.extend(common.as_object().unwrap().clone());
+        data.extend(fields.as_object().unwrap().clone());
+        injector.send(msg.to_string()).unwrap();
+    }
+
+    loop {
+        match recv_until(&mut rx, is_order_or_report).await {
+            ExecutionEvent::Order(OrderEventAny::Filled(fill)) => {
+                assert_eq!(fill.venue_order_id, child);
+                assert_eq!(fill.last_qty, Quantity::from("0.001"));
+                observed.push(format!("fill {}", fill.trade_id));
+            }
+            ExecutionEvent::Order(OrderEventAny::Updated(event)) => {
+                if event.quantity != Quantity::from(quantity) {
+                    observed.push(format!("quantity {}", event.quantity));
+                }
+            }
+            ExecutionEvent::Order(OrderEventAny::Canceled(_)) => {}
+            ExecutionEvent::Report(ExecutionReport::Fill(report)) => {
+                observed.push(format!("report {}", report.trade_id));
+            }
+            ExecutionEvent::Report(ExecutionReport::Order(report)) => {
+                assert_eq!(report.client_order_id, Some("END".into()));
+                break;
+            }
+            event => panic!("Unexpected event {event:?}"),
+        }
+    }
+
+    assert_eq!(observed, expected);
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
 #[tokio::test]
 async fn test_order_trade_update_rejects_missing_precision_metadata() {
     let (addr, ws_injector) = start_injectable_test_server().await;
