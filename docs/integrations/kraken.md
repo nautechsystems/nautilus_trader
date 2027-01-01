@@ -471,13 +471,17 @@ stores L3 data with the same schema as L2. L3 produces more events per instrumen
 | `TRAILING_STOP_LIMIT`  | ✓    | -       | Trailing stop-limit with `trailing_offset` and `limit_offset`.        |
 
 Spot trailing stops take a positive `trailing_offset` of type `PRICE` and trail from submission. The
-adapter denies one with an `activation_price`, which Kraken has no field for.
+adapter denies one with an `activation_price` or an initial `trigger_price`, which Kraken has no field
+for.
 
 Nautilus measures `trailing_offset` and `limit_offset` from the market price, while Kraken measures
 the limit from the trigger, so the adapter sends the difference between the two. A `limit_offset`
 larger than `trailing_offset` puts the limit past the trigger, which leaves room to fill once the
-order triggers. The adapter does not send the order's initial `price`, because Kraken derives the
-limit from the offsets.
+order triggers.
+
+The adapter denies a trailing stop-limit with an initial `price`, so leave it unset. Nautilus keeps
+that limit until the offset gives a better one, while Kraken takes the limit from the offsets alone,
+so the order could fill at a worse price than the one it states.
 
 ### Time in force
 

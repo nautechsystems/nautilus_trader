@@ -3609,37 +3609,17 @@ impl KrakenSpotHttpClient {
         );
 
         if is_trailing {
-            if trigger_price.is_some() {
-                anyhow::bail!(
-                    "Kraken Spot trailing stops do not support activation trigger prices"
-                );
-            }
+            let (trailing_price, limit_price) = trailing_stop_prices(
+                order_side,
+                price,
+                trigger_price,
+                trailing_offset,
+                limit_offset,
+            )?;
+            builder.price(trailing_price);
 
-            let trailing_offset =
-                trailing_offset.context("Kraken Spot trailing stops require a trailing offset")?;
-
-            if trailing_offset <= Decimal::ZERO {
-                anyhow::bail!(
-                    "Kraken Spot trailing stops require a positive trailing offset: received {trailing_offset}"
-                );
-            }
-
-            builder.price(format!("{trailing_offset:+}"));
-
-            // Kraken measures the limit from the trigger, Nautilus from the market
-            if let Some(limit_offset) = limit_offset {
-                let trigger_to_limit = match order_side {
-                    OrderSide::Buy => limit_offset.checked_sub(trailing_offset),
-                    OrderSide::Sell => trailing_offset.checked_sub(limit_offset),
-                }
-                .with_context(|| {
-                    format!(
-                        "Kraken Spot trailing and limit offsets are too far apart: received \
-                         {trailing_offset} and {limit_offset}"
-                    )
-                })?;
-
-                builder.price2(format!("{trigger_to_limit:+}"));
+            if let Some(limit_price) = limit_price {
+                builder.price2(limit_price);
             }
         } else if is_conditional {
             if let Some(trigger) = trigger_price {
@@ -3869,6 +3849,71 @@ fn trade_balance_currency(asset: Option<&str>) -> Currency {
     let normalized = normalize_currency_code(raw);
     Currency::try_from_str(normalized)
         .unwrap_or_else(|| Currency::new(normalized, 2, 0, normalized, CurrencyType::Fiat))
+}
+
+/// Returns the relative `price` and `price2` that hold a trailing stop's terms on Kraken Spot.
+///
+/// Kraken measures the limit from the trigger, Nautilus measures both offsets from the market.
+///
+/// # Errors
+///
+/// Returns an error if:
+/// - An initial limit or trigger price is set.
+/// - The trailing offset is missing or not positive.
+/// - The difference between the offsets is not exact.
+pub(crate) fn trailing_stop_prices(
+    order_side: OrderSide,
+    price: Option<Price>,
+    trigger_price: Option<Price>,
+    trailing_offset: Option<Decimal>,
+    limit_offset: Option<Decimal>,
+) -> anyhow::Result<(String, Option<String>)> {
+    // Trailing only ever improves an initial limit, which Kraken's offsets cannot express
+    if price.is_some() {
+        anyhow::bail!(
+            "Kraken Spot trailing stops take their limit from the offsets and do not support an initial price"
+        );
+    }
+
+    if trigger_price.is_some() {
+        anyhow::bail!("Kraken Spot trailing stops do not support activation trigger prices");
+    }
+
+    let trailing_offset =
+        trailing_offset.context("Kraken Spot trailing stops require a trailing offset")?;
+
+    if trailing_offset <= Decimal::ZERO {
+        anyhow::bail!(
+            "Kraken Spot trailing stops require a positive trailing offset: received {trailing_offset}"
+        );
+    }
+
+    let trigger_to_limit = limit_offset
+        .map(|limit_offset| {
+            let (from, to) = match order_side {
+                OrderSide::Buy => (limit_offset, trailing_offset),
+                OrderSide::Sell => (trailing_offset, limit_offset),
+            };
+
+            // `checked_sub` rounds a difference it cannot hold, and each check alone misses some
+            from.checked_sub(to)
+                .filter(|difference| {
+                    difference.checked_add(to) == Some(from)
+                        && from.checked_sub(*difference) == Some(to)
+                })
+                .with_context(|| {
+                    format!(
+                        "Kraken Spot needs the exact difference between the trailing and limit \
+                         offsets, which {trailing_offset} and {limit_offset} do not have"
+                    )
+                })
+        })
+        .transpose()?;
+
+    Ok((
+        format!("{trailing_offset:+}"),
+        trigger_to_limit.map(|offset| format!("{offset:+}")),
+    ))
 }
 
 fn compute_time_in_force(
@@ -4205,16 +4250,17 @@ mod tests {
 
     fn trailing_params(
         order_side: OrderSide,
+        price: Option<Price>,
         trailing_offset: Option<Decimal>,
         limit_offset: Option<Decimal>,
     ) -> anyhow::Result<KrakenSpotAddOrderParams> {
         let client = KrakenSpotHttpClient::default();
         let instrument_id = cache_test_spot_instrument(&client);
 
-        let (order_type, price) = if limit_offset.is_some() {
-            (OrderType::TrailingStopLimit, Some(Price::from("49900")))
+        let order_type = if limit_offset.is_some() {
+            OrderType::TrailingStopLimit
         } else {
-            (OrderType::TrailingStopMarket, None)
+            OrderType::TrailingStopMarket
         };
 
         client.build_add_order_params(
@@ -4265,7 +4311,8 @@ mod tests {
         #[case] expected_price2: Option<&str>,
     ) {
         let limit_offset = limit_offset.map(|offset| offset.parse().unwrap());
-        let params = trailing_params(order_side, Some(trailing_offset), limit_offset).unwrap();
+        let params =
+            trailing_params(order_side, None, Some(trailing_offset), limit_offset).unwrap();
 
         assert_eq!(params.price.as_deref(), Some(expected_price));
         assert_eq!(params.price2.as_deref(), expected_price2);
@@ -4279,7 +4326,8 @@ mod tests {
         #[values("0", "-0.5")] trailing_offset: Decimal,
         #[values(None, Some(Decimal::ONE))] limit_offset: Option<Decimal>,
     ) {
-        let error = trailing_params(order_side, Some(trailing_offset), limit_offset).unwrap_err();
+        let error =
+            trailing_params(order_side, None, Some(trailing_offset), limit_offset).unwrap_err();
 
         assert_eq!(
             error.to_string(),
@@ -4294,7 +4342,7 @@ mod tests {
     fn test_build_add_order_params_rejects_a_trailing_stop_without_a_trailing_offset(
         #[values(None, Some(Decimal::ONE))] limit_offset: Option<Decimal>,
     ) {
-        let error = trailing_params(OrderSide::Sell, None, limit_offset).unwrap_err();
+        let error = trailing_params(OrderSide::Sell, None, None, limit_offset).unwrap_err();
 
         assert_eq!(
             error.to_string(),
@@ -4302,14 +4350,45 @@ mod tests {
         );
     }
 
+    /// Kraken moves the limit with the trigger from the start, so it cannot hold a limit that only
+    /// gives way once the market has moved far enough.
     #[rstest]
-    fn test_build_add_order_params_rejects_a_limit_offset_out_of_range(
+    fn test_build_add_order_params_rejects_a_trailing_stop_with_an_initial_price(
         #[values(OrderSide::Buy, OrderSide::Sell)] order_side: OrderSide,
     ) {
+        let price = Some(Price::from("49900"));
         let error =
-            trailing_params(order_side, Some(Decimal::ONE), Some(Decimal::MIN)).unwrap_err();
+            trailing_params(order_side, price, Some(Decimal::ONE), Some(Decimal::TWO)).unwrap_err();
 
-        assert!(error.to_string().contains("too far apart"), "{error}");
+        assert_eq!(
+            error.to_string(),
+            "Kraken Spot trailing stops take their limit from the offsets and do not support an \
+             initial price"
+        );
+    }
+
+    /// `Decimal` rounds a difference that needs more digits than it holds, which would move the
+    /// limit, whichever of the two offsets the rounding swallows.
+    #[rstest]
+    #[case::out_of_range("1", "-79228162514264337593543950335")]
+    #[case::rounds_at_the_boundary("0.1", "-79228162514264337593543950335")]
+    #[case::rounds_the_trailing_offset_away("0.0000000000000000000000000001", "10")]
+    #[case::rounds_the_limit_offset_away("10", "0.0000000000000000000000000001")]
+    fn test_build_add_order_params_rejects_offsets_without_an_exact_difference(
+        #[values(OrderSide::Buy, OrderSide::Sell)] order_side: OrderSide,
+        #[case] trailing_offset: Decimal,
+        #[case] limit_offset: Decimal,
+    ) {
+        let error = trailing_params(order_side, None, Some(trailing_offset), Some(limit_offset))
+            .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Kraken Spot needs the exact difference between the trailing and limit offsets, \
+                 which {trailing_offset} and {limit_offset} do not have"
+            )
+        );
     }
 
     /// An order that cannot be built must not take the others of its batch with it.
@@ -4349,7 +4428,7 @@ mod tests {
 
         let instrument_id = cache_test_spot_instrument(&client);
 
-        let order = |trailing_offset, limit_offset| {
+        let order = |price, trailing_offset, limit_offset| {
             (
                 instrument_id,
                 ClientOrderId::new("spot-batch-trailing"),
@@ -4358,7 +4437,7 @@ mod tests {
                 Quantity::from("0.01"),
                 TimeInForce::Gtc,
                 None,
-                Some(Price::from("49900")),
+                price,
                 None,
                 None,
                 Some(trailing_offset),
@@ -4374,9 +4453,10 @@ mod tests {
         let statuses = client
             .submit_orders_batch(
                 vec![
-                    order(Decimal::ZERO, Decimal::ONE),
-                    order(Decimal::ONE, Decimal::MIN),
-                    order(Decimal::ONE, Decimal::TWO),
+                    order(None, Decimal::ZERO, Decimal::ONE),
+                    order(None, Decimal::new(1, 1), Decimal::MIN),
+                    order(Some(Price::from("49900")), Decimal::ONE, Decimal::TWO),
+                    order(None, Decimal::ONE, Decimal::TWO),
                 ],
                 AccountType::Cash,
             )
@@ -4384,14 +4464,12 @@ mod tests {
             .unwrap();
 
         assert!(
-            statuses[0].starts_with("validation_error: "),
+            statuses[..3]
+                .iter()
+                .all(|status| status.starts_with("validation_error: ")),
             "{statuses:?}"
         );
-        assert!(
-            statuses[1].starts_with("validation_error: "),
-            "{statuses:?}"
-        );
-        assert_eq!(statuses[2..], ["placed"]);
+        assert_eq!(statuses[3..], ["placed"]);
     }
 
     #[rstest]

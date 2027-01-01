@@ -85,7 +85,10 @@ use crate::{
     config::KrakenExecutionClientConfig,
     http::{
         KrakenSpotCancelOrderBatchParams, KrakenSpotCancelOrderParamsBuilder, KrakenSpotHttpClient,
-        spot::{client::KRAKEN_SPOT_DEFAULT_RATE_LIMIT_PER_SECOND, models::SpotBatchOrderResponse},
+        spot::{
+            client::{KRAKEN_SPOT_DEFAULT_RATE_LIMIT_PER_SECOND, trailing_stop_prices},
+            models::SpotBatchOrderResponse,
+        },
     },
     websocket::{
         dispatch::{
@@ -2259,10 +2262,13 @@ fn validate_order(order: &OrderAny, account_type: AccountType) -> Result<(), Str
         return Err("FOK time in force only supported for LIMIT orders on Kraken Spot".to_string());
     }
 
-    if matches!(
+    let is_trailing = matches!(
         order_type,
         OrderType::TrailingStopMarket | OrderType::TrailingStopLimit
-    ) && let Some(offset_type) = order.trailing_offset_type()
+    );
+
+    if is_trailing
+        && let Some(offset_type) = order.trailing_offset_type()
         && offset_type != TrailingOffsetType::Price
     {
         return Err(format!(
@@ -2277,12 +2283,15 @@ fn validate_order(order: &OrderAny, account_type: AccountType) -> Result<(), Str
         );
     }
 
-    if let Some(offset) = order.trailing_offset()
-        && offset <= Decimal::ZERO
-    {
-        return Err(format!(
-            "Kraken Spot trailing stops require a positive trailing offset: received {offset}"
-        ));
+    if is_trailing {
+        trailing_stop_prices(
+            order.order_side(),
+            order.price(),
+            order.trigger_price(),
+            order.trailing_offset(),
+            order.limit_offset(),
+        )
+        .map_err(|e| e.to_string())?;
     }
 
     if order.is_reduce_only() && account_type == AccountType::Cash {

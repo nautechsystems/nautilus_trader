@@ -120,13 +120,17 @@ impl KrakenSpotAddOrderParamsBuilder {
             return Err("price is required for limit orders".to_string());
         }
 
-        // Validate price2 (limit price) is present for stop-loss-limit and take-profit-limit
-        if let Some(KrakenOrderType::StopLossLimit | KrakenOrderType::TakeProfitLimit) =
-            self.order_type
+        // Validate price2 (limit price) is present for conditional limit orders
+        if let Some(
+            KrakenOrderType::StopLossLimit
+            | KrakenOrderType::TakeProfitLimit
+            | KrakenOrderType::TrailingStopLimit,
+        ) = self.order_type
             && (self.price2.is_none() || self.price2.as_ref().unwrap().is_none())
         {
             return Err(
-                "price2 (limit price) is required for stop-loss-limit and take-profit-limit orders"
+                "price2 (limit price) is required for stop-loss-limit, take-profit-limit and \
+                 trailing-stop-limit orders"
                     .to_string(),
             );
         }
@@ -432,6 +436,30 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("price is required")
+        );
+    }
+
+    #[rstest]
+    #[case::stop_loss_limit(KrakenOrderType::StopLossLimit)]
+    #[case::take_profit_limit(KrakenOrderType::TakeProfitLimit)]
+    #[case::trailing_stop_limit(KrakenOrderType::TrailingStopLimit)]
+    fn test_add_order_params_conditional_limit_requires_price2(
+        #[case] order_type: KrakenOrderType,
+    ) {
+        let error = KrakenSpotAddOrderParamsBuilder::default()
+            .pair("XXBTZUSD")
+            .side(KrakenOrderSide::Buy)
+            .order_type(order_type)
+            .volume("0.01")
+            .price("+500")
+            .build()
+            .unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("price2 (limit price) is required"),
+            "{error}"
         );
     }
 
