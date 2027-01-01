@@ -1629,6 +1629,15 @@ impl DataEngine {
 
                 Ok(true)
             }
+            // A spread cached after the subscription went to the client, which still holds it
+            QuoteRouting::Spread
+                if !cmd
+                    .instrument_ids
+                    .iter()
+                    .any(|id| self.spread_quote_states.contains_key(id)) =>
+            {
+                Ok(false)
+            }
             QuoteRouting::Spread => {
                 for id in &cmd.instrument_ids {
                     let member = cmd.with_instrument_ids(*id);

@@ -1391,6 +1391,66 @@ fn test_unsubscribe_spread_quotes_removes_leg_handlers(
 }
 
 #[rstest]
+fn test_unsubscribe_quotes_for_spread_cached_after_subscribing_reaches_client(
+    data_engine: Rc<RefCell<DataEngine>>,
+    clock: Rc<RefCell<VirtualClock>>,
+    cache: Rc<RefCell<Cache>>,
+    client_id: ClientId,
+    venue: Venue,
+) {
+    let mut data_engine = data_engine.borrow_mut();
+    let recorder = Rc::new(RefCell::new(Vec::new()));
+    register_mock_client(
+        clock,
+        cache,
+        client_id,
+        venue,
+        None,
+        &recorder,
+        &mut data_engine,
+    );
+    let spread = generic_futures_spread();
+    let spread_id = spread.id();
+    let params = spread_quote_params();
+    data_engine
+        .execute_subscribe(SubscribeCommand::Quotes(SubscribeQuotes::new(
+            spread_id,
+            Some(client_id),
+            Some(venue),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            Some(params.clone()),
+        )))
+        .unwrap();
+    data_engine.process(&InstrumentAny::FuturesSpread(spread) as &dyn Any);
+
+    data_engine
+        .execute_unsubscribe(&UnsubscribeCommand::Quotes(UnsubscribeQuotes::new(
+            spread_id,
+            Some(client_id),
+            Some(venue),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            Some(params),
+        )))
+        .unwrap();
+
+    let commands = recorder.borrow();
+    let [
+        DataCommand::Subscribe(SubscribeCommand::Quotes(subscribed)),
+        DataCommand::Unsubscribe(UnsubscribeCommand::Quotes(released)),
+    ] = commands.as_slice()
+    else {
+        panic!("expected the client to receive the release, was {commands:?}");
+    };
+    assert_eq!(subscribed.instrument_ids, vec![spread_id]);
+    assert_eq!(released.instrument_ids, vec![spread_id]);
+    assert_eq!(released.client_id, Some(client_id));
+}
+
+#[rstest]
 fn test_unsubscribe_quotes_with_non_boolean_spread_flag_reaches_client(
     data_engine: Rc<RefCell<DataEngine>>,
     clock: Rc<RefCell<VirtualClock>>,
