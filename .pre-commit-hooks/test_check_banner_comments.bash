@@ -11,7 +11,7 @@ cat > sample.rs << 'EOF'
 // --- Literal
 "#]
 // ----
-// Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+// Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 // Licensed under the GNU Lesser General Public License Version 3.0.
 // ----
 #[cfg_attr(rustfmt, cfg_attr(any(), rustfmt::skip))]

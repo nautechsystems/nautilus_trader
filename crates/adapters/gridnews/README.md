@@ -69,6 +69,6 @@ Use of this software is subject to the [Disclaimer](https://nautilustrader.io/le
 
 <img src="https://github.com/nautechsystems/nautilus_trader/raw/develop/assets/nautilus-logo-white.png" alt="NautilusTrader logo" width="300" height="auto"/>
 
-© 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+© 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 
 [integration guide]: ../../../docs/integrations/gridnews.md
