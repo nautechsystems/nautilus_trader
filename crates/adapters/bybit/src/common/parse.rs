@@ -1808,6 +1808,10 @@ pub fn parse_bybit_order_type(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "trigger classification depends on the venue order fields and verified local intent"
+)]
 pub(crate) fn parse_order_report_trigger(
     instrument: &InstrumentAny,
     spot_stop: bool,
@@ -1816,6 +1820,7 @@ pub(crate) fn parse_order_report_trigger(
     direction: BybitTriggerDirection,
     trigger_price: &str,
     creation_price: &str,
+    local_order_type: Option<OrderType>,
 ) -> anyhow::Result<(Option<Price>, BybitTriggerDirection)> {
     if !spot_stop
         || direction != BybitTriggerDirection::None
@@ -1829,20 +1834,39 @@ pub(crate) fn parse_order_report_trigger(
     }
 
     let trigger = parse_exact_decimal(trigger_price).context("Invalid Spot trigger price")?;
+    if let Some(order_type) = local_order_type
+        && let Some(side) = side.into()
+        && let Some(direction) = trigger_direction(order_type, side, true)
+    {
+        let price = Price::from_decimal_dp(trigger, instrument.price_precision())?;
+        anyhow::ensure!(
+            trigger > Decimal::ZERO && price.as_decimal() == trigger,
+            "Invalid Spot trigger price {trigger} for {}",
+            instrument.id()
+        );
+        return Ok((Some(price), direction));
+    }
+
+    let direction = spot_trigger_direction(trigger, creation_price)?;
+    let price = Price::from_decimal_dp(trigger, instrument.price_precision())?;
+    Ok((Some(price), direction))
+}
+
+pub(crate) fn spot_trigger_direction(
+    trigger: Decimal,
+    creation_price: &str,
+) -> anyhow::Result<BybitTriggerDirection> {
     let reference = parse_exact_decimal(creation_price).context("Invalid Spot creation price")?;
     anyhow::ensure!(
         trigger > Decimal::ZERO && reference > Decimal::ZERO && trigger != reference,
         "Cannot determine Spot trigger direction from trigger price {trigger} and creation price {reference}"
     );
 
-    let direction = if trigger > reference {
+    Ok(if trigger > reference {
         BybitTriggerDirection::RisesTo
     } else {
         BybitTriggerDirection::FallsTo
-    };
-
-    let price = Price::from_decimal_dp(trigger, instrument.price_precision())?;
-    Ok((Some(price), direction))
+    })
 }
 
 pub(crate) fn spot_cancel_after_trigger(status: BybitOrderStatus, filled_qty: Quantity) -> bool {
@@ -1905,6 +1929,16 @@ pub fn parse_order_status_report(
     account_id: AccountId,
     ts_init: UnixNanos,
 ) -> anyhow::Result<OrderStatusReport> {
+    parse_order_status_report_with_local_type(order, instrument, account_id, ts_init, None)
+}
+
+pub(crate) fn parse_order_status_report_with_local_type(
+    order: &crate::http::models::BybitOrder,
+    instrument: &InstrumentAny,
+    account_id: AccountId,
+    ts_init: UnixNanos,
+    local_order_type: Option<OrderType>,
+) -> anyhow::Result<OrderStatusReport> {
     let instrument_id = instrument.id();
     let venue_order_id = VenueOrderId::new(order.order_id);
 
@@ -1921,6 +1955,7 @@ pub fn parse_order_status_report(
         order.trigger_direction,
         &order.trigger_price,
         &order.last_price_on_created,
+        local_order_type,
     )?;
     let order_type = parse_bybit_order_type(
         order.order_type,

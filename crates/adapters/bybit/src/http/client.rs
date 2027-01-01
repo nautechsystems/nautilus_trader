@@ -106,7 +106,8 @@ use super::{
         BybitWithdrawParams, BybitWithdrawalRecordsParams,
     },
     reconciliation::{
-        ReportRead, TERMINAL_ORDER_HISTORY_RETENTION, instrument_in_scope, millis_in_window,
+        ReportRead, SpotOrderTypeResolver, TERMINAL_ORDER_HISTORY_RETENTION, instrument_in_scope,
+        millis_in_window,
     },
 };
 use crate::common::{
@@ -116,7 +117,7 @@ use crate::common::{
         BybitAccountType, BybitBboSideType, BybitContractType, BybitEnvironment, BybitExecType,
         BybitKlineInterval, BybitMarginMode, BybitOpenOnly, BybitOrderFilter, BybitOrderSide,
         BybitOrderSmpType, BybitOrderStatus, BybitPositionIdx, BybitPositionMode, BybitProductType,
-        BybitRepayStatus, BybitStopOrderType, BybitTpSlMode,
+        BybitRepayStatus, BybitStopOrderType, BybitTpSlMode, BybitTriggerDirection,
     },
     instruments::{
         cash_order_price, economics_differ, option_definition_is_stale,
@@ -133,8 +134,8 @@ use crate::common::{
         parse_execution_commission, parse_fill_commission, parse_fill_report, parse_funding_rate,
         parse_inverse_instrument, parse_kline_bar_with_timestamps, parse_linear_instrument,
         parse_millis_timestamp, parse_option_instrument, parse_order_status_report,
-        parse_orderbook, parse_position_status_report, parse_spot_instrument, parse_trade_tick,
-        spot_leverage, spot_market_unit,
+        parse_order_status_report_with_local_type, parse_orderbook, parse_position_status_report,
+        parse_spot_instrument, parse_trade_tick, spot_leverage, spot_market_unit,
     },
     rate_limit::{
         BYBIT_RATE_LIMIT_HEADER, BYBIT_RATE_LIMIT_RESET_HEADER, BYBIT_RATE_LIMIT_STATUS_HEADER,
@@ -1518,6 +1519,14 @@ impl BybitRawHttpClient {
             .send_request(Method::GET, endpoint, Some(params), None, true)
             .await?;
         let page = response.result;
+        if let Some(category) = page.category
+            && !category.is_spot()
+        {
+            return Err(BybitHttpError::ValidationError(format!(
+                "Expected Spot order page, received {category:?}"
+            )));
+        }
+
         Ok(BybitCursorList {
             list: page
                 .list
@@ -3698,6 +3707,7 @@ impl BybitHttpClient {
             instrument_id,
             client_order_id,
             venue_order_id,
+            None,
         )
         .await
         .map(|report| report.0)
@@ -3710,7 +3720,8 @@ impl BybitHttpClient {
         instrument_id: InstrumentId,
         client_order_id: Option<ClientOrderId>,
         venue_order_id: Option<VenueOrderId>,
-    ) -> anyhow::Result<(OrderStatusReport, BybitOrderStatus)> {
+        resolve_spot_order_type: Option<&SpotOrderTypeResolver<'_>>,
+    ) -> anyhow::Result<(OrderStatusReport, BybitOrderStatus, bool)> {
         self.instrument_from_cache(&instrument_id.symbol)?;
         let bybit_symbol = BybitSymbol::new(instrument_id.symbol.as_str())?;
 
@@ -3759,11 +3770,12 @@ impl BybitHttpClient {
                         client_order_id,
                         Some(venue_order_id),
                         acknowledged,
+                        resolve_spot_order_type,
                     )
                     .await
                 {
-                    Ok(Some((report, status))) if report.order_status.is_closed() => {
-                        return Ok((report, status));
+                    Ok(Some(confirmation)) if confirmation.0.order_status.is_closed() => {
+                        return Ok(confirmation);
                     }
                     Err(e) if !is_pending_cancel_confirmation(&e, product_type.is_spot()) => {
                         return Err(e);
@@ -4237,11 +4249,13 @@ impl BybitHttpClient {
             client_order_id,
             venue_order_id,
             None,
+            None,
         )
         .await
-        .map(|report| report.map(|(report, _)| report))
+        .map(|report| report.map(|(report, _, _)| report))
     }
 
+    #[expect(clippy::too_many_arguments)]
     pub(crate) async fn query_order_with_status(
         &self,
         account_id: AccountId,
@@ -4250,7 +4264,8 @@ impl BybitHttpClient {
         client_order_id: Option<ClientOrderId>,
         venue_order_id: Option<VenueOrderId>,
         acknowledged: Option<(Ustr, Ustr)>,
-    ) -> anyhow::Result<Option<(OrderStatusReport, BybitOrderStatus)>> {
+        resolve_spot_order_type: Option<&SpotOrderTypeResolver<'_>>,
+    ) -> anyhow::Result<Option<(OrderStatusReport, BybitOrderStatus, bool)>> {
         log::debug!(
             "query_order: instrument_id={instrument_id}, client_order_id={client_order_id:?}, venue_order_id={venue_order_id:?}"
         );
@@ -4317,22 +4332,28 @@ impl BybitHttpClient {
 
         log::debug!("Retrieved instrument from cache: id={}", instrument.id());
 
-        let report =
-            parse_order_status_report(&order, &instrument, account_id, ts_init).map_err(|e| {
-                log::debug!(
-                    "Failed to parse order status report for {}: {}",
-                    order.order_link_id.as_str(),
-                    e
-                );
+        let (report, classified_locally) = parse_http_order_report(
+            &order,
+            &instrument,
+            account_id,
+            ts_init,
+            resolve_spot_order_type,
+        )
+        .map_err(|e| {
+            log::debug!(
+                "Failed to parse order status report for {}: {}",
+                order.order_link_id.as_str(),
                 e
-            })?;
+            );
+            e
+        })?;
 
         log::debug!(
             "Successfully created OrderStatusReport for {}",
             order.order_link_id.as_str()
         );
 
-        Ok(Some((report, order.order_status)))
+        Ok(Some((report, order.order_status, classified_locally)))
     }
 
     async fn query_realtime_order(
@@ -5621,6 +5642,8 @@ impl BybitHttpClient {
                     end.map(|ts| ts.as_millisecond()),
                 ),
                 false,
+                None,
+                None,
             )
             .await?
             .into_reports()?;
@@ -5647,6 +5670,8 @@ impl BybitHttpClient {
         load_ids: Option<&[InstrumentId]>,
         history_window: (Option<i64>, Option<i64>),
         retain_order_identities: bool,
+        resolve_spot_order_type: Option<&SpotOrderTypeResolver<'_>>,
+        probe_order_ids: Option<(Option<ClientOrderId>, Option<VenueOrderId>)>,
     ) -> anyhow::Result<ReportRead<OrderStatusReport>> {
         if let Some(instrument_id) = instrument_id {
             anyhow::ensure!(
@@ -5748,13 +5773,14 @@ impl BybitHttpClient {
         }
 
         read.append(self.parse_reconciliation_orders(
-            orders,
+            select_probe_orders(orders, probe_order_ids),
             account_id,
             product_type,
             instrument_id,
             load_ids,
             history_window,
             retain_order_identities,
+            resolve_spot_order_type,
         )?);
         Ok(read)
     }
@@ -5849,10 +5875,11 @@ impl BybitHttpClient {
         load_ids: Option<&[InstrumentId]>,
         history_window: (Option<i64>, Option<i64>),
         retain_order_identities: bool,
+        resolve_spot_order_type: Option<&SpotOrderTypeResolver<'_>>,
     ) -> anyhow::Result<ReportRead<OrderStatusReport>> {
         let ts_init = self.generate_ts_init();
         let mut read = ReportRead::new();
-        let mut reported = AHashSet::new();
+        let mut reported = AHashMap::new();
 
         for order in orders {
             anyhow::ensure!(!order.symbol.is_empty(), "order symbol is empty");
@@ -5874,7 +5901,8 @@ impl BybitHttpClient {
                     | BybitOrderStatus::Deactivated
             );
 
-            let supplemental = !in_scope || reported.contains(&order.order_id);
+            let previous = reported.get(&order.order_id);
+            let supplemental = !in_scope || previous.is_some();
 
             if historical
                 && !order_updated_in_window(&order, history_window, supplemental, &mut read)
@@ -5892,25 +5920,64 @@ impl BybitHttpClient {
                 );
             }
 
-            if supplemental {
-                continue;
+            match (in_scope, previous) {
+                (true, Some(&index)) => {
+                    self.retain_spot_history_fallback(&order, id, index, &mut read);
+                }
+                (true, None) => {
+                    if let Some(report) = self.parse_reconciliation_order(
+                        &order,
+                        id,
+                        account_id,
+                        ts_init,
+                        historical,
+                        &mut read,
+                        resolve_spot_order_type,
+                    )? {
+                        reported.insert(order.order_id, read.reports.len());
+                        read.reports.push(report);
+                    }
+                }
+                (false, _) => {}
             }
-
-            let Some(report) = self.parse_reconciliation_order(
-                &order, id, account_id, ts_init, historical, &mut read,
-            )?
-            else {
-                continue;
-            };
-
-            read.reports.push(report);
-
-            reported.insert(order.order_id);
         }
 
         Ok(read)
     }
 
+    fn retain_spot_history_fallback(
+        &self,
+        order: &BybitOrder,
+        instrument_id: InstrumentId,
+        index: usize,
+        read: &mut ReportRead<OrderStatusReport>,
+    ) {
+        let primary = &read.reports[index];
+        let Some(alternate) = read.spot_order_type_projections.get_mut(&primary.report_id) else {
+            return;
+        };
+
+        if primary.order_status.is_closed()
+            && alternate.is_none()
+            && primary.instrument_id == instrument_id
+            && order.stop_order_type == BybitStopOrderType::Stop
+            && map_order_type(primary.order_type).is_ok_and(|(kind, _)| kind == order.order_type)
+            && let Ok(instrument) = self.instrument_from_cache(&primary.instrument_id.symbol)
+            && let Ok((fallback, _)) = parse_http_order_report(
+                order,
+                &instrument,
+                primary.account_id,
+                primary.ts_init,
+                None,
+            )
+            && fallback.client_order_id == primary.client_order_id
+            && fallback.order_side == primary.order_side
+        {
+            *alternate = Some(Box::new(fallback));
+        }
+    }
+
+    #[expect(clippy::too_many_arguments)]
     fn parse_reconciliation_order(
         &self,
         order: &BybitOrder,
@@ -5919,6 +5986,7 @@ impl BybitHttpClient {
         ts_init: UnixNanos,
         historical: bool,
         read: &mut ReportRead<OrderStatusReport>,
+        resolve_spot_order_type: Option<&SpotOrderTypeResolver<'_>>,
     ) -> anyhow::Result<Option<OrderStatusReport>> {
         let instrument = match self.instrument_from_cache(&instrument_id.symbol) {
             Ok(instrument) => instrument,
@@ -5929,8 +5997,21 @@ impl BybitHttpClient {
             Err(e) => return Err(e),
         };
 
-        match parse_order_status_report(order, &instrument, account_id, ts_init) {
-            Ok(report) => Ok(Some(report)),
+        match parse_http_order_report(
+            order,
+            &instrument,
+            account_id,
+            ts_init,
+            resolve_spot_order_type,
+        ) {
+            Ok((report, classified_locally)) => {
+                if classified_locally {
+                    read.spot_order_type_projections
+                        .insert(report.report_id, None);
+                }
+
+                Ok(Some(report))
+            }
             Err(e) if historical => {
                 read.record_historical_error(e);
                 Ok(None)
@@ -6062,6 +6143,7 @@ impl BybitHttpClient {
             historical_incomplete: history.historical_incomplete,
             historical_error: history.historical_error,
             order_identities: history.order_identities,
+            spot_order_type_projections: history.spot_order_type_projections,
         };
 
         let ts_init = self.generate_ts_init();
@@ -6513,6 +6595,31 @@ impl BybitHttpClient {
     }
 }
 
+fn parse_http_order_report(
+    order: &BybitOrder,
+    instrument: &InstrumentAny,
+    account_id: AccountId,
+    ts_init: UnixNanos,
+    resolve_spot_order_type: Option<&SpotOrderTypeResolver<'_>>,
+) -> anyhow::Result<(OrderStatusReport, bool)> {
+    let instrument_id = instrument.id();
+    let local_type = if let Some(resolve) = resolve_spot_order_type
+        && order.stop_order_type == BybitStopOrderType::Stop
+        && order.trigger_direction == BybitTriggerDirection::None
+        && BybitProductType::from_suffix(instrument_id.symbol.as_str())
+            == Some(BybitProductType::Spot)
+    {
+        resolve(order, account_id, instrument_id)?
+    } else {
+        None
+    };
+
+    let report = parse_order_status_report_with_local_type(
+        order, instrument, account_id, ts_init, local_type,
+    )?;
+    Ok((report, local_type.is_some()))
+}
+
 pub(crate) fn finish_bars(mut bars: Vec<Bar>, limit: Option<u32>) -> Vec<Bar> {
     if let Some(limit) = limit {
         bars.truncate(limit as usize);
@@ -6692,6 +6799,20 @@ fn order_matches(
         && order_id.is_none_or(|id| order.order_id == id)
         && order_link_id.is_none_or(|id| order.order_link_id == id)
         && symbol.is_none_or(|symbol| order.symbol == symbol)
+}
+
+fn select_probe_orders(
+    mut orders: Vec<BybitOrder>,
+    probe_order_ids: Option<(Option<ClientOrderId>, Option<VenueOrderId>)>,
+) -> Vec<BybitOrder> {
+    if let Some((client_order_id, venue_order_id)) = probe_order_ids {
+        orders.retain(|order| {
+            client_order_id.is_some_and(|id| order.order_link_id == id.inner())
+                || venue_order_id.is_some_and(|id| order.order_id == id.inner())
+        });
+    }
+
+    orders
 }
 
 fn order_filters(product_type: BybitProductType) -> &'static [Option<BybitOrderFilter>] {

@@ -13,13 +13,20 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use nautilus_core::DurationNanos;
+use ahash::AHashMap;
+use nautilus_core::{DurationNanos, UUID4};
 use nautilus_model::{
-    enums::OrderSide,
+    enums::{OrderSide, OrderType},
     identifiers::{AccountId, ClientOrderId, InstrumentId, VenueOrderId},
+    reports::OrderStatusReport,
 };
 
+use super::models::BybitOrder;
+
 pub(crate) const TERMINAL_ORDER_HISTORY_RETENTION: DurationNanos = DurationNanos::from_hours(24);
+
+pub(crate) type SpotOrderTypeResolver<'a> =
+    dyn Fn(&BybitOrder, AccountId, InstrumentId) -> anyhow::Result<Option<OrderType>> + Sync + 'a;
 
 #[derive(Clone, Copy)]
 pub(crate) struct ReconciliationOrderIdentity {
@@ -34,6 +41,7 @@ pub(crate) struct ReportRead<T> {
     pub(crate) historical_incomplete: bool,
     pub(crate) historical_error: Option<anyhow::Error>,
     pub(crate) order_identities: Vec<(VenueOrderId, ReconciliationOrderIdentity)>,
+    pub(crate) spot_order_type_projections: AHashMap<UUID4, Option<Box<OrderStatusReport>>>,
 }
 
 impl<T> ReportRead<T> {
@@ -43,12 +51,15 @@ impl<T> ReportRead<T> {
             historical_incomplete: false,
             historical_error: None,
             order_identities: Vec::new(),
+            spot_order_type_projections: AHashMap::new(),
         }
     }
 
     pub(crate) fn append(&mut self, mut other: Self) {
         self.reports.append(&mut other.reports);
         self.order_identities.append(&mut other.order_identities);
+        self.spot_order_type_projections
+            .extend(other.spot_order_type_projections);
         self.historical_incomplete |= other.historical_incomplete;
         if self.historical_error.is_none() {
             self.historical_error = other.historical_error;

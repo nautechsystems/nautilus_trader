@@ -821,6 +821,7 @@ pub fn parse_ws_order_status_report(
         order.trigger_direction,
         &order.trigger_price,
         &order.last_price_on_created,
+        None,
     )?;
     let order_type = parse_bybit_order_type(
         order.order_type,

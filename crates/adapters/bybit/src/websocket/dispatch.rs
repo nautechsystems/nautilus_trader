@@ -46,7 +46,7 @@ use nautilus_model::{
         AccountId, ClientOrderId, InstrumentId, PositionId, StrategyId, TradeId, VenueOrderId,
     },
     instruments::{Instrument, InstrumentAny},
-    orders::{Order, OrderAny, TRIGGERABLE_ORDER_TYPES},
+    orders::{Order, OrderAny, STOP_ORDER_TYPES, TRIGGERABLE_ORDER_TYPES},
     reports::{FillReport, OrderStatusReport},
     types::{Money, Price, Quantity},
 };
@@ -130,7 +130,7 @@ pub struct OrderStateSnapshot {
 }
 
 impl OrderStateSnapshot {
-    fn new(
+    pub(crate) fn new(
         quantity: Quantity,
         price: Option<Price>,
         trigger_price: Option<Price>,
@@ -143,6 +143,56 @@ impl OrderStateSnapshot {
             ts_price: price.and(ts_venue),
             ts_trigger_price: trigger_price.and(ts_venue),
             ts_venue,
+        }
+    }
+
+    pub(crate) fn quantity_matches_report_status(&self, report: &OrderStatusReport) -> bool {
+        match report.order_status {
+            OrderStatus::Filled => self.quantity == report.filled_qty,
+            OrderStatus::PartiallyFilled => self.quantity > report.filled_qty,
+            _ => self.quantity >= report.filled_qty,
+        }
+    }
+
+    pub(crate) fn matches_terms(&self, other: &Self) -> bool {
+        self.quantity == other.quantity
+            && self.price == other.price
+            && self.trigger_price == other.trigger_price
+    }
+
+    pub(crate) fn merge_timestamps(&mut self, other: &Self) {
+        self.ts_venue = self.ts_venue.max(other.ts_venue);
+        self.ts_price = self.ts_price.max(other.ts_price);
+        self.ts_trigger_price = self.ts_trigger_price.max(other.ts_trigger_price);
+    }
+
+    pub(crate) fn discard_older_report_terms(&self, report: &mut OrderStatusReport) {
+        let mut snapshot = Self::new(
+            report.quantity,
+            report.price,
+            report.trigger_price,
+            Some(report.ts_last),
+        );
+        snapshot.discard_older_terms(self);
+
+        if snapshot.quantity_matches_report_status(report) {
+            report.quantity = snapshot.quantity;
+        }
+        report.price = snapshot.price;
+        report.trigger_price = snapshot.trigger_price;
+    }
+
+    fn discard_older_terms(&mut self, previous: &Self) {
+        if self.ts_venue < previous.ts_venue {
+            self.quantity = previous.quantity;
+        }
+
+        if self.ts_venue < previous.ts_price {
+            self.price = None;
+        }
+
+        if self.ts_venue < previous.ts_trigger_price {
+            self.trigger_price = None;
         }
     }
 }
@@ -286,6 +336,42 @@ impl WsDispatchState {
         self.terminal_order_ids.contains(&client_order_id)
     }
 
+    pub(crate) fn order_binding(
+        &self,
+        client_order_id: ClientOrderId,
+        venue_order_id: VenueOrderId,
+    ) -> (Option<VenueOrderId>, Option<ClientOrderId>) {
+        (
+            self.order_venue_ids.get(&client_order_id).map(|id| *id),
+            self.venue_order_ids.get(&venue_order_id).map(|id| *id),
+        )
+    }
+
+    pub(crate) fn validate_report_binding(
+        &self,
+        report: &OrderStatusReport,
+    ) -> anyhow::Result<bool> {
+        let Some(client_order_id) = report.client_order_id else {
+            return Ok(false);
+        };
+
+        self.validate_order_binding(client_order_id, report.venue_order_id)
+    }
+
+    fn validate_order_binding(
+        &self,
+        client_order_id: ClientOrderId,
+        venue_order_id: VenueOrderId,
+    ) -> anyhow::Result<bool> {
+        let (venue_id, client_id) = self.order_binding(client_order_id, venue_order_id);
+        anyhow::ensure!(
+            venue_id.is_none_or(|id| id == venue_order_id)
+                && client_id.is_none_or(|id| id == client_order_id),
+            "Bybit Spot order {venue_order_id} no longer matches its tracked identity",
+        );
+        Ok(venue_id.is_some() && client_id.is_some())
+    }
+
     pub(crate) fn cleanup_rejected_order(&self, client_order_id: ClientOrderId) {
         let _guard = self.lock_order_lifecycle();
         cleanup_terminal(client_order_id, self);
@@ -311,24 +397,77 @@ impl WsDispatchState {
             });
     }
 
-    pub(crate) fn seed_report_snapshot(
+    pub(crate) fn seed_reconciled_order_snapshot(
         &self,
-        client_order_id: ClientOrderId,
+        order: &OrderAny,
         report: &OrderStatusReport,
+        cached_amendment: Option<&OrderStateSnapshot>,
     ) {
         self.order_snapshots
-            .entry(client_order_id)
+            .entry(order.client_order_id())
             .or_insert_with(|| {
-                OrderStateSnapshot::new(
+                let reported = OrderStateSnapshot::new(
                     report.quantity,
                     report.price,
                     report.trigger_price,
                     Some(report.ts_last),
-                )
+                );
+                let Some(amendment) = cached_amendment else {
+                    return reported;
+                };
+
+                let mut snapshot = amendment.clone();
+                if snapshot.matches_terms(&reported) {
+                    snapshot.merge_timestamps(&reported);
+                }
+                snapshot
             });
     }
 
-    pub(crate) fn observe_reconciled_spot_stop(&self, event: &OrderEventAny) {
+    pub(crate) fn discard_older_report_terms(
+        &self,
+        report: &mut OrderStatusReport,
+    ) -> anyhow::Result<bool> {
+        let _guard = self.lock_order_lifecycle();
+        let bound = self.validate_report_binding(report)?;
+        if bound
+            && let Some(client_order_id) = report.client_order_id
+            && let Some(previous) = self.order_snapshots.get(&client_order_id)
+            && previous.ts_venue.is_some()
+        {
+            if report.order_status.is_closed() {
+                return Ok(true);
+            }
+
+            previous.discard_older_report_terms(report);
+            return Ok(true);
+        }
+
+        Ok(false)
+    }
+
+    pub(crate) fn order_snapshot(
+        &self,
+        client_order_id: ClientOrderId,
+        venue_order_id: VenueOrderId,
+    ) -> anyhow::Result<Option<OrderStateSnapshot>> {
+        let _guard = self.lock_order_lifecycle();
+
+        if !self.validate_order_binding(client_order_id, venue_order_id)? {
+            return Ok(None);
+        }
+
+        Ok(self
+            .order_snapshots
+            .get(&client_order_id)
+            .map(|snapshot| snapshot.value().clone()))
+    }
+
+    pub(crate) fn observe_reconciled_spot_stop(
+        &self,
+        event: &OrderEventAny,
+        bound_venue: Option<VenueOrderId>,
+    ) {
         let cid = event.client_order_id();
         let _guard = self.lock_order_lifecycle();
 
@@ -338,18 +477,28 @@ impl WsDispatchState {
 
         if identity.instrument_id != event.instrument_id()
             || identity.strategy_id != event.strategy_id()
-            || !TRIGGERABLE_ORDER_TYPES.contains(&identity.order_type)
         {
             return;
         }
 
+        if let (OrderEventAny::Accepted(_), Some(venue_order_id)) = (event, bound_venue) {
+            record_venue_order_id_if_consistent(cid, venue_order_id, self);
+        }
+
+        let triggerable = TRIGGERABLE_ORDER_TYPES.contains(&identity.order_type);
         match event {
-            OrderEventAny::Accepted(_) => self.insert_accepted(cid),
-            OrderEventAny::Triggered(_) | OrderEventAny::Filled(_) => {
+            OrderEventAny::Accepted(_) if triggerable => self.insert_accepted(cid),
+            OrderEventAny::Triggered(_) | OrderEventAny::Filled(_) if triggerable => {
                 self.insert_accepted(cid);
                 self.insert_triggered(cid);
             }
-            OrderEventAny::Updated(updated) => {
+            OrderEventAny::Updated(updated)
+                if triggerable
+                    || (STOP_ORDER_TYPES.contains(&identity.order_type)
+                        && updated.venue_order_id.is_some_and(|venue_id| {
+                            self.order_binding(cid, venue_id) == (Some(venue_id), Some(cid))
+                        })) =>
+            {
                 let mut snapshot = OrderStateSnapshot::new(
                     updated.quantity,
                     updated.price,
@@ -357,7 +506,7 @@ impl WsDispatchState {
                     Some(updated.ts_event),
                 );
 
-                record_order_snapshot(&mut snapshot, cid, false, self);
+                record_order_snapshot(&mut snapshot, cid, !triggerable, self);
             }
             _ => {}
         }
@@ -2371,25 +2520,13 @@ fn record_order_snapshot(
         return false;
     }
 
-    if snapshot.ts_venue < previous.ts_venue {
-        snapshot.quantity = previous.quantity;
-    }
-
-    if snapshot.ts_venue < previous.ts_price {
-        snapshot.price = None;
-    }
-
-    if snapshot.ts_venue < previous.ts_trigger_price {
-        snapshot.trigger_price = None;
-    }
+    snapshot.discard_older_terms(&previous);
 
     let changed = is_snapshot_updated(snapshot, &previous);
     previous.quantity = snapshot.quantity;
     previous.price = snapshot.price.or(previous.price);
     previous.trigger_price = snapshot.trigger_price.or(previous.trigger_price);
-    previous.ts_price = previous.ts_price.max(snapshot.ts_price);
-    previous.ts_trigger_price = previous.ts_trigger_price.max(snapshot.ts_trigger_price);
-    previous.ts_venue = previous.ts_venue.max(snapshot.ts_venue);
+    previous.merge_timestamps(snapshot);
     changed
 }
 
@@ -2404,6 +2541,19 @@ pub(crate) fn record_venue_order_id(
     state
         .venue_order_ids
         .insert(venue_order_id, client_order_id);
+}
+
+pub(crate) fn record_venue_order_id_if_consistent(
+    client_order_id: ClientOrderId,
+    venue_order_id: VenueOrderId,
+    state: &WsDispatchState,
+) {
+    let (current_venue, current_client) = state.order_binding(client_order_id, venue_order_id);
+    if current_venue.is_none_or(|id| id == venue_order_id)
+        && current_client.is_none_or(|id| id == client_order_id)
+    {
+        record_venue_order_id(client_order_id, venue_order_id, state);
+    }
 }
 
 #[expect(
@@ -5138,7 +5288,7 @@ mod tests {
     #[rstest]
     #[case::priced(Some("30000.5"), Some("29000.5"))]
     #[case::unpriced(None, None)]
-    fn test_seed_report_snapshot_uses_report_values_and_time(
+    fn test_seed_reconciled_order_snapshot_uses_report_values_and_time(
         #[case] price: Option<&str>,
         #[case] trigger_price: Option<&str>,
     ) {
@@ -5166,7 +5316,14 @@ mod tests {
         report.price = price.map(Price::from);
         report.trigger_price = trigger_price.map(Price::from);
 
-        state.seed_report_snapshot(client_order_id, &report);
+        let order = OrderTestBuilder::new(OrderType::StopLimit)
+            .client_order_id(client_order_id)
+            .instrument_id(report.instrument_id)
+            .quantity(Quantity::from("0.030"))
+            .price(Price::from("31000.9"))
+            .trigger_price(Price::from("32000.1"))
+            .build();
+        state.seed_reconciled_order_snapshot(&order, &report, None);
 
         let snapshot = state.order_snapshots.get(&client_order_id).unwrap();
         assert_eq!(snapshot.quantity, Quantity::from("0.020"));

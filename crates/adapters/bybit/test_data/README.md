@@ -60,6 +60,15 @@ mainnet, captured on 2026-12-28 after an XRPUSDC limit order was accepted. The f
 envelope `id`, `orderId`, and `orderLinkId` and preserves the remaining venue values, including
 the `"0.0000"` in `triggerPrice`, `takeProfit`, and `stopLoss`.
 
+## Spot conditional order with equal `triggerPrice` and `basePrice`
+
+The [canceled DOTUSDT order](http_get_order_spot_equal_trigger.json) comes from a Bybit Testnet
+single-order `GET /v5/order/realtime` response captured on 2026-12-31. The fixture replaces
+`orderId`, `orderLinkId`, and `smpGroup` and clears the pagination cursor. The row has `triggerDirection: 0`,
+an empty `lastPriceOnCreated`, equal `triggerPrice` and `basePrice` of `"0.51989"`, and zero fills.
+The [DOTUSDT instrument](http_get_instruments_spot_dotusdt.json) comes from a public Testnet
+`GET /v5/market/instruments-info` response on the same date.
+
 ## Unified account transaction log
 
 [`http_get_transaction_log.json`](http_get_transaction_log.json) and

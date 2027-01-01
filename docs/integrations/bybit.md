@@ -605,10 +605,33 @@ needed for pending cancel and amend rejections. Startup mass status and direct a
 report methods collect and finalize in one call.
 
 Bulk Spot order reports deduplicate waiting stops by venue order ID and include the trigger price
-and `ACCEPTED` status. When Bybit reports a trigger direction of zero, the adapter uses the order
-side and compares the trigger price with the price at order creation to distinguish stops from
-if-touched orders. It cannot infer the direction if either price is missing or zero, or if the
-prices are equal.
+and `ACCEPTED` status.
+
+For Spot rows with `stopOrderType` set to `Stop`, reports distinguish stops from if-touched
+orders using venue direction, verified local identity, or the placement price.
+
+- **Venue direction.** A nonzero `triggerDirection` from Bybit takes precedence.
+- **Verified local identity.** When direction is zero, reconciliation reports keep the locally submitted
+  order's type if both order IDs, account, instrument, side, and market or limit kind match.
+  `QueryOrder` commands and Demo single-order cancel confirmations also require a current venue
+  binding in the adapter. The trigger must be positive and representable at the instrument's
+  price precision. This also covers amendments across the last market price at placement.
+- **Placement price.** When no verified local identity applies, the adapter compares the trigger
+  with the last market price at placement and uses the order side. Both prices must be positive
+  and distinct. Spot REST reports use `basePrice` when `lastPriceOnCreated` is empty.
+- **Amended terms.** A verified order keeps its type even if the last amendment has yet to reach the
+  local cache. For working reports, a dated venue snapshot can establish that reported prices
+  are stale. After tracking clears, finalization can use the dated snapshot recorded before
+  collection. The adapter omits the stale prices and keeps the confirmed quantity when that
+  quantity agrees with the reported status and fills. On restart, a report supplies a venue
+  timestamp for cached amended terms only if they match. A cached reconciliation update can
+  supply the venue timestamp for the terms it confirmed.
+- **Validation failures.** Conflicting identity can invalidate a report when direction is zero.
+  An invalid active row fails bulk reconciliation and
+  mass status. If a historical row fails finalization, the adapter uses an independently valid
+  duplicate for the same order when available. Bulk reconciliation skips other invalid historical
+  rows and mass status marks the history incomplete. An exact lookup surfaces a historical row's
+  error if no valid row matches.
 
 HTTP order reports keep a venue `rejectReason` on `cancel_reason`, except `EC_NoError`. When a
 rejected order has an empty `rejectReason`, the reason is `venue omitted rejectReason` rather than
