@@ -25,7 +25,7 @@
 //! correctness gate available offline: any divergence in the windowed
 //! signed-digit recoding, the lookup, the addition formulas, or the
 //! Frobenius-based field operations surfaces immediately as a byte
-//! mismatch. Pair this target with `fuzz_pornin_diff_decode` for the
+//! mismatch. Pair this target with `fuzz-pornin-diff-decode` for the
 //! public-input curve-decode surface.
 //!
 //! Input layout (80 bytes):

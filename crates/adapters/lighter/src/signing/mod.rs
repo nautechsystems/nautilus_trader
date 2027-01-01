@@ -35,7 +35,7 @@
 //! verifiable end-to-end.
 //!
 //! Pornin's reference stays in the publish=false fuzz crate so the crates.io
-//! package graph does not depend on a git source. The `fuzz_pornin_diff_*`
+//! package graph does not depend on a git source. The `fuzz-pornin-diff-*`
 //! targets assert public algebra operations (`Fp5` add/sub/mul/neg/invert,
 //! `Scalar` add/sub/mul/neg, `Point` decode/double/add, scalar mul on
 //! arbitrary bases) byte-for-byte against the reference. The two

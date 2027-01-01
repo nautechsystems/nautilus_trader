@@ -17,21 +17,21 @@ nautilus-live = { path = "../../../../live", default-features = false, features 
 ] }
 
 [[bin]]
-name = "fuzz_pornin_diff_scalar_mul"
+name = "fuzz-pornin-diff-scalar-mul"
 path = "fuzz_targets/fuzz_pornin_diff_scalar_mul.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
-name = "fuzz_pornin_diff_algebra"
+name = "fuzz-pornin-diff-algebra"
 path = "fuzz_targets/fuzz_pornin_diff_algebra.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
-name = "fuzz_pornin_diff_decode"
+name = "fuzz-pornin-diff-decode"
 path = "fuzz_targets/fuzz_pornin_diff_decode.rs"
 test = false
 doc = false

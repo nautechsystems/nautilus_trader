@@ -33,8 +33,7 @@ mapfile -t all_targets < <(cargo +nightly fuzz list)
 
 # Optional second arg is a substring filter against target names. Cycles
 # only the matching subset (e.g. `grind.sh 600 pornin` runs every
-# `fuzz_pornin_diff_*` target). An exact target name is a substring of
-# itself, so single-target invocations from earlier scripts still work.
+# `fuzz-pornin-diff-*` target). An exact target name selects that target.
 if [[ -n "$filter" ]]; then
   targets=()
   for t in "${all_targets[@]}"; do

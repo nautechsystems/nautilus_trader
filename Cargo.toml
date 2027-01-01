@@ -742,6 +742,9 @@ similar_names = "allow" # Domain terms like trade/trader and side/size are inten
 # expect_used = "warn"        # Forces explicit error handling instead of panics
 # indexing_slicing = "warn"   # Prevents panics from out-of-bounds access
 
+[workspace.lints.cargo]
+non_kebab_case_bins = "warn"
+
 [workspace.lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(madsim)"] }
 unreachable_pub = "deny"

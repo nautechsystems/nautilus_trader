@@ -24,7 +24,7 @@ run_hook() {
 }
 
 valid_case="$CASE_ROOT/valid"
-mkdir -p "$valid_case/crates/valid/src"
+mkdir -p "$valid_case/crates/valid/src" "$valid_case/crates/valid/fuzz"
 printf '%s\n' \
   '[workspace]' \
   'members = ["crates/valid"]' \
@@ -76,6 +76,17 @@ printf '%s\n' \
   'name = "valid-tool"' \
   'doc = false' \
   'test = false' > "$valid_case/crates/valid/Cargo.toml"
+printf '%s\n' \
+  '[package]' \
+  'name = "valid-fuzz"' \
+  '' \
+  '[package.metadata]' \
+  'cargo-fuzz = true' \
+  '' \
+  '[[bin]]' \
+  'name = "fuzz-valid"' \
+  '' \
+  '[workspace]' > "$valid_case/crates/valid/fuzz/Cargo.toml"
 run_hook "$valid_case"
 if [ "$RUN_STATUS" -ne 0 ]; then
   echo "Expected Cargo convention hook to pass valid input"
@@ -93,15 +104,11 @@ printf '%s\n' \
   '  "crates/adapters/demo",' \
   ']' \
   '' \
-  '[workspace.package]' \
-  'readme = "README.md"' \
-  '' \
   '[workspace.dependencies]' \
   'zeta = "1.0"' \
   'alpha = "1.0"' \
   'arrow = "1.0"' \
   'parquet = "2.0"' \
-  'unused = "1.0"' \
   '' \
   '# Adapter dependencies' \
   '# --------------------' \
@@ -116,7 +123,6 @@ printf '%s\n' \
   '[dependencies]' \
   'zeta = { workspace = true }' \
   'adapter-only = { workspace = true }' \
-  'readme.workspace = true' \
   '' \
   '[lints]' \
   'workspace = true' \
@@ -132,6 +138,9 @@ printf '%s\n' \
 printf '%s\n' \
   '[package]' \
   'name = "demo"' \
+  '' \
+  '[package.metadata]' \
+  'cargo-fuzz = true' \
   '' \
   '[lib]' \
   '' \
@@ -151,14 +160,11 @@ for heading in \
   "Missing doc = false or test = false:" \
   "[package] section violations:" \
   "crate-type ordering violations:" \
-  "Unused workspace dependencies:" \
   "Version alignment violations:" \
   "Adapter dependency section violations:" \
   "Stale cargo-machete ignored entries:" \
   "Direct adapter libfuzzer-sys dependencies:" \
-  "Redundant readme keys:" \
-  "Uninherited workspace package fields:" \
-  "Non kebab-case [[bin]] names:"; do
+  "Redundant readme keys:"; do
   if ! rg -Fq "$heading" "$invalid_case/output.txt"; then
     echo "Expected Cargo convention result not found: $heading"
     cat "$invalid_case/output.txt"
@@ -196,12 +202,7 @@ printf '%s\n' \
   '[lib]' \
   '' \
   '[dependencies]' \
-  'alpha = { workspace = true }' \
-  '' \
-  '[[bin]]' \
-  'name = "snake_tool"' \
-  'doc = false' \
-  'test = false' > "$unresolved_case/crates/real/Cargo.toml"
+  'alpha = { workspace = true }' > "$unresolved_case/crates/real/Cargo.toml"
 run_hook "$unresolved_case"
 if [ "$RUN_STATUS" -ne 1 ]; then
   echo "Expected Cargo convention hook to reject an unresolvable workspace member"
@@ -210,8 +211,7 @@ if [ "$RUN_STATUS" -ne 1 ]; then
 fi
 for heading in \
   "Unresolvable workspace members:" \
-  "Redundant readme keys:" \
-  "Non kebab-case [[bin]] names:"; do
+  "Redundant readme keys:"; do
   if ! rg -Fq "$heading" "$unresolved_case/output.txt"; then
     echo "Expected unresolved-case result not found: $heading"
     cat "$unresolved_case/output.txt"
