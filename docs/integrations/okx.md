@@ -1784,8 +1784,8 @@ than `end`. A request can reach at most the 50,000 most recent trades. Splitting
 does not prevent truncation.
 
 The adapter returns trades oldest first. It compares the millisecond trade timestamps against inclusive
-bounds at nanosecond precision. If you set both bounds, `start` must precede `end`. The adapter caps
-a future `end` at the current time.
+bounds at nanosecond precision. If you set both bounds, `start` must not be after `end`, and equal
+bounds select the trades at that time. The adapter caps a future `end` at the current time.
 
 **Coverage** requires a trade strictly earlier than `start`. If the adapter reaches `limit` before
 it finds such a trade, it stops and leaves coverage unverified.
@@ -1828,8 +1828,9 @@ client keeps distinct opens. The standalone HTTP client keeps only earlier opens
 - An **empty page requested directly from history** stops pagination immediately.
 
 **Time bounds** apply to the bar close (`ts_init`) and are inclusive. If you set both bounds, `start`
-must precede `end`. The HTTP client returns no bars for a future `start` and caps a future `end`
-at the request time. `DataActor.request_bars` rejects a future `start` or `end`.
+must not be after `end`, and equal bounds select the bar that closes then. The HTTP client returns no
+bars for a future `start` and caps a future `end` at the request time. `DataActor.request_bars` rejects
+a future `start` or `end`.
 
 With both bounds, pagination starts at `end`. With only `start`, it starts at the request time.
 
