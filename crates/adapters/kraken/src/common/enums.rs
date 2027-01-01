@@ -359,6 +359,7 @@ pub enum KrakenAssetClass {
     #[serde(rename = "tokenized_asset")]
     #[strum(serialize = "tokenized_asset")]
     TokenizedAsset,
+    Derivatives,
 }
 
 /// Kraken futures order type.
