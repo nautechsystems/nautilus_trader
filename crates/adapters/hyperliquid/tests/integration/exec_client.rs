@@ -3699,7 +3699,7 @@ async fn test_reconnect_cancel_released_during_initial_read_keeps_replacement(
     let streamed = recv_order_report(&mut rx, "998").await;
     state.info_release.notify_one();
     let recovered = recv_order_report(&mut rx, "999").await;
-    // The held cancel is released right after history, ahead of this marker
+    // The held fill and the cancel it releases go right after history, ahead of this marker
     state
         .stream_frames
         .send(order_updates_frame(&[external_canceled_order(
@@ -3709,19 +3709,20 @@ async fn test_reconnect_cancel_released_during_initial_read_keeps_replacement(
         .unwrap();
     let released = recv_order_report(&mut rx, "1000").await;
 
-    if modify_fails {
-        assert!(streamed.is_empty(), "unexpected events: {streamed:?}");
-    } else {
-        assert!(
-            matches!(streamed.as_slice(), [OrderEventAny::Filled(_)]),
-            "unexpected events: {streamed:?}"
-        );
-    }
+    assert!(streamed.is_empty(), "unexpected events: {streamed:?}");
     let [OrderEventAny::Updated(updated)] = recovered.as_slice() else {
         panic!("expected only the replacement: {recovered:?}");
     };
     assert_eq!(updated.venue_order_id, Some(VenueOrderId::from("12346")));
-    assert!(released.is_empty(), "unexpected events: {released:?}");
+
+    if modify_fails {
+        assert!(released.is_empty(), "unexpected events: {released:?}");
+    } else {
+        assert!(
+            matches!(released.as_slice(), [OrderEventAny::Filled(_)]),
+            "unexpected events: {released:?}"
+        );
+    }
 
     client.disconnect().await.unwrap();
 }
@@ -3733,8 +3734,8 @@ async fn test_reconnect_cancel_released_during_initial_read_keeps_replacement(
 async fn test_reconnect_older_follow_up_waits_for_newer_initial_read(
     #[case] newer_read_fails: bool,
 ) {
-    // The older follow-up shows the old leg's cancel without its replacement, or a fill that only
-    // it recovers when the newer read fails.
+    // Only the older follow-up recovers the fill. When the newer read succeeds, that follow-up also
+    // shows the old leg's cancel without its replacement.
     let state = TestServerState::default();
     let addr = start_mock_server(state.clone()).await;
     let registry = SocketReconnectRegistry::default();
@@ -3773,9 +3774,7 @@ async fn test_reconnect_older_follow_up_waits_for_newer_initial_read(
     let bound = recv_order_report(&mut rx, "997").await;
     assert!(matches!(bound.as_slice(), [OrderEventAny::Accepted(_)]));
 
-    if newer_read_fails {
-        *state.user_fills_response.lock().await = Some(json!([fill]));
-    }
+    *state.user_fills_response.lock().await = Some(json!([fill]));
     tokio::time::timeout(Duration::from_secs(10), state.info_started.notified())
         .await
         .unwrap();
@@ -3802,6 +3801,11 @@ async fn test_reconnect_older_follow_up_waits_for_newer_initial_read(
     state
         .fail_user_fills_count
         .store(usize::from(newer_read_fails), Ordering::Release);
+
+    if !newer_read_fails {
+        // The older follow-up's fill has rolled out of the history the newer read returns
+        *state.user_fills_response.lock().await = Some(json!([]));
+    }
     state.info_release.notify_one();
 
     if newer_read_fails {
@@ -3816,9 +3820,84 @@ async fn test_reconnect_older_follow_up_waits_for_newer_initial_read(
             panic!("expected only the replacement: {recovered:?}");
         };
         assert_eq!(updated.venue_order_id, Some(VenueOrderId::from("12346")));
+        // The older follow-up replays next, and its old-leg cancel leaves the replacement open
+        let recovered = recv_order_report(&mut rx, "998").await;
+        assert!(
+            matches!(recovered.as_slice(), [OrderEventAny::Filled(_)]),
+            "expected only the older follow-up's fill: {recovered:?}"
+        );
     }
 
     client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_disconnect_before_queued_reconnect_reads_history_ahead_of_old_leg_cancel() {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let registry = SocketReconnectRegistry::default();
+    let (mut client, mut rx, cache) = registry.scope(|| create_test_execution_client(addr));
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    client.start().unwrap();
+    client.connect().await.unwrap();
+    let order = submit_resting_limit_order(&client, &mut rx, &cache, "O-RECONNECT-CLOSING").await;
+    let cid = order.client_order_id();
+    let ts_ms = get_atomic_clock_realtime().get_time_ns().as_millis();
+    let (mut canceled, _) = partial_cancel_and_fill(cid, ts_ms);
+    canceled["order"]["sz"] = json!("0.0001");
+    let mut accepted = canceled.clone();
+    accepted["status"] = json!("open");
+    let mut replacement = accepted.clone();
+    replacement["order"]["oid"] = json!(12346);
+    replacement["order"]["timestamp"] = json!(ts_ms + 1);
+    replacement["statusTimestamp"] = json!(ts_ms + 1);
+    *state.historical_orders_response.lock().await = Some(json!([canceled.clone(), replacement]));
+    *state.user_fills_response.lock().await = Some(json!([]));
+    *state.frame_after_user_events_ack.lock().await = Some(order_updates_frame(&[canceled]));
+    let dispatch_state = Arc::clone(client.ws_dispatch_state());
+
+    // Locking the order stalls the stream loop on its acceptance, ahead of the reconnect
+    let stalled = dispatch_state.order_contexts.get_mut(&cid).unwrap();
+    state
+        .stream_frames
+        .send(order_updates_frame(&[
+            external_canceled_order(997, ts_ms),
+            accepted,
+        ]))
+        .unwrap();
+    recv_order_report(&mut rx, "997").await;
+    request_user_streams_reconnect(&registry).await;
+    wait_until_async(
+        || async { state.frame_after_user_events_ack.lock().await.is_none() },
+        Duration::from_secs(10),
+    )
+    .await;
+    // A reply on the new connection follows everything the venue streamed before it
+    let other = (0..)
+        .map(|i| ClientOrderId::from(format!("O-BARRIER-{i}")))
+        .find(|id| !dispatch_state.order_contexts.try_get(id).is_locked())
+        .unwrap();
+    submit_resting_limit_order(&client, &mut rx, &cache, other.as_str()).await;
+
+    {
+        let mut disconnect = std::pin::pin!(client.disconnect());
+        // The first poll closes task admission
+        assert!(futures_util::poll!(disconnect.as_mut()).is_pending());
+        drop(stalled);
+        disconnect.await.unwrap();
+    }
+
+    let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+        .filter_map(|event| match event {
+            ExecutionEvent::Order(event) if event.client_order_id() == cid => Some(event),
+            _ => None,
+        })
+        .collect();
+    let [OrderEventAny::Accepted(_), OrderEventAny::Updated(updated)] = events.as_slice() else {
+        panic!("expected only the replacement after the acceptance: {events:?}");
+    };
+    assert_eq!(updated.venue_order_id, Some(VenueOrderId::from("12346")));
 }
 
 #[rstest]

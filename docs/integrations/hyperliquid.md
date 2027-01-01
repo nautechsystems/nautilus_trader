@@ -2150,20 +2150,19 @@ time of the last delivered report, or before stream start if none has arrived. R
 each venue order's latest status oldest first through the stream-update path.
 
 The stream keeps running during the first read. Updates for orders open at the reconnect wait for it,
-except fills on an order's current venue order, which apply as they arrive since an order only closes once
-its fills reach its full quantity. Those fills still wait when the order is a trigger order or bracket leg,
-has a modify pending, or already has an update waiting, since history can trigger, resize, or rebind it. A fill
-the client cannot identify, for lack of a CLOID, also waits if any tracked order was open, since a recovered or
+except fills on an order's current venue order, which apply as they arrive. Those fills still wait when the
+order is a trigger order or bracket leg, has a modify or cancel pending, or already has an update waiting,
+since history can trigger, resize, rebind, or close it. A fill the client cannot identify, for lack of a CLOID,
+also waits if any tracked order was open, along with later updates on its venue order, since a recovered or
 waiting cancel can identify it.
-If another reconnect happens first, held updates wait for the newest reconnect's read, which covers both gaps,
-and apply right after it is replayed. If that read fails, they wait
-for any earlier first read still running, or for the newest reconnect's follow-up read if it succeeds first.
+Held updates apply once that read finishes, even if it failed. If another reconnect happens first, its read
+starts after the updates held before it apply, so history and updates keep the order they arrived in.
 
 History can lag live state by several seconds and omit events just before reconnect. Five seconds after the
 first read, a follow-up history read covers the same window through the same path, applying missed events
-and skipping those already applied. Stream updates continue during the follow-up, so recovered events can arrive
-after newer updates for the same order. Fills for an order already closed by a newer update reach
-reconciliation as external fill reports.
+and skipping those already applied. Live fills apply during the first read, and all updates during the
+follow-up, so recovered events can arrive after newer updates for the same order. Fills for an order already
+closed by a newer update reach reconciliation as external fill reports.
 
 - The client skips fills it already emitted and status-only `filled` updates, whose state the
   recovered fills carry. The engine deduplicates any other fill it already applied by trade ID.
