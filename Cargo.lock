@@ -5981,6 +5981,8 @@ dependencies = [
  "nautilus-model",
  "nautilus-persistence",
  "nautilus-serialization",
+ "num-bigint 0.5.1",
+ "num-integer",
  "parking_lot 0.13.0",
  "proptest",
  "pyo3",

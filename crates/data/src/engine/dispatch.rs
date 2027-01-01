@@ -64,6 +64,8 @@ impl DataEngine {
                 .remove(&instrument.id());
         }
 
+        self.update_spread_quote_instrument(instrument);
+
         true
     }
 
