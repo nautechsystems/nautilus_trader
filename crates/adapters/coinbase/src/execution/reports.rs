@@ -685,7 +685,7 @@ impl CoinbaseExecutionClient {
             )
         })?;
 
-        let report =
+        let (report, ts_fill, ts_update) =
             parse_order_status_report_with_times(order, instrument, self.core.account_id, ts_init)
                 .with_context(|| {
                     format!(
@@ -694,7 +694,7 @@ impl CoinbaseExecutionClient {
                     )
                 })?;
 
-        Ok(Some(report))
+        Ok(Some((report, ts_fill, ts_update.ts_edit.is_some())))
     }
 
     fn position_report(

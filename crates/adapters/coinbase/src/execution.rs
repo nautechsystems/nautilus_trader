@@ -69,7 +69,7 @@ use crate::{
     common::{
         consts::COINBASE_VENUE,
         credential::CoinbaseCredential,
-        enums::{CoinbaseProductType, CoinbaseTimeInForce, CoinbaseWsChannel},
+        enums::{CoinbaseOrderStatus, CoinbaseProductType, CoinbaseTimeInForce, CoinbaseWsChannel},
     },
     config::CoinbaseExecutionClientConfig,
     http::{
@@ -78,7 +78,10 @@ use crate::{
         },
         error::Error as CoinbaseHttpError,
         models::{CancelResult, CreateOrderResponse},
-        parse::{is_supported_futures_asset, parse_ws_cfm_account_state},
+        parse::{
+            OrderUpdateTime, is_supported_futures_asset, parse_order_status_report_with_times,
+            parse_ws_cfm_account_state,
+        },
         query::OrderListQuery,
     },
     websocket::{
@@ -296,7 +299,7 @@ impl CoinbaseExecutionClient {
             {
                 let mut lifecycle = lifecycle.lock();
                 if matches!(event, OrderEventAny::Updated(_)) {
-                    lifecycle.confirm_quote_market_update(&order, std::slice::from_ref(event));
+                    lifecycle.confirm_quantity_updates(&order, std::slice::from_ref(event));
                 }
 
                 lifecycle.track(order);
@@ -317,7 +320,7 @@ impl CoinbaseExecutionClient {
                 .account_id()
                 .is_none_or(|id| id == self.core.account_id)
             {
-                lifecycle.confirm_quote_market_update(&order, order.events_ref());
+                lifecycle.confirm_quantity_updates(&order, order.events_ref());
                 lifecycle.track(order.clone());
             }
         }
@@ -774,13 +777,17 @@ impl ExecutionClient for CoinbaseExecutionClient {
             let mut lifecycle = self.lifecycle.lock();
             let sender = get_exec_event_sender();
 
-            // A replacement queue does not carry conversions sent to the previous queue.
+            // A replacement queue does not carry updates sent to the previous queue
             if self
                 .event_sender
                 .as_ref()
                 .is_some_and(|previous| !previous.same_channel(&sender))
             {
                 lifecycle.quote_market_updates_pending.clear();
+
+                for amendment in lifecycle.amendments.values_mut() {
+                    amendment.queued = None;
+                }
             }
 
             self.event_sender = Some(sender.clone());
@@ -1935,13 +1942,15 @@ impl UserOrderRecovery {
         }
     }
 
-    fn apply_close_times(&self, reports: &mut [(OrderStatusReport, Vec<FillReport>)]) {
+    fn apply_close_times(&self, reports: &mut [RecoveryReport]) {
         let ts_closed = self.ts_closed.lock();
 
-        for (report, _) in reports {
+        for recovery in reports {
+            let report = &mut recovery.report;
             let key = (report.venue_order_id, report.order_status);
-            if let Some(ts_closed) = ts_closed.get(&key) {
-                report.ts_last = report.ts_last.max(*ts_closed);
+            if let Some(close) = ts_closed.get(&key) {
+                recovery.ts_closed = Some(*close);
+                report.ts_last = report.ts_last.max(*close);
             }
         }
     }
@@ -2045,7 +2054,7 @@ impl UserOrderRecovery {
                 log::warn!("Failed to publish Coinbase amendment: {e}");
             }
 
-            if !needs_fills && let Err(e) = self.publish(&[(report, Vec::new())]) {
+            if !needs_fills && let Err(e) = self.publish(&[RecoveryReport::status_only(report)]) {
                 log::warn!("Failed to publish Coinbase acceptance: {e}");
             }
         }
@@ -2260,16 +2269,21 @@ impl UserOrderRecovery {
         let mut reports = Vec::with_capacity(targets.len());
 
         for (venue_order_id, expected) in &targets {
-            let report = self
-                .http_client
-                .request_order_status_report(self.emitter.account_id(), None, Some(*venue_order_id))
-                .await?;
-            anyhow::ensure!(
-                self.instruments
-                    .load()
-                    .contains_key(report.instrument_id.symbol.as_str()),
-                "order instrument is outside the configured product family"
-            );
+            let order = self.http_client.fetch_order(*venue_order_id).await?;
+
+            let (report, _, ts_update) = {
+                let instruments = self.instruments.load();
+                let instrument = instruments
+                    .get(order.product_id.as_str())
+                    .context("order instrument is outside the configured product family")?;
+                parse_order_status_report_with_times(
+                    &order,
+                    instrument,
+                    self.emitter.account_id(),
+                    self.http_client.ts_now(),
+                )?
+            };
+
             anyhow::ensure!(
                 report.filled_qty >= expected.filled_qty
                     && (!expected.order_status.is_closed() || report.order_status.is_closed()),
@@ -2302,7 +2316,24 @@ impl UserOrderRecovery {
             };
 
             let fills = prepare_order_fills(&report, fills)?;
-            reports.push((report, fills));
+            let pre_open = matches!(
+                (report.order_status, order.status),
+                (
+                    OrderStatus::Accepted,
+                    CoinbaseOrderStatus::Pending | CoinbaseOrderStatus::Queued
+                )
+            );
+
+            let base_time = (!order.size_in_quote)
+                .then_some(ts_update)
+                .filter(|_| !pre_open);
+
+            reports.push(RecoveryReport {
+                report,
+                fills,
+                base_time,
+                ts_closed: None,
+            });
         }
 
         let mut pending = self.pending.lock();
@@ -2317,10 +2348,10 @@ impl UserOrderRecovery {
 
         let mut trades: AHashMap<_, AHashSet<_>> = reports
             .iter()
-            .map(|(report, fills)| {
+            .map(|recovery| {
                 (
-                    report.venue_order_id,
-                    fills.iter().map(|fill| fill.trade_id).collect(),
+                    recovery.report.venue_order_id,
+                    recovery.fills.iter().map(|fill| fill.trade_id).collect(),
                 )
             })
             .collect();
@@ -2339,7 +2370,7 @@ impl UserOrderRecovery {
         self.publish(&reports)?;
         observed.clear();
 
-        for (report, _) in reports {
+        for RecoveryReport { report, .. } in reports {
             let venue_order_id = report.venue_order_id;
             if pending.get(&venue_order_id) == targets.get(&venue_order_id) {
                 pending.remove(&venue_order_id);
@@ -2368,36 +2399,38 @@ impl UserOrderRecovery {
         Ok(())
     }
 
-    fn publish(&self, reports: &[(OrderStatusReport, Vec<FillReport>)]) -> anyhow::Result<()> {
+    fn publish(&self, reports: &[RecoveryReport]) -> anyhow::Result<()> {
         let mut external = Vec::new();
         {
             let mut lifecycle = self.lifecycle.lock();
-            for (report, _) in reports {
-                if lifecycle.order(report).is_some() {
-                    lifecycle
-                        .pending
-                        .insert(report.venue_order_id, report.clone());
-                } else {
-                    // Establish order context without inferring fills before the real trades
-                    let mut accepted = report.clone();
-                    if accepted.order_status != OrderStatus::Rejected {
-                        accepted.order_status = OrderStatus::Accepted;
-                        accepted.cancel_reason = None;
-                    }
-
-                    accepted.filled_qty = Quantity::zero(report.filled_qty.precision);
-                    accepted.avg_px = None;
-                    accepted.ts_last = accepted.ts_accepted;
-                    self.emitter
-                        .try_send_execution_report(ExecutionReport::Order(Box::new(accepted)))?;
-                    external.push(report);
+            for recovery in reports {
+                if self.queue_tracked(&mut lifecycle, recovery)? {
+                    continue;
                 }
+
+                let report = &recovery.report;
+                // Establish order context without inferring fills before the real trades
+                let mut accepted = report.clone();
+                if accepted.order_status != OrderStatus::Rejected {
+                    accepted.order_status = OrderStatus::Accepted;
+                    accepted.cancel_reason = None;
+                }
+
+                accepted.filled_qty = Quantity::zero(report.filled_qty.precision);
+                accepted.avg_px = None;
+                accepted.ts_last = accepted.ts_accepted;
+                self.emitter
+                    .try_send_execution_report(ExecutionReport::Order(Box::new(accepted)))?;
+                external.push(report);
             }
 
             lifecycle.dispatch(&self.emitter)?;
         }
 
-        let mut fills: Vec<_> = reports.iter().flat_map(|(_, fills)| fills).collect();
+        let mut fills: Vec<_> = reports
+            .iter()
+            .flat_map(|recovery| &recovery.fills)
+            .collect();
         fills.sort_by_key(|fill| (fill.ts_event, fill.trade_id, fill.venue_order_id));
         for fill in fills {
             self.emitter
@@ -2410,6 +2443,62 @@ impl UserOrderRecovery {
         }
 
         Ok(())
+    }
+
+    fn queue_tracked(
+        &self,
+        lifecycle: &mut RecoveryLifecycle,
+        recovery: &RecoveryReport,
+    ) -> anyhow::Result<bool> {
+        let report = &recovery.report;
+
+        let Some(order) = lifecycle.order(report) else {
+            return Ok(false);
+        };
+
+        let id = report.venue_order_id;
+        let previous = lifecycle.amendments.get(&id);
+        let pending = matches!(
+            lifecycle.pending.get(&id),
+            Some((_, RecoveryUpdate::Partial))
+        ) || previous.is_some_and(|state| state.queued.is_some());
+
+        if pending && previous.is_some_and(|state| report.filled_qty < state.filled_qty) {
+            return Ok(true);
+        }
+
+        let quantity = lifecycle.effective_quantity(order, id);
+        let mut next = report.clone();
+        let mut update = RecoveryUpdate::Ordinary;
+
+        // A queued native amendment can outlive its submission context after a close
+        if let Some(time) = recovery.base_time
+            && report.quantity >= report.filled_qty
+            && (pending
+                || ((report.filled_qty >= quantity
+                    || (previous.is_some() && time.ts_edit.is_some()))
+                    && !lifecycle.closed.contains(&id)
+                    && !self
+                        .order_contexts
+                        .lock()
+                        .contains_key(order.client_order_id().as_str())))
+            && let Some(source) = RecoveryAmendment::from_report(recovery, time, previous, quantity)
+            && let Some((amendment, action)) =
+                source.apply(order, &mut next, previous, pending, &self.emitter)?
+        {
+            update = action;
+            lifecycle.amendments.insert(id, amendment);
+        }
+
+        if !pending
+            || matches!(update, RecoveryUpdate::Partial)
+            || report.order_status.is_closed()
+            || report.filled_qty > quantity
+        {
+            lifecycle.pending.insert(id, (next, update));
+        }
+
+        Ok(true)
     }
 }
 
@@ -2428,6 +2517,297 @@ fn queue_target(
     }
 }
 
+#[derive(Debug)]
+struct RecoveryReport {
+    report: OrderStatusReport,
+    fills: Vec<FillReport>,
+    base_time: Option<OrderUpdateTime>,
+    ts_closed: Option<UnixNanos>,
+}
+
+impl RecoveryReport {
+    fn status_only(report: OrderStatusReport) -> Self {
+        Self {
+            report,
+            fills: Vec::new(),
+            base_time: None,
+            ts_closed: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum RecoveryUpdate {
+    Ordinary,
+    Increase,
+    Partial,
+}
+
+#[derive(Clone, Debug)]
+struct RecoveryAmendment {
+    ts_rest: Option<UnixNanos>,
+    edited: bool,
+    edit: Option<RecoveryEdit>,
+    ts_event: Option<UnixNanos>,
+    report_id: UUID4,
+    quantity: Quantity,
+    filled_qty: Quantity,
+    queued: Option<UUID4>,
+}
+
+impl RecoveryAmendment {
+    fn from_report(
+        recovery: &RecoveryReport,
+        time: OrderUpdateTime,
+        previous: Option<&Self>,
+        quantity: Quantity,
+    ) -> Option<Self> {
+        let report = &recovery.report;
+
+        let mut edit = time.ts_edit.map(|ts_edit| RecoveryEdit {
+            ts_edit,
+            filled_qty: report.filled_qty,
+            ts_last: report.ts_last,
+            quantity: report.quantity,
+            report_id: report.report_id,
+        });
+
+        // OPEN at the reported total parses as Accepted. Only an independently
+        // confirmed newer increase can leave size outstanding at that total.
+        if report.quantity == report.filled_qty {
+            let increase = previous?.edit?;
+
+            if report.order_status != OrderStatus::Accepted
+                || quantity != report.filled_qty
+                || increase.quantity <= quantity
+                || increase.ts_edit <= time.ts_edit?
+            {
+                return None;
+            }
+
+            edit = Some(increase);
+        }
+
+        Some(Self {
+            ts_rest: time.ts_last,
+            edited: time.ts_edit.is_some(),
+            edit,
+            ts_event: time
+                .ts_last
+                .max(recovery.ts_closed)
+                .max(recovery.fills.last().map(|fill| fill.ts_event)),
+            report_id: report.report_id,
+            quantity: report.quantity,
+            filled_qty: report.filled_qty,
+            queued: None,
+        })
+    }
+
+    fn apply(
+        mut self,
+        order: &OrderAny,
+        report: &mut OrderStatusReport,
+        previous: Option<&Self>,
+        pending: bool,
+        emitter: &ExecutionEventEmitter,
+    ) -> anyhow::Result<Option<(Self, RecoveryUpdate)>> {
+        if !pending && report.filled_qty < order.quantity() {
+            return Ok(self
+                .confirmed_edit(order, report, previous)
+                .map(|state| (state, RecoveryUpdate::Ordinary)));
+        }
+
+        if !self.is_authoritative(order, report, previous) {
+            return Ok(None);
+        }
+
+        if let Some(previous) = previous {
+            self.retain_edit(previous);
+        }
+
+        if report.order_status == OrderStatus::PendingUpdate {
+            return Ok(Some((self, RecoveryUpdate::Increase)));
+        }
+
+        if !pending && report.filled_qty > order.quantity() {
+            return Ok((report.order_status == OrderStatus::PartiallyFilled
+                || (report.order_status == OrderStatus::PendingCancel && self.edited))
+                .then_some((self, RecoveryUpdate::Increase)));
+        }
+
+        let mut quantity = order.quantity();
+
+        if let Some(previous) = previous {
+            self.merge(previous);
+
+            if previous.queued.is_some() {
+                quantity = previous.quantity;
+                self.queued = previous.queued;
+            }
+        }
+
+        report.quantity = self.quantity;
+
+        if let Some(ts) = self.ts_event {
+            report.ts_last = ts;
+        }
+
+        if report.quantity != quantity {
+            self.queued = Some(RecoveryLifecycle::send_qty_update(
+                order,
+                report,
+                emitter,
+                get_atomic_clock_realtime().get_time_ns(),
+                Some(self.report_id),
+            )?);
+        }
+
+        Ok(Some((self, RecoveryUpdate::Partial)))
+    }
+
+    fn merge(&mut self, previous: &Self) {
+        self.ts_event = self.ts_event.max(previous.ts_event);
+
+        if (previous.filled_qty, previous.ts_rest, previous.edited)
+            > (self.filled_qty, self.ts_rest, self.edited)
+        {
+            self.ts_rest = previous.ts_rest;
+            self.edited = previous.edited;
+            self.report_id = previous.report_id;
+            self.quantity = previous.quantity;
+        }
+
+        if self.edited
+            && let Some(edit) = self.edit
+        {
+            self.quantity = edit.quantity;
+            self.report_id = edit.report_id;
+            self.ts_event = self.ts_event.max(Some(edit.ts_last));
+        }
+    }
+
+    fn retain_edit(&mut self, previous: &Self) {
+        // Reaching a displaced edit's size retires it. Reaching the current size
+        // does not make an older edit authoritative.
+        if let Some(edit) = previous.edit
+            && (edit.quantity > self.filled_qty
+                || (edit.quantity == self.filled_qty && edit.quantity == previous.quantity))
+            && self
+                .edit
+                .is_none_or(|next| edit.progress() > next.progress())
+        {
+            self.edit = Some(edit);
+        }
+    }
+
+    fn confirmed_edit(
+        &self,
+        order: &OrderAny,
+        report: &OrderStatusReport,
+        previous: Option<&Self>,
+    ) -> Option<Self> {
+        let edit = self.edit?;
+        let prior = previous?;
+        if prior.edit.is_some_and(|last| last.ts_edit >= edit.ts_edit)
+            || report.order_status != OrderStatus::PartiallyFilled
+        {
+            return None;
+        }
+
+        self.is_authoritative(order, report, previous)
+            .then(|| Self {
+                edit: Some(edit),
+                ..prior.clone()
+            })
+    }
+
+    fn is_authoritative(
+        &self,
+        order: &OrderAny,
+        report: &OrderStatusReport,
+        previous: Option<&Self>,
+    ) -> bool {
+        let unclaimed = order.strategy_id().is_external() && order.init_event().reconciliation;
+
+        let working_increase = report.order_status == OrderStatus::PendingUpdate
+            && self.edit.is_some()
+            && report.filled_qty > order.quantity()
+            && previous
+                .is_none_or(|state| state.queued.is_none() || report.filled_qty > state.quantity);
+
+        if !(working_increase
+            || matches!(
+                report.order_status,
+                OrderStatus::Accepted
+                    | OrderStatus::PartiallyFilled
+                    | OrderStatus::PendingCancel
+                    | OrderStatus::Canceled
+                    | OrderStatus::Expired
+            ))
+            || !order.is_open()
+            || order.is_quote_quantity()
+            || order.init_event().quote_quantity
+            || (self.edit.is_none() && !unclaimed)
+            || order.is_fill_report_order()
+            || order.venue_order_id() != Some(report.venue_order_id)
+            || order.account_id() != Some(report.account_id)
+            || order.instrument_id() != report.instrument_id
+            || report.order_side != Some(order.order_side())
+            || report
+                .client_order_id
+                .is_some_and(|id| id != order.client_order_id())
+            || !Self::can_update(order)
+        {
+            return false;
+        }
+
+        self.preserves_amendments(order, previous.is_some())
+    }
+
+    fn can_update(order: &OrderAny) -> bool {
+        !order.has_pending_update_command()
+            && !order.has_pending_cancel_command()
+            && !order.has_pending_quantity_upsizes()
+            && order.voided_qty().is_zero()
+    }
+
+    fn preserves_amendments(&self, order: &OrderAny, tracked: bool) -> bool {
+        let ts_amendment = self.edit.map(|edit| edit.ts_edit).or(self.ts_rest);
+        order.events_ref().iter().all(|event| {
+            let OrderEventAny::Updated(update) = event else {
+                return true;
+            };
+
+            // A recovery correction can carry a later trade time than its source report's edit
+            Some(update.ts_event) <= ts_amendment
+                || (tracked
+                    && update.reconciliation
+                    && update.causation_id.is_some()
+                    && update.venue_order_id == order.venue_order_id()
+                    && update.account_id == order.account_id()
+                    && update.price.is_none()
+                    && update.trigger_price.is_none()
+                    && update.protection_price.is_none()
+                    && !update.is_quote_quantity)
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RecoveryEdit {
+    ts_edit: UnixNanos,
+    filled_qty: Quantity,
+    ts_last: UnixNanos,
+    quantity: Quantity,
+    report_id: UUID4,
+}
+
+impl RecoveryEdit {
+    fn progress(&self) -> (UnixNanos, Quantity, UnixNanos) {
+        (self.ts_edit, self.filled_qty, self.ts_last)
+    }
+}
+
 // `opened` holds orders that the venue has reported open since the first connection.
 // `waiting` counts the user updates of each order that `UserOrderRecovery::process` has yet to handle.
 #[derive(Debug)]
@@ -2435,7 +2815,8 @@ struct RecoveryLifecycle {
     factory: OrderEventFactory,
     orders: AHashMap<ClientOrderId, OrderAny>,
     venue_ids: AHashMap<VenueOrderId, ClientOrderId>,
-    pending: AHashMap<VenueOrderId, OrderStatusReport>,
+    pending: AHashMap<VenueOrderId, (OrderStatusReport, RecoveryUpdate)>,
+    amendments: AHashMap<VenueOrderId, RecoveryAmendment>,
     accepted: AHashSet<VenueOrderId>,
     quote_market_updates_pending: AHashMap<VenueOrderId, (Quantity, UUID4)>,
     opened: AHashSet<VenueOrderId>,
@@ -2452,6 +2833,7 @@ impl RecoveryLifecycle {
             orders: AHashMap::new(),
             venue_ids: AHashMap::new(),
             pending: AHashMap::new(),
+            amendments: AHashMap::new(),
             accepted: AHashSet::new(),
             quote_market_updates_pending: AHashMap::new(),
             opened: AHashSet::new(),
@@ -2464,6 +2846,10 @@ impl RecoveryLifecycle {
 
     fn track(&mut self, order: OrderAny) {
         if let Some(venue_order_id) = order.venue_order_id() {
+            if order.is_closed() {
+                self.amendments.remove(&venue_order_id);
+            }
+
             if !matches!(
                 order.status(),
                 OrderStatus::Initialized
@@ -2481,9 +2867,19 @@ impl RecoveryLifecycle {
         self.orders.insert(order.client_order_id(), order);
     }
 
-    fn confirm_quote_market_update(&mut self, order: &OrderAny, events: &[OrderEventAny]) {
-        if let Some(venue_order_id) = order.venue_order_id()
-            && let Entry::Occupied(entry) = self.quote_market_updates_pending.entry(venue_order_id)
+    fn confirm_quantity_updates(&mut self, order: &OrderAny, events: &[OrderEventAny]) {
+        let Some(venue_order_id) = order.venue_order_id() else {
+            return;
+        };
+
+        if let Some(state) = self.amendments.get_mut(&venue_order_id)
+            && let Some(id) = state.queued
+            && events.iter().rev().any(|event| event.event_id() == id)
+        {
+            state.queued = None;
+        }
+
+        if let Entry::Occupied(entry) = self.quote_market_updates_pending.entry(venue_order_id)
             && events
                 .iter()
                 .rev()
@@ -2491,6 +2887,13 @@ impl RecoveryLifecycle {
         {
             entry.remove();
         }
+    }
+
+    fn effective_quantity(&self, order: &OrderAny, id: VenueOrderId) -> Quantity {
+        self.amendments
+            .get(&id)
+            .filter(|state| state.queued.is_some())
+            .map_or_else(|| order.quantity(), |state| state.quantity)
     }
 
     fn record_open(&mut self, report: &OrderStatusReport) {
@@ -2552,8 +2955,8 @@ impl RecoveryLifecycle {
 
     fn dispatch(&mut self, emitter: &ExecutionEventEmitter) -> anyhow::Result<()> {
         let reports: Vec<_> = self.pending.values().cloned().collect();
-        for report in reports {
-            if self.dispatch_order(&report, emitter)? {
+        for (report, update) in reports {
+            if self.dispatch_order(&report, emitter, update)? {
                 self.pending.remove(&report.venue_order_id);
             }
         }
@@ -2565,6 +2968,7 @@ impl RecoveryLifecycle {
         &mut self,
         report: &OrderStatusReport,
         emitter: &ExecutionEventEmitter,
+        update: RecoveryUpdate,
     ) -> anyhow::Result<bool> {
         self.accept(report, emitter)?;
 
@@ -2576,14 +2980,25 @@ impl RecoveryLifecycle {
         let terminal_quote_market = is_quote_market_order(&order)
             && report.order_status.is_closed()
             && report.filled_qty.is_positive();
-        let update_needed = self.needs_qty_update(&order, report, terminal_quote_market);
+        let update_needed = !matches!(update, RecoveryUpdate::Partial)
+            && self.needs_qty_update(&order, report, terminal_quote_market);
+
         if closed && !update_needed {
             return Ok(true);
         }
 
         let now = get_atomic_clock_realtime().get_time_ns();
+
         if update_needed {
-            self.update_qty(&order, report, emitter, now, terminal_quote_market)?;
+            let cause = (matches!(update, RecoveryUpdate::Increase)
+                && RecoveryAmendment::can_update(&order))
+            .then_some(report.report_id);
+            let event_id = Self::send_qty_update(&order, report, emitter, now, cause)?;
+
+            if terminal_quote_market {
+                self.quote_market_updates_pending
+                    .insert(report.venue_order_id, (report.quantity, event_id));
+            }
         }
 
         if closed {
@@ -2625,14 +3040,13 @@ impl RecoveryLifecycle {
         Ok(true)
     }
 
-    fn update_qty(
-        &mut self,
+    fn send_qty_update(
         order: &OrderAny,
         report: &OrderStatusReport,
         emitter: &ExecutionEventEmitter,
         now: UnixNanos,
-        terminal_quote_market: bool,
-    ) -> anyhow::Result<()> {
+        causation_id: Option<UUID4>,
+    ) -> anyhow::Result<UUID4> {
         let event_id = UUID4::new();
 
         let updated = OrderUpdated::new(
@@ -2651,17 +3065,11 @@ impl RecoveryLifecycle {
             None,
             None,
             false,
-            None,
+            causation_id,
         );
 
         emitter.try_send_order_event(OrderEventAny::Updated(updated))?;
-
-        if terminal_quote_market {
-            self.quote_market_updates_pending
-                .insert(report.venue_order_id, (report.quantity, event_id));
-        }
-
-        Ok(())
+        Ok(event_id)
     }
 
     fn needs_qty_update(
@@ -2671,10 +3079,11 @@ impl RecoveryLifecycle {
         terminal_quote_market: bool,
     ) -> bool {
         if !terminal_quote_market {
+            let quantity = self.effective_quantity(order, report.venue_order_id);
             return !order.is_closed()
-                && ((!order.is_quote_quantity() && report.filled_qty > order.quantity())
+                && ((!order.is_quote_quantity() && report.filled_qty > quantity)
                     || (report.order_status == OrderStatus::Filled
-                        && report.quantity != order.quantity()));
+                        && report.quantity != quantity));
         }
 
         // Queued fills can close the order while recovery reads a greater terminal total.
@@ -4609,12 +5018,66 @@ mod tests {
             instrument
         }
 
+        async fn open_external(&mut self, size: &str) -> LiveNode {
+            self.open_external_for(StrategyId::external(), size).await
+        }
+
+        async fn open_external_for(&mut self, strategy_id: StrategyId, size: &str) -> LiveNode {
+            let node = recovery_node();
+            if !strategy_id.is_external() {
+                node.kernel()
+                    .cache
+                    .borrow_mut()
+                    .register_external_order_claims(
+                        strategy_id,
+                        &[InstrumentId::from("BTC-USD.COINBASE")],
+                    )
+                    .unwrap();
+            }
+
+            self.attach(&node);
+            let initial = make_user_order_update("0", size, "0", "0", CbStatus::Open);
+            self.receive(make_carrier(initial)).await;
+            self.apply(&node);
+            node
+        }
+
         fn set_partial(&self, status: &str) {
             let mut state = self.state.lock();
             state.order["order"]["status"] = status.into();
             state.order["order"]["filled_size"] = "0.4".into();
             state.order["order"]["average_filled_price"] = "100.00".into();
             state.fills["fills"].as_array_mut().unwrap().remove(0);
+        }
+
+        async fn apply_partial_correction(&mut self, node: &LiveNode) {
+            {
+                let mut state = self.state.lock();
+                let order = &mut state.order["order"];
+                order["last_fill_time"] = "2024-01-15T10:30:00Z".into();
+                order["edit_history"] =
+                    json!([{"replace_accept_timestamp":"2024-01-15T10:20:00Z"}]);
+                order["order_configuration"]["limit_limit_gtc"]["base_size"] = "0.8".into();
+            }
+
+            self.recovery.retry().await;
+            process_event(node, self.rx.try_recv().unwrap());
+        }
+
+        fn add_partial_trade(&self, status: &str, amended: &str, edit_time: &str) {
+            let mut state = self.state.lock();
+            let order = &mut state.order["order"];
+            order["status"] = status.into();
+            order["filled_size"] = "0.6".into();
+            order["edit_history"] = json!([{"replace_accept_timestamp": edit_time}]);
+            order["order_configuration"]["limit_limit_gtc"]["base_size"] = amended.into();
+            order["last_fill_time"] = "2024-01-15T10:31:00Z".into();
+            let mut fill = state.fills["fills"][0].clone();
+            fill["trade_id"] = "trade-middle".into();
+            fill["size"] = "0.2".into();
+            fill["commission"] = "0.02".into();
+            fill["trade_time"] = "2024-01-15T10:31:00Z".into();
+            state.fills["fills"].as_array_mut().unwrap().push(fill);
         }
 
         fn add_canceled_order(&self) {
@@ -8236,6 +8699,1625 @@ mod tests {
 
     #[rstest]
     #[tokio::test]
+    async fn test_recovery_partial_fill_matches_previous_size(
+        #[values(false, true)] snapshot: bool,
+        #[values(false, true)] canceled: bool,
+    ) {
+        let mut spec = RecoverySpec::new().await;
+        let node = spec.open_external("0.4").await;
+        let id = ClientOrderId::from("client-1");
+        let complete = spec.state.lock().fills.clone();
+        spec.set_partial("OPEN");
+
+        {
+            let mut state = spec.state.lock();
+            state.order["order"]["edit_history"] =
+                json!([{"replace_accept_timestamp": "2024-01-15T10:20:00Z"}]);
+            state.order["order"]["last_fill_time"] = "2024-01-15T10:30:00Z".into();
+            state.order["order"]["number_of_fills"] = "1".into();
+            state.order["order"]["order_configuration"]["limit_limit_gtc"]["limit_price"] =
+                "9999.00".into();
+            state.fail_order = true;
+        }
+
+        let update = make_user_order_update("0.4", "0.6", "100", "0.04", CbStatus::Open);
+        spec.receive(make_carrier_with_kind(update, snapshot)).await;
+        spec.apply(&node);
+
+        {
+            let cache = node.kernel().cache.borrow();
+            let order = cache.order(&id).unwrap();
+            assert_eq!(order.status(), OrderStatus::Accepted);
+            assert_eq!(order.quantity(), Quantity::from("0.40000000"));
+            assert_eq!(order.event_count(), 2);
+            assert_eq!(spec.recovery.pending.lock().len(), 1);
+        }
+
+        spec.state.lock().fail_order = false;
+        spec.recovery.retry().await;
+        let report_id =
+            spec.recovery.published.lock().await[&VenueOrderId::from("venue-1")].report_id;
+        spec.apply(&node);
+
+        {
+            let cache = node.kernel().cache.borrow();
+            let order = cache.order(&id).unwrap();
+            assert_eq!(order.status(), OrderStatus::PartiallyFilled);
+            assert_eq!(order.quantity(), Quantity::from("1.00000000"));
+            assert_eq!(order.filled_qty(), Quantity::from("0.40000000"));
+            assert_eq!(order.leaves_qty(), Quantity::from("0.60000000"));
+
+            let [
+                _,
+                _,
+                OrderEventAny::Updated(update),
+                OrderEventAny::Filled(fill),
+            ] = order.events_ref()
+            else {
+                panic!("expected a quantity correction before the first trade");
+            };
+
+            assert_eq!(update.quantity, order.quantity());
+            assert_eq!(update.price, None);
+            assert_eq!(order.price(), Some(Price::from("10000.00")));
+            assert_eq!(update.causation_id, Some(report_id));
+            assert_eq!(update.ts_event, timestamp_ns("2024-01-15T10:30:00Z"));
+            assert!(update.reconciliation);
+            assert_eq!(fill.trade_id, TradeId::from("trade-alpha"));
+            assert_eq!(fill.last_qty, Quantity::from("0.40000000"));
+            let positions = cache.positions_open_refs(None, None, None, None, None);
+            assert_eq!(positions.len(), 1);
+            assert_eq!(positions[0].quantity, Quantity::from("0.40000000"));
+        }
+
+        let terminal = if canceled {
+            spec.state.lock().order["order"]["status"] = "CANCELLED".into();
+            make_user_order_update("0.4", "0", "100", "0.04", CbStatus::Cancelled)
+        } else {
+            let mut state = spec.state.lock();
+            state.order["order"]["status"] = "FILLED".into();
+            state.order["order"]["filled_size"] = "1".into();
+            state.order["order"]["number_of_fills"] = "2".into();
+            state.order["order"]["average_filled_price"] = "112".into();
+            state.order["order"]["last_fill_time"] = "2024-01-15T10:31:00Z".into();
+            state.fills = complete;
+            make_user_order_update("1", "0", "112", "0.10", CbStatus::Filled)
+        };
+
+        for _ in 0..2 {
+            spec.receive(make_carrier(terminal.clone())).await;
+            spec.apply(&node);
+            let cache = node.kernel().cache.borrow();
+            let order = cache.order(&id).unwrap();
+            assert_eq!(order.quantity(), Quantity::from("1.00000000"));
+            assert_eq!(order.event_count(), 5);
+
+            if canceled {
+                assert_eq!(order.status(), OrderStatus::Canceled);
+                assert_eq!(order.filled_qty(), Quantity::from("0.40000000"));
+                assert!(matches!(order.last_event(), OrderEventAny::Canceled(_)));
+            } else {
+                assert_eq!(order.status(), OrderStatus::Filled);
+                assert_eq!(order.filled_qty(), Quantity::from("1.00000000"));
+
+                let OrderEventAny::Filled(fill) = order.last_event() else {
+                    panic!("expected the second trade");
+                };
+
+                assert_eq!(fill.trade_id, TradeId::from("trade-beta"));
+                assert_eq!(fill.last_qty, Quantity::from("0.60000000"));
+            }
+
+            let positions = cache.positions_open_refs(None, None, None, None, None);
+            assert_eq!(positions.len(), 1);
+            assert_eq!(positions[0].quantity, order.filled_qty());
+        }
+    }
+
+    #[rstest]
+    #[case::older(Some("2024-01-15T10:29:59Z"), None, false, "0.4", OrderStatus::Filled)]
+    #[case::receipt_only(None, None, false, "0.4", OrderStatus::Filled)]
+    #[case::older_edit(
+        Some("2024-01-15T10:31:00Z"),
+        Some("2024-01-15T10:20:00Z"),
+        false,
+        "0.4",
+        OrderStatus::Filled
+    )]
+    #[case::older_reconciled_edit(
+        Some("2024-01-15T10:31:00Z"),
+        Some("2024-01-15T10:20:00Z"),
+        true,
+        "0.4",
+        OrderStatus::Filled
+    )]
+    #[case::equal(Some("2024-01-15T10:30:00Z"), None, false, "1", OrderStatus::Canceled)]
+    #[tokio::test]
+    async fn test_recovery_partial_fill_checks_amendment_before_close(
+        #[case] last_fill: Option<&str>,
+        #[case] accepted_edit: Option<&str>,
+        #[case] reconciled: bool,
+        #[case] quantity: &str,
+        #[case] status: OrderStatus,
+    ) {
+        let mut spec = RecoverySpec::new().await;
+        let node = spec.open_external("1").await;
+        let edit = make_user_order_update("0", "0.4", "0", "0", CbStatus::Open);
+        let edit = with_frame_time(&make_carrier(edit), "2024-01-15T10:30:00Z");
+
+        if reconciled {
+            node.kernel()
+                .exec_engine
+                .borrow_mut()
+                .reconcile_order_status_report(&edit.report);
+        } else {
+            spec.recovery
+                .lifecycle
+                .lock()
+                .update(&edit.report, &spec.recovery.emitter)
+                .unwrap();
+            spec.apply(&node);
+        }
+
+        {
+            let cache = node.kernel().cache.borrow();
+            let order = cache.order(&ClientOrderId::from("client-1")).unwrap();
+
+            let OrderEventAny::Updated(update) = order.last_event() else {
+                panic!("expected the size reduction");
+            };
+
+            assert_eq!(update.reconciliation, reconciled);
+            assert_eq!(update.quantity, Quantity::from("0.4"));
+        }
+
+        spec.set_partial("CANCELLED");
+
+        {
+            let mut state = spec.state.lock();
+            state.order["order"]["created_time"] = "".into();
+            state.order["order"]["last_fill_time"] = last_fill.into();
+            state.order["order"]["edit_history"] = accepted_edit
+                .map(|time| json!([{"replace_accept_timestamp": time}]))
+                .into();
+
+            if let Some(time) = last_fill {
+                state.fills["fills"][0]["trade_time"] = time.into();
+            }
+        }
+
+        let close = make_user_order_update("0.4", "0", "100", "0.04", CbStatus::Cancelled);
+        let time = "2024-01-15T10:32:00Z";
+        spec.receive(with_frame_time(&make_carrier(close), time))
+            .await;
+        spec.apply(&node);
+        let cache = node.kernel().cache.borrow();
+        let order = cache.order(&ClientOrderId::from("client-1")).unwrap();
+        assert_eq!(order.status(), status);
+        assert_eq!(order.quantity(), Quantity::from(quantity));
+        assert_eq!(order.filled_qty(), Quantity::from("0.40000000"));
+        assert_eq!(order.price(), Some(Price::from("10000.00")));
+
+        if status == OrderStatus::Canceled {
+            let OrderEventAny::Updated(update) = &order.events_ref()[3] else {
+                panic!("expected a size increase before the fill");
+            };
+
+            assert_eq!(update.ts_event, timestamp_ns(time));
+            assert_eq!(order.ts_last(), timestamp_ns(time));
+        } else {
+            assert_eq!(order.event_count(), 4);
+        }
+    }
+
+    #[rstest]
+    #[case::first_unedited(&[2, 0], "0.8")]
+    #[case::second_unedited(&[0, 2], "0.8")]
+    #[case::first_missing_fill(&[1, 2], "0.9")]
+    #[case::second_missing_fill(&[2, 1], "0.9")]
+    #[case::later_edit(&[0, 1], "1.0")]
+    #[case::earlier_edit(&[1, 0], "1.0")]
+    #[case(&[0, 1, 2], "1.0")]
+    #[case(&[0, 2, 1], "1.0")]
+    #[case(&[1, 0, 2], "1.0")]
+    #[case(&[1, 2, 0], "1.0")]
+    #[case(&[2, 0, 1], "1.0")]
+    #[case(&[2, 1, 0], "1.0")]
+    #[tokio::test]
+    async fn test_recovery_partial_fill_queued_amendments(
+        #[case] sequence: &[usize],
+        #[case] quantity: &str,
+    ) {
+        let mut spec = RecoverySpec::new().await;
+        let node = spec.open_external("0.4").await;
+        spec.set_partial("OPEN");
+        let fill_time = "2024-01-15T10:30:00Z";
+
+        let rows = [
+            ("0.8", Some("2024-01-15T10:10:00Z"), Some(fill_time)),
+            ("1.0", Some("2024-01-15T10:20:00Z"), None),
+            ("0.9", None, Some(fill_time)),
+        ];
+
+        for &index in sequence.iter().chain(sequence) {
+            let (size, edit, fill) = rows[index];
+
+            {
+                let mut state = spec.state.lock();
+                let order = &mut state.order["order"];
+                order["last_fill_time"] = fill.into();
+                order["edit_history"] = edit
+                    .map(|time| json!([{"replace_accept_timestamp": time}]))
+                    .into();
+                order["order_configuration"]["limit_limit_gtc"]["base_size"] = size.into();
+            }
+
+            spec.recovery.retry().await;
+        }
+
+        let stale = make_user_order_update("0", "0.4", "0", "0", CbStatus::Open);
+        spec.receive(make_carrier(stale)).await;
+        spec.state.lock().order["order"]["status"] = "CANCELLED".into();
+        let time = "2024-01-15T10:33:00Z";
+        let close = make_user_order_update("0.4", "0", "100", "0.04", CbStatus::Cancelled);
+        spec.receive(with_frame_time(&make_carrier(close), time))
+            .await;
+        spec.apply(&node);
+        let cache = node.kernel().cache.borrow();
+        let order = cache.order(&ClientOrderId::from("client-1")).unwrap();
+        assert_eq!(order.status(), OrderStatus::Canceled);
+        assert_eq!(order.quantity(), Quantity::from(quantity));
+        assert_eq!(order.ts_last(), timestamp_ns(time));
+        assert_eq!(order.filled_qty(), Quantity::from("0.40000000"));
+        assert_eq!(order.trade_ids(), vec![&TradeId::from("trade-alpha")]);
+    }
+
+    #[rstest]
+    #[case::newer("2024-01-15T10:32:00Z", "1", false, false)]
+    #[case::newer_before_fill("2024-01-15T10:25:00Z", "1", false, false)]
+    #[case::older("2024-01-15T10:15:00Z", "0.8", false, false)]
+    #[case::back_to_cache("2024-01-15T10:33:00Z", "0.8", true, false)]
+    #[case::prior_correction("2024-01-15T10:22:00Z", "1", false, true)]
+    #[tokio::test]
+    async fn test_recovery_partial_fill_amendment_before_queued_trade(
+        #[case] edit_time: &str,
+        #[case] quantity: &str,
+        #[case] back_to_cache: bool,
+        #[case] prior_correction: bool,
+    ) {
+        let mut spec = RecoverySpec::new().await;
+        let node = spec
+            .open_external(if prior_correction { "0.2" } else { "0.4" })
+            .await;
+        spec.set_partial("OPEN");
+
+        if prior_correction {
+            {
+                let mut state = spec.state.lock();
+                let order = &mut state.order["order"];
+                order["last_fill_time"] = "2024-01-15T10:25:00Z".into();
+                order["filled_size"] = "0.2".into();
+                order["edit_history"] =
+                    json!([{"replace_accept_timestamp":"2024-01-15T10:18:00Z"}]);
+                order["order_configuration"]["limit_limit_gtc"]["base_size"] = "0.4".into();
+                let fill = &mut state.fills["fills"][0];
+                fill["trade_time"] = "2024-01-15T10:25:00Z".into();
+                fill["size"] = "0.2".into();
+                fill["commission"] = "0.02".into();
+            }
+
+            spec.recovery.retry().await;
+            spec.apply(&node);
+            assert_applied(&node, "client-1", "0.2", &["trade-alpha"]);
+
+            let mut state = spec.state.lock();
+            let mut fill = state.fills["fills"][0].clone();
+            fill["trade_time"] = "2024-01-15T10:30:00Z".into();
+            fill["trade_id"] = "trade-middle".into();
+            state.fills["fills"].as_array_mut().unwrap().push(fill);
+            state.order["order"]["filled_size"] = "0.4".into();
+        }
+
+        spec.apply_partial_correction(&node).await;
+        let id = ClientOrderId::from("client-1");
+        assert_eq!(
+            node.kernel().cache.borrow().order(&id).unwrap().quantity(),
+            Quantity::from("0.8")
+        );
+
+        if back_to_cache {
+            {
+                let mut state = spec.state.lock();
+                let order = &mut state.order["order"];
+                order["edit_history"] =
+                    json!([{"replace_accept_timestamp":"2024-01-15T10:32:00Z"}]);
+                order["order_configuration"]["limit_limit_gtc"]["base_size"] = "1".into();
+            }
+
+            spec.recovery.retry().await;
+            spec.state.lock().order["order"]["status"] = "EDIT_QUEUED".into();
+            spec.recovery.retry().await;
+        }
+
+        {
+            let mut state = spec.state.lock();
+            let order = &mut state.order["order"];
+            order["status"] = "CANCELLED".into();
+            order["edit_history"] = json!([{"replace_accept_timestamp": edit_time}]);
+            order["order_configuration"]["limit_limit_gtc"]["base_size"] =
+                if back_to_cache { "0.8" } else { "1" }.into();
+        }
+
+        let close = make_user_order_update("0.4", "0", "100", "0.04", CbStatus::Cancelled);
+        spec.receive(with_frame_time(
+            &make_carrier(close),
+            "2024-01-15T10:33:00Z",
+        ))
+        .await;
+        spec.apply(&node);
+        let cache = node.kernel().cache.borrow();
+        let order = cache.order(&id).unwrap();
+        assert_eq!(order.status(), OrderStatus::Canceled);
+        assert_eq!(order.quantity(), Quantity::from(quantity));
+        assert_eq!(order.filled_qty(), Quantity::from("0.40000000"));
+        let mut trades = vec![TradeId::from("trade-alpha")];
+        if prior_correction {
+            trades.push(TradeId::from("trade-middle"));
+        }
+
+        assert_eq!(
+            order.trade_ids().into_iter().copied().collect::<Vec<_>>(),
+            trades
+        );
+    }
+
+    #[rstest]
+    #[case::newer("0.4", false, "1", "2024-01-15T10:32:00Z", "1")]
+    #[case::reduced("0.4", false, "0.7", "2024-01-15T10:32:00Z", "0.7")]
+    #[case::older("0.4", false, "1", "2024-01-15T10:19:00Z", "0.8")]
+    #[case::already_applied("0.4", true, "1", "2024-01-15T10:32:00Z", "0.8")]
+    #[case::exceeded("0.3", false, "1", "2024-01-15T10:32:00Z", "0.8")]
+    #[tokio::test]
+    async fn test_recovery_partial_fill_while_correction_pending(
+        #[case] initial: &str,
+        #[case] applied: bool,
+        #[case] amended: &str,
+        #[case] edit_time: &str,
+        #[case] quantity: &str,
+    ) {
+        let mut spec = RecoverySpec::new().await;
+        let node = spec.open_external(initial).await;
+        spec.set_partial("OPEN");
+
+        spec.apply_partial_correction(&node).await;
+
+        if applied {
+            spec.apply(&node);
+        }
+
+        spec.add_partial_trade("CANCELLED", amended, edit_time);
+
+        let close = make_user_order_update("0.6", "0", "100", "0.06", CbStatus::Cancelled);
+        spec.receive(with_frame_time(
+            &make_carrier(close),
+            "2024-01-15T10:33:00Z",
+        ))
+        .await;
+        spec.apply(&node);
+        let cache = node.kernel().cache.borrow();
+        let order = cache.order(&ClientOrderId::from("client-1")).unwrap();
+        assert_eq!(order.status(), OrderStatus::Canceled);
+        assert_eq!(order.quantity(), Quantity::from(quantity));
+        assert_eq!(order.filled_qty(), Quantity::from("0.60000000"));
+        assert_eq!(
+            order.trade_ids(),
+            vec![
+                &TradeId::from("trade-alpha"),
+                &TradeId::from("trade-middle")
+            ]
+        );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_recovery_partial_fill_exceeds_pending_correction(
+        #[values("0.3", "0.4")] initial: &str,
+    ) {
+        let mut spec = RecoverySpec::new().await;
+        let node = spec.open_external(initial).await;
+        let fills = spec.state.lock().fills.clone();
+        spec.set_partial("OPEN");
+        spec.apply_partial_correction(&node).await;
+
+        {
+            let mut state = spec.state.lock();
+            let order = &mut state.order["order"];
+            order["status"] = "EDIT_QUEUED".into();
+            order["filled_size"] = "1".into();
+            order["last_fill_time"] = "2024-01-15T10:31:00Z".into();
+            order["order_configuration"]["limit_limit_gtc"]["base_size"] = "1.2".into();
+            state.fills = fills;
+        }
+
+        spec.recovery.retry().await;
+        spec.apply(&node);
+        assert_applied(&node, "client-1", "1", &["trade-alpha", "trade-beta"]);
+        let id = ClientOrderId::from("client-1");
+        let report_id =
+            spec.recovery.published.lock().await[&VenueOrderId::from("venue-1")].report_id;
+
+        {
+            let cache = node.kernel().cache.borrow();
+            let order = cache.order(&id).unwrap();
+            assert_eq!(order.quantity(), Quantity::from("1.2"));
+            assert_eq!(order.status(), OrderStatus::PartiallyFilled);
+
+            let causes: Vec<_> = order
+                .events_ref()
+                .iter()
+                .filter_map(|event| match event {
+                    OrderEventAny::Updated(update) if update.quantity == Quantity::from("1.2") => {
+                        Some(update.causation_id)
+                    }
+                    _ => None,
+                })
+                .collect();
+
+            assert_eq!(causes, [Some(report_id); 2]);
+        }
+
+        {
+            let mut state = spec.state.lock();
+            let order = &mut state.order["order"];
+            order["status"] = "OPEN".into();
+            order["filled_size"] = "1.2".into();
+            order["edit_history"] = json!([{"replace_accept_timestamp":"2024-01-15T10:29:00Z"}]);
+            order["last_fill_time"] = "2024-01-15T10:32:00Z".into();
+            order["order_configuration"]["limit_limit_gtc"]["base_size"] = "1.4".into();
+            let mut fill = state.fills["fills"][0].clone();
+            fill["trade_id"] = "trade-final".into();
+            fill["size"] = "0.2".into();
+            fill["commission"] = "0.02".into();
+            fill["trade_time"] = "2024-01-15T10:32:00Z".into();
+            state.fills["fills"].as_array_mut().unwrap().push(fill);
+        }
+
+        spec.recovery.retry().await;
+        spec.apply(&node);
+        assert_applied(
+            &node,
+            "client-1",
+            "1.2",
+            &["trade-alpha", "trade-beta", "trade-final"],
+        );
+        let cache = node.kernel().cache.borrow();
+        let order = cache.order(&id).unwrap();
+        assert_eq!(order.quantity(), Quantity::from("1.4"));
+        assert_eq!(order.status(), OrderStatus::PartiallyFilled);
+    }
+
+    #[rstest]
+    #[case::cached(false, false, "0.8")]
+    #[case::restarted(false, true, "0.8")]
+    #[case::queued(true, false, "1.0")]
+    #[tokio::test]
+    async fn test_recovery_partial_fill_after_reduction(
+        #[case] queued: bool,
+        #[case] restart: bool,
+        #[case] size: &str,
+    ) {
+        let mut spec = RecoverySpec::new().await;
+        let node = spec.open_external("0.4").await;
+        spec.set_partial("OPEN");
+
+        if restart {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            spec.rx = rx;
+            replace_exec_event_sender(tx);
+            let client = spec.client.as_mut().unwrap();
+            client.start().unwrap();
+            client.stop().unwrap();
+        }
+
+        spec.apply_partial_correction(&node).await;
+
+        if queued {
+            {
+                let mut state = spec.state.lock();
+                let order = &mut state.order["order"];
+                order["edit_history"] =
+                    json!([{"replace_accept_timestamp":"2024-01-15T10:31:00Z"}]);
+                order["order_configuration"]["limit_limit_gtc"]["base_size"] = "0.6".into();
+            }
+
+            spec.recovery.retry().await;
+            process_event(&node, spec.rx.try_recv().unwrap());
+            assert_applied(&node, "client-1", "0.4", &["trade-alpha"]);
+        } else {
+            let reduction = make_user_order_update("0", "0.6", "0", "0", CbStatus::Open);
+            let mut edit = with_frame_time(&make_carrier(reduction), "2024-01-15T10:32:00Z");
+            edit.report.price = None;
+            node.kernel()
+                .exec_engine
+                .borrow_mut()
+                .reconcile_order_status_report(&edit.report);
+        }
+
+        let id = ClientOrderId::from("client-1");
+        assert_eq!(
+            node.kernel().cache.borrow().order(&id).unwrap().quantity(),
+            Quantity::from(if queued { "0.8" } else { "0.6" })
+        );
+
+        if restart {
+            spec.client.as_mut().unwrap().start().unwrap();
+        }
+
+        spec.add_partial_trade("OPEN", size, "2024-01-15T10:33:00Z");
+        spec.recovery.retry().await;
+        spec.apply(&node);
+        assert_applied(&node, "client-1", "0.6", &["trade-alpha", "trade-middle"]);
+        let cache = node.kernel().cache.borrow();
+        let order = cache.order(&id).unwrap();
+        assert_eq!(order.quantity(), Quantity::from(size));
+        assert_eq!(order.status(), OrderStatus::PartiallyFilled);
+    }
+
+    #[rstest]
+    #[case::applied(false, None, "2024-01-15T10:15:00Z", "1", OrderStatus::Filled)]
+    #[case::same_size(true, None, "2024-01-15T10:15:00Z", "1", OrderStatus::Filled)]
+    #[case::confirmed(false, Some("1"), "2024-01-15T10:22:00Z", "1", OrderStatus::Filled)]
+    #[case::larger(
+        false,
+        Some("1.1"),
+        "2024-01-15T10:22:00Z",
+        "1.1",
+        OrderStatus::PartiallyFilled
+    )]
+    #[tokio::test]
+    async fn test_recovery_partial_fill_keeps_applied_edit(
+        #[case] same_size: bool,
+        #[case] confirmation: Option<&str>,
+        #[case] edit: &str,
+        #[case] quantity: &str,
+        #[case] status: OrderStatus,
+        #[values("0.3", "0.4")] initial: &str,
+        #[values(None, Some("2024-01-15T10:31:00Z"))] last_fill_time: Option<&str>,
+    ) {
+        let mut spec = RecoverySpec::new().await;
+        let node = spec.open_external(initial).await;
+        let fills = spec.state.lock().fills.clone();
+        spec.set_partial("OPEN");
+        spec.state.lock().order["order"]["edit_history"] =
+            json!([{"replace_accept_timestamp":"2024-01-15T10:20:00Z"}]);
+        spec.recovery.retry().await;
+
+        if same_size {
+            spec.state.lock().order["order"]["edit_history"] = Value::Null;
+            spec.recovery.retry().await;
+        }
+
+        spec.apply(&node);
+        assert_applied(&node, "client-1", "0.4", &["trade-alpha"]);
+        let id = ClientOrderId::from("client-1");
+        assert_eq!(
+            node.kernel().cache.borrow().order(&id).unwrap().quantity(),
+            Quantity::from("1")
+        );
+
+        if let Some(size) = confirmation {
+            {
+                let mut state = spec.state.lock();
+                let order = &mut state.order["order"];
+                order["edit_history"] =
+                    json!([{"replace_accept_timestamp":"2024-01-15T10:24:00Z"}]);
+                order["order_configuration"]["limit_limit_gtc"]["base_size"] = size.into();
+            }
+
+            spec.recovery.retry().await;
+            spec.apply(&node);
+            assert_eq!(
+                node.kernel().cache.borrow().order(&id).unwrap().quantity(),
+                Quantity::from("1")
+            );
+        }
+
+        {
+            let mut state = spec.state.lock();
+            let order = &mut state.order["order"];
+            order["filled_size"] = "1".into();
+            order["last_fill_time"] = last_fill_time.into();
+            order["edit_history"] = json!([{"replace_accept_timestamp":edit}]);
+            order["order_configuration"]["limit_limit_gtc"]["base_size"] = "1.2".into();
+            state.fills = fills;
+        }
+
+        spec.recovery.retry().await;
+        spec.apply(&node);
+        assert_applied(&node, "client-1", "1", &["trade-alpha", "trade-beta"]);
+        let cache = node.kernel().cache.borrow();
+        let order = cache.order(&id).unwrap();
+        assert_eq!(order.quantity(), Quantity::from(quantity));
+        assert_eq!(order.status(), status);
+        assert_eq!(
+            spec.recovery.lifecycle.lock().amendments.len(),
+            usize::from(status.is_open())
+        );
+    }
+
+    #[rstest]
+    #[case::stale(
+        "OPEN",
+        Some("2024-01-15T10:22:00Z"),
+        "1.1",
+        OrderStatus::PartiallyFilled
+    )]
+    #[case::same("OPEN", Some("2024-01-15T10:32:00Z"), "1", OrderStatus::Filled)]
+    #[case::newer("OPEN", Some("2024-01-15T10:33:00Z"), "1", OrderStatus::Filled)]
+    #[case::missing("OPEN", None, "1", OrderStatus::Filled)]
+    #[case::queued("QUEUED", Some("2024-01-15T10:22:00Z"), "1", OrderStatus::Filled)]
+    #[case::terminal("FILLED", Some("2024-01-15T10:22:00Z"), "1", OrderStatus::Filled)]
+    #[tokio::test]
+    async fn test_recovery_partial_fill_reaches_stale_total(
+        #[case] reported: &str,
+        #[case] edit: Option<&str>,
+        #[case] quantity: &str,
+        #[case] status: OrderStatus,
+    ) {
+        let mut spec = RecoverySpec::new().await;
+        let node = spec.open_external("0.4").await;
+        let fills = spec.state.lock().fills.clone();
+        spec.set_partial("OPEN");
+        spec.recovery.retry().await;
+        spec.apply(&node);
+        assert_applied(&node, "client-1", "0.4", &["trade-alpha"]);
+
+        {
+            let mut state = spec.state.lock();
+            let order = &mut state.order["order"];
+            order["edit_history"] = json!([{"replace_accept_timestamp":"2024-01-15T10:32:00Z"}]);
+            order["order_configuration"]["limit_limit_gtc"]["base_size"] = "1.1".into();
+        }
+
+        spec.recovery.retry().await;
+        let source = spec.recovery.published.lock().await[&VenueOrderId::from("venue-1")].report_id;
+        spec.apply(&node);
+        let id = ClientOrderId::from("client-1");
+        assert_eq!(
+            node.kernel().cache.borrow().order(&id).unwrap().quantity(),
+            Quantity::from("1")
+        );
+
+        {
+            let mut state = spec.state.lock();
+            let order = &mut state.order["order"];
+            order["status"] = reported.into();
+            order["filled_size"] = "1".into();
+            order["last_fill_time"] = "2024-01-15T10:31:00Z".into();
+            order["edit_history"] = edit
+                .map(|time| json!([{"replace_accept_timestamp":time}]))
+                .into();
+            order["order_configuration"]["limit_limit_gtc"]["base_size"] = "1".into();
+            state.fills = fills;
+        }
+
+        spec.recovery.retry().await;
+        spec.apply(&node);
+        assert_applied(&node, "client-1", "1", &["trade-alpha", "trade-beta"]);
+        let cache = node.kernel().cache.borrow();
+        let order = cache.order(&id).unwrap();
+        assert_eq!(order.quantity(), Quantity::from(quantity));
+        assert_eq!(order.status(), status);
+
+        if status == OrderStatus::PartiallyFilled {
+            let OrderEventAny::Updated(update) = &order.events_ref()[4] else {
+                panic!("expected the retained increase before the last trade");
+            };
+
+            assert_eq!(update.causation_id, Some(source));
+            assert_eq!(update.ts_event, timestamp_ns("2024-01-15T10:32:00Z"));
+        }
+    }
+
+    #[rstest]
+    #[case::stale("2024-01-15T10:15:00Z", "1", OrderStatus::Filled)]
+    #[case::newer("2024-01-15T10:32:00Z", "1.2", OrderStatus::PartiallyFilled)]
+    #[tokio::test]
+    async fn test_recovery_partial_fill_restores_order(
+        #[case] edit: &str,
+        #[case] size: &str,
+        #[case] status: OrderStatus,
+    ) {
+        let mut spec = RecoverySpec::new().await;
+        let node = spec.open_external("0.4").await;
+        spec.set_partial("OPEN");
+        spec.state.lock().order["order"]["edit_history"] =
+            json!([{"replace_accept_timestamp":"2024-01-15T10:20:00Z"}]);
+        spec.recovery.retry().await;
+        spec.apply(&node);
+        assert_applied(&node, "client-1", "0.4", &["trade-alpha"]);
+        drop(spec);
+
+        let mut restored = RecoverySpec::new().await;
+        restored.attach(&node);
+
+        {
+            let mut state = restored.state.lock();
+            let order = &mut state.order["order"];
+            order["status"] = "OPEN".into();
+            order["edit_history"] = json!([{"replace_accept_timestamp":edit}]);
+            order["order_configuration"]["limit_limit_gtc"]["base_size"] = "1.2".into();
+        }
+
+        restored.recovery.retry().await;
+        restored.apply(&node);
+        assert_applied(&node, "client-1", "1", &["trade-alpha", "trade-beta"]);
+        let cache = node.kernel().cache.borrow();
+        let order = cache.order(&ClientOrderId::from("client-1")).unwrap();
+        assert_eq!(order.quantity(), Quantity::from(size));
+        assert_eq!(order.status(), status);
+    }
+
+    #[tokio::test]
+    async fn test_recovery_partial_fill_preserves_unpriced_amendment() {
+        let mut spec = RecoverySpec::new().await;
+        let node = spec.open_external("0.4").await;
+        spec.set_partial("OPEN");
+        spec.apply_partial_correction(&node).await;
+        let reduction = make_user_order_update("0", "0.7", "0", "0", CbStatus::Open);
+        let mut edit = with_frame_time(&make_carrier(reduction), "2024-01-15T10:32:00Z");
+        edit.report.price = None;
+        node.kernel()
+            .exec_engine
+            .borrow_mut()
+            .reconcile_order_status_report(&edit.report);
+        let id = ClientOrderId::from("client-1");
+
+        {
+            let cache = node.kernel().cache.borrow();
+            let order = cache.order(&id).unwrap();
+
+            let OrderEventAny::Updated(update) = order.last_event() else {
+                panic!("expected an unpriced reconciliation update");
+            };
+
+            assert_eq!(update.price, None);
+            assert_eq!(update.quantity, Quantity::from("0.7"));
+            assert_eq!(update.causation_id, None);
+        }
+
+        {
+            let mut state = spec.state.lock();
+            let order = &mut state.order["order"];
+            order["status"] = "CANCELLED".into();
+            order["edit_history"] = json!([{"replace_accept_timestamp": "2024-01-15T10:31:00Z"}]);
+            order["order_configuration"]["limit_limit_gtc"]["base_size"] = "1".into();
+        }
+
+        spec.recovery.retry().await;
+        spec.apply(&node);
+        let cache = node.kernel().cache.borrow();
+        let order = cache.order(&id).unwrap();
+        assert_eq!(order.quantity(), Quantity::from("0.7"));
+        assert_eq!(order.status(), OrderStatus::Canceled);
+        assert_eq!(order.trade_ids(), vec![&TradeId::from("trade-alpha")]);
+    }
+
+    #[rstest]
+    #[case::prior_report(None, "0.8", "1.0")]
+    #[case::prior_edit(Some("0.8"), "0.9", "1.0")]
+    #[case::newer_edit(Some("1.2"), "0.8", "1.2")]
+    #[case::newer_edit_eligible_report(Some("1.2"), "0.9", "1.2")]
+    #[tokio::test]
+    async fn test_recovery_partial_fill_second_threshold(
+        #[case] previous_edit: Option<&str>,
+        #[case] interim: &str,
+        #[case] expected: &str,
+        #[values(false, true)] last_fill_time: bool,
+    ) {
+        let mut spec = RecoverySpec::new().await;
+        let node = spec.open_external("0.4").await;
+        spec.set_partial("OPEN");
+
+        {
+            let mut state = spec.state.lock();
+            state.order["order"]["last_fill_time"] = Value::Null;
+            state.order["order"]["edit_history"] =
+                json!([{"replace_accept_timestamp":"2024-01-15T10:26:00Z"}]);
+            state.order["order"]["order_configuration"]["limit_limit_gtc"]["base_size"] =
+                previous_edit.unwrap_or(interim).into();
+            let mut fill = state.fills["fills"][0].clone();
+            fill["size"] = "0.2".into();
+            fill["commission"] = "0.02".into();
+            state.fills["fills"][0] = fill.clone();
+            fill["trade_id"] = "trade-beta".into();
+            state.fills["fills"].as_array_mut().unwrap().push(fill);
+        }
+
+        let first_report = if previous_edit.is_some() {
+            spec.recovery.retry().await;
+            Some(spec.recovery.published.lock().await[&VenueOrderId::from("venue-1")].report_id)
+        } else {
+            None
+        };
+
+        {
+            let mut state = spec.state.lock();
+            let order = &mut state.order["order"];
+            order["last_fill_time"] = "2024-01-15T10:30:00Z".into();
+            order["edit_history"] = Value::Null;
+            order["order_configuration"]["limit_limit_gtc"]["base_size"] = interim.into();
+        }
+
+        spec.recovery.retry().await;
+
+        for _ in 0..2 {
+            process_event(&node, spec.rx.try_recv().unwrap());
+        }
+
+        {
+            let cache = node.kernel().cache.borrow();
+            let order = cache.order(&ClientOrderId::from("client-1")).unwrap();
+            assert_eq!(
+                order.quantity(),
+                Quantity::from(previous_edit.unwrap_or(interim))
+            );
+            assert_eq!(order.filled_qty(), Quantity::from("0.2"));
+        }
+
+        {
+            let mut state = spec.state.lock();
+            state.order["order"]["status"] = "CANCELLED".into();
+            state.order["order"]["filled_size"] = "0.8".into();
+            state.order["order"]["edit_history"] =
+                json!([{"replace_accept_timestamp":"2024-01-15T10:25:00Z"}]);
+            state.order["order"]["order_configuration"]["limit_limit_gtc"]["base_size"] =
+                "1".into();
+
+            state.order["order"]["last_fill_time"] = if last_fill_time {
+                "2024-01-15T10:31:00Z".into()
+            } else {
+                Value::Null
+            };
+
+            let mut fill = state.fills["fills"][0].clone();
+            fill["size"] = "0.4".into();
+            fill["commission"] = "0.04".into();
+            fill["trade_time"] = "2024-01-15T10:31:00Z".into();
+            fill["trade_id"] = "trade-gamma".into();
+            state.fills["fills"].as_array_mut().unwrap().push(fill);
+        }
+
+        let close = make_user_order_update("0.8", "0", "100", "0.08", CbStatus::Cancelled);
+        spec.receive(with_frame_time(
+            &make_carrier(close),
+            "2024-01-15T10:33:00Z",
+        ))
+        .await;
+        spec.apply(&node);
+        let cache = node.kernel().cache.borrow();
+        let order = cache.order(&ClientOrderId::from("client-1")).unwrap();
+        assert_eq!(order.status(), OrderStatus::Canceled);
+        assert_eq!(order.quantity(), Quantity::from(expected));
+
+        if previous_edit == Some(expected) {
+            let update = order
+                .events_ref()
+                .iter()
+                .rev()
+                .find_map(|event| match event {
+                    OrderEventAny::Updated(update) => Some(update),
+                    _ => None,
+                })
+                .unwrap();
+
+            assert_eq!(update.causation_id, first_report);
+        }
+
+        assert_eq!(order.filled_qty(), Quantity::from("0.80000000"));
+        assert_eq!(
+            order.trade_ids(),
+            vec![
+                &TradeId::from("trade-alpha"),
+                &TradeId::from("trade-beta"),
+                &TradeId::from("trade-gamma")
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_recovery_partial_fill_retries_failed_correction() {
+        let mut spec = RecoverySpec::new().await;
+        let node = spec.open_external("0.4").await;
+        spec.set_partial("OPEN");
+        spec.rx.close();
+        spec.recovery.retry().await;
+        assert_eq!(spec.recovery.pending.lock().len(), 1);
+
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        spec.recovery.emitter.set_sender(tx);
+        spec.rx = rx;
+        spec.recovery.retry().await;
+        spec.apply(&node);
+
+        let cache = node.kernel().cache.borrow();
+        let order = cache.order(&ClientOrderId::from("client-1")).unwrap();
+        assert_eq!(order.status(), OrderStatus::PartiallyFilled);
+        assert_eq!(order.quantity(), Quantity::from("1.00000000"));
+        assert_eq!(order.trade_ids(), vec![&TradeId::from("trade-alpha")]);
+        assert!(spec.recovery.pending.lock().is_empty());
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_recovery_partial_fill_restarts_with_execution_queue(
+        #[values(false, true)] applied: bool,
+    ) {
+        let mut spec = RecoverySpec::new().await;
+        let node = spec.open_external("0.4").await;
+        spec.set_partial("OPEN");
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        spec.rx = rx;
+        replace_exec_event_sender(tx);
+        spec.client.as_mut().unwrap().start().unwrap();
+        spec.recovery.retry().await;
+
+        if applied {
+            process_event(&node, spec.rx.try_recv().unwrap());
+        }
+
+        spec.client.as_mut().unwrap().stop().unwrap();
+
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        spec.rx = rx;
+        replace_exec_event_sender(tx);
+        spec.client.as_mut().unwrap().start().unwrap();
+        spec.recovery.retry().await;
+        spec.apply(&node);
+
+        let cache = node.kernel().cache.borrow();
+        let order = cache.order(&ClientOrderId::from("client-1")).unwrap();
+        assert_eq!(order.status(), OrderStatus::PartiallyFilled);
+        assert_eq!(order.quantity(), Quantity::from("1.00000000"));
+        assert_eq!(order.event_count(), 4);
+        assert_eq!(order.trade_ids(), vec![&TradeId::from("trade-alpha")]);
+    }
+
+    #[tokio::test]
+    async fn test_recovery_partial_fill_time_across_orders() {
+        let mut spec = RecoverySpec::new().await;
+        let node = spec.open_external("0.4").await;
+        let initial = make_user_order_update("0", "0.4", "0", "0", CbStatus::Open);
+        let initial = add_canceled_order(&spec, &make_carrier(initial), 2);
+        spec.receive(with_frame_time(&initial, "2024-01-15T10:15:00Z"))
+            .await;
+        spec.apply(&node);
+
+        {
+            let cache = node.kernel().cache.borrow();
+            let order = cache.order(&ClientOrderId::from("client-2")).unwrap();
+            assert_eq!(order.status(), OrderStatus::Accepted);
+            assert_eq!(order.quantity(), Quantity::from("0.40000000"));
+        }
+
+        spec.set_partial("OPEN");
+
+        {
+            let mut state = spec.state.lock();
+            state.order["order"]["last_fill_time"] = Value::Null;
+            state.order["order"]["edit_history"] =
+                json!([{"replace_accept_timestamp":"2024-01-15T10:20:00Z"}]);
+        }
+
+        spec.add_canceled_order();
+        spec.state.lock().orders.get_mut("venue-2").unwrap()["order"]["status"] = "OPEN".into();
+
+        spec.recovery.retry().await;
+        spec.apply(&node);
+
+        let cache = node.kernel().cache.borrow();
+        for (client, trade) in [("client-1", "trade-alpha"), ("client-2", "trade-gamma")] {
+            let order = cache.order(&ClientOrderId::from(client)).unwrap();
+            assert_eq!(order.status(), OrderStatus::PartiallyFilled);
+            assert_eq!(order.quantity(), Quantity::from("1.00000000"));
+            assert_eq!(order.trade_ids(), vec![&TradeId::from(trade)]);
+            assert_eq!(order.ts_last(), timestamp_ns("2024-01-15T10:30:00Z"));
+            assert_eq!(order.event_count(), 4);
+        }
+    }
+
+    #[rstest]
+    #[case::edit_queued("EDIT_QUEUED", "1", false, OrderStatus::Filled)]
+    #[case::unchanged("FILLED", "0.4", false, OrderStatus::Filled)]
+    #[case::pending_increase("OPEN", "1", true, OrderStatus::PendingUpdate)]
+    #[case::pending_price("OPEN", "1", false, OrderStatus::Filled)]
+    #[tokio::test]
+    async fn test_recovery_partial_fill_needs_no_correction(
+        #[case] status: &str,
+        #[case] quantity: &str,
+        #[case] increase: bool,
+        #[case] expected: OrderStatus,
+    ) {
+        let mut spec = RecoverySpec::new().await;
+        let node = spec.open_external("0.4").await;
+        let id = ClientOrderId::from("client-1");
+        if status == "OPEN" {
+            let order = node.kernel().cache.borrow().order_owned(&id).unwrap();
+            let ts = timestamp_ns("2024-01-15T10:20:00Z");
+
+            let pending = OrderPendingUpdate::new(
+                order.trader_id(),
+                order.strategy_id(),
+                order.instrument_id(),
+                id,
+                order.account_id(),
+                UUID4::new(),
+                ts,
+                ts,
+                false,
+                order.venue_order_id(),
+                increase.then(|| Quantity::from(quantity)),
+                None,
+            );
+
+            node.kernel()
+                .exec_engine
+                .borrow_mut()
+                .process(&OrderEventAny::PendingUpdate(pending));
+        }
+
+        spec.set_partial(status);
+        spec.state.lock().order["order"]["order_configuration"]["limit_limit_gtc"]["base_size"] =
+            quantity.into();
+        spec.recovery.retry().await;
+        spec.apply(&node);
+        let cache = node.kernel().cache.borrow();
+        let order = cache.order(&id).unwrap();
+        assert_eq!(order.status(), expected);
+        assert_eq!(order.quantity(), Quantity::from("0.40000000"));
+        assert_eq!(order.filled_qty(), Quantity::from("0.40000000"));
+        assert!(
+            !order
+                .events_ref()
+                .iter()
+                .any(|event| matches!(event, OrderEventAny::Updated(_)))
+        );
+    }
+
+    #[rstest]
+    #[case::working("OPEN", false, None, false, true)]
+    #[case::submitted("OPEN", false, None, true, false)]
+    #[case::pending_cancel("OPEN", false, Some(OrderStatus::PendingCancel), false, false)]
+    #[case::pending_update("OPEN", false, Some(OrderStatus::PendingUpdate), false, false)]
+    #[case::terminal("CANCELLED", false, None, false, false)]
+    #[case::cancel_queued("CANCEL_QUEUED", true, None, false, true)]
+    #[case::cancel_missing_edit("CANCEL_QUEUED", false, None, false, false)]
+    #[case::cancel_pending("CANCEL_QUEUED", true, Some(OrderStatus::PendingCancel), false, false)]
+    #[case::queued("EDIT_QUEUED", true, None, false, true)]
+    #[case::queued_missing_edit("EDIT_QUEUED", false, None, false, false)]
+    #[case::queued_submitted("EDIT_QUEUED", true, None, true, false)]
+    #[case::queued_pending("EDIT_QUEUED", true, Some(OrderStatus::PendingUpdate), false, false)]
+    #[tokio::test]
+    async fn test_recovery_partial_fill_correction_source(
+        #[case] status: &str,
+        #[case] edited: bool,
+        #[case] pending: Option<OrderStatus>,
+        #[case] submitted: bool,
+        #[case] correlated: bool,
+    ) {
+        let mut spec = RecoverySpec::new().await;
+        let node = spec.open_external("0.3").await;
+        let id = ClientOrderId::from("client-1");
+
+        if submitted {
+            spec.recovery
+                .order_contexts
+                .lock()
+                .insert("client-1".into(), OrderContext::default());
+        }
+
+        if let Some(status) = pending {
+            let order = node.kernel().cache.borrow().order_owned(&id).unwrap();
+            let ts = timestamp_ns("2024-01-15T10:20:00Z");
+            let command_id = Some(UUID4::new());
+
+            let event = match status {
+                OrderStatus::PendingCancel => {
+                    OrderEventAny::PendingCancel(OrderPendingCancel::new(
+                        order.trader_id(),
+                        order.strategy_id(),
+                        order.instrument_id(),
+                        id,
+                        order.account_id(),
+                        UUID4::new(),
+                        ts,
+                        ts,
+                        false,
+                        order.venue_order_id(),
+                        command_id,
+                    ))
+                }
+                OrderStatus::PendingUpdate => {
+                    OrderEventAny::PendingUpdate(OrderPendingUpdate::new(
+                        order.trader_id(),
+                        order.strategy_id(),
+                        order.instrument_id(),
+                        id,
+                        order.account_id(),
+                        UUID4::new(),
+                        ts,
+                        ts,
+                        false,
+                        order.venue_order_id(),
+                        Some(Quantity::from("1")),
+                        command_id,
+                    ))
+                }
+                _ => unreachable!(),
+            };
+
+            node.kernel().exec_engine.borrow_mut().process(&event);
+            assert_eq!(
+                node.kernel().cache.borrow().order(&id).unwrap().status(),
+                status
+            );
+        }
+
+        if edited {
+            spec.state.lock().order["order"]["edit_history"] =
+                json!([{"replace_accept_timestamp":"2024-01-15T10:20:00Z"}]);
+        }
+
+        spec.set_partial(status);
+        spec.recovery.retry().await;
+        let report_id =
+            spec.recovery.published.lock().await[&VenueOrderId::from("venue-1")].report_id;
+
+        let ExecutionEvent::Order(OrderEventAny::Updated(update)) = spec.rx.try_recv().unwrap()
+        else {
+            panic!("expected a pre-fill increase");
+        };
+
+        assert_eq!(update.quantity, Quantity::from("1"));
+        assert_eq!(update.causation_id, correlated.then_some(report_id));
+        assert!(update.reconciliation);
+    }
+
+    #[tokio::test]
+    async fn test_recovery_partial_fill_after_void_preserves_correction_semantics() {
+        let mut spec = RecoverySpec::new().await;
+        let node = spec.open_external("0.6").await;
+        let fills = spec.state.lock().fills.clone();
+        spec.set_partial("OPEN");
+        spec.recovery.retry().await;
+        spec.apply(&node);
+        let id = ClientOrderId::from("client-1");
+        let order = node.kernel().cache.borrow().order_owned(&id).unwrap();
+
+        let OrderEventAny::Filled(fill) = order.last_event() else {
+            panic!("expected the first trade");
+        };
+
+        let voided = OrderFillVoidedSpec::builder()
+            .trader_id(order.trader_id())
+            .strategy_id(order.strategy_id())
+            .instrument_id(order.instrument_id())
+            .client_order_id(id)
+            .venue_order_id(order.venue_order_id().unwrap())
+            .account_id(order.account_id().unwrap())
+            .trade_id(fill.trade_id)
+            .voided_qty(Quantity::from("0.1"))
+            .order_side(order.order_side())
+            .order_type(order.order_type())
+            .last_px(fill.last_px)
+            .currency(fill.currency)
+            .liquidity_side(fill.liquidity_side)
+            .maybe_position_id(fill.position_id)
+            .build();
+        node.kernel()
+            .exec_engine
+            .borrow_mut()
+            .process(&OrderEventAny::FillVoided(voided));
+
+        {
+            let cache = node.kernel().cache.borrow();
+            let order = cache.order(&id).unwrap();
+            assert_eq!(order.non_reopened_voided_qty(), Quantity::from("0.1"));
+            assert_eq!(order.filled_qty(), Quantity::from("0.3"));
+        }
+
+        {
+            let mut state = spec.state.lock();
+            state.fills = fills;
+            let order = &mut state.order["order"];
+            order["filled_size"] = "1".into();
+            order["order_configuration"]["limit_limit_gtc"]["base_size"] = "1.2".into();
+        }
+
+        spec.recovery.retry().await;
+
+        let ExecutionEvent::Order(OrderEventAny::Updated(update)) = spec.rx.try_recv().unwrap()
+        else {
+            panic!("expected a pre-fill increase");
+        };
+
+        assert_eq!(update.quantity, Quantity::from("1.2"));
+        assert_eq!(update.causation_id, None);
+    }
+
+    #[tokio::test]
+    async fn test_recovery_partial_fill_conflicting_client_id() {
+        let mut spec = RecoverySpec::new().await;
+        let node = spec.open_external("0.4").await;
+        spec.set_partial("OPEN");
+        spec.state.lock().order["order"]["client_order_id"] = "different".into();
+        spec.recovery.retry().await;
+        spec.apply(&node);
+
+        let cache = node.kernel().cache.borrow();
+        let order = cache.order(&ClientOrderId::from("client-1")).unwrap();
+        assert_eq!(order.status(), OrderStatus::Accepted);
+        assert_eq!(order.quantity(), Quantity::from("0.4"));
+        assert_eq!(order.filled_qty(), Quantity::from("0"));
+        assert!(
+            cache
+                .positions_open_refs(None, None, None, None, None)
+                .is_empty()
+        );
+    }
+
+    #[rstest]
+    #[case::quote(true, false, false, "0.4", OrderStatus::Filled)]
+    #[case::claimed(false, true, false, "1", OrderStatus::PartiallyFilled)]
+    #[case::restored(false, false, false, "1", OrderStatus::PartiallyFilled)]
+    #[case::submitted(false, false, true, "2", OrderStatus::Canceled)]
+    #[tokio::test]
+    async fn test_recovery_partial_fill_checks_submission_context(
+        #[case] quote: bool,
+        #[case] claimed: bool,
+        #[case] submitted: bool,
+        #[case] quantity: &str,
+        #[case] status: OrderStatus,
+    ) {
+        let mut spec = RecoverySpec::new().await;
+
+        let strategy_id = if quote {
+            StrategyId::external()
+        } else {
+            StrategyId::from("STRATEGY-007")
+        };
+
+        let id = ClientOrderId::from("client-1");
+
+        let node = if claimed || quote {
+            spec.open_external_for(strategy_id, "0.4").await
+        } else {
+            let node = recovery_node();
+            let instrument_id = InstrumentId::from("BTC-USD.COINBASE");
+            let mut order = OrderTestBuilder::new(OrderType::Limit)
+                .trader_id(TraderId::from("TRADER-001"))
+                .strategy_id(strategy_id)
+                .instrument_id(instrument_id)
+                .client_order_id(id)
+                .side(OrderSide::Buy)
+                .quantity(Quantity::from("0.40000000"))
+                .price(Price::from("10000.00"))
+                .build();
+            accept_order(
+                &mut order,
+                VenueOrderId::from("venue-1"),
+                timestamp_ns("2024-01-15T10:10:00Z"),
+            );
+            node.kernel()
+                .cache
+                .borrow_mut()
+                .add_order(order, None, None, false)
+                .unwrap();
+            spec.attach(&node);
+            node
+        };
+
+        spec.set_partial("OPEN");
+
+        {
+            let mut state = spec.state.lock();
+            let order = &mut state.order["order"];
+            order["size_in_quote"] = quote.into();
+            order["edit_history"] = json!([{"replace_accept_timestamp": "2024-01-15T10:20:00Z"}]);
+            order["last_fill_time"] = "2024-01-15T10:30:00Z".into();
+        }
+
+        if submitted {
+            spec.recovery.order_contexts.lock().insert(
+                "client-1".into(),
+                OrderContext {
+                    price: Some(Price::from("10100.00")),
+                    ..Default::default()
+                },
+            );
+
+            let update = make_user_order_update("0.4", "1.6", "100", "0.04", CbStatus::Open);
+            spec.receive(with_frame_time(
+                &make_carrier(update),
+                "2024-01-15T10:31:00Z",
+            ))
+            .await;
+            spec.state.lock().order["order"]["status"] = "CANCELLED".into();
+            let close = make_user_order_update("0.4", "0", "100", "0.04", CbStatus::Cancelled);
+            spec.receive(make_carrier_with_kind(close, true)).await;
+            assert!(spec.recovery.order_contexts.lock().is_empty());
+            spec.recovery.retry().await;
+        } else {
+            let update = make_user_order_update("0.4", "0.6", "100", "0.04", CbStatus::Open);
+            spec.receive(make_carrier_with_kind(update, true)).await;
+        }
+
+        spec.apply(&node);
+
+        let cache = node.kernel().cache.borrow();
+        let order = cache.order(&id).unwrap();
+        assert_eq!(order.strategy_id(), strategy_id);
+        assert_eq!(order.init_event().reconciliation, claimed || quote);
+        assert_eq!(order.status(), status);
+        assert_eq!(order.quantity(), Quantity::from(quantity));
+        assert_eq!(order.trade_ids(), vec![&TradeId::from("trade-alpha")]);
+        assert_eq!(order.filled_qty(), Quantity::from("0.4"));
+        assert_eq!(
+            order
+                .events_ref()
+                .iter()
+                .filter(|event| matches!(event, OrderEventAny::Updated(_)))
+                .count(),
+            usize::from(!quote)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_recovery_partial_fill_rejects_real_overfill() {
+        let mut spec = RecoverySpec::new().await;
+        let node = spec.open_external("0.4").await;
+        spec.state.lock().order["order"]["order_configuration"]["limit_limit_gtc"]["base_size"] =
+            "0.4".into();
+
+        for _ in 0..2 {
+            spec.recovery.retry().await;
+            spec.apply(&node);
+        }
+
+        let cache = node.kernel().cache.borrow();
+        let order = cache.order(&ClientOrderId::from("client-1")).unwrap();
+        assert_eq!(order.status(), OrderStatus::Filled);
+        assert_eq!(order.quantity(), Quantity::from("0.4"));
+        assert_eq!(order.filled_qty(), Quantity::from("0.4"));
+        assert_eq!(order.trade_ids(), vec![&TradeId::from("trade-alpha")]);
+        let positions = cache.positions_open_refs(None, None, None, None, None);
+        assert_eq!(positions.len(), 1);
+        assert_eq!(positions[0].quantity, Quantity::from("0.4"));
+    }
+
+    #[rstest]
+    #[case::unclaimed(
+        StrategyId::external(),
+        "client-1",
+        "1.00000000",
+        OrderStatus::PartiallyFilled
+    )]
+    #[case::venue_only(StrategyId::external(), "", "1.00000000", OrderStatus::PartiallyFilled)]
+    #[case::claimed(
+        StrategyId::from("STRATEGY-007"),
+        "client-1",
+        "0.40000000",
+        OrderStatus::Filled
+    )]
+    #[tokio::test]
+    async fn test_recovery_partial_fill_without_rest_time(
+        #[case] strategy_id: StrategyId,
+        #[case] client_order_id: &str,
+        #[case] quantity: &str,
+        #[case] status: OrderStatus,
+    ) {
+        let mut spec = RecoverySpec::new().await;
+        let node = spec.open_external_for(strategy_id, "0.4").await;
+        spec.set_partial("OPEN");
+
+        {
+            let mut state = spec.state.lock();
+            state.order["order"]["created_time"] = "".into();
+            state.order["order"]["client_order_id"] = client_order_id.into();
+            state.order["order"]["last_fill_time"] = Value::Null;
+        }
+
+        let update = make_user_order_update("0.4", "0.6", "100", "0.04", CbStatus::Open);
+        spec.receive(make_carrier_with_kind(update, true)).await;
+        spec.apply(&node);
+        let cache = node.kernel().cache.borrow();
+        let order = cache.order(&ClientOrderId::from("client-1")).unwrap();
+        assert_eq!(order.strategy_id(), strategy_id);
+        assert_eq!(order.status(), status);
+        assert_eq!(order.quantity(), Quantity::from(quantity));
+        assert_eq!(order.filled_qty(), Quantity::from("0.40000000"));
+
+        if strategy_id.is_external() {
+            let OrderEventAny::Updated(update) = &order.events_ref()[2] else {
+                panic!("expected an update dated by the recovered trade");
+            };
+
+            assert_eq!(update.ts_event, timestamp_ns("2024-01-15T10:30:00Z"));
+        }
+    }
+
+    #[rstest]
+    #[case::open("OPEN", "OPEN", OrderStatus::PartiallyFilled)]
+    #[case::cancel("CANCEL_QUEUED", "CANCELLED", OrderStatus::Canceled)]
+    #[tokio::test]
+    async fn test_recovery_partial_fill_reaches_previous_correction(
+        #[case] working: &str,
+        #[case] latest: &str,
+        #[case] expected: OrderStatus,
+        #[values("0.3", "0.4")] initial: &str,
+        #[values(false, true)] intermediate: bool,
+        #[values(None, Some("2024-01-15T10:31:00Z"))] last_fill_time: Option<&str>,
+    ) {
+        let mut spec = RecoverySpec::new().await;
+        let node = spec.open_external(initial).await;
+        let mut fills = spec.state.lock().fills.clone();
+        spec.set_partial(working);
+
+        if working == "CANCEL_QUEUED" {
+            spec.state.lock().order["order"]["edit_history"] =
+                json!([{"replace_accept_timestamp":"2024-01-15T10:20:00Z"}]);
+        }
+
+        spec.state.lock().order["order"]["last_fill_time"] = "2024-01-15T10:30:00Z".into();
+        spec.recovery.retry().await;
+        spec.apply(&node);
+        let id = ClientOrderId::from("client-1");
+        assert_eq!(
+            node.kernel().cache.borrow().order(&id).unwrap().quantity(),
+            Quantity::from("1.00000000")
+        );
+
+        let mut trades = vec![TradeId::from("trade-alpha")];
+
+        if intermediate {
+            let mut fill = fills["fills"][0].clone();
+            fill["trade_id"] = "trade-middle".into();
+            fill["trade_time"] = "2024-01-15T10:30:30Z".into();
+            fill["size"] = "0.2".into();
+            fill["commission"] = "0.02".into();
+            fills["fills"][0]["size"] = "0.4".into();
+            fills["fills"][0]["commission"] = "0.04".into();
+            fills["fills"].as_array_mut().unwrap().push(fill.clone());
+
+            {
+                let mut state = spec.state.lock();
+                state.order["order"]["filled_size"] = "0.6".into();
+                state.order["order"]["average_filled_price"] = "106.67".into();
+                state.order["order"]["last_fill_time"] = fill["trade_time"].clone();
+                state.fills["fills"].as_array_mut().unwrap().push(fill);
+            }
+
+            spec.recovery.retry().await;
+            spec.apply(&node);
+            assert_applied(&node, "client-1", "0.6", &["trade-alpha", "trade-middle"]);
+            trades.push(TradeId::from("trade-middle"));
+        }
+
+        trades.push(TradeId::from("trade-beta"));
+
+        {
+            let mut state = spec.state.lock();
+            state.order["order"]["status"] = latest.into();
+            state.order["order"]["filled_size"] = "1".into();
+            state.order["order"]["average_filled_price"] = "112".into();
+            state.order["order"]["last_fill_time"] = last_fill_time.into();
+            state.order["order"]["edit_history"] =
+                json!([{"replace_accept_timestamp": "2024-01-15T10:29:00Z"}]);
+            state.order["order"]["order_configuration"]["limit_limit_gtc"]["base_size"] =
+                "1.2".into();
+            state.fills = fills;
+        }
+
+        spec.recovery.retry().await;
+        spec.apply(&node);
+        let cache = node.kernel().cache.borrow();
+        let order = cache.order(&id).unwrap();
+        assert_eq!(order.status(), expected);
+        assert_eq!(order.quantity(), Quantity::from("1.20000000"));
+        assert_eq!(order.filled_qty(), Quantity::from("1.00000000"));
+        assert_eq!(
+            order.trade_ids().into_iter().copied().collect::<Vec<_>>(),
+            trades
+        );
+        let positions = cache.positions_open_refs(None, None, None, None, None);
+        assert_eq!(positions.len(), 1);
+        assert_eq!(positions[0].quantity, Quantity::from("1.00000000"));
+    }
+
+    #[rstest]
+    #[case::perpetual(CFM_PRODUCT, "CANCEL_QUEUED")]
+    #[case::dated("BIT-24APR26-CDE", "EXPIRED")]
+    #[tokio::test]
+    async fn test_recovery_partial_fill_matches_previous_contract_count(
+        #[case] product_id: &str,
+        #[case] status: &str,
+    ) {
+        let products: crate::http::models::ProductsResponse =
+            serde_json::from_str(include_str!("../test_data/http_products_future.json")).unwrap();
+        let product = products
+            .products
+            .iter()
+            .find(|p| p.product_id == product_id)
+            .unwrap();
+        let instrument =
+            crate::http::parse::parse_instrument(product, UnixNanos::default()).unwrap();
+        let instrument_id = instrument.id();
+        let mut detail = order(product_id, "FUTURE", status, ORDER_ID);
+        detail["filled_size"] = "1".into();
+        detail["average_filled_price"] = "50000".into();
+        detail["number_of_fills"] = "1".into();
+        detail["order_configuration"]["limit_limit_gtc"] =
+            json!({"base_size":"3", "limit_price":"50000"});
+        detail["edit_history"] = json!([{"replace_accept_timestamp":"2024-01-15T10:20:00Z"}]);
+        detail["last_fill_time"] = "2024-01-15T10:30:00Z".into();
+        let fills: Value =
+            serde_json::from_str(include_str!("../test_data/http_fills.json")).unwrap();
+        let mut fill = fills["fills"][0].clone();
+        fill["order_id"] = ORDER_ID.into();
+        fill["product_id"] = product_id.into();
+        fill["size"] = "1".into();
+        fill["price"] = "50000".into();
+
+        let responses = [
+            (
+                "/orders/historical/fills",
+                json!({"fills":[fill],"cursor":""}),
+            ),
+            (
+                "/orders/historical/batch",
+                json!({"orders":[detail],"has_next":false}),
+            ),
+            ("/orders/historical/venue-order-1", json!({"order":detail})),
+        ];
+
+        let mut venue = ReportsVenue::new(AccountType::Margin, responses).await;
+        venue.client.on_instrument(instrument);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        venue.client.emitter.set_sender(tx);
+        let original = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument_id)
+            .client_order_id(ClientOrderId::from("client-order-1"))
+            .strategy_id(StrategyId::external())
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("1"))
+            .price(Price::from("50000"))
+            .build();
+        let mut init = original.init_event().clone();
+        init.reconciliation = true;
+        let mut order = OrderAny::try_from(init).unwrap();
+        accept_order(&mut order, VenueOrderId::from(ORDER_ID), UnixNanos::from(1));
+        venue.client.lifecycle.lock().track(order);
+        venue.client.order_recovery().retry().await;
+
+        let ExecutionEvent::Order(OrderEventAny::Updated(update)) = rx.try_recv().unwrap() else {
+            panic!("expected a contract count correction before the fill");
+        };
+
+        let ExecutionEvent::Report(ExecutionReport::Fill(fill)) = rx.try_recv().unwrap() else {
+            panic!("expected the actual trade");
+        };
+
+        assert_eq!(update.instrument_id, instrument_id);
+        assert_eq!(update.quantity, Quantity::from("3"));
+        assert_eq!(update.ts_event, timestamp_ns("2024-01-15T10:30:00Z"));
+        assert_eq!(fill.instrument_id, instrument_id);
+        assert_eq!(fill.last_qty, Quantity::from("1"));
+        assert_eq!(fill.trade_id, TradeId::from("1111-11111-111111"));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[rstest]
+    #[tokio::test]
     async fn test_quote_market_recovery_normalizes_base_units_after_terminal_totals(
         #[values(false, true)] known: bool,
         #[values(false, true)] snapshot: bool,
@@ -8641,7 +10723,9 @@ mod tests {
             .closed
             .insert(report.venue_order_id);
 
-        spec.recovery.publish(&[(report, Vec::new())]).unwrap();
+        spec.recovery
+            .publish(&[RecoveryReport::status_only(report)])
+            .unwrap();
         assert!(spec.rx.try_recv().is_err());
         assert_market_recovery_qty(&node, "1", "1");
     }

@@ -847,6 +847,8 @@ their event time as follows:
 - **Execution engine requests.** Startup reconciliation and open-order checks always use the REST time.
 
 When recovery corrects the quantity of a canceled or expired order, `OrderUpdated` carries the same time.
+When recovered fills total the cached quantity and recovery corrects a missed size increase, both
+events use the latest venue time from the order, the recovered trades, and the first valid close update.
 
 Live fill delivery waits for REST visibility. Incomplete or failed reads hold the whole recovery batch
 pending for retry while connected. Polling continues even after an empty scan, so delayed fills from closed
@@ -870,8 +872,31 @@ updates, and the channel has no trigger type field. For `GTD` limit orders, the 
 
 For orders submitted by this client, non-snapshot user updates can emit native amendments using the
 reported quantity and captured submission or modification metadata. User-channel snapshots and fill
-recovery preserve cached limit and trigger prices. Recovery updates cached base quantity before
-fills when complete fill coverage exceeds it or a terminal `Filled` report establishes the final total.
+recovery preserve cached limit and trigger prices.
+
+**Base quantity.** For an open order, recovery publishes `OrderUpdated` before the fill reports when
+the complete fill total exceeds the cached size or a terminal `Filled` report confirms a different size.
+
+- **Missed increases.** When the fill total equals the cached size, a partial fill can look final.
+  Recovery can publish the larger REST size before the fills if the matching report shows a partial
+  fill, pending cancellation, cancellation, or expiry. If an `OPEN` report shows no size left,
+  recovery can still use a larger accepted edit that it tracked for this order. Both reports must
+  have valid edit times, and the larger edit must be newer.
+- **Eligibility.** This correction requires a valid accepted edit time unless the order is an unclaimed
+  external order. Recovery excludes orders reconstructed from fills alone. It does not start a correction
+  after it marks the order closed or while it holds submission or modification metadata, because a native
+  amendment can still be in the execution queue.
+- **Amendments.** Newer cached amendments block the correction. Recovery also skips this correction
+  for pending update or cancel commands, pending quantity increases, or voided fills.
+- **Edit times.** While an order stays open, recovery tracks accepted edits separately from the
+  timestamps on its own quantity corrections, which can reflect a later trade. A new client without
+  this history uses the cached event time, so it can miss an increase accepted before that event.
+- **Source report.** The correction sets `OrderUpdated.causation_id` to the ID of the report that supplied
+  the size. For eligible orders whose fills exceed the cached size, recovery also sets this ID when a
+  `PartiallyFilled` report confirms a size above the fill total. A working `CANCEL_QUEUED` or
+  `EDIT_QUEUED` report also qualifies if it confirms that larger size with an accepted edit time.
+  For `EDIT_QUEUED`, the fills must also exceed any queued size. Recovery rechecks pending commands,
+  pending quantity increases, and voided fills before it attaches the ID.
 
 When a tracked quote-sized market order closes with fills, recovery uses the terminal REST report
 to publish an `OrderUpdated` with the base quantity and clear the quote-quantity flag before
