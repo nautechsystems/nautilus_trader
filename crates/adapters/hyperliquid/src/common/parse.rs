@@ -65,7 +65,7 @@ pub use nautilus_core::serialization::{
     serialize_vec_decimal_as_str,
 };
 use nautilus_core::{
-    UnixNanos,
+    Params, UnixNanos,
     datetime::{NANOSECONDS_IN_MILLISECOND, try_datetime_to_unix_nanos},
 };
 use nautilus_model::{
@@ -74,7 +74,7 @@ use nautilus_model::{
         AggregationSource, BarAggregation, ContingencyType, OrderSide, OrderStatus, OrderType,
         PriceType, TimeInForce,
     },
-    events::OrderDeniedReason,
+    events::{OrderDeniedReason, account::state::BALANCES_ARE_EQUITY_INFO_KEY},
     identifiers::{ClientOrderId, TradeId},
     instruments::tick_scheme::SIGNIFICANT_FIGURES_TICK_SCHEME_DIGITS,
     orders::{Order, any::OrderAny},
@@ -1289,23 +1289,6 @@ pub fn parse_combined_account_balances_and_margins(
 ) -> anyhow::Result<(Vec<AccountBalance>, Vec<MarginBalance>)> {
     if abstraction.uses_spot_collateral() {
         let mut balances = parse_spot_account_balances(spot_state)?;
-
-        let unrealized_pnl: Decimal = perp_state
-            .asset_positions
-            .iter()
-            .map(|asset| asset.position.unrealized_pnl)
-            .sum();
-
-        if let Some(usdc) = balances
-            .iter_mut()
-            .find(|balance| balance.currency.code == "USDC")
-        {
-            *usdc = AccountBalance::from_total_and_locked(
-                usdc.total.as_decimal() - unrealized_pnl,
-                usdc.locked.as_decimal(),
-                usdc.currency,
-            )?;
-        }
         push_zeroed_balances(&mut balances, spot_state);
 
         let mut margins = Vec::new();
@@ -1355,6 +1338,11 @@ pub fn parse_combined_account_balances_and_margins(
     }
 
     Ok((balances, margins))
+}
+
+pub(crate) fn account_state_info(abstraction: HyperliquidAccountAbstraction) -> Option<Params> {
+    (abstraction == HyperliquidAccountAbstraction::UnifiedAccount)
+        .then(|| Params::new([(BALANCES_ARE_EQUITY_INFO_KEY.to_string(), true.into())].into()))
 }
 
 // Account updates keep any currency an update omits, so a balance that reached zero must still be
@@ -2864,8 +2852,7 @@ mod tests {
     // Unified account holding longs on the default dex and on a HIP-3 dex: the perp summary
     // carries a negative `totalRawUsd` (`accountValue - totalNtlPos`) and a per-dex
     // `withdrawable`, while spot USDC holds the collateral and `hold` is the margin used across
-    // every dex (180 default + 240 on a HIP-3 dex). Spot USDC carries the default dex long's
-    // 12.25 unrealized PnL, which is taken out of the balance.
+    // every dex (180 default + 240 on a HIP-3 dex).
     #[rstest]
     fn test_parse_combined_unified_account_with_open_positions_uses_spot_usdc() {
         let perp_state: ClearinghouseState = serde_json::from_str(include_str!(
@@ -2887,13 +2874,48 @@ mod tests {
 
         assert_eq!(balances.len(), 2);
         assert_eq!(balances[0].currency.code, "USDC");
-        assert_eq!(balances[0].total.as_decimal(), dec!(500.0));
-        assert_eq!(balances[0].free.as_decimal(), dec!(80.0));
+        assert_eq!(balances[0].total.as_decimal(), dec!(512.25));
+        assert_eq!(balances[0].free.as_decimal(), dec!(92.25));
         assert_eq!(balances[0].locked.as_decimal(), dec!(420.0));
         assert_eq!(balances[1].currency.code, "PURR");
         assert_eq!(margins.len(), 1);
         assert_eq!(margins[0].initial.as_decimal(), dec!(420.0));
         assert_eq!(margins[0].maintenance.as_decimal(), dec!(420.0));
+    }
+
+    #[rstest]
+    #[case::loss(dec!(400), dec!(380), dec!(20))]
+    #[case::hold_exceeds_total(dec!(300), dec!(300), dec!(0))]
+    fn test_parse_combined_unified_account_loss_preserves_spot_usdc(
+        #[case] total: Decimal,
+        #[case] locked: Decimal,
+        #[case] free: Decimal,
+    ) {
+        let mut perp_state: ClearinghouseState = serde_json::from_str(include_str!(
+            "../../test_data/http_clearinghouse_state_unified_open_positions.json"
+        ))
+        .unwrap();
+        perp_state.asset_positions[0].position.unrealized_pnl = dec!(-100);
+        let mut spot_state: SpotClearinghouseState = serde_json::from_str(include_str!(
+            "../../test_data/http_spot_clearinghouse_state_unified_open_positions.json"
+        ))
+        .unwrap();
+        spot_state.balances[0].total = total;
+        spot_state.balances[0].hold = dec!(380);
+
+        let (balances, margins) = parse_combined_account_balances_and_margins(
+            &perp_state,
+            &spot_state,
+            HyperliquidAccountAbstraction::UnifiedAccount,
+        )
+        .unwrap();
+
+        assert_eq!(balances[0].currency, Currency::USDC());
+        assert_eq!(balances[0].total.as_decimal(), total);
+        assert_eq!(balances[0].locked.as_decimal(), locked);
+        assert_eq!(balances[0].free.as_decimal(), free);
+        assert_eq!(margins[0].initial.as_decimal(), dec!(380));
+        assert_eq!(margins[0].maintenance.as_decimal(), dec!(380));
     }
 
     #[rstest]
