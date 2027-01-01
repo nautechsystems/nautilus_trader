@@ -341,10 +341,10 @@ Serialization emits plaintext values. Do not log serialized configurations.
 - **Selected-market fallback**: The data client adds selected tickers only when none of `tickers`,
   `event_ticker`, `series_ticker`, `min_updated_ts`, or `max_updated_ts` is present. `status` or
   `exchange_index` alone does not override that fallback.
-- **Live queries**: The provider sets `mve_filter=exclude` on every live bulk query and sends the
-  remaining selectors unchanged. Kalshi does not permit `tickers` and update-time filters in one
-  query; local filtering applies only to records Kalshi returns. This filter also excludes on-demand
-  `KXRFQ*` markets from bulk discovery, while direct ticker requests can still load them.
+- **Live queries**: The provider sets `mve_filter=exclude` on every live bulk instrument request and
+  sends the remaining selectors unchanged. Kalshi does not permit `tickers` and update-time filters
+  in one query; local filtering applies only to records Kalshi returns. This filter also excludes
+  on-demand `KXRFQ*` markets from bulk discovery, while direct ticker requests can still load them.
 - **Unsupported markets**: Bulk results omit unsupported economics; a direct request rejects them.
   Multivariate-only requests are rejected.
 
@@ -361,8 +361,8 @@ A nonempty starting `cursor` is rejected.
   trigger an archive lookup.
 - **Explicit historical requests**: Set `historical=true` to select the archive directly. These
   requests do not retry 404.
-- **Bulk requests**: Query live and archived sources separately. The provider does not merge across
-  the historical cutoff.
+- **Bulk instrument requests**: Query live and archived sources separately. The provider does not
+  merge across the historical cutoff.
 
 ### Time bounds
 
@@ -380,7 +380,20 @@ A nonempty starting `cursor` is rejected.
 ### Metadata refreshes
 
 At startup, `connect()` waits synchronously for fresh instrument definitions and any selected-market
-refreshes triggered before `Ready` before streaming begins.
+refreshes triggered before `Ready` before streaming begins. It loads the selected markets before
+opening the WebSocket and again after lifecycle confirmation. Each pass lists markets by ticker in
+batches, with no other filter, and reads each distinct event and series once. A market missing from
+the list, or in a batch whose response cannot be decoded, is loaded as a
+[direct live request](#pagination-and-archived-definitions), including the archive lookup.
+
+If a pass cannot load every selected market, `connect()` fails and the data client logs each market
+it found unloadable with a reason. That pass publishes none of its definitions. A failed list
+request, or another failure not specific to one record (such as HTTP 403 or exhausted retries),
+stops the pass early, so the log can omit markets that were not yet checked.
+
+Kalshi list responses can lag direct reads. The second pass can therefore miss a change made just
+before lifecycle confirmation, and a reconnect soon after a market change can fail for that market
+until the list catches up.
 
 After startup, lifecycle recovery runs in the background so WebSocket quotes, trades, and
 synchronized order book updates continue flowing without blocking on REST. Published market status
@@ -1091,6 +1104,7 @@ explains the rounding mechanics; it does not establish `fee_cost` semantics.
 - **Connection**: `connect()` waits for the current account session and recovered protocol
   generation. Node startup reconciliation must also finish before order flow. A failed data or execution
   connection aborts node startup; the startup error names the failed client without provider error text.
+  The data client logs the markets a startup pass could not load.
 - During **cold startup**, recovery compares the balance for the configured subaccount and shard
   with the latest startup fill in completed REST recovery snapshots. A balance timestamp in an
   earlier second triggers a retry within `ws_timeout_secs`. Recovery accepts a same-second
