@@ -31,8 +31,8 @@ use nautilus_model::{
     accounts::{Account, AccountAny},
     data::{Bar, BarType, MarkPriceUpdate, QuoteTick},
     enums::{
-        AccountType, LiquiditySide, OmsType, OptionPremiumStyle, OrderSide, OrderType,
-        PositionAdjustmentType, PositionSide, TrailingOffsetType,
+        AccountType, CurrencyType, LiquiditySide, OmsType, OptionPremiumStyle, OrderSide,
+        OrderType, PositionAdjustmentType, PositionSide, TrailingOffsetType,
     },
     events::{
         AccountState, OrderAccepted, OrderEventAny, OrderFillVoided, OrderFilled,
@@ -15625,6 +15625,39 @@ fn test_margin_reported_equity_adds_accrued_balances(
     );
     assert_eq!(account.balance_total(Some(Currency::USD())), Some(usd_cash));
     assert_eq!(account.balance_free(Some(Currency::USD())), Some(usd_cash));
+}
+
+#[rstest]
+#[case::zero_foreign("EUR", "0", dec!(12.5))]
+#[case::rounds_to_zero("EUR", "1E-17", dec!(12.5))]
+#[case::cached_currency("ZZACCR", "1E-7", dec!(12.5000001))]
+fn test_margin_cash_equity_accrual_currency(
+    mut portfolio: Portfolio,
+    #[case] code: &str,
+    #[case] amount: &str,
+    #[case] expected: Decimal,
+) {
+    let account_id = AccountId::new("SIM-001");
+    let currency = Currency::new("ZZACCR", 8, 0, "Accrued asset", CurrencyType::Crypto);
+    let cash = Money::from_decimal(dec!(12.5), currency).unwrap();
+    let state = balance_state(account_id, AccountType::Margin, cash, Some(currency));
+    let info = Params::new(IndexMap::from([
+        (BALANCES_ARE_CASH_INFO_KEY.to_string(), true.into()),
+        (
+            BALANCES_ACCRUED_INFO_KEY.to_string(),
+            [(code, amount)].into_iter().collect(),
+        ),
+    ]));
+    portfolio.update_account(&state.with_info(Some(info)));
+
+    let equity = portfolio.equity(&account_id.get_issuer(), Some(&account_id));
+    let snapshot = portfolio.build_snapshot(&account_id).unwrap();
+    let expected = Money::from_decimal(expected, currency).unwrap();
+
+    assert_eq!(Currency::try_from_str(currency.code.as_str()), None);
+    assert_eq!(equity, IndexMap::from([(currency, expected)]));
+    assert_eq!(snapshot.total_equity, vec![expected]);
+    assert_eq!(snapshot.base_currency_equity, Some(expected));
 }
 
 // A base currency account whose one total is its net liquidation value, as of the broker

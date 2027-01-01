@@ -1048,7 +1048,7 @@ impl Portfolio {
             self.clear_missing_price_state(*venue, account_id.copied());
         }
 
-        if add_accrued_balances(&account, &mut values).is_none() {
+        if add_accrued_balances(&account, &cache, &mut values).is_none() {
             return IndexMap::new();
         }
 
@@ -1442,8 +1442,9 @@ impl Portfolio {
         }
 
         if let Some(mut values) = margin_equity {
-            if let Some(account) = self.cache.borrow().account_ref(&account_id) {
-                add_accrued_balances(&account, &mut values)?;
+            let cache = self.cache.borrow();
+            if let Some(account) = cache.account_ref(&account_id) {
+                add_accrued_balances(&account, &cache, &mut values)?;
             }
 
             add_amounts(&mut equity, values, true)?;
@@ -3793,6 +3794,7 @@ fn set_missing_prices(
 // Adds what a cash-reporting account has accrued and not yet received as cash
 fn add_accrued_balances(
     account: &AccountAny,
+    cache: &Cache,
     values: &mut IndexMap<Currency, Decimal>,
 ) -> Option<()> {
     if !account_reports_cash(account) {
@@ -3810,7 +3812,13 @@ fn add_accrued_balances(
     };
 
     for (code, amount) in accrued {
-        let parsed = Currency::try_from_str(code).zip(
+        let currency = Currency::try_from_str(code).or_else(|| {
+            cache
+                .currencies()
+                .find(|currency| currency.code.as_str() == code)
+                .copied()
+        });
+        let parsed = currency.zip(
             amount
                 .as_str()
                 .and_then(|text| text.parse::<Decimal>().ok()),
@@ -3823,6 +3831,12 @@ fn add_accrued_balances(
             );
             return None;
         };
+
+        if !values.contains_key(&currency)
+            && Money::from_decimal_native(amount, currency).is_ok_and(|money| money.is_zero())
+        {
+            continue;
+        }
 
         checked_add_decimal_map(values, currency, amount)?;
     }
