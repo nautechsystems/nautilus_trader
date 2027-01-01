@@ -151,7 +151,7 @@ gprofng display text -functions /tmp/nautilus-backtest-bar-ema.er
 ```
 
 The executable name contains a Cargo-generated artifact hash. After rebuilding, substitute the new
-`engine-*` path and use a new output directory.
+`engine-*` path, set `TEST_DATA_ROOT_PATH` to the absolute repository root, and use a new output directory.
 
 The profile captured 13.502 seconds of CPU samples. Criterion's profile mode observes benchmark
 setup and post-run fingerprint checks even though `iter_custom` excludes them from the reported
@@ -1038,7 +1038,7 @@ averaged 99.75% idle. No host sample recorded a build process.
 
 To repeat the comparison, use the [matrix build command](#reproduce-the-matrix) and save the executable
 from `target/bench-lto/deps/engine-*` for each revision. Run both executables in three pairs,
-baseline first in pairs one and three. Set `ENGINE` to the saved executable path and
+baseline first in pairs one and three. From the repository root, set `ENGINE` to the saved executable path and
 export `CRITERION_HOME` with a separate directory for each session. Read `median.point_estimate` from
 each session's `new/estimates.json` and take the median of the three sessions for each executable.
 
@@ -1046,7 +1046,8 @@ each session's `new/estimates.json` and take the median of the three sessions fo
 cases='canonical/(run_preloaded|load_build_run)/|data_routes/(depth|l2_deltas)/1000$'
 cases+='|position_history/accumulating_market_orders/4000$'
 cases+='|run/(market_data_replay(_4_streams_2_instruments)?|passive_limit_orders|alternating_market_orders)/20000$'
-RAYON_NUM_THREADS=1 taskset -c 40 setarch "$(uname -m)" -R "$ENGINE" --bench "$cases" \
+TEST_DATA_ROOT_PATH="$PWD" RAYON_NUM_THREADS=1 \
+    taskset -c 40 setarch "$(uname -m)" -R "$ENGINE" --bench "$cases" \
     --warm-up-time 1 --measurement-time 2 --sample-size 15 --noplot
 ```
 
