@@ -56,6 +56,8 @@ use nautilus_model::{
 };
 use ustr::Ustr;
 
+#[doc(hidden)]
+pub use super::api::{OrderApiBackend, PortfolioApiBackend};
 use super::{BatchModifyOrder, ExitOrders, OrderApi, PortfolioApi, StopStep};
 
 #[doc(hidden)]

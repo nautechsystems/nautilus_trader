@@ -6,6 +6,7 @@ Released on TBD (UTC).
 
 - Added `DataActor` streaming data subscriptions and unsubscriptions without a native core
 - Added support for `Strategy` order, position, query, portfolio, and market exit calls without a native core
+- Added `ExecutionAlgorithm::submit_params` and spawn, order, and subscription calls without a native core
 - Added Python `SplitAlgorithm` and `TwapAlgorithm` for `add_exec_algorithm` on engines and nodes
 - Added `SplitAlgorithm` pacing and bounded retries for local rate limit denials of child orders
 - Added Python classes for the bundled example strategies, `DataTester`, and `ExecTester`
@@ -38,6 +39,7 @@ Released on TBD (UTC).
 - Changed order, fill, and mass-status Arrow columns; migrate catalogs before filtering on new columns
 - Changed `Strategy` facade, timer, denial, and pending-marker overrides to direct calls; enforce limits in risk engine
 - Changed `ExecutionAlgorithm` command routing to bypass `execute` overrides; implement `on_order` or `on_order_list`
+- Changed `ExecutionAlgorithm` facade and event-generation overrides to direct calls; use command or event hooks
 - Changed Python `StrategyConfig` argument order after `market_exit_reduce_only`; pass later arguments by keyword
 - Changed exhaustive `RiskEngineConfig`/`LiveRiskEngineConfig` literals to require `initial_trading_state` (`Active`)
 - Changed Python `FillReport` and `OrderStatusReport` `to_dict()["avg_px"]` to `str | None`. Parse `str` with `Decimal`

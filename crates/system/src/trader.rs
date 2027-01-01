@@ -68,7 +68,10 @@ use nautilus_model::{
 use nautilus_portfolio::portfolio::Portfolio;
 use nautilus_trading::{
     ExecutionAlgorithm, ExecutionAlgorithmNative,
-    algorithm::{reset_registered, reset_state},
+    algorithm::{
+        binding::{ExecutionAlgorithmSubscriptionBinding, ExecutionAlgorithmUnsubscribeBinding},
+        reset_registered, reset_state,
+    },
     strategy::{
         MarketExitStopErrors, Strategy, StrategyNative, binding::StrategyMarketExitBinding,
         core::StopDependencies, route_time_event,
@@ -1148,8 +1151,12 @@ impl Trader {
 
                 strategy_ids.sort_unstable();
                 strategy_ids.dedup();
+
                 for strategy_id in strategy_ids {
-                    algo.subscribe_to_strategy_events(strategy_id);
+                    ExecutionAlgorithmSubscriptionBinding::binding_subscribe_to_strategy_events(
+                        algo,
+                        strategy_id,
+                    );
                 }
             })?;
 
@@ -1163,7 +1170,9 @@ impl Trader {
                 );
             };
 
-            entry.step(ExecutionAlgorithm::unsubscribe_all_strategy_events)?;
+            entry.step(
+                ExecutionAlgorithmUnsubscribeBinding::binding_unsubscribe_all_strategy_events,
+            )?;
             Ok(())
         });
         let endpoint: Ustr = format!("{exec_algorithm_id}.execute").into();
@@ -5413,11 +5422,9 @@ mod tests {
     }
 
     #[rstest]
-    #[case::synchronous(false, false, 1)]
-    #[case::queued(true, false, 1)]
-    #[case::queued_after_stop_and_resume(true, true, 0)]
+    #[case::queued(false, 1)]
+    #[case::queued_after_stop_and_resume(true, 0)]
     fn test_exec_algorithm_restores_cached_strategy_subscriptions_on_start_and_restart(
-        #[case] queued: bool,
         #[case] stale: bool,
         #[case] expected: usize,
     ) {
@@ -5476,6 +5483,21 @@ mod tests {
             false,
         );
 
+        let mut primary = OrderTestBuilder::new(OrderType::Market)
+            .client_order_id(ClientOrderId::from(format!("O-PRIMARY-{unique}")))
+            .strategy_id(strategy_a)
+            .instrument_id(InstrumentId::test_default())
+            .quantity(Quantity::from(2))
+            .exec_algorithm_id(exec_algorithm_id)
+            .exec_spawn_id(ClientOrderId::from(format!("O-PRIMARY-{unique}")))
+            .build();
+        cache
+            .borrow_mut()
+            .add_order(primary.clone(), None, None, false)
+            .unwrap();
+        let primary_id = primary.client_order_id();
+        let cache_for_check = cache.clone();
+
         let mut trader = Trader::new(
             trader_id,
             instance_id,
@@ -5494,6 +5516,37 @@ mod tests {
             .add_exec_algorithm(TestExecutionAlgorithm::new(config))
             .unwrap();
 
+        // Prepare the reduced child before start_components installs strategy subscriptions
+        // so the setup OrderUpdated does not re-enter the algorithm synchronously
+        let spawned_child = {
+            let mut registered =
+                get_actor_unchecked::<TestExecutionAlgorithm>(&exec_algorithm_id.inner());
+            let child = registered
+                .spawn_market(
+                    &mut primary,
+                    Quantity::from(1),
+                    TimeInForce::Ioc,
+                    false,
+                    None,
+                    true,
+                )
+                .unwrap();
+            let child = OrderAny::Market(child);
+            cache_for_check
+                .borrow_mut()
+                .add_order(child.clone(), None, None, false)
+                .unwrap();
+            assert_eq!(
+                cache_for_check
+                    .borrow()
+                    .order(&primary_id)
+                    .unwrap()
+                    .quantity(),
+                Quantity::from(1),
+            );
+            child
+        };
+
         trader.start_components().unwrap();
 
         assert_eq!(order_a.exec_spawn_id(), Some(order_a.client_order_id()));
@@ -5505,6 +5558,185 @@ mod tests {
             assert!(registered.core.is_strategy_subscribed(&strategy_b));
             assert!(!registered.core.is_strategy_subscribed(&terminal_strategy));
             assert!(!registered.core.is_strategy_subscribed(&external_strategy));
+        }
+
+        let rejected = OrderEventAny::Rejected(
+            OrderRejectedSpec::builder()
+                .trader_id(spawned_child.trader_id())
+                .strategy_id(strategy_a)
+                .instrument_id(spawned_child.instrument_id())
+                .client_order_id(spawned_child.client_order_id())
+                .account_id(AccountId::test_default())
+                .reason("TEST_REJECTED".into())
+                .build(),
+        );
+        cache_for_check
+            .borrow_mut()
+            .update_order(&rejected)
+            .unwrap();
+        let updated = OrderEventAny::Updated(
+            OrderUpdatedSpec::builder()
+                .trader_id(order_a.trader_id())
+                .strategy_id(strategy_a)
+                .instrument_id(order_a.instrument_id())
+                .client_order_id(order_a.client_order_id())
+                .build(),
+        );
+        let filled = OrderEventAny::Filled(
+            OrderFilledSpec::builder()
+                .trader_id(order_a.trader_id())
+                .strategy_id(strategy_a)
+                .instrument_id(order_a.instrument_id())
+                .client_order_id(order_a.client_order_id())
+                .build(),
+        );
+        let position = PositionEvent::PositionAdjusted(PositionAdjusted::new(
+            trader_id,
+            strategy_a,
+            InstrumentId::test_default(),
+            PositionId::from(format!("P-{unique}")),
+            AccountId::test_default(),
+            PositionAdjustmentType::Funding,
+            None,
+            None,
+            None,
+            UUID4::new(),
+            0.into(),
+            0.into(),
+        ));
+
+        let _queued_delivery = QueuedCallbackScope::enter();
+        let order_topic = format!("events.order.{strategy_a}");
+        msgbus::publish_order_event(order_topic.clone().into(), &rejected);
+        msgbus::publish_order_event(order_topic.clone().into(), &updated);
+        msgbus::publish_order_event(order_topic.into(), &filled);
+        msgbus::publish_position_event(format!("events.position.{strategy_a}").into(), &position);
+
+        {
+            let mut registered =
+                get_actor_unchecked::<TestExecutionAlgorithm>(&exec_algorithm_id.inner());
+
+            let received = (
+                registered.rejected_events,
+                registered.updated_events,
+                registered.filled_events,
+                registered.position_events,
+            );
+
+            if stale {
+                Component::stop(&mut *registered).unwrap();
+                Component::resume(&mut *registered).unwrap();
+            }
+
+            drop(registered);
+
+            assert_eq!(received, (0, 0, 0, 0));
+            assert_eq!(drain_callbacks(8), Ok(false));
+        }
+
+        {
+            let registered =
+                get_actor_unchecked::<TestExecutionAlgorithm>(&exec_algorithm_id.inner());
+            assert_eq!(registered.rejected_events, expected);
+            // Native restoration publishes one live OrderUpdated during rejection maintenance
+            assert_eq!(registered.updated_events, expected + 1);
+            assert_eq!(registered.filled_events, expected);
+            assert_eq!(registered.position_events, expected);
+            assert_eq!(registered.restorations, 0);
+            assert_eq!(
+                cache_for_check
+                    .borrow()
+                    .order(&primary_id)
+                    .unwrap()
+                    .quantity(),
+                Quantity::from(2),
+            );
+        }
+
+        trader.stop_components().unwrap();
+        trader.reset_components().unwrap();
+
+        {
+            let registered =
+                get_actor_unchecked::<TestExecutionAlgorithm>(&exec_algorithm_id.inner());
+            assert!(!registered.core.is_strategy_subscribed(&strategy_a));
+            assert!(!registered.core.is_strategy_subscribed(&strategy_b));
+        }
+
+        trader.start_components().unwrap();
+
+        {
+            let registered =
+                get_actor_unchecked::<TestExecutionAlgorithm>(&exec_algorithm_id.inner());
+            assert!(registered.core.is_strategy_subscribed(&strategy_a));
+            assert!(registered.core.is_strategy_subscribed(&strategy_b));
+        }
+
+        trader.stop_components().unwrap();
+        trader.clear_exec_algorithms().unwrap();
+        assert!(trader.exec_algorithm_restore_fns.is_empty());
+        assert!(trader.exec_algorithm_cleanup_fns.is_empty());
+    }
+
+    #[rstest]
+    fn test_exec_algorithm_restores_cached_strategy_subscriptions_synchronous() {
+        let (_msgbus, cache, portfolio, _data_engine, _risk_engine, _exec_engine, clock_factory) =
+            create_trader_components();
+        let trader_id = TraderId::test_default();
+        let instance_id = UUID4::new();
+        let unique = UUID4::new();
+        let exec_algorithm_id = ExecAlgorithmId::from(format!("SYNC-RECOVERY-{unique}"));
+        let strategy_a = StrategyId::from(format!("SyncRecoveryA-{unique}"));
+        let strategy_b = StrategyId::from(format!("SyncRecoveryB-{unique}"));
+        let terminal_strategy = StrategyId::from(format!("SyncTerminal-{unique}"));
+
+        let order_a = add_cached_exec_order(
+            &cache,
+            ClientOrderId::from(format!("O-SYNC-A1-{unique}")),
+            strategy_a,
+            Some(exec_algorithm_id),
+            false,
+        );
+        add_cached_exec_order(
+            &cache,
+            ClientOrderId::from(format!("O-SYNC-B-{unique}")),
+            strategy_b,
+            Some(exec_algorithm_id),
+            false,
+        );
+        add_cached_exec_order(
+            &cache,
+            ClientOrderId::from(format!("O-SYNC-TERMINAL-{unique}")),
+            terminal_strategy,
+            Some(exec_algorithm_id),
+            true,
+        );
+
+        let mut trader = Trader::new(
+            trader_id,
+            instance_id,
+            Environment::Backtest,
+            clock_factory,
+            cache,
+            portfolio,
+        );
+
+        let config = ExecutionAlgorithmConfig {
+            exec_algorithm_id: Some(exec_algorithm_id),
+            ..Default::default()
+        };
+
+        trader
+            .add_exec_algorithm(TestExecutionAlgorithm::new(config))
+            .unwrap();
+        trader.start_components().unwrap();
+
+        {
+            let registered =
+                get_actor_unchecked::<TestExecutionAlgorithm>(&exec_algorithm_id.inner());
+            assert!(registered.core.is_strategy_subscribed(&strategy_a));
+            assert!(registered.core.is_strategy_subscribed(&strategy_b));
+            assert!(!registered.core.is_strategy_subscribed(&terminal_strategy));
         }
 
         let rejected = OrderEventAny::Rejected(
@@ -5537,7 +5769,7 @@ mod tests {
             trader_id,
             strategy_a,
             InstrumentId::test_default(),
-            PositionId::from(format!("P-{unique}")),
+            PositionId::from(format!("P-SYNC-{unique}")),
             AccountId::test_default(),
             PositionAdjustmentType::Funding,
             None,
@@ -5548,43 +5780,20 @@ mod tests {
             0.into(),
         ));
 
-        let _queued_delivery = queued.then(QueuedCallbackScope::enter);
         let order_topic = format!("events.order.{strategy_a}");
         msgbus::publish_order_event(order_topic.clone().into(), &rejected);
         msgbus::publish_order_event(order_topic.clone().into(), &updated);
         msgbus::publish_order_event(order_topic.into(), &filled);
         msgbus::publish_position_event(format!("events.position.{strategy_a}").into(), &position);
 
-        if queued {
-            let mut registered =
-                get_actor_unchecked::<TestExecutionAlgorithm>(&exec_algorithm_id.inner());
-
-            let received = (
-                registered.rejected_events,
-                registered.updated_events,
-                registered.filled_events,
-                registered.position_events,
-            );
-
-            if stale {
-                Component::stop(&mut *registered).unwrap();
-                Component::resume(&mut *registered).unwrap();
-            }
-
-            drop(registered);
-
-            assert_eq!(received, (0, 0, 0, 0));
-            assert_eq!(drain_callbacks(8), Ok(false));
-        }
-
         {
             let registered =
                 get_actor_unchecked::<TestExecutionAlgorithm>(&exec_algorithm_id.inner());
-            assert_eq!(registered.rejected_events, expected);
-            assert_eq!(registered.updated_events, expected);
-            assert_eq!(registered.filled_events, expected);
-            assert_eq!(registered.position_events, expected);
-            assert_eq!(registered.restorations, 1);
+            assert_eq!(registered.rejected_events, 1);
+            assert_eq!(registered.updated_events, 1);
+            assert_eq!(registered.filled_events, 1);
+            assert_eq!(registered.position_events, 1);
+            assert_eq!(registered.restorations, 0);
         }
 
         trader.stop_components().unwrap();
@@ -5610,6 +5819,162 @@ mod tests {
         trader.clear_exec_algorithms().unwrap();
         assert!(trader.exec_algorithm_restore_fns.is_empty());
         assert!(trader.exec_algorithm_cleanup_fns.is_empty());
+    }
+
+    #[rstest]
+    fn test_trader_exec_algorithm_subscription_lifecycle_bypasses_overrides() {
+        #[derive(Debug)]
+        struct OverridingSubscriptionAlgorithm {
+            core: ExecutionAlgorithmCore,
+            subscribe_overrides: Rc<Cell<usize>>,
+            unsubscribe_overrides: Rc<Cell<usize>>,
+            order_events: Rc<Cell<usize>>,
+            position_events: Rc<Cell<usize>>,
+        }
+
+        impl DataActor for OverridingSubscriptionAlgorithm {}
+
+        nautilus_execution_algorithm!(OverridingSubscriptionAlgorithm, {
+            fn on_order(&mut self, _order: OrderAny) -> anyhow::Result<()> {
+                Ok(())
+            }
+
+            fn on_order_event(&mut self, _event: OrderEventAny) {
+                self.order_events.set(self.order_events.get() + 1);
+            }
+
+            fn on_position_event(&mut self, _event: PositionEvent) {
+                self.position_events.set(self.position_events.get() + 1);
+            }
+
+            fn subscribe_to_strategy_events(&mut self, _strategy_id: StrategyId) {
+                self.subscribe_overrides
+                    .set(self.subscribe_overrides.get() + 1);
+            }
+
+            fn unsubscribe_all_strategy_events(&mut self) {
+                self.unsubscribe_overrides
+                    .set(self.unsubscribe_overrides.get() + 1);
+            }
+        });
+
+        let (_msgbus, cache, portfolio, _data_engine, _risk_engine, _exec_engine, clock_factory) =
+            create_trader_components();
+        let unique = UUID4::new();
+        let trader_id = TraderId::test_default();
+        let instance_id = UUID4::new();
+
+        let exec_algorithm_id = ExecAlgorithmId::from(format!("ALGO-SUB-OVR-{unique}"));
+        let strategy_id = StrategyId::from(format!("S-SUB-OVR-{unique}"));
+        let order = add_cached_exec_order(
+            &cache,
+            ClientOrderId::from(format!("O-SUB-OVR-{unique}")),
+            strategy_id,
+            Some(exec_algorithm_id),
+            false,
+        );
+
+        let subscribe_overrides = Rc::new(Cell::new(0));
+        let unsubscribe_overrides = Rc::new(Cell::new(0));
+        let order_events = Rc::new(Cell::new(0));
+        let position_events = Rc::new(Cell::new(0));
+
+        let mut trader = Trader::new(
+            trader_id,
+            instance_id,
+            Environment::Backtest,
+            clock_factory,
+            cache,
+            portfolio,
+        );
+
+        trader
+            .add_exec_algorithm(OverridingSubscriptionAlgorithm {
+                core: ExecutionAlgorithmCore::new(ExecutionAlgorithmConfig {
+                    exec_algorithm_id: Some(exec_algorithm_id),
+                    ..Default::default()
+                }),
+                subscribe_overrides: subscribe_overrides.clone(),
+                unsubscribe_overrides: unsubscribe_overrides.clone(),
+                order_events: order_events.clone(),
+                position_events: position_events.clone(),
+            })
+            .unwrap();
+
+        trader.start_components().unwrap();
+
+        {
+            let registered =
+                get_actor_unchecked::<OverridingSubscriptionAlgorithm>(&exec_algorithm_id.inner());
+            assert!(registered.core.is_strategy_subscribed(&strategy_id));
+            assert_eq!(subscribe_overrides.get(), 0);
+            assert_eq!(unsubscribe_overrides.get(), 0);
+        }
+
+        let order_event = OrderEventAny::Updated(
+            OrderUpdatedSpec::builder()
+                .trader_id(order.trader_id())
+                .strategy_id(strategy_id)
+                .instrument_id(order.instrument_id())
+                .client_order_id(order.client_order_id())
+                .build(),
+        );
+        let position_event = PositionEvent::PositionAdjusted(PositionAdjusted::new(
+            trader_id,
+            strategy_id,
+            InstrumentId::test_default(),
+            PositionId::from(format!("P-SUB-OVR-{unique}")),
+            AccountId::test_default(),
+            PositionAdjustmentType::Funding,
+            None,
+            None,
+            None,
+            UUID4::new(),
+            0.into(),
+            0.into(),
+        ));
+        msgbus::publish_order_event(format!("events.order.{strategy_id}").into(), &order_event);
+        msgbus::publish_position_event(
+            format!("events.position.{strategy_id}").into(),
+            &position_event,
+        );
+        assert_eq!(order_events.get(), 1);
+        assert_eq!(position_events.get(), 1);
+
+        // Cleanup on removal bypasses unsubscribe_all_strategy_events override and removes handlers
+        trader.stop_components().unwrap();
+        trader.clear_exec_algorithms().unwrap();
+        assert_eq!(subscribe_overrides.get(), 0);
+        assert_eq!(unsubscribe_overrides.get(), 0);
+
+        // Re-register under the same ID without re-subscribing so any leaked handler delivers
+        let probe_orders = Rc::new(Cell::new(0));
+        let probe_positions = Rc::new(Cell::new(0));
+        trader
+            .add_exec_algorithm(OverridingSubscriptionAlgorithm {
+                core: ExecutionAlgorithmCore::new(ExecutionAlgorithmConfig {
+                    exec_algorithm_id: Some(exec_algorithm_id),
+                    ..Default::default()
+                }),
+                subscribe_overrides,
+                unsubscribe_overrides,
+                order_events: probe_orders.clone(),
+                position_events: probe_positions.clone(),
+            })
+            .unwrap();
+
+        start_component(&exec_algorithm_id.inner()).unwrap();
+
+        msgbus::publish_order_event(format!("events.order.{strategy_id}").into(), &order_event);
+        msgbus::publish_position_event(
+            format!("events.position.{strategy_id}").into(),
+            &position_event,
+        );
+        assert_eq!(probe_orders.get(), 0);
+        assert_eq!(probe_positions.get(), 0);
+
+        trader.stop_components().unwrap();
+        trader.clear_exec_algorithms().unwrap();
     }
 
     #[rstest]
