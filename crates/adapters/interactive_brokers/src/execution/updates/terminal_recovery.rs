@@ -162,11 +162,7 @@ impl ExecutionSession {
             let trade_ids: Vec<_> = fills.iter().map(|fill| fill.trade_id).collect();
             resolved.reported_filled = resolved.reported_filled.max(report.filled_qty.as_decimal());
             resolved.report = Some(report.clone());
-            self.exec_sender
-                .send(ExecutionEvent::Report(ExecutionReport::OrderWithFills(
-                    Box::new(report),
-                    fills,
-                )))?;
+            self.send_report(ExecutionReport::OrderWithFills(Box::new(report), fills))?;
             state.record_filled(order_id, explained, trade_ids);
         } else {
             if missing > Decimal::ZERO && order.perm_id > 0 {
@@ -179,10 +175,7 @@ impl ExecutionSession {
             for fill in fills {
                 let trade_id = fill.trade_id;
                 let qty = fill.last_qty.as_decimal();
-                self.exec_sender
-                    .send(ExecutionEvent::Report(ExecutionReport::Fill(Box::new(
-                        fill,
-                    ))))?;
+                self.send_report(ExecutionReport::Fill(Box::new(fill)))?;
                 let order = state
                     .active_orders
                     .get_mut(&order_id)
@@ -248,10 +241,7 @@ impl ExecutionSession {
                     fill.client_order_id = Some(order.client_order_id);
                     let trade_id = fill.trade_id;
                     let qty = fill.last_qty.as_decimal();
-                    self.exec_sender
-                        .send(ExecutionEvent::Report(ExecutionReport::Fill(Box::new(
-                            fill,
-                        ))))?;
+                    self.send_report(ExecutionReport::Fill(Box::new(fill)))?;
                     order.filled_trade_ids.insert(trade_id);
                     order.filled += qty;
                 }

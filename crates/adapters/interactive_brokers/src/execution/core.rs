@@ -135,6 +135,7 @@ use super::{
     incarnations::OrderIncarnationGroup,
     order_state::{CancelWhenWorked, shows_unconfirmed_cancel},
     parse::parse_order_data_to_report,
+    report_hold::ReportHold,
     spreads::CachedLegFill,
     unconfirmed_orders::{
         Action as UnconfirmedAction, Link as UnconfirmedLink, Log as UnconfirmedLog,
@@ -355,6 +356,8 @@ pub struct InteractiveBrokersExecutionClient {
     pub(super) orders: OrderTracker,
     /// Tells which IB order each order reference names.
     order_references: OrderReferences,
+    /// Holds execution reports until the core cache has their instrument.
+    pub(super) report_hold: ReportHold,
     /// Pairs live executions with their commission reports.
     pub(super) fill_matcher: Arc<Mutex<FillMatcher>>,
 }
@@ -889,6 +892,7 @@ impl OrderTracker {
 pub(super) struct ExecutionSession {
     pub(super) orders: OrderTracker,
     pub(super) order_references: OrderReferences,
+    pub(super) report_hold: ReportHold,
     pub(super) instrument_provider: Arc<InteractiveBrokersInstrumentProvider>,
     pub(super) exec_sender: EventSender<ExecutionEvent>,
     pub(super) clock: &'static AtomicTime,
@@ -1220,6 +1224,7 @@ impl InteractiveBrokersExecutionClient {
             account_query_lock: Arc::new(AsyncMutex::new(())),
             orders,
             order_references: OrderReferences::default(),
+            report_hold: ReportHold::default(),
             fill_matcher: Arc::new(Mutex::new(parse::fill_matcher())),
         })
     }
@@ -2080,6 +2085,7 @@ impl InteractiveBrokersExecutionClient {
         ExecutionSession {
             orders: self.orders.clone(),
             order_references: self.order_references.clone(),
+            report_hold: self.report_hold.clone(),
             instrument_provider: Arc::clone(&self.instrument_provider),
             exec_sender: get_exec_event_sender(),
             clock: get_atomic_clock_realtime(),
@@ -2559,8 +2565,10 @@ impl InteractiveBrokersExecutionClient {
 
         let core = self.core.clone();
         let provider = Arc::clone(&self.instrument_provider);
+        let report_hold = self.report_hold.clone();
 
         let handler = TypedHandler::from(move |instrument: &InstrumentAny| {
+            report_hold.instrument_cached(instrument.id());
             let venue = instrument.id().venue;
             if venue == core.venue
                 || core.cache().client_id_for_venue(&venue) == Some(&core.client_id)
@@ -2653,6 +2661,7 @@ impl ExecutionClient for InteractiveBrokersExecutionClient {
     fn stop(&mut self) -> anyhow::Result<()> {
         self.instrument_subscription.take();
         self.begin_task_shutdown();
+        self.report_hold.stop();
         Ok(())
     }
 
@@ -2828,6 +2837,8 @@ impl ExecutionClient for InteractiveBrokersExecutionClient {
 
         self.instrument_provider
             .set_reported_instrument_sender(get_data_event_sender());
+        self.report_hold
+            .start(&self.core, get_data_event_sender());
         log::debug!("Preloading cached instruments for execution client");
         self.preload_cached_instruments(client.as_ref()).await;
         self.validate_cached_occ_listings();
@@ -2993,6 +3004,7 @@ impl ExecutionClient for InteractiveBrokersExecutionClient {
         let command = cmd.clone();
         let core = self.core.clone();
         let orders = self.orders.clone();
+        let provider = Arc::clone(&self.instrument_provider);
         let client_order_id = cmd.client_order_id;
         let venue_order_id = cmd.venue_order_id;
         Some(ExecutionReportTask::new(
@@ -3006,7 +3018,11 @@ impl ExecutionClient for InteractiveBrokersExecutionClient {
                 if let Some(report) = &report {
                     Self::ensure_standalone_report_ready(&core, &orders, report)?;
                 }
-                Ok(report.filter(|report| Self::should_report_order_status(&core, report)))
+                let report =
+                    report.filter(|report| Self::should_report_order_status(&core, report));
+                let named = report.iter().map(|report| report.instrument_id);
+                Self::publish_report_instruments(&core, &provider, named);
+                Ok(report)
             },
         ))
     }
@@ -3038,10 +3054,13 @@ impl ExecutionClient for InteractiveBrokersExecutionClient {
         let command = cmd.clone();
         let core = self.core.clone();
         let orders = self.orders.clone();
+        let provider = Arc::clone(&self.instrument_provider);
         Some(ExecutionReportTask::new(
             async move { report_client.generate_order_status_reports(&command).await },
             move |mut reports| {
                 Self::defer_unready_reports(&core, &orders, &mut reports);
+                let named = reports.iter().map(|report| report.instrument_id);
+                Self::publish_report_instruments(&core, &provider, named);
                 Ok(reports)
             },
         ))
@@ -3065,9 +3084,15 @@ impl ExecutionClient for InteractiveBrokersExecutionClient {
     ) -> Option<ExecutionReportTask<Vec<FillReport>>> {
         let report_client = self.report_client().ok()?;
         let command = cmd.clone();
+        let core = self.core.clone();
+        let provider = Arc::clone(&self.instrument_provider);
         Some(ExecutionReportTask::new(
             async move { report_client.generate_fill_reports(command).await },
-            Ok,
+            move |reports: Vec<FillReport>| {
+                let named = reports.iter().map(|report| report.instrument_id);
+                Self::publish_report_instruments(&core, &provider, named);
+                Ok(reports)
+            },
         ))
     }
 
@@ -3084,6 +3109,8 @@ impl ExecutionClient for InteractiveBrokersExecutionClient {
     ) -> Option<ExecutionReportTask<Vec<PositionStatusReport>>> {
         let report_client = self.report_client().ok()?;
         let command = cmd.clone();
+        let core = self.core.clone();
+        let provider = Arc::clone(&self.instrument_provider);
 
         Some(ExecutionReportTask::new(
             async move {
@@ -3091,7 +3118,11 @@ impl ExecutionClient for InteractiveBrokersExecutionClient {
                     .generate_position_status_reports(&command)
                     .await
             },
-            Ok,
+            move |reports: Vec<PositionStatusReport>| {
+                let named = reports.iter().map(|report| report.instrument_id);
+                Self::publish_report_instruments(&core, &provider, named);
+                Ok(reports)
+            },
         ))
     }
 
@@ -3197,7 +3228,6 @@ impl ExecutionClient for InteractiveBrokersExecutionClient {
             &self.instrument_provider,
             &self.open_position_instruments(),
         );
-        self.publish_position_report_instruments(&position_reports);
         parse::fill_position_avg_px_from_fills(
             &mut position_reports,
             &fill_evidence,
@@ -3213,6 +3243,12 @@ impl ExecutionClient for InteractiveBrokersExecutionClient {
         order_reports.extend(leg_order_reports);
         let mut fill_reports = fill_evidence.reports;
         fill_reports.extend(leg_fill_reports);
+        let named = order_reports
+            .iter()
+            .map(|report| report.instrument_id)
+            .chain(fill_reports.iter().map(|report| report.instrument_id))
+            .chain(position_reports.iter().map(|report| report.instrument_id));
+        Self::publish_report_instruments(&self.core, &self.instrument_provider, named);
         mass_status.add_order_reports(order_reports);
         mass_status.add_fill_reports(fill_reports);
         mass_status.add_position_reports(position_reports);
@@ -3384,8 +3420,9 @@ impl ExecutionClient for InteractiveBrokersExecutionClient {
                         }
 
                         if !Self::is_unacknowledged_order_report(&report) || !fills.is_empty() {
-                            session.exec_sender.send(ExecutionEvent::Report(
-                                ExecutionReport::OrderWithFills(Box::new(report), fills),
+                            session.send_report(ExecutionReport::OrderWithFills(
+                                Box::new(report),
+                                fills,
                             ))?;
                         }
 
@@ -4107,19 +4144,19 @@ fn validate_order(order: &impl Order) -> Result<(), OrderDeniedReason> {
 }
 
 impl InteractiveBrokersExecutionClient {
-    fn publish_position_report_instruments(&self, reports: &[PositionStatusReport]) {
-        // The node reconciles mass status before draining queued data events.
-        for report in reports {
-            if self
-                .core
-                .cache()
-                .instrument(&report.instrument_id)
-                .is_some()
-            {
+    // The node reconciles returned reports before it takes queued data events, so this sends the
+    // instruments they name to the data engine at once, on the node thread
+    fn publish_report_instruments(
+        core: &ExecutionClientCore,
+        provider: &InteractiveBrokersInstrumentProvider,
+        instrument_ids: impl IntoIterator<Item = InstrumentId>,
+    ) {
+        for instrument_id in instrument_ids {
+            if core.cache().instrument(&instrument_id).is_some() {
                 continue;
             }
 
-            if let Some(instrument) = self.instrument_provider.find(&report.instrument_id) {
+            if let Some(instrument) = provider.find(&instrument_id) {
                 msgbus::send_data(
                     MessagingSwitchboard::data_engine_process_data(),
                     instrument.into(),

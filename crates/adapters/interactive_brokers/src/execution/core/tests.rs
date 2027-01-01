@@ -37,6 +37,7 @@ use nautilus_common::{
     actor::DataActor,
     cache::{Cache, CacheView},
     clock::{Clock, VirtualClock},
+    enums::Environment,
     factories::{ClientConfig, DataClientFactory, ExecutionClientFactory},
     live::runner::{replace_data_event_sender, replace_exec_event_sender},
     logging::{logger::LoggerConfig, writer::FileWriterConfig},
@@ -418,6 +419,7 @@ impl SessionFixture {
             session: ExecutionSession {
                 orders: OrderTracker::new(client_id),
                 order_references: OrderReferences::default(),
+                report_hold: ReportHold::default(),
                 instrument_provider: create_test_instrument_provider(),
                 exec_sender: exec_sender.into(),
                 clock: get_atomic_clock_realtime(),
@@ -435,6 +437,7 @@ impl SessionFixture {
         let mut fixture = Self::new();
         fixture.session.orders = client.orders.clone();
         fixture.session.order_references = client.order_references.clone();
+        fixture.session.report_hold = client.report_hold.clone();
         fixture.session.instrument_provider = Arc::clone(&client.instrument_provider);
         fixture.session.account_id = client.core.account_id;
         fixture.session.ib_account = client.ib_account;
@@ -41619,4 +41622,456 @@ fn test_recovery_books_no_fill_on_an_order_id_of_another_order() {
         fixture.orders().lock().unwrap().active_orders[&55].filled,
         Decimal::ZERO
     );
+}
+
+// Runs the queued events in the live runner's order, which takes execution events ahead of data
+// events
+fn run_in_runner_order(
+    exec_receiver: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+    data_receiver: &mut tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
+) {
+    loop {
+        if let Ok(event) = exec_receiver.try_recv() {
+            AsyncRunner::handle_exec_event(event);
+        } else if let Ok(event) = data_receiver.try_recv() {
+            AsyncRunner::handle_data_event(event);
+        } else {
+            break;
+        }
+    }
+}
+
+type EventReceivers = (
+    tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+    tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
+);
+
+// An IB execution client on the cache of a live node, with the receivers of the events it sends
+fn create_node_execution_client(
+    port: u16,
+) -> (LiveNode, InteractiveBrokersExecutionClient, EventReceivers) {
+    let node = LiveNodeBuilder::new(TraderId::from("TESTER-001"), Environment::Live)
+        .unwrap()
+        .build()
+        .unwrap();
+    let cache = node.kernel().cache();
+    let (data_sender, data_receiver) = tokio::sync::mpsc::unbounded_channel();
+    replace_data_event_sender(data_sender);
+    let (exec_sender, exec_receiver) = tokio::sync::mpsc::unbounded_channel();
+    replace_exec_event_sender(exec_sender);
+    let account_id = AccountId::from("IB-DU123");
+    register_account(&cache, account_id);
+    let core = ExecutionClientCore::new(
+        TraderId::from("TESTER-001"),
+        *IB_CLIENT_ID,
+        *IB_VENUE,
+        OmsType::Netting,
+        account_id,
+        AccountType::Margin,
+        None,
+        cache,
+    );
+    let client = InteractiveBrokersExecutionClient::new(
+        core,
+        InteractiveBrokersExecutionClientConfig {
+            host: String::from("127.0.0.1"),
+            port,
+            client_id: 7,
+            request_timeout: 2,
+            ..Default::default()
+        },
+        create_test_instrument_provider(),
+    )
+    .unwrap();
+
+    (node, client, (exec_receiver, data_receiver))
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_fill_of_a_contract_loaded_for_it_reaches_the_engine() {
+    let tws = FakeTws::start(|listener, done_rx| {
+        serve_unloaded_contract_venue(listener, Vec::new(), done_rx)
+    })
+    .await;
+    let (node, mut client, (mut exec_receiver, mut data_receiver)) =
+        create_node_execution_client(tws.address.port());
+    client.start().unwrap();
+    client.connect().await.unwrap();
+    run_in_runner_order(&mut exec_receiver, &mut data_receiver);
+    // An assignment of a stock the node never loaded
+    let mut exec_data = create_test_stock_execution_data(265_598, 41, "EXEC-ASSIGNED");
+    exec_data.execution.perm_id = 4_041;
+    exec_data.execution.account = String::from("DU123");
+    exec_data.execution.order_ref = String::new();
+    exec_data.execution.option_exercise_type = OptionExerciseType::Assigned;
+
+    let ib_client = client.ib_client.as_ref().unwrap().as_arc().clone();
+    client
+        .recovery_session(&ib_client)
+        .handle_execution_data(&exec_data, UnixNanos::new(1), 1.0, "USD")
+        .await
+        .unwrap();
+    // The load publishes the instrument and reports the fill without yielding in between
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while data_receiver.is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    run_in_runner_order(&mut exec_receiver, &mut data_receiver);
+    client.disconnect().await.unwrap();
+    tws.close().await;
+
+    let filled: Vec<_> = node
+        .kernel()
+        .cache()
+        .borrow()
+        .orders(None, None, None, None, None)
+        .iter()
+        .map(|order| {
+            (
+                order.instrument_id(),
+                order.filled_qty(),
+                order.trade_ids().into_iter().copied().collect::<Vec<_>>(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        filled,
+        vec![(
+            InstrumentId::from("AAPL.XNAS"),
+            Quantity::from(10),
+            vec![TradeId::from("EXEC-ASSIGNED")],
+        )]
+    );
+}
+
+// Lists a working order, an execution, and `positions` of AAPL, whose contract is not loaded
+async fn serve_unloaded_reports_venue(
+    listener: tokio::net::TcpListener,
+    positions: Vec<Vec<u8>>,
+    done: tokio::sync::oneshot::Receiver<()>,
+) {
+    let mut socket = accept_fake_tws(&listener).await;
+    let mut done = done;
+
+    loop {
+        let frame = tokio::select! {
+            _ = &mut done => return,
+            frame = read_ib_frame(&mut socket) => frame,
+        };
+        let Some(frame) = frame else {
+            let _ = done.await;
+            return;
+        };
+        let responses = match frame_message_id(&frame) {
+            216 | REQUEST_OPEN_ORDERS => vec![
+                stock_order_frame(5, 5_005, "Submitted", false),
+                proto_frame(253, &[]),
+            ],
+            299 => vec![proto_frame(302, &[])],
+            REQUEST_EXECUTIONS => recovered_stock_execution_frames(
+                proto_varint_value(&frame[5..]),
+                5,
+                5_005,
+                "O-SWEEP-5",
+            ),
+            209 => aapl_details_frames(proto_varint_value(&frame[5..]) as u64),
+            261 => positions
+                .iter()
+                .cloned()
+                .chain(std::iter::once(proto_frame(262, &[])))
+                .collect(),
+            _ => Vec::new(),
+        };
+
+        for response in responses {
+            socket.write_all(&response).await.unwrap();
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ReturnedReports {
+    MassStatus,
+    Order,
+    Orders,
+    Fills,
+    Positions,
+}
+
+// The node reconciles returned reports before it takes the queued data events
+#[rstest]
+#[case::mass_status(ReturnedReports::MassStatus)]
+#[case::order_report(ReturnedReports::Order)]
+#[case::order_reports(ReturnedReports::Orders)]
+#[case::fill_reports(ReturnedReports::Fills)]
+#[case::position_reports(ReturnedReports::Positions)]
+#[tokio::test]
+async fn test_returned_reports_find_their_instrument_cached(#[case] returned: ReturnedReports) {
+    // A position report would publish the instrument for the whole mass status
+    let positions = match returned {
+        ReturnedReports::Positions => {
+            vec![test_position_frame(&aapl_contract_proto(b"SMART"), b"1")]
+        }
+        _ => Vec::new(),
+    };
+    let tws = FakeTws::start(|listener, done_rx| {
+        serve_unloaded_reports_venue(listener, positions, done_rx)
+    })
+    .await;
+    let (node, mut client, _receivers) = create_node_execution_client(tws.address.port());
+    client.ib_client = Some(connect_shared_client(tws.address.port(), 7).await);
+    client
+        .instrument_provider
+        .set_reported_instrument_sender(get_data_event_sender());
+    let order_cmd = GenerateOrderStatusReport::new(
+        UUID4::new(),
+        UnixNanos::new(1),
+        None,
+        None,
+        Some(VenueOrderId::from("PERM-5005")),
+        None,
+        None,
+        None,
+    );
+    let orders_cmd = GenerateOrderStatusReportsBuilder::default()
+        .ts_init(UnixNanos::new(1))
+        .open_only(true)
+        .build()
+        .unwrap();
+    let fills_cmd = GenerateFillReportsBuilder::default()
+        .ts_init(UnixNanos::new(1))
+        .build()
+        .unwrap();
+    let positions_cmd = GeneratePositionStatusReportsBuilder::default()
+        .ts_init(UnixNanos::new(1))
+        .build()
+        .unwrap();
+
+    let reported: Vec<InstrumentId> = match returned {
+        ReturnedReports::MassStatus => {
+            let mass_status = client.generate_mass_status(None).await.unwrap().unwrap();
+            mass_status
+                .order_reports()
+                .values()
+                .map(|report| report.instrument_id)
+                .chain(
+                    mass_status
+                        .fill_reports()
+                        .values()
+                        .flatten()
+                        .map(|report| report.instrument_id),
+                )
+                .chain(mass_status.position_reports().keys().copied())
+                .collect()
+        }
+        ReturnedReports::Order => {
+            let task = client
+                .generate_order_status_report_task(&order_cmd)
+                .unwrap();
+            task.collection.await;
+            let report = (task.finish)().unwrap();
+            report.iter().map(|report| report.instrument_id).collect()
+        }
+        ReturnedReports::Orders => {
+            let task = client
+                .generate_order_status_reports_task(&orders_cmd)
+                .unwrap();
+            task.collection.await;
+            let reports = (task.finish)().unwrap();
+            reports.iter().map(|report| report.instrument_id).collect()
+        }
+        ReturnedReports::Fills => {
+            let task = client.generate_fill_reports_task(&fills_cmd).unwrap();
+            task.collection.await;
+            let reports = (task.finish)().unwrap();
+            reports.iter().map(|report| report.instrument_id).collect()
+        }
+        ReturnedReports::Positions => {
+            let task = client
+                .generate_position_status_reports_task(&positions_cmd)
+                .unwrap();
+            task.collection.await;
+            let reports = (task.finish)().unwrap();
+            reports.iter().map(|report| report.instrument_id).collect()
+        }
+    };
+    let cached = node
+        .kernel()
+        .cache()
+        .borrow()
+        .instrument(&InstrumentId::from("AAPL.XNAS"))
+        .map(Instrument::id);
+    client.ib_client = None;
+    tws.close().await;
+
+    let count = match returned {
+        ReturnedReports::MassStatus => 2,
+        _ => 1,
+    };
+    assert_eq!(reported, vec![InstrumentId::from("AAPL.XNAS"); count]);
+    assert_eq!(cached, Some(InstrumentId::from("AAPL.XNAS")));
+}
+
+// A client on a node whose report hold runs, its provider holding AAPL, which the cache lacks, and
+// a ZC future, which the cache has
+fn create_holding_client() -> (InteractiveBrokersExecutionClient, EventReceivers, LiveNode) {
+    let (node, mut client, receivers) = create_node_execution_client(7497);
+    let cached = create_magnified_zc_future();
+    node.kernel()
+        .cache()
+        .borrow_mut()
+        .add_instrument(cached.clone())
+        .unwrap();
+    client
+        .instrument_provider
+        .insert_test_instrument(cached, 1, 1);
+    client
+        .instrument_provider
+        .insert_test_instrument(InstrumentAny::Equity(equity_aapl()), 2, 1);
+    client.start().unwrap();
+    client
+        .report_hold
+        .start(&client.core, get_data_event_sender());
+
+    (client, receivers, node)
+}
+
+fn send_fill_report(
+    client: &InteractiveBrokersExecutionClient,
+    instrument_id: InstrumentId,
+    trade_id: &str,
+) {
+    let report = FillReport::new(
+        client.core.account_id,
+        instrument_id,
+        VenueOrderId::from("PERM-1"),
+        TradeId::new(trade_id),
+        OrderSide::Buy,
+        Quantity::from(1),
+        Price::from("150.25"),
+        Money::from("1 USD"),
+        LiquiditySide::Taker,
+        None,
+        None,
+        UnixNanos::new(1),
+        UnixNanos::new(1),
+        None,
+    );
+    client
+        .session(None)
+        .send_report(ExecutionReport::Fill(Box::new(report)))
+        .unwrap();
+}
+
+// The trade IDs of the fill reports on the execution channel, in order
+fn sent_fills(
+    exec_receiver: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+) -> Vec<TradeId> {
+    std::iter::from_fn(|| exec_receiver.try_recv().ok())
+        .filter_map(|event| match event {
+            ExecutionEvent::Report(ExecutionReport::Fill(fill)) => Some(fill.trade_id),
+            _ => None,
+        })
+        .collect()
+}
+
+fn take_data_events(data_receiver: &mut tokio::sync::mpsc::UnboundedReceiver<DataEvent>) {
+    while let Ok(event) = data_receiver.try_recv() {
+        AsyncRunner::handle_data_event(event);
+    }
+}
+
+#[rstest]
+fn test_held_reports_leave_in_arrival_order_and_delay_no_other_instrument() {
+    let (client, (mut exec_receiver, mut data_receiver), _node) = create_holding_client();
+    let held = equity_aapl().id;
+
+    send_fill_report(&client, held, "E-1");
+    send_fill_report(&client, create_magnified_zc_future().id(), "E-2");
+    send_fill_report(&client, held, "E-3");
+    let before = sent_fills(&mut exec_receiver);
+    take_data_events(&mut data_receiver);
+    let released = sent_fills(&mut exec_receiver);
+    send_fill_report(&client, held, "E-4");
+
+    assert_eq!(before, vec![TradeId::from("E-2")]);
+    assert_eq!(released, vec![TradeId::from("E-1"), TradeId::from("E-3")]);
+    assert_eq!(sent_fills(&mut exec_receiver), vec![TradeId::from("E-4")]);
+}
+
+// The provider holds no definition to publish, so the cache never gets the instrument
+#[rstest]
+fn test_report_of_an_instrument_that_never_reaches_the_cache_is_passed_on() {
+    let (client, (mut exec_receiver, mut data_receiver), _node) = create_holding_client();
+    let missing = InstrumentId::from("MSFT.XNAS");
+
+    send_fill_report(&client, missing, "E-1");
+    let before = sent_fills(&mut exec_receiver);
+    take_data_events(&mut data_receiver);
+    let first = sent_fills(&mut exec_receiver);
+    send_fill_report(&client, missing, "E-2");
+    let held_again = sent_fills(&mut exec_receiver);
+    take_data_events(&mut data_receiver);
+
+    assert_eq!(before, Vec::<TradeId>::new());
+    assert_eq!(first, vec![TradeId::from("E-1")]);
+    assert_eq!(held_again, Vec::<TradeId>::new());
+    assert_eq!(sent_fills(&mut exec_receiver), vec![TradeId::from("E-2")]);
+}
+
+#[rstest]
+fn test_stop_passes_held_reports_on_once() {
+    let (mut client, (mut exec_receiver, mut data_receiver), _node) = create_holding_client();
+
+    send_fill_report(&client, equity_aapl().id, "E-1");
+    client.stop().unwrap();
+    let on_stop = sent_fills(&mut exec_receiver);
+    take_data_events(&mut data_receiver);
+
+    assert_eq!(on_stop, vec![TradeId::from("E-1")]);
+    assert_eq!(sent_fills(&mut exec_receiver), Vec::<TradeId>::new());
+}
+
+// A reconnect starts the hold again, after which only the cache says which instruments it has
+#[rstest]
+fn test_restart_keeps_held_reports_and_reads_the_cache_again() {
+    let (client, (mut exec_receiver, mut data_receiver), node) = create_holding_client();
+
+    send_fill_report(&client, equity_aapl().id, "E-1");
+    node.kernel().cache().borrow_mut().reset();
+    client
+        .report_hold
+        .start(&client.core, get_data_event_sender());
+    send_fill_report(&client, create_magnified_zc_future().id(), "E-2");
+    let before = sent_fills(&mut exec_receiver);
+    take_data_events(&mut data_receiver);
+
+    assert_eq!(before, Vec::<TradeId>::new());
+    assert_eq!(
+        sent_fills(&mut exec_receiver),
+        vec![TradeId::from("E-1"), TradeId::from("E-2")]
+    );
+}
+
+// A request response caches an instrument without publishing it, and the order command that reads
+// it there tells the hold, so no report of a tracked order waits behind its events
+#[rstest]
+fn test_report_of_an_instrument_an_order_command_found_cached_is_not_held() {
+    let (client, (mut exec_receiver, _data_receiver), node) = create_holding_client();
+    let instrument = InstrumentAny::Equity(equity_aapl());
+    let instrument_id = instrument.id();
+    node.kernel()
+        .cache()
+        .borrow_mut()
+        .add_instrument(instrument)
+        .unwrap();
+
+    client.seed_instruments_from_cache([instrument_id]);
+    send_fill_report(&client, instrument_id, "E-1");
+
+    assert_eq!(sent_fills(&mut exec_receiver), vec![TradeId::from("E-1")]);
 }

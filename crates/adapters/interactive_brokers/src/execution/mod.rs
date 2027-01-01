@@ -27,6 +27,7 @@ mod incarnations;
 mod order_meaning;
 mod order_references;
 mod order_state;
+mod report_hold;
 mod reports;
 mod spec_gap;
 mod spreads;

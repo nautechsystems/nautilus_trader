@@ -799,10 +799,7 @@ impl ExecutionSession {
         {
             return Ok(Some(perm_id));
         } else {
-            self.exec_sender
-                .send(ExecutionEvent::Report(ExecutionReport::Order(Box::new(
-                    report,
-                ))))?;
+            self.send_report(ExecutionReport::Order(Box::new(report)))?;
         }
 
         Ok(None)

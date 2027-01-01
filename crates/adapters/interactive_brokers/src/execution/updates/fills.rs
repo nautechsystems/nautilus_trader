@@ -666,10 +666,7 @@ impl ExecutionSession {
         );
 
         for fill_report in fills {
-            self.exec_sender
-                .send(ExecutionEvent::Report(ExecutionReport::Fill(Box::new(
-                    fill_report,
-                ))))?;
+            self.send_report(ExecutionReport::Fill(Box::new(fill_report)))?;
         }
         Ok(())
     }

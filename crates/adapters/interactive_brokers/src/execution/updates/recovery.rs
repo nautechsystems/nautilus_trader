@@ -836,10 +836,7 @@ impl ExecutionSession {
                 continue;
             }
             let (trade_id, qty) = (fill.trade_id, fill.last_qty.as_decimal());
-            self.exec_sender
-                .send(ExecutionEvent::Report(ExecutionReport::Fill(Box::new(
-                    fill,
-                ))))?;
+            self.send_report(ExecutionReport::Fill(Box::new(fill)))?;
             order.filled_trade_ids.insert(trade_id);
             order.filled += qty;
         }

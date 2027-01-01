@@ -41,10 +41,7 @@ impl ExecutionSession {
             );
         }
 
-        self.exec_sender
-            .send(ExecutionEvent::Report(ExecutionReport::Order(Box::new(
-                report,
-            ))))?;
+        self.send_report(ExecutionReport::Order(Box::new(report)))?;
         Ok(())
     }
 
@@ -349,11 +346,10 @@ impl ExecutionSession {
             ),
         }
         let trade_ids: Vec<TradeId> = fills.iter().map(|fill| fill.trade_id).collect();
-        self.exec_sender
-            .send(ExecutionEvent::Report(ExecutionReport::OrderWithFills(
-                Box::new(report.clone()),
-                fills,
-            )))?;
+        self.send_report(ExecutionReport::OrderWithFills(
+            Box::new(report.clone()),
+            fills,
+        ))?;
         Ok((report, trade_ids))
     }
 
@@ -547,10 +543,7 @@ impl ExecutionSession {
                 pending_ids.insert(id);
                 continue;
             }
-            self.exec_sender
-                .send(ExecutionEvent::Report(ExecutionReport::Fill(Box::new(
-                    fill,
-                ))))?;
+            self.send_report(ExecutionReport::Fill(Box::new(fill)))?;
         }
 
         for id in pending_ids {

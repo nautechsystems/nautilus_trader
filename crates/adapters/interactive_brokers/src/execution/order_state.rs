@@ -896,6 +896,10 @@ impl InteractiveBrokersExecutionClient {
                 std::iter::once(instrument_id).chain(legs)
             })
             .filter(|instrument_id| {
+                // A request response caches an instrument without publishing it
+                if cache.instrument(instrument_id).is_some() {
+                    self.report_hold.instrument_cached(*instrument_id);
+                }
                 self.instrument_provider
                     .seed_occ_listing_from_cache(&cache, *instrument_id);
                 self.instrument_provider.find(instrument_id).is_none()

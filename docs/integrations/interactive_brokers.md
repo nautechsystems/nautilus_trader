@@ -1623,6 +1623,11 @@ made before it, so the position does not get the quantity twice. It compares TWS
 the inferred fill's time, so a clock difference can move this boundary. When IB no longer lists the
 order, reconciliation can still add the listed execution to the order's filled quantity.
 
+The engine drops a fill of an instrument the cache does not have. The execution client therefore holds a live
+report of such an instrument until the data engine has taken its definition, and then sends that instrument's
+reports in arrival order; other reports do not wait. If the cache does not accept the definition, the client
+logs an error and sends the reports on: reconcile them. A client stop sends held reports on with a warning.
+
 Position updates do not create synthetic order status reports. If IB returns a position without
 matching order or fill history, the execution engine can adopt the position from the position report
 alone by creating its internal reconciliation fill. This preserves the report boundary: the adapter
