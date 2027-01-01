@@ -54,6 +54,7 @@ use super::{
         parse_futures_algo_update_to_order_status, parse_futures_order_update_to_fill,
         parse_futures_order_update_to_order_status,
     },
+    recovery::RecoveryState,
 };
 use crate::{
     common::{
@@ -77,6 +78,7 @@ use crate::{
 
 /// Shared state required by the user data stream dispatch task.
 pub(crate) struct DispatchCtx {
+    pub recovery: Mutex<RecoveryState>,
     pub emitter: ExecutionEventEmitter,
     pub http_client: BinanceFuturesHttpClient,
     pub account_id: AccountId,
@@ -124,6 +126,7 @@ pub(crate) async fn run_user_stream_dispatch<S, F>(
                     }
                 }
             }
+            () = ctx.dispatch_state.algo_order_resolved.notified() => ctx.replay_child_updates(None),
             () = cancel.cancelled() => {
                 log::debug!("WS dispatch task cancelled");
                 break;
@@ -138,6 +141,36 @@ pub(crate) fn dispatch_user_stream_message(
     ctx: &DispatchCtx,
     recovery_tx: &tokio::sync::mpsc::UnboundedSender<()>,
 ) {
+    let recovering = matches!(
+        message,
+        BinanceFuturesWsStreamsMessage::AlgoUpdate(_)
+            | BinanceFuturesWsStreamsMessage::OrderUpdate(_)
+            | BinanceFuturesWsStreamsMessage::TradeLite(_)
+    ) && !ctx.recovery.lock().is_idle();
+
+    if recovering {
+        ctx.replay_child_updates(None);
+    }
+
+    match &message {
+        BinanceFuturesWsStreamsMessage::Reconnected(_)
+        | BinanceFuturesWsStreamsMessage::ListenKeyExpired => {
+            // The next stream frame can retire an order before the driver polls the signal
+            ctx.capture_recovery_orders();
+        }
+        BinanceFuturesWsStreamsMessage::TradeLite(msg)
+            if recovering && ctx.use_trade_lite && ctx.defer_trade_lite(msg) =>
+        {
+            return;
+        }
+        BinanceFuturesWsStreamsMessage::OrderUpdate(update)
+            if recovering && ctx.defer_child_update(update) =>
+        {
+            return;
+        }
+        _ => {}
+    }
+
     dispatch_ws_message(
         message,
         &ctx.emitter,
@@ -155,6 +188,10 @@ pub(crate) fn dispatch_user_stream_message(
         &ctx.seen_trade_ids,
         recovery_tx,
     );
+
+    if recovering {
+        ctx.replay_child_updates(None);
+    }
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -335,11 +372,7 @@ pub(crate) fn dispatch_order_update(
     // they have no locally submitted identity
     if order.is_exchange_generated() {
         let is_linear = product_type == BinanceProductType::UsdM;
-        let taker_fee = if is_linear {
-            Some(default_taker_fee)
-        } else {
-            None
-        };
+        let taker_fee = is_linear.then_some(default_taker_fee);
 
         dispatch_exchange_generated_fill(
             msg,
@@ -358,290 +391,13 @@ pub(crate) fn dispatch_order_update(
         return;
     }
 
-    if let Some(mut binding) = dispatch_state.order_identities.get_mut(&client_order_id) {
-        // Serialize stream acknowledgment with recovery until the event is queued
-        let identity = binding.clone();
+    let venue_order_id = VenueOrderId::new(order.order_id.to_string());
+    let wire_id = client_order_id;
+    let client_order_id =
+        resolve_child_client_order_id(dispatch_state, wire_id, instrument_id, venue_order_id);
+    let use_trade_lite = use_trade_lite && client_order_id == wire_id;
 
-        let fill_fields = if order.execution_type == BinanceExecutionType::Trade && !use_trade_lite
-        {
-            match parse_order_fill_event_fields(
-                order,
-                price_precision,
-                size_precision,
-                bnfcr_currency,
-            ) {
-                Ok(fields) => Some(fields),
-                Err(e) => {
-                    log::error!("Failed to parse order fill event: {e}");
-                    return;
-                }
-            }
-        } else {
-            None
-        };
-
-        let venue_order_id = VenueOrderId::new(order.order_id.to_string());
-
-        if !promote_algo_order_id(
-            dispatch_state,
-            Some(&identity),
-            client_order_id,
-            venue_order_id,
-            account_id,
-            ts_event,
-            ts_init,
-            emitter,
-        ) {
-            return;
-        }
-
-        let mut emit_delta = |cumulative_filled_qty| {
-            emit_order_delta_if_changed(
-                &order.original_qty,
-                cumulative_filled_qty,
-                None,
-                &order.original_price,
-                Some(&order.stop_price),
-                msg.transaction_time,
-                &mut binding,
-                client_order_id,
-                venue_order_id,
-                account_id,
-                price_precision,
-                size_precision,
-                ts_event,
-                ts_init,
-                emitter,
-                dispatch_state,
-            );
-        };
-
-        match order.execution_type {
-            BinanceExecutionType::New => {
-                if dispatch_state.has_filled(&client_order_id) {
-                    log::debug!("Skipping late New for filled order {client_order_id}");
-                    return;
-                }
-
-                if dispatch_state.has_emitted_accepted(&client_order_id) {
-                    log::debug!("Skipping duplicate Accepted for {client_order_id}");
-                } else {
-                    dispatch_state.insert_accepted(client_order_id);
-                    let accepted = OrderAccepted::new(
-                        emitter.trader_id(),
-                        identity.strategy_id,
-                        identity.instrument_id,
-                        client_order_id,
-                        venue_order_id,
-                        account_id,
-                        UUID4::new(),
-                        ts_event,
-                        ts_init,
-                        false,
-                        None,
-                    );
-                    emitter.send_order_event(OrderEventAny::Accepted(accepted));
-                }
-
-                emit_delta(None);
-            }
-            BinanceExecutionType::Trade => {
-                let dedup_key = (order.symbol, order.trade_id);
-                let is_duplicate =
-                    dispatch_state.has_trade(&client_order_id, &dedup_key, seen_trade_ids);
-
-                if is_duplicate && !use_trade_lite {
-                    log::debug!(
-                        "Duplicate trade_id={} for {}, skipping",
-                        order.trade_id,
-                        order.symbol
-                    );
-                    return;
-                }
-
-                ensure_accepted_emitted(
-                    client_order_id,
-                    account_id,
-                    venue_order_id,
-                    &identity,
-                    emitter,
-                    dispatch_state,
-                    ts_init,
-                );
-
-                // Reconcile any venue-side qty/price adjustment before emitting
-                // the fill: fast-fill paths can deliver TRADE without a prior NEW.
-                emit_delta(Some(&order.cumulative_filled_qty));
-
-                if !use_trade_lite && !is_duplicate {
-                    let (last_qty, last_px, _, commission) =
-                        fill_fields.expect("TRADE fields validated before dispatch");
-
-                    let liquidity_side = if order.is_maker {
-                        LiquiditySide::Maker
-                    } else {
-                        LiquiditySide::Taker
-                    };
-
-                    let filled = OrderFilled::new(
-                        emitter.trader_id(),
-                        identity.strategy_id,
-                        instrument_id,
-                        client_order_id,
-                        venue_order_id,
-                        account_id,
-                        TradeId::new(order.trade_id.to_string()),
-                        identity.order_side,
-                        identity.order_type,
-                        last_qty,
-                        last_px,
-                        quote_currency,
-                        liquidity_side,
-                        UUID4::new(),
-                        ts_event,
-                        ts_init,
-                        false,
-                        venue_position_id,
-                        commission,
-                        None,
-                        None,
-                    );
-
-                    dispatch_state.insert_filled(client_order_id);
-                    emitter.send_order_event(OrderEventAny::Filled(filled));
-                    seen_trade_ids.lock().add(dedup_key);
-                }
-
-                drop(binding);
-
-                match parse_order_terminal_quantities(order) {
-                    Ok((orig_qty, cum_qty)) => {
-                        if orig_qty <= cum_qty {
-                            dispatch_state.cleanup_terminal_with_venue_order(
-                                client_order_id,
-                                instrument_id,
-                                venue_order_id,
-                            );
-                        }
-                    }
-                    Err(e) => log::error!("Failed to parse order terminal quantities: {e}"),
-                }
-            }
-            BinanceExecutionType::Canceled | BinanceExecutionType::Expired => {
-                ensure_accepted_emitted(
-                    client_order_id,
-                    account_id,
-                    venue_order_id,
-                    &identity,
-                    emitter,
-                    dispatch_state,
-                    ts_init,
-                );
-                record_terminal_execution(
-                    order,
-                    dispatch_state,
-                    client_order_id,
-                    venue_order_id,
-                    &identity,
-                    || emit_delta(Some(&order.cumulative_filled_qty)),
-                );
-                drop(binding);
-                dispatch_state.cleanup_terminal_with_venue_order(
-                    client_order_id,
-                    instrument_id,
-                    venue_order_id,
-                );
-
-                emit_order_canceled_or_expired(
-                    emitter,
-                    identity.strategy_id,
-                    identity.instrument_id,
-                    client_order_id,
-                    Some(venue_order_id),
-                    account_id,
-                    ts_event,
-                    ts_init,
-                    should_emit_expired(order, treat_expired_as_canceled),
-                );
-            }
-            BinanceExecutionType::Amendment => {
-                let quantity = match parse_required_quantity_at_precision(
-                    &order.original_qty,
-                    size_precision,
-                    "original_qty",
-                ) {
-                    Ok(quantity) => quantity,
-                    Err(e) => {
-                        log::error!("Failed to parse amendment quantity: {e}");
-                        return;
-                    }
-                };
-                let price = match parse_required_price_at_precision(
-                    &order.original_price,
-                    price_precision,
-                    "original_price",
-                ) {
-                    Ok(price) => price,
-                    Err(e) => {
-                        log::error!("Failed to parse amendment price: {e}");
-                        return;
-                    }
-                };
-
-                let ts_transaction = parse_millis_or_init(
-                    msg.transaction_time,
-                    "Futures amendment transaction time",
-                    ts_init,
-                );
-
-                if !record_order_amendment(
-                    dispatch_state,
-                    &mut binding,
-                    client_order_id,
-                    venue_order_id,
-                    quantity,
-                    price,
-                    ts_transaction,
-                ) {
-                    return;
-                }
-
-                let updated = OrderUpdated::new(
-                    emitter.trader_id(),
-                    identity.strategy_id,
-                    identity.instrument_id,
-                    client_order_id,
-                    quantity,
-                    UUID4::new(),
-                    order_update_time(identity.order_type, ts_transaction, ts_event),
-                    ts_init,
-                    false,
-                    Some(venue_order_id),
-                    Some(account_id),
-                    Some(price),
-                    None,
-                    None,
-                    false, // is_quote_quantity
-                    None,
-                );
-
-                dispatch_state.send_order_update(emitter, updated, ts_transaction);
-            }
-            BinanceExecutionType::Unknown => {
-                log::warn!(
-                    "Skipping unknown Futures execution type for {}",
-                    order.symbol
-                );
-            }
-            BinanceExecutionType::Calculated => {
-                log::warn!(
-                    "CALCULATED for non-exchange-generated order: symbol={}, client_order_id={}",
-                    order.symbol,
-                    order.client_order_id,
-                );
-            }
-        }
-    } else {
+    let Some(mut binding) = dispatch_state.order_identities.get_mut(&client_order_id) else {
         dispatch_untracked_order_update(
             msg,
             emitter,
@@ -658,7 +414,419 @@ pub(crate) fn dispatch_order_update(
             seen_trade_ids,
             ts_init,
         );
+        return;
+    };
+
+    // Serialize stream acknowledgment with recovery until the event is queued
+    let identity = binding.clone();
+
+    let recovered_qty = dispatch_state.recovered_order_qty(&client_order_id);
+    let emits_fill = !use_trade_lite || recovered_qty.is_some();
+    let fill_fields = if order.execution_type == BinanceExecutionType::Trade && emits_fill {
+        let Ok(fields) =
+            parse_order_fill_event_fields(order, price_precision, size_precision, bnfcr_currency)
+                .inspect_err(|e| log::error!("Failed to parse order fill event: {e}"))
+        else {
+            return;
+        };
+
+        Some(fields)
+    } else {
+        None
+    };
+
+    if !promote_algo_order_id(
+        dispatch_state,
+        Some(&identity),
+        client_order_id,
+        venue_order_id,
+        account_id,
+        ts_event,
+        ts_init,
+        emitter,
+    ) {
+        return;
     }
+
+    let mut emit_delta = |cumulative_filled_qty, reconciliation| {
+        emit_order_delta_if_changed(
+            &order.original_qty,
+            cumulative_filled_qty,
+            reconciliation,
+            None,
+            &order.original_price,
+            Some(&order.stop_price),
+            msg.transaction_time,
+            &mut binding,
+            client_order_id,
+            venue_order_id,
+            account_id,
+            price_precision,
+            size_precision,
+            ts_event,
+            ts_init,
+            emitter,
+            dispatch_state,
+        );
+    };
+
+    match order.execution_type {
+        BinanceExecutionType::New => {
+            dispatch_order_new(
+                emitter,
+                dispatch_state,
+                &identity,
+                client_order_id,
+                venue_order_id,
+                account_id,
+                ts_event,
+                ts_init,
+                || emit_delta(None, false),
+            );
+        }
+        BinanceExecutionType::Trade => {
+            if !dispatch_tracked_trade(
+                order,
+                emitter,
+                dispatch_state,
+                &identity,
+                client_order_id,
+                venue_order_id,
+                account_id,
+                quote_currency,
+                instrument_id,
+                venue_position_id,
+                ts_event,
+                ts_init,
+                use_trade_lite,
+                recovered_qty,
+                fill_fields,
+                seen_trade_ids,
+                emit_delta,
+            ) {
+                return;
+            }
+
+            drop(binding);
+            cleanup_filled_order(
+                order,
+                dispatch_state,
+                identity.order_type,
+                instrument_id,
+                client_order_id,
+                venue_order_id,
+            );
+        }
+        BinanceExecutionType::Canceled | BinanceExecutionType::Expired => {
+            ensure_accepted_emitted(
+                client_order_id,
+                account_id,
+                venue_order_id,
+                &identity,
+                emitter,
+                dispatch_state,
+                ts_init,
+            );
+            record_terminal_execution(
+                order,
+                dispatch_state,
+                client_order_id,
+                venue_order_id,
+                &identity,
+                || emit_delta(Some(&order.cumulative_filled_qty), false),
+            );
+            drop(binding);
+            dispatch_state.cleanup_terminal_with_venue_order(
+                client_order_id,
+                instrument_id,
+                venue_order_id,
+            );
+
+            emit_order_canceled_or_expired(
+                emitter,
+                identity.strategy_id,
+                identity.instrument_id,
+                client_order_id,
+                Some(venue_order_id),
+                account_id,
+                ts_event,
+                ts_init,
+                should_emit_expired(order, treat_expired_as_canceled),
+            );
+        }
+
+        BinanceExecutionType::Amendment => dispatch_order_amendment(
+            msg,
+            emitter,
+            dispatch_state,
+            &mut binding,
+            client_order_id,
+            venue_order_id,
+            account_id,
+            price_precision,
+            size_precision,
+            recovered_qty,
+            ts_event,
+            ts_init,
+        ),
+        BinanceExecutionType::Unknown => {
+            log::warn!(
+                "Skipping unknown Futures execution type for {}",
+                order.symbol
+            );
+        }
+        BinanceExecutionType::Calculated => {
+            log::warn!(
+                "CALCULATED for non-exchange-generated order: symbol={}, client_order_id={}",
+                order.symbol,
+                order.client_order_id,
+            );
+        }
+    }
+}
+
+#[expect(clippy::too_many_arguments)]
+fn dispatch_order_new(
+    emitter: &ExecutionEventEmitter,
+    dispatch_state: &WsDispatchState,
+    identity: &OrderIdentity,
+    client_order_id: ClientOrderId,
+    venue_order_id: VenueOrderId,
+    account_id: AccountId,
+    ts_event: UnixNanos,
+    ts_init: UnixNanos,
+    emit_delta: impl FnOnce(),
+) {
+    if dispatch_state.has_filled(&client_order_id) {
+        log::debug!("Skipping late New for filled order {client_order_id}");
+        return;
+    }
+
+    if dispatch_state.has_emitted_accepted(&client_order_id) {
+        log::debug!("Skipping duplicate Accepted for {client_order_id}");
+    } else {
+        dispatch_state.insert_accepted(client_order_id);
+
+        let accepted = OrderAccepted::new(
+            emitter.trader_id(),
+            identity.strategy_id,
+            identity.instrument_id,
+            client_order_id,
+            venue_order_id,
+            account_id,
+            UUID4::new(),
+            ts_event,
+            ts_init,
+            false,
+            None,
+        );
+
+        emitter.send_order_event(OrderEventAny::Accepted(accepted));
+    }
+
+    emit_delta();
+}
+
+#[expect(clippy::too_many_arguments)]
+fn dispatch_tracked_trade<'a>(
+    order: &'a OrderUpdateData,
+    emitter: &ExecutionEventEmitter,
+    dispatch_state: &WsDispatchState,
+    identity: &OrderIdentity,
+    client_order_id: ClientOrderId,
+    venue_order_id: VenueOrderId,
+    account_id: AccountId,
+    quote_currency: Currency,
+    instrument_id: InstrumentId,
+    venue_position_id: Option<PositionId>,
+    ts_event: UnixNanos,
+    ts_init: UnixNanos,
+    use_trade_lite: bool,
+    recovered_qty: Option<Quantity>,
+    fill_fields: Option<(Quantity, Price, Currency, Option<Money>)>,
+    seen_trade_ids: &Arc<Mutex<FifoCache<(ustr::Ustr, i64), DEDUP_CAPACITY>>>,
+    mut emit_delta: impl FnMut(Option<&'a str>, bool),
+) -> bool {
+    let dedup_key = (order.symbol, order.trade_id);
+    let is_duplicate = dispatch_state.has_trade(&client_order_id, &dedup_key, seen_trade_ids);
+
+    let recovered_close = is_duplicate
+        && recovered_qty.is_some()
+        && parse_order_terminal_quantities(order)
+            .is_ok_and(|(qty, filled)| qty > Decimal::ZERO && qty == filled);
+
+    if is_duplicate && !use_trade_lite && recovered_qty.is_none() {
+        log::debug!(
+            "Duplicate trade_id={} for {}, skipping",
+            order.trade_id,
+            order.symbol
+        );
+        return false;
+    }
+
+    ensure_accepted_emitted(
+        client_order_id,
+        account_id,
+        venue_order_id,
+        identity,
+        emitter,
+        dispatch_state,
+        ts_init,
+    );
+
+    // Reconcile any venue-side qty/price adjustment before emitting
+    // the fill: fast-fill paths can deliver TRADE without a prior NEW.
+    if !is_duplicate || recovered_close || recovered_qty.is_none() {
+        emit_delta(Some(&order.cumulative_filled_qty), recovered_close);
+    }
+
+    if let Some((last_qty, last_px, _, commission)) = fill_fields
+        && !is_duplicate
+    {
+        let liquidity_side = if order.is_maker {
+            LiquiditySide::Maker
+        } else {
+            LiquiditySide::Taker
+        };
+
+        let filled = OrderFilled::new(
+            emitter.trader_id(),
+            identity.strategy_id,
+            instrument_id,
+            client_order_id,
+            venue_order_id,
+            account_id,
+            TradeId::new(order.trade_id.to_string()),
+            identity.order_side,
+            identity.order_type,
+            last_qty,
+            last_px,
+            quote_currency,
+            liquidity_side,
+            UUID4::new(),
+            ts_event,
+            ts_init,
+            false,
+            venue_position_id,
+            commission,
+            None,
+            None,
+        );
+
+        dispatch_state.insert_filled(client_order_id);
+        emitter.send_order_event(OrderEventAny::Filled(filled));
+        seen_trade_ids.lock().add(dedup_key);
+    }
+
+    true
+}
+
+fn cleanup_filled_order(
+    order: &OrderUpdateData,
+    dispatch_state: &WsDispatchState,
+    order_type: OrderType,
+    instrument_id: InstrumentId,
+    client_order_id: ClientOrderId,
+    venue_order_id: VenueOrderId,
+) {
+    match parse_order_terminal_quantities(order) {
+        Ok((orig_qty, cum_qty)) => {
+            if orig_qty <= cum_qty && (orig_qty > Decimal::ZERO || !is_algo_order_type(order_type))
+            {
+                dispatch_state.cleanup_terminal_with_venue_order(
+                    client_order_id,
+                    instrument_id,
+                    venue_order_id,
+                );
+            }
+        }
+        Err(e) => log::error!("Failed to parse order terminal quantities: {e}"),
+    }
+}
+
+#[expect(clippy::too_many_arguments)]
+fn dispatch_order_amendment(
+    msg: &BinanceFuturesOrderUpdateMsg,
+    emitter: &ExecutionEventEmitter,
+    dispatch_state: &WsDispatchState,
+    identity: &mut OrderIdentity,
+    client_order_id: ClientOrderId,
+    venue_order_id: VenueOrderId,
+    account_id: AccountId,
+    price_precision: u8,
+    size_precision: u8,
+    recovered_qty: Option<Quantity>,
+    ts_event: UnixNanos,
+    ts_init: UnixNanos,
+) {
+    let order = &msg.order;
+
+    let quantity = match parse_required_quantity_at_precision(
+        &order.original_qty,
+        size_precision,
+        "original_qty",
+    ) {
+        Ok(quantity) => quantity,
+        Err(e) => {
+            log::error!("Failed to parse amendment quantity: {e}");
+            return;
+        }
+    };
+
+    let price = match parse_required_price_at_precision(
+        &order.original_price,
+        price_precision,
+        "original_price",
+    ) {
+        Ok(price) => price,
+        Err(e) => {
+            log::error!("Failed to parse amendment price: {e}");
+            return;
+        }
+    };
+
+    let ts_transaction = parse_millis_or_init(
+        msg.transaction_time,
+        "Futures amendment transaction time",
+        ts_init,
+    );
+
+    if recovered_qty.is_some_and(|filled| quantity <= filled) {
+        return;
+    }
+
+    if !record_order_amendment(
+        dispatch_state,
+        identity,
+        client_order_id,
+        venue_order_id,
+        quantity,
+        price,
+        ts_transaction,
+    ) {
+        return;
+    }
+
+    let updated = OrderUpdated::new(
+        emitter.trader_id(),
+        identity.strategy_id,
+        identity.instrument_id,
+        client_order_id,
+        quantity,
+        UUID4::new(),
+        order_update_time(identity.order_type, ts_transaction, ts_event),
+        ts_init,
+        false,
+        Some(venue_order_id),
+        Some(account_id),
+        Some(price),
+        None,
+        None,
+        false, // is_quote_quantity
+        None,
+    );
+
+    dispatch_state.send_order_update(emitter, updated, ts_transaction);
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -811,7 +979,10 @@ fn dispatch_untracked_trade(
         venue_position_id,
         ts_init,
     ) {
-        Ok(fill) => Some(fill),
+        Ok(mut fill) => {
+            fill.client_order_id = Some(client_order_id);
+            Some(fill)
+        }
         Err(e) => {
             log::error!("Failed to parse fill report: {e}");
             None
@@ -974,7 +1145,7 @@ fn dispatch_terminal_order_qty(
     let child = VenueOrderId::new(msg.order.order_id.to_string());
 
     if let Some(strategy_id) =
-        dispatch_state.take_terminal_update(&client_order_id, child, quantity)
+        dispatch_state.take_terminal_update(&client_order_id, child, quantity, None)
     {
         let ts_event = parse_millis_or_init(msg.event_time, "Futures child event time", ts_init);
         emit_order_qty_updated(
@@ -1053,6 +1224,7 @@ fn parse_order_terminal_quantities(order: &OrderUpdateData) -> anyhow::Result<(D
 fn emit_order_delta_if_changed(
     original_qty: &str,
     cumulative_filled_qty: Option<&str>,
+    reconciliation: bool,
     last_qty: Option<Quantity>,
     original_price: &str,
     stop_price: Option<&str>,
@@ -1073,6 +1245,16 @@ fn emit_order_delta_if_changed(
     };
 
     let venue_qty = parse_quantity_at_precision(original_qty, size_precision);
+    if let Some(qty) = venue_qty
+        && ((qty.is_zero() && is_algo_order_type(identity.order_type))
+            || (!reconciliation
+                && dispatch_state
+                    .recovered_order_qty(&client_order_id)
+                    .is_some_and(|filled| qty <= filled)))
+    {
+        return;
+    }
+
     let qty_changed = matches!(venue_qty, Some(q) if q != submitted_qty);
 
     let mut updated_price = identity.price.and_then(|submitted_price| {
@@ -1092,23 +1274,17 @@ fn emit_order_delta_if_changed(
     if let Some(last) = dispatch_state.last_order_update_ts(&client_order_id)
         && last >= ts_transaction
     {
-        let cumulative =
-            cumulative_filled_qty.and_then(|qty| parse_quantity_at_precision(qty, size_precision));
-        let terminal_resize = qty_changed && cumulative == venue_qty;
-
-        let requires_upsize =
-            cumulative
-                .or(last_qty)
-                .zip(venue_qty)
-                .is_some_and(|(filled, qty)| {
-                    qty > submitted_qty
-                        && (submitted_qty..=qty).contains(&filled)
-                        && (cumulative.is_some()
-                            || filled > submitted_qty
-                            || dispatch_state.has_filled(&client_order_id))
-                });
-
-        if last > ts_transaction || !(terminal_resize || requires_upsize) {
+        if last > ts_transaction
+            || !requires_fill_resize(
+                cumulative_filled_qty,
+                last_qty,
+                venue_qty,
+                submitted_qty,
+                size_precision,
+                dispatch_state,
+                client_order_id,
+            )
+        {
             return;
         }
 
@@ -1155,7 +1331,7 @@ fn emit_order_delta_if_changed(
         UUID4::new(),
         order_update_time(identity.order_type, ts_transaction, ts_event),
         ts_init,
-        false,
+        reconciliation,
         Some(venue_order_id),
         Some(account_id),
         event_price,
@@ -1166,6 +1342,34 @@ fn emit_order_delta_if_changed(
     );
 
     dispatch_state.send_order_update(emitter, updated, ts_transaction);
+}
+
+fn requires_fill_resize(
+    cumulative_filled_qty: Option<&str>,
+    last_qty: Option<Quantity>,
+    venue_qty: Option<Quantity>,
+    submitted_qty: Quantity,
+    size_precision: u8,
+    dispatch_state: &WsDispatchState,
+    client_order_id: ClientOrderId,
+) -> bool {
+    let cumulative =
+        cumulative_filled_qty.and_then(|qty| parse_quantity_at_precision(qty, size_precision));
+
+    if venue_qty.is_some_and(|qty| qty != submitted_qty) && cumulative == venue_qty {
+        return true;
+    }
+
+    cumulative
+        .or(last_qty)
+        .zip(venue_qty)
+        .is_some_and(|(filled, qty)| {
+            qty > submitted_qty
+                && (submitted_qty..=qty).contains(&filled)
+                && (cumulative.is_some()
+                    || filled > submitted_qty
+                    || dispatch_state.has_filled(&client_order_id))
+        })
 }
 
 fn record_order_amendment(
@@ -1263,6 +1467,8 @@ pub(crate) fn dispatch_trade_lite(
 
     let identity = binding.clone();
 
+    let venue_order_id = VenueOrderId::new(msg.order_id.to_string());
+
     let (last_qty, last_px) =
         match parse_trade_lite_fill_event_fields(msg, price_precision, size_precision) {
             Ok(fields) => fields,
@@ -1271,8 +1477,6 @@ pub(crate) fn dispatch_trade_lite(
                 return;
             }
         };
-
-    let venue_order_id = VenueOrderId::new(msg.order_id.to_string());
 
     if !promote_algo_order_id(
         dispatch_state,
@@ -1303,6 +1507,7 @@ pub(crate) fn dispatch_trade_lite(
     emit_order_delta_if_changed(
         &msg.original_qty,
         None,
+        false,
         Some(last_qty),
         &msg.original_price,
         None,
@@ -1979,7 +2184,7 @@ fn algo_actual_order_id(algo_data: &AlgoOrderUpdateData) -> Option<VenueOrderId>
 }
 
 #[expect(clippy::too_many_arguments)]
-fn emit_order_qty_updated(
+pub(super) fn emit_order_qty_updated(
     emitter: &ExecutionEventEmitter,
     strategy_id: StrategyId,
     instrument_id: InstrumentId,
@@ -2108,6 +2313,29 @@ fn resolve_instrument_metadata(
         price_precision,
         size_precision,
     ))
+}
+
+pub(super) fn resolve_child_client_order_id(
+    state: &WsDispatchState,
+    id: ClientOrderId,
+    instrument_id: InstrumentId,
+    venue_order_id: VenueOrderId,
+) -> ClientOrderId {
+    if state.order_identities.contains_key(&id) {
+        return id;
+    }
+
+    state
+        .order_identities
+        .iter()
+        .find_map(|order| {
+            (order.instrument_id == instrument_id
+                && is_algo_order_type(order.order_type)
+                && state.promoted_algo_order_id(order.key()) == Some(venue_order_id))
+            .then_some(*order.key())
+        })
+        .or_else(|| state.terminal_algo_client_order_id(instrument_id, venue_order_id))
+        .unwrap_or(id)
 }
 
 #[expect(clippy::too_many_arguments)]

@@ -22,7 +22,7 @@ use std::{
     ops::RangeInclusive,
     rc::Rc,
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -217,6 +217,7 @@ pub struct BinanceFuturesExecutionClient {
     cancellation_token: CancellationToken,
     triggered_algo_order_ids: Arc<AtomicSet<ClientOrderId>>,
     ws_task: Arc<tokio::sync::Mutex<TaskSlot<()>>>,
+    dispatch_ctx: Weak<DispatchCtx>,
     recovery_lock: Arc<tokio::sync::Mutex<()>>,
     recovery_tx: Option<tokio::sync::mpsc::UnboundedSender<()>>,
     session_tasks: TaskGroup,
@@ -330,6 +331,7 @@ impl BinanceFuturesExecutionClient {
             cancellation_token: CancellationToken::new(),
             triggered_algo_order_ids: Arc::new(AtomicSet::new()),
             ws_task: Arc::new(tokio::sync::Mutex::new(TaskSlot::new())),
+            dispatch_ctx: Weak::new(),
             recovery_lock: Arc::new(tokio::sync::Mutex::new(())),
             recovery_tx: None,
             session_tasks,
@@ -1213,6 +1215,31 @@ impl BinanceFuturesExecutionClient {
         Ok(())
     }
 
+    fn create_dispatch_context(&mut self) -> Arc<DispatchCtx> {
+        let seen_trade_ids = self.dispatch_state.seen_trade_ids();
+
+        let dispatch_ctx = Arc::new(DispatchCtx {
+            recovery: Mutex::default(),
+            emitter: self.emitter.clone(),
+            http_client: self.http_client.clone(),
+            account_id: self.core.account_id,
+            product_type: self.product_type,
+            clock: self.clock,
+            dispatch_state: self.dispatch_state.clone(),
+            triggered_algo_ids: self.triggered_algo_order_ids.clone(),
+            use_position_ids: self.config.use_position_ids,
+            default_taker_fee: self.config.default_taker_fee,
+            bnfcr_currency: self.config.bnfcr_currency,
+            treat_expired_as_canceled: self.config.treat_expired_as_canceled,
+            use_trade_lite: self.config.use_trade_lite,
+            seen_trade_ids,
+            cancellation_token: self.cancellation_token.clone(),
+        });
+
+        self.dispatch_ctx = Arc::downgrade(&dispatch_ctx);
+        dispatch_ctx
+    }
+
     async fn await_dispatch_task(&self) -> anyhow::Result<()> {
         let _recovery_guard = self.recovery_lock.lock().await;
         let mut task_slot = self.ws_task.lock().await;
@@ -1933,24 +1960,7 @@ impl ExecutionClient for BinanceFuturesExecutionClient {
         let (recovery_tx, recovery_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
         self.recovery_tx = Some(recovery_tx.clone());
 
-        let seen_trade_ids = self.dispatch_state.seen_trade_ids();
-
-        let dispatch_ctx = Arc::new(DispatchCtx {
-            emitter: self.emitter.clone(),
-            http_client: self.http_client.clone(),
-            account_id: self.core.account_id,
-            product_type: self.product_type,
-            clock: self.clock,
-            dispatch_state: self.dispatch_state.clone(),
-            triggered_algo_ids: self.triggered_algo_order_ids.clone(),
-            use_position_ids: self.config.use_position_ids,
-            default_taker_fee: self.config.default_taker_fee,
-            bnfcr_currency: self.config.bnfcr_currency,
-            treat_expired_as_canceled: self.config.treat_expired_as_canceled,
-            use_trade_lite: self.config.use_trade_lite,
-            seen_trade_ids,
-            cancellation_token: self.cancellation_token.clone(),
-        });
+        let dispatch_ctx = self.create_dispatch_context();
 
         let ws_build_params = WsBuildParams {
             product_type: self.product_type,
@@ -1985,6 +1995,7 @@ impl ExecutionClient for BinanceFuturesExecutionClient {
             let listen_key_ref = self.listen_key.clone();
             let cancel = self.cancellation_token.clone();
             let recovery_tx = recovery_tx.clone();
+            let dispatch_ctx = dispatch_ctx.clone();
 
             self.session_tasks.spawn(async move {
                 let mut interval =
@@ -2011,13 +2022,12 @@ impl ExecutionClient for BinanceFuturesExecutionClient {
                                             "Listen key keepalive failed ({consecutive_failures}/{MAX_KEEPALIVE_FAILURES}): {e}",
                                         );
 
-                                        if consecutive_failures >= MAX_KEEPALIVE_FAILURES
-                                            && recovery_tx.send(()).is_err()
-                                        {
-                                            log::warn!(
-                                                "Recovery channel closed, keepalive exiting",
-                                            );
-                                            break;
+                                        if consecutive_failures >= MAX_KEEPALIVE_FAILURES {
+                                            dispatch_ctx.capture_recovery_orders();
+                                            if recovery_tx.send(()).is_err() {
+                                                log::warn!("Recovery channel closed, keepalive exiting");
+                                                break;
+                                            }
                                         }
                                     }
                                 }
@@ -2035,7 +2045,7 @@ impl ExecutionClient for BinanceFuturesExecutionClient {
         // Start listen key recovery driver task
         {
             let recovery_ctx = RecoveryCtx {
-                http_client: self.http_client.clone(),
+                report_client: self.recovery_report_client(),
                 listen_key: self.listen_key.clone(),
                 recovery_listen_key: self.recovery_listen_key.clone(),
                 ws_client: self.ws_client.clone(),
@@ -2336,10 +2346,11 @@ impl ExecutionClient for BinanceFuturesExecutionClient {
         let client = self.report_client();
         let algo_lookup = self.resolve_algo_lookup(cmd.client_order_id, cmd.params.as_ref());
         let command = cmd.clone();
+        let state = self.dispatch_state.clone();
         Some(ExecutionReportTask::new(
             async move {
                 client
-                    .collect_order_status_report(&command, algo_lookup)
+                    .collect_order_status_report(&command, algo_lookup, &state)
                     .await
             },
             Ok,
@@ -2378,9 +2389,11 @@ impl ExecutionClient for BinanceFuturesExecutionClient {
             .filter(|id| self.position_check_id.get() == Some(*id) && cmd.venue_order_id.is_none())
         else {
             let client = self.report_client();
+            let dispatch = cmd.venue_order_id.map(|_| self.dispatch_ctx.clone());
+            let use_position_ids = self.config.use_position_ids;
             return Some(ExecutionReportTask::new(
                 async move { client.collect_fill_reports(command, None).await },
-                |collected| Ok(collected.reports),
+                move |collected| collected.finish_targeted(dispatch, use_position_ids),
             ));
         };
 
@@ -2434,7 +2447,7 @@ impl ExecutionClient for BinanceFuturesExecutionClient {
     ) -> anyhow::Result<Option<OrderStatusReport>> {
         let algo_lookup = self.resolve_algo_lookup(cmd.client_order_id, cmd.params.as_ref());
         self.report_client()
-            .collect_order_status_report(cmd, algo_lookup)
+            .collect_order_status_report(cmd, algo_lookup, &self.dispatch_state)
             .await
     }
 
@@ -2455,11 +2468,11 @@ impl ExecutionClient for BinanceFuturesExecutionClient {
         &self,
         cmd: GenerateFillReports,
     ) -> anyhow::Result<Vec<FillReport>> {
-        Ok(self
-            .report_client()
+        let dispatch = cmd.venue_order_id.map(|_| self.dispatch_ctx.clone());
+        self.report_client()
             .collect_fill_reports(cmd, None)
             .await?
-            .reports)
+            .finish_targeted(dispatch, self.config.use_position_ids)
     }
 
     async fn generate_position_status_reports(
@@ -2735,6 +2748,7 @@ impl ExecutionClient for BinanceFuturesExecutionClient {
         let initial_update = dispatch_state.current_order_update(&cmd.client_order_id);
         let initial_child = dispatch_state.promoted_algo_order_id(&cmd.client_order_id);
 
+        let dispatch_ctx = self.dispatch_ctx.clone();
         self.spawn_task("query_order", async move {
             let filled_qty = cached.as_ref().map_or_else(
                 || Quantity::zero(instrument.size_precision()),
@@ -2792,7 +2806,7 @@ impl ExecutionClient for BinanceFuturesExecutionClient {
             };
 
             if !missing_fills && promotion.is_none() {
-                let _identity = dispatch_state
+                let identity = dispatch_state
                     .order_identities
                     .get_mut(&cmd.client_order_id);
                 ensure_unchanged()?;
@@ -2810,6 +2824,12 @@ impl ExecutionClient for BinanceFuturesExecutionClient {
                     report.quantity = order.quantity();
                 }
 
+                drop(identity);
+                dispatch_state.cleanup_unfilled_algo_order(
+                    Some(cmd.client_order_id),
+                    algo_id,
+                    &report,
+                );
                 report.venue_position_id = report.venue_position_id.filter(|_| use_position_ids);
                 emitter.send_order_status_report(report);
                 return Ok(());
@@ -2828,20 +2848,19 @@ impl ExecutionClient for BinanceFuturesExecutionClient {
             );
 
             let mut fills = if missing_fills {
-                Some(
-                    client
-                        .collect_order_fills(&instrument, &report, cached.as_ref(), cmd.command_id)
-                        .await?,
-                )
+                client
+                    .collect_order_fills(&instrument, &report, cached.as_ref(), cmd.command_id)
+                    .await?
             } else {
-                None
+                Vec::new()
             };
 
             if !use_position_ids {
-                report.venue_position_id = None;
-                clear_fill_position_ids(fills.as_deref_mut().unwrap_or_default());
+                clear_fill_position_ids(&mut fills);
             }
 
+            let dispatch = dispatch_ctx.upgrade();
+            let mut recovery = dispatch.as_ref().map(|ctx| ctx.recovery.lock());
             let mut identity = dispatch_state
                 .order_identities
                 .get_mut(&cmd.client_order_id);
@@ -2860,12 +2879,21 @@ impl ExecutionClient for BinanceFuturesExecutionClient {
                 )?;
             }
 
-            if let Some(fills) = fills {
-                emitter.send_order_with_fills(report, fills);
-            } else {
-                emitter.send_order_status_report(report);
+            if recovery
+                .as_mut()
+                .is_some_and(|state| state.defer_recovered_report(&report, &mut fills))
+            {
+                return Ok(());
             }
 
+            report.venue_position_id = report.venue_position_id.filter(|_| use_position_ids);
+
+            if missing_fills {
+                emitter.send_order_with_fills(report, fills);
+                return Ok(());
+            }
+
+            emitter.send_order_status_report(report);
             Ok(())
         });
 
@@ -3867,10 +3895,10 @@ impl BinanceFuturesExecutionClient {
     }
 }
 
-struct FuturesReportClient {
+pub(crate) struct FuturesReportClient {
     clock: &'static AtomicTime,
     account_id: AccountId,
-    http_client: BinanceFuturesHttpClient,
+    pub(super) http_client: BinanceFuturesHttpClient,
     config: Arc<BinanceExecutionClientConfig>,
     product_type: BinanceProductType,
 }
@@ -3880,6 +3908,7 @@ impl FuturesReportClient {
         &self,
         cmd: &GenerateOrderStatusReport,
         algo_lookup: BinanceFuturesAlgoLookup,
+        state: &WsDispatchState,
     ) -> anyhow::Result<Option<OrderStatusReport>> {
         let Some(instrument_id) = cmd.instrument_id else {
             log::warn!("generate_order_status_report requires instrument_id: {cmd}");
@@ -3910,7 +3939,61 @@ impl FuturesReportClient {
             None,
         )
         .await
-        .map(|result| result.map(|(report, _)| report))
+        .map(|result| {
+            result.map(|(report, algo)| {
+                let parent = algo.map(|order| VenueOrderId::new(order.algo_id.to_string()));
+                state.cleanup_unfilled_algo_order(cmd.client_order_id, parent, &report);
+                report
+            })
+        })
+    }
+
+    pub(super) async fn request_stream_order(
+        &self,
+        instrument_id: InstrumentId,
+        id: ClientOrderId,
+        order_type: OrderType,
+        unkeyed_filled_qty: Option<Quantity>,
+    ) -> anyhow::Result<Option<(OrderStatusReport, Option<VenueOrderId>)>> {
+        let instrument = self
+            .http_client
+            .instrument_reconciliation(&instrument_id)
+            .with_context(|| format!("Missing Binance Futures instrument {instrument_id}"))?;
+
+        let lookup = if is_algo_order_type(order_type) {
+            BinanceFuturesAlgoLookup::AlgoId
+        } else {
+            BinanceFuturesAlgoLookup::Skip
+        };
+
+        let params = order_query_params(instrument_id, Some(id), None)?;
+
+        let Some((report, algo)) = self
+            .request_order_status(
+                &instrument,
+                params,
+                Some(id),
+                None,
+                lookup,
+                unkeyed_filled_qty,
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+
+        if algo.as_ref().is_some_and(awaiting_algo_child) {
+            return Ok(None);
+        }
+
+        anyhow::ensure!(
+            report.client_order_id == Some(id),
+            "Binance Futures order does not match {id}"
+        );
+        Ok(Some((
+            report,
+            algo.map(|order| VenueOrderId::new(order.algo_id.to_string())),
+        )))
     }
 
     async fn request_order_status(
@@ -4530,7 +4613,7 @@ impl FuturesReportClient {
         Ok((reports, deferred_algos))
     }
 
-    async fn collect_order_fills(
+    pub(super) async fn collect_order_fills(
         &self,
         instrument: &InstrumentAny,
         report: &OrderStatusReport,
@@ -4981,7 +5064,7 @@ impl FuturesReportClient {
         let mut reports = Vec::with_capacity(trades.len());
 
         for trade in trades {
-            let result = self.generate_fill_report(&trade, instrument, ts_init);
+            let result = self.generate_fill_report(cmd, &trade, instrument, ts_init);
             match result {
                 Ok(report) => reports.push(report),
                 Err(e) if snapshot.is_some() && !e.is::<BinanceFuturesFillCommissionError>() => {
@@ -5159,6 +5242,7 @@ impl FuturesReportClient {
 
     fn generate_fill_report(
         &self,
+        cmd: &GenerateFillReports,
         trade: &BinanceUserTrade,
         instrument: &InstrumentAny,
         ts_init: UnixNanos,
@@ -5171,8 +5255,13 @@ impl FuturesReportClient {
             self.config.bnfcr_currency,
             ts_init,
         )?;
+        let hedge_leg = cmd.venue_order_id.is_some()
+            && matches!(
+                trade.position_side,
+                Some(BinancePositionSide::Long | BinancePositionSide::Short)
+            );
         report.venue_position_id = make_venue_position_id(
-            self.config.use_position_ids,
+            self.config.use_position_ids || hedge_leg,
             instrument.id(),
             trade.position_side,
         )?;
@@ -5400,7 +5489,7 @@ impl CollectedOpenOrderReports {
     }
 }
 
-fn clear_fill_position_ids(fills: &mut [FillReport]) {
+pub(super) fn clear_fill_position_ids(fills: &mut [FillReport]) {
     for fill in fills {
         fill.venue_position_id = None;
     }
@@ -5468,7 +5557,12 @@ fn order_report_position_id(
     make_venue_position_id(required, report.instrument_id, position_side)
 }
 
-fn validate_algo_execution(
+pub(super) fn awaiting_algo_child(algo: &BinanceFuturesAlgoOrder) -> bool {
+    algo.algo_status == Some(BinanceAlgoStatus::Triggering)
+        && algo.actual_order_id.as_deref().is_none_or(str::is_empty)
+}
+
+pub(super) fn validate_algo_execution(
     algo: &BinanceFuturesAlgoOrder,
     report: &OrderStatusReport,
     actual: Option<&BinanceFuturesOrder>,
@@ -5508,7 +5602,7 @@ fn validate_algo_execution(
     Ok(())
 }
 
-fn validate_report_quantity(report: &OrderStatusReport) -> anyhow::Result<()> {
+pub(super) fn validate_report_quantity(report: &OrderStatusReport) -> anyhow::Result<()> {
     anyhow::ensure!(
         report.filled_qty <= report.quantity,
         "Binance Futures filled quantity exceeds order quantity for {}",
@@ -5736,6 +5830,32 @@ struct CollectedFillReports {
 }
 
 impl CollectedFillReports {
+    fn finish_targeted(
+        mut self,
+        dispatch: Option<Weak<DispatchCtx>>,
+        use_position_ids: bool,
+    ) -> anyhow::Result<Vec<FillReport>> {
+        if let Some(ctx) = dispatch.and_then(|weak| weak.upgrade())
+            && let Some(fill) = self.reports.first()
+        {
+            anyhow::ensure!(
+                !ctx.recovery.lock().fill_blocked(
+                    fill.instrument_id,
+                    fill.venue_order_id,
+                    fill.venue_position_id,
+                    true
+                ),
+                "Binance Futures fill awaits stream recovery"
+            );
+        }
+
+        if !use_position_ids {
+            clear_fill_position_ids(&mut self.reports);
+        }
+
+        Ok(self.reports)
+    }
+
     fn validate_fills(&mut self, cache: &Cache, use_position_ids: bool) -> anyhow::Result<()> {
         let mut by_order = AHashMap::new();
 
@@ -6341,7 +6461,7 @@ struct OpenOrderStatusReport {
     clippy::too_many_arguments,
     reason = "the converter receives one cohesive set of report conversion inputs"
 )]
-fn create_algo_order_status_report_with_coverage(
+pub(super) fn create_algo_order_status_report_with_coverage(
     result: &BinanceFuturesAlgoOrderQueryResult,
     account_id: AccountId,
     instrument_id: InstrumentId,
@@ -6767,7 +6887,7 @@ fn is_instrument_for_product(instrument: &InstrumentAny, product_type: BinancePr
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::{
         cell::RefCell,
         collections::HashMap,
@@ -7397,7 +7517,12 @@ mod tests {
         assert!(client.pending_tasks.is_empty());
     }
 
-    fn test_execution_client(
+    pub(in crate::futures) fn test_report_client(base_url_http: String) -> FuturesReportClient {
+        let (client, _) = test_execution_client(base_url_http);
+        client.recovery_report_client()
+    }
+
+    pub(in crate::futures) fn test_execution_client(
         base_url_http: String,
     ) -> (BinanceFuturesExecutionClient, Rc<RefCell<Cache>>) {
         let cache = Rc::new(RefCell::new(Cache::default()));
@@ -7510,6 +7635,311 @@ mod tests {
         }
 
         panic!("timed out waiting for spawned Binance Futures execution tasks");
+    }
+
+    #[rstest]
+    #[case::unbound(false, false)]
+    #[case::bound(true, false)]
+    #[case::other_leg(true, true)]
+    #[tokio::test]
+    async fn test_query_order_keeps_close_behind_pending_open(
+        #[case] bound: bool,
+        #[case] other_leg: bool,
+    ) {
+        use serde_json::json;
+
+        use crate::futures::websocket::streams::messages::BinanceFuturesWsStreamsMessage;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (mut client, _) =
+            test_execution_client(format!("http://{}", listener.local_addr().unwrap()));
+        let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
+        let instrument_id = instrument.id();
+        client
+            .http_client
+            .cache_reconciliation_instrument(instrument);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        client.emitter.set_sender(tx);
+
+        if other_leg {
+            Arc::make_mut(&mut client.config).use_position_ids = false;
+        }
+
+        let ctx = client.create_dispatch_context();
+        let parent = ClientOrderId::from("stop");
+        let strategy = StrategyId::from("TEST-001");
+        let close = ClientOrderId::from("testOrder123");
+
+        for (id, order_type, order_side) in [
+            (parent, OrderType::StopLimit, OrderSide::Buy),
+            (close, OrderType::Limit, OrderSide::Sell),
+        ] {
+            client.dispatch_state.order_identities.insert(
+                id,
+                OrderIdentity {
+                    instrument_id,
+                    strategy_id: strategy,
+                    order_side,
+                    order_type,
+                    price: None,
+                    quantity: Quantity::from("0.001"),
+                    is_quote_quantity: false,
+                    venue_position_id: None,
+                },
+            );
+        }
+
+        let parent_id = VenueOrderId::from("2");
+
+        if bound {
+            client
+                .dispatch_state
+                .insert_algo_order_id(parent, parent_id);
+        }
+
+        ctx.capture_recovery_orders();
+        let mut buy: BinanceFuturesOrderUpdateMsg = serde_json::from_str(&load_fixture_string(
+            "futures/user_data_json/order_update_trade.json",
+        ))
+        .unwrap();
+        buy.order.symbol = Ustr::from("ETHUSDT");
+        buy.order.client_order_id = encode_broker_id(
+            &ClientOrderId::from("open"),
+            BINANCE_NAUTILUS_FUTURES_BROKER_ID,
+        );
+
+        if other_leg {
+            buy.order.position_side = BinancePositionSide::Short;
+        }
+
+        let (recovery_tx, _) = tokio::sync::mpsc::unbounded_channel();
+        dispatch_user_stream_message(
+            BinanceFuturesWsStreamsMessage::OrderUpdate(Box::new(buy)),
+            &ctx,
+            &recovery_tx,
+        );
+
+        let mut sell: Value = serde_json::from_str(&load_fixture_string(
+            "futures/http_json/order_response.json",
+        ))
+        .unwrap();
+        sell["symbol"] = json!("ETHUSDT");
+        sell["side"] = json!("SELL");
+        sell["reduceOnly"] = json!(true);
+
+        if other_leg {
+            sell["positionSide"] = json!("LONG");
+        }
+
+        sell["status"] = json!("FILLED");
+        sell["executedQty"] = json!("0.001");
+        let mut trade: Value =
+            serde_json::from_str(&load_fixture_string("futures/http_json/user_trade.json"))
+                .unwrap();
+        trade["symbol"] = sell["symbol"].clone();
+        trade["side"] = sell["side"].clone();
+        trade["positionSide"] = sell["positionSide"].clone();
+        trade["orderId"] = sell["orderId"].clone();
+        trade["buyer"] = json!(false);
+        trade["id"] = json!(12_345_679);
+        let canceled = json!({
+            "algoId": 2, "clientAlgoId": "stop", "algoType": "CONDITIONAL",
+            "orderType": "STOP", "symbol": "ETHUSDT", "side": "BUY", "positionSide": "BOTH",
+            "quantity": "0.001", "algoStatus": "CANCELED", "actualOrderId": "",
+            "actualQty": "0", "triggerPrice": "2000", "price": "2000",
+            "createTime": 1000, "updateTime": 2000
+        });
+        let app = axum::Router::new()
+            .route(
+                "/fapi/v1/algoOrder",
+                get(move || async move { Json(canceled) }),
+            )
+            .route("/fapi/v1/order", get(move || async move { Json(sell) }))
+            .route(
+                "/fapi/v1/userTrades",
+                get(move || async move { Json([trade]) }),
+            );
+
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        client
+            .query_order(QueryOrder::new(
+                TraderId::from("TESTER-001"),
+                Some(*BINANCE_CLIENT_ID),
+                strategy,
+                instrument_id,
+                close,
+                None,
+                UUID4::new(),
+                client.clock.get_time_ns(),
+                None,
+                None,
+                None,
+            ))
+            .unwrap();
+        wait_for_spawned_tasks(&client).await;
+
+        let targeted = GenerateFillReports::new(
+            UUID4::new(),
+            client.clock.get_time_ns(),
+            Some(instrument_id),
+            Some(VenueOrderId::from("12345678")),
+            None,
+            None,
+            None,
+            Some(UUID4::new()),
+            None,
+        );
+
+        let task = client.generate_fill_reports_task(&targeted).unwrap();
+        task.collection.await;
+        let collected = (task.finish)();
+        let direct = client.generate_fill_reports(targeted.clone()).await;
+
+        if other_leg {
+            server.abort();
+            assert!(matches!(rx.try_recv(),
+                Ok(ExecutionEvent::Report(ExecutionReport::OrderWithFills(report, fills)))
+                if report.client_order_id == Some(close) && report.venue_position_id.is_none()
+                    && fills.len() == 1 && fills[0].trade_id == TradeId::from("12345679")
+                    && fills[0].venue_position_id.is_none()));
+
+            for result in [collected, direct] {
+                let fills = result.unwrap();
+                assert_eq!(fills.len(), 1);
+                assert_eq!(fills[0].trade_id, TradeId::from("12345679"));
+                assert_eq!(fills[0].venue_position_id, None);
+            }
+
+            return;
+        }
+
+        assert!(rx.try_recv().is_err());
+
+        let blocked = collected.unwrap_err();
+        let direct = direct.unwrap_err();
+        assert_eq!(
+            blocked.to_string(),
+            "Binance Futures fill awaits stream recovery"
+        );
+        assert_eq!(direct.to_string(), blocked.to_string());
+
+        let report = client
+            .generate_order_status_report(&GenerateOrderStatusReport::new(
+                UUID4::new(),
+                client.clock.get_time_ns(),
+                Some(instrument_id),
+                Some(parent),
+                bound.then_some(parent_id),
+                Some(Params::new(
+                    [(
+                        BINANCE_VENUE_ORDER_ID_IS_ALGO_ID_PARAM.to_string(),
+                        Value::Bool(true),
+                    )]
+                    .into(),
+                )),
+                None,
+                None,
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.order_status, OrderStatus::Canceled);
+        assert!(client.dispatch_state.is_terminal(&parent));
+        let stream = futures_util::stream::pending();
+
+        let task = tokio::spawn(run_user_stream_dispatch(
+            stream,
+            ctx,
+            recovery_tx,
+            dispatch_user_stream_message,
+        ));
+        let mut events = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            for _ in 0..2 {
+                events.push(rx.recv().await.unwrap());
+            }
+        })
+        .await
+        .unwrap();
+
+        let ready = client.generate_fill_reports(targeted).await.unwrap();
+        server.abort();
+        task.abort();
+
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].trade_id, TradeId::from("12345679"));
+
+        assert!(matches!(events.as_slice(), [
+            ExecutionEvent::Report(ExecutionReport::OrderWithFills(open, buy)),
+            ExecutionEvent::Report(ExecutionReport::OrderWithFills(sell, fills)),
+        ] if open.client_order_id == Some(ClientOrderId::from("open"))
+            && buy.len() == 1 && buy[0].trade_id == TradeId::from("12345678")
+            && sell.client_order_id == Some(close)
+            && fills.len() == 1 && fills[0].trade_id == TradeId::from("12345679")));
+    }
+
+    #[rstest]
+    #[case::missing(None, "missing position_side")]
+    #[case::unknown(Some("OTHER"), "unknown position_side")]
+    #[tokio::test]
+    async fn test_targeted_fills_without_position_side(
+        #[case] side: Option<&str>,
+        #[case] error: &str,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (mut client, _) =
+            test_execution_client(format!("http://{}", listener.local_addr().unwrap()));
+        let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
+
+        let cmd = GenerateFillReports::new(
+            UUID4::new(),
+            client.clock.get_time_ns(),
+            Some(instrument.id()),
+            Some(VenueOrderId::from("12345678")),
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+
+        client
+            .http_client
+            .cache_reconciliation_instrument(instrument);
+        let mut trade: Value =
+            serde_json::from_str(&load_fixture_string("futures/http_json/user_trade.json"))
+                .unwrap();
+        trade["symbol"] = Value::from("ETHUSDT");
+        trade["orderId"] = Value::from(12_345_678);
+        trade["positionSide"] = Value::from(side);
+        let app = axum::Router::new().route(
+            "/fapi/v1/userTrades",
+            get(move || async move { Json([trade]) }),
+        );
+
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        for enabled in [true, false] {
+            Arc::make_mut(&mut client.config).use_position_ids = enabled;
+            let task = client.generate_fill_reports_task(&cmd).unwrap();
+            task.collection.await;
+
+            for result in [
+                (task.finish)(),
+                client.generate_fill_reports(cmd.clone()).await,
+            ] {
+                if enabled {
+                    assert_eq!(result.unwrap_err().to_string(), error);
+                } else {
+                    let reports = result.unwrap();
+                    assert_eq!(reports.len(), 1);
+                    assert_eq!(reports[0].trade_id, TradeId::from("12345678"));
+                    assert_eq!(reports[0].venue_position_id, None);
+                }
+            }
+        }
+
+        server.abort();
     }
 
     #[rstest]
