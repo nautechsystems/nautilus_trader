@@ -496,6 +496,34 @@ pub struct BinanceFundingRate {
     pub index_price: Option<String>,
 }
 
+/// Funding interval configuration from `GET /fapi/v1/fundingInfo` or `/dapi/v1/fundingInfo`.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BinanceFundingInfo {
+    /// Symbol name.
+    pub symbol: Ustr,
+    /// Settlement interval in hours (e.g. 1, 4, 8).
+    pub funding_interval_hours: u16,
+}
+
+#[cfg(test)]
+mod funding_info_tests {
+    use rstest::rstest;
+
+    use super::BinanceFundingInfo;
+
+    #[rstest]
+    fn test_deserialize_funding_info() {
+        let raw = r#"[{"symbol":"BTCUSDT","fundingIntervalHours":8,"adjustedFundingRateCap":"0.02000000"},{"symbol":"BTWUSDT","fundingIntervalHours":1}]"#;
+        let rows: Vec<BinanceFundingInfo> = serde_json::from_str(raw).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].symbol.as_str(), "BTCUSDT");
+        assert_eq!(rows[0].funding_interval_hours, 8);
+        assert_eq!(rows[1].symbol.as_str(), "BTWUSDT");
+        assert_eq!(rows[1].funding_interval_hours, 1);
+    }
+}
+
 pub(crate) struct BinanceFundingRateRow(pub(crate) Result<BinanceFundingRate, serde_json::Error>);
 
 impl<'de> Deserialize<'de> for BinanceFundingRateRow {

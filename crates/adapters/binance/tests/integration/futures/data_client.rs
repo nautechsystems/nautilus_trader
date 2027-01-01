@@ -7331,6 +7331,7 @@ async fn test_instrument_status_updates_do_not_overlap(#[case] poll_first: bool)
         &client.http_client,
         &client.config.instrument_provider,
         &client.instruments,
+        &client.funding_intervals,
         &client.status_cache,
         &client.instrument_update_lock,
         (&client.instrument_publish_lock, &client.cancellation_token),
