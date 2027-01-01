@@ -78,17 +78,14 @@ use crate::{
         enums::{KrakenOrderSide, KrakenOrderType, KrakenSpotTrigger, KrakenTimeInForce},
         order_params::{
             build_add_order_params, build_amend_order_params, build_cancel_order_params,
-            compute_ws_time_in_force, format_expire_time,
+            compute_ws_time_in_force, format_expire_time, trailing_stop_prices,
         },
         parse::truncate_cl_ord_id,
     },
     config::KrakenExecutionClientConfig,
     http::{
         KrakenSpotCancelOrderBatchParams, KrakenSpotCancelOrderParamsBuilder, KrakenSpotHttpClient,
-        spot::{
-            client::{KRAKEN_SPOT_DEFAULT_RATE_LIMIT_PER_SECOND, trailing_stop_prices},
-            models::SpotBatchOrderResponse,
-        },
+        spot::{client::KRAKEN_SPOT_DEFAULT_RATE_LIMIT_PER_SECOND, models::SpotBatchOrderResponse},
     },
     websocket::{
         dispatch::{
