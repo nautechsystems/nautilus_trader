@@ -4048,7 +4048,7 @@ async fn test_exec_client_batch_modify_venue_rejection_uses_amend_correlation() 
         );
     }
 
-    state.trade_batch_ret_code.store(110001, Ordering::Relaxed);
+    state.trade_batch_ret_code.store(10404, Ordering::Relaxed);
 
     let modifies = orders
         .into_iter()
@@ -4118,7 +4118,7 @@ async fn test_exec_client_batch_modify_venue_rejection_uses_amend_correlation() 
                 modify.client_order_id,
                 modify.strategy_id,
                 modify.venue_order_id,
-                "Too many visits.".to_string(),
+                "Category is not supported".to_string(),
                 Some(modify.command_id),
             )
         })

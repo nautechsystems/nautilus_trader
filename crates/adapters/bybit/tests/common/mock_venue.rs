@@ -1018,10 +1018,10 @@ pub(super) async fn handle_order_message(
         state.trade_order_ret_code.load(Ordering::Relaxed)
     };
 
-    let ret_msg = if ret_code == 0 {
-        "OK"
-    } else {
-        "Too many visits."
+    let ret_msg = match (op, ret_code) {
+        (_, 0) => "OK",
+        ("order.amend-batch", 10_404) => "Category is not supported",
+        _ => "Too many visits.",
     };
 
     let mut response = json!({

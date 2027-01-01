@@ -72,7 +72,7 @@ use nautilus_model::{
         AccountId, ClientId, ClientOrderId, InstrumentId, StrategyId, TradeId, Venue, VenueOrderId,
     },
     instruments::{Instrument, InstrumentAny},
-    orders::{Order, OrderAny, STOP_ORDER_TYPES, TRIGGERABLE_ORDER_TYPES},
+    orders::{INFLIGHT_TIMEOUT_REASON, Order, OrderAny, STOP_ORDER_TYPES, TRIGGERABLE_ORDER_TYPES},
     reports::{ExecutionMassStatus, FillReport, OrderStatusReport, PositionStatusReport},
     types::{AccountBalance, MarginBalance, Price, Quantity, quantity::QuantityRaw},
 };
@@ -120,10 +120,11 @@ use crate::{
     websocket::{
         client::{BybitWebSocketClient, ConnectionEpoch},
         dispatch::{
-            OrderIdentity, OrderStateSnapshot, PendingOperation, WsDispatchState,
-            cache_execution_fee_rates, cleanup_terminal, cleanup_terminal_when_ready,
-            dispatch_quote_market_rest_report, dispatch_ws_message, drain_pending_fast_executions,
-            ensure_order_events, flush_pending_fast_executions, has_pending_fast_execution,
+            OrderIdentity, OrderStateSnapshot, PendingAmendOrder, PendingAmendRequest,
+            PendingAmendRequests, PendingOperation, WsDispatchState, cache_execution_fee_rates,
+            cleanup_terminal, cleanup_terminal_when_ready, dispatch_quote_market_rest_report,
+            dispatch_ws_message, drain_pending_fast_executions, ensure_order_events,
+            flush_pending_fast_executions, has_pending_fast_execution,
             quote_market_executions_cover, quote_market_fill_matches, record_venue_order_id,
             record_venue_order_id_if_consistent,
         },
@@ -691,7 +692,7 @@ impl BybitExecutionClient {
         ))
     }
 
-    fn spawn_task<F>(&self, description: &'static str, fut: F)
+    fn spawn_task<F>(&self, description: &'static str, fut: F) -> bool
     where
         F: Future<Output = anyhow::Result<()>> + Send + 'static,
     {
@@ -703,7 +704,10 @@ impl BybitExecutionClient {
 
         if let Err(e) = self.pending_tasks.spawn(future) {
             log::warn!("Skipping Bybit {description} after shutdown began: {e}");
+            return false;
         }
+
+        true
     }
 
     fn abort_pending_tasks(&self) {
@@ -773,6 +777,7 @@ impl BybitExecutionClient {
         self.core.clear_session_established();
 
         if self.shutdown_errors.is_empty() {
+            *self.dispatch_state.pending_amend_requests.lock() = PendingAmendRequests::default();
             Ok(())
         } else {
             let errors = std::mem::take(&mut self.shutdown_errors);
@@ -1309,6 +1314,85 @@ impl BybitExecutionClient {
         if let Some(handler) = self.order_events.take() {
             msgbus::unsubscribe_order_events(ORDER_EVENTS_PATTERN.into(), &handler);
         }
+    }
+
+    fn register_batch_amend_requests(
+        &self,
+        modifies: &[ModifyOrder],
+        params: &[BybitWsAmendOrderParams],
+        req_ids: &[String],
+        chunk_limit: usize,
+        option_price_instrument: Option<InstrumentId>,
+    ) -> Vec<PendingAmendOrder> {
+        let _guard = self.dispatch_state.lock_order_lifecycle();
+        let orders: Vec<_> = modifies
+            .iter()
+            .map(|order| self.pending_amend_order(order))
+            .collect();
+        let mut pending = self.dispatch_state.pending_amend_requests.lock();
+        let chunks = orders.chunks(chunk_limit).zip(params.chunks(chunk_limit));
+        for (req_id, (orders, params)) in req_ids.iter().zip(chunks) {
+            let option_price_claimed = option_price_instrument.is_some()
+                && params.iter().any(|entry| entry.price.is_some());
+            pending.insert(
+                req_id,
+                PendingAmendRequest {
+                    orders: orders.to_vec(),
+                    batch: true,
+                    option_price_claimed,
+                },
+            );
+        }
+
+        orders
+    }
+
+    fn pending_amend_order(&self, command: &ModifyOrder) -> PendingAmendOrder {
+        let cache = self.core.cache();
+        let client_order_id = &command.client_order_id;
+
+        let order = cache.order(client_order_id).filter(|order| {
+            cache
+                .client_id(client_order_id)
+                .is_none_or(|id| *id == self.core.client_id)
+                && order.account_id() == Some(self.core.account_id)
+                && order.trader_id() == self.core.trader_id
+                && order.trader_id() == command.trader_id
+                && order.instrument_id() == command.instrument_id
+        });
+
+        let owner_strategy_id = order
+            .as_ref()
+            .filter(|order| Self::owns_amend_command(order, command))
+            .map(|order| order.strategy_id());
+
+        let bound_venue_order_id = order
+            .and_then(|order| order.venue_order_id())
+            .filter(|id| {
+                cache.venue_order_id(client_order_id) == Some(id)
+                    && cache.client_order_id(id) == Some(client_order_id)
+            })
+            .or_else(|| {
+                self.dispatch_state
+                    .order_venue_ids
+                    .get(client_order_id)
+                    .map(|id| *id)
+            });
+
+        PendingAmendOrder::new(command, owner_strategy_id, bound_venue_order_id)
+    }
+
+    fn owns_amend_command(order: &OrderAny, command: &ModifyOrder) -> bool {
+        // A pending update records command origin before routing. Its status can change before send.
+        let originating_event = order.events_ref().iter().rev().find(|event| {
+            event.causation_id() == Some(command.command_id)
+                && !matches!(event, OrderEventAny::ModifyRejected(rejected)
+                    if rejected.reconciliation && rejected.reason.as_str() == INFLIGHT_TIMEOUT_REASON)
+        });
+
+        matches!(originating_event, Some(OrderEventAny::PendingUpdate(pending))
+            if !pending.reconciliation
+                && pending.quantity.is_none_or(|quantity| Some(quantity) == command.quantity))
     }
 
     fn apply_instrument(
@@ -2970,28 +3054,35 @@ impl ExecutionClient for BybitExecutionClient {
 
         let ws_trade = self.ws_trade.clone();
         let dispatch_state = Arc::clone(&self.dispatch_state);
+        let req_id = UUID4::new().to_string();
+        let option_price_instrument = (product_type == BybitProductType::Option
+            && cmd.price.is_some())
+        .then_some(instrument_id);
 
-        self.spawn_task("modify_order", async move {
-            let req_id = UUID4::new().to_string();
-            let option_price_instrument = (product_type == BybitProductType::Option
-                && cmd.price.is_some())
-            .then_some(instrument_id);
-            dispatch_state.pending_requests.insert(
-                req_id.clone(),
-                (
-                    vec![client_order_id],
-                    vec![venue_order_id],
-                    PendingOperation::Amend,
-                    vec![Some(cmd.command_id)],
-                    option_price_instrument.map(|id| (id, vec![strategy_id])),
-                ),
+        {
+            let _guard = dispatch_state.lock_order_lifecycle();
+            let order = self.pending_amend_order(&cmd);
+            dispatch_state.pending_amend_requests.lock().insert(
+                &req_id,
+                PendingAmendRequest {
+                    orders: vec![order],
+                    batch: false,
+                    option_price_claimed: option_price_instrument.is_some(),
+                },
             );
+        }
 
+        let task_req_id = req_id.clone();
+
+        let spawned = self.spawn_task("modify_order", async move {
             if let Err(e) = ws_trade
-                .amend_order_with_id(params, req_id.clone(), option_price_instrument)
+                .amend_order_with_id(params, task_req_id.clone(), option_price_instrument)
                 .await
             {
-                dispatch_state.pending_requests.remove(&req_id);
+                dispatch_state
+                    .pending_amend_requests
+                    .lock()
+                    .remove(&task_req_id);
                 emitter.emit_order_modify_denied_event(
                     strategy_id,
                     instrument_id,
@@ -3005,6 +3096,13 @@ impl ExecutionClient for BybitExecutionClient {
 
             Ok(())
         });
+
+        if !spawned {
+            self.dispatch_state
+                .pending_amend_requests
+                .lock()
+                .remove(&req_id);
+        }
 
         Ok(())
     }
@@ -3029,12 +3127,9 @@ impl ExecutionClient for BybitExecutionClient {
         let clock = self.clock;
 
         let mut amend_params = Vec::with_capacity(cmd.modifies.len());
-        let mut strategy_ids = Vec::with_capacity(cmd.modifies.len());
-        let mut client_order_ids = Vec::with_capacity(cmd.modifies.len());
-        let mut venue_order_ids = Vec::with_capacity(cmd.modifies.len());
-        let mut command_ids = Vec::with_capacity(cmd.modifies.len());
+        let mut modifies = Vec::with_capacity(cmd.modifies.len());
 
-        for modify in &cmd.modifies {
+        for modify in cmd.modifies {
             let params = validate_option_batch_instrument(instrument_id, modify.instrument_id)
                 .map_err(|e| e.to_string())
                 .and_then(|()| {
@@ -3042,15 +3137,12 @@ impl ExecutionClient for BybitExecutionClient {
                         .validate_order_price(product_type, instrument_id, modify.price)
                         .map_err(|e| format!("{e:#}"))
                 })
-                .and_then(|()| Self::build_ws_amend_params(modify, product_type, raw_symbol));
+                .and_then(|()| Self::build_ws_amend_params(&modify, product_type, raw_symbol));
 
             match params {
                 Ok(params) => {
                     amend_params.push(params);
-                    strategy_ids.push(modify.strategy_id);
-                    client_order_ids.push(modify.client_order_id);
-                    venue_order_ids.push(modify.venue_order_id);
-                    command_ids.push(modify.command_id);
+                    modifies.push(modify);
                 }
                 Err(reason) => {
                     log::warn!(
@@ -3077,67 +3169,60 @@ impl ExecutionClient for BybitExecutionClient {
         let ws_trade = self.ws_trade.clone();
         let dispatch_state = Arc::clone(&self.dispatch_state);
 
-        self.spawn_task("batch_modify_orders", async move {
-            let req_ids = BybitWebSocketClient::batch_request_ids(product_type, amend_params.len());
-            let chunk_limit = batch_send_limit(product_type);
-            let option_price_instrument =
-                (product_type == BybitProductType::Option).then_some(instrument_id);
+        let req_ids = BybitWebSocketClient::batch_request_ids(product_type, amend_params.len());
+        let chunk_limit = batch_send_limit(product_type);
+        let option_price_instrument =
+            (product_type == BybitProductType::Option).then_some(instrument_id);
 
-            for (index, req_id) in req_ids.iter().enumerate() {
-                let start = index * chunk_limit;
-                let end = (start + chunk_limit).min(amend_params.len());
-                let range = start..end;
-                let option_amend_owners = option_price_instrument
-                    .filter(|_| {
-                        amend_params[range.clone()]
-                            .iter()
-                            .any(|entry| entry.price.is_some())
-                    })
-                    .map(|id| (id, strategy_ids[range.clone()].to_vec()));
+        let orders = self.register_batch_amend_requests(
+            &modifies,
+            &amend_params,
+            &req_ids,
+            chunk_limit,
+            option_price_instrument,
+        );
 
-                dispatch_state.pending_requests.insert(
-                    req_id.clone(),
-                    (
-                        client_order_ids[range.clone()].to_vec(),
-                        venue_order_ids[range.clone()].to_vec(),
-                        PendingOperation::Amend,
-                        command_ids[range].iter().copied().map(Some).collect(),
-                        option_amend_owners,
-                    ),
-                );
-            }
+        let task_req_ids = req_ids.clone();
 
+        let spawned = self.spawn_task("batch_modify_orders", async move {
             if let Err(e) = ws_trade
-                .batch_amend_orders_with_ids(amend_params, req_ids.clone(), option_price_instrument)
+                .batch_amend_orders_with_ids(
+                    amend_params,
+                    task_req_ids.clone(),
+                    option_price_instrument,
+                )
                 .await
             {
-                for req_id in req_ids {
-                    dispatch_state.pending_requests.remove(&req_id);
-                }
+                dispatch_state
+                    .pending_amend_requests
+                    .lock()
+                    .remove_batch(&task_req_ids);
 
                 let reason = e.to_string();
                 let ts_event = clock.get_time_ns();
 
-                for (((strategy_id, client_order_id), venue_order_id), command_id) in strategy_ids
-                    .into_iter()
-                    .zip(client_order_ids)
-                    .zip(venue_order_ids)
-                    .zip(command_ids)
-                {
+                for order in orders {
                     emitter.emit_order_modify_denied_event(
-                        strategy_id,
+                        order.strategy_id,
                         instrument_id,
-                        client_order_id,
-                        venue_order_id,
+                        order.client_order_id,
+                        order.venue_order_id,
                         &reason,
                         ts_event,
-                        Some(command_id),
+                        Some(order.command_id),
                     );
                 }
             }
 
             Ok(())
         });
+
+        if !spawned {
+            self.dispatch_state
+                .pending_amend_requests
+                .lock()
+                .remove_batch(&req_ids);
+        }
 
         Ok(())
     }
@@ -3698,6 +3783,8 @@ fn emit_cancel_confirmation(
 
         cleanup_terminal_when_ready(client_order_id, report.filled_qty, state);
     }
+
+    state.retire_amend_refusals(client_order_id);
 
     let canceled = OrderCanceled::new(
         emitter.trader_id(),
@@ -4817,6 +4904,10 @@ fn cache_reconciliation_order_identity(
         return Ok(());
     };
 
+    if report.order_status.is_closed() && report.order_status != OrderStatus::Filled {
+        state.retire_amend_refusals(client_order_id);
+    }
+
     if !state.fast_execution {
         if report.order_status.is_closed() {
             cleanup_terminal_when_ready(client_order_id, report.filled_qty, state);
@@ -5012,10 +5103,13 @@ mod tests {
             execution::{
                 BatchCancelOrders, BatchModifyOrders, CancelAllOrders, CancelOrder,
                 ExecutionReport, GeneratePositionStatusReportsBuilder, ModifyOrder, SubmitOrder,
-                SubmitOrderList,
+                SubmitOrderList, TradingCommand,
             },
         },
-        msgbus::switchboard::get_event_order_topic,
+        msgbus::{
+            TypedIntoHandler,
+            switchboard::{MessagingSwitchboard, get_event_order_topic},
+        },
         testing::{wait_until, wait_until_async},
     };
     use nautilus_core::{Params, UUID4};
@@ -5023,6 +5117,8 @@ mod tests {
     use nautilus_live::{
         ExecutionClientCore, SocketReconnectRegistry, SocketReconnectRequestOutcome,
         manager::{ExecutionManager, ExecutionManagerConfig},
+        runner::AsyncRunner,
+        testing::ExecutionHarness,
     };
     use nautilus_model::{
         accounts::{AccountAny, MarginAccount},
@@ -5037,8 +5133,10 @@ mod tests {
         types::{Money, Quantity},
     };
     use nautilus_testkit::clock::with_clock_hold;
+    use nautilus_trading::strategy::Strategy;
     use rstest::rstest;
     use rust_decimal_macros::dec;
+    use serde_json::{Value, json};
 
     use super::*;
     use crate::{
@@ -5103,6 +5201,7 @@ mod tests {
     enum StartupSocketEvent {
         Login,
         Subscribe { topic: String, authenticated: bool },
+        Amend(serde_json::Value),
         Closed,
     }
 
@@ -5189,6 +5288,9 @@ mod tests {
                                 let topic = value["args"][0].as_str().unwrap().to_owned();
                                 let event = StartupSocketEvent::Subscribe { topic, authenticated };
                                 events.send((connection, event)).unwrap();
+                            }
+                            Some("order.amend" | "order.amend-batch") => {
+                                events.send((connection, StartupSocketEvent::Amend(value))).unwrap();
                             }
                             _ => {}
                         }
@@ -8526,6 +8628,7 @@ mod tests {
         cache_fee_rates(&client, instrument_id);
         let client_order_id = ClientOrderId::from("client-1");
         let order = OrderTestBuilder::new(OrderType::Limit)
+            .trader_id(client.core.trader_id)
             .instrument_id(instrument_id)
             .client_order_id(client_order_id)
             .side(OrderSide::Buy)
@@ -8538,6 +8641,966 @@ mod tests {
         report.quantity = Quantity::from("0.010");
         report.price = Some(Price::from("30000.0"));
         (client, cache, order, report)
+    }
+
+    fn restored_order_harness(
+        fast: bool,
+        accepted: bool,
+    ) -> (
+        BybitExecutionClient,
+        ExecutionHarness,
+        OrderStatusReport,
+        tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+    ) {
+        let (mut client, _, mut order, report) = restored_order_client(fast);
+        let account_id = client.core.account_id;
+        let instrument = client.http_client.instruments_cache.load()
+            [&order.instrument_id().symbol.inner()]
+            .clone();
+
+        let harness = ExecutionHarness::new(
+            client.core.trader_id,
+            *BYBIT_CLIENT_ID,
+            account_id,
+            instrument,
+        );
+
+        client.core = ExecutionClientCore::new(
+            client.core.trader_id,
+            *BYBIT_CLIENT_ID,
+            *BYBIT_VENUE,
+            OmsType::Netting,
+            account_id,
+            AccountType::Margin,
+            None,
+            harness.cache().clone(),
+        );
+
+        register_startup_account(harness.cache(), account_id);
+        order
+            .apply(TestOrderEventStubs::submitted(&order, account_id))
+            .unwrap();
+
+        if accepted {
+            order
+                .apply(TestOrderEventStubs::accepted(
+                    &order,
+                    account_id,
+                    report.venue_order_id,
+                ))
+                .unwrap();
+        }
+
+        harness
+            .cache()
+            .borrow_mut()
+            .add_order(
+                order.clone(),
+                None,
+                accepted.then_some(*BYBIT_CLIENT_ID),
+                false,
+            )
+            .unwrap();
+        client.start().unwrap();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        client.emitter.set_sender(tx);
+
+        if accepted {
+            reconcile_report(&client, &report);
+        }
+
+        client
+            .dispatch_state
+            .seed_restored_order_snapshot(&order, report.ts_last);
+
+        (client, harness, report, rx)
+    }
+
+    fn restored_amend_command(
+        harness: &ExecutionHarness,
+        order: &OrderAny,
+        quantity: Option<Quantity>,
+        price: Option<Price>,
+    ) -> ModifyOrder {
+        restored_amend_command_as(harness, order, order.strategy_id(), quantity, price)
+    }
+
+    fn restored_amend_command_as(
+        harness: &ExecutionHarness,
+        order: &OrderAny,
+        strategy_id: StrategyId,
+        quantity: Option<Quantity>,
+        price: Option<Price>,
+    ) -> ModifyOrder {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let endpoint = MessagingSwitchboard::risk_engine_queue_execute();
+        msgbus::register_trading_command_endpoint(
+            endpoint,
+            TypedIntoHandler::from(move |cmd| {
+                tx.send(cmd).unwrap();
+            }),
+        );
+
+        let mut strategy = harness.register_exec_tester(strategy_id, order.quantity());
+        strategy
+            .modify_order(
+                order.client_order_id(),
+                quantity,
+                price,
+                None,
+                Some(harness.client_id()),
+                None,
+            )
+            .unwrap();
+
+        let TradingCommand::ModifyOrder(command) = rx.try_recv().unwrap() else {
+            panic!("expected a strategy amendment command");
+        };
+
+        assert_eq!(
+            harness
+                .cache()
+                .borrow()
+                .order(&order.client_order_id())
+                .unwrap()
+                .pending_command_ids(Some(OrderStatus::PendingUpdate))
+                .last(),
+            Some(&command.command_id),
+        );
+        command
+    }
+
+    fn register_restored_amend(
+        client: &BybitExecutionClient,
+        amend: &ModifyOrder,
+        request_id: &str,
+    ) {
+        client.dispatch_state.pending_amend_requests.lock().insert(
+            request_id,
+            PendingAmendRequest {
+                orders: vec![client.pending_amend_order(amend)],
+                batch: false,
+                option_price_claimed: false,
+            },
+        );
+    }
+
+    fn amend_refusal(request_id: &str, venue_order_id: Option<VenueOrderId>) -> BybitWsMessage {
+        let mut response: Value =
+            serde_json::from_str(&load_test_json("ws_order_response.json")).unwrap();
+        response["op"] = json!("order.amend");
+        response["reqId"] = json!(request_id);
+        response["retCode"] = json!(110_001);
+        response["retMsg"] = json!("Order does not exist");
+        response["data"] =
+            venue_order_id.map_or_else(|| json!({}), |id| json!({"orderId": id.as_str()}));
+        BybitWsMessage::OrderResponse(serde_json::from_value(response).unwrap())
+    }
+
+    fn restored_execution(
+        report: &OrderStatusReport,
+        trade_id: TradeId,
+        leaves_qty: &str,
+        fast: bool,
+    ) -> BybitWsMessage {
+        let file = if fast {
+            "ws_account_execution_fast.json"
+        } else {
+            "ws_account_execution.json"
+        };
+
+        let mut execution: Value = serde_json::from_str(&load_test_json(file)).unwrap();
+        let row = &mut execution["data"][0];
+        row["symbol"] = json!("BTCUSDT");
+        row["orderId"] = json!(report.venue_order_id.as_str());
+        row["orderLinkId"] = json!(report.client_order_id.unwrap().as_str());
+        row["side"] = json!("Buy");
+        row["execId"] = json!(trade_id.as_str());
+        row["execQty"] = json!("0.010");
+        row["execPrice"] = json!("30000.0");
+
+        if fast {
+            BybitWsMessage::AccountExecutionFast(serde_json::from_value(execution).unwrap())
+        } else {
+            row["leavesQty"] = json!(leaves_qty);
+            BybitWsMessage::AccountExecution(serde_json::from_value(execution).unwrap())
+        }
+    }
+
+    #[rstest]
+    #[case::single("order.amend", 110_001, None, false, false)]
+    #[case::whole_batch("order.amend-batch", 10_404, None, false, false)]
+    #[case::batch_item("order.amend-batch", 0, Some(110_001), false, false)]
+    #[case::ambiguous_single("order.amend", 10_016, None, false, false)]
+    #[case::ambiguous_batch("order.amend-batch", 10_016, None, false, false)]
+    #[case::ambiguous_batch_item("order.amend-batch", 0, Some(10_016), false, false)]
+    #[case::restored_after_registration("order.amend", 110_001, None, false, true)]
+    #[case::fast("order.amend", 110_001, None, true, false)]
+    #[tokio::test]
+    async fn test_ws_amend_refusal_after_final_trade(
+        #[case] operation: &str,
+        #[case] code: i64,
+        #[case] item_code: Option<i64>,
+        #[case] fast: bool,
+        #[case] restore_after_registration: bool,
+    ) {
+        let (route, mut socket) = StartupSocket::route(Some(AUTH_ACCEPTED));
+        let router = Router::new().route("/v5/trade", route);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let (mut client, harness, report, mut rx) = restored_order_harness(fast, true);
+        client.ws_trade = BybitWebSocketClient::new_trade(
+            BybitEnvironment::Testnet,
+            client.http_client.clone(),
+            Some(format!("ws://{addr}/v5/trade")),
+            client.config.heartbeat_interval_secs,
+            client.config.transport_backend,
+            None,
+        );
+        let epoch = client.ws_trade.connect_with_epoch().await.unwrap();
+        client
+            .ws_trade
+            .require_authenticated_on(&epoch)
+            .await
+            .unwrap();
+        assert_eq!(socket.next_event().await, StartupSocketEvent::Login);
+        assert!(!harness.exec_engine().borrow().config().allow_overfills);
+
+        let client_order_id = report.client_order_id.unwrap();
+        let order = harness
+            .cache()
+            .borrow()
+            .order(&client_order_id)
+            .unwrap()
+            .clone();
+        let mut amend =
+            restored_amend_command(&harness, &order, Some(Quantity::from("0.020")), None);
+        amend.venue_order_id = None;
+        let command_id = amend.command_id;
+        let is_batch = operation == "order.amend-batch";
+        let per_item = item_code.is_some();
+
+        if restore_after_registration {
+            client
+                .dispatch_state
+                .order_identities
+                .remove(&client_order_id);
+        }
+
+        let mut sibling = amend.clone();
+        sibling.client_order_id = ClientOrderId::from("O-AMEND-SIBLING");
+        sibling.venue_order_id = Some(VenueOrderId::from("V-AMEND-SIBLING"));
+        sibling.strategy_id = StrategyId::from("AMEND-SIBLING-001");
+        sibling.command_id = UUID4::new();
+
+        if per_item {
+            client.dispatch_state.order_identities.insert(
+                sibling.client_order_id,
+                OrderIdentity {
+                    instrument_id: sibling.instrument_id,
+                    strategy_id: sibling.strategy_id,
+                    order_side: order.order_side(),
+                    order_type: order.order_type(),
+                    venue_position_id: None,
+                },
+            );
+        }
+
+        if is_batch {
+            let mut modifies = Vec::new();
+            modifies.extend(per_item.then_some(sibling.clone()));
+            modifies.push(amend);
+            client
+                .batch_modify_orders(BatchModifyOrders::new(
+                    order.trader_id(),
+                    Some(*BYBIT_CLIENT_ID),
+                    order.strategy_id(),
+                    order.instrument_id(),
+                    modifies,
+                    UUID4::new(),
+                    UnixNanos::default(),
+                    None,
+                    None,
+                    None,
+                ))
+                .unwrap();
+        } else {
+            client.modify_order(amend).unwrap();
+        }
+
+        let StartupSocketEvent::Amend(request) = socket.next_event().await else {
+            panic!("expected the amendment request");
+        };
+
+        assert_eq!(request["op"], operation);
+        let args = &request["args"][0];
+        let order_arg = if is_batch {
+            &args["request"][usize::from(per_item)]
+        } else {
+            args
+        };
+
+        assert_eq!(order_arg["orderLinkId"], client_order_id.as_str());
+        assert!(order_arg.get("orderId").is_none());
+        assert_eq!(order_arg["qty"], "0.020");
+
+        if restore_after_registration {
+            reconcile_report(&client, &report);
+            assert!(
+                client
+                    .dispatch_state
+                    .order_identities
+                    .contains_key(&client_order_id)
+            );
+        }
+
+        let mut filled = restored_order_message(BybitOrderStatus::Filled, "30000", "1700000006000");
+
+        let BybitWsMessage::AccountOrder(msg) = &mut filled else {
+            unreachable!()
+        };
+
+        msg.data[0].cum_exec_qty = "0.010".to_string();
+        dispatch_restored(&client, &filled);
+        assert!(rx.try_recv().is_err());
+
+        let trade_id = TradeId::from("T-AMEND-FILL");
+        dispatch_restored(&client, &restored_execution(&report, trade_id, "0", fast));
+        let fill = rx.try_recv().unwrap();
+        assert!(
+            matches!(&fill, ExecutionEvent::Order(OrderEventAny::Filled(event))
+            if event.trade_id == trade_id && event.last_qty == Quantity::from("0.010"))
+                || matches!(&fill, ExecutionEvent::Report(ExecutionReport::Fill(report))
+                    if fast && report.trade_id == trade_id && report.last_qty == Quantity::from("0.010"))
+        );
+        AsyncRunner::handle_exec_event(fill);
+        assert!(rx.try_recv().is_err());
+        assert!(
+            harness
+                .cache()
+                .borrow()
+                .order(&client_order_id)
+                .unwrap()
+                .is_pending_update()
+        );
+        assert!(
+            !client
+                .dispatch_state
+                .order_identities
+                .contains_key(&client_order_id)
+        );
+
+        let reason = if code == 10_404 {
+            "category is not correct/supported"
+        } else {
+            "Order does not exist"
+        };
+
+        let mut response: Value =
+            serde_json::from_str(&load_test_json("ws_order_response.json")).unwrap();
+        response["op"] = json!(operation);
+        response["reqId"] = request["reqId"].clone();
+        response["retCode"] = json!(code);
+        response["retMsg"] = json!(match code {
+            0 => "OK",
+            10_016 => "Internal server error",
+            _ => reason,
+        });
+        response["data"] = json!({});
+
+        if let Some(item_code) = item_code {
+            response["data"] = json!({"list": [
+                {"orderId": sibling.venue_order_id.unwrap().as_str(), "orderLinkId": sibling.client_order_id.as_str()},
+                {"orderId": "", "orderLinkId": client_order_id.as_str()}
+            ]});
+            response["retExtInfo"] = json!({"list": [
+                {"code": 0, "msg": "OK"},
+                {"code": item_code, "msg": reason}
+            ]});
+        }
+
+        let response = BybitWsMessage::OrderResponse(serde_json::from_value(response).unwrap());
+        dispatch_restored(&client, &response);
+
+        let expected_status = if item_code.unwrap_or(code) == 10_016 {
+            OrderStatus::PendingUpdate
+        } else {
+            let outcome = rx.try_recv().unwrap();
+
+            let ExecutionEvent::Order(OrderEventAny::ModifyRejected(event)) = &outcome else {
+                panic!("expected ModifyRejected, found {outcome:?}");
+            };
+
+            assert_eq!(event.trader_id, client.core.trader_id);
+            assert_eq!(event.account_id, order.account_id());
+            assert_eq!(event.strategy_id, order.strategy_id());
+            assert_eq!(event.instrument_id, order.instrument_id());
+            assert_eq!(event.client_order_id, client_order_id);
+            assert_eq!(event.venue_order_id, Some(report.venue_order_id));
+            assert_eq!(event.causation_id, Some(command_id));
+            assert_eq!(event.reason.as_str(), reason);
+            assert!(!event.reconciliation);
+            AsyncRunner::handle_exec_event(outcome);
+            OrderStatus::Filled
+        };
+
+        dispatch_restored(&client, &response);
+        assert!(rx.try_recv().is_err());
+        let cache = harness.cache().borrow();
+        let order = cache.order(&client_order_id).unwrap();
+        assert_eq!(order.status(), expected_status);
+        assert_eq!(order.quantity(), Quantity::from("0.010"));
+        assert_eq!(order.filled_qty(), Quantity::from("0.010"));
+        assert_eq!(order.leaves_qty(), Quantity::from("0.000"));
+        assert_eq!(order.trade_ids(), vec![&trade_id]);
+        let position = cache.position(&order.position_id().unwrap()).unwrap();
+        assert_eq!(position.quantity, Quantity::from("0.010"));
+        assert_eq!(position.side, PositionSide::Long);
+        assert_eq!(position.avg_px_open, dec!(30000.0));
+        assert_eq!(position.trade_ids, AHashSet::from_iter([trade_id]));
+
+        client.stop().unwrap();
+        server.abort();
+    }
+
+    #[rstest]
+    #[case::standard(false)]
+    #[case::fast(true)]
+    fn test_ws_amend_ack_after_fill(#[case] fast: bool) {
+        let (mut client, harness, report, mut rx) = restored_order_harness(fast, true);
+        let client_order_id = report.client_order_id.unwrap();
+        let order = harness
+            .cache()
+            .borrow()
+            .order(&client_order_id)
+            .unwrap()
+            .clone();
+        let amend = restored_amend_command(&harness, &order, Some(Quantity::from("0.020")), None);
+        let request_id = "amend-ack-after-fill";
+        register_restored_amend(&client, &amend, request_id);
+
+        let trade_id = TradeId::from("T-BEFORE-AMEND-ACK");
+        dispatch_restored(
+            &client,
+            &restored_execution(&report, trade_id, "0.010", fast),
+        );
+        AsyncRunner::handle_exec_event(rx.try_recv().unwrap());
+        assert!(rx.try_recv().is_err());
+
+        {
+            let cache = harness.cache().borrow();
+            let order = cache.order(&client_order_id).unwrap();
+            assert_eq!(order.status(), OrderStatus::PendingUpdate);
+            assert_eq!(order.trade_ids(), vec![&trade_id]);
+            assert_eq!(order.filled_qty(), Quantity::from("0.010"));
+        }
+
+        let mut ack: Value =
+            serde_json::from_str(&load_test_json("ws_order_response.json")).unwrap();
+        ack["op"] = json!("order.amend");
+        ack["reqId"] = json!(request_id);
+        ack["data"] = json!({
+            "orderId": report.venue_order_id.as_str(),
+            "orderLinkId": client_order_id.as_str(),
+        });
+        let ack = BybitWsMessage::OrderResponse(serde_json::from_value(ack).unwrap());
+        dispatch_restored(&client, &ack);
+        assert!(rx.try_recv().is_err());
+
+        let mut updated =
+            restored_order_message(BybitOrderStatus::PartiallyFilled, "30010", "1700000006000");
+
+        let BybitWsMessage::AccountOrder(msg) = &mut updated else {
+            unreachable!()
+        };
+
+        msg.data[0].qty = "0.020".to_string();
+        msg.data[0].cum_exec_qty = "0.010".to_string();
+        dispatch_restored(&client, &updated);
+        AsyncRunner::handle_exec_event(rx.try_recv().unwrap());
+        dispatch_restored(&client, &ack);
+        assert!(rx.try_recv().is_err());
+
+        let cache = harness.cache().borrow();
+        let order = cache.order(&client_order_id).unwrap();
+        assert_eq!(order.status(), OrderStatus::PartiallyFilled);
+        assert_eq!(order.quantity(), Quantity::from("0.020"));
+        assert_eq!(order.leaves_qty(), Quantity::from("0.010"));
+        assert_eq!(order.price(), Some(Price::from("30010.0")));
+        assert_eq!(order.trade_ids(), vec![&trade_id]);
+        let position = cache.position(&order.position_id().unwrap()).unwrap();
+        assert_eq!(position.quantity, Quantity::from("0.010"));
+        assert_eq!(position.trade_ids, AHashSet::from_iter([trade_id]));
+        client.stop().unwrap();
+    }
+
+    #[rstest]
+    #[case::fill_still_queued(false)]
+    #[case::second_amendment_after_fill(true)]
+    fn test_ws_amend_registration_after_final_trade(#[case] applied_trade: bool) {
+        let (mut client, harness, report, mut rx) = restored_order_harness(false, true);
+        let client_order_id = report.client_order_id.unwrap();
+        let order = harness
+            .cache()
+            .borrow()
+            .order(&client_order_id)
+            .unwrap()
+            .clone();
+        let first = restored_amend_command(&harness, &order, Some(Quantity::from("0.020")), None);
+        let first_request = "amend-registered-first";
+        let second_request = "amend-registered-second";
+
+        if applied_trade {
+            register_restored_amend(&client, &first, first_request);
+        }
+
+        let mut filled = restored_order_message(BybitOrderStatus::Filled, "30000", "1700000006000");
+
+        let BybitWsMessage::AccountOrder(msg) = &mut filled else {
+            unreachable!()
+        };
+
+        msg.data[0].cum_exec_qty = "0.010".to_string();
+        dispatch_restored(&client, &filled);
+        let trade_id = TradeId::from("T-BEFORE-AMEND-REGISTRATION");
+        dispatch_restored(&client, &restored_execution(&report, trade_id, "0", false));
+        assert!(
+            !client
+                .dispatch_state
+                .order_identities
+                .contains_key(&client_order_id)
+        );
+        let fill = rx.try_recv().unwrap();
+        assert!(
+            matches!(&fill, ExecutionEvent::Order(OrderEventAny::Filled(event))
+            if event.trade_id == trade_id)
+        );
+
+        let mut amendments = vec![(first_request, first.command_id)];
+
+        if applied_trade {
+            AsyncRunner::handle_exec_event(fill);
+            let second =
+                restored_amend_command(&harness, &order, Some(Quantity::from("0.030")), None);
+            register_restored_amend(&client, &second, second_request);
+            amendments.push((second_request, second.command_id));
+        } else {
+            register_restored_amend(&client, &first, first_request);
+            AsyncRunner::handle_exec_event(fill);
+        }
+
+        for (request_id, command_id) in amendments {
+            assert!(
+                harness
+                    .cache()
+                    .borrow()
+                    .order(&client_order_id)
+                    .unwrap()
+                    .is_pending_update()
+            );
+            let response = amend_refusal(request_id, None);
+            dispatch_restored(&client, &response);
+
+            let outcome = rx.try_recv().unwrap();
+
+            let ExecutionEvent::Order(OrderEventAny::ModifyRejected(event)) = &outcome else {
+                panic!("expected a refusal for {request_id}, found {outcome:?}");
+            };
+
+            assert_eq!(event.client_order_id, client_order_id);
+            assert_eq!(event.strategy_id, order.strategy_id());
+            assert_eq!(event.instrument_id, order.instrument_id());
+            assert_eq!(event.venue_order_id, Some(report.venue_order_id));
+            assert_eq!(event.causation_id, Some(command_id));
+            assert_eq!(event.reason.as_str(), "Order does not exist");
+            AsyncRunner::handle_exec_event(outcome);
+        }
+
+        let cache = harness.cache().borrow();
+        let order = cache.order(&client_order_id).unwrap();
+        assert_eq!(order.status(), OrderStatus::Filled);
+        assert_eq!(order.trade_ids(), vec![&trade_id]);
+        assert_eq!(
+            cache
+                .position(&order.position_id().unwrap())
+                .unwrap()
+                .quantity,
+            Quantity::from("0.010")
+        );
+        assert!(rx.try_recv().is_err());
+        client.stop().unwrap();
+    }
+
+    #[rstest]
+    fn test_ws_fast_amend_refusal_after_applied_fill_and_rest_snapshot() {
+        let (mut client, harness, mut report, mut rx) = restored_order_harness(true, true);
+        let client_order_id = report.client_order_id.unwrap();
+        let order = harness
+            .cache()
+            .borrow()
+            .order(&client_order_id)
+            .unwrap()
+            .clone();
+        let amend = restored_amend_command(&harness, &order, None, Some(Price::from("30010.0")));
+        let request_id = "fast-amend-with-applied-fill";
+        register_restored_amend(&client, &amend, request_id);
+
+        let trade_id = TradeId::from("T-FAST-APPLIED-BEFORE-REST");
+        dispatch_restored(&client, &restored_execution(&report, trade_id, "0", true));
+        AsyncRunner::handle_exec_event(rx.try_recv().unwrap());
+        assert_eq!(
+            harness
+                .cache()
+                .borrow()
+                .order(&client_order_id)
+                .unwrap()
+                .status(),
+            OrderStatus::Filled
+        );
+        assert!(rx.try_recv().is_err());
+
+        report.order_status = OrderStatus::Filled;
+        report.filled_qty = Quantity::from("0.010");
+        reconcile_report(&client, &report);
+        assert!(
+            !client
+                .dispatch_state
+                .order_identities
+                .contains_key(&client_order_id)
+        );
+        assert!(rx.try_recv().is_err());
+
+        let response = amend_refusal(request_id, None);
+        let topic = get_event_order_topic(order.strategy_id());
+        let (tx, mut published) = tokio::sync::mpsc::unbounded_channel();
+        let handler =
+            TypedHandler::from(move |event: &OrderEventAny| tx.send(event.clone()).unwrap());
+        msgbus::subscribe_order_events(topic.into(), handler.clone(), None);
+        let closed_event_count = harness
+            .cache()
+            .borrow()
+            .order(&client_order_id)
+            .unwrap()
+            .event_count();
+        dispatch_restored(&client, &response);
+
+        let outcome = rx.try_recv().unwrap();
+
+        let ExecutionEvent::Order(OrderEventAny::ModifyRejected(event)) = &outcome else {
+            panic!("expected the price amendment refusal after the applied trade");
+        };
+
+        assert_eq!(event.client_order_id, client_order_id);
+        assert_eq!(event.venue_order_id, Some(report.venue_order_id));
+        assert_eq!(event.trader_id, client.core.trader_id);
+        assert_eq!(event.strategy_id, order.strategy_id());
+        assert_eq!(event.instrument_id, order.instrument_id());
+        assert_eq!(event.account_id, order.account_id());
+        assert_eq!(event.causation_id, Some(amend.command_id));
+        assert_eq!(event.reason.as_str(), "Order does not exist");
+        assert!(!event.reconciliation);
+        AsyncRunner::handle_exec_event(outcome);
+        let cache = harness.cache().borrow();
+        let closed = cache.order(&client_order_id).unwrap();
+        assert_eq!(closed.status(), OrderStatus::Filled);
+        assert_eq!(closed.event_count(), closed_event_count);
+        assert!(published.try_recv().is_err());
+        msgbus::unsubscribe_order_events(topic.into(), &handler);
+        dispatch_restored(&client, &response);
+        assert!(rx.try_recv().is_err());
+        client.stop().unwrap();
+    }
+
+    #[rstest]
+    #[case::binding_learned_after_send(false, None, false, true, false)]
+    #[case::acceptance_before_send(true, None, false, true, false)]
+    #[case::same_quantity_price_update(true, Some("0.010"), false, true, false)]
+    #[case::different_initiating_strategy(false, None, true, true, false)]
+    #[case::unrelated_command(false, None, false, false, false)]
+    #[case::lower_upsize_confirmed(true, Some("0.015"), false, true, false)]
+    #[case::upsize_below_pending_fill_limit(true, Some("0.015"), false, true, true)]
+    fn test_ws_amend_upsize_before_native_acceptance(
+        #[case] accept_before_send: bool,
+        #[case] quantity_update: Option<&str>,
+        #[case] different_strategy: bool,
+        #[case] correlated: bool,
+        #[case] other_upsize: bool,
+    ) {
+        let (mut client, harness, mut report, mut rx) = restored_order_harness(false, false);
+        let client_order_id = report.client_order_id.unwrap();
+        let order = harness
+            .cache()
+            .borrow()
+            .order(&client_order_id)
+            .unwrap()
+            .clone();
+
+        let initiating_strategy = if different_strategy {
+            StrategyId::from("AMEND-OTHER")
+        } else {
+            order.strategy_id()
+        };
+
+        let confirmed_qty = quantity_update.map_or(order.quantity(), Quantity::from);
+        if confirmed_qty > order.quantity() {
+            restored_amend_command(&harness, &order, Some(confirmed_qty), None);
+        }
+
+        let mut amend = restored_amend_command_as(
+            &harness,
+            &order,
+            initiating_strategy,
+            Some(Quantity::from("0.020")),
+            None,
+        );
+        let other = other_upsize
+            .then(|| restored_amend_command(&harness, &order, Some(Quantity::from("0.025")), None));
+        let other_request = "other-amend-before-native-acceptance";
+        assert_eq!(amend.strategy_id, initiating_strategy);
+        let request_id = "amend-before-native-acceptance";
+        assert_eq!(amend.venue_order_id, None);
+        assert_eq!(harness.cache().borrow().client_id(&client_order_id), None);
+
+        if accept_before_send {
+            let accepted = TestOrderEventStubs::accepted(
+                &order,
+                client.core.account_id,
+                report.venue_order_id,
+            );
+            harness.exec_engine().borrow_mut().process(&accepted);
+            let cache = harness.cache().borrow();
+            let order = cache.order(&client_order_id).unwrap();
+            assert_eq!(order.status(), OrderStatus::Accepted);
+            assert!(!order.has_pending_update_command());
+            assert!(order.has_pending_quantity_upsizes());
+        }
+
+        if quantity_update.is_some() {
+            let ts = report.ts_last;
+
+            let update = OrderUpdated::new(
+                order.trader_id(),
+                order.strategy_id(),
+                order.instrument_id(),
+                client_order_id,
+                confirmed_qty,
+                UUID4::new(),
+                ts,
+                ts,
+                false,
+                Some(report.venue_order_id),
+                Some(client.core.account_id),
+                Some(Price::from("30001.0")),
+                None,
+                None,
+                false,
+                None,
+            );
+
+            harness
+                .exec_engine()
+                .borrow_mut()
+                .process(&OrderEventAny::Updated(update));
+            let cache = harness.cache().borrow();
+            let order = cache.order(&client_order_id).unwrap();
+            assert_eq!(order.price(), Some(Price::from("30001.0")));
+            assert_eq!(order.quantity(), confirmed_qty);
+
+            let limit = if other_upsize { "0.025" } else { "0.020" };
+            assert_eq!(order.pending_fill_quantity_limit(), Quantity::from(limit));
+            assert!(order.has_pending_quantity_upsizes());
+            report.quantity = confirmed_qty;
+        }
+
+        assert!(
+            !client
+                .dispatch_state
+                .order_identities
+                .contains_key(&client_order_id)
+        );
+
+        if !correlated {
+            amend.command_id = UUID4::new();
+        }
+
+        let requests = [(request_id, Some(&amend)), (other_request, other.as_ref())];
+        let requests = requests
+            .into_iter()
+            .filter_map(|(id, command)| command.map(|command| (id, command)));
+
+        for (request_id, command) in requests.clone() {
+            register_restored_amend(&client, command, request_id);
+        }
+
+        reconcile_report(&client, &report);
+
+        let trade_id = TradeId::from("T-AMEND-PRE-ACK");
+        let mut execution = restored_execution(&report, trade_id, "0", false);
+
+        let BybitWsMessage::AccountExecution(message) = &mut execution else {
+            unreachable!();
+        };
+
+        message.data[0].exec_qty = confirmed_qty.to_string();
+        dispatch_restored(&client, &execution);
+
+        if !accept_before_send {
+            let accept = rx.try_recv().unwrap();
+            assert!(
+                matches!(&accept, ExecutionEvent::Order(OrderEventAny::Accepted(event))
+                    if event.client_order_id == client_order_id && event.venue_order_id == report.venue_order_id)
+            );
+            AsyncRunner::handle_exec_event(accept);
+        }
+
+        let fill = rx.try_recv().unwrap();
+        assert!(
+            matches!(&fill, ExecutionEvent::Order(OrderEventAny::Filled(event))
+                if event.trade_id == trade_id && event.last_qty == confirmed_qty)
+        );
+        AsyncRunner::handle_exec_event(fill);
+        assert!(rx.try_recv().is_err());
+        assert!(
+            !client
+                .dispatch_state
+                .order_identities
+                .contains_key(&client_order_id)
+        );
+        assert_eq!(
+            harness
+                .cache()
+                .borrow()
+                .order(&client_order_id)
+                .unwrap()
+                .status(),
+            OrderStatus::PartiallyFilled
+        );
+
+        if !correlated {
+            dispatch_restored(
+                &client,
+                &amend_refusal(request_id, Some(report.venue_order_id)),
+            );
+            assert!(rx.try_recv().is_err());
+            let cache = harness.cache().borrow();
+            let order = cache.order(&client_order_id).unwrap();
+            assert_eq!(order.status(), OrderStatus::PartiallyFilled);
+            assert!(order.has_pending_quantity_upsizes());
+            assert_eq!(order.trade_ids(), vec![&trade_id]);
+            client.stop().unwrap();
+            return;
+        }
+
+        for (request_id, command) in requests {
+            dispatch_restored(
+                &client,
+                &amend_refusal(request_id, Some(report.venue_order_id)),
+            );
+            let outcome = rx.try_recv().unwrap();
+
+            let ExecutionEvent::Order(OrderEventAny::ModifyRejected(event)) = &outcome else {
+                panic!("expected the definitive amendment refusal");
+            };
+
+            assert_eq!(event.client_order_id, client_order_id);
+            assert_eq!(event.venue_order_id, Some(report.venue_order_id));
+            assert_eq!(event.strategy_id, order.strategy_id());
+            assert_eq!(event.causation_id, Some(command.command_id));
+            AsyncRunner::handle_exec_event(outcome);
+        }
+
+        let cache = harness.cache().borrow();
+        let order = cache.order(&client_order_id).unwrap();
+        assert_eq!(order.trade_ids(), vec![&trade_id]);
+        assert_eq!(order.filled_qty(), confirmed_qty);
+        assert_eq!(order.status(), OrderStatus::Filled);
+        client.stop().unwrap();
+    }
+
+    #[rstest]
+    #[case::private_cancellation(false, false)]
+    #[case::fast_cancellation_waiting_for_trades(false, true)]
+    #[case::accepted_cancellation_report(true, false)]
+    fn test_ws_amend_refusal_after_cancel_confirmation_is_retired(
+        #[case] rest: bool,
+        #[case] fast: bool,
+    ) {
+        let (mut client, harness, mut report, mut rx) = restored_order_harness(fast, true);
+        let client_order_id = report.client_order_id.unwrap();
+        let order = harness
+            .cache()
+            .borrow()
+            .order(&client_order_id)
+            .unwrap()
+            .clone();
+        let amend = restored_amend_command(&harness, &order, Some(Quantity::from("0.020")), None);
+        let request_id = "pending-amend-at-cancellation";
+        register_restored_amend(&client, &amend, request_id);
+        let topic = get_event_order_topic(order.strategy_id());
+        let (tx, mut published) = tokio::sync::mpsc::unbounded_channel();
+        let handler =
+            TypedHandler::from(move |event: &OrderEventAny| tx.send(event.clone()).unwrap());
+        msgbus::subscribe_order_events(topic.into(), handler.clone(), None);
+
+        if rest {
+            report.order_status = OrderStatus::Canceled;
+            reconcile_report(&client, &report);
+            assert_eq!(
+                harness
+                    .cache()
+                    .borrow()
+                    .order(&client_order_id)
+                    .unwrap()
+                    .status(),
+                OrderStatus::PendingUpdate
+            );
+        } else {
+            let mut message =
+                restored_order_message(BybitOrderStatus::Canceled, "30000", "1700000006000");
+
+            let BybitWsMessage::AccountOrder(cancel) = &mut message else {
+                unreachable!()
+            };
+
+            cancel.data[0].cum_exec_qty = if fast { "0.005" } else { "0" }.to_string();
+            dispatch_restored(&client, &message);
+            let event = rx.try_recv().unwrap();
+            assert!(matches!(
+                event,
+                ExecutionEvent::Order(OrderEventAny::Canceled(_))
+            ));
+            AsyncRunner::handle_exec_event(event);
+            assert!(matches!(
+                published.try_recv().unwrap(),
+                OrderEventAny::Canceled(_)
+            ));
+            assert_eq!(
+                harness
+                    .cache()
+                    .borrow()
+                    .order(&client_order_id)
+                    .unwrap()
+                    .status(),
+                OrderStatus::Canceled
+            );
+        }
+
+        assert_eq!(
+            client
+                .dispatch_state
+                .order_identities
+                .contains_key(&client_order_id),
+            fast
+        );
+
+        let response = amend_refusal(request_id, None);
+        dispatch_restored(&client, &response);
+        assert!(rx.try_recv().is_err());
+        assert!(published.try_recv().is_err());
+        msgbus::unsubscribe_order_events(topic.into(), &handler);
+        client.stop().unwrap();
     }
 
     fn reconcile_report(client: &BybitExecutionClient, report: &OrderStatusReport) {
