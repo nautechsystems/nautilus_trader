@@ -491,6 +491,16 @@ fn parse_continuous_future(
     validate_reference_bar_sources(&bar_types[1..], Some(primary_bar_type.standard()))?;
     validate_bar_type_cycles(&bar_types)?;
 
+    // Segment data feeds only the first bar type, and its bars feed the others
+    let source = primary_bar_type.standard();
+
+    for target in &bar_types[1..] {
+        anyhow::ensure!(
+            source_reaches_target(source, *target, &bar_types[1..]),
+            "Cannot aggregate {target} from {source}: the specified source bar chain is disconnected",
+        );
+    }
+
     let reference = primary_bar_type.composite();
     let source = if reference.is_externally_aggregated() {
         ContinuousFutureSource::Bars(reference)

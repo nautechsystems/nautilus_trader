@@ -1629,6 +1629,14 @@ fn test_continuous_future_request_rejects_invalid_transition_metadata(
     &["ES.GLBX-2-MINUTE-INDEX-INTERNAL@1-MINUTE-EXTERNAL", "ES.GLBX-10-MINUTE-INDEX-INTERNAL@5-MINUTE-INTERNAL"],
     "Cannot aggregate ES.GLBX-10-MINUTE-INDEX-INTERNAL@5-MINUTE-INTERNAL from ES.GLBX-2-MINUTE-INDEX-INTERNAL: the specified source bar chain is disconnected"
 )]
+#[case::same_external_source(
+    &["ES.GLBX-5-MINUTE-LAST-INTERNAL@1-MINUTE-EXTERNAL", "ES.GLBX-15-MINUTE-LAST-INTERNAL@1-MINUTE-EXTERNAL"],
+    "Cannot aggregate ES.GLBX-15-MINUTE-LAST-INTERNAL@1-MINUTE-EXTERNAL from ES.GLBX-5-MINUTE-LAST-INTERNAL: the specified source bar chain is disconnected"
+)]
+#[case::same_trades(
+    &["ES.GLBX-5-MINUTE-LAST-INTERNAL", "ES.GLBX-15-MINUTE-LAST-INTERNAL"],
+    "Cannot aggregate ES.GLBX-15-MINUTE-LAST-INTERNAL from ES.GLBX-5-MINUTE-LAST-INTERNAL: the specified source bar chain is disconnected"
+)]
 #[case::cycle(
     &["ES.GLBX-5-MINUTE-LAST-INTERNAL@1-MINUTE-EXTERNAL", "ES.GLBX-10-MINUTE-LAST-INTERNAL@15-MINUTE-INTERNAL", "ES.GLBX-15-MINUTE-LAST-INTERNAL@10-MINUTE-INTERNAL"],
     "Cannot request ES.GLBX-10-MINUTE-LAST-INTERNAL@15-MINUTE-INTERNAL: its source bar types form a circle"
