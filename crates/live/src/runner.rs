@@ -85,6 +85,7 @@ use nautilus_common::{
         replace_time_event_sender,
     },
 };
+use nautilus_execution::engine::ExecutionEngine;
 use nautilus_model::events::OrderEventAny;
 
 use crate::dispatch::drain_callbacks;
@@ -614,6 +615,9 @@ impl AsyncRunner {
         match event {
             ExecutionEvent::Order(order_event) => {
                 msgbus::send_order_event(MessagingSwitchboard::exec_engine_process(), order_event);
+            }
+            ExecutionEvent::OrderAcknowledged(event) => {
+                ExecutionEngine::dispatch_order_acknowledgement(&event);
             }
             ExecutionEvent::OrderSubmittedBatch(batch) => {
                 for submitted in batch {

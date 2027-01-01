@@ -1014,6 +1014,9 @@ impl ClientOutput {
                 event.trader_id() == trader_id
                     && event.account_id().is_none_or(|id| id == account_id)
             }
+            ExecutionEvent::OrderAcknowledged(event) => {
+                event.trader_id == trader_id && event.account_id == account_id
+            }
             ExecutionEvent::OrderSubmittedBatch(batch) => batch
                 .events
                 .iter()

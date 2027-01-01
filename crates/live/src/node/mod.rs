@@ -2166,6 +2166,23 @@ impl LiveNode {
     }
 
     fn process_exec_event(&mut self, event: ExecutionEvent) {
+        // Resolve before observing: a redundant acknowledgement must not clear command tracking
+        let event = match event {
+            ExecutionEvent::OrderAcknowledged(accepted) => {
+                let Some(accepted) = self
+                    .kernel
+                    .exec_engine
+                    .borrow()
+                    .resolve_order_acknowledgement(accepted)
+                else {
+                    return;
+                };
+
+                ExecutionEvent::Order(OrderEventAny::Accepted(accepted))
+            }
+            event => event,
+        };
+
         let clear_closed_orders = matches!(
             &event,
             ExecutionEvent::Order(_) | ExecutionEvent::OrderCanceledBatch(_)
@@ -2889,7 +2906,9 @@ impl LiveNode {
                     order_ids.push(client_order_id);
                 }
             }
-            ExecutionEvent::Account(_) | ExecutionEvent::Data(_) => {}
+            ExecutionEvent::OrderAcknowledged(_)
+            | ExecutionEvent::Account(_)
+            | ExecutionEvent::Data(_) => {}
         }
 
         Some(order_ids)
@@ -10395,6 +10414,268 @@ mod tests {
             &order, account_id,
         )));
         (node, order, instrument)
+    }
+
+    #[derive(Clone, Copy)]
+    enum AcknowledgementDispatch {
+        Node,
+        PendingPump,
+        Shutdown,
+        Runner,
+    }
+
+    fn dispatch_acknowledgement(
+        node: &mut LiveNode,
+        path: AcknowledgementDispatch,
+        events: Vec<ExecutionEvent>,
+    ) {
+        match path {
+            AcknowledgementDispatch::Node => {
+                for event in events {
+                    node.process_exec_event(event);
+                }
+            }
+            AcknowledgementDispatch::PendingPump => {
+                let mut pending = PendingEvents::default();
+                for event in events {
+                    pending.push_exec_event(event.into(), true);
+                }
+
+                pending.drain(
+                    |event| {
+                        node.exec_manager
+                            .dispatch_exec_event(event, &node.kernel.exec_engine);
+                    },
+                    || {},
+                );
+            }
+            AcknowledgementDispatch::Shutdown => {
+                let mut channels = AsyncRunner::new().take_channels();
+
+                let mut receivers = RunnerReceivers {
+                    time_evt: &mut channels.time_evt_rx,
+                    system_evt: &mut channels.system_evt_rx,
+                    system_cmd: &mut channels.system_cmd_rx,
+                    exec_evt: &mut channels.exec_evt_rx,
+                    exec_cmd: &mut channels.exec_cmd_rx,
+                    data_evt: &mut channels.data_evt_rx,
+                    data_cmd: &mut channels.data_cmd_rx,
+                    metrics: &RunnerMetrics::default(),
+                };
+
+                LiveNode::drain_channels(
+                    &mut receivers,
+                    events.into_iter().map(Into::into),
+                    |event| {
+                        node.exec_manager
+                            .dispatch_exec_event(event, &node.kernel.exec_engine);
+                    },
+                );
+            }
+            AcknowledgementDispatch::Runner => {
+                for event in events {
+                    AsyncRunner::dispatch_exec_event(event.into());
+                }
+            }
+        }
+    }
+
+    #[rstest]
+    #[case::first(OrderStatus::Submitted, false)]
+    #[case::venue_id(OrderStatus::Submitted, true)]
+    #[case::reconciled(OrderStatus::Accepted, false)]
+    #[case::triggered(OrderStatus::Triggered, false)]
+    #[case::late(OrderStatus::Canceled, false)]
+    #[cfg_attr(
+        not(all(feature = "simulation", madsim)),
+        tokio::test(start_paused = true)
+    )]
+    #[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
+    async fn test_order_acknowledgement_before_capture(
+        #[case] evidence: OrderStatus,
+        #[case] by_venue_id: bool,
+        #[values(
+            AcknowledgementDispatch::Node,
+            AcknowledgementDispatch::PendingPump,
+            AcknowledgementDispatch::Shutdown,
+            AcknowledgementDispatch::Runner
+        )]
+        path: AcknowledgementDispatch,
+    ) {
+        use nautilus_common::msgbus::{BusTap, Endpoint, MStr, Topic};
+
+        #[derive(Default)]
+        struct AcceptanceTap(RefCell<Vec<OrderAccepted>>);
+
+        impl BusTap for AcceptanceTap {
+            fn on_publish(&self, _topic: MStr<Topic>, _message: &dyn std::any::Any) {}
+
+            fn on_send(&self, endpoint: MStr<Endpoint>, message: &dyn std::any::Any) {
+                if endpoint == MessagingSwitchboard::exec_engine_process()
+                    && let Some(OrderEventAny::Accepted(event)) = message.downcast_ref()
+                {
+                    self.0.borrow_mut().push(*event);
+                }
+            }
+        }
+
+        let (mut node, order, instrument) = if evidence == OrderStatus::Triggered {
+            // The default policy keeps the cancel in flight when a trigger confirms submission
+            venue_evidence_node_with_order_type(
+                SubmissionRecoveryPolicy::ResolveLocally,
+                OrderType::StopLimit,
+            )
+        } else {
+            venue_evidence_node(SubmissionRecoveryPolicy::RetainUnresolved)
+        };
+
+        let client_order_id = order.client_order_id();
+        let account_id = AccountId::from("TEST-001");
+        let venue_order_id = VenueOrderId::from("V-VENUE-EVIDENCE");
+        node.kernel
+            .exec_engine
+            .borrow_mut()
+            .register_client(Box::new(StubExecutionClient::new(
+                ClientId::from("TEST-EVIDENCE"),
+                account_id,
+                order.instrument_id().venue,
+                OmsType::Netting,
+                None,
+            )))
+            .unwrap();
+
+        if by_venue_id {
+            node.kernel
+                .cache
+                .borrow_mut()
+                .add_venue_order_id(&client_order_id, &venue_order_id, false)
+                .unwrap();
+        } else if evidence == OrderStatus::Accepted {
+            let report = OrderStatusReport::new(
+                account_id,
+                order.instrument_id(),
+                Some(client_order_id),
+                venue_order_id,
+                Some(order.order_side()),
+                order.order_type(),
+                order.time_in_force(),
+                OrderStatus::Accepted,
+                order.quantity(),
+                Quantity::zero(3),
+                UnixNanos::from(1),
+                UnixNanos::from(1),
+                UnixNanos::from(1),
+                None,
+            )
+            .with_price(order.price().unwrap());
+            node.process_exec_event(ExecutionEvent::Report(ExecutionReport::Order(Box::new(
+                report,
+            ))));
+        }
+
+        if matches!(evidence, OrderStatus::Accepted | OrderStatus::Triggered) {
+            node.observe_exec_command_before_dispatch(&venue_evidence_command(&order, true, false));
+            node.process_exec_event(ExecutionEvent::Order(OrderEventAny::PendingCancel(
+                OrderPendingCancelSpec::builder()
+                    .trader_id(order.trader_id())
+                    .strategy_id(order.strategy_id())
+                    .instrument_id(order.instrument_id())
+                    .client_order_id(client_order_id)
+                    .account_id(account_id)
+                    .venue_order_id(venue_order_id)
+                    .build(),
+            )));
+        }
+
+        let mut events = Vec::new();
+        if evidence == OrderStatus::Canceled {
+            events.push(ExecutionEvent::Order(TestOrderEventStubs::canceled(
+                &order,
+                account_id,
+                Some(venue_order_id),
+            )));
+        } else if evidence == OrderStatus::Triggered {
+            events.push(ExecutionEvent::Order(triggered_event(&order)));
+        }
+
+        let before = node
+            .kernel
+            .cache
+            .borrow()
+            .order_ref(&client_order_id)
+            .map(|order| (order.status(), order.events().len()))
+            .unwrap();
+
+        let OrderEventAny::Accepted(accepted) =
+            TestOrderEventStubs::accepted(&order, account_id, venue_order_id)
+        else {
+            unreachable!()
+        };
+
+        let tap = Rc::new(AcceptanceTap::default());
+        msgbus::set_bus_tap(tap.clone());
+
+        let mut incoming = accepted;
+        if by_venue_id {
+            incoming.client_order_id = ClientOrderId::from("O-MISSING");
+        }
+
+        events.push(ExecutionEvent::OrderAcknowledged(incoming));
+        dispatch_acknowledgement(&mut node, path, events);
+
+        msgbus::clear_bus_tap();
+        let after = node
+            .kernel
+            .cache
+            .borrow()
+            .order_owned(&client_order_id)
+            .unwrap();
+
+        match evidence {
+            OrderStatus::Submitted => {
+                assert_eq!(before.0, OrderStatus::Submitted);
+                assert_eq!(tap.0.borrow().as_slice(), &[accepted]);
+                assert_eq!(after.status(), OrderStatus::Accepted);
+                assert_eq!(after.events().len(), before.1 + 1);
+            }
+            OrderStatus::Accepted | OrderStatus::Triggered => {
+                assert_eq!(before.0, OrderStatus::PendingCancel);
+                assert_eq!(tap.0.borrow().as_slice(), &[]);
+                assert_eq!(after.status(), OrderStatus::PendingCancel);
+
+                if evidence == OrderStatus::Triggered {
+                    assert_eq!(after.is_triggered(), Some(true));
+                    assert_eq!(after.ts_accepted(), None);
+                    assert_eq!(after.events().len(), before.1 + 1);
+                } else {
+                    assert_eq!(after.events().len(), before.1);
+                }
+
+                // The cancel is still awaiting its outcome
+                advance_clock(Duration::from_millis(101)).await;
+                let inflight = node.exec_manager.check_inflight_orders();
+                assert_eq!(inflight.queries.len(), 1);
+                assert!(inflight.events.is_empty());
+            }
+            OrderStatus::Canceled => {
+                assert_eq!(before.0, OrderStatus::Submitted);
+                assert_eq!(tap.0.borrow().as_slice(), &[]);
+                assert_eq!(after.status(), OrderStatus::Canceled);
+                assert_eq!(after.ts_accepted(), None);
+                assert_eq!(after.events().len(), before.1 + 1);
+                let fill = OrderFilledTestBuilder::new(&after, &instrument)
+                    .last_qty(order.quantity())
+                    .last_px(order.price().unwrap())
+                    .build();
+                node.process_exec_event(ExecutionEvent::Order(fill));
+                let cache = node.kernel.cache.borrow();
+                let filled = cache.order_ref(&client_order_id).unwrap();
+                assert_eq!(filled.status(), OrderStatus::Filled);
+                assert_eq!(filled.filled_qty(), order.quantity());
+                assert_eq!(filled.events().len(), before.1 + 2);
+            }
+            _ => unreachable!(),
+        }
     }
 
     #[rstest]
