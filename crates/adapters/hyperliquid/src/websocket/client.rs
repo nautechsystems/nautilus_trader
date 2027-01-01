@@ -143,6 +143,29 @@ pub(super) enum AssetContextDataType {
     OpenInterest,
 }
 
+#[derive(Debug)]
+struct SocketSinkGeneration(Arc<AtomicU64>);
+
+impl SocketSinkGeneration {
+    fn new() -> Self {
+        Self(Arc::new(AtomicU64::new(0)))
+    }
+
+    fn advance(&self) -> u64 {
+        self.0.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
+    }
+
+    fn counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.0)
+    }
+}
+
+impl Drop for SocketSinkGeneration {
+    fn drop(&mut self) {
+        self.advance();
+    }
+}
+
 /// Hyperliquid WebSocket client.
 ///
 /// Orchestrates WebSocket connection and subscriptions using a command-based architecture,
@@ -176,6 +199,7 @@ pub struct HyperliquidWebSocketClient {
     client_id: u64,
     connection_permit: Arc<Mutex<Option<tokio::sync::OwnedSemaphorePermit>>>,
     post_timeout: Duration,
+    socket_sink_generation: Arc<SocketSinkGeneration>,
     task_handle: Arc<SharedTaskSlot<()>>,
     connect_lock: Arc<tokio::sync::Mutex<()>>,
     account_id: Option<AccountId>,
@@ -216,6 +240,7 @@ impl Clone for HyperliquidWebSocketClient {
             client_id: self.client_id,
             connection_permit: Arc::clone(&self.connection_permit),
             post_timeout: self.post_timeout,
+            socket_sink_generation: Arc::clone(&self.socket_sink_generation),
             task_handle: Arc::clone(&self.task_handle),
             connect_lock: Arc::clone(&self.connect_lock),
             account_id: self.account_id,
@@ -297,6 +322,7 @@ impl HyperliquidWebSocketClient {
             post_timeout: HTTP_TIMEOUT,
             cmd_tx: Arc::new(tokio::sync::RwLock::new(cmd_tx)),
             out_rx: None,
+            socket_sink_generation: Arc::new(SocketSinkGeneration::new()),
             task_handle: Arc::new(SharedTaskSlot::new()),
             connect_lock: Arc::new(tokio::sync::Mutex::new(())),
             account_id,
@@ -361,7 +387,7 @@ impl HyperliquidWebSocketClient {
                 self.socket_control
                     .as_ref()
                     .map(SocketControl::sink)
-                    .or_else(|| self.socket_sink.clone()),
+                    .or_else(|| self.transport_state_sink()),
             )
             .await;
 
@@ -383,6 +409,11 @@ impl HyperliquidWebSocketClient {
         // Create channels for handler communication
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel::<HandlerCommand>();
         let (out_tx, out_rx) = tokio::sync::mpsc::unbounded_channel();
+        // Declare after `cmd_rx` so cancellation invalidates the sink before dropping `client`
+        let sink_generation = self.socket_sink_generation.counter();
+        let sink_guard = TaskGroupGuard::new(&[], move || {
+            sink_generation.fetch_add(1, Ordering::AcqRel);
+        });
 
         self.out_rx = Some(out_rx);
         let connection_mode = client.connection_mode_atomic();
@@ -606,6 +637,7 @@ impl HyperliquidWebSocketClient {
 
         self.wait_for_initialization(initialized_rx, connection_mode, reconnect_handle)
             .await?;
+        sink_guard.disarm();
 
         self.connection_epoch.store(connection_epoch);
         log::debug!("Hyperliquid WebSocket connected: {}", self.url.origin());
@@ -730,6 +762,17 @@ impl HyperliquidWebSocketClient {
         }
     }
 
+    fn advance_socket_sink_generation(&self) -> u64 {
+        self.socket_sink_generation.advance()
+    }
+
+    fn transport_state_sink(&self) -> Option<SocketStateSink> {
+        let generation = self.advance_socket_sink_generation();
+        let sink = self.socket_sink.clone()?;
+        let active_generation = self.socket_sink_generation.counter();
+        Some(sink.with_filter(move |_| active_generation.load(Ordering::Acquire) == generation))
+    }
+
     async fn connect_transport(
         &self,
         config: WebSocketConfig,
@@ -755,6 +798,7 @@ impl HyperliquidWebSocketClient {
         reconnect_handle: WebSocketReconnectHandle,
     ) -> anyhow::Result<()> {
         let setup_guard = TaskGroupGuard::new(&[], || {
+            self.advance_socket_sink_generation();
             self.task_handle.abort();
             self.release_limit_reservations();
         });
@@ -817,6 +861,7 @@ impl HyperliquidWebSocketClient {
         if let Some(control) = &self.socket_control {
             control.deregister();
         }
+        self.advance_socket_sink_generation();
         self.reconnect_handle.store(None);
         self.reconnect_handle = Arc::new(ArcSwapOption::empty());
         self.connection_mode
@@ -837,6 +882,7 @@ impl HyperliquidWebSocketClient {
         if let Some(control) = &self.socket_control {
             control.deregister();
         }
+        self.advance_socket_sink_generation();
         self.reconnect_handle.store(None);
         self.signal.store(true, Ordering::Relaxed);
 
@@ -3036,6 +3082,7 @@ impl HyperliquidWebSocketClient {
 impl Drop for HyperliquidWebSocketClient {
     fn drop(&mut self) {
         if Arc::strong_count(&self.task_handle) == 1 {
+            self.advance_socket_sink_generation();
             self.release_limit_reservations();
 
             if self.task_handle.is_empty() {
@@ -3407,7 +3454,7 @@ pub(crate) mod tests {
         instruments::{BinaryOption, stubs::crypto_perpetual_ethusdt},
         types::Currency,
     };
-    use nautilus_network::{mode::ReconnectRequestOutcome, ratelimiter::quota::Quota};
+    use nautilus_network::{SocketState, mode::ReconnectRequestOutcome, ratelimiter::quota::Quota};
     use nautilus_testkit::connection::race_command_with_publication;
     use rstest::rstest;
     use serde_json::{Value, json};
@@ -4548,6 +4595,162 @@ pub(crate) mod tests {
         let cloned = client.clone();
         assert!(client.socket_sink.is_some());
         assert!(cloned.socket_sink.is_some());
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn standalone_state_sink_filters_stale_reconnect_notifications() {
+        async fn connect_stale(
+            client: &HyperliquidWebSocketClient,
+            states: &Mutex<Vec<SocketState>>,
+        ) -> WebSocketClient {
+            states.lock().clear();
+            let mut config = client.connection_config();
+            config.reconnect_max_attempts = Some(0);
+            let (handler, _rx) = channel_epoch_message_handler();
+            let transport = client
+                .connect_transport(config, handler, client.transport_state_sink())
+                .await
+                .unwrap();
+            assert_eq!(*states.lock(), vec![SocketState::Connected]);
+            transport
+        }
+
+        async fn assert_stale_suppressed(
+            transport: WebSocketClient,
+            states: &Mutex<Vec<SocketState>>,
+            expected: &[SocketState],
+        ) {
+            assert_eq!(
+                transport.reconnect_handle().request_reconnect(),
+                ReconnectRequestOutcome::Accepted
+            );
+            assert_eq!(*states.lock(), expected);
+            transport.disconnect().await;
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    if let Ok(mut ws) = tokio_tungstenite::accept_async(socket).await {
+                        while ws.next().await.is_some() {}
+                    }
+                });
+            }
+        });
+
+        let states = Arc::new(Mutex::new(Vec::new()));
+        let sink_states = Arc::clone(&states);
+        let connected = Arc::new(tokio::sync::Notify::new());
+        let sink_connected = Arc::clone(&connected);
+        let reentrant_client = Arc::new(Mutex::new(None::<HyperliquidWebSocketClient>));
+        let callback_client = Arc::clone(&reentrant_client);
+        let reentrant_results = Arc::new(Mutex::new(Vec::new()));
+        let callback_results = Arc::clone(&reentrant_results);
+        let sink = SocketStateSink::new(move |state| {
+            sink_states.lock().push(state);
+            if state == SocketState::Connected {
+                sink_connected.notify_one();
+            } else if let Some(client) = callback_client.lock().clone() {
+                callback_results.lock().push(client.request_reconnect());
+            }
+        });
+
+        let mut client = HyperliquidWebSocketClient::new(
+            Some(format!("ws://{addr}")),
+            HyperliquidEnvironment::Testnet,
+            None,
+            TransportBackend::default(),
+            None,
+        )
+        .with_state_sink(sink);
+        let mut peer = client.clone();
+
+        let stale = connect_stale(&client, &states).await;
+        peer.connect().await.unwrap();
+        assert_stale_suppressed(
+            stale,
+            &states,
+            &[SocketState::Connected, SocketState::Connected],
+        )
+        .await;
+
+        {
+            let clear_reentrant = Arc::clone(&reentrant_client);
+            let _reentrant_guard = TaskGroupGuard::new(&[], move || {
+                clear_reentrant.lock().take();
+            });
+            *reentrant_client.lock() = Some(peer.clone());
+            assert!(client.request_reconnect());
+        }
+        assert_eq!(*reentrant_results.lock(), vec![false]);
+        assert_eq!(
+            states.lock().get(..3),
+            Some(
+                &[
+                    SocketState::Connected,
+                    SocketState::Connected,
+                    SocketState::Disconnected,
+                ][..]
+            )
+        );
+        // Stop the active reconnect loop before clearing `states` for subsequent checks.
+        peer.disconnect().await.unwrap();
+
+        let before_disconnect = connect_stale(&client, &states).await;
+        peer.disconnect().await.unwrap();
+        assert_stale_suppressed(before_disconnect, &states, &[SocketState::Connected]).await;
+
+        let before_reset = connect_stale(&client, &states).await;
+        client.reset_runtime_state();
+        assert_stale_suppressed(before_reset, &states, &[SocketState::Connected]).await;
+
+        let before_cancel = connect_stale(&client, &states).await;
+        let (_init_tx, init_rx) = tokio::sync::oneshot::channel();
+        let mode = Arc::new(AtomicU8::new(ConnectionMode::Active as u8));
+        let mut init = Box::pin(client.wait_for_initialization(
+            init_rx,
+            mode,
+            before_cancel.reconnect_handle(),
+        ));
+        let polled =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(init.as_mut().poll(cx))).await;
+        assert!(polled.is_pending());
+        drop(init);
+        assert_stale_suppressed(before_cancel, &states, &[SocketState::Connected]).await;
+
+        // Cancelling connect() while parked on cmd_tx.write() triggers sink_guard.
+        let sink_counter = client.socket_sink_generation.counter();
+        let gen_before = sink_counter.load(Ordering::Acquire);
+        let cmd_guard = client.cmd_tx.read().await;
+        states.lock().clear();
+        {
+            let mut pending_connect = Box::pin(peer.connect());
+            tokio::select! {
+                res = &mut pending_connect => panic!("connect should park on cmd_tx: {res:?}"),
+                () = async {
+                    while states.lock().is_empty() {
+                        connected.notified().await;
+                    }
+                } => {}
+            }
+        }
+        drop(cmd_guard);
+        assert_eq!(sink_counter.load(Ordering::Acquire), gen_before + 2);
+
+        // Hold an extra task_handle Arc so HyperliquidWebSocketClient::drop skips its
+        // strong_count == 1 fast path, verifying SocketSinkGeneration::drop independently.
+        let before_drop = connect_stale(&client, &states).await;
+        let active_gen = sink_counter.load(Ordering::Acquire);
+        let _hold_task_handle = Arc::clone(&client.task_handle);
+        drop(peer);
+        assert_eq!(sink_counter.load(Ordering::Acquire), active_gen);
+        drop(client);
+        assert_stale_suppressed(before_drop, &states, &[SocketState::Connected]).await;
+
+        server.abort();
     }
 
     #[rstest]
