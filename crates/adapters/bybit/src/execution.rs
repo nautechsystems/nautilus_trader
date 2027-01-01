@@ -4563,16 +4563,12 @@ async fn collect_fill_reports(
     let mut read = ReportRead::new();
 
     for product_type in product_types {
-        let order_id = command
-            .venue_order_id
-            .filter(|_| product_type == BybitProductType::Option);
-
         let fetched = http_client
             .request_fill_reports_scoped(
                 account_id,
                 product_type,
                 command.instrument_id,
-                order_id,
+                command.venue_order_id,
                 nanos_to_millis(command.start),
                 nanos_to_millis(command.end),
                 None,
@@ -4581,11 +4577,6 @@ async fn collect_fill_reports(
             )
             .await?;
         read.append(fetched);
-    }
-
-    if let Some(venue_order_id) = command.venue_order_id {
-        read.reports
-            .retain(|report| report.venue_order_id == venue_order_id);
     }
 
     Ok(read)
@@ -14176,8 +14167,10 @@ mod tests {
         let mut fills: serde_json::Value =
             serde_json::from_str(&load_test_json("http_get_executions.json")).unwrap();
         fills["result"]["nextPageCursor"] = serde_json::json!("");
-        fills["result"]["list"][1]["execPrice"] = serde_json::json!("3000.1234");
-        fills["result"]["list"][1]["execQty"] = serde_json::json!("0.51234");
+        let mut fill = fills["result"]["list"][1].take();
+        fill["execPrice"] = serde_json::json!("3000.1234");
+        fill["execQty"] = serde_json::json!("0.51234");
+        fills["result"]["list"] = serde_json::json!([fill]);
         let mut positions: serde_json::Value =
             serde_json::from_str(&load_test_json("http_get_positions.json")).unwrap();
         let mut position = positions["result"]["list"][1].take();
@@ -14282,6 +14275,7 @@ mod tests {
         let expected_fill_query = [
             ("category", "linear"),
             ("symbol", "ETHUSDT"),
+            ("orderId", order_id.as_str()),
             ("startTime", "1672282822529"),
             ("endTime", "1672282822529"),
             ("limit", "100"),
@@ -14446,7 +14440,8 @@ mod tests {
         )
         .unwrap();
         response["result"]["nextPageCursor"] = serde_json::json!("");
-        response["result"]["list"][0]["symbol"] = serde_json::json!("ETHUSDT");
+        let execution = response["result"]["list"][1].take();
+        response["result"]["list"] = serde_json::json!([execution]);
         let (requests, mut observed) = tokio::sync::mpsc::unbounded_channel();
         let release = Arc::new(tokio::sync::Semaphore::new(1));
         let router = Router::new().route(
