@@ -5687,7 +5687,7 @@ mod tests {
             fixtures,
             order,
             archived: false,
-            bound: true,
+            filled_at: 0,
         };
 
         let server = serve_recovery(listener, Arc::default(), move |target| {

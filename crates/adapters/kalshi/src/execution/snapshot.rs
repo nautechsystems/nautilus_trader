@@ -643,7 +643,9 @@ async fn collect_fills_observed(
     let end = (ts_init.as_seconds() + 1) as i64;
     let mut fills = HashMap::new();
 
-    if end >= cutoff.trades_created_ts.as_second() {
+    if end >= cutoff.trades_created_ts.as_second()
+        && lookback_start.is_none_or(|start| start <= ts_init)
+    {
         let live_start = Some(
             start
                 .unwrap_or(0)
@@ -1096,6 +1098,33 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    #[tokio::test]
+    async fn recovery_skips_fill_queries_when_start_is_after_snapshot() {
+        use nautilus_core::DurationNanos;
+
+        use crate::config::KalshiDataClientConfig;
+
+        let fixtures: serde_json::Value =
+            serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+        let cutoff: HistoricalCutoff = serde_json::from_value(fixtures["cutoff"].clone()).unwrap();
+        let end = try_datetime_to_unix_nanos(cutoff.trades_created_ts).unwrap();
+        let start = end + DurationNanos::from_secs(3);
+        let http = KalshiHttpClient::new(&KalshiDataClientConfig::default()).unwrap();
+
+        let fills = collect_fills(
+            &http,
+            &FillsQuery::default(),
+            Some(start),
+            end,
+            &cutoff,
+            RECOVERY_MAX_PAGES,
+        )
+        .await
+        .unwrap();
+
+        assert!(fills.is_empty());
+    }
 
     #[rstest]
     #[case(Field::Value(7), None)]
