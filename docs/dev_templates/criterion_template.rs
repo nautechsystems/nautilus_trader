@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -15,36 +15,45 @@
 
 //! Criterion benchmark template.
 //!
-//! Copy this file into `crates/<my_crate>/benches/` and adjust the names and
-//! imports.  Compile with
+//! Copy this file into the target crate's `benches/` directory, for example
+//! `crates/core/benches/sum_bytes_criterion.rs`. Replace `sum_bytes` and `prepare_data` with
+//! your workload and setup. Adjust the names and imports to match.
+//!
+//! In the crate's `Cargo.toml`, add `criterion = { workspace = true }` under `[dev-dependencies]`
+//! if missing, then register the benchmark.
+//!
+//! ```toml
+//! [[bench]]
+//! name = "sum_bytes_criterion"
+//! path = "benches/sum_bytes_criterion.rs"
+//! harness = false
+//! ```
+//!
+//! Run the example from the workspace root.
 //!
 //! ```bash
-//! cargo bench -p <my_crate> --bench <file_stem>
+//! cargo bench -p nautilus-core --bench sum_bytes_criterion
 //! ```
 
 use std::hint::black_box;
 
-use criterion::{criterion_group, criterion_main, Criterion};
+use criterion::{Criterion, criterion_group, criterion_main};
 
-// Replace `my_function` and set-up code with your real workload.
-
-fn my_function(input: &[u8]) -> usize {
-    input.iter().map(|b| *b as usize).sum()
+fn sum_bytes(input: &[u8]) -> usize {
+    input.iter().map(|&byte| usize::from(byte)).sum()
 }
 
 fn prepare_data() -> Vec<u8> {
     (0_u8..=255).collect()
 }
 
-fn bench_my_function(c: &mut Criterion) {
+fn bench_sum_bytes(c: &mut Criterion) {
     let data = prepare_data();
 
-    c.bench_function("my_function", |b| {
-        b.iter(|| {
-            let _ = black_box(my_function(&data));
-        });
+    c.bench_function("sum_bytes", |b| {
+        b.iter(|| sum_bytes(black_box(&data)));
     });
 }
 
-criterion_group!(benches, bench_my_function);
+criterion_group!(benches, bench_sum_bytes);
 criterion_main!(benches);

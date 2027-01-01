@@ -92,15 +92,6 @@ tokio-tungstenite = { workspace = true }
 name = "data"
 harness = false
 
-[[example]]
-name = "historical_data"
-path = "examples/historical_data.rs"
-
-[[example]]
-name = "node_data_tester"
-path = "examples/node_data_tester.rs"
-required-features = ["examples"]
-
 [[bin]]
 name = "fuzz-json"
 path = "fuzz/fuzz_targets/fuzz_json.rs"
@@ -116,3 +107,14 @@ required-features = ["fuzz"]
 test = false
 doc = false
 bench = false
+
+[[example]]
+name = "historical_data"
+path = "examples/historical_data.rs"
+doc = false
+
+[[example]]
+name = "node_data_tester"
+path = "examples/node_data_tester.rs"
+required-features = ["examples"]
+doc = false

@@ -316,65 +316,69 @@
       "published": "2026-11-28T12:52:29.088520Z",
       "verified_at": "2026-12-08T22:37:44Z"
     },
-    "arrow-arith@60.2.0": {
-      "published": "2026-11-21T16:10:03.840257Z",
-      "verified_at": "2026-11-25T02:03:08Z"
+    "arrow-arith@60.3.0": {
+      "published": "2026-12-26T00:32:52.647909Z",
+      "verified_at": "2027-01-01T02:32:58Z"
     },
-    "arrow-array@60.2.0": {
-      "published": "2026-11-21T16:09:21.962969Z",
-      "verified_at": "2026-11-25T02:03:08Z"
+    "arrow-array@60.3.0": {
+      "published": "2026-12-26T00:32:11.252336Z",
+      "verified_at": "2027-01-01T02:32:58Z"
     },
-    "arrow-buffer@60.2.0": {
-      "published": "2026-11-21T16:08:49.106215Z",
-      "verified_at": "2026-11-25T02:03:08Z"
+    "arrow-bit-utils@60.3.0": {
+      "published": "2026-12-26T00:31:03.694344Z",
+      "verified_at": "2027-01-01T02:32:58Z"
     },
-    "arrow-cast@60.2.0": {
-      "published": "2026-11-21T16:09:46.688870Z",
-      "verified_at": "2026-11-25T02:03:08Z"
+    "arrow-buffer@60.3.0": {
+      "published": "2026-12-26T00:31:57.675363Z",
+      "verified_at": "2027-01-01T02:32:58Z"
     },
-    "arrow-cmp@60.2.0": {
-      "published": "2026-11-21T16:09:27.383064Z",
-      "verified_at": "2026-11-25T02:03:08Z"
+    "arrow-cast@60.3.0": {
+      "published": "2026-12-26T00:32:34.881111Z",
+      "verified_at": "2027-01-01T02:32:58Z"
     },
-    "arrow-csv@60.2.0": {
-      "published": "2026-11-21T16:09:56.008697Z",
-      "verified_at": "2026-11-25T02:03:08Z"
+    "arrow-cmp@60.3.0": {
+      "published": "2026-12-26T00:32:16.552283Z",
+      "verified_at": "2027-01-01T02:32:58Z"
     },
-    "arrow-data@60.2.0": {
-      "published": "2026-11-21T16:09:16.311214Z",
-      "verified_at": "2026-11-25T02:03:08Z"
+    "arrow-csv@60.3.0": {
+      "published": "2026-12-26T00:32:44.470844Z",
+      "verified_at": "2027-01-01T02:32:58Z"
     },
-    "arrow-ipc@60.2.0": {
-      "published": "2026-11-21T16:09:50.540649Z",
-      "verified_at": "2026-11-25T02:03:08Z"
+    "arrow-data@60.3.0": {
+      "published": "2026-12-26T00:32:05.406105Z",
+      "verified_at": "2027-01-01T02:32:58Z"
     },
-    "arrow-json@60.2.0": {
-      "published": "2026-11-21T16:10:00.011011Z",
-      "verified_at": "2026-11-25T02:03:08Z"
+    "arrow-ipc@60.3.0": {
+      "published": "2026-12-26T00:32:39.180897Z",
+      "verified_at": "2027-01-01T02:32:58Z"
     },
-    "arrow-ord@60.2.0": {
-      "published": "2026-11-21T16:09:39.786680Z",
-      "verified_at": "2026-11-25T02:03:08Z"
+    "arrow-json@60.3.0": {
+      "published": "2026-12-26T00:32:48.320512Z",
+      "verified_at": "2027-01-01T02:32:58Z"
     },
-    "arrow-row@60.2.0": {
-      "published": "2026-11-21T16:10:11.850623Z",
-      "verified_at": "2026-11-25T02:03:08Z"
+    "arrow-ord@60.3.0": {
+      "published": "2026-12-26T00:32:29.014499Z",
+      "verified_at": "2027-01-01T02:32:58Z"
     },
-    "arrow-schema@60.2.0": {
-      "published": "2026-11-21T16:09:11.630391Z",
-      "verified_at": "2026-11-25T02:03:08Z"
+    "arrow-row@60.3.0": {
+      "published": "2026-12-26T00:33:00.53841Z",
+      "verified_at": "2027-01-01T02:32:58Z"
     },
-    "arrow-select@60.2.0": {
-      "published": "2026-11-21T16:09:33.355370Z",
-      "verified_at": "2026-11-25T02:03:08Z"
+    "arrow-schema@60.3.0": {
+      "published": "2026-12-26T00:32:01.298627Z",
+      "verified_at": "2027-01-01T02:32:58Z"
     },
-    "arrow-string@60.2.0": {
-      "published": "2026-11-21T16:10:07.983574Z",
-      "verified_at": "2026-11-25T02:03:08Z"
+    "arrow-select@60.3.0": {
+      "published": "2026-12-26T00:32:23.023151Z",
+      "verified_at": "2027-01-01T02:32:58Z"
     },
-    "arrow@60.2.0": {
-      "published": "2026-11-21T16:10:22.675957Z",
-      "verified_at": "2026-11-25T02:03:08Z"
+    "arrow-string@60.3.0": {
+      "published": "2026-12-26T00:32:57.176177Z",
+      "verified_at": "2027-01-01T02:32:58Z"
+    },
+    "arrow@60.3.0": {
+      "published": "2026-12-26T00:33:10.866784Z",
+      "verified_at": "2027-01-01T02:32:58Z"
     },
     "asn1-rs-derive@0.6.0": {
       "published": "2025-01-16T16:52:21.067659Z",
@@ -900,129 +904,129 @@
       "published": "2026-12-22T20:27:19.737408Z",
       "verified_at": "2026-12-26T22:58:47Z"
     },
-    "datafusion-catalog-listing@56.0.0": {
-      "published": "2026-11-24T00:26:29.126895Z",
-      "verified_at": "2026-11-25T02:03:08Z"
+    "datafusion-catalog-listing@56.1.0": {
+      "published": "2026-12-28T01:35:37.401116Z",
+      "verified_at": "2027-01-01T02:32:58Z"
     },
-    "datafusion-catalog@56.0.0": {
-      "published": "2026-11-24T00:26:11.536327Z",
-      "verified_at": "2026-11-25T02:03:08Z"
+    "datafusion-catalog@56.1.0": {
+      "published": "2026-12-28T01:33:17.659601Z",
+      "verified_at": "2027-01-01T02:32:58Z"
     },
-    "datafusion-common-runtime@56.0.0": {
-      "published": "2026-11-22T12:22:55.552804Z",
-      "verified_at": "2026-11-25T02:03:08Z"
+    "datafusion-common-runtime@56.1.0": {
+      "published": "2026-12-28T01:27:01.972767Z",
+      "verified_at": "2027-01-01T02:32:58Z"
     },
-    "datafusion-common@56.0.0": {
-      "published": "2026-11-22T12:22:54.305863Z",
-      "verified_at": "2026-11-25T02:03:08Z"
+    "datafusion-common@56.1.0": {
+      "published": "2026-12-28T01:25:40.964966Z",
+      "verified_at": "2027-01-01T02:32:58Z"
     },
-    "datafusion-datasource-arrow@56.0.0": {
-      "published": "2026-11-24T00:26:12.923396Z",
-      "verified_at": "2026-11-25T02:03:08Z"
+    "datafusion-datasource-arrow@56.1.0": {
+      "published": "2026-12-28T01:33:27.900689Z",
+      "verified_at": "2027-01-01T02:32:58Z"
     },
-    "datafusion-datasource-csv@56.0.0": {
-      "published": "2026-11-24T00:26:15.317922Z",
-      "verified_at": "2026-11-25T02:03:08Z"
+    "datafusion-datasource-csv@56.1.0": {
+      "published": "2026-12-28T01:34:03.878335Z",
+      "verified_at": "2027-01-01T02:32:58Z"
     },
-    "datafusion-datasource-json@56.0.0": {
-      "published": "2026-11-24T00:26:16.660039Z",
-      "verified_at": "2026-11-25T02:03:08Z"
+    "datafusion-datasource-json@56.1.0": {
+      "published": "2026-12-28T01:34:16.754634Z",
+      "verified_at": "2027-01-01T02:32:58Z"
     },
-    "datafusion-datasource-parquet@56.0.0": {
-      "published": "2026-11-24T00:26:22.657594Z",
-      "verified_at": "2026-11-25T02:03:08Z"
+    "datafusion-datasource-parquet@56.1.0": {
+      "published": "2026-12-28T01:35:01.777189Z",
+      "verified_at": "2027-01-01T02:32:58Z"
     },
-    "datafusion-datasource@56.0.0": {
-      "published": "2026-11-24T00:26:07.061492Z",
-      "verified_at": "2026-11-25T02:03:08Z"
+    "datafusion-datasource@56.1.0": {
+      "published": "2026-12-28T01:32:48.067283Z",
+      "verified_at": "2027-01-01T02:32:58Z"
     },
-    "datafusion-doc@56.0.0": {
-      "published": "2026-11-22T12:22:56.347685Z",
-      "verified_at": "2026-11-25T02:03:08Z"
+    "datafusion-doc@56.1.0": {
+      "published": "2026-12-28T01:27:06.816699Z",
+      "verified_at": "2027-01-01T02:32:58Z"
     },
-    "datafusion-execution@56.0.0": {
-      "published": "2026-11-24T00:25:42.757996Z",
-      "verified_at": "2026-11-25T02:03:08Z"
+    "datafusion-execution@56.1.0": {
+      "published": "2026-12-28T01:29:33.934458Z",
+      "verified_at": "2027-01-01T02:32:58Z"
     },
-    "datafusion-expr-common@56.0.0": {
-      "published": "2026-11-22T12:23:01.476766Z",
-      "verified_at": "2026-11-25T02:03:08Z"
+    "datafusion-expr-common@56.1.0": {
+      "published": "2026-12-28T01:27:20.689465Z",
+      "verified_at": "2027-01-01T02:32:58Z"
     },
-    "datafusion-expr@56.0.0": {
-      "published": "2026-11-24T00:25:39.996992Z",
-      "verified_at": "2026-11-25T02:03:08Z"
+    "datafusion-expr@56.1.0": {
+      "published": "2026-12-28T01:29:06.222781Z",
+      "verified_at": "2027-01-01T02:32:58Z"
     },
-    "datafusion-functions-aggregate-common@56.0.0": {
-      "published": "2026-11-24T00:25:35.731240Z",
-      "verified_at": "2026-11-25T02:03:08Z"
+    "datafusion-functions-aggregate-common@56.1.0": {
+      "published": "2026-12-28T01:28:36.546496Z",
+      "verified_at": "2027-01-01T02:32:58Z"
     },
-    "datafusion-functions-aggregate@56.0.0": {
-      "published": "2026-11-24T00:25:50.946187Z",
-      "verified_at": "2026-11-25T02:03:08Z"
+    "datafusion-functions-aggregate@56.1.0": {
+      "published": "2026-12-28T01:30:26.139423Z",
+      "verified_at": "2027-01-01T02:32:58Z"
     },
-    "datafusion-functions-nested@56.0.0": {
-      "published": "2026-11-24T00:25:56.905579Z",
-      "verified_at": "2026-11-25T02:03:08Z"
+    "datafusion-functions-nested@56.1.0": {
+      "published": "2026-12-28T01:31:18.455613Z",
+      "verified_at": "2027-01-01T02:32:58Z"
     },
-    "datafusion-functions-table@56.0.0": {
-      "published": "2026-11-24T00:26:24.196083Z",
-      "verified_at": "2026-11-25T02:03:08Z"
+    "datafusion-functions-table@56.1.0": {
+      "published": "2026-12-28T01:35:13.200461Z",
+      "verified_at": "2027-01-01T02:32:58Z"
     },
-    "datafusion-functions-window-common@56.0.0": {
-      "published": "2026-11-24T00:25:37.125906Z",
-      "verified_at": "2026-11-25T02:03:08Z"
+    "datafusion-functions-window-common@56.1.0": {
+      "published": "2026-12-28T01:28:45.071779Z",
+      "verified_at": "2027-01-01T02:32:58Z"
     },
-    "datafusion-functions-window@56.0.0": {
-      "published": "2026-11-24T00:25:52.448491Z",
-      "verified_at": "2026-11-25T02:03:08Z"
+    "datafusion-functions-window@56.1.0": {
+      "published": "2026-12-28T01:30:40.270204Z",
+      "verified_at": "2027-01-01T02:32:58Z"
     },
-    "datafusion-functions@56.0.0": {
-      "published": "2026-11-24T00:25:45.525693Z",
-      "verified_at": "2026-11-25T02:03:08Z"
+    "datafusion-functions@56.1.0": {
+      "published": "2026-12-28T01:29:50.154137Z",
+      "verified_at": "2027-01-01T02:32:58Z"
     },
-    "datafusion-macros@56.0.0": {
-      "published": "2026-11-22T12:23:02.622075Z",
-      "verified_at": "2026-11-25T02:03:08Z"
+    "datafusion-macros@56.1.0": {
+      "published": "2026-12-28T01:27:29.625695Z",
+      "verified_at": "2027-01-01T02:32:58Z"
     },
-    "datafusion-optimizer@56.0.0": {
-      "published": "2026-11-24T00:26:09.048258Z",
-      "verified_at": "2026-11-25T02:03:08Z"
+    "datafusion-optimizer@56.1.0": {
+      "published": "2026-12-28T01:33:03.288378Z",
+      "verified_at": "2027-01-01T02:32:58Z"
     },
-    "datafusion-physical-expr-adapter@56.0.0": {
-      "published": "2026-11-24T00:25:53.756904Z",
-      "verified_at": "2026-11-25T02:03:08Z"
+    "datafusion-physical-expr-adapter@56.1.0": {
+      "published": "2026-12-28T01:30:54.225638Z",
+      "verified_at": "2027-01-01T02:32:58Z"
     },
-    "datafusion-physical-expr-common@56.0.0": {
-      "published": "2026-11-24T00:25:33.266660Z",
-      "verified_at": "2026-11-25T02:03:08Z"
+    "datafusion-physical-expr-common@56.1.0": {
+      "published": "2026-12-28T01:28:23.43578Z",
+      "verified_at": "2027-01-01T02:32:58Z"
     },
-    "datafusion-physical-expr@56.0.0": {
-      "published": "2026-11-24T00:25:48.225823Z",
-      "verified_at": "2026-11-25T02:03:08Z"
+    "datafusion-physical-expr@56.1.0": {
+      "published": "2026-12-28T01:30:07.222202Z",
+      "verified_at": "2027-01-01T02:32:58Z"
     },
-    "datafusion-physical-optimizer@56.0.0": {
-      "published": "2026-11-24T00:26:26.647715Z",
-      "verified_at": "2026-11-25T02:03:08Z"
+    "datafusion-physical-optimizer@56.1.0": {
+      "published": "2026-12-28T01:35:26.826136Z",
+      "verified_at": "2027-01-01T02:32:58Z"
     },
-    "datafusion-physical-plan@56.0.0": {
-      "published": "2026-11-24T00:25:59.408212Z",
-      "verified_at": "2026-11-25T02:03:08Z"
+    "datafusion-physical-plan@56.1.0": {
+      "published": "2026-12-28T01:31:37.630668Z",
+      "verified_at": "2027-01-01T02:32:58Z"
     },
-    "datafusion-pruning@56.0.0": {
-      "published": "2026-11-24T00:26:18.513547Z",
-      "verified_at": "2026-11-25T02:03:08Z"
+    "datafusion-pruning@56.1.0": {
+      "published": "2026-12-28T01:34:26.988491Z",
+      "verified_at": "2027-01-01T02:32:58Z"
     },
-    "datafusion-session@56.0.0": {
-      "published": "2026-11-24T00:26:02.067671Z",
-      "verified_at": "2026-11-25T02:03:08Z"
+    "datafusion-session@56.1.0": {
+      "published": "2026-12-28T01:31:56.500882Z",
+      "verified_at": "2027-01-01T02:32:58Z"
     },
-    "datafusion-sql@56.0.0": {
-      "published": "2026-11-24T00:26:04.310689Z",
-      "verified_at": "2026-11-25T02:03:08Z"
+    "datafusion-sql@56.1.0": {
+      "published": "2026-12-28T01:32:21.512643Z",
+      "verified_at": "2027-01-01T02:32:58Z"
     },
-    "datafusion@56.0.0": {
-      "published": "2026-11-24T00:26:31.996934Z",
-      "verified_at": "2026-11-25T02:03:08Z"
+    "datafusion@56.1.0": {
+      "published": "2026-12-28T01:36:19.489958Z",
+      "verified_at": "2027-01-01T02:32:58Z"
     },
     "dbn-macros@0.79.0": {
       "published": "2026-12-22T15:02:55.235987Z",
@@ -1224,9 +1228,9 @@
       "published": "2026-11-08T19:38:22.885868Z",
       "verified_at": "2026-11-15T21:13:02Z"
     },
-    "flatbuffers@25.12.19": {
-      "published": "2025-12-19T23:16:16.576273Z",
-      "verified_at": "2026-09-13T06:09:27Z"
+    "flatbuffers@26.12.11": {
+      "published": "2026-12-12T03:56:10.772184Z",
+      "verified_at": "2027-01-01T02:32:58Z"
     },
     "flate2@1.2.0": {
       "published": "2026-12-27T18:49:04.447591Z",
@@ -1976,9 +1980,9 @@
       "published": "2025-10-03T23:33:43.164426Z",
       "verified_at": "2026-09-13T06:09:27Z"
     },
-    "parquet@60.2.0": {
-      "published": "2026-11-21T16:11:21.681954Z",
-      "verified_at": "2026-11-25T02:03:08Z"
+    "parquet@60.3.0": {
+      "published": "2026-12-26T00:34:07.184046Z",
+      "verified_at": "2027-01-01T02:32:58Z"
     },
     "parse-zoneinfo@0.3.1": {
       "published": "2024-05-02T15:53:25.884665Z",

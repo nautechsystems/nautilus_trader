@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -687,8 +687,11 @@ fn add_rollover_total(
 }
 
 fn log_rollover_totals(label: &str, totals: &AHashMap<Currency, Decimal>) -> anyhow::Result<()> {
-    let parts: Vec<String> = totals
-        .iter()
+    let mut entries: Vec<_> = totals.iter().collect();
+    entries.sort_unstable_by_key(|(currency, _)| currency.code);
+
+    let parts: Vec<String> = entries
+        .into_iter()
         .map(|(currency, total)| {
             Money::from_decimal_exact(*total, *currency).map(|money| money.to_string())
         })

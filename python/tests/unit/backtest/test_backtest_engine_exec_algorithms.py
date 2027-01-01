@@ -1,5 +1,5 @@
 # -------------------------------------------------------------------------------------------------
-#  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+#  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 #  https://nautechsystems.io
 #
 #  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -343,12 +343,15 @@ class InternalActorIdExecutionAlgorithm(ExecutionAlgorithm):
         ("publish_data", ["self", "data_type", "data"]),
         ("publish_signal", ["self", "name", "value", "ts_event"]),
         ("subscribe_signal", ["self", "name", "priority"]),
+        ("subscribe_component_state", ["self", "component_id", "priority"]),
         ("subscribe_queue_state", ["self", "channel", "priority"]),
         ("subscribe_socket_state", ["self", "client_id", "endpoint", "priority"]),
         ("unsubscribe_signal", ["self", "name"]),
+        ("unsubscribe_component_state", ["self", "component_id"]),
         ("unsubscribe_queue_state", ["self", "channel"]),
         ("unsubscribe_socket_state", ["self", "client_id", "endpoint"]),
         ("on_signal", ["self", "signal"]),
+        ("on_component_state", ["self", "event"]),
         ("on_queue_state", ["self", "event"]),
         ("on_socket_state", ["self", "event"]),
         ("to_importable_config", ["self"]),
@@ -379,7 +382,10 @@ def test_execution_algorithm_authoring_surface_parameters(
     assert list(inspect.signature(method).parameters) == parameter_names
 
 
-@pytest.mark.parametrize("method_name", ["subscribe_queue_state", "subscribe_socket_state"])
+@pytest.mark.parametrize(
+    "method_name",
+    ["subscribe_component_state", "subscribe_queue_state", "subscribe_socket_state"],
+)
 def test_execution_algorithm_state_subscription_priority_defaults_to_none(method_name: str) -> None:
     """
     Test execution algorithm state subscription priority defaults to none.
@@ -444,9 +450,11 @@ def test_execution_algorithm_pre_registration_surface() -> None:
     ("method_name", "args"),
     [
         ("subscribe_signal", ("risk",)),
+        ("subscribe_component_state", ()),
         ("subscribe_queue_state", ()),
         ("subscribe_socket_state", ()),
         ("unsubscribe_signal", ("risk",)),
+        ("unsubscribe_component_state", ()),
         ("unsubscribe_queue_state", ()),
         ("unsubscribe_socket_state", ()),
     ],

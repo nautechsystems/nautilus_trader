@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -146,7 +146,6 @@ fn test_liquidation_closes_all_breached_currencies_in_one_pass(
         &exchange,
         cache.clone(),
         clock.clone(),
-        None,
         None,
     );
 
@@ -637,7 +636,6 @@ fn liquidation_fallback_exchange(
         &exchange,
         cache.clone(),
         clock.clone(),
-        None,
         None,
     );
 

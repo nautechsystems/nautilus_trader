@@ -376,8 +376,8 @@ Relevant integrations include:
 - `crates/common/src/actor/*` routes custom data into actor subscriptions.
 - `crates/trading/src/python/strategy.rs` exposes custom data to Python
   strategy `on_data`.
-- `crates/backtest/src/engine.rs` treats `Data::Custom` as
-  data-engine-delivered input rather than exchange-routed data.
+- `crates/backtest/src/engine/replay.rs` passes `DataRef::Custom` directly to
+  the data engine rather than routing it to an exchange.
 
 A registered custom type can be persisted, queried, subscribed to, and consumed
 through the same runtime interfaces as built-in data families.

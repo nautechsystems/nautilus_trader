@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -731,8 +731,8 @@ impl ExecTester {
         }
     }
 
-    /// Submits the one-shot programmatic modify that exercises the adapter's modify-rejection
-    /// path (TC-E36), using a small price bump rather than waiting for drift.
+    /// Submits the one-shot modify that exercises the adapter's denial of an unsupported modify
+    /// (TC-E36), using a small price bump rather than waiting for drift.
     fn attempt_modify_rejected(
         &mut self,
         side: OrderSide,
@@ -1093,7 +1093,10 @@ impl ExecTester {
         let instrument_id = self.config.instrument_id;
         let post_only = self.config.use_post_only || self.config.test_reject_post_only;
         let quote_quantity = self.config.use_quote_quantity;
-        let display_qty = self.config.order_display_qty;
+        let display_qty = self
+            .config
+            .order_display_qty
+            .map(|display_qty| display_qty.min(quantity));
         let emulation_trigger = self.config.emulation_trigger;
 
         let mut create_order = |side, price| {
@@ -1794,6 +1797,7 @@ impl ExecTester {
         let stop_trigger_type = self.config.stop_trigger_type;
         let contingency_type = self.config.bracket_contingency_type;
         let tp_order_type = self.config.bracket_tp_order_type;
+        let exit_reduce_only = self.config.bracket_exit_reduce_only;
         let orders = self
             .order_factory()
             .bracket()
@@ -1813,9 +1817,11 @@ impl ExecTester {
             .tp_trigger_price(tp_price)
             .tp_post_only(entry_post_only)
             .tp_time_in_force(time_in_force)
+            .tp_reduce_only(exit_reduce_only)
             .sl_trigger_price(sl_trigger_price)
             .sl_trigger_type(stop_trigger_type)
             .sl_time_in_force(sl_time_in_force)
+            .sl_reduce_only(exit_reduce_only)
             .call();
 
         let entry_order = &orders[0];

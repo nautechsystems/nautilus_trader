@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -15,9 +15,12 @@
 
 //! Provides a `SimulatedExchange` venue for backtesting on historical data.
 
+mod funding;
+mod liquidation;
+mod options;
+
 use std::{
     cell::{Cell, RefCell},
-    cmp::Reverse,
     collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque},
     fmt::Debug,
     rc::Rc,
@@ -30,10 +33,10 @@ use nautilus_common::{
     clients::ExecutionClient,
     clock::{Clock, VirtualClock},
     messages::execution::{ModifyOrder, SubmitOrderList, TradingCommand},
-    msgbus::{self, MessagingSwitchboard, TypedHandler, switchboard},
+    msgbus::{self, MessagingSwitchboard, TypedHandler},
 };
 use nautilus_core::{
-    DurationNanos, UUID4, UnixNanos,
+    UUID4, UnixNanos,
     correctness::{CorrectnessResultExt, FAILED, check_equal},
 };
 use nautilus_execution::{
@@ -51,36 +54,27 @@ use nautilus_execution::{
     },
 };
 use nautilus_model::{
-    accounts::{
-        Account, AccountAny, MarginAccount, margin::OptionVariation,
-        margin_model::MarginModelHandle,
-    },
+    accounts::{AccountAny, margin_model::MarginModelHandle},
     data::{
-        Bar, BarType, Data, FundingRateUpdate, InstrumentClose, InstrumentStatus, MarkPriceUpdate,
+        Bar, Data, FundingRateUpdate, InstrumentClose, InstrumentStatus, MarkPriceUpdate,
         OrderBookDelta, OrderBookDeltas, OrderBookDepth, QuoteTick, TradeTick,
     },
     enums::{
-        AccountType, AggregationSource, AggressorSide, BookType, InstrumentCloseType, OmsType,
-        OptionPremiumStyle, OrderStatus, PositionAdjustmentType, PositionSide, PriceType,
+        AccountType, AggressorSide, BookType, InstrumentCloseType, OmsType, OrderStatus, PriceType,
     },
-    events::{
-        AccountState, FundingSettlement, OrderEventAny, OrderUpdated, PositionAdjusted,
-        PositionEvent,
-    },
+    events::{OrderEventAny, OrderUpdated},
     identifiers::{AccountId, InstrumentId, Venue},
     instruments::{Instrument, InstrumentAny},
     orderbook::OrderBook,
     orders::{Order, OrderAny},
-    position::Position,
-    types::{
-        AccountBalance, Currency, Money, Price, Quantity,
-        fixed::{check_float_precision, fixed_i128_to_f64},
-    },
+    types::{AccountBalance, Currency, Money, Price, Quantity},
 };
-use ruint::aliases::U256;
 use rust_decimal::Decimal;
-use ustr::Ustr;
 
+use self::{
+    liquidation::LiquidationRatio,
+    options::{is_futures_style, option_variation_expiration},
+};
 use crate::{
     config::SimulatedVenueConfig,
     modules::{
@@ -333,6 +327,7 @@ impl SimulatedExchange {
             matching_engine.set_fill_model(fill_model.clone());
             log::info!("Setting fill model for {}", matching_engine.venue);
         }
+
         self.fill_model = fill_model;
     }
 
@@ -355,6 +350,7 @@ impl SimulatedExchange {
         if let Some(error) = &self.callback_error {
             anyhow::bail!("Simulation callback failure requires exchange reset: {error}");
         }
+
         Ok(())
     }
 
@@ -387,6 +383,7 @@ impl SimulatedExchange {
                 return Err(self.store_module_error(module_index, "pre_process", &e));
             }
         }
+
         Ok(())
     }
 
@@ -505,6 +502,7 @@ impl SimulatedExchange {
             .checked_add(1)
             .ok_or_else(|| anyhow::anyhow!("matching engine raw ID exhausted at u32::MAX"))?;
         self.last_raw_id = raw_id;
+
         let mut matching_engine = OrderMatchingEngine::new(
             instrument.clone(),
             raw_id,
@@ -570,39 +568,12 @@ impl SimulatedExchange {
             engine.update_instrument(instrument.clone())?;
             self.instruments.insert(instrument_id, instrument.clone());
             let ts_now = self.clock.borrow().timestamp_ns();
-
             if instrument.expiration_ns().is_some_and(|ns| ns < ts_now) {
                 engine.process_instrument_expiration(ts_now);
             }
         }
 
         self.drain_oto_commands();
-        Ok(())
-    }
-
-    fn validate_option_variation_instrument(
-        &self,
-        instrument: &InstrumentAny,
-    ) -> anyhow::Result<()> {
-        if is_futures_style(instrument) {
-            let instrument_id = instrument.id();
-            let currency = instrument.settlement_currency();
-            anyhow::ensure!(
-                self.account_type == AccountType::Margin,
-                "Futures-style option {instrument_id} requires a margin account"
-            );
-            anyhow::ensure!(
-                instrument.quote_currency() == currency && instrument.cost_currency() == currency,
-                "An explicit conversion is required to clear futures-style option {instrument_id} in {currency}"
-            );
-            anyhow::ensure!(
-                self.starting_balances
-                    .iter()
-                    .any(|balance| balance.currency == currency),
-                "Futures-style option {instrument_id} requires an account balance in {currency}"
-            );
-        }
-
         Ok(())
     }
 
@@ -624,6 +595,7 @@ impl SimulatedExchange {
         for matching_engine in self.matching_engines.values_mut() {
             matching_engine.set_event_handler(Rc::clone(&gated));
         }
+
         self.event_handler = Some(gated);
     }
 
@@ -679,6 +651,7 @@ impl SimulatedExchange {
         for (instrument_id, matching_engine) in &self.matching_engines {
             books.insert(*instrument_id, matching_engine.get_book().clone());
         }
+
         books
     }
 
@@ -1191,83 +1164,6 @@ impl SimulatedExchange {
         Ok(())
     }
 
-    pub(crate) fn option_variation_due(&self, ts_now: UnixNanos) -> bool {
-        self.option_variation_expirations
-            .first()
-            .is_some_and(|(expiration, _)| *expiration <= ts_now)
-    }
-
-    pub(crate) fn settle_expired_option_variations(
-        &mut self,
-        ts_now: UnixNanos,
-    ) -> anyhow::Result<()> {
-        if !self.option_variation_due(ts_now) {
-            return Ok(());
-        }
-
-        let expired: Vec<_> = self
-            .option_variation_expirations
-            .iter()
-            .copied()
-            .take_while(|(expiration, _)| *expiration <= ts_now)
-            .filter(|(_, id)| self.matching_engines[id].is_expiration_processed())
-            .collect();
-
-        for (expiration, instrument_id) in expired {
-            let option = &self.instruments[&instrument_id];
-            let price = Price::zero(option.price_precision());
-
-            let close = InstrumentClose::new(
-                instrument_id,
-                price,
-                InstrumentCloseType::ContractExpired,
-                ts_now,
-                ts_now,
-            );
-
-            self.settle_option_variation(close)?;
-            self.option_variation_expirations
-                .remove(&(expiration, instrument_id));
-        }
-
-        Ok(())
-    }
-
-    fn settle_option_variation(&self, close: InstrumentClose) -> anyhow::Result<()> {
-        let instrument_id = close.instrument_id;
-        let instrument = &self.instruments[&instrument_id];
-
-        let client = self.exec_client.as_ref().ok_or_else(|| {
-            anyhow::anyhow!("No execution client for option clearing of {instrument_id}")
-        })?;
-
-        let account_id = client.account_id();
-
-        let states = {
-            let mut cache = self.cache.borrow_mut();
-            let accounts = prepare_option_clearing(&cache, account_id, instrument, close)?;
-            let mut states = Vec::new();
-
-            for (account, state) in accounts {
-                if let Some(state) = state {
-                    cache.update_account_owned(account)?;
-                    states.push(state);
-                } else {
-                    cache.cache_account_owned(account);
-                }
-            }
-
-            states
-        };
-
-        let endpoint = MessagingSwitchboard::portfolio_update_account();
-        for state in states {
-            msgbus::send_account_state(endpoint, &state);
-        }
-
-        Ok(())
-    }
-
     fn dispatch_market_data(
         &mut self,
         instrument_id: InstrumentId,
@@ -1302,383 +1198,6 @@ impl SimulatedExchange {
         Ok(true)
     }
 
-    /// Processes a funding rate update.
-    ///
-    /// Returns the funding boundary timestamp when the engine should schedule a settlement.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if module pre-processing or funding settlement fails.
-    pub fn process_funding_rate(
-        &mut self,
-        funding_rate: FundingRateUpdate,
-    ) -> anyhow::Result<Option<UnixNanos>> {
-        let replay_ts = self.clock.borrow().timestamp_ns();
-        let instrument_id = funding_rate.instrument_id;
-        let boundary = Self::funding_boundary(&funding_rate);
-        let next_boundary = self.queue_funding_rate(funding_rate)?;
-
-        if let Some(boundary) = boundary
-            && boundary <= replay_ts
-        {
-            self.process_funding_settlement(instrument_id, boundary)?;
-            return Ok(None);
-        }
-
-        Ok(next_boundary)
-    }
-
-    pub(crate) fn process_funding_rate_deferred(
-        &mut self,
-        funding_rate: FundingRateUpdate,
-        replay_ts: UnixNanos,
-    ) -> anyhow::Result<Option<UnixNanos>> {
-        self.queue_funding_rate(funding_rate)?;
-        Ok(self
-            .next_funding_boundary()
-            .filter(|boundary| *boundary > replay_ts))
-    }
-
-    fn queue_funding_rate(
-        &mut self,
-        funding_rate: FundingRateUpdate,
-    ) -> anyhow::Result<Option<UnixNanos>> {
-        self.pre_process_modules(|| Data::from(funding_rate))?;
-
-        let Some(boundary) = Self::funding_boundary(&funding_rate) else {
-            log::debug!(
-                "Funding rate update for {} does not define a settlement boundary",
-                funding_rate.instrument_id
-            );
-            return Ok(None);
-        };
-
-        let key = (boundary, funding_rate.instrument_id);
-        if !self.funding_settlements.contains(&key) {
-            self.pending_funding_rates.insert(key, funding_rate);
-        }
-        Ok(Some(boundary))
-    }
-
-    /// Processes a scheduled funding settlement for the instrument.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if a prior simulation module failure requires reset.
-    pub fn process_funding_settlement(
-        &mut self,
-        instrument_id: InstrumentId,
-        ts_event: UnixNanos,
-    ) -> anyhow::Result<()> {
-        self.check_callback_error()?;
-
-        // A failed settlement logs its cause and leaves the funding rate pending
-        self.settle_funding_boundary(ts_event, instrument_id);
-        Ok(())
-    }
-
-    #[must_use]
-    pub(crate) fn funding_boundaries_due(
-        &self,
-        replay_ts: UnixNanos,
-    ) -> Vec<(UnixNanos, InstrumentId)> {
-        self.pending_funding_rates
-            .keys()
-            .copied()
-            .take_while(|(boundary, _)| *boundary <= replay_ts)
-            .collect()
-    }
-
-    pub(crate) fn settle_funding_boundary(
-        &mut self,
-        boundary: UnixNanos,
-        instrument_id: InstrumentId,
-    ) -> bool {
-        let key = (boundary, instrument_id);
-        let Some(funding_rate) = self.pending_funding_rates.remove(&key) else {
-            return true;
-        };
-
-        if self.settle_funding_rate(&funding_rate, boundary) {
-            true
-        } else {
-            self.pending_funding_rates.insert(key, funding_rate);
-            false
-        }
-    }
-
-    #[must_use]
-    pub(crate) fn next_funding_boundary(&self) -> Option<UnixNanos> {
-        self.pending_funding_rates
-            .first_key_value()
-            .map(|((boundary, _), _)| *boundary)
-    }
-
-    fn settle_funding_rate(
-        &mut self,
-        funding_rate: &FundingRateUpdate,
-        ts_event: UnixNanos,
-    ) -> bool {
-        let settlement_key = (ts_event, funding_rate.instrument_id);
-        if self.funding_settlements.contains(&settlement_key) {
-            return true;
-        }
-
-        let Some(exec_client) = &self.exec_client else {
-            log::warn!(
-                "Cannot settle funding for {}: execution client is not registered",
-                funding_rate.instrument_id
-            );
-            return false;
-        };
-        let account_id = exec_client.account_id();
-        let account_venue = exec_client.venue();
-
-        if !self.prepare_funding_instrument(funding_rate.instrument_id) {
-            return false;
-        }
-
-        // Snapshots without history: valuation reads only position state, and the snapshot is the
-        // rollback point if settlement fails after the cached positions are adjusted in place
-        let open_positions: Vec<Position> = {
-            let cache = self.cache.borrow();
-            cache
-                .positions_open(
-                    Some(&self.id),
-                    Some(&funding_rate.instrument_id),
-                    None,
-                    Some(&account_id),
-                    None,
-                )
-                .into_iter()
-                .map(|position| position.clone_without_events())
-                .collect()
-        };
-
-        if open_positions.is_empty() {
-            self.funding_settlements.insert(settlement_key);
-            return true;
-        }
-
-        let Some(settlement_price) = self.funding_settlement_price(funding_rate.instrument_id)
-        else {
-            log::warn!(
-                "Cannot settle funding for {}: no mark price or top-of-book price",
-                funding_rate.instrument_id
-            );
-            return false;
-        };
-
-        let settlement_currency = open_positions[0].settlement_currency;
-
-        let Some(FundingValuation {
-            positions: valued_positions,
-            account_adjustment,
-        }) = value_funding_positions(
-            funding_rate,
-            settlement_price,
-            open_positions,
-            settlement_currency,
-        )
-        else {
-            return false;
-        };
-
-        let Some(account_adjustment) = self.prepare_funding_account_adjustment(
-            funding_rate.instrument_id,
-            account_venue,
-            account_adjustment,
-        ) else {
-            return false;
-        };
-
-        let ts_init = self.clock.borrow().timestamp_ns();
-        let settlement = FundingSettlement::new(
-            msgbus::get_message_bus().borrow().trader_id,
-            funding_rate.instrument_id,
-            account_id,
-            funding_rate.rate,
-            settlement_price,
-            settlement_currency,
-            UUID4::new(),
-            ts_event,
-            ts_init,
-        );
-        let mut adjusted_positions = Vec::with_capacity(valued_positions.len());
-        for (original, pnl_change) in valued_positions {
-            let adjustment = PositionAdjusted::new(
-                settlement.trader_id,
-                original.strategy_id,
-                original.instrument_id,
-                original.id,
-                original.account_id,
-                PositionAdjustmentType::Funding,
-                None,
-                Some(pnl_change),
-                Some(Ustr::from(&format!(
-                    "funding_settlement:{}",
-                    settlement.event_id
-                ))),
-                UUID4::new(),
-                settlement.ts_event,
-                settlement.ts_init,
-            );
-            adjusted_positions.push((original, adjustment));
-        }
-
-        if !self.apply_funding_adjustments(&adjusted_positions, account_adjustment) {
-            return false;
-        }
-
-        self.funding_settlements.insert(settlement_key);
-        let settlement_topic = switchboard::get_funding_settlement_topic(settlement.instrument_id);
-        msgbus::publish_any(settlement_topic, &settlement);
-
-        for (_, adjustment) in adjusted_positions {
-            let strategy_id = adjustment.strategy_id;
-            let event = PositionEvent::PositionAdjusted(adjustment);
-            let topic = switchboard::get_event_position_topic(strategy_id);
-            msgbus::publish_position_event(topic, &event);
-        }
-
-        true
-    }
-
-    fn prepare_funding_instrument(&mut self, instrument_id: InstrumentId) -> bool {
-        match self.ensure_matching_engine(instrument_id) {
-            Ok(true) => true,
-            Ok(false) => {
-                log::warn!(
-                    "Cannot settle funding for {instrument_id}: no matching engine or instrument"
-                );
-                false
-            }
-            Err(e) => {
-                log::error!(
-                    "Cannot settle funding for {instrument_id}: failed to add instrument: {e}"
-                );
-                false
-            }
-        }
-    }
-
-    fn prepare_funding_account_adjustment(
-        &self,
-        instrument_id: InstrumentId,
-        account_venue: Venue,
-        adjustment: Money,
-    ) -> Option<Money> {
-        if self.frozen_account {
-            return Some(adjustment);
-        }
-
-        let cache = self.cache.borrow();
-
-        let Some(account) = cache.account_for_venue(&account_venue) else {
-            log::error!("Cannot settle funding: no account for venue {account_venue}");
-            return None;
-        };
-
-        // A single-currency account holds only its base currency, so the cash
-        // adjustment is converted there; position PnL keeps the settlement currency
-        let adjustment = match account.base_currency() {
-            Some(base_currency) if adjustment.currency != base_currency => {
-                convert_funding_adjustment(
-                    &cache,
-                    instrument_id,
-                    account_venue,
-                    base_currency,
-                    adjustment,
-                )?
-            }
-            _ => adjustment,
-        };
-
-        let Some(balance) = account.balance(Some(adjustment.currency)) else {
-            log::error!(
-                "Cannot settle funding: no account balance for currency {}",
-                adjustment.currency
-            );
-            return None;
-        };
-
-        if balance.total.checked_add(adjustment).is_none()
-            || balance.free.checked_add(adjustment).is_none()
-        {
-            log::error!(
-                "Cannot settle funding: {} account adjustment exceeds Money bounds",
-                adjustment.currency
-            );
-            return None;
-        }
-
-        Some(adjustment)
-    }
-
-    fn apply_funding_adjustments(
-        &self,
-        adjusted_positions: &[(Position, PositionAdjusted)],
-        account_adjustment: Money,
-    ) -> bool {
-        {
-            let mut cache = self.cache.borrow_mut();
-
-            for (index, (original, adjustment)) in adjusted_positions.iter().enumerate() {
-                if let Err(e) = cache.update_position_from_adjustment(original.id, *adjustment) {
-                    log::error!(
-                        "Cannot update position {} after funding settlement: {e}",
-                        original.id
-                    );
-
-                    // Include the failing position in case its adjustment was applied before
-                    // a backing integrity check rejected it.
-                    revert_funding_adjustments(
-                        &mut cache,
-                        &adjusted_positions[..=index],
-                        "funding settlement",
-                    );
-                    return false;
-                }
-            }
-        }
-
-        if !self.adjust_account_balance(account_adjustment, true) {
-            let mut cache = self.cache.borrow_mut();
-            revert_funding_adjustments(&mut cache, adjusted_positions, "account adjustment");
-            return false;
-        }
-
-        true
-    }
-
-    fn funding_settlement_price(&self, instrument_id: InstrumentId) -> Option<Price> {
-        if let Some(mark_price) = self.cache.borrow().mark_price(&instrument_id) {
-            return Some(mark_price.value);
-        }
-
-        let bid = self.best_bid_price(instrument_id)?;
-        let ask = self.best_ask_price(instrument_id)?;
-        let midpoint = (bid.as_decimal() + ask.as_decimal()) / Decimal::from(2);
-        Price::from_decimal_dp(midpoint, bid.precision.max(ask.precision)).ok()
-    }
-
-    fn is_interval_funding_boundary(funding_rate: &FundingRateUpdate) -> bool {
-        let Some(interval_mins) = funding_rate.interval else {
-            return false;
-        };
-        let Ok(interval) = DurationNanos::try_from_mins(u64::from(interval_mins)) else {
-            return false;
-        };
-
-        !interval.is_zero() && funding_rate.ts_event.floor(interval) == funding_rate.ts_event
-    }
-
-    fn funding_boundary(funding_rate: &FundingRateUpdate) -> Option<UnixNanos> {
-        funding_rate.next_funding_ns.or_else(|| {
-            Self::is_interval_funding_boundary(funding_rate).then_some(funding_rate.ts_event)
-        })
-    }
-
     /// Advances the exchange clock and processes all pending inflight and queued trading commands
     /// up to `ts_now`.
     ///
@@ -1707,8 +1226,8 @@ impl SimulatedExchange {
             if inflight.timestamp > ts_now {
                 break;
             }
-            let inflight = self.inflight_queue.pop().unwrap();
 
+            let inflight = self.inflight_queue.pop().unwrap();
             if !inflight.matches_scope(ts_now, scope) {
                 deferred.push(inflight);
                 continue;
@@ -1749,6 +1268,7 @@ impl SimulatedExchange {
 
         let results = {
             let cache = self.cache.borrow();
+
             let ctx = ExchangeContext {
                 venue: self.id,
                 base_currency: self.base_currency,
@@ -1756,6 +1276,7 @@ impl SimulatedExchange {
                 matching_engines: &self.matching_engines,
                 cache: &cache,
             };
+
             self.modules
                 .iter()
                 .enumerate()
@@ -1767,6 +1288,7 @@ impl SimulatedExchange {
                 })
                 .collect::<Result<Vec<_>, _>>()
         };
+
         let results = match results {
             Ok(results) => results,
             Err((module_index, error)) => {
@@ -1789,6 +1311,7 @@ impl SimulatedExchange {
                 }
             }
         }
+
         Ok(())
     }
 
@@ -1881,166 +1404,8 @@ impl SimulatedExchange {
                 anyhow::anyhow!("Simulation module {module_index} log_diagnostics failed: {e:#}")
             })?;
         }
-        Ok(())
-    }
-
-    /// Checks if any margin accounts have breached maintenance margin and liquidates open
-    /// positions when the trigger threshold is met.
-    ///
-    /// Liquidation is scoped to the breached settlement currency: only positions whose
-    /// instrument settles in the same currency as the breached margin account are closed.
-    /// Positions settled in other currencies remain open, isolating the liquidation to
-    /// the currency whose equity fell below the maintenance threshold.
-    ///
-    /// > **Note**: A future `cross_margin_mode` venue configuration could extend this to
-    /// > liquidate all positions across all settlement currencies simultaneously.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if a balance, maintenance margin, or PnL exceeds the supported
-    /// precision or if the fixed-point equity calculation overflows.
-    /// The check runs before sending liquidation orders.
-    pub fn process_liquidations(&mut self, ts_now: UnixNanos) -> anyhow::Result<()> {
-        if let Some(plan) = self.plan_liquidations()? {
-            self.execute_liquidations(plan, ts_now);
-        }
 
         Ok(())
-    }
-
-    #[allow(
-        clippy::useless_conversion,
-        reason = "i128::from widens MoneyRaw in standard-precision builds"
-    )]
-    pub(crate) fn plan_liquidations(&self) -> anyhow::Result<Option<LiquidationPlan>> {
-        let Some(ratio) = &self.liquidation_trigger_ratio else {
-            return Ok(None);
-        };
-
-        if self.frozen_account {
-            return Ok(None);
-        }
-
-        let account = {
-            let cache = self.cache.borrow();
-            cache.account_for_venue_owned(&self.id)
-        };
-
-        let Some(AccountAny::Margin(margin_account)) = account else {
-            return Ok(None);
-        };
-        let account_id = margin_account.id();
-
-        let currencies: Vec<Currency> = margin_account.currencies();
-
-        let open_positions: Vec<Position> = {
-            let cache = self.cache.borrow();
-            cache
-                .positions_open(None, None, None, Some(&account_id), None)
-                .into_iter()
-                .map(|p| p.cloned())
-                .collect()
-        };
-
-        // Pre-bucket position indices by settlement currency to avoid repeated full scans.
-        let mut positions_by_currency: AHashMap<Currency, Vec<usize>> = AHashMap::new();
-        for (i, p) in open_positions.iter().enumerate() {
-            positions_by_currency
-                .entry(p.settlement_currency)
-                .or_default()
-                .push(i);
-        }
-
-        let mut triggers = Vec::new();
-
-        for currency in currencies {
-            let Some(indices) = positions_by_currency.get(&currency) else {
-                continue;
-            };
-
-            let Some(balance) = margin_account.balance(Some(currency)) else {
-                continue;
-            };
-
-            // The precision checks keep balance, PnL, and margin on the same raw scale
-            check_float_precision(currency.precision.max(balance.total.currency.precision))
-                .map_err(|e| {
-                    anyhow::anyhow!(
-                        "Cannot check liquidation balance for {account_id} ({currency}): {e}"
-                    )
-                })?;
-
-            let adjustment = {
-                let cache = self.cache.borrow();
-                liquidation_equity_adjustment(
-                    &cache,
-                    &margin_account,
-                    currency,
-                    &open_positions,
-                    indices,
-                )?
-            };
-
-            let Some(adjustment) = adjustment else {
-                continue; // defer until all positions are priced
-            };
-
-            let equity = i128::from(balance.total.raw()).checked_add(adjustment).ok_or_else(|| {
-                anyhow::anyhow!("Cannot calculate liquidation equity for {account_id} ({currency}): overflow")
-            })?;
-
-            for margin in margin_account.margins_in(currency) {
-                check_float_precision(margin.maintenance.currency.precision).map_err(|e| {
-                    let margin_source = margin.instrument_id.map_or_else(
-                        || account_id.to_string(),
-                        |id| id.to_string(),
-                    );
-                    anyhow::anyhow!(
-                        "Cannot check liquidation maintenance margin for {margin_source} ({currency}): {e}"
-                    )
-                })?;
-            }
-
-            let maintenance = i128::from(margin_account.total_maintenance_margin(currency).raw());
-            if maintenance == 0 || !ratio.breached(equity, maintenance) {
-                continue;
-            }
-
-            triggers.push(LiquidationTrigger {
-                currency,
-                equity,
-                maintenance,
-            });
-        }
-
-        Ok(Some(LiquidationPlan {
-            account_id,
-            ratio: ratio.value,
-            triggers,
-        }))
-    }
-
-    pub(crate) fn execute_liquidations(&mut self, plan: LiquidationPlan, ts_now: UnixNanos) {
-        for trigger in plan.triggers {
-            log::warn!(
-                "LIQUIDATION triggered for account {} currency {}: equity={:.4}, maintenance={:.4}, ratio={}",
-                plan.account_id,
-                trigger.currency,
-                fixed_i128_to_f64(trigger.equity),
-                fixed_i128_to_f64(trigger.maintenance),
-                plan.ratio,
-            );
-
-            for matching_engine in self.matching_engines.values_mut() {
-                matching_engine.liquidate_open_positions(
-                    ts_now,
-                    self.liquidation_cancel_open_orders,
-                    trigger.currency,
-                );
-            }
-        }
-
-        self.drain_oto_commands();
     }
 
     fn process_trading_command(&mut self, command: TradingCommand) {
@@ -2247,7 +1612,6 @@ impl SimulatedExchange {
         };
 
         let balances = account.balances();
-
         for starting in &self.starting_balances {
             let Some(balance) = balances.get(&starting.currency) else {
                 return false;
@@ -2276,7 +1640,6 @@ impl SimulatedExchange {
         }
 
         let calculate_account_state = !self.frozen_account;
-
         if let Some(mut account) = self.get_account() {
             account.set_calculate_account_state(calculate_account_state);
 
@@ -2284,6 +1647,7 @@ impl SimulatedExchange {
                 AccountAny::Margin(margin_account) => {
                     margin_account.initialize_option_variations();
                     margin_account.set_default_leverage(self.default_leverage);
+
                     for (instrument_id, leverage) in &self.leverages {
                         margin_account.set_leverage(*instrument_id, *leverage);
                     }
@@ -2301,100 +1665,6 @@ impl SimulatedExchange {
             self.cache.borrow_mut().update_account(&account).unwrap();
         }
     }
-}
-
-fn is_futures_style(instrument: &InstrumentAny) -> bool {
-    instrument.premium_style() == Some(OptionPremiumStyle::FuturesStyle)
-}
-
-fn option_variation_expiration(instrument: &InstrumentAny) -> Option<UnixNanos> {
-    if !is_futures_style(instrument) {
-        return None;
-    }
-
-    instrument.expiration_ns().filter(|ts| !ts.is_zero())
-}
-
-fn prepare_option_clearing(
-    cache: &Cache,
-    listing_account_id: AccountId,
-    instrument: &InstrumentAny,
-    close: InstrumentClose,
-) -> anyhow::Result<Vec<(AccountAny, Option<AccountState>)>> {
-    let listing_account = cache.account_ref(&listing_account_id);
-
-    let Some(AccountAny::Margin(listing_account)) = listing_account.as_deref() else {
-        anyhow::bail!("No margin account {listing_account_id} for option clearing");
-    };
-
-    // The listing account sees every cycle, including marks before another account receives delivery
-    if listing_account.option_settlement_is_duplicate(close)? {
-        return Ok(Vec::new());
-    }
-
-    let mut quantities = option_clearing_quantities(cache, close)?;
-    let mut accounts: Vec<_> = cache.accounts_all_refs().collect();
-    accounts.sort_unstable_by_key(|account| account.id());
-    let mut prepared = Vec::new();
-
-    for account in accounts {
-        let account_id = account.id();
-        let quantity = quantities.remove(&account_id);
-
-        let AccountAny::Margin(margin) = &*account else {
-            anyhow::ensure!(
-                quantity.is_none(),
-                "Account {account_id} cannot clear options"
-            );
-            continue;
-        };
-
-        let recorded = margin
-            .option_variation(&close.instrument_id)
-            .map(OptionVariation::quantity);
-        let quantity = quantity.filter(|_| margin.calculate_account_state);
-        if account_id != listing_account_id && recorded.is_none() && quantity.is_none() {
-            continue;
-        }
-
-        anyhow::ensure!(
-            quantity.unwrap_or_default() == recorded.unwrap_or_default(),
-            "Option clearing quantity mismatch for {} in account {account_id}: ledger {recorded:?}, positions {quantity:?}",
-            close.instrument_id
-        );
-        let mut margin = margin.clone();
-        let state = margin.settle_option_variation(instrument, close)?;
-        prepared.push((AccountAny::Margin(margin), state));
-    }
-
-    anyhow::ensure!(
-        quantities.is_empty(),
-        "Missing position owner for option clearing of {}",
-        close.instrument_id
-    );
-    Ok(prepared)
-}
-
-fn option_clearing_quantities(
-    cache: &Cache,
-    close: InstrumentClose,
-) -> anyhow::Result<AHashMap<AccountId, Decimal>> {
-    let instrument_id = close.instrument_id;
-    let positions = cache.positions_open(None, Some(&instrument_id), None, None, None);
-    anyhow::ensure!(
-        close.close_type != InstrumentCloseType::ContractExpired || positions.is_empty(),
-        "Cannot clear final option variation for {instrument_id} before all expiry fills apply"
-    );
-
-    let mut quantities = AHashMap::<_, Decimal>::new();
-    for position in positions {
-        let quantity = quantities.entry(position.account_id).or_default();
-        *quantity = quantity.checked_add(position.signed_qty).ok_or_else(|| {
-            anyhow::anyhow!("Option position quantity overflow for {instrument_id}")
-        })?;
-    }
-
-    Ok(quantities)
 }
 
 #[derive(Clone, Copy)]
@@ -2423,897 +1693,30 @@ impl Drop for DeferEventsGuard {
     }
 }
 
-struct FundingValuation {
-    positions: Vec<(Position, Money)>,
-    account_adjustment: Money,
-}
-
-fn value_funding_positions(
-    funding_rate: &FundingRateUpdate,
-    settlement_price: Price,
-    open_positions: Vec<Position>,
-    settlement_currency: Currency,
-) -> Option<FundingValuation> {
-    let mut valued_positions = Vec::with_capacity(open_positions.len());
-    let mut account_adjustment: Option<Money> = None;
-
-    for position in open_positions {
-        let pnl_change = value_funding_position(
-            funding_rate,
-            settlement_price,
-            &position,
-            settlement_currency,
-        )?;
-
-        // Seed from the first amount, whose raw scale can differ from the settlement currency
-        let total = match account_adjustment {
-            Some(current) => current.checked_add(pnl_change),
-            None => Some(pnl_change),
-        };
-
-        let Some(total) = total else {
-            log::error!(
-                "Cannot settle funding for {}: aggregate account adjustment overflow",
-                funding_rate.instrument_id
-            );
-            return None;
-        };
-
-        account_adjustment = Some(total);
-        valued_positions.push((position, pnl_change));
-    }
-
-    Some(FundingValuation {
-        positions: valued_positions,
-        account_adjustment: account_adjustment?,
-    })
-}
-
-fn value_funding_position(
-    funding_rate: &FundingRateUpdate,
-    settlement_price: Price,
-    position: &Position,
-    settlement_currency: Currency,
-) -> Option<Money> {
-    if position.settlement_currency != settlement_currency {
-        log::error!(
-            "Cannot settle funding for {}: position settlement currencies differ",
-            funding_rate.instrument_id
-        );
-        return None;
-    }
-
-    let notional = match position.try_notional_value(settlement_price) {
-        Ok(notional) => notional,
-        Err(e) => {
-            log::error!(
-                "Cannot settle funding for position {}: invalid notional value: {e}",
-                position.id
-            );
-            return None;
-        }
-    };
-
-    let side = if position.signed_qty > Decimal::ZERO {
-        -Decimal::ONE
-    } else {
-        Decimal::ONE
-    };
-
-    let Some(amount) = notional
-        .as_decimal()
-        .checked_mul(funding_rate.rate)
-        .and_then(|value| value.checked_mul(side))
-    else {
-        log::error!(
-            "Cannot settle funding for position {}: funding amount overflow",
-            position.id
-        );
-        return None;
-    };
-
-    let pnl_change = match Money::from_decimal(amount, notional.currency) {
-        Ok(money) => money,
-        Err(e) => {
-            log::error!(
-                "Cannot settle funding for position {}: invalid funding amount: {e}",
-                position.id
-            );
-            return None;
-        }
-    };
-
-    if pnl_change.currency != settlement_currency {
-        log::error!(
-            "Cannot settle funding for position {}: settlement currency {} differs from funding currency {}",
-            position.id,
-            settlement_currency,
-            pnl_change.currency
-        );
-        return None;
-    }
-
-    if let Some(realized) = position.realized_pnl {
-        if realized.currency != pnl_change.currency {
-            log::error!(
-                "Cannot settle funding for position {}: realized PnL currency {} differs from funding currency {}",
-                position.id,
-                realized.currency,
-                pnl_change.currency
-            );
-            return None;
-        }
-
-        if realized.checked_add(pnl_change).is_none() {
-            log::error!(
-                "Cannot settle funding for position {}: realized PnL overflow",
-                position.id
-            );
-            return None;
-        }
-    }
-
-    Some(pnl_change)
-}
-
-fn convert_funding_adjustment(
-    cache: &Cache,
-    instrument_id: InstrumentId,
-    account_venue: Venue,
-    base_currency: Currency,
-    adjustment: Money,
-) -> Option<Money> {
-    let xrate = match cache.try_get_xrate(
-        account_venue,
-        adjustment.currency,
-        base_currency,
-        PriceType::Mid,
-    ) {
-        Ok(Some(xrate)) => xrate,
-        Ok(None) => {
-            log::warn!(
-                "Cannot settle funding for {}: no exchange rate from {} to {base_currency}",
-                instrument_id,
-                adjustment.currency
-            );
-            return None;
-        }
-        Err(e) => {
-            log::warn!(
-                "Cannot settle funding for {}: exchange rate from {} to {base_currency}: {e}",
-                instrument_id,
-                adjustment.currency
-            );
-            return None;
-        }
-    };
-
-    let Some(amount) = adjustment.as_decimal().checked_mul(xrate) else {
-        log::error!("Cannot settle funding for {instrument_id}: currency conversion overflow");
-        return None;
-    };
-
-    let converted = match Money::from_decimal(amount, base_currency) {
-        Ok(money) => money,
-        Err(e) => {
-            log::error!(
-                "Cannot settle funding for {instrument_id}: invalid converted adjustment: {e}"
-            );
-            return None;
-        }
-    };
-
-    Some(converted)
-}
-
-pub(crate) struct LiquidationPlan {
-    account_id: AccountId,
-    ratio: f64,
-    triggers: Vec<LiquidationTrigger>,
-}
-
-struct LiquidationTrigger {
-    currency: Currency,
-    equity: i128,
-    maintenance: i128,
-}
-
-struct LiquidationRatio {
-    value: f64,
-    numerator: U256,
-    denominator: U256,
-}
-
-impl LiquidationRatio {
-    fn new(value: f64) -> anyhow::Result<Self> {
-        anyhow::ensure!(
-            value.is_finite() && value > 0.0,
-            "Liquidation trigger ratio must be positive and finite, was {value}"
-        );
-
-        let scientific = format!("{value:e}");
-        let (significand, exponent) = scientific
-            .split_once('e')
-            .ok_or_else(|| anyhow::anyhow!("Invalid scientific notation for ratio {value}"))?;
-        let significand = significand.parse::<Decimal>()?;
-        let exponent = exponent.parse::<i32>()? - i32::try_from(significand.scale())?;
-        let mantissa = U256::from(significand.mantissa().unsigned_abs());
-        let power = U256::from(10_u8).saturating_pow(U256::from(exponent.unsigned_abs()));
-        let (numerator, denominator) = if exponent < 0 {
-            (mantissa, power)
-        } else {
-            (mantissa.saturating_mul(power), U256::ONE)
-        };
-
-        Ok(Self {
-            value,
-            numerator,
-            denominator,
-        })
-    }
-
-    fn breached(&self, equity: i128, maintenance: i128) -> bool {
-        if equity.signum() != maintenance.signum() {
-            return equity < maintenance;
-        }
-
-        // Only one side can saturate. The unscaled side fits in 128 bits plus
-        // the at most 17 decimal digits of the ratio significand.
-        let equity_magnitude = U256::from(equity.unsigned_abs()).saturating_mul(self.denominator);
-        let threshold = U256::from(maintenance.unsigned_abs()).saturating_mul(self.numerator);
-        if equity < 0 {
-            equity_magnitude >= threshold
-        } else {
-            equity_magnitude <= threshold
-        }
-    }
-}
-
-#[allow(
-    clippy::useless_conversion,
-    reason = "i128::from widens MoneyRaw in standard-precision builds"
-)]
-fn liquidation_equity_adjustment(
-    cache: &Cache,
-    account: &MarginAccount,
-    currency: Currency,
-    positions: &[Position],
-    indices: &[usize],
-) -> anyhow::Result<Option<i128>> {
-    let mut adjustment = 0_i128;
-    let mut bar_types = None;
-    let mut option_positions = AHashMap::<_, Vec<_>>::new();
-
-    for &i in indices {
-        let position = &positions[i];
-        if cache
-            .instrument(&position.instrument_id)
-            .is_some_and(is_futures_style)
-        {
-            if position.account_id == account.id() {
-                option_positions
-                    .entry(position.instrument_id)
-                    .or_default()
-                    .push(position);
-            }
-
-            continue;
-        }
-
-        let Some(value) = liquidation_position_value(
-            cache,
-            position,
-            account.calculate_account_state,
-            &mut bar_types,
-        ) else {
-            return Ok(None);
-        };
-
-        check_float_precision(value.currency.precision).map_err(|e| {
-            anyhow::anyhow!(
-                "Cannot check liquidation value for {} ({}, {}): {e}",
-                position.id,
-                position.instrument_id,
-                value.currency
-            )
-        })?;
-
-        adjustment = adjustment
-            .checked_add(i128::from(value.raw()))
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "Cannot sum liquidation position values for {}: overflow",
-                    position.id
-                )
-            })?;
-    }
-
-    let Some(option_variation) =
-        liquidation_option_variation(cache, account, currency, &option_positions, &mut bar_types)?
-    else {
-        return Ok(None);
-    };
-
-    let adjustment = adjustment.checked_add(option_variation).ok_or_else(|| {
-        anyhow::anyhow!(
-            "Cannot sum liquidation equity adjustments for {}: overflow",
-            account.id()
-        )
-    })?;
-
-    Ok(Some(adjustment))
-}
-
-#[allow(
-    clippy::useless_conversion,
-    reason = "i128::from widens MoneyRaw in standard-precision builds"
-)]
-fn liquidation_option_variation(
-    cache: &Cache,
-    account: &MarginAccount,
-    currency: Currency,
-    positions: &AHashMap<InstrumentId, Vec<&Position>>,
-    bar_types: &mut Option<AHashMap<InstrumentId, Vec<BarType>>>,
-) -> anyhow::Result<Option<i128>> {
-    let mut upnl = 0_i128;
-
-    for (instrument_id, variation) in account.option_variations() {
-        let Some(instrument) = cache.instrument(&instrument_id) else {
-            return Ok(None);
-        };
-
-        if instrument.settlement_currency() != currency {
-            continue;
-        }
-
-        let positions = positions.get(&instrument_id).into_iter().flatten().copied();
-
-        let Some(pnl) = variation.pending_equity(instrument, positions, |position| {
-            liquidation_price(cache, &instrument_id, position.side, bar_types)
-        })?
-        else {
-            return Ok(None);
-        };
-
-        upnl = upnl.checked_add(i128::from(pnl.raw())).ok_or_else(|| {
-            anyhow::anyhow!("Cannot sum liquidation option variation for {instrument_id}: overflow")
-        })?;
-    }
-
-    Ok(Some(upnl))
-}
-
-// Reverts funding adjustments applied in place, newest first, restoring and persisting each
-// position from the snapshot taken before settlement
-fn revert_funding_adjustments(
-    cache: &mut Cache,
-    adjusted: &[(Position, PositionAdjusted)],
-    failed_step: &str,
-) {
-    for (original, _) in adjusted.iter().rev() {
-        if let Err(e) = cache.revert_position_adjustment(original) {
-            log::error!(
-                "Cannot roll back position {} after failed {failed_step}: {e}",
-                original.id
-            );
-        }
-    }
-}
-
-// Values a position for the liquidation check with the portfolio's price fallback: mark price,
-// then the side-appropriate quote, then the last trade, then the most recent bar close.
-fn liquidation_position_value(
-    cache: &Cache,
-    position: &Position,
-    calculated_account: bool,
-    bar_types: &mut Option<AHashMap<InstrumentId, Vec<BarType>>>,
-) -> Option<Money> {
-    if position.side == PositionSide::Flat {
-        return Some(Money::zero(position.settlement_currency));
-    }
-
-    let instrument_id = &position.instrument_id;
-
-    let Some(price) = liquidation_price(cache, instrument_id, position.side, bar_types) else {
-        log::warn!(
-            "Cannot value {} for liquidation, no mark, quote, trade or bar for {instrument_id}",
-            position.id,
-        );
-        return None;
-    };
-
-    let value = if calculated_account && position.instrument_class.is_premium_based() {
-        position.try_notional_value(price).map(|value| {
-            if position.side == PositionSide::Short {
-                -value
-            } else {
-                value
-            }
-        })
-    } else {
-        position.try_unrealized_pnl(price).map_err(Into::into)
-    };
-
-    value
-        .inspect_err(|e| {
-            log::warn!("Cannot value {} for liquidation: {e}", position.id);
-        })
-        .ok()
-}
-
-fn liquidation_price(
-    cache: &Cache,
-    instrument_id: &InstrumentId,
-    side: PositionSide,
-    bar_types: &mut Option<AHashMap<InstrumentId, Vec<BarType>>>,
-) -> Option<Price> {
-    let price_type = match side {
-        PositionSide::Long => PriceType::Bid,
-        PositionSide::Short => PriceType::Ask,
-        PositionSide::Flat => return None,
-    };
-
-    let allows_non_positive = || {
-        cache
-            .instrument(instrument_id)
-            .is_some_and(Instrument::allows_negative_price)
-    };
-
-    let is_valid = |price: &Price| {
-        !price.is_sentinel() && (price.as_decimal() > Decimal::ZERO || allows_non_positive())
-    };
-    let quote_price = || {
-        cache.quote(instrument_id).and_then(|quote| {
-            let (price, size) = match price_type {
-                PriceType::Bid => (quote.bid_price, quote.bid_size),
-                _ => (quote.ask_price, quote.ask_size),
-            };
-            (is_valid(&price) && (price.as_decimal() > Decimal::ZERO || size.is_positive()))
-                .then_some(price)
-        })
-    };
-
-    // Bars closing together rank in the fallback order above, then mid, then the opposite quote
-    // side, then by bar type, so the choice never depends on cache iteration order.
-    // In a backtest `ts_init` is the bar close for open- and close-stamped bars alike
-    let bar_close = || {
-        // Index once per currency valuation, before any liquidation callbacks can change the cache
-        let bar_types = bar_types.get_or_insert_with(|| liquidation_bar_types(cache));
-        bar_types
-            .get(instrument_id)
-            .into_iter()
-            .flatten()
-            .filter_map(|bar_type| {
-                let rank = match bar_type.spec().price_type {
-                    PriceType::Index => return None,
-                    PriceType::Mark => 0,
-                    bar_price_type if bar_price_type == price_type => 1,
-                    PriceType::Last => 2,
-                    PriceType::Mid => 3,
-                    PriceType::Bid | PriceType::Ask => 4,
-                };
-
-                cache
-                    .bar(bar_type)
-                    .filter(|bar| is_valid(&bar.close))
-                    .map(|bar| ((Reverse(bar.ts_init), rank, bar.bar_type), bar.close))
-            })
-            .min_by_key(|(key, _)| *key)
-            .map(|(_, close)| close)
-    };
-
-    cache
-        .price(instrument_id, PriceType::Mark)
-        .filter(is_valid)
-        .or_else(quote_price)
-        .or_else(|| cache.price(instrument_id, PriceType::Last).filter(is_valid))
-        .or_else(bar_close)
-}
-
-fn liquidation_bar_types(cache: &Cache) -> AHashMap<InstrumentId, Vec<BarType>> {
-    let mut by_instrument: AHashMap<InstrumentId, Vec<BarType>> = AHashMap::new();
-
-    for source in [AggregationSource::External, AggregationSource::Internal] {
-        for bar_type in cache.bar_types(None, None, source) {
-            by_instrument
-                .entry(bar_type.instrument_id())
-                .or_default()
-                .push(*bar_type);
-        }
-    }
-
-    by_instrument
-}
-
 #[cfg(test)]
 mod tests {
     use nautilus_common::messages::execution::{QueryOrder, SubmitOrder};
     use nautilus_core::DurationNanos;
-    use nautilus_execution::{
-        matching_engine::config::OrderPriorityResetPolicy,
-        models::{
-            fee::{FeeModelAny, MakerTakerFeeModel},
-            latency::{LatencyModelHandle, StaticLatencyModel},
-        },
+    use nautilus_execution::models::{
+        fee::{FeeModelAny, MakerTakerFeeModel},
+        latency::{LatencyModelHandle, StaticLatencyModel},
     };
     use nautilus_model::{
         accounts::MarginAccount,
-        data::BarSpecification,
-        enums::{AccountType, BarAggregation, BookType, OrderSide, OrderType},
-        events::{AccountState, account::stubs::margin_account_state},
-        identifiers::{ClientOrderId, StrategyId, TradeId, TraderId},
-        instruments::{
-            CurrencyPair, InstrumentAny,
-            stubs::{audusd_sim, futures_contract_es, gbpusd_sim, option_contract_appl},
-        },
+        enums::{AccountType, BookType, OrderSide, OrderType},
+        events::AccountState,
+        identifiers::{ClientOrderId, StrategyId, TraderId},
+        instruments::{CurrencyPair, InstrumentAny, stubs::audusd_sim},
         orders::{OrderTestBuilder, stubs::TestOrderEventStubs},
+        position::Position,
         stubs::TestDefault,
-        types::{
-            AccountBalance,
-            money::MONEY_RAW_MAX,
-            price::{PRICE_ERROR, PRICE_UNDEF},
-        },
-    };
-    #[cfg(feature = "defi")]
-    use nautilus_model::{
-        enums::CurrencyType,
-        instruments::{CryptoPerpetual, stubs::btcusd_inverse_perp},
     };
     use rstest::rstest;
     use rust_decimal_macros::dec;
 
     use super::*;
-    use crate::execution_client::BacktestExecutionClient;
 
-    #[derive(Clone, Copy)]
-    enum LiquidationPriceSource {
-        Mark,
-        Quote,
-        Trade,
-        Bar,
-    }
-
-    #[rstest]
-    #[case::mark(LiquidationPriceSource::Mark)]
-    #[case::quote(LiquidationPriceSource::Quote)]
-    #[case::trade(LiquidationPriceSource::Trade)]
-    #[case::bar(LiquidationPriceSource::Bar)]
-    fn test_liquidation_rejects_sentinel_prices(
-        #[case] source: LiquidationPriceSource,
-        #[values(
-            InstrumentAny::CurrencyPair(audusd_sim()),
-            InstrumentAny::FuturesContract(futures_contract_es(None, None))
-        )]
-        instrument: InstrumentAny,
-        #[values(OrderSide::Buy, OrderSide::Sell)] side: OrderSide,
-        #[values(Price::from_raw(PRICE_UNDEF, 0), Price::from_raw(PRICE_ERROR, 0))] sentinel: Price,
-        #[values(false, true)] has_fallback: bool,
-    ) {
-        let mut cache = Cache::default();
-        cache.add_instrument(instrument.clone()).unwrap();
-        let position = liquidation_position(&instrument, side);
-        let ts = UnixNanos::from(2);
-        let bar_spec = BarSpecification::new(1, BarAggregation::Minute, PriceType::Last);
-        let bar_type = BarType::new(instrument.id(), bar_spec, AggregationSource::External);
-
-        if has_fallback {
-            let value = match side {
-                OrderSide::Buy => dec!(90),
-                OrderSide::Sell => dec!(110),
-            };
-
-            let close = Price::from_decimal_dp(value, instrument.price_precision()).unwrap();
-
-            let bar = Bar::new(
-                bar_type,
-                close,
-                close,
-                close,
-                close,
-                Quantity::from("1"),
-                ts,
-                ts,
-            );
-            cache.add_bar(bar).unwrap();
-        }
-
-        match source {
-            LiquidationPriceSource::Mark => {
-                let mark = MarkPriceUpdate::new(instrument.id(), sentinel, ts, ts);
-                cache.add_mark_price(mark).unwrap();
-            }
-            LiquidationPriceSource::Quote => {
-                let valid = Price::from("100");
-                let (bid, ask) = match side {
-                    OrderSide::Buy => (sentinel, valid),
-                    OrderSide::Sell => (valid, sentinel),
-                };
-
-                let quote = QuoteTick::new(
-                    instrument.id(),
-                    bid,
-                    ask,
-                    Quantity::from("1"),
-                    Quantity::from("2"),
-                    ts,
-                    ts,
-                );
-                cache.add_quote(quote).unwrap();
-            }
-            LiquidationPriceSource::Trade => {
-                let trade = TradeTick::new(
-                    instrument.id(),
-                    sentinel,
-                    Quantity::from("1"),
-                    AggressorSide::Sell,
-                    TradeId::from("T-SENTINEL"),
-                    ts,
-                    ts,
-                );
-                cache.add_trade(trade).unwrap();
-            }
-            LiquidationPriceSource::Bar => {
-                let invalid_spec =
-                    BarSpecification::new(1, BarAggregation::Second, PriceType::Last);
-                let invalid_type =
-                    BarType::new(instrument.id(), invalid_spec, AggregationSource::Internal);
-                let later = UnixNanos::from(3);
-
-                let bar = Bar::new(
-                    invalid_type,
-                    sentinel,
-                    sentinel,
-                    sentinel,
-                    sentinel,
-                    Quantity::from("1"),
-                    later,
-                    later,
-                );
-                cache.add_bar(bar).unwrap();
-            }
-        }
-
-        let mut bar_types = None;
-        let actual = liquidation_position_value(&cache, &position, false, &mut bar_types);
-
-        let expected = has_fallback.then(|| {
-            let amount = dec!(-10) * instrument.multiplier().as_decimal();
-            Money::from_decimal(amount, instrument.settlement_currency()).unwrap()
-        });
-
-        assert_eq!(actual, expected);
-    }
-
-    #[rstest]
-    #[case(None)]
-    #[case(Some("90.00000"))]
-    fn test_liquidation_ignores_index_bar(#[case] eligible_close: Option<&str>) {
-        let instrument = InstrumentAny::CurrencyPair(audusd_sim());
-        let id = instrument.id();
-        let mut cache = Cache::default();
-        cache.add_instrument(instrument).unwrap();
-
-        let mut add = |source, value, ts| {
-            let bar_type = BarType::new(
-                id,
-                BarSpecification::new(1, BarAggregation::Minute, source),
-                AggregationSource::External,
-            );
-
-            let price = Price::from(value);
-            cache
-                .add_bar(Bar::new(
-                    bar_type,
-                    price,
-                    price,
-                    price,
-                    price,
-                    Quantity::from(0),
-                    ts,
-                    ts,
-                ))
-                .unwrap();
-        };
-
-        if let Some(close) = eligible_close {
-            add(PriceType::Mark, close, 1.into());
-        }
-
-        add(PriceType::Index, "10.00000", 2.into());
-
-        assert_eq!(
-            liquidation_price(&cache, &id, PositionSide::Long, &mut None),
-            eligible_close.map(Price::from),
-        );
-    }
-
-    #[rstest]
-    #[case(false)]
-    #[case(true)]
-    fn test_liquidation_bar_index_keeps_instruments_and_sides_separate(#[case] reverse: bool) {
-        let audusd = InstrumentAny::CurrencyPair(audusd_sim());
-        let gbpusd = InstrumentAny::CurrencyPair(gbpusd_sim());
-        let mut cache = Cache::default();
-        for instrument in [&audusd, &gbpusd] {
-            cache.add_instrument(instrument.clone()).unwrap();
-        }
-
-        let ts = UnixNanos::from(2);
-
-        for (instrument, price_type, value, source) in [
-            (
-                &audusd,
-                PriceType::Bid,
-                dec!(90),
-                AggregationSource::External,
-            ),
-            (
-                &audusd,
-                PriceType::Ask,
-                dec!(110),
-                AggregationSource::Internal,
-            ),
-            (
-                &gbpusd,
-                PriceType::Last,
-                dec!(100),
-                AggregationSource::External,
-            ),
-        ] {
-            let spec = BarSpecification::new(1, BarAggregation::Minute, price_type);
-            let bar_type = BarType::new(instrument.id(), spec, source);
-            let close = Price::from_decimal_dp(value, instrument.price_precision()).unwrap();
-
-            let bar = Bar::new(
-                bar_type,
-                close,
-                close,
-                close,
-                close,
-                Quantity::from("1"),
-                ts,
-                ts,
-            );
-            cache.add_bar(bar).unwrap();
-        }
-
-        let mut positions = [
-            (liquidation_position(&audusd, OrderSide::Buy), dec!(-10)),
-            (liquidation_position(&audusd, OrderSide::Sell), dec!(-10)),
-            (liquidation_position(&gbpusd, OrderSide::Buy), dec!(0)),
-        ];
-
-        if reverse {
-            positions.reverse();
-        }
-
-        let mut bar_types = None;
-        let actual: Vec<_> = positions
-            .iter()
-            .map(|(position, _)| {
-                liquidation_position_value(&cache, position, false, &mut bar_types)
-            })
-            .collect();
-        let expected: Vec<_> = positions
-            .iter()
-            .map(|(_, amount)| Some(Money::from_decimal(*amount, Currency::USD()).unwrap()))
-            .collect();
-
-        assert_eq!(actual, expected);
-    }
-
-    #[rstest]
-    #[case::long(false, false, "2 USD")]
-    #[case::hedged(true, false, "-20 USD")]
-    #[case::different_account(false, true, "2 USD")]
-    fn test_futures_style_liquidation_uses_pending_variation(
-        #[case] hedged: bool,
-        #[case] different_account: bool,
-        #[case] expected: &str,
-    ) {
-        let mut option = option_contract_appl();
-        option.premium_style = Some(OptionPremiumStyle::FuturesStyle);
-        let instrument = option.into_any();
-        let instrument_id = instrument.id();
-        let mut positions = vec![liquidation_position(&instrument, OrderSide::Buy)];
-        if hedged {
-            positions.push(liquidation_position(&instrument, OrderSide::Sell));
-        }
-
-        let mut account = MarginAccount::new(margin_account_state(), true);
-        account.initialize_option_variations();
-        for position in &positions {
-            account
-                .record_option_variation_fill(&instrument, &position.events[0])
-                .unwrap();
-        }
-
-        let clearing = InstrumentClose::new(
-            instrument_id,
-            Price::from("101.00"),
-            InstrumentCloseType::Settlement,
-            1.into(),
-            1.into(),
-        );
-
-        account
-            .settle_option_variation(&instrument, clearing)
-            .unwrap();
-
-        if different_account {
-            let mut fill = positions[0].events[0].clone();
-            fill.account_id = AccountId::from("OTHER-001");
-            positions.push(Position::new(&instrument, fill));
-        }
-
-        let mut cache = Cache::default();
-        cache.add_instrument(instrument).unwrap();
-        let qty = Quantity::from(1);
-
-        let (bid, ask) = if hedged {
-            ("90.00", "110.00")
-        } else {
-            ("103.00", "104.00")
-        };
-
-        let quote = QuoteTick::new(
-            instrument_id,
-            Price::from(bid),
-            Price::from(ask),
-            qty,
-            qty,
-            2.into(),
-            2.into(),
-        );
-
-        cache.add_quote(quote).unwrap();
-
-        let currency = Currency::USD();
-        #[allow(
-            clippy::useless_conversion,
-            reason = "i128::from widens MoneyRaw in standard-precision builds"
-        )]
-        let expected = i128::from(Money::from(expected).raw());
-        let indices: Vec<_> = (0..positions.len()).collect();
-        let pnl = liquidation_equity_adjustment(&cache, &account, currency, &positions, &indices)
-            .unwrap();
-        assert_eq!(pnl, Some(expected));
-    }
-
-    #[cfg(feature = "defi")]
-    #[rstest]
-    fn test_funding_valuation_accepts_settlement_currency_with_other_raw_scale(
-        btcusd_inverse_perp: CryptoPerpetual,
-    ) {
-        let instrument = InstrumentAny::CryptoPerpetual(btcusd_inverse_perp);
-        let mut position = liquidation_position(&instrument, OrderSide::Buy);
-        let settlement_currency = Currency::new("BTC", 18, 0, "Bitcoin", CurrencyType::Crypto);
-        position.settlement_currency = settlement_currency;
-        position.realized_pnl = None;
-
-        let funding_rate = FundingRateUpdate::new(
-            instrument.id(),
-            dec!(0.01),
-            Some(480),
-            None,
-            UnixNanos::from(2),
-            UnixNanos::from(3),
-        );
-
-        let valuation = value_funding_positions(
-            &funding_rate,
-            Price::from("100.0"),
-            vec![position],
-            settlement_currency,
-        )
-        .unwrap();
-
-        let adjustment = valuation.account_adjustment;
-        assert_eq!(adjustment.as_decimal(), dec!(-0.0001));
-        assert_eq!(adjustment.currency.precision, 8);
-    }
-
-    fn liquidation_position(instrument: &InstrumentAny, side: OrderSide) -> Position {
+    pub(super) fn liquidation_position(instrument: &InstrumentAny, side: OrderSide) -> Position {
         let order = OrderTestBuilder::new(OrderType::Market)
             .instrument_id(instrument.id())
             .side(side)
@@ -3335,187 +1738,9 @@ mod tests {
         Position::new(instrument, fill.into())
     }
 
-    #[rstest]
-    #[case::future(false, None, OrderSide::Buy, "3 USD")]
-    #[case::futures_style(true, Some(OptionPremiumStyle::FuturesStyle), OrderSide::Buy, "3 USD")]
-    #[case::upfront_long(true, Some(OptionPremiumStyle::Upfront), OrderSide::Buy, "103 USD")]
-    #[case::legacy_short(true, None, OrderSide::Sell, "-104 USD")]
-    fn test_liquidation_equity_marks_owned_positions_listed_on_another_venue(
-        #[case] option_instrument: bool,
-        #[case] premium_style: Option<OptionPremiumStyle>,
-        #[case] side: OrderSide,
-        #[case] expected_value: &str,
-    ) {
-        let mut exchange = setup_exchange(Dispatch::Queued);
-        let instrument_id = InstrumentId::from("DELIVERED.OTHER");
-
-        let instrument = if option_instrument {
-            let mut option = option_contract_appl();
-            option.id = instrument_id;
-            option.premium_style = premium_style;
-            option.into_any()
-        } else {
-            let mut future = futures_contract_es(None, None);
-            future.id = instrument_id;
-            future.multiplier = Quantity::from(1);
-            future.into_any()
-        };
-
-        let mut state = margin_account_state();
-        state.account_id = AccountId::from("SIM-001");
-
-        let mut account = MarginAccount::new(state, true);
-        account.initialize_option_variations();
-        account.update_maintenance_margin(instrument_id, Money::from("1000000 USD"));
-        let mut fill = liquidation_position(&instrument, side).events.remove(0);
-        fill.account_id = account.id();
-        let position = Position::new(&instrument, fill);
-
-        if premium_style == Some(OptionPremiumStyle::FuturesStyle) {
-            account
-                .record_option_variation_fill(&instrument, &position.events[0])
-                .unwrap();
-        }
-
-        let expected_equity =
-            account.balance_total(Some(Currency::USD())).unwrap() + Money::from(expected_value);
-        #[allow(
-            clippy::useless_conversion,
-            reason = "i128::from widens MoneyRaw in standard-precision builds"
-        )]
-        let expected_equity = i128::from(expected_equity.raw());
-
-        {
-            let mut cache = exchange.cache.borrow_mut();
-            cache.add_account(AccountAny::Margin(account)).unwrap();
-            cache.add_instrument(instrument).unwrap();
-            cache
-                .add_position_without_order(&position, OmsType::Netting)
-                .unwrap();
-            cache
-                .add_quote(QuoteTick::new(
-                    instrument_id,
-                    Price::from("103.00"),
-                    Price::from("104.00"),
-                    Quantity::from(1),
-                    Quantity::from(1),
-                    1.into(),
-                    1.into(),
-                ))
-                .unwrap();
-        }
-
-        exchange.liquidation_trigger_ratio = Some(LiquidationRatio::new(2.0).unwrap());
-        let plan = exchange.plan_liquidations().unwrap().unwrap();
-
-        let [trigger] = plan.triggers.as_slice() else {
-            panic!("expected one liquidation trigger");
-        };
-
-        assert_eq!(plan.account_id, position.account_id);
-        assert_eq!(trigger.currency, Currency::USD());
-        assert_eq!(trigger.equity, expected_equity);
-    }
-
-    #[rstest]
-    #[case::position_failure(false)]
-    #[case::account_failure(true)]
-    fn test_funding_application_rolls_back_positions(#[case] account_failure: bool) {
-        let instrument = InstrumentAny::CurrencyPair(audusd_sim());
-        let exchange = Rc::new(RefCell::new(setup_exchange(Dispatch::Queued)));
-        let cache = exchange.borrow().cache.clone();
-        let clock = exchange.borrow().clock.clone();
-
-        let client = BacktestExecutionClient::new(
-            TraderId::test_default(),
-            AccountId::test_default(),
-            &exchange,
-            cache.clone(),
-            clock,
-            None,
-            None,
-        );
-
-        exchange.borrow_mut().register_client(Rc::new(client));
-        let mut adjusted_positions = Vec::new();
-
-        for (index, id) in ["P-FUND-A", "P-FUND-B"].into_iter().enumerate() {
-            let mut original = liquidation_position(&instrument, OrderSide::Buy);
-            original.id = id.into();
-            cache
-                .borrow_mut()
-                .add_position(&original, OmsType::Hedging)
-                .unwrap();
-
-            let currency = if index == 1 && !account_failure {
-                Currency::AUD()
-            } else {
-                Currency::USD()
-            };
-
-            let pnl_change = Money::from_decimal(dec!(-3.25), currency).unwrap();
-
-            let adjustment = PositionAdjusted::new(
-                original.trader_id,
-                original.strategy_id,
-                original.instrument_id,
-                original.id,
-                original.account_id,
-                PositionAdjustmentType::Funding,
-                None,
-                Some(pnl_change),
-                None,
-                UUID4::new(),
-                UnixNanos::from(2),
-                UnixNanos::from(3),
-            );
-
-            adjusted_positions.push((original, adjustment));
-        }
-
-        let applied = exchange
-            .borrow()
-            .apply_funding_adjustments(&adjusted_positions, Money::from("-6.50 USD"));
-
-        assert!(!applied);
-
-        for (original, _) in adjusted_positions {
-            let actual = cache.borrow().position_owned(&original.id).unwrap();
-            assert_eq!(
-                serde_json::to_value(&actual).unwrap(),
-                serde_json::to_value(&original).unwrap()
-            );
-        }
-    }
-
-    #[rstest]
-    #[case::decimal_overflow(Decimal::MAX)]
-    #[case::money_bounds(Money::from_raw(MONEY_RAW_MAX, Currency::USD()).as_decimal())]
-    fn test_funding_valuation_rejects_overflow(#[case] rate: Decimal) {
-        let instrument = InstrumentAny::CurrencyPair(audusd_sim());
-        let position = liquidation_position(&instrument, OrderSide::Buy);
-
-        let funding_rate = FundingRateUpdate::new(
-            instrument.id(),
-            rate,
-            Some(480),
-            None,
-            UnixNanos::from(2),
-            UnixNanos::from(3),
-        );
-
-        let valued = value_funding_position(
-            &funding_rate,
-            Price::from("100.00000"),
-            &position,
-            Currency::USD(),
-        );
-        assert_eq!(valued, None);
-    }
-
     /// The three `send` dispatch modes a query must be intercepted ahead of.
     #[derive(Clone, Copy)]
-    enum Dispatch {
+    pub(super) enum Dispatch {
         /// `use_message_queue = true` with a latency model: `inflight_queue`.
         Latency,
         /// `use_message_queue = true`, no latency: `message_queue`.
@@ -3524,7 +1749,7 @@ mod tests {
         Immediate,
     }
 
-    fn setup_exchange(dispatch: Dispatch) -> SimulatedExchange {
+    pub(super) fn setup_exchange(dispatch: Dispatch) -> SimulatedExchange {
         let cache = Rc::new(RefCell::new(Cache::default()));
         let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
         let mut config = SimulatedVenueConfig::builder()
@@ -3563,77 +1788,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case::bit_0(0, OrderPriorityResetPolicy::PriceChange, 0, None)]
-    #[case::bit_1(1, OrderPriorityResetPolicy::AnyModify, 7, Some(7))]
-    #[case::bit_2(2, OrderPriorityResetPolicy::PriceChange, 0, None)]
-    #[case::bit_3(3, OrderPriorityResetPolicy::AnyModify, 7, Some(7))]
-    fn test_add_instrument_maps_venue_config_to_matching_engine(
-        audusd_sim: CurrencyPair,
-        #[case] bit: u8,
-        #[case] order_priority_reset_policy: OrderPriorityResetPolicy,
-        #[case] price_protection_points: u32,
-        #[case] expected_price_protection_points: Option<u32>,
-    ) {
-        // Numbering the flags makes each pair differ in at least one case
-        let flag = |number: u8| (number >> bit) & 1 == 1;
-        let config = SimulatedVenueConfig::builder()
-            .venue(Venue::new("SIM"))
-            .oms_type(OmsType::Netting)
-            .account_type(AccountType::Margin)
-            .book_type(BookType::L1_MBP)
-            .starting_balances(vec![Money::from("1000 USD")])
-            .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
-            .bar_execution(flag(1))
-            .bar_adaptive_high_low_ordering(flag(2))
-            .trade_execution(flag(3))
-            .liquidity_consumption(flag(4))
-            .reject_stop_orders(flag(5))
-            .support_gtd_orders(flag(6))
-            .support_contingent_orders(flag(7))
-            .use_position_ids(flag(8))
-            .use_random_ids(flag(9))
-            .use_reduce_only(flag(10))
-            .use_market_order_acks(flag(11))
-            .queue_position(flag(12))
-            .order_priority_reset_policy(order_priority_reset_policy)
-            .oto_full_trigger(flag(13))
-            .defer_option_settlement(flag(14))
-            .price_protection_points(price_protection_points)
-            .build()
-            .unwrap();
-        let cache = Rc::new(RefCell::new(Cache::default()));
-        let clock = Rc::new(RefCell::new(VirtualClock::new()));
-        let mut exchange = SimulatedExchange::new(config, cache, clock).unwrap();
-        let instrument = InstrumentAny::CurrencyPair(audusd_sim);
-        exchange.add_instrument(instrument.clone()).unwrap();
-        let expected = OrderMatchingEngineConfig::builder()
-            .bar_execution(flag(1))
-            .bar_adaptive_high_low_ordering(flag(2))
-            .trade_execution(flag(3))
-            .liquidity_consumption(flag(4))
-            .reject_stop_orders(flag(5))
-            .support_gtd_orders(flag(6))
-            .support_contingent_orders(flag(7))
-            .use_position_ids(flag(8))
-            .use_random_ids(flag(9))
-            .use_reduce_only(flag(10))
-            .use_market_order_acks(flag(11))
-            .queue_position(flag(12))
-            .order_priority_reset_policy(order_priority_reset_policy)
-            .oto_full_trigger(flag(13))
-            .defer_option_settlement(flag(14))
-            .maybe_price_protection_points(expected_price_protection_points)
-            .build();
-
-        let matching_engine = exchange.get_matching_engine(&instrument.id()).unwrap();
-
-        assert_eq!(
-            serde_json::to_value(&matching_engine.config).unwrap(),
-            serde_json::to_value(&expected).unwrap()
-        );
-    }
-
-    #[rstest]
     fn test_replay_instrument_expiration_change_is_rejected() {
         let mut exchange = setup_exchange(Dispatch::Queued);
         let mut option = nautilus_model::instruments::stubs::option_contract_appl();
@@ -3657,67 +1811,6 @@ mod tests {
         ] {
             assert_eq!(instrument.expiration_ns(), original.expiration_ns());
         }
-    }
-
-    #[rstest]
-    #[case(false, 1.0, Ok(false))]
-    #[case(true, 1.0, Ok(true))]
-    #[case(false, f64::NAN, Ok(false))]
-    #[case(
-        true,
-        f64::NAN,
-        Err("Liquidation trigger ratio must be positive and finite, was NaN")
-    )]
-    fn test_liquidation_enabled(
-        #[case] enabled: bool,
-        #[case] ratio: f64,
-        #[case] expected: Result<bool, &str>,
-    ) {
-        let cache = Rc::new(RefCell::new(Cache::default()));
-        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
-        let mut config = SimulatedVenueConfig::builder()
-            .venue(Venue::new("SIM"))
-            .oms_type(OmsType::Netting)
-            .account_type(AccountType::Margin)
-            .book_type(BookType::L1_MBP)
-            .starting_balances(vec![Money::new(1_000.0, Currency::USD())])
-            .liquidation_enabled(enabled)
-            .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
-            .build()
-            .unwrap();
-        config.liquidation_trigger_ratio = ratio;
-
-        let actual = SimulatedExchange::new(config, cache, clock)
-            .map(|exchange| exchange.liquidation_enabled())
-            .map_err(|e| e.to_string());
-
-        assert_eq!(actual.as_ref().copied().map_err(String::as_str), expected);
-    }
-
-    #[rstest]
-    #[case(1.2, 6, 5, true)]
-    #[case(1.2_f64.next_down(), 6, 5, false)]
-    #[case(0.3, 9, 30, true)]
-    #[case(1.5, i128::MAX, i128::MAX, true)]
-    #[case(1.2, -6, -5, true)]
-    #[case(1.2, -5, -5, false)]
-    #[case(f64::MAX, i128::MAX, 1, true)]
-    #[case(f64::MAX, -1, -1, false)]
-    #[case(f64::from_bits(1), 1, i128::MAX, false)]
-    #[case(f64::from_bits(1), 0, i128::MAX, true)]
-    #[case(f64::from_bits(1), 0, -1, false)]
-    fn test_liquidation_ratio_comparison(
-        #[case] ratio: f64,
-        #[case] equity: i128,
-        #[case] maintenance: i128,
-        #[case] breached: bool,
-    ) {
-        assert_eq!(
-            LiquidationRatio::new(ratio)
-                .unwrap()
-                .breached(equity, maintenance),
-            breached
-        );
     }
 
     #[rstest]
@@ -3853,6 +1946,7 @@ mod tests {
     #[rstest]
     fn test_reset_clears_inflight_counter() {
         let mut exchange = setup_exchange(Dispatch::Latency);
+
         let account = MarginAccount::new(
             AccountState::new(
                 AccountId::test_default(),
@@ -3871,6 +1965,7 @@ mod tests {
             ),
             false,
         );
+
         exchange
             .cache
             .borrow_mut()
@@ -3922,6 +2017,7 @@ mod tests {
 
     #[cfg(feature = "python")]
     mod python_latency {
+
         use std::ffi::CString;
 
         use nautilus_common::messages::execution::CancelAllOrders;

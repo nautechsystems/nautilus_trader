@@ -182,17 +182,120 @@ Actors have access to core system components:
 | `publish_signal()` / `subscribe_signal()`   | Lightweight alerts and notifications.                |
 | `publish_message()`                         | Publish a Python object on an application topic.     |
 | `subscribe_topic()` / `unsubscribe_topic()` | Manage Python object callbacks.                      |
+| `subscribe_component_state()`               | Component lifecycle state changes.                   |
 | `subscribe_queue_state()`                   | Live runner queue pressure state changes.            |
 | `subscribe_socket_state()`                  | Live socket transport state changes.                 |
 | `reconnect_socket()`                        | Request recovery of one live socket endpoint.        |
+| `unsubscribe_component_state()`             | Stop receiving component lifecycle state changes.    |
 | `unsubscribe_queue_state()`                 | Stop receiving runner queue pressure state changes.  |
 | `unsubscribe_socket_state()`                | Stop receiving socket transport state changes.       |
+| `on_component_state()`                      | Handle a component lifecycle state change.           |
 | `on_queue_state()`                          | Handle a runner queue pressure state change.         |
 | `on_socket_state()`                         | Handle a socket transport state change.              |
 
 The Python `DataActor` and `Strategy` APIs do not expose `self.msgbus`. Use custom data for
 structured payloads, signals for lightweight values, or
 [topic messaging](message_bus.md#python-topic-messaging) for arbitrary in-process Python objects.
+
+### Component lifecycle state
+
+Actors, strategies, and execution algorithms can subscribe to component lifecycle state changes:
+
+```rust tab="Rust"
+use nautilus_common::{
+    actor::DataActor,
+    messages::system::ComponentStateChanged,
+};
+
+impl DataActor for MyActor {
+    fn on_start(&mut self) -> anyhow::Result<()> {
+        self.subscribe_component_state(None, Some(50));
+        Ok(())
+    }
+
+    fn on_stop(&mut self) -> anyhow::Result<()> {
+        self.unsubscribe_component_state(None);
+        Ok(())
+    }
+
+    fn on_component_state(&mut self, event: &ComponentStateChanged) -> anyhow::Result<()> {
+        log::info!(
+            "Component {} ({}) changed to {}",
+            event.component_id,
+            event.component_type,
+            event.state,
+        );
+        Ok(())
+    }
+}
+```
+
+```python tab="Python"
+from nautilus_trader.common import ComponentStateChanged
+
+
+def on_start(self) -> None:
+    self.subscribe_component_state(priority=50)
+
+
+def on_stop(self) -> None:
+    self.unsubscribe_component_state()
+
+
+def on_component_state(self, event: ComponentStateChanged) -> None:
+    self.log.info(
+        f"Component {event.component_id} ({event.component_type}) changed to {event.state}",
+    )
+```
+
+#### Filters and delivery
+
+- **Priority**: Optional integer controlling delivery order among matching subscribers. **Higher
+  values run first.** Re-subscribing with the same filter does not change priority; unsubscribe
+  first, then subscribe again.
+- **Filter**: Pass `component_id` to select one component, or omit it to subscribe to all
+  components. Rust accepts `Option<ComponentId>`. Python accepts `ComponentId`, `ActorId`,
+  `StrategyId`, or `ExecAlgorithmId` (imported from `nautilus_trader.model`), for example
+  `self.subscribe_component_state(component_id=StrategyId("EMACross-001"))`. `Trader` uses
+  `ComponentId("Trader-<trader_id>")`. Supplied IDs match literally, including dots and wildcard
+  characters.
+- **Unsubscribe**: Pass the **same filter** to `unsubscribe_component_state`. Omitting it removes
+  only the unfiltered subscription.
+- **Delivery**: `on_component_state` runs only while the observer is `RUNNING`. Overlapping
+  subscriptions with different filters each invoke the callback for a matching event while the
+  observer is `RUNNING`. Under queued delivery (`LiveNode::run`, `BacktestEngine::run`, and
+  `BacktestEngine::end`), callbacks run at the drain boundary and are skipped if the observer
+  changes state before drain. Under direct synchronous delivery (including standalone
+  `LiveNode::start`/`stop` and direct calls outside queued scopes), nested transitions publish in
+  FIFO order after the active fan-out finishes, and during a component-state publication, events
+  (including order, position, signal, and component-state events) targeting an already-active
+  component are skipped. Python `on_component_state` callbacks detach before invoking Python under
+  both queued and synchronous delivery, so `self` properties and methods remain accessible while the
+  currently transitioning component itself remains guarded until its transition finishes.
+- **Rust message bus**: Rust observers outside an actor can subscribe directly on the typed
+  in-process message bus with `msgbus::subscribe_any` and
+  `MessagingSwitchboard::component_state_changed_pattern(component_id)`. Events publish on
+  `events.system.ComponentStateChanged.<component_id>` with bytes other than ASCII letters, digits,
+  `-`, and `_` percent-encoded, and have no external wire representation.
+
+#### Component event contents
+
+`ComponentStateChanged` carries `trader_id`, `component_id`, `component_type`, `state`, `config`
+(empty on framework-emitted events), `event_id`, `ts_event`, and `ts_init`.
+
+- **Emitters**: Registered actors, strategies, execution algorithms, `Controller`, and `Trader`
+  publish one event per lifecycle transition in order after updating component state. Direct
+  `Trader::add_*(&mut self)` registration calls publish `READY` while the caller holds its
+  `&mut Trader` borrow.
+- **Bus and clock requirements**: Publication requires a registered message bus on the current
+  thread. Transitions succeed without publishing when no message bus is registered; if a registered
+  bus is already borrowed or the component clock is already mutably borrowed, the transition
+  returns an error before changing state.
+- **Excluded transitions**: `PRE_INITIALIZED`, unregistered components, and rejected invalid
+  transitions do not publish events.
+- **Hook failures and reentrant transitions**: Only transitions that occur publish events. For
+  example, a failed `on_start` hook publishes `STARTING` without publishing `RUNNING`, and a hook
+  that calls `stop()` publishes only the transitions that occurred without `RUNNING`.
 
 ### Queue pressure state
 

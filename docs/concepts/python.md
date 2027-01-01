@@ -40,7 +40,8 @@ Application code constructs configs, registers official adapter factories, and a
 `BacktestNode`, `BacktestEngine`, or `LiveNode`. Rust stays responsible for routing, engine state, order
 management, accounting, and venue clients.
 
-Callbacks execute **synchronously** on the event-processing thread and must return promptly.
+During a run, the runtime [queues typed callbacks](callback_queueing.md) until a boundary point.
+Each callback then runs **synchronously** on the event-processing thread and must return promptly.
 Blocking I/O, model inference, or long calculations delay market-data handling and order execution.
 Offload that work to an executor or another process. See
 [Configure a live trading node](../how_to/configure_live_trading.md) for the live-trading rule.

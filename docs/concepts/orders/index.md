@@ -20,19 +20,18 @@ target integration's capabilities before relying on an option.
 
 ### Terminology
 
-- **Aggressive**: an order whose type is `MARKET`, or one that executes as a marketable order and
-  takes liquidity.
-- **Passive**: an order that rests without taking liquidity.
-- **Active local**: an order that stays within the local system boundary at one of these non-terminal
-  statuses:
+- **Aggressive execution** takes available liquidity, for example when a market order or a marketable
+  limit order matches a resting order.
+- **Passive execution** provides liquidity from a resting order.
+- **Active local**: an order at one of these non-terminal statuses:
   - `INITIALIZED`
   - `EMULATED`
   - `RELEASED`
-- **In-flight**: an order at one of the following statuses:
+- **In-flight**: an order with no emulation trigger and one of these statuses:
   - `SUBMITTED`
   - `PENDING_UPDATE`
   - `PENDING_CANCEL`
-- **Open**: an order at one of the following non-terminal statuses:
+- **Open**: an order with no emulation trigger and one of these non-terminal statuses:
   - `ACCEPTED`
   - `TRIGGERED`
   - `PENDING_UPDATE`
@@ -46,18 +45,26 @@ target integration's capabilities before relying on an option.
   - `FILLED`
   - `VOIDED`
 
+The Rust order methods `is_aggressive` and `is_passive` classify orders by type. Only `MARKET`
+counts as aggressive. In Python, all order types except `MarketOrder` expose these checks as
+properties. A limit order can take liquidity even when `is_passive` returns true.
+Check [`OrderFilled.liquidity_side`](../events/order_filled.md#fields) for the actual role of
+each fill when the venue reports it.
+
 **Overlapping groups**: open and closed are not opposites.
 
-- `PENDING_UPDATE` and `PENDING_CANCEL` are both open and in-flight: the order is working at the
-  venue while a modify or cancel request is outstanding.
-- Four statuses are neither open nor closed: `INITIALIZED`, `EMULATED`, and `RELEASED` are active
-  local, and `SUBMITTED` is in-flight until the venue acknowledges the order.
+- With no emulation trigger, `PENDING_UPDATE` and `PENDING_CANCEL` count as both open and in-flight.
+  A modify or cancel request can be pending before the venue acknowledges the original order.
+- Four statuses are neither open nor closed. `INITIALIZED`, `EMULATED`, and `RELEASED` are active
+  local. A `SUBMITTED` order with no emulation trigger is in flight.
 
 :::warning[Open and closed are not complements]
 Test for a finished order with `is_closed`, never by negating `is_open`. An order at one of the four statuses
 above is not open, but it is not finished either. With [queued callbacks](../callback_queueing.md),
-the cached order can still be `INITIALIZED` when `submit_order()` returns. It enters `SUBMITTED` when
-the engine applies `OrderSubmitted`. Use `is_inflight` to check for an outstanding venue response.
+the cached order can still be `INITIALIZED` when `submit_order()` returns. Even after dispatch to an
+execution client, an order can remain `INITIALIZED` or `RELEASED` until the first status event arrives.
+The engine sets `SUBMITTED` when it applies `OrderSubmitted`. A false `is_inflight` value alone cannot
+tell you whether the client has received the order.
 :::
 
 ### Order state flow

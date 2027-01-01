@@ -110,15 +110,36 @@ Don't rely on an order callback to confirm a command sent from `on_stop`. During
 delivery to the venue.
 
 ```python
-def on_start(self) -> None:
-def on_stop(self) -> None:
-def on_resume(self) -> None:
-def on_reset(self) -> None:
-def on_dispose(self) -> None:
-def on_degrade(self) -> None:
-def on_fault(self) -> None:
-def on_save(self) -> dict[str, bytes]:  # Returns user-defined dictionary of state to be saved
-def on_load(self, state: dict[str, bytes]) -> None:
+def on_start(self) -> None: ...
+def on_stop(self) -> None: ...
+def on_resume(self) -> None: ...
+def on_reset(self) -> None: ...
+def on_dispose(self) -> None: ...
+def on_degrade(self) -> None: ...
+def on_fault(self) -> None: ...
+def on_save(self) -> dict[str, bytes]: ...
+def on_load(self, state: dict[str, bytes]) -> None: ...
+```
+
+Use `on_save` to return the strategy state to persist and `on_load` to restore it.
+
+#### System and time events
+
+Subscribe to [system events](events/index.md#system-events) to observe component lifecycle changes,
+queue pressure, or socket connectivity. [Timers and alerts](#clock-and-timers) use `on_time_event`
+as the default handler.
+
+```python
+from nautilus_trader.common import ComponentStateChanged
+from nautilus_trader.common import QueueStateChanged
+from nautilus_trader.common import SocketStateChanged
+from nautilus_trader.common import TimeEvent
+
+
+def on_component_state(self, event: ComponentStateChanged) -> None: ...
+def on_queue_state(self, event: QueueStateChanged) -> None: ...
+def on_socket_state(self, event: SocketStateChanged) -> None: ...
+def on_time_event(self, event: TimeEvent) -> None: ...
 ```
 
 #### Data handling
@@ -129,6 +150,7 @@ These handlers receive data updates, including built-in market data and custom u
 from collections.abc import Sequence
 from typing import Any
 
+from nautilus_trader.common import DataResponse
 from nautilus_trader.common import Signal
 from nautilus_trader.model import Bar
 from nautilus_trader.model import CustomData
@@ -146,35 +168,39 @@ from nautilus_trader.model import OrderBookDepth
 from nautilus_trader.model import QuoteTick
 from nautilus_trader.model import TradeTick
 
-def on_book_deltas(self, deltas: OrderBookDeltas) -> None:
-def on_book_depth(self, depth: OrderBookDepth) -> None:
-def on_book(self, order_book: OrderBook) -> None:
-def on_quote(self, tick: QuoteTick) -> None:
-def on_trade(self, tick: TradeTick) -> None:
-def on_bar(self, bar: Bar) -> None:
-def on_mark_price(self, mark_price: MarkPriceUpdate) -> None:
-def on_index_price(self, index_price: IndexPriceUpdate) -> None:
-def on_funding_rate(self, funding_rate: FundingRateUpdate) -> None:
-def on_instrument(self, instrument: Any) -> None:
-def on_instrument_status(self, data: InstrumentStatus) -> None:
-def on_instrument_close(self, data: InstrumentClose) -> None:
-def on_option_greeks(self, greeks: OptionGreeks) -> None:
-def on_option_chain(self, chain: OptionChainSlice) -> None:
-def on_historical_data(self, data: CustomData | Sequence[CustomData]) -> None:
-def on_historical_book_deltas(self, deltas: Sequence[OrderBookDelta]) -> None:
-def on_historical_book_depth(self, depths: Sequence[OrderBookDepth]) -> None:
-def on_historical_quotes(self, quotes: Sequence[QuoteTick]) -> None:
-def on_historical_trades(self, trades: Sequence[TradeTick]) -> None:
-def on_historical_bars(self, bars: Sequence[Bar]) -> None:
-def on_historical_mark_prices(self, mark_prices: Sequence[MarkPriceUpdate]) -> None:
-def on_historical_index_prices(self, index_prices: Sequence[IndexPriceUpdate]) -> None:
-def on_historical_funding_rates(self, rates: Sequence[FundingRateUpdate]) -> None:
-def on_data(self, data: CustomData) -> None:
-def on_signal(self, signal: Signal) -> None:
+
+def on_book_deltas(self, deltas: OrderBookDeltas) -> None: ...
+def on_book_depth(self, depth: OrderBookDepth) -> None: ...
+def on_book(self, order_book: OrderBook) -> None: ...
+def on_quote(self, tick: QuoteTick) -> None: ...
+def on_trade(self, tick: TradeTick) -> None: ...
+def on_bar(self, bar: Bar) -> None: ...
+def on_mark_price(self, mark_price: MarkPriceUpdate) -> None: ...
+def on_index_price(self, index_price: IndexPriceUpdate) -> None: ...
+def on_funding_rate(self, funding_rate: FundingRateUpdate) -> None: ...
+def on_instrument(self, instrument: Any) -> None: ...
+def on_instrument_status(self, data: InstrumentStatus) -> None: ...
+def on_instrument_close(self, data: InstrumentClose) -> None: ...
+def on_option_greeks(self, greeks: OptionGreeks) -> None: ...
+def on_option_chain(self, chain: OptionChainSlice) -> None: ...
+def on_historical_data(self, data: CustomData | Sequence[CustomData]) -> None: ...
+def on_historical_book_deltas(self, deltas: Sequence[OrderBookDelta]) -> None: ...
+def on_historical_book_depth(self, depths: Sequence[OrderBookDepth]) -> None: ...
+def on_historical_quotes(self, quotes: Sequence[QuoteTick]) -> None: ...
+def on_historical_trades(self, trades: Sequence[TradeTick]) -> None: ...
+def on_historical_bars(self, bars: Sequence[Bar]) -> None: ...
+def on_historical_mark_prices(self, mark_prices: Sequence[MarkPriceUpdate]) -> None: ...
+def on_historical_index_prices(self, index_prices: Sequence[IndexPriceUpdate]) -> None: ...
+def on_historical_funding_rates(self, rates: Sequence[FundingRateUpdate]) -> None: ...
+def on_data_response(self, response: DataResponse) -> None: ...
+def on_data(self, data: CustomData) -> None: ...
+def on_signal(self, signal: Signal) -> None: ...
 ```
 
 Subscribed updates and request responses reach different handlers. See
 [Actors: callback handlers](actors.md#callback-handlers) for the operation-to-handler mapping.
+Use [`on_data_response`](actors.md#historical-completion) to check completion and failure even when
+a response has no payload for a typed handler.
 
 #### Order management
 
@@ -207,26 +233,27 @@ from nautilus_trader.model import OrderSubmitted
 from nautilus_trader.model import OrderTriggered
 from nautilus_trader.model import OrderUpdated
 
-def on_order_initialized(self, event: OrderInitialized) -> None:
-def on_order_denied(self, event: OrderDenied) -> None:
-def on_order_emulated(self, event: OrderEmulated) -> None:
-def on_order_released(self, event: OrderReleased) -> None:
-def on_order_submitted(self, event: OrderSubmitted) -> None:
-def on_order_rejected(self, event: OrderRejected) -> None:
-def on_order_accepted(self, event: OrderAccepted) -> None:
-def on_order_canceled(self, event: OrderCanceled) -> None:
-def on_order_expired(self, event: OrderExpired) -> None:
-def on_order_triggered(self, event: OrderTriggered) -> None:
-def on_order_pending_update(self, event: OrderPendingUpdate) -> None:
-def on_order_pending_cancel(self, event: OrderPendingCancel) -> None:
-def on_order_modify_denied(self, event: OrderModifyDenied) -> None:
-def on_order_cancel_denied(self, event: OrderCancelDenied) -> None:
-def on_order_modify_rejected(self, event: OrderModifyRejected) -> None:
-def on_order_cancel_rejected(self, event: OrderCancelRejected) -> None:
-def on_order_updated(self, event: OrderUpdated) -> None:
-def on_order_filled(self, event: OrderFilled) -> None:
-def on_order_fill_voided(self, event: OrderFillVoided) -> None:
-def on_order_event(self, event: Any) -> None:
+
+def on_order_initialized(self, event: OrderInitialized) -> None: ...
+def on_order_denied(self, event: OrderDenied) -> None: ...
+def on_order_emulated(self, event: OrderEmulated) -> None: ...
+def on_order_released(self, event: OrderReleased) -> None: ...
+def on_order_submitted(self, event: OrderSubmitted) -> None: ...
+def on_order_rejected(self, event: OrderRejected) -> None: ...
+def on_order_accepted(self, event: OrderAccepted) -> None: ...
+def on_order_canceled(self, event: OrderCanceled) -> None: ...
+def on_order_expired(self, event: OrderExpired) -> None: ...
+def on_order_triggered(self, event: OrderTriggered) -> None: ...
+def on_order_pending_update(self, event: OrderPendingUpdate) -> None: ...
+def on_order_pending_cancel(self, event: OrderPendingCancel) -> None: ...
+def on_order_modify_denied(self, event: OrderModifyDenied) -> None: ...
+def on_order_cancel_denied(self, event: OrderCancelDenied) -> None: ...
+def on_order_modify_rejected(self, event: OrderModifyRejected) -> None: ...
+def on_order_cancel_rejected(self, event: OrderCancelRejected) -> None: ...
+def on_order_updated(self, event: OrderUpdated) -> None: ...
+def on_order_filled(self, event: OrderFilled) -> None: ...
+def on_order_fill_voided(self, event: OrderFillVoided) -> None: ...
+def on_order_event(self, event: Any) -> None: ...
 ```
 
 :::note
@@ -248,10 +275,11 @@ from nautilus_trader.model import PositionChanged
 from nautilus_trader.model import PositionClosed
 from nautilus_trader.model import PositionOpened
 
-def on_position_opened(self, event: PositionOpened) -> None:
-def on_position_changed(self, event: PositionChanged) -> None:
-def on_position_closed(self, event: PositionClosed) -> None:
-def on_position_event(self, event: Any) -> None:
+
+def on_position_opened(self, event: PositionOpened) -> None: ...
+def on_position_changed(self, event: PositionChanged) -> None: ...
+def on_position_closed(self, event: PositionClosed) -> None: ...
+def on_position_event(self, event: Any) -> None: ...
 ```
 
 The Python API does not export a `PositionEvent` base type, so `on_position_event(...)` receives
@@ -455,51 +483,54 @@ from nautilus_trader.model import Money
 from nautilus_trader.model import Price
 from nautilus_trader.model import Venue
 
+
 def account(
     self,
     venue: Venue | None = None,
     account_id: AccountId | None = None,
-) -> typing.Any | None
+) -> typing.Any | None: ...
+
 
 def balances_locked(
     self,
     venue: Venue | None = None,
     account_id: AccountId | None = None,
-) -> dict[Currency, Money] | None
+) -> dict[Currency, Money] | None: ...
 def instrument_initial_margins(
     self,
     venue: Venue | None = None,
     account_id: AccountId | None = None,
-) -> dict[InstrumentId, Money] | None
+) -> dict[InstrumentId, Money] | None: ...
 def instrument_maintenance_margins(
     self,
     venue: Venue | None = None,
     account_id: AccountId | None = None,
-) -> dict[InstrumentId, Money] | None
+) -> dict[InstrumentId, Money] | None: ...
 def unrealized_pnls(
     self,
     venue: Venue | None = None,
     account_id: AccountId | None = None,
     target_currency: Currency | None = None,
-) -> dict[Currency, Money]
+) -> dict[Currency, Money]: ...
 def realized_pnls(
     self,
     venue: Venue | None = None,
     account_id: AccountId | None = None,
     target_currency: Currency | None = None,
-) -> dict[Currency, Money]
+) -> dict[Currency, Money]: ...
 def total_pnls(
     self,
     venue: Venue | None = None,
     account_id: AccountId | None = None,
     target_currency: Currency | None = None,
-) -> dict[Currency, Money]
+) -> dict[Currency, Money]: ...
 def net_exposures(
     self,
     venue: Venue | None = None,
     account_id: AccountId | None = None,
     target_currency: Currency | None = None,
-) -> dict[Currency, Money] | None
+) -> dict[Currency, Money] | None: ...
+
 
 def unrealized_pnl(
     self,
@@ -507,37 +538,40 @@ def unrealized_pnl(
     price: Price | None = None,
     account_id: AccountId | None = None,
     target_currency: Currency | None = None,
-) -> Money | None
+) -> Money | None: ...
 def realized_pnl(
     self,
     instrument_id: InstrumentId,
     account_id: AccountId | None = None,
     target_currency: Currency | None = None,
-) -> Money | None
+) -> Money | None: ...
 def total_pnl(
     self,
     instrument_id: InstrumentId,
     price: Price | None = None,
     account_id: AccountId | None = None,
     target_currency: Currency | None = None,
-) -> Money | None
+) -> Money | None: ...
 def net_exposure(
     self,
     instrument_id: InstrumentId,
     price: Price | None = None,
     account_id: AccountId | None = None,
     target_currency: Currency | None = None,
-) -> Money | None
+) -> Money | None: ...
 def net_position(
     self,
     instrument_id: InstrumentId,
     account_id: AccountId | None = None,
-) -> decimal.Decimal
+) -> decimal.Decimal: ...
 
-def is_net_long(self, instrument_id: InstrumentId, account_id: AccountId | None = None) -> bool
-def is_net_short(self, instrument_id: InstrumentId, account_id: AccountId | None = None) -> bool
-def is_net_flat(self, instrument_id: InstrumentId, account_id: AccountId | None = None) -> bool
-def is_completely_net_flat(self, account_id: AccountId | None = None) -> bool
+
+def is_net_long(self, instrument_id: InstrumentId, account_id: AccountId | None = None) -> bool: ...
+def is_net_short(
+    self, instrument_id: InstrumentId, account_id: AccountId | None = None
+) -> bool: ...
+def is_net_flat(self, instrument_id: InstrumentId, account_id: AccountId | None = None) -> bool: ...
+def is_completely_net_flat(self, account_id: AccountId | None = None) -> bool: ...
 ```
 
 If both `venue` and `account_id` are supplied, they must resolve to the same account, otherwise the query
@@ -561,14 +595,13 @@ See also the [Execution](execution/) guide for the full flow through the system.
 
 #### Submitting orders
 
-Each `Strategy` provides an `OrderFactory` on its base class to reduce boilerplate when creating `Order`
-objects. You can also initialize orders directly with `Order.__init__(...)`.
+Use `self.order_factory` to create orders or call a concrete order constructor such as `LimitOrder(...)`.
 
-A `SubmitOrder` or `SubmitOrderList` command is first routed as follows:
-
-- If an `emulation_trigger` is specified, the command will *firstly* be sent to the `OrderEmulator`.
-- If an `exec_algorithm_id` is specified (with no `emulation_trigger`), the command will *firstly* be sent to the relevant `ExecutionAlgorithm`.
-- Otherwise, the command will *firstly* be sent to the `RiskEngine`.
+The strategy routes an order with an `emulation_trigger` to the `OrderEmulator` first. Otherwise,
+it sends the order to the `ExecutionAlgorithm` selected by `exec_algorithm_id`, or to the `RiskEngine`
+if the order has no algorithm ID. Every order in a list must be `INITIALIZED`. An emulation trigger
+on any member takes precedence over the first order's algorithm ID.
+See [Execution flow](execution/index.md#execution-flow).
 
 This example submits a `LIMIT` BUY order for emulation (see [Emulated Orders](orders/emulated.md)):
 
@@ -579,9 +612,6 @@ from nautilus_trader.model import TriggerType
 
 
 def buy(self) -> None:
-    """
-    Users simple buy method (example).
-    """
     order: LimitOrder = self.order_factory.limit(
         instrument_id=self.instrument_id,
         order_side=OrderSide.BUY,
@@ -608,9 +638,6 @@ from nautilus_trader.model import TimeInForce
 
 
 def buy(self) -> None:
-    """
-    Users simple buy method (example).
-    """
     order: MarketOrder = self.order_factory.market(
         instrument_id=self.instrument_id,
         order_side=OrderSide.BUY,
@@ -630,23 +657,23 @@ behavior.
 
 Orders can be canceled individually, as a batch, or all orders for an instrument (with an optional side filter).
 
-If the order is already *closed* or already pending cancel, then a warning will be logged.
-
-If the order is *open*, its status becomes `PENDING_CANCEL`.
+The strategy skips closed orders and orders already pending cancel when it processes a targeted
+cancel. It logs a warning for each skipped order.
+An eligible order enters `PENDING_CANCEL` unless it is [active locally](orders/index.md#terminology).
 
 Routing depends on the command and on the state of each order:
 
-- For emulated orders, `cancel_order(...)` goes to the `OrderEmulator` first. For non-emulated orders, it goes
-  to the relevant `ExecutionAlgorithm` if the order has an `exec_algorithm_id` and is still active within the
-  local system. Otherwise, it goes to the `ExecutionEngine`.
+- `cancel_order(...)` routes emulated orders to the `OrderEmulator`. An assigned `ExecutionAlgorithm`
+  handles the cancel only while the order is active locally and still awaits dispatch to an execution
+  client. Other cancels go to the `ExecutionEngine`.
 - `cancel_all_orders(...)` cancels each matching order associated with the strategy by default. Each
   order follows the same routing as `cancel_order(...)`. If individual cancellations fail, the method
   attempts the remaining orders, then raises `RuntimeError` containing all cancellation errors.
-- `cancel_orders(...)` always goes to the `ExecutionEngine` as a single `BatchCancelOrders` command.
+- `cancel_orders(...)` requires a nonempty batch. It sends one `BatchCancelOrders` command to the
+  `ExecutionEngine` if any orders remain eligible.
 
-:::info
-Any managed GTD timer will also be canceled after the command has left the strategy.
-:::
+After sending an individual cancel, the strategy cancels the [managed GTD expiry](#managed-gtd-expiry)
+alert if the cache still marks the order pending cancel locally.
 
 The following shows how to cancel an individual order:
 
@@ -689,8 +716,8 @@ clients stay untouched. Use broad mode only when that cross-strategy scope is in
 
 Orders can be modified individually when emulated, or *open* on a venue (if supported).
 
-For a valid modification, an order that is already *closed* or pending cancel logs a warning. If the order is
-*open*, its status becomes `PENDING_UPDATE`.
+After validating the requested changes, the strategy skips closed orders and orders pending cancel
+and logs a warning. An eligible order enters `PENDING_UPDATE` unless it is active locally.
 
 :::warning
 `modify_order(...)` raises `RuntimeError` when all supplied values are absent or unchanged.
@@ -701,9 +728,9 @@ These checks run before the closed-order and pending-cancel checks.
 A `ModifyOrder` command is first routed as follows:
 
 - If the order is emulated, the strategy sends the command to the `OrderEmulator` first.
-- Otherwise, if the order has an `exec_algorithm_id` and is still active within the local system, the
-  command will be sent to the relevant `ExecutionAlgorithm`.
-- Otherwise, the order will *firstly* be sent to the `RiskEngine`.
+- An assigned `ExecutionAlgorithm` handles the modification only while the order is active locally
+  and still awaits dispatch to an execution client.
+- Other modifications go to the `RiskEngine`.
 
 :::info
 An `ExecutionAlgorithm` refuses a `ModifyOrder` for a primary order that is still active locally, and logs a
@@ -727,7 +754,9 @@ The price and trigger price can also be modified (when emulated or supported by 
 
 Use `modify_orders(...)` to send several modifications as a single `BatchModifyOrders` command to the
 `RiskEngine`. As with a batch cancel, each order must be for the same instrument, and the batch must not
-include emulated or local orders.
+include emulated or local orders. Supply at least one update. The strategy rejects the batch if
+any order is closed, pending cancel, or has no changed value. The single-order exception for an
+unchanged quantity during `PENDING_UPDATE` does not apply to a batch.
 
 #### Market exit
 
@@ -1007,8 +1036,12 @@ This runs before `on_order_cancel_rejected` or `on_order_cancel_denied`. An imme
 the order to `PENDING_CANCEL` before the rejected callback runs. A stopped strategy does not restore
 alerts or retry cancels on rejection or denial.
 
-Some venues (such as Binance Futures) support the GTD time in force, so to avoid conflicts when using
-`manage_gtd_expiry` you should set `use_gtd=False` for your execution client config.
+Check how your adapter handles GTD. For example, [Binance](../integrations/binance.md#gtd-policy)
+uses native GTD by default on USD-M and rejects native GTD on Spot and COIN-M. For local expiry,
+set `manage_gtd_expiry=True` on the strategy and `use_gtd=False` on the Binance execution client.
+The adapter omits the venue expiry, so the strategy must send a cancel when the order expires.
+If you enable both mechanisms, the strategy can send a cancel before the cache receives the
+venue's expiry event.
 
 ### Multiple strategies
 

@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -99,6 +99,8 @@ use crate::{
 pub static COINBASE_REST_QUOTA: LazyLock<Quota> = LazyLock::new(|| {
     Quota::per_second(NonZeroU32::new(30).expect("non-zero")).expect("valid constant")
 });
+
+const FILL_DISCOVERY_PAGE_SIZE: NonZeroU32 = NonZeroU32::new(500).expect("non-zero");
 
 /// Returns the default retry configuration for the Coinbase HTTP client.
 #[must_use]
@@ -726,8 +728,16 @@ impl CoinbaseRawHttpClient {
 
     /// Fetches every fill matching the query, following cursor pagination.
     pub async fn fetch_all_fills(&self, query: &FillListQuery) -> Result<Vec<Fill>> {
+        self.fetch_all_fills_with_page_size(query, None).await
+    }
+
+    async fn fetch_all_fills_with_page_size(
+        &self,
+        query: &FillListQuery,
+        unbounded_page_size: Option<NonZeroU32>,
+    ) -> Result<Vec<Fill>> {
         let mut fills = Vec::new();
-        self.collect_fill_pages(query, None, false, &mut fills)
+        self.collect_fill_pages(query, None, unbounded_page_size, false, &mut fills)
             .await
             .map_err(Error::from)?;
         Ok(fills)
@@ -737,6 +747,7 @@ impl CoinbaseRawHttpClient {
         &self,
         query: &FillListQuery,
         product_type: Option<CoinbaseProductType>,
+        unbounded_page_size: Option<NonZeroU32>,
         require_complete: bool,
         collected: &mut Vec<Fill>,
     ) -> std::result::Result<(), FillPageError> {
@@ -749,7 +760,10 @@ impl CoinbaseRawHttpClient {
         let end = query
             .end
             .map(|ts| ts.display_with_offset(Offset::UTC).to_string());
-        let limit = query.limit.map(|limit| limit.to_string());
+        let limit = query
+            .limit
+            .or(unbounded_page_size.map(NonZeroU32::get))
+            .map(|limit| limit.to_string());
 
         // List Fills rejects combined selectors, so use `order_ids` and filter the product locally
         let selector = match order_id {
@@ -1532,7 +1546,10 @@ impl CoinbaseHttpClient {
             ..Default::default()
         };
 
-        let fills = self.inner.fetch_all_fills(&query).await?;
+        let fills = self
+            .inner
+            .fetch_all_fills_with_page_size(&query, Some(FILL_DISCOVERY_PAGE_SIZE))
+            .await?;
         let mut ids = Vec::with_capacity(fills.len());
 
         for fill in &fills {

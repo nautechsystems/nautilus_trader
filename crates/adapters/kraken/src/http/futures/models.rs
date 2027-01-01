@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -112,7 +112,9 @@ pub struct FuturesTicker {
     pub last: Option<Decimal>,
     #[serde(default)]
     pub last_time: Option<String>,
+    #[serde(default)]
     pub tag: String,
+    #[serde(default)]
     pub pair: String,
     #[serde(default, with = "optional_decimal")]
     pub mark_price: Option<Decimal>,
@@ -1332,6 +1334,24 @@ pub struct CancelledOrder {
 
 // Futures Public Executions Models
 
+/// Response from the Kraken Futures trade history endpoint, `/derivatives/api/v3/history`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FuturesTradeHistoryResponse {
+    pub history: Vec<FuturesHistoryTrade>,
+}
+
+/// The RFC 3339 timestamp and identifiers of a trade in Kraken Futures history.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FuturesHistoryTrade {
+    pub time: String,
+    /// Matches the `uid` of the trade's public execution.
+    #[serde(default)]
+    pub uid: Option<String>,
+    /// Matches the `trade_id` of the trade on the Unified WebSocket.
+    #[serde(default)]
+    pub sequence_id: Option<String>,
+}
+
 /// Response from the Kraken Futures public executions endpoint.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1535,6 +1555,22 @@ mod tests {
         let path = format!("test_data/{filename}");
         std::fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("Failed to load test data from {path}: {e}"))
+    }
+
+    // Kraken documents index rows with no field but `symbol` guaranteed, and one of those must not
+    // cost the prices of every contract.
+    #[rstest]
+    fn test_parse_futures_tickers_accepts_a_row_without_tag_and_pair() {
+        let mut data: serde_json::Value =
+            serde_json::from_str(&load_test_data("http_futures_tickers_unified.json")).unwrap();
+        let row = data["tickers"][0].as_object_mut().unwrap();
+        row.remove("tag");
+        row.remove("pair");
+
+        let response: FuturesTickersResponse = serde_json::from_value(data).unwrap();
+
+        assert_eq!(response.tickers.len(), 3);
+        assert_eq!(response.tickers[0].index_price, Some(dec!(48126.38)));
     }
 
     #[rstest]

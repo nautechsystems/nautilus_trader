@@ -208,10 +208,11 @@ Stopping the client discards anything still in flight:
 
 ### Shutdown semantics
 
-`BacktestEngine::end()` is separate from the `shutdown_on_error` configuration in
-[backtest APIs and repeated runs](apis-and-runs.md#shutdown-on-error). It invokes each strategy's `on_stop`
-handler, drains and settles any commands it emits (for example, `close_all_positions`, `cancel_all_orders`),
-then stops the engines.
+During normal shutdown, `BacktestEngine::end()` settles commands already due at the final timestamp
+while strategies can still handle events. It then stops the trader, including any
+[managed market exits](../strategies.md#market-exit), and settles commands from `on_stop` such as
+`close_all_positions` and `cancel_all_orders` before stopping the engines.
+[`shutdown_on_error`](apis-and-runs.md#shutdown-on-error) requests this normal shutdown path.
 
 - `on_stop` commands use normal venue queuing and latency. They do not get priority over earlier
   inflight commands.
@@ -227,6 +228,15 @@ then stops the engines.
 - A `LatencyModel` adds its delay to trailing commands (those emitted on the final
   data tick or in `on_stop`). The shutdown path advances the engine clock to the latest inflight
   arrival timestamp so those commands still settle before the engines stop.
+
+:::warning[Aborted runs discard pending work]
+Callback dispatch failures, rejected balance updates, catalog read timeouts, funding errors, and
+terminal liquidation errors can abort a run. On abort, the engine stops the trader and discards
+queued commands, buffered order events, and pending callbacks. Do not rely on `on_stop` commands
+settling after an abort. The backtest stops the data, risk, and execution engines only once,
+even if the failure occurs during finalization.
+See [callback failures](../callback_queueing.md#limits-and-failures).
+:::
 
 ## Timer-only backtests
 

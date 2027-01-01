@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -50,6 +50,7 @@ pub const KRAKEN_SPOT_WS_L3_URL: &str = "wss://ws-l3.kraken.com/v2";
 
 // Futures API URLs
 pub const KRAKEN_FUTURES_HTTP_URL: &str = "https://futures.kraken.com";
+pub const KRAKEN_FUTURES_WS_PUBLIC_URL: &str = "wss://uws.kraken.com/v2/public";
 pub const KRAKEN_FUTURES_WS_URL: &str = "wss://futures.kraken.com/ws/v1";
 
 // Demo URLs
@@ -80,6 +81,14 @@ pub static KRAKEN_SPOT_WS_SUBSCRIPTION_QUOTA: LazyLock<Quota> = LazyLock::new(||
     Quota::per_second(NonZeroU32::new(20).expect("non-zero"))
         .expect("valid constant")
         .allow_burst(NonZeroU32::new(10).expect("non-zero"))
+});
+
+// Kraken has refused Unified requests near 25 per second without identifying which request
+// failed. Unanswered trade and ticker subscriptions retry after a timeout.
+pub(crate) static KRAKEN_UNIFIED_WS_SUBSCRIPTION_QUOTA: LazyLock<Quota> = LazyLock::new(|| {
+    Quota::per_second(NonZeroU32::new(15).expect("non-zero"))
+        .expect("valid constant")
+        .allow_burst(NonZeroU32::new(5).expect("non-zero"))
 });
 
 /// Kraken Spot WebSocket order rate limit (conservative).

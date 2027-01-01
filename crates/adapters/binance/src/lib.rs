@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -20,7 +20,7 @@
 //! models for the official **Binance API**. Live data and
 //! execution clients are available for:
 //!
-//! - Spot markets, including Binance US (api.binance.com)
+//! - Global Spot (api.binance.com) and Binance US Spot (api.binance.us)
 //! - USD-M Futures (fapi.binance.com)
 //! - COIN-M Futures (dapi.binance.com)
 //!

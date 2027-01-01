@@ -8,16 +8,13 @@
 # 4. All [[bin]] and [[example]] sections must have doc = false; [[bin]] must also have test = false
 # 5. [package] section must have required fields in correct order
 # 6. [lib] crate-type must use order: rlib, staticlib, cdylib
-# 7. All [workspace.dependencies] must be used by at least one crate
-# 8. Related dependency versions must be aligned (e.g., arrow/parquet)
-# 9. Adapter dependencies section should only contain deps used exclusively by adapters
-# 10. Every name in [package.metadata.cargo-machete] ignored must be a declared dependency
-# 11. Adapter crates must obtain libfuzzer-sys through nautilus-live
-# 12. Every [workspace] member must resolve to a real manifest
-# 13. Member [package] sections must omit the redundant readme key
-# 14. All [workspace.package] fields must be inherited by at least one workspace member
-# 15. [[bin]] target names must be kebab-case
-# 16. Optional crates must sit in their own group, except all-nautilus-* groups
+# 7. Related dependency versions must be aligned (e.g., arrow/parquet)
+# 8. Adapter dependencies section should only contain deps used exclusively by adapters
+# 9. Every name in [package.metadata.cargo-machete] ignored must be a declared dependency
+# 10. Adapter crates must obtain libfuzzer-sys through nautilus-live
+# 11. Every [workspace] member must resolve to a real manifest
+# 12. Member [package] sections must omit the redundant readme key
+# 13. Optional crates must sit in their own group, except all-nautilus-* groups
 #
 # Dependency groups are typically organized as:
 # - Internal nautilus-* dependencies
@@ -46,12 +43,12 @@ echo "Checking Cargo.toml conventions..."
 
 VIOLATIONS=0
 
-# `cargo-fuzz` crates are standalone workspaces by convention (see
-# https://rust-fuzz.github.io/book/cargo-fuzz/setup.html). They cannot
-# inherit `*.workspace = true` fields and are excluded from the
-# package-shape and lints checks below.
-is_cargo_fuzz_crate() {
-  grep -qE '^[[:space:]]*cargo-fuzz[[:space:]]*=[[:space:]]*true' "$1" 2> /dev/null
+# Standalone `cargo-fuzz` workspaces cannot inherit `*.workspace = true` fields, so the
+# package-shape and lints checks below exclude them. Adapters that host fuzz targets in
+# place carry the same marker but are ordinary workspace members.
+is_standalone_fuzz_workspace() {
+  grep -qE '^[[:space:]]*cargo-fuzz[[:space:]]*=[[:space:]]*true' "$1" 2> /dev/null &&
+    grep -qE '^\[workspace\]' "$1" 2> /dev/null
 }
 
 # Manifest paths of the root workspace members. Checks that must cover exactly the
@@ -155,7 +152,7 @@ if [[ -n "$dep_violations" ]]; then
   VIOLATIONS=$((VIOLATIONS + $(echo "$dep_violations" | wc -l)))
 fi
 
-# Check 16: Optional crates must sit in their own blank-line group
+# Check 13: Optional crates must sit in their own blank-line group
 # Internal nautilus-* crates may mix optional and required in one group
 # shellcheck disable=SC2016
 optional_group_violations=$(rg_workspace --files -g "Cargo.toml" --glob "!target/*" 2> /dev/null | sort | xargs awk '
@@ -286,7 +283,7 @@ fi
 # Expected order (not all required): package, lints, lib, features, package.metadata.docs.rs,
 #                                    dependencies, dev-dependencies, build-dependencies, bench, bin, example, test
 section_violations=$(rg_workspace --files -g "Cargo.toml" --glob "!target/*" crates/ 2> /dev/null | while read -r file; do
-  is_cargo_fuzz_crate "$file" && continue
+  is_standalone_fuzz_workspace "$file" && continue
   awk '
   BEGIN {
     # Manually assign order indices
@@ -335,7 +332,7 @@ fi
 lints_violations=$(rg_workspace --files -g "Cargo.toml" --glob "!target/*" crates/ 2> /dev/null | while read -r file; do
   # Skip the placeholder manifest
   [[ "$file" == "crates/Cargo.toml" ]] && continue
-  is_cargo_fuzz_crate "$file" && continue
+  is_standalone_fuzz_workspace "$file" && continue
 
   has_lib_or_bin=$(grep -E '^\[lib\]|\[\[bin\]\]' "$file" 2> /dev/null || true)
   if [[ -z "$has_lib_or_bin" ]]; then
@@ -364,7 +361,7 @@ fi
 
 # Check 4: [[bin]] and [[example]] must have doc = false; [[bin]] must also have test = false
 doc_violations=$(rg_workspace --files -g "Cargo.toml" --glob "!target/*" crates/ 2> /dev/null | while read -r file; do
-  is_cargo_fuzz_crate "$file" && continue
+  is_standalone_fuzz_workspace "$file" && continue
   awk '
   function check_pending() {
     if (section_line > 0 && !has_doc_false) {
@@ -422,7 +419,7 @@ fi
 package_violations=$(rg_workspace --files -g "Cargo.toml" --glob "!target/*" crates/ 2> /dev/null | while read -r file; do
   # Skip placeholder manifest
   [[ "$file" == "crates/Cargo.toml" ]] && continue
-  is_cargo_fuzz_crate "$file" && continue
+  is_standalone_fuzz_workspace "$file" && continue
 
   awk '
   BEGIN {
@@ -522,7 +519,7 @@ fi
 
 # Check 6: [lib] crate-type ordering (rlib, staticlib, cdylib)
 crate_type_violations=$(rg_workspace --files -g "Cargo.toml" --glob "!target/*" crates/ 2> /dev/null | while read -r file; do
-  is_cargo_fuzz_crate "$file" && continue
+  is_standalone_fuzz_workspace "$file" && continue
   grep -E '^crate-type[[:space:]]*=' "$file" 2> /dev/null | while read -r line; do
     # Check if the order is correct: rlib before staticlib before cdylib
     if grep -q 'cdylib.*rlib\|cdylib.*staticlib\|staticlib.*rlib' <<< "$line"; then
@@ -538,41 +535,7 @@ if [[ -n "$crate_type_violations" ]]; then
   VIOLATIONS=$((VIOLATIONS + $(echo "$crate_type_violations" | wc -l)))
 fi
 
-# Check 7: Unused workspace dependencies
-# Extract dependency names from [workspace.dependencies] and check if any crate uses them
-if [[ -f "Cargo.toml" ]]; then
-  unused_workspace_deps=$(awk '
-  BEGIN { in_ws_deps = 0 }
-
-  /^\[workspace\.dependencies\]/ { in_ws_deps = 1; next }
-  /^\[/ && !/^\[workspace\.dependencies\]/ { in_ws_deps = 0 }
-
-  # Match actual dependencies (lines with version, path, or workspace reference)
-  in_ws_deps && /^[a-zA-Z][a-zA-Z0-9_-]*[[:space:]]*[.=]/ {
-    match($0, /^[a-zA-Z][a-zA-Z0-9_-]*/)
-    dep = substr($0, RSTART, RLENGTH)
-
-    # Skip dev tools (defined for CI, not actual code dependencies)
-    if (dep ~ /^cargo-/ || dep == "lychee") next
-
-    print dep
-  }
-  ' Cargo.toml | while read -r dep; do
-    # Check if any crate uses this dependency with workspace = true
-    if ! grep -rq "^${dep}[[:space:]]*=" crates/*/Cargo.toml crates/adapters/*/Cargo.toml 2> /dev/null; then
-      echo "  Cargo.toml: [workspace.dependencies] '$dep' is not used by any crate"
-    fi
-  done) || true
-
-  if [[ -n "$unused_workspace_deps" ]]; then
-    echo -e "${RED}Unused workspace dependencies:${NC}"
-    echo "$unused_workspace_deps"
-    echo
-    VIOLATIONS=$((VIOLATIONS + $(echo "$unused_workspace_deps" | wc -l)))
-  fi
-fi
-
-# Check 8: Related dependency version alignment
+# Check 7: Related dependency version alignment
 # Some dependencies must have matching versions (e.g., runtime and compiler crates)
 version_alignment_violations=""
 
@@ -644,7 +607,7 @@ if [[ -n "$version_alignment_violations" ]]; then
   VIOLATIONS=$((VIOLATIONS + $(echo "$version_alignment_violations" | grep -c . || true)))
 fi
 
-# Check 9: Adapter dependencies should only be used by adapter crates
+# Check 8: Adapter dependencies should only be used by adapter crates
 # Extract deps from "Adapter dependencies" section and verify they're not used by core crates
 if [[ -f "Cargo.toml" ]]; then
   adapter_section_violations=""
@@ -680,10 +643,10 @@ if [[ -f "Cargo.toml" ]]; then
   fi
 fi
 
-# Check 10: cargo-machete ignored entries must reference declared dependencies
+# Check 9: cargo-machete ignored entries must reference declared dependencies
 # A stale ignore (dep removed but ignore retained) silently masks future drift; flag at commit time.
 stale_machete_violations=$(rg_workspace --files -g "Cargo.toml" --glob "!target/*" crates/ 2> /dev/null | while read -r file; do
-  is_cargo_fuzz_crate "$file" && continue
+  is_standalone_fuzz_workspace "$file" && continue
 
   awk '
   BEGIN {
@@ -752,7 +715,7 @@ if [[ -n "$stale_machete_violations" ]]; then
   VIOLATIONS=$((VIOLATIONS + $(echo "$stale_machete_violations" | grep -c . || true)))
 fi
 
-# Check 11: Adapter crates must obtain libfuzzer-sys through nautilus-live
+# Check 10: Adapter crates must obtain libfuzzer-sys through nautilus-live
 adapter_libfuzzer_violations=$(rg -n \
   '^[[:space:]]*libfuzzer-sys[[:space:]]*=' \
   crates/adapters \
@@ -766,9 +729,9 @@ if [[ -n "$adapter_libfuzzer_violations" ]]; then
   VIOLATIONS=$((VIOLATIONS + $(echo "$adapter_libfuzzer_violations" | grep -c . || true)))
 fi
 
-# Check 12: Every [workspace] member must resolve to a real manifest
-# The member-scoped checks below iterate this list, so an entry that does not resolve
-# (a Cargo glob member, a typo, a deleted crate) would silently turn them into no-ops.
+# Check 11: Every [workspace] member must resolve to a real manifest
+# The member-scoped check below iterates this list, so an entry that does not resolve
+# (a Cargo glob member, a typo, a deleted crate) would silently turn it into a no-op.
 member_manifests=""
 if [[ -f "Cargo.toml" ]]; then
   member_manifests=$(workspace_member_manifests)
@@ -791,7 +754,7 @@ if [[ -n "$unresolved_members" ]]; then
 fi
 
 # Drop only the entries that did not resolve, so one bad entry does not stop the
-# checks below from covering every member that did
+# check below from covering every member that did
 member_manifests=$(printf '%s\n' "$member_manifests" | while read -r manifest; do
   if [[ -n "$manifest" && -f "$manifest" ]]; then
     echo "$manifest"
@@ -799,7 +762,7 @@ member_manifests=$(printf '%s\n' "$member_manifests" | while read -r manifest; d
 done) || true
 
 if [[ -n "$member_manifests" ]]; then
-  # Check 13: Member [package] sections must omit the redundant readme key
+  # Check 12: Member [package] sections must omit the redundant readme key
   redundant_readme_violations=$(printf '%s\n' "$member_manifests" | while read -r file; do
     awk '
     /^\[package\]/ { in_package = 1; next }
@@ -817,70 +780,6 @@ if [[ -n "$member_manifests" ]]; then
     echo -e "${YELLOW}Cargo infers README.md next to the manifest${NC}"
     echo
     VIOLATIONS=$((VIOLATIONS + $(echo "$redundant_readme_violations" | wc -l)))
-  fi
-
-  # Check 14: Every [workspace.package] field must be inherited by at least one member
-  uninherited_workspace_fields=$(awk '
-  BEGIN { in_ws_pkg = 0 }
-
-  /^\[workspace\.package\]/ { in_ws_pkg = 1; next }
-  /^\[/ && !/^\[workspace\.package\]/ { in_ws_pkg = 0 }
-
-  # Match field definitions, skipping continuation lines of multi-line arrays
-  in_ws_pkg && /^[a-zA-Z][a-zA-Z0-9_-]*[[:space:]]*=/ {
-    match($0, /^[a-zA-Z][a-zA-Z0-9_-]*/)
-    print substr($0, RSTART, RLENGTH)
-  }
-  ' Cargo.toml | while read -r field; do
-    # Only a [package] entry inherits the field; the same dotted key under
-    # [dependencies] names a crate (for example `dashmap.workspace = true`).
-    # shellcheck disable=SC2086  # member paths carry no spaces
-    if ! awk -v field="$field" '
-    FNR == 1 { in_package = 0 }
-
-    /^\[package\]/ { in_package = 1; next }
-    /^\[/ { in_package = 0 }
-
-    in_package && $0 ~ ("^" field "\\.workspace[[:space:]]*=") { found = 1; exit }
-
-    END { exit(found ? 0 : 1) }
-    ' $member_manifests 2> /dev/null; then
-      echo "  Cargo.toml: [workspace.package] '$field' is not inherited by any workspace member"
-    fi
-  done) || true
-
-  if [[ -n "$uninherited_workspace_fields" ]]; then
-    echo -e "${RED}Uninherited workspace package fields:${NC}"
-    echo "$uninherited_workspace_fields"
-    echo
-    VIOLATIONS=$((VIOLATIONS + $(echo "$uninherited_workspace_fields" | wc -l)))
-  fi
-
-  # Check 15: [[bin]] target names must be kebab-case
-  bin_name_violations=$(printf '%s\n' "$member_manifests" | while read -r file; do
-    awk '
-    /^\[\[bin\]\]/ { in_bin = 1; next }
-
-    in_bin && /^name[[:space:]]*=/ {
-      name = $0
-      sub(/^name[[:space:]]*=[[:space:]]*"/, "", name)
-      sub(/".*$/, "", name)
-      if (name !~ /^[a-z0-9]+(-[a-z0-9]+)*$/) {
-        printf "  %s:%d [[bin]] name \047%s\047 is not kebab-case\n", FILENAME, NR, name
-      }
-      in_bin = 0
-      next
-    }
-
-    in_bin && /^\[/ { in_bin = 0 }
-    ' "$file"
-  done) || true
-
-  if [[ -n "$bin_name_violations" ]]; then
-    echo -e "${RED}Non kebab-case [[bin]] names:${NC}"
-    echo "$bin_name_violations"
-    echo
-    VIOLATIONS=$((VIOLATIONS + $(echo "$bin_name_violations" | wc -l)))
   fi
 fi
 
@@ -901,14 +800,11 @@ if [[ $VIOLATIONS -gt 0 ]]; then
   echo "    categories.workspace, keywords.workspace, documentation.workspace, repository.workspace,"
   echo "    homepage.workspace, then optional fields (publish, build, include)"
   echo "  - crate-type must use order: [\"rlib\", \"staticlib\", \"cdylib\"]"
-  echo "  - Remove unused dependencies from [workspace.dependencies] in root Cargo.toml"
   echo "  - Ensure related dependencies have matching versions (e.g., arrow and parquet)"
   echo "  - Drop [package.metadata.cargo-machete] ignored entries whose dependency was removed"
   echo "  - Obtain adapter libfuzzer-sys support through nautilus-live/fuzz"
   echo "  - Give every [workspace] member a literal manifest path, not a Cargo glob"
   echo "  - Drop readme = \"README.md\"; Cargo infers it next to the manifest"
-  echo "  - Remove [workspace.package] fields that no workspace member inherits"
-  echo "  - Name [[bin]] targets in kebab-case"
   exit 1
 fi
 

@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -433,7 +433,6 @@ fn data_tester_node(config: FinFeedDataClientConfig) -> LiveNode {
         .instrument_ids(vec![instrument_id])
         .subscribe_quotes(true)
         .subscribe_book_deltas(true)
-        .stats_interval_secs(0)
         .build()
         .unwrap();
     node.add_actor(DataTester::new(tester)).unwrap();

@@ -294,6 +294,9 @@ point-in-time backtests, choose the time to use in `ts_init` before adding the i
 
 ### Backtest replay and persistence
 
+To download news, backtest on it, and run the same actor live, follow
+[Detect NVDA News Bursts (GridNews)](../tutorials/nvda_news_burst_gridnews.md).
+
 `BacktestEngine` delivers each event at its `ts_init`. In Python, `GridNewsEvent` is immutable, so
 construct a copy to change that time. This function sets `ts_init` to the catalog time. It drops
 items without one and items withheld from the stream. Pass it only items whose fields your strategy

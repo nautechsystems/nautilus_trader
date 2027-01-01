@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -24,24 +24,29 @@ use nautilus_backtest::{
 };
 use nautilus_common::{
     actor::{
-        CallbackDispatchError, DataActor, DataActorCore, DataActorNative, callback_failure,
+        self, CallbackDispatchError, DataActor, DataActorCore, DataActorNative, callback_failure,
         callbacks_queued,
         data_actor::DataActorConfig,
         registry::{ActorAccessError, ActorEntry, register_actor, try_get_actor_unchecked},
     },
     component::Component,
     enums::ComponentState,
+    messages::system::ComponentStateChanged,
+    msgbus::{self, MessagingSwitchboard},
     nautilus_actor,
     signal::Signal,
     timer::{TimeEvent, TimeEventCallback},
 };
 use nautilus_core::UnixNanos;
 use nautilus_data::engine::DataEngine;
-use nautilus_execution::models::fee::{FeeModelAny, MakerTakerFeeModel};
+use nautilus_execution::{
+    engine::stubs::StubExecutionClient,
+    models::fee::{FeeModelAny, MakerTakerFeeModel},
+};
 use nautilus_model::{
     data::{QuoteTick, stubs::stub_custom_data},
     enums::{BookType, OrderSide, OrderStatus, TimeInForce},
-    identifiers::{ActorId, ClientOrderId, InstrumentId, StrategyId},
+    identifiers::{AccountId, ActorId, ClientId, ClientOrderId, InstrumentId, StrategyId},
     instruments::{CryptoPerpetual, Instrument, InstrumentAny, stubs::crypto_perpetual_ethusdt},
     orders::Order,
     types::{Price, Quantity},
@@ -1011,4 +1016,278 @@ fn test_backtest_state_persistence_reports_callback_errors_after_shutdown() {
     );
     assert!(!engine.kernel().trader.borrow().is_running());
     assert_eq!(engine.backtest_end(), Some(UnixNanos::from(0)));
+}
+
+fn create_binance_engine(modules: Vec<SimulationModuleHandle>) -> BacktestEngine {
+    let mut engine = BacktestEngine::new(BacktestEngineConfig::default()).unwrap();
+    let venue_config = SimulatedVenueConfig::builder()
+        .venue(Venue::from("BINANCE"))
+        .oms_type(OmsType::Netting)
+        .account_type(AccountType::Margin)
+        .book_type(BookType::L1_MBP)
+        .starting_balances(vec![Money::from("1_000_000 USDT")])
+        .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
+        .modules(modules)
+        .build()
+        .unwrap();
+    engine.add_venue(venue_config).unwrap();
+    engine
+}
+
+#[rstest]
+fn test_end_post_stop_callback_error_stops_clients_once() {
+    #[derive(Debug)]
+    struct DiagnosticsCallbackFailureModule;
+
+    impl SimulationModule for DiagnosticsCallbackFailureModule {
+        fn pre_process(&self, _data: &Data) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn process(
+            &self,
+            _ts_now: UnixNanos,
+            _ctx: &ExchangeContext,
+        ) -> anyhow::Result<SimulationModuleResult> {
+            Ok(SimulationModuleResult::NotReady)
+        }
+
+        fn acknowledge(&self, _outcomes: &[AccountAdjustmentOutcome]) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn log_diagnostics(&self) -> anyhow::Result<()> {
+            latch_publication_failure();
+            Ok(())
+        }
+
+        fn reset(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut engine = create_binance_engine(vec![SimulationModuleHandle::new(
+        DiagnosticsCallbackFailureModule,
+    )]);
+
+    let stub = StubExecutionClient::new(
+        ClientId::from("STOP-COUNT"),
+        AccountId::from("STOP-COUNT-001"),
+        Venue::from("STOP-COUNT"),
+        OmsType::Netting,
+        None,
+    );
+
+    engine
+        .kernel()
+        .exec_engine
+        .borrow_mut()
+        .register_client(Box::new(stub.clone()))
+        .unwrap();
+    engine
+        .run(Some(UnixNanos::new(1)), Some(UnixNanos::new(2)), None, true)
+        .unwrap();
+
+    let error = engine.end().unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<CallbackDispatchError>(),
+        Some(&CallbackDispatchError::PublicationUnwound)
+    );
+    assert_eq!(actor::callback_failure(), None);
+    assert!(engine.kernel().trader.borrow().is_stopped());
+    assert_eq!(stub.stop_count(), 1);
+
+    let retry_error = engine.end().unwrap_err();
+    assert_eq!(
+        retry_error.downcast_ref::<CallbackDispatchError>(),
+        Some(&CallbackDispatchError::PublicationUnwound)
+    );
+    assert_eq!(actor::callback_failure(), None);
+    assert_eq!(stub.stop_count(), 1);
+}
+
+#[rstest]
+fn test_clear_components_release_trader_borrow_for_state_subscribers() {
+    use nautilus_common::msgbus::ShareableMessageHandler;
+    use nautilus_model::identifiers::ExecAlgorithmId;
+    use nautilus_trading::{
+        algorithm::{ExecutionAlgorithmConfig, ExecutionAlgorithmCore},
+        nautilus_execution_algorithm,
+    };
+    use ustr::Ustr;
+
+    #[derive(Debug)]
+    struct NoopActor {
+        core: DataActorCore,
+    }
+
+    nautilus_actor!(NoopActor);
+
+    impl DataActor for NoopActor {}
+
+    #[derive(Debug)]
+    struct NoopStrategy {
+        core: StrategyCore,
+    }
+
+    nautilus_strategy!(NoopStrategy);
+
+    impl DataActor for NoopStrategy {}
+
+    #[derive(Debug)]
+    struct NoopAlgorithm {
+        core: ExecutionAlgorithmCore,
+    }
+
+    nautilus_execution_algorithm!(NoopAlgorithm, {
+        fn on_order(&mut self, _order: OrderAny) -> anyhow::Result<()> {
+            Ok(())
+        }
+    });
+
+    impl DataActor for NoopAlgorithm {}
+
+    let mut engine = create_binance_engine(Vec::new());
+    let actor_id = ActorId::from("ClearActor-001");
+    let strategy_id = StrategyId::from("ClearStrat-001");
+    let algorithm_id = ExecAlgorithmId::from("ClearAlgo");
+
+    let observed = Rc::new(RefCell::new(Vec::<(Ustr, ComponentState)>::new()));
+    let observed_sink = observed.clone();
+    let trader_reader = engine.kernel().trader.clone();
+    msgbus::subscribe_any(
+        MessagingSwitchboard::component_state_changed_pattern(None),
+        ShareableMessageHandler::from_typed(move |event: &ComponentStateChanged| {
+            let _trader_state = trader_reader.borrow().state();
+            observed_sink
+                .borrow_mut()
+                .push((event.component_id, event.state));
+        }),
+        None,
+    );
+
+    engine
+        .add_actor(NoopActor {
+            core: DataActorCore::new(DataActorConfig {
+                actor_id: Some(actor_id),
+                ..Default::default()
+            }),
+        })
+        .unwrap();
+
+    engine
+        .add_strategy(NoopStrategy {
+            core: StrategyCore::new(StrategyConfig {
+                strategy_id: Some(strategy_id),
+                ..Default::default()
+            }),
+        })
+        .unwrap();
+
+    engine
+        .add_exec_algorithm(NoopAlgorithm {
+            core: ExecutionAlgorithmCore::new(ExecutionAlgorithmConfig {
+                exec_algorithm_id: Some(algorithm_id),
+                ..Default::default()
+            }),
+        })
+        .unwrap();
+
+    engine.clear_actors().unwrap();
+    engine.clear_strategies().unwrap();
+    engine.clear_exec_algorithms().unwrap();
+
+    let events = observed.borrow();
+    assert!(events.contains(&(actor_id.inner(), ComponentState::Ready)));
+    assert!(events.contains(&(actor_id.inner(), ComponentState::Disposing)));
+    assert!(events.contains(&(actor_id.inner(), ComponentState::Disposed)));
+    assert!(events.contains(&(strategy_id.inner(), ComponentState::Ready)));
+    assert!(events.contains(&(strategy_id.inner(), ComponentState::Disposing)));
+    assert!(events.contains(&(strategy_id.inner(), ComponentState::Disposed)));
+    assert!(events.contains(&(algorithm_id.inner(), ComponentState::Ready)));
+    assert!(events.contains(&(algorithm_id.inner(), ComponentState::Disposing)));
+    assert!(events.contains(&(algorithm_id.inner(), ComponentState::Disposed)));
+}
+
+#[rstest]
+fn test_backtest_run_stops_children_when_queued_startup_observer_faults_trader() {
+    use nautilus_common::{
+        actor::{DataActor, DataActorCore, data_actor::DataActorConfig},
+        component::component_state,
+        messages::system::ComponentStateChanged,
+        nautilus_actor,
+    };
+    use nautilus_model::identifiers::{ActorId, ComponentId};
+    use nautilus_system::trader::Trader;
+
+    #[derive(Debug)]
+    struct FaultingStartupObserver {
+        core: DataActorCore,
+        trader: Rc<RefCell<Trader>>,
+        trader_component_id: ComponentId,
+    }
+
+    nautilus_actor!(FaultingStartupObserver);
+
+    impl DataActor for FaultingStartupObserver {
+        fn on_start(&mut self) -> anyhow::Result<()> {
+            self.subscribe_component_state(Some(self.trader_component_id), None);
+            Ok(())
+        }
+
+        fn on_component_state(&mut self, event: &ComponentStateChanged) -> anyhow::Result<()> {
+            if event.state == ComponentState::Running {
+                self.trader.borrow_mut().fault()?;
+            }
+
+            Ok(())
+        }
+    }
+
+    #[derive(Debug)]
+    struct ChildActor {
+        core: DataActorCore,
+    }
+
+    nautilus_actor!(ChildActor);
+
+    impl DataActor for ChildActor {}
+
+    let mut engine = create_binance_engine(Vec::new());
+    let observer_id = ActorId::from("QueuedFaultObserver-001");
+    let child_id = ActorId::from("QueuedFaultChild-001");
+    let trader = engine.kernel().trader.clone();
+    let trader_component_id = trader.borrow().component_id();
+
+    engine
+        .add_actor(FaultingStartupObserver {
+            core: DataActorCore::new(DataActorConfig {
+                actor_id: Some(observer_id),
+                ..Default::default()
+            }),
+            trader: trader.clone(),
+            trader_component_id,
+        })
+        .unwrap();
+
+    engine
+        .add_actor(ChildActor {
+            core: DataActorCore::new(DataActorConfig {
+                actor_id: Some(child_id),
+                ..Default::default()
+            }),
+        })
+        .unwrap();
+
+    let err = engine.run(None, None, None, false).unwrap_err();
+    assert!(err.to_string().contains("RUNNING"), "{err:#}");
+    assert_eq!(trader.borrow().state(), ComponentState::Faulted);
+    assert_eq!(
+        component_state(&observer_id.inner()).unwrap(),
+        ComponentState::Stopped
+    );
+    assert_eq!(
+        component_state(&child_id.inner()).unwrap(),
+        ComponentState::Stopped
+    );
 }

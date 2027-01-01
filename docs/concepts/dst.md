@@ -377,22 +377,23 @@ DST path.
 
 #### Matching engine
 
-`crates/execution/src/matching_engine/mod.rs` uses eleven ordered collections:
+`OrderMatchingEngine` in `crates/execution/src/matching_engine/mod.rs` uses ordered maps and sets for
+these fields:
 
-- `execution_bar_types`
-- `execution_bar_deltas`
-- `account_ids`
-- `cached_filled_qty`
-- `post_match_order_ids`
-- `bid_consumption`
-- `ask_consumption`
-- `queue_pending`
-- `queue_ahead_orders`
-- `queue_ahead_total`
-- `queue_excess`
+- Bar execution uses `execution_bar_types` and `execution_bar_deltas`.
+- Account and order tracking use `account_ids`, `pending_fills`, and `post_match_order_ids`.
+- Book consumption uses `bid_consumption` and `ask_consumption`.
+- Queue tracking uses `queue_pending`, `queue_ahead_orders`, `queue_ahead_total`, `queue_ids_by_price`,
+  and `queue_excess`.
 
-Removals from `queue_pending`, `queue_ahead_orders`, and `queue_ahead_total` use `.shift_remove()`
-so deleting an entry does not reorder the remainder.
+Removals from `queue_pending`, `queue_ahead_orders`, `queue_ahead_total`, and `queue_ids_by_price`
+use `.shift_remove()` to preserve the order of the remaining entries.
+
+`MatchingOrders` in `crates/execution/src/matching_engine/orders.rs` shares ordered maps for
+`pending_updates`, `pending_triggers`, and `cached_filled_qty` across instrument engines. It also
+uses ordered sets for one-triggers-other (OTO) order IDs and a `VecDeque` for OTO commands.
+The engine inserts cancels at the front, resizes immediately after any pending cancels, and
+releases at the back.
 
 #### Reconciliation manager
 
@@ -414,14 +415,16 @@ Balance and margin storage on `BaseAccount` and `MarginAccount` also uses `Index
 
 #### Position commissions
 
-`Position::commissions` in `crates/model/src/position.rs` uses `IndexMap`. Position snapshots consume
-the map through `.values()` in `crates/model/src/events/position/snapshot.rs`, making its order
-observable.
+`Position::commissions()` in `crates/model/src/position.rs` collects the values of an `IndexMap`
+in insertion order. Position snapshots in `crates/model/src/events/position/snapshot.rs` preserve
+that order.
 
 #### Portfolio aggregation
 
-`crates/portfolio/src/portfolio.rs` stores `unrealized_pnls`, `realized_pnls`, and `net_positions`
-in `IndexMap`. `accumulate_mark_values` builds an `IndexMap<Currency, Decimal>`.
+`PortfolioState` in `crates/portfolio/src/portfolio.rs` stores `unrealized_pnls`, `recorded_closes`,
+and `net_positions` in `IndexMap` collections. `realized_pnls()` iterates an `IndexSet` of instrument IDs and
+aggregates results in an `IndexMap<Currency, Money>`. `accumulate_mark_values` adds mark values to
+an `IndexMap<Currency, Decimal>`.
 
 #### Data engine
 
@@ -443,7 +446,7 @@ iteration order for:
 - Liquidation.
 - Seeded `FillModel` draws.
 
-The source locations are `crates/backtest/src/engine.rs` and `crates/backtest/src/exchange.rs`.
+The source locations are `crates/backtest/src/engine/` and `crates/backtest/src/exchange/`.
 
 #### Trading algorithm
 
@@ -469,14 +472,13 @@ from `get_all()` or `list_all()`.
 
 #### Order emulator
 
-`on_reset` in `crates/execution/src/order_emulator/emulator.rs` sorts three drained sets before
-ordered `msgbus::unsubscribe_*` fan-out:
+`on_reset` in `crates/execution/src/order_emulator/emulator.rs` unsubscribes in a stable order.
 
-- `subscribed_quotes`
-- `subscribed_trades`
-- `subscribed_strategies`
-
-The quote and trade paths also advance the seeded `UUID4::new` draw sequence. Storage stays on `AHashSet`.
+1. `subscribed_quotes()` and `subscribed_trades()` sort the instrument IDs from the `quote_handlers`
+   and `trade_handlers` fields, both of type `AHashMap`. The emulator unsubscribes quotes first, then trades.
+   This keeps the seeded `UUID4::new()` draws for the unsubscribe commands in the same order across runs.
+1. The emulator drains the `subscribed_strategies` set (`AHashSet`) and sorts the strategy IDs before
+   unsubscribing from order events.
 
 #### WebSocket subscriptions
 

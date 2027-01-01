@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -159,6 +159,35 @@ fn test_coinm_data_rejects_usdm_raw_trades() {
     assert_eq!(
         result.expect_err("expected raw trade error").to_string(),
         "use_usdm_raw_trades supports USD-M Futures clients only"
+    );
+}
+
+#[rstest]
+#[case::spot(BinanceProductType::Spot, BinanceSpotMarketDataMode::Json)]
+#[case::sbe(BinanceProductType::Spot, BinanceSpotMarketDataMode::Sbe)]
+#[case::usdm(BinanceProductType::UsdM, BinanceSpotMarketDataMode::Json)]
+#[case::coinm(BinanceProductType::CoinM, BinanceSpotMarketDataMode::Json)]
+fn test_data_client_rejects_blank_credentials(
+    #[case] product_type: BinanceProductType,
+    #[case] spot_market_data_mode: BinanceSpotMarketDataMode,
+    #[values("", " \t")] blank: &str,
+) {
+    let config = BinanceDataClientConfig {
+        product_type,
+        spot_market_data_mode,
+        api_key: Some("test-key".into()),
+        api_secret: Some(blank.into()),
+        proxy_url: Some(INVALID_PROXY.into()),
+        ..Default::default()
+    };
+
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
+    let result = BinanceDataClientFactory::new().create(CLIENT_ID, &config, cache.into(), clock);
+
+    assert_eq!(
+        result.err().expect("expected credential error").to_string(),
+        "`api_secret` must not be blank"
     );
 }
 

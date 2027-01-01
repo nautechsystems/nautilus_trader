@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -177,14 +177,12 @@ fn data_tester_config_for_profile(
             .subscribe_instrument_close(true)
             .request_book_snapshot(true)
             .book_depth(10)
-            .stats_interval_secs(0)
             .build()
             .unwrap(),
         IbDataSpecProfile::Options => builder
             .subscribe_quotes(true)
             .subscribe_option_greeks(true)
             .request_quotes(true)
-            .stats_interval_secs(0)
             .build()
             .unwrap(),
     }

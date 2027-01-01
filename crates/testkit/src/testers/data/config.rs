@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -146,9 +146,6 @@ pub struct DataTesterConfig {
     /// Whether to log received data.
     #[builder(default = true)]
     pub log_data: bool,
-    /// Stats logging interval in seconds (0 to disable).
-    #[builder(default = 5)]
-    pub stats_interval_secs: u64,
     /// Start time for historical book deltas, quotes, trades, bars, and funding rates.
     /// The default lookback is one hour, or seven days for funding rates, from the configured end
     /// or current time.

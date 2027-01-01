@@ -6,6 +6,12 @@ and publishes it on the `MessageBus`.
 
 Typical transition: `SUBMITTED` -> `ACCEPTED`. Handler: `on_order_accepted`.
 
+An execution adapter can send `ExecutionEvent::OrderAcknowledged` for its first acknowledgement.
+The live runtime dispatches `OrderAccepted` with the cached client order ID only if the order
+allows the transition and has no prior acceptance, trigger, or fill. If a venue update has
+already confirmed submission, a late acknowledgement leaves a pending cancel or update intact.
+The runtime discards late acknowledgements for closed orders before event capture.
+
 ## Fields
 
 Beyond the [common Python order event fields](index.md#common-python-order-event-fields),

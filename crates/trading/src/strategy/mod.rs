@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -25,7 +25,7 @@ pub(crate) mod stubs;
 pub use core::{StrategyCore, StrategyNative};
 use std::{
     cell::RefCell,
-    fmt::Display,
+    fmt::{Debug, Display},
     marker::PhantomData,
     panic::{AssertUnwindSafe, catch_unwind},
     rc::Rc,
@@ -2240,13 +2240,17 @@ where
     }
 }
 
-pub(crate) enum ManagedTimer {
+/// Classifies a strategy-managed time event.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ManagedTimer {
     GtdExpiry,
     MarketExit,
 }
 
-// Claims `event` when it fires a managed timer and no handler has claimed it
-pub(crate) fn managed_timer<T>(strategy: &mut T, event: &TimeEvent) -> Option<ManagedTimer>
+/// Claims `event` when it fires a strategy-managed timer and no handler has claimed it.
+#[doc(hidden)]
+pub fn managed_timer<T>(strategy: &mut T, event: &TimeEvent) -> Option<ManagedTimer>
 where
     T: Strategy + StrategyNative + ?Sized,
 {
@@ -2406,10 +2410,16 @@ pub(crate) fn complete_market_exit<T: Strategy + StrategyNative + ?Sized>(
     Ok(())
 }
 
-// Returns whether the exit is complete; otherwise closes the positions that remain
-pub(crate) fn market_exit_finished<T: Strategy + StrategyNative + ?Sized>(
-    strategy: &mut T,
-) -> bool {
+/// Returns whether the strategy's active market exit is ready to finalize.
+///
+/// Returns `false` when no exit is active. While below `market_exit_max_attempts`, waits for
+/// open, inflight, emulated, and active-local orders to settle before retrying closes for any
+/// remaining open positions. Returns `true` when no orders or tradeable positions remain
+/// (including when every remaining position is smaller than its instrument's size increment), or
+/// once `market_exit_max_attempts` is reached even if orders or positions remain. Callers must
+/// not treat `true` as proof that the strategy is flat.
+#[doc(hidden)]
+pub fn market_exit_finished<T: Strategy + StrategyNative + ?Sized>(strategy: &mut T) -> bool {
     // Guard against stale timer events after cancel_market_exit
     if !StrategyNative::strategy_core(strategy).is_exiting {
         return false;
@@ -2571,10 +2581,22 @@ pub(crate) fn complete_stop<T: Strategy + StrategyNative + ?Sized>(
     false
 }
 
-pub(crate) struct MarketExitStop(Option<core::StopDependencies>);
+/// Pending stop dependencies captured when a market exit begins finalization.
+#[doc(hidden)]
+#[must_use]
+pub struct MarketExitStop(Option<core::StopDependencies>);
+
+impl Debug for MarketExitStop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct(stringify!(MarketExitStop))
+            .field("has_stop_dependencies", &self.0.is_some())
+            .finish()
+    }
+}
 
 impl MarketExitStop {
-    pub(crate) fn finish(self, actor_id: ActorId, result: anyhow::Result<()>) {
+    /// Records any stop failure and runs the captured stop dependencies even after a stop error.
+    pub fn finish(self, actor_id: ActorId, result: anyhow::Result<()>) {
         if let Err(e) = result {
             report_market_exit_stop_failure(actor_id, &e);
         }
@@ -2587,7 +2609,27 @@ impl MarketExitStop {
     }
 }
 
-pub(crate) fn begin_market_exit_finalize<T: Strategy + StrategyNative + ?Sized>(
+/// Cancels the market-exit timer, resets exit state, and returns any pending stop.
+///
+/// Detached callers finalize in order:
+/// 1. Run `post_market_exit` outside the host borrow, containing any hook failure (as the native
+///    finalizer does) so the pending stop step still runs.
+/// 2. When `Some(stop)` was returned, check the fatal callback-failure latch and re-acquire
+///    checked access to confirm the original registration is still active (so a strategy
+///    re-registered during `post_market_exit` is not stopped, while the same registration still
+///    stops if `post_market_exit` stopped and resumed it; lifecycle generation still governs
+///    delivery of the timer hook). If the failure latch is set or the original registration is no
+///    longer current, drop the token without stopping; otherwise check whether
+///    `ComponentTrigger::Stop` is currently valid.
+/// 3. Release checked access before attempting the registry stop: if the stop transition is
+///    valid, call [`log_market_exit_stop`] and `stop_component` and pass that result to
+///    [`MarketExitStop::finish`]; whenever `ComponentTrigger::Stop` is invalid (for example, if
+///    `post_market_exit` already stopped or faulted the strategy), still call
+///    `stop.finish(actor_id, Ok(()))` so the token's deferred shutdown dependencies run instead
+///    of being dropped.
+#[doc(hidden)]
+#[must_use]
+pub fn begin_market_exit_finalize<T: Strategy + StrategyNative + ?Sized>(
     strategy: &mut T,
 ) -> Option<MarketExitStop> {
     let core = StrategyNative::strategy_core_mut(strategy);
@@ -2598,7 +2640,9 @@ pub(crate) fn begin_market_exit_finalize<T: Strategy + StrategyNative + ?Sized>(
     stop
 }
 
-pub(crate) fn log_market_exit_stop(actor_id: ActorId) {
+/// Logs that market exit completed and the strategy is stopping.
+#[doc(hidden)]
+pub fn log_market_exit_stop(actor_id: ActorId) {
     log::info!("{actor_id} Market exit complete, stopping strategy");
 }
 
@@ -3082,7 +3126,9 @@ fn set_gtd_expiry_native<T: Strategy + StrategyNative + ?Sized>(
     Ok(())
 }
 
-pub(crate) fn expire_gtd_order_native<T: Strategy + StrategyNative + ?Sized>(
+/// Cancels the GTD order named by `event` when its timer is still tracked by `strategy`.
+#[doc(hidden)]
+pub fn expire_gtd_order_native<T: Strategy + StrategyNative + ?Sized>(
     strategy: &mut T,
     event: &TimeEvent,
 ) {
@@ -13214,5 +13260,112 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[rstest]
+    #[case::market_exit_only(false)]
+    #[case::managed_stop_records_error(true)]
+    fn test_detached_market_exit_finalization_seam_drives_timers_and_stop(
+        #[case] manage_stop: bool,
+    ) {
+        let mut strategy = TestStrategy::new(StrategyConfig {
+            strategy_id: Some(StrategyId::from("TEST-001")),
+            order_id_tag: Some("001".to_string()),
+            manage_stop,
+            manage_gtd_expiry: true,
+            ..Default::default()
+        });
+
+        let clock = register_strategy_with_clock(&mut strategy);
+        clock
+            .borrow_mut()
+            .register_default_handler(TimeEventCallback::from(|_: TimeEvent| {}));
+        Component::start(&mut strategy).unwrap();
+        let actor_id = strategy.actor_id();
+        let (handler, messages): (_, TypedIntoMessageSavingHandler<TradingCommand>) =
+            get_typed_into_message_saving_handler(Some(Ustr::from("ExecEngine.queue_execute")));
+        msgbus::register_trading_command_endpoint(
+            MessagingSwitchboard::exec_engine_queue_execute(),
+            handler,
+        );
+
+        // Verify GTD managed timer classification and native expiry
+        let order = make_accepted_market_order("O-SEAM-GTD");
+        add_order_to_cache(&strategy, &order);
+        let gtd_timer = Ustr::from(&format!("GTD-EXPIRY:{}", order.client_order_id()));
+        strategy
+            .core
+            .gtd_timers
+            .insert(order.client_order_id(), gtd_timer);
+        let gtd_event = TimeEvent::new(gtd_timer, UUID4::new(), 10.into(), 10.into());
+        assert_eq!(
+            managed_timer(&mut strategy, &gtd_event),
+            Some(ManagedTimer::GtdExpiry)
+        );
+        expire_gtd_order_native(&mut strategy, &gtd_event);
+        assert!(
+            !strategy
+                .core
+                .gtd_timers
+                .contains_key(&order.client_order_id())
+        );
+        assert_eq!(messages.get_messages().len(), 1);
+
+        // Verify market-exit managed timer, finalization, and detached MarketExitStop
+        if manage_stop {
+            let stop_step = strategy.binding_begin_stop();
+            assert!(matches!(stop_step, StopStep::ExitMarket));
+            let exit_orders = strategy.binding_begin_market_exit().unwrap().unwrap();
+            strategy.binding_complete_market_exit(exit_orders).unwrap();
+            assert!(!strategy.binding_complete_stop(Ok(())));
+        } else {
+            let exit_orders = strategy.binding_begin_market_exit().unwrap().unwrap();
+            strategy.binding_complete_market_exit(exit_orders).unwrap();
+        }
+
+        assert!(strategy.is_exiting());
+
+        let exit_timer = Ustr::from(&strategy.core.market_exit_timer_name);
+        let exit_event = TimeEvent::new(exit_timer, UUID4::new(), 20.into(), 20.into());
+        assert_eq!(
+            managed_timer(&mut strategy, &exit_event),
+            Some(ManagedTimer::MarketExit)
+        );
+        // Open GTD order keeps market exit in progress until canceled
+        assert!(!market_exit_finished(&mut strategy));
+
+        let canceled = OrderCanceledSpec::builder()
+            .trader_id(order.trader_id())
+            .strategy_id(order.strategy_id())
+            .instrument_id(order.instrument_id())
+            .client_order_id(order.client_order_id())
+            .maybe_venue_order_id(order.venue_order_id())
+            .maybe_account_id(order.account_id())
+            .build();
+        strategy
+            .core
+            .cache_rc()
+            .borrow_mut()
+            .update_order(&OrderEventAny::Canceled(canceled))
+            .unwrap();
+        assert!(market_exit_finished(&mut strategy));
+
+        let stop = begin_market_exit_finalize(&mut strategy);
+        assert!(!strategy.is_exiting());
+        assert!(!strategy.core.pending_stop);
+
+        if manage_stop {
+            let stop = stop.expect("pending stop expected");
+            assert!(format!("{stop:?}").contains("MarketExitStop"));
+            log_market_exit_stop(actor_id);
+
+            let errors = MarketExitStopErrors::enter();
+            stop.finish(actor_id, Err(anyhow::anyhow!("detached stop failed")));
+            assert!(errors.has_errors());
+            let err = errors.finish(Ok(())).unwrap_err();
+            assert!(err.to_string().contains("detached stop failed"));
+        } else {
+            assert!(stop.is_none());
+        }
     }
 }

@@ -341,10 +341,10 @@ Serialization emits plaintext values. Do not log serialized configurations.
 - **Selected-market fallback**: The data client adds selected tickers only when none of `tickers`,
   `event_ticker`, `series_ticker`, `min_updated_ts`, or `max_updated_ts` is present. `status` or
   `exchange_index` alone does not override that fallback.
-- **Live queries**: The provider sets `mve_filter=exclude` on every live bulk query and sends the
-  remaining selectors unchanged. Kalshi does not permit `tickers` and update-time filters in one
-  query; local filtering applies only to records Kalshi returns. This filter also excludes on-demand
-  `KXRFQ*` markets from bulk discovery, while direct ticker requests can still load them.
+- **Live queries**: The provider sets `mve_filter=exclude` on every live bulk instrument request and
+  sends the remaining selectors unchanged. Kalshi does not permit `tickers` and update-time filters
+  in one query; local filtering applies only to records Kalshi returns. This filter also excludes
+  on-demand `KXRFQ*` markets from bulk discovery, while direct ticker requests can still load them.
 - **Unsupported markets**: Bulk results omit unsupported economics; a direct request rejects them.
   Multivariate-only requests are rejected.
 
@@ -361,8 +361,8 @@ A nonempty starting `cursor` is rejected.
   trigger an archive lookup.
 - **Explicit historical requests**: Set `historical=true` to select the archive directly. These
   requests do not retry 404.
-- **Bulk requests**: Query live and archived sources separately. The provider does not merge across
-  the historical cutoff.
+- **Bulk instrument requests**: Query live and archived sources separately. The provider does not
+  merge across the historical cutoff.
 
 ### Time bounds
 
@@ -380,7 +380,20 @@ A nonempty starting `cursor` is rejected.
 ### Metadata refreshes
 
 At startup, `connect()` waits synchronously for fresh instrument definitions and any selected-market
-refreshes triggered before `Ready` before streaming begins.
+refreshes triggered before `Ready` before streaming begins. It loads the selected markets before
+opening the WebSocket and again after lifecycle confirmation. Each pass lists markets by ticker in
+batches, with no other filter, and reads each distinct event and series once. A market missing from
+the list, or in a batch whose response cannot be decoded, is loaded as a
+[direct live request](#pagination-and-archived-definitions), including the archive lookup.
+
+If a pass cannot load every selected market, `connect()` fails and the data client logs each market
+it found unloadable with a reason. That pass publishes none of its definitions. A failed list
+request, or another failure not specific to one record (such as HTTP 403 or exhausted retries),
+stops the pass early, so the log can omit markets that were not yet checked.
+
+Kalshi list responses can lag direct reads. The second pass can therefore miss a change made just
+before lifecycle confirmation, and a reconnect soon after a market change can fail for that market
+until the list catches up.
 
 After startup, lifecycle recovery runs in the background so WebSocket quotes, trades, and
 synchronized order book updates continue flowing without blocking on REST. Published market status
@@ -1034,7 +1047,21 @@ explains the rounding mechanics; it does not establish `fee_cost` semantics.
   missing subaccount fields in scoped REST requests and private notices. Nonzero subaccounts
   require explicit matching identity: REST records without it fail collection, and private notices
   without it are ignored.
-- **Failed passes**: Missing identities, fees, pagination, or conflicting evidence fail the pass.
+- **Failed passes**: Missing required identities or fees, incomplete pagination, and
+  conflicting records within a collection can fail recovery.
+
+  When recovery or a report query compares a received execution with a matching recorded fill,
+  differences in quantity, price, commission, liquidity side, or event time produce an error
+  diagnostic. The diagnostic is suppressed while the fill ID remains in the bounded mismatch cache.
+  Independent validation can prevent a comparison.
+
+  Private accounting uses the recorded terms of a matching effective execution already present on
+  the private order. Report queries preserve the venue's received terms. A query can fail fill
+  coverage. For a current order row, private recovery stops when the recorded filled quantity
+  exceeds the venue cumulative quantity and retries while readiness remains unavailable. The pass
+  can still complete after logging a repeated-fill mismatch if `order_is_stale` skips a stale row
+  before the cumulative-quantity check.
+
   A pass also fails when report generation, such as a reconciliation query, admits new order or
   fill reports after the pass starts its REST reads. This keeps the pass from settling a market or
   advancing its history window without those reports. The next pass retries. During cold startup,
@@ -1091,6 +1118,7 @@ explains the rounding mechanics; it does not establish `fee_cost` semantics.
 - **Connection**: `connect()` waits for the current account session and recovered protocol
   generation. Node startup reconciliation must also finish before order flow. A failed data or execution
   connection aborts node startup; the startup error names the failed client without provider error text.
+  The data client logs the markets a startup pass could not load.
 - During **cold startup**, recovery compares the balance for the configured subaccount and shard
   with the latest startup fill in completed REST recovery snapshots. A balance timestamp in an
   earlier second triggers a retry within `ws_timeout_secs`. Recovery accepts a same-second
@@ -1158,8 +1186,10 @@ explains the rounding mechanics; it does not establish `fee_cost` semantics.
   or all retained fills for that market already recorded on their cached orders.
 - **Report completeness**: Bulk reports and mass status warn about omissions. Mass status sets
   `reports_complete=false` while preserving independent cash holds.
-- **Deduplication**: Stable fill IDs deduplicate REST, stream, query, and explicit reconnect evidence.
-  Position snapshots do not create fills.
+- **Deduplication**: Stable fill IDs prevent duplicate application across REST, stream, query, and
+  explicit reconnect evidence. Fill report queries can still return already-applied fills.
+  Returning a fill report does not confirm that the engine has applied it. Position snapshots do not
+  create fills.
 - **Flat reports**: An explicit flat report is required when a tracked market becomes flat; a
   missing paginated record does not prove flatness.
 - **Opening average**: `PositionStatusReport` leaves `avg_px_open` and its precision unset.

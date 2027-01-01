@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -18,7 +18,8 @@
 //! This module provides separate data clients for Kraken Spot and Futures markets:
 //!
 //! - [`KrakenSpotDataClient`] - For Spot markets using WebSocket v2
-//! - [`KrakenFuturesDataClient`] - For Futures markets
+//! - [`KrakenFuturesDataClient`] - For Futures markets using the Unified WebSocket, or WebSocket v1
+//!   in the demo environment
 //!
 //! # Supported Data Types
 //!
@@ -33,15 +34,26 @@
 //! - Trade ticks
 //! - Quote ticks (best bid/ask)
 //! - Mark prices
-//! - Index prices
+//! - Index prices (polled over HTTP outside the demo environment)
 
 use std::time::Duration;
 
+use ahash::AHashMap;
 use nautilus_common::{live::sender::EventSender, messages::DataEvent};
 use nautilus_core::AtomicMap;
+use nautilus_live::task::TaskSpawner;
 use nautilus_model::{
     identifiers::InstrumentId,
     instruments::{Instrument, InstrumentAny},
+};
+
+use crate::{
+    book::sync::spawn_recovery,
+    common::lookup_instrument_in_snapshot,
+    websocket::spot_v2::{
+        client::KrakenSpotWebSocketClient,
+        level_2::{L2BookState, L2Depths, L2ResyncRequest, L2Subscription},
+    },
 };
 
 mod futures;
@@ -49,6 +61,61 @@ mod spot;
 
 pub use futures::KrakenFuturesDataClient;
 pub use spot::KrakenSpotDataClient;
+
+fn spawn_l2_resyncs(
+    spawner: &TaskSpawner,
+    ws_client: &KrakenSpotWebSocketClient,
+    books: &mut L2BookState,
+    snapshot_timeout: Duration,
+    write_timeout: Duration,
+    requests: Vec<L2ResyncRequest>,
+) {
+    for request in requests {
+        let id = request.instrument_id;
+
+        let Some(recovery) = books
+            .sync
+            .get_mut(id)
+            .filter(|book| book.position().is_none())
+            .and_then(|book| book.claim())
+        else {
+            continue;
+        };
+
+        ws_client.register_l2_recovery(id, request.generation, &recovery);
+        let ws_client = ws_client.clone();
+        spawn_recovery(
+            spawner,
+            recovery,
+            id,
+            snapshot_timeout,
+            write_timeout,
+            move |cancel, _| {
+                let ws_client = ws_client.clone();
+                async move {
+                    ws_client
+                        .recover_l2_book(id, request.generation, cancel)
+                        .await
+                }
+            },
+        );
+    }
+}
+
+fn held_l2_subscriptions(
+    depths: &L2Depths,
+    instruments: &AtomicMap<InstrumentId, InstrumentAny>,
+) -> AHashMap<InstrumentId, L2Subscription> {
+    let instruments = instruments.load();
+    depths
+        .held()
+        .into_iter()
+        .filter_map(|(symbol, subscription)| {
+            lookup_instrument_in_snapshot(&instruments, &symbol)
+                .map(|instrument| (instrument.id(), subscription))
+        })
+        .collect()
+}
 
 fn instrument_refresh_interval() -> tokio::time::Interval {
     let period = Duration::from_secs(60);

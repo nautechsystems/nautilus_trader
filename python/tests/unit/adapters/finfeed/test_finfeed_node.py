@@ -1,5 +1,5 @@
 # -------------------------------------------------------------------------------------------------
-#  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+#  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 #  https://nautechsystems.io
 #
 #  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -485,7 +485,6 @@ def test_builtin_data_tester_streams_quotes_and_trades_over_ws_and_stops() -> No
                     instrument_ids=[INSTRUMENT_ID],
                     subscribe_quotes=True,
                     subscribe_trades=True,
-                    stats_interval_secs=0,
                 ),
             ),
         )

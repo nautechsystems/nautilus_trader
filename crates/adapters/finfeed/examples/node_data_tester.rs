@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -100,7 +100,6 @@ async fn main() -> anyhow::Result<()> {
         .subscribe_quotes(true)
         .subscribe_trades(true)
         .subscribe_book_deltas(true)
-        .stats_interval_secs(0)
         .log_data(true)
         .build()?;
     node.add_actor(DataTester::new(tester))?;

@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -92,6 +92,7 @@ use crate::{
             BINANCE_PARTIAL_BOOK_DEPTH, BINANCE_TRADE_LIMIT_MAX, BINANCE_VENUE,
             BINANCE_WS_HEARTBEAT_SECS,
         },
+        credential::resolve_data_credentials,
         enums::{BinanceEnvironment, BinanceProductType},
         http_weights::depth_weight_futures as depth_request_weight,
         instruments::spawn_instrument_request,
@@ -183,6 +184,7 @@ impl BinanceFuturesDataClient {
     /// - The configuration is invalid.
     /// - The product is neither [`BinanceProductType::UsdM`] nor [`BinanceProductType::CoinM`].
     /// - The `product_type` argument differs from `config.product_type`.
+    /// - A configured API key or secret is blank.
     /// - The HTTP client fails to initialize.
     pub fn new(
         client_id: ClientId,
@@ -206,17 +208,9 @@ impl BinanceFuturesDataClient {
             config.product_type
         );
 
+        let (api_key, api_secret) = resolve_data_credentials(&config)?;
         let clock = get_atomic_clock_realtime();
-        let data_sender = get_data_event_sender();
         let socket_factory = SocketControlFactory::new(client_id, Some(*BINANCE_VENUE));
-        let api_key = config
-            .api_key
-            .as_ref()
-            .map(|value| value.expose_secret().to_owned());
-        let api_secret = config
-            .api_secret
-            .as_ref()
-            .map(|value| value.expose_secret().to_owned());
         let proxy_url = config
             .proxy_url
             .as_ref()
@@ -283,6 +277,7 @@ impl BinanceFuturesDataClient {
         .with_proxy(proxy_url)
         .with_socket_control(socket_factory, PUBLIC_STREAMS_ENDPOINT);
 
+        let data_sender = get_data_event_sender();
         let snapshot_pacer = Arc::new(SnapshotPacer::new(SNAPSHOT_WEIGHT_PER_MINUTE));
 
         let book_sync = BookSyncTracker::new(

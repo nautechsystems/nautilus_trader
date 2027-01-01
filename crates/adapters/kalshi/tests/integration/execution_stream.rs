@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -35,7 +35,7 @@ use nautilus_common::{
     live::runner::{replace_data_event_sender, replace_exec_event_sender, set_exec_event_sender},
     messages::{
         DataEvent, ExecutionEvent,
-        data::{SubscribeBookDeltas, SubscribeQuotes},
+        data::{SubscribeBookDeltas, SubscribeInstrumentClose, SubscribeQuotes},
         execution::{
             BatchCancelOrders, CancelAllOrders, CancelOrder, ExecutionReport, GenerateFillReports,
             GenerateOrderStatusReports, GeneratePositionStatusReports, ModifyOrder, QueryAccount,
@@ -89,7 +89,9 @@ use nautilus_model::{
         AccountState, OrderAccepted, OrderEventAny, OrderFilled, OrderPendingCancel,
         OrderPendingUpdate, OrderRejected, OrderSubmitted,
     },
-    identifiers::{AccountId, ClientOrderId, PositionId, StrategyId, TradeId, VenueOrderId},
+    identifiers::{
+        AccountId, ClientOrderId, InstrumentId, PositionId, StrategyId, TradeId, VenueOrderId,
+    },
     instruments::{BinaryOption, InstrumentAny},
     orders::{Order, OrderAny, builder::OrderTestBuilder},
     position::Position,
@@ -8484,6 +8486,89 @@ async fn native_hold_quota_discovery(peer: &Peer) -> tokio::sync::OwnedSemaphore
     let discovery = Arc::clone(&peer.limits_gate).acquire_owned().await.unwrap();
     peer.limits_read.notified().await;
     discovery
+}
+
+#[tokio::test]
+async fn startup_rejects_conflicting_execution_settlements_before_publication() {
+    tokio::time::timeout(Duration::from_secs(12), async {
+        let peer = Peer::new(None).await;
+        let data_peer = crate::data_peer::Peer::new().await;
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        replace_data_event_sender(sender.clone());
+        let (_execution, _cache, _output) = client(&peer);
+        let ids = ["MARKET-A", "MARKET-B", "MARKET-C"]
+            .map(|ticker| parse_instrument_id(ticker).unwrap());
+        let mut data = KalshiDataClient::new(
+            *KALSHI_CLIENT_ID,
+            data_peer.config.clone(),
+            ids.to_vec(),
+            sender.into(),
+        )
+        .unwrap();
+        let fixtures: Value =
+            serde_json::from_str(include_str!("../../test_data/instruments.json")).unwrap();
+        let mut market = fixtures["definitions"]["live"]["market"].clone();
+        market["status"] = "finalized".into();
+        market["settlement_value_dollars"] = "0.67".into();
+        market["settlement_ts"] = "2026-10-17T03:45:01Z".into();
+        *data_peer.market.lock().unwrap() = Some(market.clone());
+
+        let subscribe = |data: &mut KalshiDataClient, markets: &[InstrumentId]| {
+            for id in markets {
+                data.subscribe_instrument_close(SubscribeInstrumentClose::new(
+                    *id,
+                    Some(*KALSHI_CLIENT_ID),
+                    None,
+                    UUID4::new(),
+                    UnixNanos::from(1),
+                    None,
+                    None,
+                ))
+                .unwrap();
+            }
+        };
+
+        subscribe(&mut data, &ids[1..]);
+        data.connect().await.unwrap();
+        data.disconnect().await.unwrap();
+        data.reset().unwrap();
+
+        let assert_definitions = |events: &mut tokio::sync::mpsc::UnboundedReceiver<DataEvent>| {
+            for id in ids {
+                let DataEvent::Data(data @ Data::Instrument(_)) = events.try_recv().unwrap() else {
+                    panic!("expected instrument definition");
+                };
+
+                assert_eq!(data.instrument_id(), id);
+            }
+
+            assert!(events.try_recv().is_err());
+        };
+
+        assert_definitions(&mut events);
+
+        // Execution retains both seals, but only MARKET-C has a new close subscription.
+        subscribe(&mut data, &ids[2..]);
+        let mut conflict = market.clone();
+        conflict["settlement_value_dollars"] = "0.33".into();
+        *data_peer.market.lock().unwrap() = Some(conflict);
+        let error = data.connect().await.unwrap_err();
+
+        assert!(events.try_recv().is_err());
+        assert_eq!(
+            error.to_string(),
+            "failed to load Kalshi markets: MARKET-B.KALSHI (final close contradicts execution settlement), \
+             MARKET-C.KALSHI (final close contradicts execution settlement)"
+        );
+        assert!(data.is_disconnected());
+
+        *data_peer.market.lock().unwrap() = Some(market);
+        data.connect().await.unwrap();
+        assert_definitions(&mut events);
+        data.disconnect().await.unwrap();
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

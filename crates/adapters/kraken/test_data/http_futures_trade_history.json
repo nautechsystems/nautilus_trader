@@ -1,0 +1,36 @@
+{
+  "result": "success",
+  "serverTime": "2026-12-28T12:30:54.171Z",
+  "history": [
+    {
+      "time": "2026-12-28T12:29:14.978413349Z",
+      "trade_id": 35,
+      "price": 48120,
+      "size": 0.0001,
+      "side": "sell",
+      "type": "fill",
+      "uid": "c4290bc8-5099-4267-9b01-656c03d900e1",
+      "sequence_id": "119637462"
+    },
+    {
+      "time": "2026-12-28T12:29:14.978413349Z",
+      "trade_id": 36,
+      "price": 48119,
+      "size": 0.0002,
+      "side": "sell",
+      "type": "fill",
+      "uid": "12ab074d-afdc-4af3-8499-aa2fefbd5525",
+      "sequence_id": "119637463"
+    },
+    {
+      "time": "2026-12-28T12:29:14.978413349Z",
+      "trade_id": 37,
+      "price": 48118,
+      "size": 0.0002,
+      "side": "sell",
+      "type": "fill",
+      "uid": "fc147d36-058e-4ed3-9871-3a2e24c62c65",
+      "sequence_id": "119637464"
+    }
+  ]
+}

@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -20,7 +20,7 @@ use std::{
     net::SocketAddr,
     path::PathBuf,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
@@ -51,7 +51,7 @@ use nautilus_model::{
     identifiers::{AccountId, InstrumentId},
     types::Price,
 };
-use nautilus_network::websocket::TransportBackend;
+use nautilus_network::{SocketState, SocketStateSink, websocket::TransportBackend};
 use rstest::rstest;
 use serde_json::{Value, json};
 
@@ -2585,7 +2585,15 @@ async fn test_request_reconnect_replays_subscriptions() {
     let addr = start_ws_server(state.clone()).await;
     let ws_url = format!("ws://{addr}/ws");
 
-    let mut client = connect_client(&ws_url, None).await;
+    let states = Arc::new(Mutex::new(Vec::new()));
+    let sink_states = Arc::clone(&states);
+
+    let mut client = connect_client(&ws_url, None)
+        .await
+        .with_state_sink(SocketStateSink::new(move |socket_state| {
+            sink_states.lock().unwrap().push(socket_state);
+        }));
+    let peer = client.clone();
     assert!(
         !client.request_reconnect(),
         "a client that never connected must reject the reconnect request"
@@ -2595,6 +2603,7 @@ async fn test_request_reconnect_replays_subscriptions() {
     wait_until_active(&client, 2.0)
         .await
         .expect("client inactive");
+    assert_eq!(*states.lock().unwrap(), vec![SocketState::Connected]);
 
     client
         .subscribe_trades(InstrumentId::from("BTC-USD-PERP.HYPERLIQUID"))
@@ -2614,8 +2623,12 @@ async fn test_request_reconnect_replays_subscriptions() {
     .await;
 
     assert!(
-        client.request_reconnect(),
+        peer.request_reconnect(),
         "an active connection must accept the reconnect request"
+    );
+    assert_eq!(
+        states.lock().unwrap().get(..2),
+        Some(&[SocketState::Connected, SocketState::Disconnected][..]),
     );
 
     wait_until_async(
@@ -2639,8 +2652,36 @@ async fn test_request_reconnect_replays_subscriptions() {
     wait_until_active(&client, 5.0)
         .await
         .expect("client should return to active after the forced reconnect");
+    wait_until_async(
+        || {
+            let states = Arc::clone(&states);
+            async move { states.lock().unwrap().len() >= 3 }
+        },
+        Duration::from_secs(5),
+    )
+    .await;
+    assert_eq!(
+        *states.lock().unwrap(),
+        vec![
+            SocketState::Connected,
+            SocketState::Disconnected,
+            SocketState::Connected,
+        ],
+    );
 
     client.disconnect().await.expect("close failed");
+    assert!(
+        !peer.request_reconnect(),
+        "a disconnected client must reject the reconnect request"
+    );
+    assert_eq!(
+        *states.lock().unwrap(),
+        vec![
+            SocketState::Connected,
+            SocketState::Disconnected,
+            SocketState::Connected,
+        ],
+    );
 }
 
 #[rstest]

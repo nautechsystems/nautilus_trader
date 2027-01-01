@@ -39,9 +39,11 @@ and deploy the system.
 | MessageBus      | ✓    | ✓      |
 | Data catalog    | ✓    | ✓      |
 | Indicators      | ✓    | ✓      |
-| Exec algorithms | TWAP | TWAP   |
+| Exec algorithms | ✓    | ✓      |
 | Controller      | -    | ✓      |
 | Tearsheets      | -    | ✓      |
+
+Both languages support [TWAP, SPLIT, and custom execution algorithms](execution/algorithms.md).
 
 :::note
 The Controller runtime is implemented in Rust and powers the Python `Controller`
@@ -181,19 +183,25 @@ User code normally uses the `DataActor` facade methods for subscriptions, cache 
 
 ### Handler methods
 
-Override any handler on the `DataActor` trait to receive the corresponding
-data or event. All handlers have default no-op implementations, so you only
-override what you need.
+Override the `DataActor` handlers you need. By default, `on_start` and `on_stop` log a warning.
+The other handlers in the table return `Ok(())` without taking action.
 
 | Handler                | Receives                  |
 | ---------------------- | ------------------------- |
-| `on_start`             | Actor started.            |
-| `on_stop`              | Actor stopped.            |
+| `on_start`             | Actor starting.           |
+| `on_stop`              | Actor stopping.           |
+| `on_component_state`   | `ComponentStateChanged`   |
+| `on_queue_state`       | `QueueStateChanged`       |
+| `on_socket_state`      | `SocketStateChanged`      |
+| `on_data`              | `CustomData`              |
+| `on_signal`            | `Signal`                  |
+| `on_data_response`     | `DataResponseEnvelope`    |
+| `on_book_deltas`       | `OrderBookDeltas`         |
+| `on_book_depth`        | `OrderBookDepth`          |
+| `on_book`              | `OrderBook` (at interval) |
 | `on_quote`             | `QuoteTick`               |
 | `on_trade`             | `TradeTick`               |
 | `on_bar`               | `Bar`                     |
-| `on_book_deltas`       | `OrderBookDeltas`         |
-| `on_book`              | `OrderBook` (at interval) |
 | `on_instrument`        | `InstrumentAny`           |
 | `on_mark_price`        | `MarkPriceUpdate`         |
 | `on_index_price`       | `IndexPriceUpdate`        |
@@ -201,6 +209,7 @@ override what you need.
 | `on_option_greeks`     | `OptionGreeks`            |
 | `on_option_chain`      | `OptionChainSlice`        |
 | `on_instrument_status` | `InstrumentStatus`        |
+| `on_instrument_close`  | `InstrumentClose`         |
 | `on_time_event`        | `TimeEvent`               |
 
 For a step-by-step walkthrough, see the
@@ -233,11 +242,16 @@ The `Strategy` trait provides order methods through the facade:
 | `submit_order_list`      | Submit a list of orders.                                                                  |
 | `submit_order_list_with` | Build a list submission with options; finalize with `.call()`.                            |
 | `modify_order`           | Modify price, quantity, or trigger price.                                                 |
+| `modify_orders`          | Modify a batch of orders for one instrument.                                              |
 | `cancel_order`           | Cancel a specific order.                                                                  |
-| `cancel_orders`          | Cancel a filtered set of orders.                                                          |
-| `cancel_all_orders`      | Cancel all orders for an instrument.                                                      |
+| `cancel_orders`          | Cancel a batch of orders by client order ID for one instrument.                           |
+| `cancel_all_orders`      | Cancel matching orders for an instrument within the selected strategy or client scope.    |
 | `close_position`         | Close a position with a market order.                                                     |
-| `close_all_positions`    | Close all open positions.                                                                 |
+| `close_all_positions`    | Close the strategy's open positions for one instrument, optionally filtered by side.      |
+| `query_account`          | Request an account update.                                                                |
+| `query_order`            | Request an order status update.                                                           |
+
+See [cancel-all routing](execution/index.md#cancel-all-routing) for the scope of `strategy_only`.
 
 The `OrderApi` (accessed through `self.order()`) provides `bon` builders and direct methods:
 

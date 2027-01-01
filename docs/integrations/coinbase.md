@@ -868,12 +868,22 @@ updates, and the channel has no trigger type field. For `GTD` limit orders, the 
   the client logs a warning and publishes no order status report for that update. It reads the order again on
   the next unfilled, non-terminal update.
 
-For orders submitted by this client, non-snapshot user updates emit native amendments using the
+For orders submitted by this client, non-snapshot user updates can emit native amendments using the
 reported quantity and captured submission or modification metadata. User-channel snapshots and fill
 recovery preserve cached limit and trigger prices. Recovery updates cached base quantity before
 fills when complete fill coverage exceeds it or a terminal `Filled` report establishes the final total.
-Quote-sized market orders wait for terminal REST totals, then normalize their quantity to base units
-before publishing fills. Order statuses `PENDING`, `QUEUED`, and `OPEN` map to `OrderStatus::Accepted`.
+
+When a tracked quote-sized market order closes with fills, recovery uses the terminal REST report
+to publish an `OrderUpdated` with the base quantity and clear the quote-quantity flag before
+publishing fill reports. Recovery suppresses repeat updates for that quantity even while the first
+update waits for the engine.
+
+After earlier recovery fills the cached order, a matching terminal REST report can still revise
+the base quantity if it confirms a greater filled quantity. Recovery uses the venue order ID to
+match the order when REST omits the client order ID. The quantity update leaves the order `Filled`.
+The order model declines new trades after a normal `Filled` transition.
+
+Order statuses `PENDING`, `QUEUED`, and `OPEN` map to `OrderStatus::Accepted`.
 
 `OrderStatusReport.cancel_reason` carries the reason that Coinbase gives for three statuses. Reports with
 any other status carry none:
@@ -908,9 +918,10 @@ instruments in the execution cache.
   reconciliation covers earlier closes. While a user update for the order waits for processing, scans leave
   the close, so an earlier amendment is published first. Later scans skip the order once recovery publishes
   the close. If a late user update repeats the close, the engine applies only the first event.
-- **Fills.** The client reads fills since the cutoff. If an observed fill's order is absent from
-  the selected reports, the client requests that order by venue ID. It logs a warning and skips a fill with
-  an [invalid ID](#invalid-ids).
+- **Fills.** The client reads fills since the cutoff. It requests 500 fills per page and follows
+  every continuation cursor. If an observed fill's order is absent from the selected reports,
+  the client requests that order by venue ID. It logs a warning and skips a fill with an
+  [invalid ID](#invalid-ids).
 
 A closed order can hold recovery pending until its fills appear in the trade history. If a skipped
 fill counts toward the filled quantity of a queued order, recovery stays pending for every queued order.
@@ -1030,6 +1041,11 @@ Coinbase publishes the following limits for the Advanced Trade APIs:
 | Authenticated WebSocket JWT    | 120 s; a fresh JWT must be generated for every authenticated subscribe message      | Advanced Trade WebSocket Overview    |
 | REST per-key quota             | 10,000 requests per hour per API key (Coinbase App general policy)                  | Coinbase App Rate Limiting           |
 
+Within a process, market data and user clients share one budget for all direct WebSocket connections
+and one for each proxy host and port. Each budget spaces initial connection and reconnection attempts
+at least 125 ms apart. If multiple processes or routes share an outbound IP address, coordinate their
+attempts to stay within Coinbase's WebSocket connection limit.
+
 When the REST limit is exceeded, Coinbase returns HTTP `429` with this body:
 
 ```json
@@ -1043,19 +1059,21 @@ When the REST limit is exceeded, Coinbase returns HTTP `429` with this body:
 }
 ```
 
-Recovery makes these requests when every listed product is cached, before pagination and HTTP retries:
+The counts below assume every listed product is cached and exclude HTTP retries. Each page of
+fills or orders costs one request.
 
-- **Discovery.** Each scan makes two requests, one for fills since the first connection and one for
+- **Discovery.** Each scan reads fills since the first connection and
   [order history](#order-querying).
 - **Venue ID lookups.** Each scan makes one request for every order that has discovered fills but no
   selected order history report. This includes applied orders.
-- **Order reads.** Recovery makes up to two requests, for order details and fills, for each queued order.
+- **Order reads.** Recovery requests order details for each queued order. If the order has reported
+  or discovered fills, recovery requests each page of its fill history.
   Scans do not queue [applied orders](#applied-orders). A missed cancellation or expiry without fills
   adds one order details read per scan until recovery publishes it.
 
-A successful scan without venue ID lookups costs two requests with nothing queued. With one queued
-order, the total is four requests with fills or three without fills. `query_order` makes one order
-lookup before its scan. Each user update that queues an order triggers a scan.
+When each query fits on one page, a successful scan without venue ID lookups costs two requests with
+nothing queued. With one queued order, the total is four requests with fills or three without fills.
+`query_order` makes one order lookup before its scan. Each user update that queues an order triggers a scan.
 
 For terminal updates that meet the [skip conditions](#applied-orders), the cost depends on pending work.
 

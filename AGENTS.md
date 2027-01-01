@@ -22,6 +22,8 @@ standard for correctness, reliability, testing, clarity, and maintainability.**
   issues instead of fixing them, and avoid drive-by refactors, renames, and abstractions
   unrelated to the contribution.
 - Match the existing style and use established functions, types, names, and dependencies.
+- When naming domain concepts in code or docs, check the [Glossary](docs/concepts/glossary.md).
+  For recurring adapter fields, use the [adapter state naming conventions](docs/developer_guide/adapters.md#common-state-names).
 
 ### Correctness
 

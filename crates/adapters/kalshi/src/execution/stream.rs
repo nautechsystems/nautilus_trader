@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -2554,8 +2554,7 @@ mod tests {
                 "Kalshi repeated execution mismatch account_id={} instrument_id={instrument_id} \
                  client_order_id={client_id} venue_order_id={venue_id} trade_id={} order_side=BUY \
                  recorded[last_qty={} last_px={} commission={:?} liquidity_side={} ts_event_ns={}] \
-                 received[last_qty={} last_px={} commission={} liquidity_side={} ts_event_ns={}] \
-                 continuing recovery",
+                 received[last_qty={} last_px={} commission={} liquidity_side={} ts_event_ns={}]",
                 recorded.account_id,
                 trade_id.escape_debug(),
                 recorded.last_qty,
@@ -2574,7 +2573,7 @@ mod tests {
         if field == "multiline_id" {
             assert!(logs[0].1.contains(r"trade_id=repeat\r\nmultiline "));
             assert!(!logs[0].1.contains(['\r', '\n']));
-            assert!(logs[0].1.ends_with("continuing recovery"));
+            assert!(logs[0].1.ends_with(']'));
         }
 
         apply_repeated_fill_snapshot(&private, &snapshot);
@@ -3238,6 +3237,7 @@ mod tests {
             let message = &logs[0].1;
             assert!(message.contains("recorded[last_qty=0.75 "));
             assert!(message.contains("received[last_qty=0.74 "));
+            assert!(message.ends_with(']'), "{message}");
             assert!(
                 message
                     .split_whitespace()
@@ -3602,6 +3602,216 @@ mod tests {
         assert_eq!(fill_mismatch_logs(trade.as_str()), logs);
 
         private.ws_client.stop().await.unwrap();
+        http.abort();
+        socket.abort();
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    #[rstest]
+    #[case::unchanged_position("0.75")]
+    #[case::lower_position("0.74")]
+    #[tokio::test]
+    async fn repeated_fill_recovery_rejects_lower_cumulative_quantity(#[case] venue_net: &str) {
+        use std::sync::atomic::AtomicUsize;
+
+        use futures_util::StreamExt;
+        use nautilus_common::messages::{ExecutionEvent, ExecutionReport};
+        use nautilus_model::{events::OrderEventAny, types::Quantity};
+        use serde_json::{Value, json};
+        use tokio::sync::{Notify, mpsc, oneshot}; // tokio-import-ok
+
+        let mut fixtures: Value =
+            serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+        let instrument = repeated_fill_instrument();
+        let id = instrument.id;
+        let trade_id = "repeat-cumulative-correction";
+        let (mut source, mut fill) = repeated_fill_rows(&fixtures, id, trade_id);
+        source["status"] = "executed".into();
+        source["initial_count_fp"] = "0.75".into();
+        source["remaining_count_fp"] = "0.00".into();
+        fill["trade_id"] = fill["fill_id"].clone();
+        let mut position = fixtures["positions"]["market_positions"][0].clone();
+        position["ticker"] = id.symbol.as_str().into();
+        position["position_fp"] = "0.75".into();
+        position["last_updated_ts"] = source["last_update_time"].clone();
+        fixtures["balance"]["balance_dollars"] = "99.5500".into();
+        let mut snapshot = KalshiExecutionSnapshot {
+            orders: vec![serde_json::from_value(source.clone()).unwrap()],
+            fills: vec![serde_json::from_value(fill.clone()).unwrap()],
+            positions: vec![serde_json::from_value(position.clone()).unwrap()],
+            positions_settled: Vec::new(),
+            cutoff: serde_json::from_value(fixtures["cutoff"].clone()).unwrap(),
+            lookback_start: None,
+            ts_init: get_atomic_clock_realtime().get_time_ns(),
+        };
+
+        let (listener, address) = bind_recovery_peer().await;
+        let (websocket, ws_address) = bind_recovery_peer().await;
+        let transport = KalshiDataClientConfig {
+            api_key_id: Some("repeat-test".into()),
+            private_key: Some(keys::rsa_pkcs8().into()),
+            base_url_http: Some(format!("http://{address}").into()),
+            base_url_ws: Some(format!("ws://{ws_address}/ws").into()),
+            ..Default::default()
+        };
+        let mut private = stream(&transport);
+        private.http = KalshiHttpClient::new_authenticated(&transport).unwrap();
+        let (sender, mut events) = mpsc::unbounded_channel();
+        private.emitter.set_sender(sender);
+        let submitted = repeated_fill_order(&mut private, instrument, &snapshot.orders[0]);
+        let client_id = submitted.client_order_id();
+        let state = Arc::clone(&private.state);
+        state.lock().unwrap().start = submitted.ts_init();
+        apply_repeated_fill_snapshot(&private, &snapshot);
+        let net = Decimal::new(75, 2);
+        let recorded = state.lock().unwrap().orders[&client_id].order.clone();
+        assert!(recorded.is_closed());
+        assert_eq!(recorded.leaves_qty(), Quantity::from("0.00"));
+        assert_eq!(recorded.filled_qty(), Quantity::from("0.75"));
+        assert_eq!(state.lock().unwrap().positions[&id], net);
+        assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|event| {
+            matches!(event, ExecutionEvent::Order(OrderEventAny::Filled(fill))
+                if fill.trade_id.as_str() == trade_id && fill.last_qty == Quantity::from("0.75"))
+        }));
+        assert!(events.is_empty());
+
+        source["fill_count_fp"] = "0.74".into();
+        fill["count_fp"] = "0.74".into();
+        position["position_fp"] = venue_net.into();
+        snapshot.orders[0] = serde_json::from_value(source.clone()).unwrap();
+        snapshot.fills[0] = serde_json::from_value(fill.clone()).unwrap();
+        snapshot.positions[0] = serde_json::from_value(position.clone()).unwrap();
+        let error = private
+            .prepare_orders(&snapshot, snapshot.ts_init)
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "private order fill coverage is incomplete"
+        );
+        assert!(!error.is::<IncompleteFillCoverage>());
+
+        let (refresh, requests) = mpsc::unbounded_channel();
+        let retry_started = Arc::new(Notify::new());
+        let release_retry = CancellationToken::new();
+        let server = serve_recovery_responses(listener, {
+            let refresh = refresh.clone();
+            let retry_started = Arc::clone(&retry_started);
+            let release_retry = release_retry.clone();
+            let balance_reads = AtomicUsize::new(0);
+            move |target: String| {
+                let path = target.split('?').next().unwrap();
+                let balance_read = if path == "/portfolio/balance" {
+                    balance_reads.fetch_add(1, Ordering::Relaxed) + 1
+                } else {
+                    balance_reads.load(Ordering::Relaxed)
+                };
+                let body = match path {
+                    "/account/limits" => fixtures["limits"].clone(),
+                    "/account/endpoint_costs" => fixtures["costs"].clone(),
+                    "/portfolio/balance" => fixtures["balance"].clone(),
+                    "/historical/cutoff" => fixtures["cutoff"].clone(),
+                    "/portfolio/orders" => {
+                        let mut order = source.clone();
+                        if balance_read >= 3 {
+                            order["fill_count_fp"] = "0.75".into();
+                        }
+                        json!({"orders": [order], "cursor": ""})
+                    }
+                    "/historical/orders" => fixtures["empty_orders"].clone(),
+                    "/portfolio/fills" => json!({"fills": [fill], "cursor": ""}),
+                    "/historical/fills" => fixtures["empty_fills"].clone(),
+                    "/portfolio/positions" if !target.contains("settlement_status=settled") => {
+                        let mut position = position.clone();
+                        if balance_read >= 3 {
+                            position["position_fp"] = "0.75".into();
+                        }
+                        json!({"market_positions": [position], "event_positions": [], "cursor": ""})
+                    }
+                    "/portfolio/positions" | "/historical/positions" => {
+                        fixtures["empty_positions"].clone()
+                    }
+                    _ => panic!("unexpected recovery request {target}"),
+                };
+
+                if path == "/portfolio/balance" && balance_read == 2 {
+                    refresh.send(PrivateStreamCommand::Refresh).unwrap();
+                }
+                let hold_retry = path == "/portfolio/balance" && balance_read == 3;
+                let retry_started = Arc::clone(&retry_started);
+                let release_retry = release_retry.clone();
+                async move {
+                    if hold_retry {
+                        retry_started.notify_one();
+                        release_retry.cancelled().await;
+                    }
+                    (200, body)
+                }
+            }
+        });
+
+        let http = tokio::spawn(server); // tokio-import-ok
+
+        let socket = tokio::spawn(async move {
+            // tokio-import-ok
+            let (socket, _) = websocket.accept().await.unwrap();
+            let mut peer = tokio_tungstenite::accept_async(socket).await.unwrap();
+            while peer.next().await.is_some() {}
+        });
+        let (ws_client, _wire_events) = KalshiWebSocketClient::new(transport).unwrap();
+        ws_client.connect().await.unwrap();
+        private.ws_client = ws_client;
+
+        let (_pending, receiver) = mpsc::unbounded_channel();
+        let (started, startup) = oneshot::channel();
+        let cancellation = CancellationToken::new();
+        let ready = Arc::clone(&private.ready);
+        assert!(ready.load(Ordering::Acquire));
+        refresh.send(PrivateStreamCommand::Refresh).unwrap();
+
+        let running = tokio::spawn(private.run(receiver, requests, cancellation.clone(), started)); // tokio-import-ok
+        time::timeout(Duration::from_secs(10), async {
+            retry_started.notified().await;
+            assert!(!ready.load(Ordering::Acquire));
+            assert!(events.is_empty());
+            {
+                let state = state.lock().unwrap();
+                assert_eq!(
+                    state.orders[&client_id].order.events_ref(),
+                    recorded.events_ref()
+                );
+                assert_eq!(state.positions[&id], net);
+            }
+            release_retry.cancel();
+            startup.await.unwrap().unwrap();
+        })
+        .await
+        .unwrap();
+        assert!(ready.load(Ordering::Acquire));
+        let mut accounts = 0;
+        let mut positions = 0;
+
+        while let Ok(event) = events.try_recv() {
+            match event {
+                ExecutionEvent::Account(_) => accounts += 1,
+                ExecutionEvent::Report(ExecutionReport::Position(position)) => {
+                    assert_eq!(position.instrument_id, id);
+                    assert_eq!(position.signed_decimal_qty, net);
+                    positions += 1;
+                }
+                other => panic!("unexpected recovery publication: {other:?}"),
+            }
+        }
+        assert_eq!((accounts, positions), (1, 1));
+        {
+            let state = state.lock().unwrap();
+            assert_eq!(
+                state.orders[&client_id].order.events_ref(),
+                recorded.events_ref()
+            );
+            assert_eq!(state.positions[&id], net);
+        }
+        cancellation.cancel();
+        running.await.unwrap();
         http.abort();
         socket.abort();
     }

@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -18,8 +18,8 @@
 use super::{
     consts::{
         KRAKEN_FUTURES_DEMO_HTTP_URL, KRAKEN_FUTURES_DEMO_WS_URL, KRAKEN_FUTURES_HTTP_URL,
-        KRAKEN_FUTURES_WS_URL, KRAKEN_SPOT_HTTP_URL, KRAKEN_SPOT_WS_PRIVATE_URL,
-        KRAKEN_SPOT_WS_PUBLIC_URL,
+        KRAKEN_FUTURES_WS_PUBLIC_URL, KRAKEN_FUTURES_WS_URL, KRAKEN_SPOT_HTTP_URL,
+        KRAKEN_SPOT_WS_PRIVATE_URL, KRAKEN_SPOT_WS_PUBLIC_URL,
     },
     enums::{KrakenEnvironment, KrakenProductType},
 };
@@ -49,7 +49,7 @@ pub fn get_kraken_ws_public_url(
         (KrakenProductType::Spot, KrakenEnvironment::Demo) => {
             panic!("Kraken Spot does not support the demo environment")
         }
-        (KrakenProductType::Futures, KrakenEnvironment::Live) => KRAKEN_FUTURES_WS_URL,
+        (KrakenProductType::Futures, KrakenEnvironment::Live) => KRAKEN_FUTURES_WS_PUBLIC_URL,
         (KrakenProductType::Futures, KrakenEnvironment::Demo) => KRAKEN_FUTURES_DEMO_WS_URL,
     }
 }
@@ -88,6 +88,18 @@ mod tests {
         assert_eq!(
             get_kraken_ws_private_url(KrakenProductType::Spot, KrakenEnvironment::Live),
             KRAKEN_SPOT_WS_PRIVATE_URL
+        );
+    }
+
+    #[rstest]
+    fn test_futures_live_urls() {
+        assert_eq!(
+            get_kraken_ws_public_url(KrakenProductType::Futures, KrakenEnvironment::Live),
+            "wss://uws.kraken.com/v2/public"
+        );
+        assert_eq!(
+            get_kraken_ws_private_url(KrakenProductType::Futures, KrakenEnvironment::Live),
+            KRAKEN_FUTURES_WS_URL
         );
     }
 
