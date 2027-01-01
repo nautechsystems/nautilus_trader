@@ -603,9 +603,12 @@ impl WsDispatchState {
     }
 }
 
-#[expect(
-    clippy::large_enum_variant,
-    reason = "Copy enum stored in small in-flight command map"
+#[cfg_attr(
+    feature = "high-precision",
+    expect(
+        clippy::large_enum_variant,
+        reason = "Copy enum stored in small in-flight command map"
+    )
 )]
 #[derive(Clone, Copy, Debug)]
 enum PendingCommand {
