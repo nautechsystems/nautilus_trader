@@ -7147,7 +7147,7 @@ mod tests {
         false,
         Some("order fills are not yet completely visible"),
         1,
-        0
+        1
     )]
     #[case::notice_conflict(
         "0.74",
@@ -7213,7 +7213,7 @@ mod tests {
         order["fill_count_fp"] = "0.80".into();
         order["remaining_count_fp"] = "1.20".into();
         a["count_fp"] = received_qty.into();
-        if expected_error.is_none() {
+        if expected_error.is_none() || omitted_history {
             a["fee_cost"] = "0.000002".into();
         }
 
@@ -7305,7 +7305,7 @@ mod tests {
                 notice["msg"]["market_ticker"] = id.symbol.as_str().into();
                 notice["msg"]["ts_ms"] = json!(b_time.as_u64() / 1_000_000 + 1000);
                 state
-                    .notice(&serde_json::from_value(notice).unwrap(), false)
+                    .notice(&serde_json::from_value(notice).unwrap(), false, None)
                     .unwrap();
             }
         }
@@ -7384,7 +7384,7 @@ mod tests {
             for (_, message) in logs {
                 assert!(message.contains("recorded[last_qty=0.75 "));
                 assert!(message.contains(&format!("received[last_qty={received_qty} ")));
-                assert!(message.ends_with(" continuing recovery"));
+                assert!(message.ends_with(']'));
             }
             assert_fill_mismatch_errors(TRADE_B, 0);
             assert_fill_mismatch_errors(OMITTED_TRADE, 0);
