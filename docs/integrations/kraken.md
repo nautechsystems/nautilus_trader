@@ -633,10 +633,11 @@ edit as it rejects a cancel answered `notFound`.
 
 A refusal does not establish that the order is still working. Kraken can refuse an edit by
 canceling the order, and the open-orders feed then closes it. If that update is missed, the order
-stays open locally until an open-order check or a restart reconciles it, since the Futures
-execution client does not reconcile on reconnect. Nor does a refusal establish that nothing
-applied: a refused reprice in a [split amendment](#split-amendments) leaves the size reduction
-already applied, which arrives as `OrderUpdated`.
+stays open locally until an open-order check or a restart finds it in the
+[order history](#startup-history-fallback), since the Futures execution client does not reconcile
+on reconnect. Nor does a refusal establish that nothing applied: a refused reprice in a
+[split amendment](#split-amendments) leaves the size reduction already applied, which arrives as
+`OrderUpdated`.
 
 These outcomes stay unconfirmed, so the adapter logs a warning and emits no event:
 
@@ -1400,7 +1401,8 @@ tokens, replenished at 100 every 10 minutes.
 An order-history page costs one token, so a page that hands back a continuation token, in the body or the
 `Next-Continuation-Token` header, logs a warning and leaves the set incomplete rather than reading further. A
 single-order status lookup can still report a cached order absent when it was placed after the page's oldest
-event by more than the clock skew allowance. See [Single-order lookups](#single-order-lookups).
+event by more than the clock skew allowance. See [Single-order lookups](#single-order-lookups), and
+[Startup history fallback](#startup-history-fallback) for the open orders such a page leaves unaccounted for.
 
 The history lists every lifecycle event. The read returns one report per order: the open-order snapshot, its time in
 force and post-only flag taken as described above, if the venue still lists it. Otherwise, it returns the latest
@@ -1456,6 +1458,18 @@ A venue error body under an HTTP success status, regardless of its code, or HTTP
 Other HTTP errors, transport failures, and unparsable bodies fail mass status,
 as does a failed open-order read. A documented event whose payload does not decode
 does not: it is skipped as described in [Order history and pricing](#order-history-and-pricing).
+
+A history read can miss how an order closed during downtime when it is refused, cut short, bounded by
+`reconciliation_lookback_mins`, or holds a row the adapter cannot read. Mass status then logs a warning for each
+cached open order that no read reported, that the history does not rule out by the rules in
+[Single-order lookups](#single-order-lookups), and that the recent fills do not close. An order placed before
+the lookback is not ruled out. The adapter leaves the order open, so check its state at Kraken.
+
+A later read can still recover the order while the newest history page holds its close:
+
+- A restart, when `reconciliation_lookback_mins` is unset or reaches back to the close.
+- A periodic open-order check, when `open_check_interval_secs` enables it and `open_check_lookback_mins` is
+  `None` or reaches back to the last update of the cached order.
 
 #### Startup pricing safeguard
 
