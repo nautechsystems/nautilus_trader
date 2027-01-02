@@ -609,8 +609,11 @@ async fn handle_info(State(state): State<TestServerState>, body: axum::body::Byt
 
 async fn handle_info_user_fills(state: &TestServerState) -> Response {
     if state.pause_next_user_fills.swap(false, Ordering::AcqRel) {
+        // Queue for the release before reporting the pause, so paused requests resume in order
+        let mut release = std::pin::pin!(state.info_release.notified());
+        release.as_mut().enable();
         state.info_started.notify_one();
-        state.info_release.notified().await;
+        release.await;
     }
 
     if state
@@ -3576,6 +3579,410 @@ async fn test_scheduled_cancel_reconnect_rearms_once() {
 
 #[rstest]
 #[tokio::test(flavor = "multi_thread")]
+async fn test_reconnect_processes_live_fill_and_order_during_initial_history_read() {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let registry = SocketReconnectRegistry::default();
+    let (mut client, mut rx, cache) = registry.scope(|| create_test_execution_client(addr));
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    client.start().unwrap();
+    client.connect().await.unwrap();
+    let order = submit_resting_limit_order(&client, &mut rx, &cache, "O-RECONNECT-LIVE").await;
+    let ts_ms = get_atomic_clock_realtime().get_time_ns().as_millis();
+    let (mut accepted, live) = partial_cancel_and_fill(order.client_order_id(), ts_ms);
+    accepted["order"]["sz"] = json!("0.0001");
+    accepted["status"] = json!("open");
+    state
+        .stream_frames
+        .send(order_updates_frame(&[
+            accepted,
+            external_canceled_order(997, ts_ms),
+        ]))
+        .unwrap();
+    let bound = recv_order_report(&mut rx, "997").await;
+    assert!(matches!(bound.as_slice(), [OrderEventAny::Accepted(_)]));
+    let mut missed = live.clone();
+    missed["tid"] = json!(12344);
+    missed["time"] = json!(ts_ms - 1);
+    *state.user_fills_response.lock().await = Some(json!([missed, live]));
+    *state.historical_orders_response.lock().await =
+        Some(json!([external_canceled_order(999, ts_ms + 1)]));
+
+    state.pause_next_user_fills.store(true, Ordering::Release);
+    request_user_streams_reconnect(&registry).await;
+    tokio::time::timeout(Duration::from_secs(10), state.info_started.notified())
+        .await
+        .unwrap();
+
+    state
+        .stream_frames
+        .send(json!({"channel": "user", "data": {"fills": [live]}}))
+        .unwrap();
+    state
+        .stream_frames
+        .send(order_updates_frame(&[external_canceled_order(998, ts_ms)]))
+        .unwrap();
+
+    let streamed =
+        tokio::time::timeout(Duration::from_secs(3), recv_order_report(&mut rx, "998")).await;
+    state.info_release.notify_one();
+    let streamed = streamed.expect("live updates waited for the initial userFills response");
+    let recovered = recv_order_report(&mut rx, "999").await;
+    let [OrderEventAny::Filled(first)] = streamed.as_slice() else {
+        panic!("expected the live fill before recovery: {streamed:?}");
+    };
+    let [OrderEventAny::Filled(second)] = recovered.as_slice() else {
+        panic!("expected only the missed fill during recovery: {recovered:?}");
+    };
+    let trade_id = |time| {
+        make_fill_trade_id(
+            &format!("0x{:064x}", 12345),
+            12345,
+            rust_decimal_macros::dec!(56730.0),
+            rust_decimal_macros::dec!(0.00004),
+            time,
+            rust_decimal_macros::dec!(0),
+        )
+    };
+    assert_eq!(first.client_order_id, order.client_order_id());
+    assert_eq!(first.trade_id, trade_id(ts_ms));
+    assert_eq!(second.client_order_id, order.client_order_id());
+    assert_eq!(second.trade_id, trade_id(ts_ms - 1));
+
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::fill_completes_parked_cancel(false)]
+#[case::modify_fails(true)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_reconnect_cancel_released_during_initial_read_keeps_replacement(
+    #[case] modify_fails: bool,
+) {
+    // The old leg's cancel is already waiting for its fill or modify when the socket drops, and
+    // only history holds the replacement, so releasing that cancel early would close a live order.
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let registry = SocketReconnectRegistry::default();
+    let (mut client, mut rx, cache) = registry.scope(|| create_test_execution_client(addr));
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    client.start().unwrap();
+    client.connect().await.unwrap();
+    let order = submit_resting_limit_order(&client, &mut rx, &cache, "O-RECONNECT-RELEASE").await;
+    let cid = order.client_order_id();
+    let ts_ms = get_atomic_clock_realtime().get_time_ns().as_millis();
+    let (mut canceled, fill) = partial_cancel_and_fill(cid, ts_ms);
+    let old_leg = VenueOrderId::from("12345");
+    let modify = modify_fails.then(|| {
+        canceled["order"]["sz"] = json!("0.0001");
+        client
+            .ws_dispatch_state()
+            .mark_pending_modify(cid, old_leg, Quantity::from("0.0001"), None)
+    });
+    let mut accepted = canceled.clone();
+    accepted["status"] = json!("open");
+    let mut replacement = accepted.clone();
+    replacement["order"]["oid"] = json!(12346);
+    replacement["order"]["timestamp"] = json!(ts_ms + 1);
+    replacement["statusTimestamp"] = json!(ts_ms + 1);
+    state
+        .stream_frames
+        .send(order_updates_frame(&[
+            accepted,
+            canceled.clone(),
+            external_canceled_order(997, ts_ms),
+        ]))
+        .unwrap();
+    let bound = recv_order_report(&mut rx, "997").await;
+    assert!(matches!(bound.as_slice(), [OrderEventAny::Accepted(_)]));
+    *state.historical_orders_response.lock().await = Some(json!([
+        canceled,
+        replacement,
+        external_canceled_order(999, ts_ms + 2),
+    ]));
+    *state.user_fills_response.lock().await = Some(json!([]));
+
+    state.pause_next_user_fills.store(true, Ordering::Release);
+    request_user_streams_reconnect(&registry).await;
+    tokio::time::timeout(Duration::from_secs(10), state.info_started.notified())
+        .await
+        .unwrap();
+
+    if let Some(generation) = modify {
+        client
+            .ws_dispatch_state()
+            .clear_modify_generation(&cid, generation);
+    } else {
+        state
+            .stream_frames
+            .send(json!({"channel": "user", "data": {"fills": [fill]}}))
+            .unwrap();
+    }
+    state
+        .stream_frames
+        .send(order_updates_frame(&[external_canceled_order(998, ts_ms)]))
+        .unwrap();
+    let streamed = recv_order_report(&mut rx, "998").await;
+    state.info_release.notify_one();
+    let recovered = recv_order_report(&mut rx, "999").await;
+    // The held fill and the cancel it releases go right after history, ahead of this marker
+    state
+        .stream_frames
+        .send(order_updates_frame(&[external_canceled_order(
+            1000,
+            ts_ms + 3,
+        )]))
+        .unwrap();
+    let released = recv_order_report(&mut rx, "1000").await;
+
+    assert!(streamed.is_empty(), "unexpected events: {streamed:?}");
+    let [OrderEventAny::Updated(updated)] = recovered.as_slice() else {
+        panic!("expected only the replacement: {recovered:?}");
+    };
+    assert_eq!(updated.venue_order_id, Some(VenueOrderId::from("12346")));
+
+    if modify_fails {
+        assert!(released.is_empty(), "unexpected events: {released:?}");
+    } else {
+        assert!(
+            matches!(released.as_slice(), [OrderEventAny::Filled(_)]),
+            "unexpected events: {released:?}"
+        );
+    }
+
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::newer_read_replayed(false)]
+#[case::newer_read_fails(true)]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_reconnect_older_follow_up_waits_for_newer_initial_read(
+    #[case] newer_read_fails: bool,
+) {
+    // Only the older follow-up recovers the fill. When the newer read succeeds, that follow-up also
+    // shows the old leg's cancel without its replacement.
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let registry = SocketReconnectRegistry::default();
+    let (mut client, mut rx, cache) = registry.scope(|| create_test_execution_client(addr));
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    client.start().unwrap();
+    client.connect().await.unwrap();
+    let order = submit_resting_limit_order(&client, &mut rx, &cache, "O-RECONNECT-OLDER").await;
+    let ts_ms = get_atomic_clock_realtime().get_time_ns().as_millis();
+    let (mut canceled, fill) = partial_cancel_and_fill(order.client_order_id(), ts_ms);
+    canceled["order"]["sz"] = json!("0.0001");
+    let mut accepted = canceled.clone();
+    accepted["status"] = json!("open");
+    let mut replacement = accepted.clone();
+    replacement["order"]["oid"] = json!(12346);
+    replacement["order"]["timestamp"] = json!(ts_ms + 1);
+    replacement["statusTimestamp"] = json!(ts_ms + 1);
+    *state.user_fills_response.lock().await = Some(json!([]));
+    *state.historical_orders_response.lock().await =
+        Some(json!([accepted, external_canceled_order(997, ts_ms + 1)]));
+    state.pause_next_user_fills.store(true, Ordering::Release);
+    request_user_streams_reconnect(&registry).await;
+    tokio::time::timeout(Duration::from_secs(10), state.info_started.notified())
+        .await
+        .unwrap();
+
+    // Arm the follow-up pause before letting the initial read finish
+    let mut older_orders = vec![external_canceled_order(998, ts_ms + 1)];
+
+    if !newer_read_fails {
+        older_orders.push(canceled.clone());
+    }
+    *state.historical_orders_response.lock().await = Some(json!(older_orders));
+    state.pause_next_user_fills.store(true, Ordering::Release);
+    state.info_release.notify_one();
+    let bound = recv_order_report(&mut rx, "997").await;
+    assert!(matches!(bound.as_slice(), [OrderEventAny::Accepted(_)]));
+
+    *state.user_fills_response.lock().await = Some(json!([fill]));
+    tokio::time::timeout(Duration::from_secs(10), state.info_started.notified())
+        .await
+        .unwrap();
+    *state.historical_orders_response.lock().await = Some(json!([
+        canceled,
+        replacement,
+        external_canceled_order(999, ts_ms + 2),
+    ]));
+    state.pause_next_user_fills.store(true, Ordering::Release);
+    request_user_streams_reconnect(&registry).await;
+    tokio::time::timeout(Duration::from_secs(10), state.info_started.notified())
+        .await
+        .unwrap();
+
+    // Each read task holds the dispatch state until it has handed its history to the stream loop,
+    // so the older follow-up is queued ahead of the newer read once its reference is gone.
+    let holders = Arc::strong_count(client.ws_dispatch_state());
+    state.info_release.notify_one();
+    wait_until_async(
+        || async { Arc::strong_count(client.ws_dispatch_state()) < holders },
+        Duration::from_secs(10),
+    )
+    .await;
+    state
+        .fail_user_fills_count
+        .store(usize::from(newer_read_fails), Ordering::Release);
+
+    if !newer_read_fails {
+        // The older follow-up's fill has rolled out of the history the newer read returns
+        *state.user_fills_response.lock().await = Some(json!([]));
+    }
+    state.info_release.notify_one();
+
+    if newer_read_fails {
+        let recovered = recv_order_report(&mut rx, "998").await;
+        assert!(
+            matches!(recovered.as_slice(), [OrderEventAny::Filled(_)]),
+            "expected only the missed fill: {recovered:?}"
+        );
+    } else {
+        let recovered = recv_order_report(&mut rx, "999").await;
+        let [OrderEventAny::Updated(updated)] = recovered.as_slice() else {
+            panic!("expected only the replacement: {recovered:?}");
+        };
+        assert_eq!(updated.venue_order_id, Some(VenueOrderId::from("12346")));
+        // The older follow-up replays next, and its old-leg cancel leaves the replacement open
+        let recovered = recv_order_report(&mut rx, "998").await;
+        assert!(
+            matches!(recovered.as_slice(), [OrderEventAny::Filled(_)]),
+            "expected only the older follow-up's fill: {recovered:?}"
+        );
+    }
+
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_disconnect_before_queued_reconnect_reads_history_ahead_of_old_leg_cancel() {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let registry = SocketReconnectRegistry::default();
+    let (mut client, mut rx, cache) = registry.scope(|| create_test_execution_client(addr));
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    client.start().unwrap();
+    client.connect().await.unwrap();
+    let order = submit_resting_limit_order(&client, &mut rx, &cache, "O-RECONNECT-CLOSING").await;
+    let cid = order.client_order_id();
+    let ts_ms = get_atomic_clock_realtime().get_time_ns().as_millis();
+    let (mut canceled, _) = partial_cancel_and_fill(cid, ts_ms);
+    canceled["order"]["sz"] = json!("0.0001");
+    let mut accepted = canceled.clone();
+    accepted["status"] = json!("open");
+    let mut replacement = accepted.clone();
+    replacement["order"]["oid"] = json!(12346);
+    replacement["order"]["timestamp"] = json!(ts_ms + 1);
+    replacement["statusTimestamp"] = json!(ts_ms + 1);
+    *state.historical_orders_response.lock().await = Some(json!([canceled.clone(), replacement]));
+    *state.user_fills_response.lock().await = Some(json!([]));
+    *state.frame_after_user_events_ack.lock().await = Some(order_updates_frame(&[canceled]));
+    let dispatch_state = Arc::clone(client.ws_dispatch_state());
+
+    // Locking the order stalls the stream loop on its acceptance, ahead of the reconnect
+    let stalled = dispatch_state.order_contexts.get_mut(&cid).unwrap();
+    state
+        .stream_frames
+        .send(order_updates_frame(&[
+            external_canceled_order(997, ts_ms),
+            accepted,
+        ]))
+        .unwrap();
+    recv_order_report(&mut rx, "997").await;
+    request_user_streams_reconnect(&registry).await;
+    wait_until_async(
+        || async { state.frame_after_user_events_ack.lock().await.is_none() },
+        Duration::from_secs(10),
+    )
+    .await;
+    // A reply on the new connection follows everything the venue streamed before it
+    let other = (0..)
+        .map(|i| ClientOrderId::from(format!("O-BARRIER-{i}")))
+        .find(|id| !dispatch_state.order_contexts.try_get(id).is_locked())
+        .unwrap();
+    submit_resting_limit_order(&client, &mut rx, &cache, other.as_str()).await;
+
+    {
+        let mut disconnect = std::pin::pin!(client.disconnect());
+        // The first poll closes task admission
+        assert!(futures_util::poll!(disconnect.as_mut()).is_pending());
+        drop(stalled);
+        disconnect.await.unwrap();
+    }
+
+    let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+        .filter_map(|event| match event {
+            ExecutionEvent::Order(event) if event.client_order_id() == cid => Some(event),
+            _ => None,
+        })
+        .collect();
+    let [OrderEventAny::Accepted(_), OrderEventAny::Updated(updated)] = events.as_slice() else {
+        panic!("expected only the replacement after the acceptance: {events:?}");
+    };
+    assert_eq!(updated.venue_order_id, Some(VenueOrderId::from("12346")));
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_disconnect_during_initial_read_delivers_held_reports() {
+    let state = TestServerState::default();
+    let addr = start_mock_server(state.clone()).await;
+    let registry = SocketReconnectRegistry::default();
+    let (mut client, mut rx, cache) = registry.scope(|| create_test_execution_client(addr));
+    add_test_account_to_cache(&cache, AccountId::from("HYPERLIQUID-001"));
+    client.start().unwrap();
+    client.connect().await.unwrap();
+    let order = submit_resting_limit_order(&client, &mut rx, &cache, "O-RECONNECT-DRAIN").await;
+    let ts_ms = get_atomic_clock_realtime().get_time_ns().as_millis();
+    let (mut canceled, _) = partial_cancel_and_fill(order.client_order_id(), ts_ms);
+    canceled["order"]["sz"] = json!("0.0001");
+
+    state.pause_next_user_fills.store(true, Ordering::Release);
+    request_user_streams_reconnect(&registry).await;
+    tokio::time::timeout(Duration::from_secs(10), state.info_started.notified())
+        .await
+        .unwrap();
+    state
+        .stream_frames
+        .send(order_updates_frame(&[
+            canceled,
+            external_canceled_order(998, ts_ms),
+        ]))
+        .unwrap();
+    let streamed = recv_order_report(&mut rx, "998").await;
+    assert!(streamed.is_empty(), "unexpected events: {streamed:?}");
+
+    let (disconnected, ()) = tokio::join!(client.disconnect(), async {
+        wait_until_async(
+            || async { state.stream_frames.receiver_count() == 0 },
+            Duration::from_secs(5),
+        )
+        .await;
+        state.info_release.notify_one();
+    });
+    disconnected.unwrap();
+
+    let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+        .filter_map(|event| match event {
+            ExecutionEvent::Order(event) => Some(event),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        matches!(
+            events.as_slice(),
+            [OrderEventAny::Accepted(_), OrderEventAny::Canceled(_)]
+        ),
+        "unexpected events: {events:?}"
+    );
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread")]
 async fn test_reconnect_replays_order_events_missed_while_disconnected() {
     // The venue accepts, partially fills, and cancels the order while the socket
     // is down; resubscribing replays nothing, so only the REST history holds them.
@@ -3755,6 +4162,16 @@ async fn test_reconnect_reads_history_after_subscription_wait_times_out() {
         Duration::from_secs(5),
     )
     .await;
+    // The confirmation deadline gates history, while the resumed stream can already deliver
+    let ts_ms = get_atomic_clock_realtime().get_time_ns().as_millis();
+    state
+        .stream_frames
+        .send(order_updates_frame(&[external_canceled_order(998, ts_ms)]))
+        .unwrap();
+    let events = tokio::time::timeout(Duration::from_secs(3), recv_order_report(&mut rx, "998"))
+        .await
+        .expect("live update waited for subscription confirmations");
+    assert!(events.is_empty());
     assert!(
         tokio::time::timeout(Duration::from_secs(5), state.info_started.notified())
             .await
@@ -3806,7 +4223,6 @@ async fn test_reconnect_recovers_after_failed_history_read(
     };
 
     let stream_frames = state.stream_frames.clone();
-    let frame_after_user_events_ack = state.frame_after_user_events_ack.clone();
     let addr = start_mock_server(state).await;
     let registry = SocketReconnectRegistry::default();
     let (mut client, mut rx, cache) = registry.scope(|| create_test_execution_client(addr));
@@ -3831,7 +4247,7 @@ async fn test_reconnect_recovers_after_failed_history_read(
     canceled["status"] = json!("canceled");
     canceled["statusTimestamp"] = json!(ts_ms + 1);
     *user_fills.lock().await = Some(json!([fill]));
-    *historical_orders.lock().await = Some(json!([canceled]));
+    *historical_orders.lock().await = Some(json!([canceled.clone()]));
     failures.store(failed_reads, Ordering::Relaxed);
 
     request_user_streams_reconnect(&registry).await;
@@ -3869,12 +4285,11 @@ async fn test_reconnect_recovers_after_failed_history_read(
     let events =
         recv_order_events_until(&mut rx, |event| matches!(event, OrderEventAny::Canceled(_))).await;
 
-    // A marker queued behind the next recovery bounds the duplicate check
-    *frame_after_user_events_ack.lock().await =
-        Some(order_updates_frame(&[external_canceled_order(
-            999,
-            ts_ms + 60_001,
-        )]));
+    // The newest report in the next recovery's history bounds the duplicate check
+    *historical_orders.lock().await = Some(json!([
+        canceled,
+        external_canceled_order(999, ts_ms + 60_001),
+    ]));
     request_user_streams_reconnect(&registry).await;
     let replayed = recv_order_report(&mut rx, "999").await;
 
@@ -3919,8 +4334,8 @@ async fn test_reconnect_follow_up_recovers_retained_window_after_lagging_initial
     let order = submit_resting_limit_order(&client, &mut rx, &cache, "O-RECONNECT-RETAINED").await;
     let ts_ms = get_atomic_clock_realtime().get_time_ns().as_millis();
 
-    *state.frame_after_user_events_ack.lock().await =
-        Some(order_updates_frame(&[external_canceled_order(996, ts_ms)]));
+    *state.historical_orders_response.lock().await =
+        Some(json!([external_canceled_order(996, ts_ms)]));
     state.pause_next_user_fills.store(true, Ordering::Release);
     request_user_streams_reconnect(&registry).await;
     tokio::time::timeout(Duration::from_secs(10), state.info_started.notified())
@@ -3966,11 +4381,8 @@ async fn test_reconnect_follow_up_recovers_retained_window_after_lagging_initial
     .await;
     let events =
         recv_order_events_until(&mut rx, |event| matches!(event, OrderEventAny::Filled(_))).await;
-    *state.frame_after_user_events_ack.lock().await =
-        Some(order_updates_frame(&[external_canceled_order(
-            999,
-            ts_ms + 60_001,
-        )]));
+    *state.historical_orders_response.lock().await =
+        Some(json!([external_canceled_order(999, ts_ms + 60_001)]));
     request_user_streams_reconnect(&registry).await;
     let replayed = recv_order_report(&mut rx, "999").await;
 
@@ -4077,8 +4489,12 @@ async fn test_overdue_partial_entry_cancel_submits_staged_exits() {
 }
 
 #[rstest]
+#[case::empty_initial_read(false)]
+#[case::failed_initial_read(true)]
 #[tokio::test(flavor = "multi_thread")]
-async fn test_reconnect_follow_up_fill_precedes_resumed_partial_cancel() {
+async fn test_reconnect_follow_up_fill_precedes_resumed_partial_cancel(
+    #[case] initial_read_fails: bool,
+) {
     // A partial cancel streamed after a reconnect waits for the follow-up read, even when that
     // read outlasts the pending-cancel timeout.
     let state = TestServerState::default();
@@ -4096,16 +4512,24 @@ async fn test_reconnect_follow_up_fill_precedes_resumed_partial_cancel() {
         canceled,
         external_canceled_order(998, ts_ms),
     ]));
+    // A failed initial read releases the held cancel just as an empty one does
+    state
+        .fail_user_fills_count
+        .store(usize::from(initial_read_fails), Ordering::Relaxed);
     state.pause_next_user_fills.store(true, Ordering::Release);
     request_user_streams_reconnect(&registry).await;
     tokio::time::timeout(Duration::from_secs(10), state.info_started.notified())
         .await
         .unwrap();
 
-    // Arm the follow-up pause before letting the empty initial read succeed
+    // Arm the follow-up pause before letting the initial read finish
     state.pause_next_user_fills.store(true, Ordering::Release);
+    // The order's cancel waits for the initial read, the untracked marker does not
+    let during_read = recv_order_report(&mut rx, "998").await;
+    assert_eq!(during_read, vec![]);
     state.info_release.notify_one();
-    let parked = recv_order_report(&mut rx, "998").await;
+    let parked =
+        recv_order_events_until(&mut rx, |event| matches!(event, OrderEventAny::Accepted(_))).await;
 
     let [OrderEventAny::Accepted(accepted)] = parked.as_slice() else {
         panic!("expected acceptance when the cancel was parked: {parked:?}");
@@ -4390,13 +4814,10 @@ async fn test_reconnect_older_follow_up_preserves_newer_failed_window() {
     *state.historical_orders_response.lock().await =
         Some(json!([external_canceled_order(999, ts_ms + 60_002),]));
     recv_order_report(&mut rx, "999").await;
-    *state.historical_orders_response.lock().await =
-        Some(json!([external_canceled_order(1000, ts_ms + 1),]));
-    *state.frame_after_user_events_ack.lock().await =
-        Some(order_updates_frame(&[external_canceled_order(
-            1001,
-            ts_ms + 60_003,
-        )]));
+    *state.historical_orders_response.lock().await = Some(json!([
+        external_canceled_order(1000, ts_ms + 1),
+        external_canceled_order(1001, ts_ms + 60_003),
+    ]));
     request_user_streams_reconnect(&registry).await;
     let mut replayed = Vec::new();
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -4572,11 +4993,26 @@ async fn test_reconnect_ignores_stream_copy_of_recovered_bracket_child_fill() {
     *user_fills.lock().await = Some(json!([parent_fill, child_fill]));
     *frame_after_user_events_ack.lock().await = Some(json!({
         "channel": "user",
-        "data": {"fills": [child_fill, marker_fill]},
+        "data": {"fills": [child_fill]},
     }));
     let requests_before = *exchange_request_count.lock().await;
 
     request_user_streams_reconnect(&registry).await;
+    // The stream copy waits for the initial read, so the marker follows the recovered fill
+    wait_until_async(
+        || async {
+            client
+                .ws_dispatch_state()
+                .previous_filled_qty(&cid_tp)
+                .is_some()
+        },
+        Duration::from_secs(15),
+    )
+    .await;
+    state
+        .stream_frames
+        .send(json!({"channel": "user", "data": {"fills": [marker_fill]}}))
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(15), async {
         while let Some(event) = rx.recv().await {
             if let ExecutionEvent::Report(ExecutionReport::Fill(fill)) = event
@@ -4635,13 +5071,17 @@ async fn test_stream_old_leg_cancels_leave_bracket_intact() {
     let ts_ms = get_atomic_clock_realtime().get_time_ns().as_millis();
     let [parent_replacement, parent_old_leg] =
         replaced_order_legs(cid_p, "B", "3000.0", 555, 556, ts_ms);
-    *historical_orders.lock().await = Some(json!([parent_replacement]));
-    *frame_after_user_events_ack.lock().await = Some(order_updates_frame(&[
-        parent_old_leg,
-        external_canceled_order(998, ts_ms),
+    *historical_orders.lock().await = Some(json!([
+        parent_replacement,
+        external_canceled_order(998, ts_ms + 1),
     ]));
+    *frame_after_user_events_ack.lock().await = Some(order_updates_frame(&[parent_old_leg]));
     request_user_streams_reconnect(&registry).await;
     recv_order_report(&mut rx, "998").await;
+    // Each held old-leg cancel is released right after history, ahead of the marker sent next
+    let marker = order_updates_frame(&[external_canceled_order(997, ts_ms + 1)]);
+    state.stream_frames.send(marker).unwrap();
+    recv_order_report(&mut rx, "997").await;
 
     let mut parent_fill = user_fill("ETH", 556);
     parent_fill["px"] = json!("3000.0");
@@ -4668,15 +5108,18 @@ async fn test_stream_old_leg_cancels_leave_bracket_intact() {
 
     let [tp_replacement, tp_old_leg] =
         replaced_order_legs(cid_tp, "A", "3200.0", 557, 558, ts_ms + 2);
-    *historical_orders.lock().await = Some(json!([tp_replacement]));
-    *frame_after_user_events_ack.lock().await = Some(order_updates_frame(&[
-        tp_old_leg,
+    *historical_orders.lock().await = Some(json!([
+        tp_replacement,
         external_canceled_order(999, ts_ms + 3),
     ]));
+    *frame_after_user_events_ack.lock().await = Some(order_updates_frame(&[tp_old_leg]));
     let requests_before = *exchange_request_count.lock().await;
 
     request_user_streams_reconnect(&registry).await;
     recv_order_report(&mut rx, "999").await;
+    let marker = order_updates_frame(&[external_canceled_order(1000, ts_ms + 4)]);
+    state.stream_frames.send(marker).unwrap();
+    recv_order_report(&mut rx, "1000").await;
     assert_eq!(*exchange_request_count.lock().await, requests_before);
 
     let mut replacement_fill = user_fill("ETH", 558);
@@ -4963,6 +5406,7 @@ async fn test_reconnect_ignores_stream_accepts_of_superseded_legs() {
     let state = TestServerState::default();
     let historical_orders = state.historical_orders_response.clone();
     let frame_after_user_events_ack = state.frame_after_user_events_ack.clone();
+    let stream_frames = state.stream_frames.clone();
     let addr = start_mock_server(state).await;
     let registry = SocketReconnectRegistry::default();
     let (mut client, mut rx, cache) = registry.scope(|| create_test_execution_client(addr));
@@ -5004,21 +5448,40 @@ async fn test_reconnect_ignores_stream_accepts_of_superseded_legs() {
     ]));
     request_user_streams_reconnect(&registry).await;
     let mut events = Vec::new();
+    // The untracked marker in the frame does not wait for history, so a second marker sent after
+    // the newest leg binds follows every held stream report of the order.
+    let mut marker = "999";
     tokio::time::timeout(Duration::from_secs(15), async {
         while let Some(event) = rx.recv().await {
             match event {
-                ExecutionEvent::Order(event) => events.push(event),
+                ExecutionEvent::Order(event) => {
+                    let bound_newest = matches!(&event, OrderEventAny::Updated(updated)
+                        if updated.venue_order_id == Some(VenueOrderId::from("12347")));
+                    events.push(event);
+
+                    if bound_newest {
+                        stream_frames
+                            .send(order_updates_frame(&[external_canceled_order(
+                                1000,
+                                ts_ms + 4,
+                            )]))
+                            .unwrap();
+                    }
+                }
                 ExecutionEvent::Report(ExecutionReport::Order(report))
-                    if report.venue_order_id == VenueOrderId::from("999") =>
+                    if report.venue_order_id == VenueOrderId::from(marker) =>
                 {
-                    break;
+                    if marker == "1000" {
+                        break;
+                    }
+                    marker = "1000";
                 }
                 _ => {}
             }
         }
     })
     .await
-    .expect("timed out waiting for the external marker order");
+    .expect("timed out waiting for the external marker orders");
 
     let [
         OrderEventAny::Updated(updated_middle),
