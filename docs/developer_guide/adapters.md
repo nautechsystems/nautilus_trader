@@ -425,6 +425,9 @@ invariants, and no mandatory categories that the adapter does not use.
 | 9.4  | Operations          | Document recovery, troubleshooting, and any venue behavior an operator must understand.        |
 | 9.5  | Final verification  | Verify links, generated output, examples, and the focused documentation checks.                |
 
+For adapters with a public Python package, add an `automodule` page under `docs/api_reference/adapters/`
+and list it in that directory's `index.md` toctree. Include public constants with `autodata`.
+
 **Exit**: A user can configure, test, operate, and diagnose the adapter without reading its source.
 
 ## Rust adapter patterns

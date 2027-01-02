@@ -2477,6 +2477,25 @@ ExecTesterConfig(
 Quick reference for each Python `ExecTesterConfig` parameter. Defaults are resolved values after construction.
 The Rust builder uses equivalent defaults.
 
+For standalone limit and stop orders, set `order_expire_time_delta_mins` to a positive duration
+to select GTD. An explicit `limit_time_in_force` or `stop_time_in_force` other than GTD overrides
+the expiry for that order type. Even with an override, setting the delta prevents the tester from
+automatically submitting another limit or stop order on the same side after the tracked order closes.
+Configured cancel-replace operations can still replace a resting order.
+
+:::warning[Missing or zero GTD expiry delta]
+If you select GTD without setting `order_expire_time_delta_mins`, the tester logs a warning and
+submits the standalone order as GTC. The order can remain open past the intended expiry.
+
+The constructor accepts `0`, which sets a GTD order's expiry to the current time. The risk engine
+denies orders that expire at or before the current time. The setup in this guide bypasses that check.
+:::
+
+For brackets, the tester rejects the entire bracket before submitting any leg if either
+`limit_time_in_force` (entry and take-profit) or `stop_time_in_force` (stop-loss) is GTD.
+If you set `order_expire_time_delta_mins`, also set `limit_time_in_force` to a non-GTD value
+such as GTC. Leaving it unset implies GTD for the take-profit.
+
 | Parameter                                       | Type                  | Default                | Affects groups |
 | ----------------------------------------------- | --------------------- | ---------------------- | -------------- |
 | `strategy_id`                                   | `StrategyId?`         | `None`                 | All            |
@@ -2488,7 +2507,7 @@ The Rust builder uses equivalent defaults.
 | `client_id`                                     | `ClientId?`           | `None`                 | All            |
 | `order_qty`                                     | `Quantity`            | `0.001`                | All            |
 | `order_display_qty`                             | `Quantity?`           | `None`                 | 2, 7           |
-| `order_expire_time_delta_mins`                  | `PositiveInt?`        | `None`                 | 2              |
+| `order_expire_time_delta_mins`                  | `NonNegativeInt?`     | `None`                 | 2, 3, 6        |
 | `order_params`                                  | `dict?`               | `None`                 | 7, 10          |
 | `subscribe_book`                                | `bool`                | `False`                |                |
 | `subscribe_quotes`                              | `bool`                | `True`                 |                |
@@ -2496,7 +2515,7 @@ The Rust builder uses equivalent defaults.
 | `book_type`                                     | `BookType`            | `L2_MBP`               |                |
 | `book_depth`                                    | `PositiveInt?`        | `None`                 |                |
 | `book_interval_ms`                              | `PositiveInt`         | `1000`                 |                |
-| `book_levels_to_print`                          | `PositiveInt`         | `10`                   |                |
+| `book_levels_to_print`                          | `NonNegativeInt`      | `10`                   |                |
 | `open_position_on_start_qty`                    | `Decimal?`            | `None`                 | 1, 9           |
 | `open_position_on_first_quote`                  | `bool`                | `False`                | 1              |
 | `open_position_time_in_force`                   | `TimeInForce`         | `GTC`                  | 1              |
@@ -2504,13 +2523,13 @@ The Rust builder uses equivalent defaults.
 | `enable_limit_sells`                            | `bool`                | `True`                 | 2, 4, 5, 6     |
 | `enable_stop_buys`                              | `bool`                | `False`                | 3, 4           |
 | `enable_stop_sells`                             | `bool`                | `False`                | 3, 4           |
-| `tob_offset_ticks`                              | `PositiveInt`         | `500`                  | 2, 4           |
+| `tob_offset_ticks`                              | `NonNegativeInt`      | `500`                  | 2, 4           |
 | `limit_time_in_force`                           | `TimeInForce?`        | `None`                 | 2, 6           |
 | `stop_order_type`                               | `OrderType`           | `STOP_MARKET`          | 3              |
-| `stop_offset_ticks`                             | `PositiveInt`         | `100`                  | 3              |
-| `stop_limit_offset_ticks`                       | `PositiveInt?`        | `None`                 | 3              |
-| `stop_trigger_type`                             | `TriggerType`         | `DEFAULT`              | 3              |
-| `stop_time_in_force`                            | `TimeInForce?`        | `None`                 | 3              |
+| `stop_offset_ticks`                             | `NonNegativeInt`      | `100`                  | 3              |
+| `stop_limit_offset_ticks`                       | `NonNegativeInt?`     | `None`                 | 3              |
+| `stop_trigger_type`                             | `TriggerType`         | `DEFAULT`              | 3, 6           |
+| `stop_time_in_force`                            | `TimeInForce?`        | `None`                 | 3, 6           |
 | `trailing_offset`                               | `Decimal?`            | `None`                 | 3              |
 | `trailing_offset_type`                          | `TrailingOffsetType`  | `BASIS_POINTS`         | 3              |
 | `enable_brackets`                               | `bool`                | `False`                | 6              |
@@ -2519,7 +2538,7 @@ The Rust builder uses equivalent defaults.
 | `bracket_contingency_type`                      | `ContingencyType`     | `OUO`                  | 6              |
 | `bracket_tp_order_type`                         | `OrderType`           | `LIMIT`                | 6              |
 | `bracket_exit_reduce_only`                      | `bool`                | `True`                 | 6              |
-| `bracket_offset_ticks`                          | `PositiveInt`         | `500`                  | 6              |
+| `bracket_offset_ticks`                          | `NonNegativeInt`      | `500`                  | 6              |
 | `modify_orders_to_maintain_tob_offset`          | `bool`                | `False`                | 4              |
 | `modify_stop_orders_to_maintain_offset`         | `bool`                | `False`                | 4              |
 | `cancel_replace_orders_to_maintain_tob_offset`  | `bool`                | `False`                | 4              |

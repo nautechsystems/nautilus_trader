@@ -137,10 +137,19 @@ setup outside the measured function and compare counts produced by the same tool
 | Build the CodSpeed subset          | `make cargo-codspeed-build`                                           |
 | Check the built CodSpeed subset    | `make cargo-codspeed-run`                                             |
 
-Criterion writes HTML reports to `target/criterion/`. Open
-`target/criterion/report/index.html`. The report includes per-bench violin
-plots, confidence intervals, and comparisons against the previous run's
-saved baseline.
+Install Gnuplot for Criterion HTML reports. The workspace disables Criterion's default
+features, including the Plotters fallback. With plotting enabled, open
+`target/criterion/report/index.html` under the default target directory. The report includes
+per-bench violin plots, confidence intervals, and comparisons against the previous run's saved baseline.
+
+Run iai on Linux with Valgrind and `setarch` installed. The host must allow iai to run `setarch -R`.
+`make cargo-ci-benches` enables the Cachegrind counters that iai reads. For an individual target,
+enable cache simulation explicitly.
+
+```bash
+VALGRIND_OPTS="${VALGRIND_OPTS:+$VALGRIND_OPTS }--cachegrind:cache-sim=yes" \
+    cargo bench --locked -p nautilus-model --bench book_iai
+```
 
 `make install-tools` installs the pinned `cargo-codspeed` version. A local CodSpeed run checks that
 the selected benchmark targets build and register, but it does not upload measurements. The
@@ -247,8 +256,9 @@ iteration.
 For deeper analysis, control hyper-threading and dynamic frequency scaling in firmware. Published
 results must record those controls when they differ from the normal host state.
 
-iai runs under Cachegrind's virtual CPU model, so host quiescence, frequency scaling, and ASLR do
-not affect its instruction counts. Run iai without the Criterion noise controls.
+iai counts instructions under Cachegrind and disables ASLR itself. For a fixed instruction path,
+host scheduling and clock frequency affect elapsed time but leave the instruction count unchanged.
+Run iai without the host quiescence and frequency controls used for Criterion timings.
 
 ### Compare fresh executable copies
 
