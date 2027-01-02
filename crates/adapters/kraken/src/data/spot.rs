@@ -24,7 +24,7 @@ use std::{
     time::Duration,
 };
 
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use anyhow::Context;
 use async_trait::async_trait;
 use futures_util::StreamExt;
@@ -66,7 +66,7 @@ use ustr::Ustr;
 
 use super::{
     apply_instrument_definitions, held_l2_subscriptions, instrument_refresh_interval,
-    spawn_l2_resyncs,
+    publish_newer_cached_instruments, spawn_l2_resyncs,
 };
 use crate::{
     book::sync::{BookSyncTracker, spawn_recovery},
@@ -110,7 +110,7 @@ pub struct KrakenSpotDataClient {
     session_tasks: TaskGroup,
     command_tasks: TaskGroup,
     instruments: Arc<AtomicMap<InstrumentId, InstrumentAny>>,
-    instrument_publish_lock: Arc<Mutex<()>>,
+    instrument_publish_lock: Arc<Mutex<AHashSet<InstrumentId>>>,
     data_sender: EventSender<DataEvent>,
 }
 
@@ -180,7 +180,7 @@ impl KrakenSpotDataClient {
             session_tasks,
             command_tasks,
             instruments: Arc::new(AtomicMap::new()),
-            instrument_publish_lock: Arc::new(Mutex::new(())),
+            instrument_publish_lock: Arc::new(Mutex::new(AHashSet::new())),
             data_sender: get_data_event_sender(),
         })
     }
@@ -221,7 +221,7 @@ impl KrakenSpotDataClient {
                     break;
                 };
 
-                let _publish_guard = instrument_publish_lock.lock();
+                let mut unpublished = instrument_publish_lock.lock();
 
                 if cancel.is_cancelled() {
                     break;
@@ -231,6 +231,7 @@ impl KrakenSpotDataClient {
                     Ok(snapshot) => apply_instrument_definitions(
                         |accepted| http.cache_instrument_snapshot(&snapshot, accepted),
                         &cache,
+                        &mut unpublished,
                         &sender,
                         &snapshot.instruments,
                         false,
@@ -935,13 +936,14 @@ impl DataClient for KrakenSpotDataClient {
 
     fn reset(&mut self) -> anyhow::Result<()> {
         log::info!("Resetting Spot data client: {}", self.client_id);
-        let _publish_guard = self.instrument_publish_lock.lock();
+        let mut unpublished = self.instrument_publish_lock.lock();
         self.session_tasks.begin_shutdown();
         self.command_tasks.begin_shutdown();
         self.ws.begin_shutdown();
         self.session_established.store(false, Ordering::Relaxed);
 
         self.instruments.store(ahash::AHashMap::new());
+        unpublished.clear();
         Ok(())
     }
 
@@ -999,10 +1001,11 @@ impl DataClient for KrakenSpotDataClient {
         }
 
         {
-            let _publish_guard = self.instrument_publish_lock.lock();
+            let mut unpublished = self.instrument_publish_lock.lock();
             apply_instrument_definitions(
                 |accepted| self.http.cache_instrument_snapshot(&snapshot, accepted),
                 &self.instruments,
+                &mut unpublished,
                 &self.data_sender,
                 &snapshot.instruments,
                 true,
@@ -1301,7 +1304,7 @@ impl DataClient for KrakenSpotDataClient {
 
             match result {
                 Ok(snapshot) => {
-                    let _publish_guard = instrument_publish_lock.lock();
+                    let mut unpublished = instrument_publish_lock.lock();
 
                     if cancel.is_cancelled() {
                         return;
@@ -1311,9 +1314,16 @@ impl DataClient for KrakenSpotDataClient {
                         apply_instrument_definitions(
                             |accepted| http.cache_instrument_snapshot(&snapshot, accepted),
                             &instruments_cache,
+                            &mut unpublished,
                             &sender,
                             &snapshot.instruments,
                             false,
+                        );
+                        publish_newer_cached_instruments(
+                            &instruments_cache,
+                            &mut unpublished,
+                            &sender,
+                            &snapshot.instruments,
                         );
                     }
 
@@ -1365,7 +1375,7 @@ impl DataClient for KrakenSpotDataClient {
 
             match result {
                 Ok(snapshot) => {
-                    let _publish_guard = instrument_publish_lock.lock();
+                    let mut unpublished = instrument_publish_lock.lock();
 
                     if cancel.is_cancelled() {
                         return;
@@ -1375,6 +1385,7 @@ impl DataClient for KrakenSpotDataClient {
                         apply_instrument_definitions(
                             |accepted| http.cache_instrument_snapshot(&snapshot, accepted),
                             &instruments,
+                            &mut unpublished,
                             &sender,
                             &snapshot.instruments,
                             false,
@@ -1387,6 +1398,15 @@ impl DataClient for KrakenSpotDataClient {
                         .find(|i| i.id() == instrument_id);
 
                     if let Some(instrument) = instrument {
+                        if publish {
+                            publish_newer_cached_instruments(
+                                &instruments,
+                                &mut unpublished,
+                                &sender,
+                                std::slice::from_ref(&instrument),
+                            );
+                        }
+
                         let response = DataResponse::Instrument(Box::new(InstrumentResponse::new(
                             request_id,
                             client_id,
@@ -2774,6 +2794,213 @@ mod tests {
         assert!(client.start().is_ok());
         assert!(client.stop().is_ok());
         assert!(client.is_disconnected());
+    }
+
+    #[tokio::test]
+    async fn test_spot_stale_live_instrument_request_keeps_rejected_definition_out_of_cache() {
+        use axum::{extract::Query, routing::get};
+
+        setup_test_env();
+
+        let asset_pairs: Value =
+            serde_json::from_str(include_str!("../../test_data/http_asset_pairs.json")).unwrap();
+        let xbt_usdt = asset_pairs["result"]["XBTUSDT"].clone();
+        let mut stale_xbt_usdt = xbt_usdt.clone();
+        stale_xbt_usdt["pair_decimals"] = json!(2);
+        stale_xbt_usdt["tick_size"] = json!("0.01");
+
+        let stale_payload = json!({
+            "error": [],
+            "result": {
+                "XBTUSDT": stale_xbt_usdt,
+            },
+        });
+
+        let router = Router::new().route(
+            "/0/public/AssetPairs",
+            get({
+                let stale_payload = stale_payload.clone();
+                move |Query(params): Query<std::collections::HashMap<String, String>>| {
+                    let body = if params.get("aclass_base").map(String::as_str)
+                        == Some("tokenized_asset")
+                    {
+                        json!({ "error": [], "result": {} })
+                    } else {
+                        stale_payload.clone()
+                    };
+                    async move { Json(body) }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let config = KrakenDataClientConfig {
+            base_url: Some(format!("http://{addr}")),
+            ..Default::default()
+        };
+        let mut client = KrakenSpotDataClient::new(*KRAKEN_CLIENT_ID, config).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        client.data_sender = tx.into();
+
+        let pair_def: crate::http::models::AssetPairInfo =
+            serde_json::from_value(xbt_usdt).unwrap();
+        let mut initial = crate::common::parse::parse_spot_instrument(
+            "XBTUSDT",
+            &pair_def,
+            UnixNanos::from(1),
+            UnixNanos::from(1),
+        )
+        .unwrap();
+        let id = initial.id();
+        let initial_tick = initial.price_increment();
+
+        // Simulate initial connect publishing definition A at ts_init = 1.
+        apply_instrument_definitions(
+            |accepted| client.http.cache_instruments(accepted),
+            &client.instruments,
+            &mut client.instrument_publish_lock.lock(),
+            &client.data_sender,
+            std::slice::from_ref(&initial),
+            true,
+        );
+        let _ = rx.try_recv().expect("expected initial instrument publish");
+
+        // Simulate an unchanged periodic refresh advancing local freshness past the live request.
+        let future_ts = UnixNanos::from(client.clock.get_time_ns().as_u64() + 60_000_000_000);
+        if let InstrumentAny::CurrencyPair(ref mut pair) = initial {
+            pair.ts_init = future_ts;
+            pair.ts_event = future_ts;
+        }
+        apply_instrument_definitions(
+            |accepted| client.http.cache_instruments(accepted),
+            &client.instruments,
+            &mut client.instrument_publish_lock.lock(),
+            &client.data_sender,
+            std::slice::from_ref(&initial),
+            false,
+        );
+        assert!(rx.try_recv().is_err());
+
+        // Live request_instruments returns a stale, different definition B (tick 0.01).
+        client
+            .request_instruments(RequestInstruments::new(
+                None,
+                None,
+                Some(*KRAKEN_CLIENT_ID),
+                Some(*KRAKEN_VENUE),
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+            ))
+            .unwrap();
+
+        let first = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("timed out waiting for newer instrument event")
+            .unwrap();
+        let second = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("timed out waiting for instruments response")
+            .unwrap();
+
+        let DataEvent::Data(Data::Instrument(published)) = first else {
+            panic!("expected newer cached instrument event before response, got {first:?}");
+        };
+        assert_eq!(published.id(), id);
+        assert_eq!(published.ts_init(), future_ts);
+        assert_eq!(published.price_increment(), initial_tick);
+
+        let DataEvent::Response(DataResponse::Instruments(response)) = second else {
+            panic!("expected InstrumentsResponse, got {second:?}");
+        };
+        assert_eq!(response.data.len(), 1);
+        assert_eq!(response.data[0].id(), id);
+        assert_eq!(response.data[0].price_increment(), Price::from("0.01"));
+        assert!(response.data[0].ts_init() < future_ts);
+
+        // Once the newer timestamp has been published, a subsequent stale live request emits
+        // only the original response without duplicating DataEvent::Data.
+        client
+            .request_instrument(RequestInstrument::new(
+                id,
+                None,
+                None,
+                Some(*KRAKEN_CLIENT_ID),
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+            ))
+            .unwrap();
+
+        let only_response = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("timed out waiting for deduplicated instrument response")
+            .unwrap();
+        let DataEvent::Response(DataResponse::Instrument(response_dedup)) = only_response else {
+            panic!("expected only InstrumentResponse after publish, got {only_response:?}");
+        };
+        assert_eq!(response_dedup.data.id(), id);
+        assert_eq!(response_dedup.data.price_increment(), Price::from("0.01"));
+
+        // After another silent unchanged refresh, live request_instrument (singular) also
+        // publishes the newer cached definition ahead of the original response.
+        let future_ts_2 = UnixNanos::from(future_ts.as_u64() + 60_000_000_000);
+        if let InstrumentAny::CurrencyPair(ref mut pair) = initial {
+            pair.ts_init = future_ts_2;
+            pair.ts_event = future_ts_2;
+        }
+        apply_instrument_definitions(
+            |accepted| client.http.cache_instruments(accepted),
+            &client.instruments,
+            &mut client.instrument_publish_lock.lock(),
+            &client.data_sender,
+            std::slice::from_ref(&initial),
+            false,
+        );
+        assert!(rx.try_recv().is_err());
+
+        client
+            .request_instrument(RequestInstrument::new(
+                id,
+                None,
+                None,
+                Some(*KRAKEN_CLIENT_ID),
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+            ))
+            .unwrap();
+
+        let first_single = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("timed out waiting for newer instrument event")
+            .unwrap();
+        let second_single = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("timed out waiting for instrument response")
+            .unwrap();
+
+        let DataEvent::Data(Data::Instrument(published_single)) = first_single else {
+            panic!("expected newer cached instrument event before response, got {first_single:?}");
+        };
+        assert_eq!(published_single.ts_init(), future_ts_2);
+        assert_eq!(published_single.price_increment(), initial_tick);
+
+        let DataEvent::Response(DataResponse::Instrument(response_single)) = second_single else {
+            panic!("expected InstrumentResponse, got {second_single:?}");
+        };
+        assert_eq!(response_single.data.id(), id);
+        assert_eq!(response_single.data.price_increment(), Price::from("0.01"));
+        assert!(response_single.data.ts_init() < future_ts_2);
+
+        assert_eq!(client.get_instrument(&id).unwrap().ts_init(), future_ts_2);
+        assert_eq!(
+            client.get_instrument(&id).unwrap().price_increment(),
+            initial_tick
+        );
+        server.abort();
     }
 
     fn book_level(price: Decimal, qty: Decimal) -> KrakenWsBookLevel {

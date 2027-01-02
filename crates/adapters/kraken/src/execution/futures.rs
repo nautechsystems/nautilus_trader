@@ -658,27 +658,107 @@ impl KrakenFuturesExecutionClient {
         self.instrument_subscription = Some(InstrumentSubscription::new(
             get_instruments_pattern(self.venue()),
             TypedHandler::from(move |instrument: &InstrumentAny| {
-                Self::apply_instrument(&http, &instruments, instrument.clone());
+                Self::apply_instrument(&http, &instruments, instrument);
             }),
         ));
+
+        if self.core.instruments_initialized() {
+            self.sync_instruments_from_cache();
+        }
+    }
+
+    fn sync_instruments_from_cache(&self) {
+        let cached: Vec<InstrumentAny> = {
+            let cache = self.core.cache();
+            cache
+                .instruments(&self.core.venue, None)
+                .into_iter()
+                .filter(|instrument| matches!(instrument, InstrumentAny::CryptoPerpetual(_)))
+                .cloned()
+                .collect()
+        };
+
+        Self::apply_instruments(&self.http, &self.instruments, &cached);
+    }
+
+    fn should_apply_instrument(
+        exec_prev: Option<&InstrumentAny>,
+        http_prev: Option<&InstrumentAny>,
+        instrument: &InstrumentAny,
+    ) -> bool {
+        let id = instrument.id();
+        if id.venue != *KRAKEN_VENUE || !matches!(instrument, InstrumentAny::CryptoPerpetual(_)) {
+            return false;
+        }
+
+        if exec_prev.is_some_and(|prev| prev.ts_init() > instrument.ts_init())
+            || http_prev.is_some_and(|prev| prev.ts_init() > instrument.ts_init())
+        {
+            return false;
+        }
+
+        let unchanged_exec = exec_prev.is_some_and(|prev| {
+            prev.ts_init() == instrument.ts_init() && prev.same_definition(instrument)
+        });
+        let unchanged_http = http_prev.is_some_and(|prev| {
+            prev.ts_init() == instrument.ts_init() && prev.same_definition(instrument)
+        });
+
+        !(unchanged_exec && unchanged_http)
+    }
+
+    fn apply_instruments(
+        http: &KrakenFuturesHttpClient,
+        instruments: &AtomicMap<InstrumentId, InstrumentAny>,
+        incoming: &[InstrumentAny],
+    ) {
+        if incoming.is_empty() {
+            return;
+        }
+
+        let current = instruments.load();
+        let current_http = http.instruments_cache.load();
+        let has_updates = incoming.iter().any(|instrument| {
+            Self::should_apply_instrument(
+                current.get(&instrument.id()),
+                current_http.get(&instrument.symbol().inner()),
+                instrument,
+            )
+        });
+
+        if !has_updates {
+            return;
+        }
+
+        let mut accepted = Vec::new();
+        instruments.rcu(|m| {
+            accepted.clear();
+            let http_cache = http.instruments_cache.load();
+
+            for instrument in incoming {
+                let id = instrument.id();
+                if Self::should_apply_instrument(
+                    m.get(&id),
+                    http_cache.get(&id.symbol.inner()),
+                    instrument,
+                ) {
+                    m.insert(id, instrument.clone());
+                    accepted.push(instrument.clone());
+                }
+            }
+        });
+
+        if !accepted.is_empty() {
+            http.cache_instruments(&accepted);
+        }
     }
 
     fn apply_instrument(
         http: &KrakenFuturesHttpClient,
         instruments: &AtomicMap<InstrumentId, InstrumentAny>,
-        instrument: InstrumentAny,
+        instrument: &InstrumentAny,
     ) {
-        let id = instrument.id();
-        if id.venue == *KRAKEN_VENUE
-            && matches!(instrument, InstrumentAny::CryptoPerpetual(_))
-            && instruments
-                .load()
-                .get(&id)
-                .is_none_or(|previous| previous.ts_init() <= instrument.ts_init())
-        {
-            http.cache_instrument(instrument.clone());
-            instruments.insert(id, instrument);
-        }
+        Self::apply_instruments(http, instruments, std::slice::from_ref(instrument));
     }
 }
 
@@ -701,7 +781,7 @@ impl ExecutionClient for KrakenFuturesExecutionClient {
     }
 
     fn on_instrument(&mut self, instrument: InstrumentAny) {
-        Self::apply_instrument(&self.http, &self.instruments, instrument);
+        Self::apply_instrument(&self.http, &self.instruments, &instrument);
     }
 
     fn oms_type(&self) -> OmsType {
@@ -774,29 +854,37 @@ impl ExecutionClient for KrakenFuturesExecutionClient {
         self.http.reset_cancellation_token();
         self.prepare_task_groups().await?;
 
-        if !self.core.instruments_initialized() {
-            let mut instruments = self
+        if self.core.instruments_initialized() {
+            self.sync_instruments_from_cache();
+        } else {
+            let instruments = self
                 .http
                 .request_instruments()
                 .await
                 .context("Failed to load Kraken futures instruments")?;
             log::debug!("Loaded {} Futures instruments", instruments.len());
-            let current = self.instruments.load();
-            instruments.retain(|instrument| {
-                current
-                    .get(&instrument.id())
-                    .is_none_or(|cached| cached.ts_init() <= instrument.ts_init())
+            let mut accepted = Vec::new();
+            self.instruments.rcu(|m| {
+                accepted.clear();
+                let http_cache = self.http.instruments_cache.load();
+
+                for instrument in &instruments {
+                    let id = instrument.id();
+                    if m.get(&id)
+                        .is_none_or(|cached| cached.ts_init() <= instrument.ts_init())
+                        && http_cache
+                            .get(&id.symbol.inner())
+                            .is_none_or(|cached| cached.ts_init() <= instrument.ts_init())
+                    {
+                        m.insert(id, instrument.clone());
+                        accepted.push(instrument.clone());
+                    }
+                }
             });
 
-            self.http.cache_instruments(&instruments);
+            self.http.cache_instruments(&accepted);
             self.core.set_instruments_initialized();
         }
-
-        self.instruments.rcu(|m| {
-            for instrument in self.http.instruments_cache.load().values() {
-                m.insert(instrument.id(), instrument.clone());
-            }
-        });
 
         let session_result = async {
             let rx = self
@@ -3160,5 +3248,285 @@ mod tests {
             );
             assert_eq!(report.order_status, OrderStatus::Filled);
         }
+    }
+
+    #[tokio::test]
+    async fn test_futures_exec_reconciles_instruments_across_restart_and_reconnect() {
+        use std::{cell::RefCell, rc::Rc};
+
+        use axum::{
+            Router,
+            extract::ws::{Message, WebSocketUpgrade},
+            response::IntoResponse,
+            routing::get,
+        };
+        use nautilus_common::{clients::ExecutionClient, live::runner::set_exec_event_sender};
+        use nautilus_model::{
+            accounts::{AccountAny, MarginAccount},
+            events::AccountState,
+            identifiers::{Symbol, TraderId},
+            instruments::{
+                Instrument, crypto_perpetual::CryptoPerpetual, currency_pair::CurrencyPair,
+            },
+            types::{AccountBalance, Currency, Money, Price, Quantity},
+        };
+
+        let mut instruments_value: serde_json::Value = serde_json::from_str(include_str!(
+            "../../test_data/http_futures_instruments.json"
+        ))
+        .unwrap();
+
+        if !cfg!(feature = "high-precision") {
+            instruments_value["instruments"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|instrument| instrument["symbol"] != "PF_PEPEUSD");
+        }
+        let instruments_json = instruments_value.to_string();
+
+        let router = Router::new()
+            .route(
+                "/derivatives/api/v3/instruments",
+                get(move || {
+                    let instruments_json = instruments_json.clone();
+                    async move {
+                        (
+                            [(axum::http::header::CONTENT_TYPE, "application/json")],
+                            instruments_json,
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/derivatives/api/v3/accounts",
+                get(|| async {
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "application/json")],
+                        r#"{"result":"success","accounts":{}}"#.to_string(),
+                    )
+                }),
+            )
+            .route(
+                "/ws",
+                get(|ws: WebSocketUpgrade| async move {
+                    ws.on_upgrade(|mut socket| async move {
+                        while let Some(Ok(message)) = socket.recv().await {
+                            match message {
+                                Message::Text(text) => {
+                                    if let Ok(payload) =
+                                        serde_json::from_str::<serde_json::Value>(&text)
+                                        && payload.get("event").and_then(|v| v.as_str())
+                                            == Some("challenge")
+                                    {
+                                        let reply = serde_json::json!({
+                                            "event": "challenge",
+                                            "message": "server-challenge",
+                                        });
+
+                                        if socket
+                                            .send(Message::Text(reply.to_string().into()))
+                                            .await
+                                            .is_err()
+                                        {
+                                            break;
+                                        }
+                                    }
+                                }
+                                Message::Ping(data) => {
+                                    if socket.send(Message::Pong(data)).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                Message::Close(_) => break,
+                                _ => {}
+                            }
+                        }
+                    })
+                    .into_response()
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let make_perp = |id_str: &str, raw: &str, price_dp: u8, inc: &str, ts: u64| {
+            InstrumentAny::CryptoPerpetual(
+                CryptoPerpetual::builder()
+                    .instrument_id(InstrumentId::from(id_str))
+                    .raw_symbol(Symbol::new(raw))
+                    .base_currency(Currency::BTC())
+                    .quote_currency(Currency::USD())
+                    .settlement_currency(Currency::USD())
+                    .is_inverse(false)
+                    .price_precision(price_dp)
+                    .size_precision(4)
+                    .price_increment(Price::from(inc))
+                    .size_increment(Quantity::from("0.0001"))
+                    .ts_event(UnixNanos::new(ts))
+                    .ts_init(UnixNanos::new(ts))
+                    .build()
+                    .unwrap(),
+            )
+        };
+
+        let spot_pair = InstrumentAny::CurrencyPair(
+            CurrencyPair::builder()
+                .instrument_id(InstrumentId::from("BTC/USD.KRAKEN"))
+                .raw_symbol(Symbol::new("XXBTZUSD"))
+                .base_currency(Currency::BTC())
+                .quote_currency(Currency::USD())
+                .price_precision(1)
+                .size_precision(8)
+                .price_increment(Price::from("0.1"))
+                .size_increment(Quantity::from("0.00000001"))
+                .ts_event(UnixNanos::new(u64::MAX - 1))
+                .ts_init(UnixNanos::new(u64::MAX - 1))
+                .build()
+                .unwrap(),
+        );
+
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        let account_state = AccountState::new(
+            AccountId::from("KRAKEN-001"),
+            AccountType::Margin,
+            vec![AccountBalance::new(
+                Money::from("1.0 BTC"),
+                Money::from("0 BTC"),
+                Money::from("1.0 BTC"),
+            )],
+            vec![],
+            true,
+            UUID4::new(),
+            UnixNanos::default(),
+            UnixNanos::default(),
+            None,
+        );
+        cache
+            .borrow_mut()
+            .add_account(AccountAny::Margin(MarginAccount::new(account_state, true)))
+            .unwrap();
+
+        let core = ExecutionClientCore::new(
+            TraderId::from("TRADER-001"),
+            ClientId::from("KRAKEN"),
+            *KRAKEN_VENUE,
+            OmsType::Netting,
+            AccountId::from("KRAKEN-001"),
+            AccountType::Margin,
+            None,
+            Rc::clone(&cache),
+        );
+        let config = KrakenExecutionClientConfig {
+            api_key: "test-key".into(),
+            api_secret: "c2VjcmV0".into(),
+            product_type: crate::common::enums::KrakenProductType::Futures,
+            base_url: Some(format!("http://{addr}")),
+            ws_url: Some(format!("ws://{addr}/ws")),
+            timeout_secs: 2,
+            ..Default::default()
+        };
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        set_exec_event_sender(tx);
+
+        let mut client = KrakenFuturesExecutionClient::new(core, config).unwrap();
+        client.start().unwrap();
+        client.connect().await.unwrap();
+
+        let xbt_id = InstrumentId::from("PI_XBTUSD.KRAKEN");
+        let eth_id = InstrumentId::from("PF_ETHUSD.KRAKEN");
+        let spot_id = spot_pair.id();
+        let initial_ts = client
+            .instruments
+            .load()
+            .get(&xbt_id)
+            .unwrap()
+            .ts_init()
+            .as_u64();
+        let eth_initial_dp = client
+            .instruments
+            .load()
+            .get(&eth_id)
+            .unwrap()
+            .price_precision();
+
+        // Stop drops the instrument subscription; disconnect closes the session.
+        client.stop().unwrap();
+        client.disconnect().await.unwrap();
+        assert!(client.instrument_subscription.is_none());
+
+        {
+            let mut cache_ref = cache.borrow_mut();
+            cache_ref
+                .add_instrument(make_perp(
+                    "PI_XBTUSD.KRAKEN",
+                    "PI_XBTUSD",
+                    2,
+                    "0.10",
+                    initial_ts + 100,
+                ))
+                .unwrap();
+            cache_ref
+                .add_instrument(make_perp("PF_ETHUSD.KRAKEN", "PF_ETHUSD", 5, "0.00001", 1))
+                .unwrap();
+            cache_ref.add_instrument(spot_pair).unwrap();
+        }
+
+        // Restart via connect() reconciles missed updates into both caches.
+        client.connect().await.unwrap();
+        assert!(client.instrument_subscription.is_some());
+
+        let loaded = client.instruments.load();
+        assert_eq!(loaded.get(&xbt_id).unwrap().price_precision(), 2);
+        assert_eq!(
+            client
+                .http
+                .get_cached_instrument(&xbt_id.symbol.inner())
+                .unwrap()
+                .price_precision(),
+            2
+        );
+        assert_eq!(
+            loaded.get(&eth_id).unwrap().price_precision(),
+            eth_initial_dp
+        );
+        assert!(!loaded.contains_key(&spot_id));
+
+        // Disconnect without stop keeps the subscription installed; updating the shared cache
+        // and reconnecting must still reconcile through connect().
+        client.disconnect().await.unwrap();
+        assert!(client.instrument_subscription.is_some());
+        cache
+            .borrow_mut()
+            .add_instrument(make_perp(
+                "PI_XBTUSD.KRAKEN",
+                "PI_XBTUSD",
+                3,
+                "0.005",
+                initial_ts + 200,
+            ))
+            .unwrap();
+
+        client.connect().await.unwrap();
+        assert_eq!(
+            client
+                .instruments
+                .load()
+                .get(&xbt_id)
+                .unwrap()
+                .price_precision(),
+            3
+        );
+        assert_eq!(
+            client
+                .http
+                .get_cached_instrument(&xbt_id.symbol.inner())
+                .unwrap()
+                .price_precision(),
+            3
+        );
+
+        client.disconnect().await.unwrap();
     }
 }

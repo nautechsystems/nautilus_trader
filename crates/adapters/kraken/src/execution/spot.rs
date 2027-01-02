@@ -1385,30 +1385,117 @@ impl KrakenSpotExecutionClient {
         self.instrument_subscription = Some(InstrumentSubscription::new(
             get_instruments_pattern(self.venue()),
             TypedHandler::from(move |instrument: &InstrumentAny| {
-                Self::apply_instrument(&http, &instruments, instrument.clone());
+                Self::apply_instrument(&http, &instruments, instrument);
             }),
         ));
+
+        if self.core.instruments_initialized() {
+            self.sync_instruments_from_cache();
+        }
+    }
+
+    fn sync_instruments_from_cache(&self) {
+        let cached: Vec<InstrumentAny> = {
+            let cache = self.core.cache();
+            cache
+                .instruments(&self.core.venue, None)
+                .into_iter()
+                .filter(|instrument| {
+                    matches!(
+                        instrument,
+                        InstrumentAny::CurrencyPair(_) | InstrumentAny::TokenizedAsset(_)
+                    )
+                })
+                .cloned()
+                .collect()
+        };
+
+        Self::apply_instruments(&self.http, &self.instruments, &cached);
+    }
+
+    fn should_apply_instrument(
+        exec_prev: Option<&InstrumentAny>,
+        http_prev: Option<&InstrumentAny>,
+        instrument: &InstrumentAny,
+    ) -> bool {
+        let id = instrument.id();
+        if id.venue != *KRAKEN_VENUE
+            || !matches!(
+                instrument,
+                InstrumentAny::CurrencyPair(_) | InstrumentAny::TokenizedAsset(_)
+            )
+        {
+            return false;
+        }
+
+        if exec_prev.is_some_and(|prev| prev.ts_init() > instrument.ts_init())
+            || http_prev.is_some_and(|prev| prev.ts_init() > instrument.ts_init())
+        {
+            return false;
+        }
+
+        let unchanged_exec = exec_prev.is_some_and(|prev| {
+            prev.ts_init() == instrument.ts_init() && prev.same_definition(instrument)
+        });
+        let unchanged_http = http_prev.is_some_and(|prev| {
+            prev.ts_init() == instrument.ts_init() && prev.same_definition(instrument)
+        });
+
+        !(unchanged_exec && unchanged_http)
+    }
+
+    fn apply_instruments(
+        http: &KrakenSpotHttpClient,
+        instruments: &AtomicMap<InstrumentId, InstrumentAny>,
+        incoming: &[InstrumentAny],
+    ) {
+        if incoming.is_empty() {
+            return;
+        }
+
+        let current = instruments.load();
+        let current_http = http.instruments_cache.load();
+        let has_updates = incoming.iter().any(|instrument| {
+            Self::should_apply_instrument(
+                current.get(&instrument.id()),
+                current_http.get(&instrument.symbol().inner()),
+                instrument,
+            )
+        });
+
+        if !has_updates {
+            return;
+        }
+
+        let mut accepted = Vec::new();
+        instruments.rcu(|m| {
+            accepted.clear();
+            let http_cache = http.instruments_cache.load();
+
+            for instrument in incoming {
+                let id = instrument.id();
+                if Self::should_apply_instrument(
+                    m.get(&id),
+                    http_cache.get(&id.symbol.inner()),
+                    instrument,
+                ) {
+                    m.insert(id, instrument.clone());
+                    accepted.push(instrument.clone());
+                }
+            }
+        });
+
+        if !accepted.is_empty() {
+            http.cache_instruments(&accepted);
+        }
     }
 
     fn apply_instrument(
         http: &KrakenSpotHttpClient,
         instruments: &AtomicMap<InstrumentId, InstrumentAny>,
-        instrument: InstrumentAny,
+        instrument: &InstrumentAny,
     ) {
-        let id = instrument.id();
-        if id.venue == *KRAKEN_VENUE
-            && matches!(
-                instrument,
-                InstrumentAny::CurrencyPair(_) | InstrumentAny::TokenizedAsset(_)
-            )
-            && instruments
-                .load()
-                .get(&id)
-                .is_none_or(|previous| previous.ts_init() <= instrument.ts_init())
-        {
-            http.cache_instrument(instrument.clone());
-            instruments.insert(id, instrument);
-        }
+        Self::apply_instruments(http, instruments, std::slice::from_ref(instrument));
     }
 }
 
@@ -1431,7 +1518,7 @@ impl ExecutionClient for KrakenSpotExecutionClient {
     }
 
     fn on_instrument(&mut self, instrument: InstrumentAny) {
-        Self::apply_instrument(&self.http, &self.instruments, instrument);
+        Self::apply_instrument(&self.http, &self.instruments, &instrument);
     }
 
     fn oms_type(&self) -> OmsType {
@@ -1515,23 +1602,32 @@ impl ExecutionClient for KrakenSpotExecutionClient {
         self.http.reset_cancellation_token();
         self.prepare_task_groups().await?;
 
-        if !self.core.instruments_initialized() {
+        if self.core.instruments_initialized() {
+            self.sync_instruments_from_cache();
+        } else {
             let snapshot = self
                 .http
                 .fetch_instruments(None)
                 .await
                 .context("Failed to load Kraken spot instruments")?;
-            let current = self.instruments.load();
-            let accepted: Vec<_> = snapshot
-                .instruments
-                .iter()
-                .filter(|instrument| {
-                    current
-                        .get(&instrument.id())
+            let mut accepted = Vec::new();
+            self.instruments.rcu(|m| {
+                accepted.clear();
+                let http_cache = self.http.instruments_cache.load();
+
+                for instrument in &snapshot.instruments {
+                    let id = instrument.id();
+                    if m.get(&id)
                         .is_none_or(|cached| cached.ts_init() <= instrument.ts_init())
-                })
-                .cloned()
-                .collect();
+                        && http_cache
+                            .get(&id.symbol.inner())
+                            .is_none_or(|cached| cached.ts_init() <= instrument.ts_init())
+                    {
+                        m.insert(id, instrument.clone());
+                        accepted.push(instrument.clone());
+                    }
+                }
+            });
 
             log::debug!("Loaded {} Spot instruments", accepted.len());
             self.http.cache_instrument_snapshot(&snapshot, &accepted);
@@ -1585,12 +1681,6 @@ impl ExecutionClient for KrakenSpotExecutionClient {
             self.ws_dispatch_state.set_connect_snapshot(snap_orders);
             self.ws_dispatch_state.begin_startup_read();
             self.spawn_message_handler()?;
-
-            self.instruments.rcu(|m| {
-                for instrument in self.http.instruments_cache.load().values() {
-                    m.insert(instrument.id(), instrument.clone());
-                }
-            });
 
             // This subscription restates no order the client does not track, so a shape kept from
             // an earlier session misses what changed since
@@ -3088,5 +3178,444 @@ mod tests {
         let trade_ids: Vec<TradeId> = fills.iter().map(|fill| fill.trade_id).collect();
         let expected: Vec<TradeId> = read_trades.iter().chain(added).map(TradeId::new).collect();
         assert_eq!(trade_ids, expected);
+    }
+
+    async fn start_spot_lifecycle_mock_server(fail_first_ws_token: bool) -> std::net::SocketAddr {
+        use std::sync::atomic::AtomicBool;
+
+        use axum::{
+            extract::{
+                Query,
+                ws::{Message, WebSocketUpgrade},
+            },
+            response::IntoResponse,
+            routing::get,
+        };
+
+        let asset_pairs_json = include_str!("../../test_data/http_asset_pairs.json").to_string();
+        let tokenized_json =
+            include_str!("../../test_data/http_asset_pairs_tokenized.json").to_string();
+        let balance_json = include_str!("../../test_data/http_spot_balance.json").to_string();
+        let balance_ex_json = include_str!("../../test_data/http_spot_balance_ex.json").to_string();
+        let fail_token_once = Arc::new(AtomicBool::new(fail_first_ws_token));
+
+        let router = Router::new()
+            .route(
+                "/0/public/AssetPairs",
+                get({
+                    move |Query(params): Query<std::collections::HashMap<String, String>>| {
+                        let asset_pairs_json = asset_pairs_json.clone();
+                        let tokenized_json = tokenized_json.clone();
+                        async move {
+                            let body = if params.get("aclass_base").map(String::as_str)
+                                == Some("tokenized_asset")
+                            {
+                                tokenized_json
+                            } else {
+                                asset_pairs_json
+                            };
+                            (
+                                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                                body,
+                            )
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/0/private/GetWebSocketsToken",
+                post({
+                    let fail_token_once = Arc::clone(&fail_token_once);
+                    move || {
+                        let fail_token_once = Arc::clone(&fail_token_once);
+                        async move {
+                            let body = if fail_token_once.swap(false, Ordering::AcqRel) {
+                                r#"{"error":["EAPI:Invalid key"]}"#.to_string()
+                            } else {
+                                r#"{"error":[],"result":{"token":"test-ws-token","expires":900}}"#
+                                    .to_string()
+                            };
+                            (
+                                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                                body,
+                            )
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/0/private/Balance",
+                post(move || {
+                    let balance_json = balance_json.clone();
+                    async move {
+                        (
+                            [(axum::http::header::CONTENT_TYPE, "application/json")],
+                            balance_json,
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/0/private/BalanceEx",
+                post(move || {
+                    let balance_ex_json = balance_ex_json.clone();
+                    async move {
+                        (
+                            [(axum::http::header::CONTENT_TYPE, "application/json")],
+                            balance_ex_json,
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/ws",
+                get(|ws: WebSocketUpgrade| async move {
+                    ws.on_upgrade(|mut socket| async move {
+                        while let Some(Ok(message)) = socket.recv().await {
+                            if let Message::Ping(data) = message
+                                && socket.send(Message::Pong(data)).await.is_err()
+                            {
+                                break;
+                            }
+                        }
+                    })
+                    .into_response()
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        addr
+    }
+
+    fn seed_spot_test_account(cache: &Rc<RefCell<Cache>>) {
+        use nautilus_model::{
+            accounts::{AccountAny, CashAccount},
+            events::AccountState,
+            types::AccountBalance,
+        };
+
+        let account_state = AccountState::new(
+            AccountId::from("KRAKEN-001"),
+            AccountType::Cash,
+            vec![AccountBalance::new(
+                Money::from("10000 USDT"),
+                Money::from("0 USDT"),
+                Money::from("10000 USDT"),
+            )],
+            vec![],
+            true,
+            UUID4::new(),
+            UnixNanos::default(),
+            UnixNanos::default(),
+            None,
+        );
+        cache
+            .borrow_mut()
+            .add_account(AccountAny::Cash(CashAccount::new(
+                account_state,
+                true,
+                false,
+            )))
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_spot_exec_reconciles_instruments_across_restart_and_reconnect() {
+        use nautilus_common::{clients::ExecutionClient, live::runner::set_exec_event_sender};
+        use nautilus_model::{
+            enums::{AssetClass, CurrencyType},
+            instruments::{
+                Instrument, crypto_perpetual::CryptoPerpetual, tokenized_asset::TokenizedAsset,
+            },
+        };
+
+        let make_pair = |price_dp: u8, inc: &str, ts: u64, with_metadata: bool| {
+            let info: Params = if with_metadata {
+                serde_json::from_value(json!({
+                    crate::common::consts::KRAKEN_ALTNAME_KEY: "XBTUSDT_ALIAS",
+                    crate::common::consts::KRAKEN_LEVERAGE_TIERS_KEY: [[2, 5], [2, 5]],
+                }))
+                .unwrap()
+            } else {
+                Params::default()
+            };
+            InstrumentAny::CurrencyPair(
+                CurrencyPair::builder()
+                    .instrument_id(InstrumentId::from("BTC/USDT.KRAKEN"))
+                    .raw_symbol(Symbol::new("XBTUSDT"))
+                    .base_currency(Currency::BTC())
+                    .quote_currency(Currency::USDT())
+                    .price_precision(price_dp)
+                    .size_precision(8)
+                    .price_increment(Price::from(inc))
+                    .size_increment(Quantity::from("0.00000001"))
+                    .ts_event(UnixNanos::new(ts))
+                    .ts_init(UnixNanos::new(ts))
+                    .info(info)
+                    .build()
+                    .unwrap(),
+            )
+        };
+
+        let make_spyx = |price_dp: u8, inc: &str, ts: u64| {
+            InstrumentAny::TokenizedAsset(
+                TokenizedAsset::builder()
+                    .instrument_id(InstrumentId::from("SPYx/USD.KRAKEN"))
+                    .raw_symbol(Symbol::new("SPYxUSD"))
+                    .asset_class(AssetClass::Equity)
+                    .base_currency(Currency::new("SPYx", 8, 0, "SPYx", CurrencyType::Crypto))
+                    .quote_currency(Currency::USD())
+                    .price_precision(price_dp)
+                    .size_precision(8)
+                    .price_increment(Price::from(inc))
+                    .size_increment(Quantity::from("0.00000100"))
+                    .ts_event(UnixNanos::new(ts))
+                    .ts_init(UnixNanos::new(ts))
+                    .build()
+                    .unwrap(),
+            )
+        };
+
+        let perp = InstrumentAny::CryptoPerpetual(
+            CryptoPerpetual::builder()
+                .instrument_id(InstrumentId::from("PF_XBTUSD.KRAKEN"))
+                .raw_symbol(Symbol::new("PF_XBTUSD"))
+                .base_currency(Currency::BTC())
+                .quote_currency(Currency::USD())
+                .settlement_currency(Currency::USD())
+                .is_inverse(false)
+                .price_precision(1)
+                .size_precision(4)
+                .price_increment(Price::from("0.5"))
+                .size_increment(Quantity::from("0.0001"))
+                .ts_event(UnixNanos::new(u64::MAX - 1))
+                .ts_init(UnixNanos::new(u64::MAX - 1))
+                .build()
+                .unwrap(),
+        );
+
+        let addr = start_spot_lifecycle_mock_server(false).await;
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        seed_spot_test_account(&cache);
+
+        let core = ExecutionClientCore::new(
+            TraderId::from("TRADER-001"),
+            ClientId::from("KRAKEN"),
+            *KRAKEN_VENUE,
+            OmsType::Netting,
+            AccountId::from("KRAKEN-001"),
+            AccountType::Cash,
+            None,
+            Rc::clone(&cache),
+        );
+        let config = KrakenExecutionClientConfig {
+            api_key: "test-key".into(),
+            api_secret: "c2VjcmV0".into(),
+            base_url: Some(format!("http://{addr}")),
+            ws_url: Some(format!("ws://{addr}/ws")),
+            timeout_secs: 2,
+            ..Default::default()
+        };
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        set_exec_event_sender(tx);
+
+        let mut client = KrakenSpotExecutionClient::new(core, config).unwrap();
+        client.start().unwrap();
+        client.connect().await.unwrap();
+
+        let btc_id = InstrumentId::from("BTC/USDT.KRAKEN");
+        let aapl_id = InstrumentId::from("AAPLx/USD.KRAKEN");
+        let spyx_id = InstrumentId::from("SPYx/USD.KRAKEN");
+        let perp_id = perp.id();
+        let initial_ts = client
+            .instruments
+            .load()
+            .get(&btc_id)
+            .unwrap()
+            .ts_init()
+            .as_u64();
+        let aapl_initial_dp = client
+            .instruments
+            .load()
+            .get(&aapl_id)
+            .unwrap()
+            .price_precision();
+
+        // Stop drops the instrument subscription; disconnect closes the session.
+        client.stop().unwrap();
+        client.disconnect().await.unwrap();
+        assert!(client.instrument_subscription.is_none());
+
+        // While stopped, the shared cache learns newer BTC/USDT and SPYx definitions, an older
+        // AAPLx definition (must not overwrite fresher REST state), and a Futures perp (ignored).
+        let stale_aapl = InstrumentAny::TokenizedAsset(
+            TokenizedAsset::builder()
+                .instrument_id(aapl_id)
+                .raw_symbol(Symbol::new("AAPLxUSD"))
+                .asset_class(AssetClass::Equity)
+                .base_currency(Currency::new("AAPLx", 8, 0, "AAPLx", CurrencyType::Crypto))
+                .quote_currency(Currency::USD())
+                .price_precision(6)
+                .size_precision(8)
+                .price_increment(Price::from("0.000001"))
+                .size_increment(Quantity::from("0.00000100"))
+                .ts_event(UnixNanos::new(1))
+                .ts_init(UnixNanos::new(1))
+                .build()
+                .unwrap(),
+        );
+        {
+            let mut cache_ref = cache.borrow_mut();
+            cache_ref
+                .add_instrument(make_pair(2, "0.05", initial_ts + 100, true))
+                .unwrap();
+            cache_ref.add_instrument(stale_aapl).unwrap();
+            cache_ref
+                .add_instrument(make_spyx(5, "0.01000", initial_ts + 100))
+                .unwrap();
+            cache_ref.add_instrument(perp).unwrap();
+        }
+
+        // Restart via connect() reconciles all missed cache updates into both caches.
+        client.connect().await.unwrap();
+        assert!(client.instrument_subscription.is_some());
+
+        let loaded = client.instruments.load();
+        assert_eq!(loaded.get(&btc_id).unwrap().price_precision(), 2);
+        assert_eq!(
+            client
+                .http
+                .get_cached_instrument(&btc_id.symbol.inner())
+                .unwrap()
+                .price_precision(),
+            2
+        );
+        assert_eq!(
+            loaded.get(&aapl_id).unwrap().price_precision(),
+            aapl_initial_dp
+        );
+        assert_eq!(loaded.get(&spyx_id).unwrap().price_precision(), 5);
+        assert_eq!(
+            client
+                .http
+                .get_cached_instrument(&spyx_id.symbol.inner())
+                .unwrap()
+                .price_precision(),
+            5
+        );
+        assert!(!loaded.contains_key(&perp_id));
+
+        // Disconnect without stop keeps the subscription installed; updating the shared cache
+        // and reconnecting must still reconcile through connect().
+        client.disconnect().await.unwrap();
+        assert!(client.instrument_subscription.is_some());
+        cache
+            .borrow_mut()
+            .add_instrument(make_pair(3, "0.005", initial_ts + 200, true))
+            .unwrap();
+
+        client.connect().await.unwrap();
+        assert_eq!(
+            client
+                .instruments
+                .load()
+                .get(&btc_id)
+                .unwrap()
+                .price_precision(),
+            3
+        );
+        assert_eq!(
+            client
+                .http
+                .get_cached_instrument(&btc_id.symbol.inner())
+                .unwrap()
+                .price_precision(),
+            3
+        );
+
+        client.disconnect().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_spot_exec_keeps_newer_rest_instrument_after_failed_auth_and_retry() {
+        use nautilus_common::{clients::ExecutionClient, live::runner::set_exec_event_sender};
+        use nautilus_model::instruments::Instrument;
+
+        let addr = start_spot_lifecycle_mock_server(true).await;
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        seed_spot_test_account(&cache);
+
+        let btc_id = InstrumentId::from("BTC/USDT.KRAKEN");
+        let stale_btc = InstrumentAny::CurrencyPair(
+            CurrencyPair::builder()
+                .instrument_id(btc_id)
+                .raw_symbol(Symbol::new("XBTUSDT"))
+                .base_currency(Currency::BTC())
+                .quote_currency(Currency::USDT())
+                .price_precision(4)
+                .size_precision(8)
+                .price_increment(Price::from("0.0001"))
+                .size_increment(Quantity::from("0.00000001"))
+                .ts_event(UnixNanos::new(100))
+                .ts_init(UnixNanos::new(100))
+                .build()
+                .unwrap(),
+        );
+        cache.borrow_mut().add_instrument(stale_btc).unwrap();
+
+        let core = ExecutionClientCore::new(
+            TraderId::from("TRADER-001"),
+            ClientId::from("KRAKEN"),
+            *KRAKEN_VENUE,
+            OmsType::Netting,
+            AccountId::from("KRAKEN-001"),
+            AccountType::Cash,
+            None,
+            Rc::clone(&cache),
+        );
+        let config = KrakenExecutionClientConfig {
+            api_key: "test-key".into(),
+            api_secret: "c2VjcmV0".into(),
+            base_url: Some(format!("http://{addr}")),
+            ws_url: Some(format!("ws://{addr}/ws")),
+            timeout_secs: 2,
+            ..Default::default()
+        };
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        set_exec_event_sender(tx);
+
+        let mut client = KrakenSpotExecutionClient::new(core, config).unwrap();
+        client.start().unwrap();
+
+        // First connect loads the newer REST AssetPairs (price_precision=1) then fails WS auth.
+        assert!(client.connect().await.is_err());
+
+        // Retry connect reconciles against the shared cache without regressing to the older
+        // shared-cache definition (price_precision=4, ts_init=100).
+        client.connect().await.unwrap();
+
+        assert_eq!(
+            client
+                .instruments
+                .load()
+                .get(&btc_id)
+                .unwrap()
+                .price_precision(),
+            1
+        );
+        assert_eq!(
+            client
+                .http
+                .get_cached_instrument(&btc_id.symbol.inner())
+                .unwrap()
+                .price_precision(),
+            1
+        );
+
+        client.disconnect().await.unwrap();
     }
 }

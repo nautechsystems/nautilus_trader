@@ -38,7 +38,7 @@
 
 use std::time::Duration;
 
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use nautilus_common::{live::sender::EventSender, messages::DataEvent};
 use nautilus_core::AtomicMap;
 use nautilus_live::task::TaskSpawner;
@@ -127,6 +127,7 @@ fn instrument_refresh_interval() -> tokio::time::Interval {
 fn apply_instrument_definitions(
     cache_http: impl FnOnce(&[InstrumentAny]),
     cache: &AtomicMap<InstrumentId, InstrumentAny>,
+    unpublished: &mut AHashSet<InstrumentId>,
     sender: &EventSender<DataEvent>,
     instruments: &[InstrumentAny],
     publish_unchanged: bool,
@@ -136,7 +137,8 @@ fn apply_instrument_definitions(
     let mut published = Vec::new();
 
     for instrument in instruments {
-        let previous = current.get(&instrument.id());
+        let id = instrument.id();
+        let previous = current.get(&id);
         if previous.is_some_and(|previous| previous.ts_init() > instrument.ts_init()) {
             continue;
         }
@@ -145,6 +147,9 @@ fn apply_instrument_definitions(
             || previous.is_none_or(|previous| instrument_definition_changed(previous, instrument))
         {
             published.push(instrument);
+            unpublished.remove(&id);
+        } else {
+            unpublished.insert(id);
         }
 
         accepted.push(instrument.clone());
@@ -166,6 +171,43 @@ fn apply_instrument_definitions(
     for instrument in published {
         if let Err(e) = sender.send(DataEvent::Data(instrument.clone().into())) {
             log::error!("Failed to send instrument: {e}");
+        }
+    }
+}
+
+/// Publishes any newer locally cached definitions whose latest timestamp has not yet been
+/// published before a live instrument response is sent.
+///
+/// An unchanged periodic refresh advances the data client's local timestamp without publishing,
+/// which would otherwise leave the shared cache at an older timestamp and let a delayed live
+/// response overwrite it with a definition the data client already rejected.
+fn publish_newer_cached_instruments(
+    cache: &AtomicMap<InstrumentId, InstrumentAny>,
+    unpublished: &mut AHashSet<InstrumentId>,
+    sender: &EventSender<DataEvent>,
+    response_instruments: &[InstrumentAny],
+) {
+    if unpublished.is_empty() {
+        return;
+    }
+
+    let current = cache.load();
+
+    for instrument in response_instruments {
+        let id = instrument.id();
+        if !unpublished.contains(&id) {
+            continue;
+        }
+
+        if let Some(newer) = current
+            .get(&id)
+            .filter(|cached| cached.ts_init() > instrument.ts_init())
+        {
+            if let Err(e) = sender.send(DataEvent::Data(newer.clone().into())) {
+                log::error!("Failed to send newer cached instrument: {e}");
+            } else {
+                unpublished.remove(&id);
+            }
         }
     }
 }
