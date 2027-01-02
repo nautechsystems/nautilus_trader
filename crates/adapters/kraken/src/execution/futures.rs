@@ -76,6 +76,7 @@ use crate::{
     config::KrakenExecutionClientConfig,
     http::{
         KrakenFuturesHttpClient, KrakenHttpError,
+        coverage::ReportCoverage,
         futures::{
             client::{KRAKEN_FUTURES_DEFAULT_RATE_LIMIT_PER_SECOND, order_identifier, supersedes},
             models::FuturesBatchCancelStatus,
@@ -1174,26 +1175,25 @@ impl ExecutionClient for KrakenFuturesExecutionClient {
         // venue can refuse the history page, since every `/history` endpoint draws on one token
         // pool; a refusal degrades startup to the open-only read and marks the set incomplete.
         // Any other failure fails the mass status, as a failed open-order read does.
-        let (mut order_reports, orders_complete, skipped_orders) = match self
+        let (mut order_reports, mut coverage) = match self
             .http
             .request_order_status_reports_checked(account_id, None, start, None, false)
             .await
         {
-            Ok((reports, coverage)) => {
-                let complete = coverage.is_complete();
-                let skipped: Vec<VenueOrderId> = coverage.skipped().iter().copied().collect();
-                (reports, complete, skipped)
-            }
+            Ok(read) => read,
             Err(e) if is_refused_history_read(&e) => {
                 log::warn!(
                     "Order history read refused for mass status, reading open orders only and \
                      marking the set incomplete: {e}"
                 );
-                let (reports, _) = self
+                let (reports, mut coverage) = self
                     .http
                     .request_order_status_reports_checked(account_id, None, start, None, true)
                     .await?;
-                (reports, false, Vec::new())
+
+                // Without its history the read rules out no order
+                coverage.truncate(None);
+                (reports, coverage)
             }
             Err(e) => return Err(e),
         };
@@ -1211,6 +1211,22 @@ impl ExecutionClient for KrakenFuturesExecutionClient {
 
         let (window_only, window_stated) =
             fold_window_into_venue_read(&mut order_reports, extension);
+
+        // Captured before any report is withheld below, since a withheld one still accounts for
+        // its order.
+        let reported: HashSet<ClientOrderId> = {
+            let cache = self.core.cache();
+            order_reports
+                .iter()
+                .chain(&window_only)
+                .filter_map(|report| {
+                    cache
+                        .client_order_id(&report.venue_order_id)
+                        .copied()
+                        .or(report.client_order_id)
+                })
+                .collect()
+        };
 
         // The window carries no fill price, so a filled report would be inferred at the order
         // price. A canceled one with executions passes, since reconciliation waits for its fills
@@ -1250,7 +1266,7 @@ impl ExecutionClient for KrakenFuturesExecutionClient {
             order_reports.push(report);
         }
 
-        let orders_complete = orders_complete && !extension_withheld;
+        let orders_complete = coverage.is_complete() && !extension_withheld;
 
         let (mut fill_reports, fills_complete) = self
             .http
@@ -1315,7 +1331,7 @@ impl ExecutionClient for KrakenFuturesExecutionClient {
             let cache = self.core.cache();
             let mut dropped: HashMap<VenueOrderId, usize> = HashMap::new();
             fill_reports.retain(|fill| {
-                let drop = skipped_orders.contains(&fill.venue_order_id)
+                let drop = coverage.skipped().contains(&fill.venue_order_id)
                     && cache.client_order_id(&fill.venue_order_id).is_none()
                     && !fill
                         .client_order_id
@@ -1444,10 +1460,22 @@ impl ExecutionClient for KrakenFuturesExecutionClient {
             None,
         );
 
+        // A whole read bounded by the lookback still misses an order closed before it
+        if lookback_start.is_some() {
+            coverage.truncate(lookback_start);
+        }
+
         {
             let cache = self.core.cache();
             name_reports_by_cached_order(&cache, &mut order_reports);
             name_fills_by_cached_order(&cache, &mut fill_reports);
+            warn_of_unaccounted_open_orders(
+                &cache,
+                account_id,
+                &coverage,
+                &reported,
+                &fill_reports,
+            );
         }
 
         mass_status.add_order_reports(order_reports);
@@ -2486,6 +2514,53 @@ fn name_fills_by_cached_order(cache: &Cache, fills: &mut [FillReport]) {
         if let Some(client_order_id) = cache.client_order_id(&fill.venue_order_id) {
             fill.client_order_id = Some(*client_order_id);
         }
+    }
+}
+
+// Warns of each cached open order that `coverage` does not rule out and no report accounts for,
+// unless `fills` complete it, since the engine closes a cached order from those alone. While an
+// increase is pending the engine keeps such an order open, so it is named.
+fn warn_of_unaccounted_open_orders(
+    cache: &Cache,
+    account_id: AccountId,
+    coverage: &ReportCoverage,
+    reported: &HashSet<ClientOrderId>,
+    fills: &[FillReport],
+) {
+    for order in cache.orders_open(Some(&*KRAKEN_VENUE), None, None, Some(&account_id), None) {
+        let client_order_id = order.client_order_id();
+        let venue_order_id = order.venue_order_id();
+
+        // Spot and Futures share the KRAKEN venue and one cache
+        if product_type_from_symbol(order.instrument_id().symbol.as_str())
+            != KrakenProductType::Futures
+            || reported.contains(&client_order_id)
+            || coverage.rules_out(venue_order_id, Some(earliest_venue_time(&order)))
+        {
+            continue;
+        }
+
+        let recorded = order.trade_ids();
+        let new_qty: Decimal = fills
+            .iter()
+            .filter(|fill| {
+                fill.client_order_id == Some(client_order_id) && !recorded.contains(&&fill.trade_id)
+            })
+            .map(|fill| fill.last_qty.as_decimal())
+            .sum();
+
+        if new_qty == order.leaves_qty().as_decimal()
+            && order.pending_fill_quantity_limit() == order.quantity()
+        {
+            continue;
+        }
+
+        log::warn!(
+            "No order report for open order {client_order_id} on {} with venue order ID \
+             {venue_order_id:?}: the order history read may have missed its close; leaving it open, \
+             check its state at the venue",
+            order.instrument_id(),
+        );
     }
 }
 

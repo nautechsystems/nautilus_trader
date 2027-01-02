@@ -89,7 +89,7 @@ use nautilus_model::{
     },
     events::{
         AccountState, OrderAccepted, OrderDenied, OrderEventAny, OrderEventType, OrderFilled,
-        OrderPendingCancel, OrderRejected, OrderSubmitted, OrderTriggered,
+        OrderPendingCancel, OrderPendingUpdate, OrderRejected, OrderSubmitted, OrderTriggered,
     },
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, OrderListId, PositionId, StrategyId,
@@ -115,6 +115,12 @@ use crate::common::{
     CAPTURED_LIMIT_ORDER_ID, CAPTURED_MARKET_ORDER_ID, CAPTURED_STOP_ORDER_ID,
     captured_snapshot_frames, captured_spot_frames, dispatch_spot_frames, usdc_eur_pair,
 };
+
+#[path = "../../../../network/tests/integration/common/client_logging.rs"]
+#[allow(dead_code, reason = "these tests reuse only the shared log capture")]
+mod client_logging;
+
+use client_logging::{capture_logs, messages};
 
 #[derive(Clone, Copy, Debug, Default)]
 enum SingleCancelResponse {
@@ -10994,6 +11000,474 @@ async fn test_futures_mass_status_fails_when_the_open_order_read_fails() {
             .contains("Failed to get open orders: apiLimitExceeded"),
         "unexpected error: {error}"
     );
+}
+
+const UNSEEN_ORDER_ID: &str = "O-V-UNSEEN-1";
+
+// How the order history read behaves while a cached order is missing from the open orders
+#[derive(Clone, Copy, Debug)]
+enum UnseenOrderHistory {
+    Complete,
+    RateLimited,
+    ErrorBody,
+    // A page with a continuation token whose oldest event is this many seconds before the order
+    TokenPageFrom(i64),
+    TokenPageWithoutEvents,
+    UnreadableRowOf(&'static str),
+}
+
+async fn set_unseen_order_history(state: &TestServerState, history: UnseenOrderHistory) {
+    let event = |order_uid: &str, quantity: &str, ts_ms: i64| {
+        futures_history_element(
+            "OrderCancelled",
+            "e-unseen",
+            order_uid,
+            "PI_XBTUSD",
+            quantity,
+            "0",
+            ts_ms,
+        )
+    };
+
+    let body = match history {
+        UnseenOrderHistory::Complete => {
+            futures_order_history_json(&[event("V-OTHER-1", "1000", FUTURES_LOOKUP_ORDER_MS)])
+        }
+        UnseenOrderHistory::RateLimited => {
+            *state.futures_order_history_status.lock().await = Some(StatusCode::TOO_MANY_REQUESTS);
+            "rate limit exceeded".to_string()
+        }
+        UnseenOrderHistory::ErrorBody => {
+            r#"{"result":"error","error":"apiLimitExceeded"}"#.to_string()
+        }
+        UnseenOrderHistory::TokenPageFrom(seconds_before) => {
+            futures_order_history_json_with_token(&[event(
+                "V-OTHER-1",
+                "1000",
+                FUTURES_LOOKUP_ORDER_MS - seconds_before * 1_000,
+            )])
+        }
+        UnseenOrderHistory::TokenPageWithoutEvents => futures_order_history_json_with_token(&[]),
+        UnseenOrderHistory::UnreadableRowOf(order_uid) => {
+            futures_order_history_json(&[event(order_uid, "oops", FUTURES_LOOKUP_ORDER_MS)])
+        }
+    };
+
+    *state.futures_order_history_json.lock().await = Some(body);
+}
+
+fn cache_unseen_order(cache: &Rc<RefCell<Cache>>, created: UnixNanos, accepted: UnixNanos) {
+    let order = add_futures_limit_order_created_at(
+        cache,
+        ClientOrderId::new(UNSEEN_ORDER_ID),
+        test_instrument_id(),
+        OrderSide::Buy,
+        test_strategy_id(),
+        created,
+    );
+    mark_cached_order_submitted(cache, &order);
+    accept_cached_order_at(cache, &order, "V-UNSEEN-1", accepted);
+}
+
+fn unseen_order_warnings(client_order_id: &str) -> Vec<String> {
+    messages()
+        .into_iter()
+        .filter(|(level, message)| {
+            *level == log::Level::Warn
+                && message.starts_with("No order report for open order ")
+                && message.contains(&format!(" {client_order_id} "))
+        })
+        .map(|(_, message)| message)
+        .collect()
+}
+
+// An open order that no read returned is named once when the history may have missed its close,
+// and nothing is sent to the engine that could change its state.
+#[rstest]
+#[case::complete(UnseenOrderHistory::Complete, false)]
+#[case::rate_limited(UnseenOrderHistory::RateLimited, true)]
+#[case::error_body(UnseenOrderHistory::ErrorBody, true)]
+#[case::token_page_after_the_order(UnseenOrderHistory::TokenPageFrom(-10), true)]
+#[case::token_page_within_the_skew(UnseenOrderHistory::TokenPageFrom(60), true)]
+#[case::token_page_reaching_past_the_order(UnseenOrderHistory::TokenPageFrom(61), false)]
+#[case::token_page_without_events(UnseenOrderHistory::TokenPageWithoutEvents, true)]
+#[case::unreadable_row_of_the_order(UnseenOrderHistory::UnreadableRowOf("V-UNSEEN-1"), true)]
+#[case::unreadable_row_of_another_order(UnseenOrderHistory::UnreadableRowOf("V-OTHER-1"), false)]
+#[tokio::test]
+async fn test_futures_mass_status_names_an_open_order_the_history_may_have_missed(
+    #[case] history: UnseenOrderHistory,
+    #[case] named: bool,
+) {
+    let _capture = capture_logs().await;
+    let (client, mut rx, cache, state) =
+        connected_client_with_command_responses(CommandResponses::default()).await;
+    let placed = UnixNanos::from_millis(FUTURES_LOOKUP_ORDER_MS as u64);
+    cache_unseen_order(&cache, placed, placed);
+    set_unseen_order_history(&state, history).await;
+
+    while rx.try_recv().is_ok() {}
+
+    let mass_status = client.generate_mass_status(None).await.unwrap().unwrap();
+
+    let warnings = unseen_order_warnings(UNSEEN_ORDER_ID);
+    assert_eq!(warnings.len(), usize::from(named), "{warnings:?}");
+    assert!(
+        warnings
+            .iter()
+            .all(|warning| warning.contains(r#""V-UNSEEN-1""#)
+                && warning.contains("PI_XBTUSD.KRAKEN")),
+        "{warnings:?}"
+    );
+    assert!(
+        !mass_status
+            .order_reports()
+            .contains_key(&VenueOrderId::from("V-UNSEEN-1"))
+    );
+
+    while let Ok(event) = rx.try_recv() {
+        assert!(matches!(event, ExecutionEvent::Account(_)), "{event:?}");
+    }
+}
+
+// An adopted order is created on the node after the venue accepted it, so a page that starts
+// between the two may have missed its close.
+#[rstest]
+#[tokio::test]
+async fn test_futures_mass_status_dates_an_adopted_open_order_from_its_acceptance() {
+    let _capture = capture_logs().await;
+    let (client, _rx, cache, state) =
+        connected_client_with_command_responses(CommandResponses::default()).await;
+    let accepted = UnixNanos::from_millis(FUTURES_LOOKUP_ORDER_MS as u64);
+    cache_unseen_order(&cache, accepted + DurationNanos::from_secs(120), accepted);
+    set_unseen_order_history(&state, UnseenOrderHistory::TokenPageFrom(-30)).await;
+
+    client.generate_mass_status(None).await.unwrap().unwrap();
+
+    assert_eq!(unseen_order_warnings(UNSEEN_ORDER_ID).len(), 1);
+}
+
+// A whole history read bounded by the lookback does not show a close from before it
+#[rstest]
+#[case::placed_before_the_lookback(180, Some(60), true)]
+#[case::placed_within_the_lookback(30, Some(60), false)]
+#[case::without_a_lookback(180, None, false)]
+#[tokio::test]
+async fn test_futures_mass_status_names_an_open_order_placed_before_the_lookback(
+    #[case] placed_mins_ago: u64,
+    #[case] lookback_mins: Option<u64>,
+    #[case] named: bool,
+) {
+    let _capture = capture_logs().await;
+    let (client, _rx, cache, state) =
+        connected_client_with_command_responses(CommandResponses::default()).await;
+    let placed =
+        get_atomic_clock_realtime().get_time_ns() - DurationNanos::from_secs(placed_mins_ago * 60);
+    cache_unseen_order(&cache, placed, placed);
+    set_unseen_order_history(&state, UnseenOrderHistory::Complete).await;
+
+    let mass_status = client
+        .generate_mass_status(lookback_mins)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let warnings = unseen_order_warnings(UNSEEN_ORDER_ID);
+    assert_eq!(warnings.len(), usize::from(named), "{warnings:?}");
+    assert!(mass_status.reports_complete());
+}
+
+// A report accounts for the order even when mass status withholds it for want of a fill price.
+// Without a report, only fills that complete the order do, since the engine closes it from those.
+#[rstest]
+#[case::nothing(None, None, &[], &[], true)]
+#[case::open_order(Some("V-UNSEEN-1"), None, &[], &[], false)]
+#[case::window_open(None, Some(("ENTERED_BOOK", 0)), &[], &[], false)]
+#[case::window_canceled(None, Some(("CANCELLED", 0)), &[], &[], false)]
+#[case::window_fully_executed(None, Some(("FULLY_EXECUTED", 5)), &[], &[], false)]
+#[case::complete_fills(None, None, &[], &[("f1", "V-UNSEEN-1", "1000", "27500.5")], false)]
+#[case::partial_fills(None, None, &[], &[("f1", "V-UNSEEN-1", "600", "27500.5")], true)]
+#[case::complete_with_recorded_fills(
+    None,
+    None,
+    &[("f1", "400", "27500.5")],
+    &[("f1", "V-UNSEEN-1", "400", "27500.5"), ("f2", "V-UNSEEN-1", "600", "27500.5")],
+    false
+)]
+#[case::only_recorded_fills(
+    None,
+    None,
+    &[("f1", "500", "27500.5")],
+    &[("f1", "V-UNSEEN-1", "500", "27500.5")],
+    true
+)]
+#[case::excess_fills(
+    None,
+    None,
+    &[],
+    &[("f1", "V-UNSEEN-1", "600", "27500.5"), ("f2", "V-UNSEEN-1", "600", "27500.5")],
+    true
+)]
+#[case::fills_of_another_order(None, None, &[], &[("f1", "V-OTHER-1", "1000", "27500.5")], true)]
+#[tokio::test]
+async fn test_futures_mass_status_names_only_an_open_order_no_read_accounts_for(
+    #[case] open_order: Option<&str>,
+    #[case] window: Option<(&str, u32)>,
+    #[case] recorded: &[(&str, &str, &str)],
+    #[case] fills: &[(&str, &str, &str, &str)],
+    #[case] named: bool,
+    #[values(UnseenOrderHistory::RateLimited, UnseenOrderHistory::TokenPageFrom(0))]
+    history: UnseenOrderHistory,
+) {
+    let _capture = capture_logs().await;
+    let (client, _rx, cache, state) =
+        connected_client_with_command_responses(CommandResponses::default()).await;
+    cache_order_with_fills(&cache, "V-UNSEEN-1", recorded);
+    set_unseen_order_history(&state, history).await;
+    *state.futures_open_orders_json.lock().await =
+        open_order.map(|order_id| futures_open_orders_json(order_id, "PI_XBTUSD"));
+    *state.orders_status_response.lock().await = window.map(|(status, filled)| {
+        orders_status_body(&[(
+            "V-UNSEEN-1",
+            UNSEEN_ORDER_ID,
+            "PI_XBTUSD",
+            "buy",
+            status,
+            filled,
+        )])
+    });
+
+    *state.fills_response.lock().await = Some(futures_fills_json(fills));
+
+    client.generate_mass_status(None).await.unwrap().unwrap();
+
+    let warnings = unseen_order_warnings(UNSEEN_ORDER_ID);
+    assert_eq!(warnings.len(), usize::from(named), "{warnings:?}");
+}
+
+// The open-order read skips a resting trigger it cannot size, and the window still accounts for it
+#[rstest]
+#[case::in_the_window(true, false)]
+#[case::missing_from_the_window(false, true)]
+#[tokio::test]
+async fn test_futures_mass_status_does_not_name_a_resting_trigger_without_a_size(
+    #[case] in_window: bool,
+    #[case] named: bool,
+) {
+    let _capture = capture_logs().await;
+    let (client, _rx, cache, state) =
+        connected_client_with_command_responses(CommandResponses::default()).await;
+    cache_order_with_fills(&cache, "V-TRIGGER", &[]);
+    *state.futures_open_orders_json.lock().await = Some(load_test_data(
+        "http_futures_open_orders_unsized_trigger.json",
+    ));
+    *state.orders_status_response.lock().await = in_window.then(|| {
+        orders_status_body(&[(
+            "V-TRIGGER",
+            "O-V-TRIGGER",
+            "PI_XBTUSD",
+            "buy",
+            "TRIGGER_PLACED",
+            0,
+        )])
+    });
+
+    client.generate_mass_status(None).await.unwrap().unwrap();
+
+    let warnings = unseen_order_warnings("O-V-TRIGGER");
+    assert_eq!(warnings.len(), usize::from(named), "{warnings:?}");
+}
+
+// Fills that reach the confirmed quantity keep the order open while an increase is pending
+#[rstest]
+#[case::increase(Some("1500"), true)]
+#[case::price_only(None, false)]
+#[tokio::test]
+async fn test_futures_mass_status_names_a_filled_open_order_with_a_pending_increase(
+    #[case] quantity: Option<&str>,
+    #[case] named: bool,
+) {
+    let _capture = capture_logs().await;
+    let (client, _rx, cache, state) =
+        connected_client_with_command_responses(CommandResponses::default()).await;
+    cache_order_with_fills(&cache, "V-UNSEEN-1", &[]);
+
+    let order = cache
+        .borrow()
+        .order(&ClientOrderId::new(UNSEEN_ORDER_ID))
+        .unwrap()
+        .clone();
+
+    let pending_update = OrderPendingUpdate::new(
+        order.trader_id(),
+        order.strategy_id(),
+        order.instrument_id(),
+        order.client_order_id(),
+        order.account_id(),
+        UUID4::new(),
+        UnixNanos::default(),
+        UnixNanos::default(),
+        false,
+        order.venue_order_id(),
+        quantity.map(Quantity::from),
+        None,
+    );
+
+    cache
+        .borrow_mut()
+        .update_order(&OrderEventAny::PendingUpdate(pending_update))
+        .unwrap();
+    set_unseen_order_history(&state, UnseenOrderHistory::RateLimited).await;
+    *state.fills_response.lock().await = Some(futures_fills_json(&[(
+        "f1",
+        "V-UNSEEN-1",
+        "1000",
+        "27500.5",
+    )]));
+
+    client.generate_mass_status(None).await.unwrap().unwrap();
+
+    let warnings = unseen_order_warnings(UNSEEN_ORDER_ID);
+    assert_eq!(warnings.len(), usize::from(named), "{warnings:?}");
+}
+
+// An order on the history page is accounted for, also when its fills are too old to price it
+#[rstest]
+#[case::canceled("0", true)]
+#[case::executed_without_fills("1000", false)]
+#[tokio::test]
+async fn test_futures_mass_status_does_not_name_an_open_order_on_a_cut_short_page(
+    #[case] filled: &str,
+    #[case] reported: bool,
+) {
+    let _capture = capture_logs().await;
+    let (client, _rx, cache, state) =
+        connected_client_with_command_responses(CommandResponses::default()).await;
+    cache_order_with_fills(&cache, "V-UNSEEN-1", &[]);
+    *state.futures_order_history_json.lock().await =
+        Some(futures_order_history_json_with_token(&[
+            futures_history_element(
+                "OrderCancelled",
+                "e-own",
+                "V-UNSEEN-1",
+                "PI_XBTUSD",
+                "1000",
+                filled,
+                FUTURES_LOOKUP_ORDER_MS,
+            ),
+        ]));
+
+    let mass_status = client.generate_mass_status(None).await.unwrap().unwrap();
+
+    assert_eq!(
+        mass_status
+            .order_reports()
+            .contains_key(&VenueOrderId::from("V-UNSEEN-1")),
+        reported
+    );
+    assert_eq!(unseen_order_warnings(UNSEEN_ORDER_ID), Vec::<String>::new());
+}
+
+// An open order whose acknowledgement was missed has no venue order ID, so a report or fill
+// accounts for it by the client order ID it echoes.
+#[rstest]
+#[case::nothing(false, None, &[], true)]
+#[case::window(false, Some(LONG_CLIENT_ORDER_ID.to_string()), &[], false)]
+#[case::window_shortened(
+    false,
+    Some(truncate_cl_ord_id(&ClientOrderId::new(LONG_CLIENT_ORDER_ID))),
+    &[],
+    false
+)]
+#[case::open_orders_and_window(true, Some(LONG_CLIENT_ORDER_ID.to_string()), &[], false)]
+#[case::complete_fills(false, None, &[("f1", "V-HELD-040", LONG_CLIENT_ORDER_ID)], false)]
+#[tokio::test]
+async fn test_futures_mass_status_matches_an_open_order_without_a_venue_order_id(
+    #[case] in_open_orders: bool,
+    #[case] window_echo: Option<String>,
+    #[case] fills: &[(&str, &str, &str)],
+    #[case] named: bool,
+) {
+    let _capture = capture_logs().await;
+    let (client, _rx, cache, state) =
+        connected_client_with_command_responses(CommandResponses::default()).await;
+    let held = add_limit_order_to_cache(&cache, ClientOrderId::new(LONG_CLIENT_ORDER_ID));
+    mark_cached_order_pending_cancel_while_held(&cache, &held);
+    set_unseen_order_history(&state, UnseenOrderHistory::RateLimited).await;
+    *state.futures_open_orders_json.lock().await =
+        in_open_orders.then(|| futures_open_orders_json("V-HELD-040", "PI_XBTUSD"));
+    *state.orders_status_response.lock().await = window_echo.map(|echo| {
+        orders_status_body(&[("V-HELD-040", &echo, "PI_XBTUSD", "buy", "ENTERED_BOOK", 0)])
+    });
+
+    *state.fills_response.lock().await = Some(recent_fills_body(fills));
+
+    client.generate_mass_status(None).await.unwrap().unwrap();
+
+    let warnings = unseen_order_warnings(LONG_CLIENT_ORDER_ID);
+    assert_eq!(warnings.len(), usize::from(named), "{warnings:?}");
+}
+
+// Spot orders and other accounts' orders share the cache, and this client's reads cannot return
+// them. A submitted or closed order is not open.
+#[rstest]
+#[tokio::test]
+async fn test_futures_mass_status_names_only_open_orders_of_its_own_product_and_account() {
+    let _capture = capture_logs().await;
+    let (client, _rx, cache, state) =
+        connected_client_with_command_responses(CommandResponses::default()).await;
+    cache_order_with_fills(&cache, "V-UNSEEN-1", &[]);
+    cache_order_with_fills(&cache, "V-UNSEEN-2", &[]);
+    cache_order_with_fills(&cache, "V-RESTING-1", &[]);
+    *state.futures_open_orders_json.lock().await =
+        Some(futures_open_orders_json("V-RESTING-1", "PI_XBTUSD"));
+
+    let spot = add_spot_limit_order_to_cache(&cache, ClientOrderId::new("O-UNSEEN-SPOT"));
+    mark_cached_order_submitted(&cache, &spot);
+    set_venue_order_id_on_cached_order(&cache, &spot, "V-UNSEEN-SPOT");
+
+    let submitted = add_limit_order_to_cache(&cache, ClientOrderId::new("O-UNSEEN-SUBMITTED"));
+    mark_cached_order_submitted(&cache, &submitted);
+
+    let closed = add_limit_order_to_cache(&cache, ClientOrderId::new("O-UNSEEN-CLOSED"));
+    mark_cached_order_rejected(&cache, &closed);
+
+    let other = add_limit_order_to_cache(&cache, ClientOrderId::new("O-UNSEEN-OTHER-ACCOUNT"));
+
+    let accepted = OrderAccepted::new(
+        other.trader_id(),
+        other.strategy_id(),
+        other.instrument_id(),
+        other.client_order_id(),
+        VenueOrderId::from("V-UNSEEN-OTHER-ACCOUNT"),
+        AccountId::from("KRAKEN-OTHER"),
+        UUID4::new(),
+        UnixNanos::default(),
+        UnixNanos::default(),
+        false,
+        None,
+    );
+
+    cache
+        .borrow_mut()
+        .update_order(&OrderEventAny::Accepted(accepted))
+        .unwrap();
+    set_unseen_order_history(&state, UnseenOrderHistory::RateLimited).await;
+
+    client.generate_mass_status(None).await.unwrap().unwrap();
+
+    let named: Vec<&str> = [
+        UNSEEN_ORDER_ID,
+        "O-V-UNSEEN-2",
+        "O-V-RESTING-1",
+        "O-UNSEEN-SPOT",
+        "O-UNSEEN-SUBMITTED",
+        "O-UNSEEN-CLOSED",
+        "O-UNSEEN-OTHER-ACCOUNT",
+    ]
+    .into_iter()
+    .filter(|client_order_id| !unseen_order_warnings(client_order_id).is_empty())
+    .collect();
+    assert_eq!(named, vec![UNSEEN_ORDER_ID, "O-V-UNSEEN-2"]);
 }
 
 /// A scoped read rejects rows of another instrument the client holds, on both the open-order and
