@@ -94,6 +94,8 @@ representation.
 Generated stubs are source-derived artifacts. Binding changes update the Rust source and regenerate the stubs.
 The checked-in `.pyi` files are not independent API definitions.
 
+See [Versioning](../getting_started/versioning.md) for API stability and deprecation rules.
+
 :::warning[Side enum compatibility aliases]
 `OrderSide.NO_ORDER_SIDE` and `PositionSide.NO_POSITION_SIDE` stay available as compatibility aliases for
 `None`. They are not enum members and may be removed in a future version. Use `None` for optional side values.

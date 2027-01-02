@@ -206,13 +206,12 @@ See the following for details:
 
 ## Versioning and releases
 
-> [!WARNING]
->
-> **NautilusTrader is still under active development**. Some features may be incomplete, and while
-> the API is becoming more stable, breaking changes can occur between releases.
-> We strive to document these changes in the release notes on a **best-effort basis**.
+We aim to release every two weeks. Larger or experimental features can delay a release.
 
-We aim to follow a **bi-weekly release schedule**, though experimental or larger features may cause delays.
+The [compatibility policy](https://github.com/nautechsystems/nautilus_trader/blob/develop/docs/getting_started/versioning.md)
+applies to Python and Rust from the final `2.0.0` release. Before upgrading, check the
+[release notes](https://github.com/nautechsystems/nautilus_trader/blob/develop/RELEASES.md)
+for breaking changes, trading behavior changes, and data migrations.
 
 ### Branches
 
@@ -221,12 +220,6 @@ We aim to maintain a stable, passing build across all branches.
 - `master`: Reflects the source code for the latest released version; recommended for production use.
 - `nightly`: Daily snapshots of the `develop` branch for early testing; merged at **14:00 UTC** and as required.
 - `develop`: Active development branch for contributors and feature work.
-
-> [!NOTE]
->
-> The v2 release-candidate line is the transition toward a **stable API for version 2.x**.
-> Once this milestone is reached, we plan to implement a formal deprecation process for any API changes.
-> This approach allows us to maintain a rapid development pace for now.
 
 ## Precision mode
 

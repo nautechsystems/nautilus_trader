@@ -406,13 +406,7 @@ On Linux, compare `ldd --version` with the wheel's `manylinux` tag. If no wheel 
 
 ## Versioning and releases
 
-NautilusTrader is still under active development. Some features may be incomplete, and while
-the API is becoming more stable, breaking changes can occur between releases.
-We strive to document these changes in the release notes on a **best-effort basis**.
-
-We aim to follow a **bi-weekly release schedule**, though experimental or larger features may cause delays.
-
-Use NautilusTrader only if you are prepared to adapt to these changes.
+See [Versioning](versioning.md) for API compatibility, deprecations, and upgrade guidance.
 
 ## Redis
 

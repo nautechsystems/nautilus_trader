@@ -16,6 +16,7 @@ python -c "import nautilus_trader; print(nautilus_trader.__version__)"
 ```
 
 See the [Installation](installation) guide for platform support and source builds.
+Before upgrading, check [Versioning](versioning.md) for compatibility and deprecation rules.
 
 ## 2. Run the quickstart
 
