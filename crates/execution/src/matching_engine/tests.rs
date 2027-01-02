@@ -8730,7 +8730,7 @@ fn test_restore_open_order_respects_oto_terminal(#[case] terminal: Option<OrderE
     let captured = events.clone();
     engine.set_event_handler(Rc::new(move |event| captured.borrow_mut().push(event)));
     match terminal {
-        Some(OrderEventType::Expired) => engine.expire_order(&child),
+        Some(OrderEventType::Expired) => engine.expire_order(&child, &[]),
         Some(_) => engine.cancel_order(&child, None),
         None => {
             let accepted =

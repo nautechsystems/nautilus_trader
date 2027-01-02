@@ -144,6 +144,116 @@ fn test_oto_quantity_preserves_wei_fee_dust(#[case] fee: &str, #[case] net_qty: 
 }
 
 #[rstest]
+fn test_cross_instrument_oco_cancels_before_next_list_leg(
+    crypto_perpetual_ethusdt: CryptoPerpetual,
+    #[values(false, true)] deferred: bool,
+) {
+    let first = crypto_perpetual_ethusdt.id();
+    let other = CryptoPerpetual {
+        id: InstrumentId::from("BTCUSDT-PERP.BINANCE"),
+        raw_symbol: Symbol::from("BTCUSDT"),
+        ..crypto_perpetual_ethusdt.clone()
+    };
+    let second = other.id();
+    let exchange = get_exchange(first.venue, AccountType::Margin, BookType::L1_MBP, None);
+    let mut exchange = exchange.borrow_mut();
+    let cache = exchange.cache().clone();
+    let events = capture_order_events(cache.clone(), deferred);
+
+    for instrument in [crypto_perpetual_ethusdt, other] {
+        let quote = QuoteTick::new(
+            instrument.id(),
+            Price::from("1499.00"),
+            Price::from("1500.00"),
+            Quantity::from("1.000"),
+            Quantity::from("1.000"),
+            1.into(),
+            1.into(),
+        );
+        exchange
+            .add_instrument(InstrumentAny::CryptoPerpetual(instrument))
+            .unwrap();
+        exchange.process_quote_tick(&quote).unwrap();
+    }
+
+    let limit_id = ClientOrderId::from("LIMIT");
+    let market_id = ClientOrderId::from("MARKET");
+    let limit = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(first)
+        .client_order_id(limit_id)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("2.000"))
+        .price(Price::from("1500.00"))
+        .contingency_type(ContingencyType::Oco)
+        .linked_order_ids(vec![market_id])
+        .submit(true)
+        .build();
+    let market = OrderTestBuilder::new(OrderType::Market)
+        .instrument_id(second)
+        .client_order_id(market_id)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("1.000"))
+        .contingency_type(ContingencyType::Oco)
+        .linked_order_ids(vec![limit_id])
+        .submit(true)
+        .build();
+
+    for order in [&limit, &market] {
+        cache
+            .borrow_mut()
+            .add_order(order.clone(), None, None, false)
+            .unwrap();
+    }
+
+    let command = SubmitOrderList::new(
+        limit.trader_id(),
+        None,
+        limit.strategy_id(),
+        OrderList::new(
+            OrderListId::from("OCO"),
+            first,
+            limit.strategy_id(),
+            vec![limit_id, market_id],
+            2.into(),
+        ),
+        vec![limit.init_event().clone(), market.init_event().clone()],
+        None,
+        None,
+        None,
+        UUID4::new(),
+        2.into(),
+        None,
+        None,
+    );
+    exchange.send(TradingCommand::SubmitOrderList(command));
+    exchange.process(2.into());
+
+    let events = events.borrow();
+    let fills: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            OrderEventAny::Filled(fill) => Some((fill.client_order_id, fill.last_qty)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(fills, vec![(limit_id, Quantity::from("1.000"))]);
+    let cancellations: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            OrderEventAny::Canceled(cancel) => Some(cancel.client_order_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(cancellations, vec![market_id]);
+    assert!(
+        exchange
+            .get_matching_engine(&first)
+            .unwrap()
+            .order_exists(limit_id)
+    );
+}
+
+#[rstest]
 #[case::oco(ContingencyType::Oco, false)]
 #[case::ouo(ContingencyType::Ouo, false)]
 #[case::oto(ContingencyType::Oto, false)]

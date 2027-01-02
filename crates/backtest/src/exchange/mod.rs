@@ -1428,8 +1428,6 @@ impl SimulatedExchange {
 
         if let TradingCommand::SubmitOrderList(ref command) = command {
             self.process_order_list(command, account_id);
-
-            self.drain_oto_commands();
             return;
         }
 
@@ -1506,6 +1504,8 @@ impl SimulatedExchange {
                     account_id,
                     Some(command.command_id),
                 );
+                // A fill can cancel a later leg on a different instrument.
+                self.drain_oto_commands();
             } else {
                 panic!("Matching engine not found for instrument {order_instrument_id}");
             }

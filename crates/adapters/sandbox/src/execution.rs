@@ -1866,6 +1866,8 @@ impl SandboxInner {
                     self.account_id,
                     Some(cmd.command_id),
                 );
+                // A fill can cancel a later leg on a different instrument.
+                self.drain_oto_commands();
             }
         }
 
@@ -1873,7 +1875,6 @@ impl SandboxInner {
             self.sync_expired_cleanup_many(&cleanup_instrument_ids);
         }
 
-        self.drain_oto_commands();
         unresolved
     }
 

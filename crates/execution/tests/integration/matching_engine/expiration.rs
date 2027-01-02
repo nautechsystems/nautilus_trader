@@ -320,6 +320,334 @@ fn test_day_order_linked_cancellation_ends_both_orders_once(
     assert_eq!(canceled.causation_id(), Some(expired.event_id()));
 }
 
+fn session_limit(instrument: InstrumentId, id: &str, tif: TimeInForce) -> OrderTestBuilder {
+    let mut order = OrderTestBuilder::new(OrderType::Limit);
+    order
+        .instrument_id(instrument)
+        .client_order_id(ClientOrderId::from(id))
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("1.000"))
+        .price(Price::from("1500.00"))
+        .time_in_force(tif);
+
+    if tif == TimeInForce::Gtd {
+        order.expire_time(10.into());
+    }
+    order
+}
+
+fn session_pair(
+    first: InstrumentId,
+    second: InstrumentId,
+    tif: TimeInForce,
+    sibling_tif: TimeInForce,
+) -> [OrderAny; 2] {
+    let linked = |instrument, id, other: &str, tif| {
+        session_limit(instrument, id, tif)
+            .contingency_type(ContingencyType::Oco)
+            .linked_order_ids(vec![ClientOrderId::from(other)])
+            .submit(true)
+            .build()
+    };
+    [
+        linked(first, "FIRST", "SECOND", tif),
+        linked(second, "SECOND", "FIRST", sibling_tif),
+    ]
+}
+
+#[rstest]
+fn test_expiry_preserves_queued_acceptance_ids(
+    instrument_eth_usdt: InstrumentAny,
+    account_id: AccountId,
+    order_event_handler: TypedIntoMessageSavingHandler<OrderEventAny>,
+    #[values(TimeInForce::Day, TimeInForce::Gtd)] tif: TimeInForce,
+) {
+    let id = instrument_eth_usdt.id();
+    let config = OrderMatchingEngineConfig {
+        support_gtd_orders: true,
+        ..engine_config()
+    };
+    let mut engine =
+        get_order_matching_engine_l2(instrument_eth_usdt, None, None, None, Some(config));
+    let mut order = session_limit(id, "QUEUED", tif).build();
+    cache_order(&engine.cache, &order);
+    order
+        .apply(TestOrderEventStubs::submitted(&order, account_id))
+        .unwrap();
+    engine.process_order(&mut order, account_id);
+    let order_id = order.client_order_id();
+    assert_eq!(
+        engine.cache.borrow().order(&order_id).unwrap().status(),
+        OrderStatus::Initialized
+    );
+
+    if tif == TimeInForce::Day {
+        engine.process_instrument_close(session_close(id, 10));
+    } else {
+        engine.iterate(11.into(), AggressorSide::NoAggressor);
+    }
+
+    let events = get_order_event_handler_messages(&order_event_handler);
+    let [
+        OrderEventAny::Accepted(accepted),
+        OrderEventAny::Expired(expired),
+    ] = events.as_slice()
+    else {
+        panic!("Expected acceptance followed by expiry, received {events:?}");
+    };
+    assert_eq!(expired.account_id, Some(account_id));
+    assert_eq!(expired.venue_order_id, Some(accepted.venue_order_id));
+}
+
+#[rstest]
+#[case::at_close((10, OrderEventType::Expired, true))]
+#[case::after_close((15, OrderEventType::Expired, false))]
+#[case::sibling_fill((10, OrderEventType::Filled, true))]
+fn test_linked_cancel_before_sibling_acceptance_is_cached(
+    instrument_eth_usdt: InstrumentAny,
+    crypto_perpetual_ethusdt: CryptoPerpetual,
+    account_id: AccountId,
+    test_clock: Rc<RefCell<VirtualClock>>,
+    #[case] scenario: (u64, OrderEventType, bool),
+    #[values(TimeInForce::Day, TimeInForce::Gtc)] sibling_tif: TimeInForce,
+    #[values(false, true)] reciprocal: bool,
+) {
+    let (accepted, first_event, cancel) = scenario;
+    let order_event_handler = order_event_handler();
+    let id = instrument_eth_usdt.id();
+    let other = other_instrument(crypto_perpetual_ethusdt);
+    let [mut first, linked] = session_pair(id, other.id(), TimeInForce::Day, sibling_tif);
+    let mut second = if reciprocal {
+        OrderAny::try_from(linked.init_event().clone()).unwrap()
+    } else {
+        session_limit(other.id(), "SECOND", sibling_tif).build()
+    };
+    let mut engine = get_order_matching_engine_l2(
+        instrument_eth_usdt,
+        Some(test_clock.clone()),
+        None,
+        None,
+        Some(engine_config()),
+    );
+    let mut peer = get_order_matching_engine_l2(
+        other.clone(),
+        Some(test_clock.clone()),
+        Some(engine.cache.clone()),
+        None,
+        Some(engine_config()),
+    );
+    let shared = MatchingOrders::default();
+    engine.set_matching_orders(shared.clone());
+    peer.set_matching_orders(shared.clone());
+    cache_order(&engine.cache, &second);
+    test_clock.borrow_mut().set_time(5.into());
+    engine.process_order(&mut first, account_id);
+    test_clock.borrow_mut().set_time(accepted.into());
+    second
+        .apply(TestOrderEventStubs::submitted(&second, account_id))
+        .unwrap();
+    peer.process_order(&mut second, account_id);
+    let second_id = second.client_order_id();
+    assert!(peer.order_exists(second_id));
+    assert_eq!(
+        peer.cache.borrow().order(&second_id).unwrap().status(),
+        OrderStatus::Initialized
+    );
+    clear_order_event_handler_messages(&order_event_handler);
+
+    test_clock.borrow_mut().set_time(20.into());
+
+    if first_event == OrderEventType::Filled {
+        set_l2_market(&mut engine, id, "1498.00", "1499.00");
+    } else {
+        engine.process_instrument_close(session_close(id, 10));
+    }
+
+    while let Some(command) = shared.pop_command() {
+        assert_eq!(command.instrument_id(), other.id());
+        peer.process_oto_command(&command);
+    }
+
+    assert_eq!(peer.order_exists(second_id), !cancel);
+    let events = get_order_event_handler_messages(&order_event_handler);
+    let mut expected = vec![(first_event, first.client_order_id())];
+
+    if cancel {
+        expected.push((OrderEventType::Canceled, second_id));
+    }
+
+    assert_eq!(event_summaries(&events), expected);
+}
+
+#[rstest]
+#[case::restore(true)]
+#[case::contract_expiry(false)]
+fn test_day_expiry_prevents_restoring_canceled_gtc_sibling(
+    instrument_eth_usdt: InstrumentAny,
+    account_id: AccountId,
+    #[case] restore: bool,
+) {
+    let id = instrument_eth_usdt.id();
+    let (mut engine, cache, handler) = bracket_engine(&instrument_eth_usdt, engine_config());
+    let orders = session_pair(id, id, TimeInForce::Day, TimeInForce::Gtc);
+    let first = orders[0].client_order_id();
+    let sibling = orders[1].client_order_id();
+    submit_orders(&mut engine, account_id, orders.into());
+    let accepted = cache.borrow().try_order_owned(&sibling).unwrap();
+    clear_order_event_handler_messages(&handler);
+
+    run_with_dispatch(&mut engine, true, |engine| {
+        engine.process_instrument_close(session_close(id, 10));
+        assert!(!engine.order_exists(sibling));
+
+        if restore {
+            engine.restore_open_order(&accepted, account_id);
+            set_l2_market(engine, id, "1498.00", "1499.00");
+        } else {
+            engine.process_instrument_close(es_contract_expired(id));
+        }
+
+        assert!(!engine.order_exists(sibling));
+    });
+
+    let events = get_order_event_handler_messages(&handler);
+    assert_eq!(
+        event_summaries(&events),
+        vec![
+            (OrderEventType::Canceled, sibling),
+            (OrderEventType::Expired, first),
+        ]
+    );
+    assert_eq!(
+        cache.borrow().order(&sibling).unwrap().status(),
+        OrderStatus::Canceled
+    );
+}
+
+#[rstest]
+fn test_late_day_expiry_spares_later_linked_order(
+    instrument_eth_usdt: InstrumentAny,
+    account_id: AccountId,
+    test_clock: Rc<RefCell<VirtualClock>>,
+    #[values(false, true)] deferred: bool,
+) {
+    let id = instrument_eth_usdt.id();
+    let mut engine = get_order_matching_engine_l2(
+        instrument_eth_usdt,
+        Some(test_clock.clone()),
+        None,
+        None,
+        Some(engine_config()),
+    );
+    let handler = order_event_handler_with_cache(engine.cache.clone());
+    let [mut first, mut later] = session_pair(id, id, TimeInForce::Day, TimeInForce::Day);
+    cache_order(&engine.cache, &later);
+
+    run_with_dispatch(&mut engine, deferred, |engine| {
+        test_clock.borrow_mut().set_time(5.into());
+        engine.process_order(&mut first, account_id);
+        test_clock.borrow_mut().set_time(15.into());
+        engine.process_order(&mut later, account_id);
+        test_clock.borrow_mut().set_time(20.into());
+        engine.process_instrument_close(session_close(id, 10));
+    });
+
+    assert!(engine.order_exists(later.client_order_id()));
+    assert_eq!(
+        engine
+            .cache
+            .borrow()
+            .order(&first.client_order_id())
+            .unwrap()
+            .status(),
+        OrderStatus::Expired
+    );
+    assert_eq!(get_order_event_handler_messages(&handler).len(), 3);
+}
+
+#[rstest]
+fn test_repricing_preserves_linked_gtd_expiry_order(
+    instrument_eth_usdt: InstrumentAny,
+    account_id: AccountId,
+    #[values(false, true)] deferred: bool,
+) {
+    let id = instrument_eth_usdt.id();
+    let config = OrderMatchingEngineConfig {
+        support_gtd_orders: true,
+        ..engine_config()
+    };
+    let (mut engine, cache, _) = bracket_engine(&instrument_eth_usdt, config);
+    let [first, second] = session_pair(id, id, TimeInForce::Gtd, TimeInForce::Gtd);
+    let first_id = first.client_order_id();
+    let second_id = second.client_order_id();
+    submit_orders(&mut engine, account_id, vec![first, second]);
+    let modify = modify_order(&instrument_eth_usdt, first_id, None, Some("1490.00"));
+    run_with_dispatch(&mut engine, deferred, |engine| {
+        engine.process_modify(&modify, account_id);
+        engine.iterate(11.into(), AggressorSide::NoAggressor);
+    });
+
+    let cache = cache.borrow();
+    assert_eq!(
+        cache.order(&first_id).unwrap().price(),
+        Some(Price::from("1490.00"))
+    );
+    assert_eq!(
+        cache.order(&first_id).unwrap().status(),
+        OrderStatus::Canceled
+    );
+    assert_eq!(
+        cache.order(&second_id).unwrap().status(),
+        OrderStatus::Expired
+    );
+}
+
+#[rstest]
+fn test_expired_day_order_rejects_direct_fills(
+    instrument_eth_usdt: InstrumentAny,
+    account_id: AccountId,
+    #[values(false, true)] market: bool,
+) {
+    let id = instrument_eth_usdt.id();
+    let (mut engine, cache, handler) = bracket_engine(&instrument_eth_usdt, engine_config());
+    let mut order = if market {
+        set_l2_market(&mut engine, id, "1498.00", "1499.00");
+        OrderTestBuilder::new(OrderType::Market)
+            .instrument_id(id)
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("2.000"))
+            .time_in_force(TimeInForce::Day)
+            .submit(true)
+            .build()
+    } else {
+        session_limit(id, "DAY", TimeInForce::Day)
+            .submit(true)
+            .build()
+    };
+    engine.process_order(&mut order, account_id);
+    let order_id = order.client_order_id();
+    assert_eq!(
+        cache.borrow().order(&order_id).unwrap().leaves_qty(),
+        Quantity::from("1.000")
+    );
+    clear_order_event_handler_messages(&handler);
+    run_with_dispatch(&mut engine, true, |engine| {
+        engine.process_instrument_close(session_close(id, 10));
+        set_l2_market(engine, id, "1498.00", "1499.00");
+
+        if market {
+            engine.fill_market_order(order_id);
+        } else {
+            engine.fill_limit_order(order_id);
+        }
+    });
+
+    assert_eq!(
+        event_summaries(&get_order_event_handler_messages(&handler)),
+        vec![(OrderEventType::Expired, order_id)]
+    );
+}
+
 fn session_close(instrument_id: InstrumentId, ts_event: u64) -> InstrumentClose {
     InstrumentClose::new(
         instrument_id,
