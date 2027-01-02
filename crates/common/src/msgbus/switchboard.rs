@@ -807,6 +807,20 @@ pub fn get_signal_pattern(name: &str) -> MStr<Pattern> {
         .signal_pattern(name)
 }
 
+/// Validates that `data_type` produces a valid custom data publish topic.
+///
+/// # Errors
+///
+/// Returns an error if the derived topic contains wildcard characters (`*` or `?`).
+pub fn validate_custom_topic(data_type: &DataType) -> anyhow::Result<()> {
+    let topic = data_type.topic();
+    if topic.as_bytes().iter().any(|&b| b == b'*' || b == b'?') {
+        anyhow::bail!("Topic `value` contained invalid characters, was data.{topic}");
+    }
+
+    Ok(())
+}
+
 /// Returns subscriptions for a custom data type and its optional identifier scope.
 #[must_use]
 pub fn get_custom_subscription_topics(data_type: &DataType) -> Vec<MStr<Pattern>> {

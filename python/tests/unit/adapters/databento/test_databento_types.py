@@ -18,7 +18,10 @@ Test databento types behavior.
 
 from pathlib import Path
 
+import pytest
+
 from nautilus_trader.adapters.databento import DatabentoDataLoader
+from nautilus_trader.adapters.databento import DatabentoHistoricalClient
 from nautilus_trader.adapters.databento import DatabentoImbalance
 from nautilus_trader.adapters.databento import DatabentoStatistics
 from nautilus_trader.model import InstrumentId
@@ -84,3 +87,22 @@ def test_databento_statistics_python_roundtrip() -> None:
         assert restored.ts_recv == original.ts_recv
         assert restored.ts_init == original.ts_init
         assert restored == original
+
+
+def test_databento_set_price_precision_rejects_empty_symbol() -> None:
+    """
+    Reject invalid empty symbols in Databento price precision setters.
+    """
+    loader = DatabentoDataLoader(PUBLISHERS_FILE)
+
+    client = DatabentoHistoricalClient(
+        key="db-" + "0" * 29,
+        publishers_filepath=PUBLISHERS_FILE,
+        use_exchange_as_venue=True,
+    )
+
+    with pytest.raises(ValueError, match="empty"):
+        loader.set_price_precision("", 2)
+
+    with pytest.raises(ValueError, match="empty"):
+        client.set_price_precision("", 2)

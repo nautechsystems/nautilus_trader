@@ -21,10 +21,12 @@ from unit.adapters.example_modules import capture_data_tester_main
 from unit.adapters.example_modules import capture_exec_tester_main
 from unit.adapters.example_modules import load_example_module
 
+from nautilus_trader.adapters.dydx import DydxClientOrderIdEncoder
 from nautilus_trader.adapters.dydx import DydxDataClientConfig
 from nautilus_trader.adapters.dydx import DydxDataClientFactory
 from nautilus_trader.adapters.dydx import DydxExecutionClientConfig
 from nautilus_trader.adapters.dydx import DydxExecutionClientFactory
+from nautilus_trader.adapters.dydx import DydxHttpClient
 from nautilus_trader.adapters.dydx import DydxNetwork
 from nautilus_trader.common import Environment
 from nautilus_trader.live import LiveNode
@@ -124,3 +126,19 @@ def test_dydx_exec_tester_runs_live_orders(monkeypatch: pytest.MonkeyPatch) -> N
     assert kwargs["enable_limit_buys"] is True
     assert kwargs["enable_limit_sells"] is True
     assert captured["run_called"] is True
+
+
+def test_dydx_python_boundaries_reject_invalid_identifiers() -> None:
+    """
+    Reject invalid identifiers at dYdX Python boundaries instead of panicking.
+    """
+    encoder = DydxClientOrderIdEncoder()
+    with pytest.raises(ValueError, match="empty"):
+        encoder.encode("")
+
+    with pytest.raises(ValueError, match="empty"):
+        encoder.get("")
+
+    client = DydxHttpClient()
+    with pytest.raises(ValueError, match="empty"):
+        client.get_instrument("")

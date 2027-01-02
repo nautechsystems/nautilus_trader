@@ -624,7 +624,11 @@ impl AxHttpClient {
 
             let price = response
                 .limit_price
-                .map(|p| Price::from(p.to_string().as_str()));
+                .map(|p| {
+                    let precision = u8::try_from(p.scale()).map_err(to_pyvalue_err)?;
+                    Price::from_decimal_dp(p, precision).map_err(to_pyvalue_err)
+                })
+                .transpose()?;
 
             Python::attach(|py| price.into_py_any(py))
         })

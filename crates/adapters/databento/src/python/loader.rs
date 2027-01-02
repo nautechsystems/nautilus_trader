@@ -132,8 +132,10 @@ impl DatabentoDataLoader {
     /// the loader resolves precision per record from this cache. Definitions
     /// loaded via `Self.load_instruments` are inserted automatically.
     #[pyo3(name = "set_price_precision")]
-    fn py_set_price_precision(&mut self, symbol: &str, price_precision: u8) {
-        self.set_price_precision(Symbol::from(symbol), price_precision);
+    fn py_set_price_precision(&mut self, symbol: &str, price_precision: u8) -> PyResult<()> {
+        let symbol = Symbol::new_checked(symbol).map_err(to_pyvalue_err)?;
+        self.set_price_precision(symbol, price_precision);
+        Ok(())
     }
 
     /// Returns the cached price precisions keyed by symbol.

@@ -16,7 +16,11 @@
 Test architect ax factories behavior.
 """
 
+import json
+import threading
 from decimal import Decimal
+from http.server import BaseHTTPRequestHandler
+from http.server import HTTPServer
 
 import pytest
 from unit.adapters.example_modules import capture_data_tester_main
@@ -29,6 +33,7 @@ from nautilus_trader.adapters.architect_ax import AxDataClientFactory
 from nautilus_trader.adapters.architect_ax import AxEnvironment
 from nautilus_trader.adapters.architect_ax import AxExecutionClientConfig
 from nautilus_trader.adapters.architect_ax import AxExecutionClientFactory
+from nautilus_trader.adapters.architect_ax import AxHttpClient
 from nautilus_trader.common import Environment
 from nautilus_trader.live import LiveNode
 from nautilus_trader.live import LiveRiskEngineConfig
@@ -36,6 +41,7 @@ from nautilus_trader.model import AccountId
 from nautilus_trader.model import BarType
 from nautilus_trader.model import ClientId
 from nautilus_trader.model import InstrumentId
+from nautilus_trader.model import OrderSide
 from nautilus_trader.model import Quantity
 from nautilus_trader.model import StrategyId
 from nautilus_trader.model import TimeInForce
@@ -197,3 +203,77 @@ def test_architect_ax_exec_tester_runs_live_orders(
     assert kwargs["close_positions_on_stop"] is True
     assert kwargs["reduce_only_on_stop"] is False
     assert captured["run_called"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("limit_price", "error_pattern"),
+    [
+        (
+            "100000000000000000000000",
+            r"Overflow when scaling mantissa to fixed precision|Decimal value exceeds PriceRaw range|outside valid range",
+        ),
+        ("0.0000000000000000001", r"precision|FIXED_PRECISION"),
+    ],
+)
+async def test_preview_aggressive_limit_order_rejects_invalid_price(
+    monkeypatch: pytest.MonkeyPatch,
+    limit_price: str,
+    error_pattern: str,
+) -> None:
+    """
+    Map out-of-range and over-precision venue limit prices to ValueError.
+    """
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+    monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            content_length = int(self.headers.get("Content-Length", "0"))
+            if content_length:
+                self.rfile.read(content_length)
+
+            if self.path == "/authenticate":
+                payload = {"token": "test-token"}
+            else:
+                payload = {
+                    "filled_quantity": 1000,
+                    "remaining_quantity": 0,
+                    "limit_price": limit_price,
+                    "vwap": "1.0",
+                }
+
+            body = json.dumps(payload).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base_url = f"http://127.0.0.1:{port}"
+        client = AxHttpClient.with_credentials(
+            api_key=SMOKE_API_KEY,
+            api_secret=SMOKE_API_SECRET,
+            base_url=base_url,
+            orders_base_url=base_url,
+        )
+        await client.authenticate_auto()
+
+        with pytest.raises(ValueError, match=error_pattern):
+            await client.preview_aggressive_limit_order(
+                InstrumentId.from_str("XAG-PERP.AX"),
+                Quantity.from_int(1),
+                OrderSide.BUY,
+            )
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
