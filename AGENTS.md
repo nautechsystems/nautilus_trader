@@ -36,6 +36,17 @@ standard for correctness, reliability, testing, clarity, and maintainability.**
 
 ### Tests
 
+- Follow nearby test patterns and reuse existing fixtures where they fit. Identify the
+  [failure each new test catches](docs/developer_guide/testing.md#high-value-tests). Extend or
+  parametrize existing tests to avoid duplicate coverage.
+- Avoid bare sleeps. [Wait for asynchronous effects](docs/developer_guide/testing.md#waiting-for-asynchronous-effects)
+  on a channel, event, future, or task handle. If no suitable signal exists, use bounded polling.
+  Use `wait_until` in synchronous Rust tests, `wait_until_async` in async Rust tests with
+  `nautilus-common/live` enabled, and `eventually` in async Python tests.
+- Use controllable clocks or short configured intervals for timers, retries, and expiry. Avoid
+  assertions on elapsed wall time. Sleep for a fixed duration only when the interval itself is under test.
+- Fix intermittent failures at their source. Do not mask them with longer sleeps, weaker assertions,
+  or test retries.
 - Do not add test-only behavior, branches, attributes, or interfaces to production code.
 - Do not weaken, remove, bypass, or rewrite tests or required behavior merely to obtain a passing
   result. Fix the underlying problem and preserve the behavior the tests are intended to protect.

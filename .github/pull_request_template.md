@@ -57,6 +57,7 @@ high standard for correctness, reliability, testing, clarity, and maintainabilit
 
 - [ ] Affected code paths are already covered by the test suite
 - [ ] I added/updated tests to cover new or changed logic
+- [ ] New or changed tests each catch a distinct failure and do not use bare sleeps to [wait for asynchronous effects](https://github.com/nautechsystems/nautilus_trader/blob/develop/docs/developer_guide/testing.md#waiting-for-asynchronous-effects)
 - [ ] No logic changed (documentation, comments, or metadata only)
 
 <!-- Optional: summarize relevant automated or manual validation when it helps reviewers. Exact

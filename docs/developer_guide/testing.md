@@ -34,6 +34,23 @@ data is omitted, and prefer semantic checks over matching full messages.
 
 :::
 
+### High-value tests
+
+Before adding a test, ask **what could go wrong that the existing tests would miss?** A high-value test
+exposes a specific failure through an observable result. For a bug fix, check that the test fails for
+the expected reason before the fix and passes afterward.
+
+For example, a quote parser can swap the bid and ask sizes and still return a valid quote. Give the
+bid a size of 3 and the ask a size of 7, then assert both values on the parsed quote. Equal sizes or a
+check that parsing succeeded would miss the swap.
+
+- Look for nearby tests first. Follow established patterns and reuse fixtures, builders, and test data
+  where they fit. Keep the inputs that determine the outcome visible in the test.
+- Extend an existing test if it already exercises the behavior. Parametrize it when only the inputs
+  and expected results vary. Use a separate test when the setup or behavior differs materially.
+- Derive expected values from the contract. Calling the production calculation to compute the expected
+  result can reproduce the same bug on both sides of the assertion.
+
 ### Mechanism ladder
 
 The [Rust guide](rust.md#design-by-contract) covers runtime contracts. The order of preference is:
@@ -527,17 +544,110 @@ Use **pytest-style free functions and fixtures**. Do not use test classes.
 For Rust-specific test conventions (module structure, `#[rstest]`, parameterization),
 see the [Rust guide](rust.md#testing-conventions).
 
+## Test reliability and runtime
+
+Tests must pass in isolation, in any order, and under load. Fix intermittent failures at their source.
+Longer sleeps, weaker assertions, and test retries can hide the same failure until it affects another PR.
+
+- Isolate mutable state and clean up tasks and resources after each test. Let the OS assign a free port
+  for a local server. Make random inputs reproducible so you can replay a failure.
+- Investigate ordinary unit or integration tests that take more than five seconds. Check for unnecessary
+  waits or repeated setup. Stress tests and live venue checks can legitimately take longer.
+
+### Control time in tests
+
+Choose the clock the code under test uses. Tokio time and the Nautilus virtual clock advance independently.
+
+| Code under test                     | Test clock                            | How to control time                                                         |
+| ----------------------------------- | ------------------------------------- | --------------------------------------------------------------------------- |
+| Nautilus timers in Rust             | `VirtualClock::new()`                 | `clock.advance_time(target_ns, true)` sets the time and returns due events. |
+| Nautilus timestamps in Python       | `Clock.new_test()`                    | `clock.set_time(target_ns)` sets the timestamp without firing timers.       |
+| Tokio timeouts, retries, and sleeps | `#[tokio::test(start_paused = true)]` | `tokio::time::advance(duration).await` advances the test runtime's clock.   |
+
+In Rust, `VirtualClock::advance_time` returns due events without running their callbacks. To test callback
+effects, pass the events to `clock.match_handlers(events)` and call `handler.callback.call(handler.event)`
+for each handler.
+
+For Tokio tests, enable the `test-util` feature. Pausing time affects only the test's current-thread
+runtime. Tasks on the separate Nautilus live runtime (`get_runtime()`) still use real time.
+
+- Let the task register its timer before calling `advance`. Tokio rounds fractional millisecond deadlines
+  up to the next millisecond tick. Advance to that tick and wait for the task to process the expiry.
+  When order matters, step through distinct ticks one at a time. A single jump can make several timers
+  ready at once.
+- Paused Tokio time can advance to the next timer when the runtime is idle. If time must stay fixed,
+  poll the condition with `tokio::task::yield_now().await` and a bounded `std::time::Instant` deadline.
+  The sleeps in `wait_until_async` can advance the clock past the boundary under test.
+- If time is paused, call `tokio::time::resume()` before using `tokio::time::timeout` to bound real I/O
+  or work on another runtime. Otherwise, the timeout can expire before that work has a chance to finish.
+
+If you cannot control the clock, configure a short interval that preserves the behavior under test.
+Avoid assertions on elapsed wall time.
+
 ## Waiting for asynchronous effects
 
-In Rust tests, prefer a notification channel or another event owned by the test over repeated
-condition evaluation:
+Avoid bare sleeps such as `tokio::time::sleep(Duration::from_millis(500)).await` or `await asyncio.sleep(0.5)`.
+They waste time when the work finishes early and fail intermittently when a busy runner takes longer.
+Use a timeout that allows for a loaded CI runner and stop waiting as soon as the effect occurs.
 
-1. Subscribe before reading the authoritative state.
-1. Recheck it after every notification so a transition between the read and the await cannot be missed.
+### Wait for an event
 
-When no suitable signal exists, use `wait_until_async(...)` from `nautilus_common::testing`. It stops as soon
-as the condition succeeds and applies a bounded timeout. Use a fixed sleep only when the time window itself is
-under test.
+Prefer a channel, event, future, or task handle the test owns. For example, if a mock server forwards
+subscription requests to a channel or queue, wait for the request and check its contents.
+
+```rust tab="Rust"
+use std::time::Duration;
+
+let request = tokio::time::timeout(Duration::from_secs(5), requests.recv())
+    .await
+    .expect("timed out waiting for a subscription request");
+assert_eq!(request, Some(expected));
+```
+
+```python tab="Python"
+import asyncio
+
+async with asyncio.timeout(5):
+    request = await requests.get()
+
+assert request == expected
+```
+
+If a notification only signals that state may have changed, subscribe before reading the authoritative
+state. Recheck it after every notification so you cannot miss a transition between reading and waiting.
+
+### Poll when no suitable signal exists
+
+In Rust, import `wait_until` (synchronous tests) or `wait_until_async` (async tests) from
+`nautilus_common::testing`. The async function requires `nautilus-common/live`.
+In Python, pass a synchronous predicate to `eventually`.
+For example, while a node starts concurrently, wait for its handle to report that it is running.
+
+```rust tab="Rust"
+use std::time::Duration;
+
+use nautilus_common::testing::wait_until_async;
+
+wait_until_async(|| async { handle.is_running() }, Duration::from_secs(10)).await;
+```
+
+```python tab="Python"
+from nautilus_trader.testkit.functions import eventually
+
+await eventually(lambda: handle.is_running, timeout_secs=10.0)
+```
+
+### Check that an event did not occur
+
+A request handler can return while a background task is still sending messages. Before asserting that
+no event arrived, wait for a signal that rules out any further delivery from that request.
+Use a later message on the same channel as that signal only if the protocol guarantees that every
+event from the request arrives before that message. Check all preceding messages for the unwanted event.
+
+If the guarantee is that no event occurs during a specific interval, observe the entire interval.
+Use a [controllable clock](#control-time-in-tests) and preserve the order of intermediate timers.
+Jumping straight to a cancellation deadline can hide an earlier retry. Use a fixed sleep only when
+the elapsed window itself is under test.
 
 ## Mocks
 

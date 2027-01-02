@@ -168,6 +168,27 @@ Follow the established coding practices in the
 follow the style guide in `docs/developer_guide/docs.md` (use sentence case for headings H2 and
 below).
 
+### Test quality and reliability
+
+Check what nearby tests already cover. Follow established patterns and reuse fixtures where they fit.
+Each [new test](docs/developer_guide/testing.md#high-value-tests) should catch a specific failure that
+existing tests would miss. Extend or parametrize an existing test when only the inputs and expected
+results change.
+
+Keep tests fast, isolated, and reliable on busy CI runners.
+
+- Avoid bare sleeps. [Wait for asynchronous effects](docs/developer_guide/testing.md#waiting-for-asynchronous-effects)
+  through a channel, event, future, or task handle.
+- If no suitable signal exists, poll with a timeout that allows for load and return as soon as the
+  condition holds. In Rust, import `wait_until` (synchronous tests) or `wait_until_async` (async tests)
+  from `nautilus_common::testing`. The async function requires `nautilus-common/live`. In async Python
+  tests, use `eventually` from `nautilus_trader.testkit.functions`.
+- Prefer a controllable clock for time-dependent behavior. Reserve fixed sleeps for tests of the
+  elapsed interval itself.
+
+**Fix any flakiness your PR introduces or makes worse before merging, even if CI passes.** Address the
+cause instead of extending sleeps, weakening assertions, or retrying tests.
+
 ## Before you open a PR
 
 ### Prepare a review-ready change
