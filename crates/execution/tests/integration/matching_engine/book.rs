@@ -1929,6 +1929,6 @@ fn test_pause_and_suspend_only_change_open_market(
 ) {
     let (mut engine, _) = custom_book_engine(BookType::L2_MBP, false, false);
     engine.market_status = initial;
-    engine.process_status(action);
+    engine.process_status(action, UnixNanos::default());
     assert_eq!(engine.market_status, expected);
 }

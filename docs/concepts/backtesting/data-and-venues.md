@@ -48,6 +48,22 @@ before relying on results that depend on spread, exact intrabar order, tight exi
 position.
 :::
 
+### Session boundaries
+
+To expire `DAY` orders, include one of the following events for each instrument at session end:
+
+- An `InstrumentStatus` with action `CLOSE` or `POST_CLOSE`. This also stops matching until a
+  `PRE_OPEN` or `TRADING` status reopens the market.
+- An `InstrumentClose` with type `END_OF_SESSION`. This reports a closing price without changing
+  the market status.
+
+The matching engine expires the unfilled quantity of each working `DAY` order. A delayed report
+uses the event time to select orders, so it leaves later orders alone. An older status cannot
+override a newer market state.
+
+Use `PAUSE`, `HALT`, or `SUSPEND` for an interruption within the session. The matching engine does
+not infer a session boundary from a change of date, a daily bar, or a settlement price.
+
 ## Venues
 
 When initializing a backtest venue, specify its internal order `book_type` for execution processing:

@@ -85,7 +85,7 @@ fn test_trailing_stop_does_not_trail_while_market_not_open(
     clear_order_event_handler_messages(&handler);
 
     // A higher bid while the market is not open, then command-settlement iterate on reopen
-    engine.process_status(action);
+    engine.process_status(action, UnixNanos::default());
     engine.process_quote_tick(&quote("1001.25", "1001.50", 2));
 
     // GTD expiry still runs while the market is not open
@@ -96,7 +96,7 @@ fn test_trailing_stop_does_not_trail_while_market_not_open(
             .any(|event| matches!(event, OrderEventAny::Expired(e) if e.client_order_id == gtd_id))
     );
 
-    engine.process_status(MarketStatusAction::Trading);
+    engine.process_status(MarketStatusAction::Trading, UnixNanos::default());
     engine.iterate(UnixNanos::from(2), AggressorSide::NoAggressor);
     engine.process_quote_tick(&quote("1000.50", "1000.75", 3));
 
@@ -243,13 +243,13 @@ fn test_trailing_stop_reopen_requires_fresh_channel_data(
     engine.process_order(&mut last_or_bid_ask_order, account_id);
     clear_order_event_handler_messages(&handler);
 
-    engine.process_status(MarketStatusAction::Close);
+    engine.process_status(MarketStatusAction::Close, UnixNanos::default());
     engine.process_quote_tick(&quote("1001.25", "1001.50", 2));
     engine.process_trade_tick(&trade("1001.25", 2));
     engine.process_mark_price(&mark("1001.25", 2));
 
     // Reopen + iterate + unrelated channel updates must not activate or trail from closure prices
-    engine.process_status(MarketStatusAction::Trading);
+    engine.process_status(MarketStatusAction::Trading, UnixNanos::default());
     engine.iterate(UnixNanos::from(3), AggressorSide::NoAggressor);
     engine.process_mark_price(&mark("1000.50", 4));
 
@@ -425,14 +425,14 @@ fn test_trailing_stop_follows_l2_level_updated_after_reopen(
     submit_bid_ask_trailing_stop(&mut engine, instrument_id, OrderSide::Buy, account_id);
     clear_order_event_handler_messages(&handler);
 
-    engine.process_status(MarketStatusAction::Close);
+    engine.process_status(MarketStatusAction::Close, UnixNanos::default());
     engine
         .process_order_book_delta(&delta(BookAction::Add, OrderSide::Sell, "100.00", "10.000"))
         .unwrap();
     engine
         .process_order_book_delta(&delta(BookAction::Add, OrderSide::Sell, "110.00", "10.000"))
         .unwrap();
-    engine.process_status(MarketStatusAction::Trading);
+    engine.process_status(MarketStatusAction::Trading, UnixNanos::default());
     engine.iterate(UnixNanos::from(1), AggressorSide::NoAggressor);
     if update_level {
         engine
@@ -495,9 +495,9 @@ fn test_trailing_stop_ignores_out_of_order_l1_depth_after_reopen(
     submit_bid_ask_trailing_stop(&mut engine, instrument_id, OrderSide::Sell, account_id);
     clear_order_event_handler_messages(&handler);
 
-    engine.process_status(MarketStatusAction::Close);
+    engine.process_status(MarketStatusAction::Close, UnixNanos::default());
     engine.process_quote_tick(&quote("1001.25", "1001.50", 3));
-    engine.process_status(MarketStatusAction::Trading);
+    engine.process_status(MarketStatusAction::Trading, UnixNanos::default());
 
     // The book skips a depth older than the closure quote, which stays in the book
     engine
@@ -564,9 +564,9 @@ fn test_trailing_stop_follows_trades_after_reopen(
     submit_bid_ask_trailing_stop(&mut engine, instrument_id, OrderSide::Sell, account_id);
     clear_order_event_handler_messages(&handler);
 
-    engine.process_status(MarketStatusAction::Close);
+    engine.process_status(MarketStatusAction::Close, UnixNanos::default());
     engine.process_quote_tick(&quote("1001.25", "1001.50", 2));
-    engine.process_status(MarketStatusAction::Trading);
+    engine.process_status(MarketStatusAction::Trading, UnixNanos::default());
 
     // A buyer trade below the closure bid leaves that bid in place
     engine.process_trade_tick(&trade("1000.50", AggressorSide::Buy, 3));
@@ -638,7 +638,7 @@ fn test_trailing_stop_reopen_follows_repeated_depth_trade(
         .build();
     engine.process_order(&mut order, account_id);
     clear_order_event_handler_messages(&handler);
-    engine.process_status(MarketStatusAction::Close);
+    engine.process_status(MarketStatusAction::Close, UnixNanos::default());
 
     let (bid, ask, price, aggressor, trigger, limit) = match side {
         OrderSide::Sell => (
@@ -665,7 +665,7 @@ fn test_trailing_stop_reopen_follows_repeated_depth_trade(
     engine
         .process_order_book_delta(&delta(OrderSide::Sell, ask, 2))
         .unwrap();
-    engine.process_status(MarketStatusAction::Trading);
+    engine.process_status(MarketStatusAction::Trading, UnixNanos::default());
 
     let trade = TradeTick::new(
         instrument_id,
@@ -765,7 +765,7 @@ fn test_trailing_stop_reopen_tracks_accepted_delta(
         .unwrap();
     submit_bid_ask_trailing_stop(&mut engine, instrument_id, side, account_id);
     clear_order_event_handler_messages(&handler);
-    engine.process_status(MarketStatusAction::Close);
+    engine.process_status(MarketStatusAction::Close, UnixNanos::default());
 
     let (bid, ask, book_side, price, trigger) = match side {
         OrderSide::Buy => ("998.50", "998.75", OrderSide::Sell, "998.75", "999.25"),
@@ -782,7 +782,7 @@ fn test_trailing_stop_reopen_tracks_accepted_delta(
         .get_book()
         .get_orders_at_level(Price::from(price), side)[0]
         .order_id;
-    engine.process_status(MarketStatusAction::Trading);
+    engine.process_status(MarketStatusAction::Trading, UnixNanos::default());
     let mut update = delta(book_side, price, id);
     update.action = action;
     if resolve_side {
@@ -919,9 +919,9 @@ fn test_trailing_stop_reopen_waits_for_trade_after_maker_fill(
     }
 
     clear_order_event_handler_messages(&handler);
-    engine.process_status(MarketStatusAction::Close);
+    engine.process_status(MarketStatusAction::Close, UnixNanos::default());
     engine.process_quote_tick(&quote(closed_bid, closed_ask, 2));
-    engine.process_status(MarketStatusAction::Trading);
+    engine.process_status(MarketStatusAction::Trading, UnixNanos::default());
     engine.iterate(UnixNanos::from(3), AggressorSide::NoAggressor);
 
     let events = get_order_event_handler_messages(&handler);
@@ -1020,7 +1020,7 @@ fn test_trailing_stop_reopen_resolves_batch_updates_in_order(
         .unwrap();
     submit_bid_ask_trailing_stop(&mut engine, instrument_id, OrderSide::Sell, account_id);
     clear_order_event_handler_messages(&handler);
-    engine.process_status(MarketStatusAction::Close);
+    engine.process_status(MarketStatusAction::Close, UnixNanos::default());
     engine
         .process_order_book_delta(&delta(
             BookAction::Update,
@@ -1061,7 +1061,7 @@ fn test_trailing_stop_reopen_resolves_batch_updates_in_order(
             .unwrap();
     }
 
-    engine.process_status(MarketStatusAction::Trading);
+    engine.process_status(MarketStatusAction::Trading, UnixNanos::default());
     let mut update = delta(BookAction::Update, OrderSide::Buy, "1001.25", "9.000", id);
     update.order.side = None;
 
@@ -1151,7 +1151,7 @@ fn test_trailing_stop_reopen_submission_waits_for_its_channel(
     engine.process_quote_tick(&quote("1000.00", 1));
     engine.process_trade_tick(&trade("1000.00", 1));
     engine.process_mark_price(&mark("1000.00", 1));
-    engine.process_status(MarketStatusAction::Close);
+    engine.process_status(MarketStatusAction::Close, UnixNanos::default());
 
     let create_order = |id: &str| {
         OrderTestBuilder::new(order_type)
@@ -1186,7 +1186,7 @@ fn test_trailing_stop_reopen_submission_waits_for_its_channel(
         engine.process_quote_tick(&quote(price, ts));
         engine.process_trade_tick(&trade(price, ts));
         engine.process_mark_price(&mark(price, ts));
-        engine.process_status(MarketStatusAction::Trading);
+        engine.process_status(MarketStatusAction::Trading, UnixNanos::default());
 
         if ts == 2 {
             order = create_order("O-19700101-000000-001-001-2");
@@ -1211,7 +1211,7 @@ fn test_trailing_stop_reopen_submission_waits_for_its_channel(
             vec![Price::from(expected_trigger)]
         );
         clear_order_event_handler_messages(&handler);
-        engine.process_status(MarketStatusAction::Close);
+        engine.process_status(MarketStatusAction::Close, UnixNanos::default());
     }
 }
 
@@ -1259,9 +1259,9 @@ fn test_trailing_stop_reopen_accepts_bar_prices(
     send_bars(&mut engine, "1000.00", 1);
     submit_bid_ask_trailing_stop(&mut engine, instrument_id, OrderSide::Sell, account_id);
     clear_order_event_handler_messages(&handler);
-    engine.process_status(MarketStatusAction::Close);
+    engine.process_status(MarketStatusAction::Close, UnixNanos::default());
     send_bars(&mut engine, "1001.25", 2);
-    engine.process_status(MarketStatusAction::Trading);
+    engine.process_status(MarketStatusAction::Trading, UnixNanos::default());
     engine.iterate(UnixNanos::from(2), AggressorSide::NoAggressor);
     assert_eq!(get_updated_trigger_prices(&handler), vec![]);
     send_bars(&mut engine, "1001.25", 3);
@@ -1292,8 +1292,8 @@ fn test_trailing_stop_reset_clears_reopen_freshness(
     );
 
     let _handler = order_event_handler_with_cache(Rc::clone(&cache));
-    engine.process_status(MarketStatusAction::Close);
-    engine.process_status(MarketStatusAction::Trading);
+    engine.process_status(MarketStatusAction::Close, UnixNanos::default());
+    engine.process_status(MarketStatusAction::Trading, UnixNanos::default());
     engine.reset();
     engine.process_quote_tick(&QuoteTick::new(
         instrument_id,
@@ -1352,7 +1352,7 @@ fn test_trailing_stop_reopen_accepts_depth_snapshot(
         .unwrap();
     submit_bid_ask_trailing_stop(&mut engine, instrument_id, side, account_id);
     clear_order_event_handler_messages(&handler);
-    engine.process_status(MarketStatusAction::Close);
+    engine.process_status(MarketStatusAction::Close, UnixNanos::default());
 
     let (bid, ask, trigger) = match side {
         OrderSide::Buy => ("998.50", "998.75", "999.25"),
@@ -1362,7 +1362,7 @@ fn test_trailing_stop_reopen_accepts_depth_snapshot(
     engine
         .process_order_book_depth(&depth_snapshot(instrument_id, Some(bid), Some(ask), 2, 2))
         .unwrap();
-    engine.process_status(MarketStatusAction::Trading);
+    engine.process_status(MarketStatusAction::Trading, UnixNanos::default());
     engine.iterate(UnixNanos::from(2), AggressorSide::NoAggressor);
     assert_eq!(get_updated_trigger_prices(&handler), vec![]);
     engine
@@ -1416,9 +1416,9 @@ fn test_trailing_stop_reopen_uses_zero_volume_bar_price(
         .build();
     engine.process_order(&mut order, account_id);
     clear_order_event_handler_messages(&handler);
-    engine.process_status(MarketStatusAction::Close);
+    engine.process_status(MarketStatusAction::Close, UnixNanos::default());
     engine.process_bar(&bar("1001.25", 2));
-    engine.process_status(MarketStatusAction::Trading);
+    engine.process_status(MarketStatusAction::Trading, UnixNanos::default());
     engine.iterate(UnixNanos::from(2), AggressorSide::NoAggressor);
     assert_eq!(get_updated_trigger_prices(&handler), vec![]);
     engine.process_bar(&bar("1001.50", 3));
@@ -1471,7 +1471,7 @@ fn test_trailing_stop_reopen_follows_one_sided_bar_leg(
         .build();
     engine.process_order(&mut order, account_id);
     clear_order_event_handler_messages(&handler);
-    engine.process_status(MarketStatusAction::Close);
+    engine.process_status(MarketStatusAction::Close, UnixNanos::default());
 
     let (bid, ask, bid_high, bid_low, ask_high, ask_low, bid_volume, ask_volume, trigger) =
         match side {
@@ -1486,7 +1486,7 @@ fn test_trailing_stop_reopen_follows_one_sided_bar_leg(
         };
 
     engine.process_quote_tick(&quote(bid, ask, 2));
-    engine.process_status(MarketStatusAction::Trading);
+    engine.process_status(MarketStatusAction::Trading, UnixNanos::default());
     for (source, open, high, low, volume) in [
         ("BID", bid, bid_high, bid_low, bid_volume),
         ("ASK", ask, ask_high, ask_low, ask_volume),
@@ -1672,7 +1672,7 @@ fn test_trailing_stop_reopen_uses_last_with_stale_depth(
     }
 
     clear_order_event_handler_messages(&handler);
-    engine.process_status(MarketStatusAction::Close);
+    engine.process_status(MarketStatusAction::Close, UnixNanos::default());
     engine
         .process_order_book_delta(&OrderBookDelta::clear(
             instrument_id,
@@ -1695,7 +1695,7 @@ fn test_trailing_stop_reopen_uses_last_with_stale_depth(
     engine
         .process_order_book_delta(&delta(OrderSide::Sell, ask, 2))
         .unwrap();
-    engine.process_status(MarketStatusAction::Trading);
+    engine.process_status(MarketStatusAction::Trading, UnixNanos::default());
     engine.iterate(UnixNanos::from(2), AggressorSide::NoAggressor);
     assert_eq!(get_order_event_handler_messages(&handler).len(), 0);
 

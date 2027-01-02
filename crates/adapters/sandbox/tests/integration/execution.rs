@@ -11103,6 +11103,93 @@ fn cache_market_ticks(
 }
 
 #[rstest]
+fn test_cross_instrument_oco_cancels_before_next_list_leg(
+    trader_id: TraderId,
+    account_id: AccountId,
+    instrument: InstrumentAny,
+    #[values(false, true)] deferred: bool,
+) {
+    *msgbus::get_message_bus().borrow_mut() = MessageBus::default();
+    let InstrumentAny::CryptoPerpetual(first) = &instrument else {
+        panic!("Expected perpetual");
+    };
+    let other = InstrumentAny::CryptoPerpetual(CryptoPerpetual {
+        id: InstrumentId::from("BTCUSDT-PERP.BINANCE"),
+        ..first.clone()
+    });
+    let mut context = create_test_context(trader_id, account_id, instrument.id().venue);
+    let events = capture_order_events(context.cache.clone(), deferred);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ExecutionEvent>();
+    if deferred {
+        nautilus_common::live::runner::replace_exec_event_sender(tx);
+        context.client.start().unwrap();
+    }
+
+    for asset in [&instrument, &other] {
+        context
+            .cache
+            .borrow_mut()
+            .add_instrument(asset.clone())
+            .unwrap();
+        let mut quote = create_quote_tick(asset.id(), 1499.0, 1500.0);
+        quote.ask_size = Quantity::from("0.500");
+        context.client.process_quote_tick(&quote).unwrap();
+    }
+    let first_id = ClientOrderId::from("LIMIT");
+    let second_id = ClientOrderId::from("MARKET");
+    let limit = oco_limit(&instrument, first_id, second_id, "1500.00", 1.into());
+    let market = OrderTestBuilder::new(OrderType::Market)
+        .instrument_id(other.id())
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("0.500"))
+        .client_order_id(second_id)
+        .contingency_type(ContingencyType::Oco)
+        .linked_order_ids(vec![first_id])
+        .build();
+    let orders = [limit, market];
+    for order in &orders {
+        context
+            .cache
+            .borrow_mut()
+            .add_order(order.clone(), None, None, false)
+            .unwrap();
+    }
+    context
+        .client
+        .submit_order_list(create_submit_order_list(
+            trader_id,
+            context.client.client_id(),
+            instrument.id(),
+            &orders,
+        ))
+        .unwrap();
+
+    if deferred {
+        for event in drain_order_events(&mut rx) {
+            context.cache.borrow_mut().update_order(&event).unwrap();
+            events.borrow_mut().push(event);
+        }
+    }
+
+    let cache = context.cache.borrow();
+    let first = cache.order(&first_id).unwrap();
+    assert_eq!(first.status(), OrderStatus::PartiallyFilled);
+    assert_eq!(first.filled_qty(), Quantity::from("0.500"));
+    assert_eq!(
+        cache.order(&second_id).unwrap().status(),
+        OrderStatus::Canceled
+    );
+    assert_eq!(
+        events
+            .borrow()
+            .iter()
+            .filter(|e| matches!(e, OrderEventAny::Canceled(_)))
+            .count(),
+        1
+    );
+}
+
+#[rstest]
 #[case::first_fill(false)]
 #[case::full_trigger(true)]
 fn test_cross_instrument_oto_release_uses_child_market(
@@ -11664,14 +11751,17 @@ fn capture_order_events(
 }
 
 #[rstest]
-#[case::direct("direct")]
-#[case::instrument_update("instrument_update")]
-#[case::instrument_close("instrument_close")]
+#[case::direct("direct", TimeInForce::Gtc, OrderStatus::Canceled)]
+#[case::instrument_update("instrument_update", TimeInForce::Gtc, OrderStatus::Canceled)]
+#[case::instrument_close("instrument_close", TimeInForce::Gtc, OrderStatus::Canceled)]
+#[case::session_close("session_close", TimeInForce::Day, OrderStatus::Expired)]
 fn test_cross_instrument_oto_cancel_does_not_replay_cached_market(
     trader_id: TraderId,
     account_id: AccountId,
     instrument: InstrumentAny,
     #[case] cause: &str,
+    #[case] time_in_force: TimeInForce,
+    #[case] parent_status: OrderStatus,
 ) {
     *msgbus::get_message_bus().borrow_mut() = MessageBus::default();
 
@@ -11706,6 +11796,7 @@ fn test_cross_instrument_oto_cancel_does_not_replay_cached_market(
     let child_id = ClientOrderId::from("OTO-CANCEL-CHILD");
     let resting_id = ClientOrderId::from("RESTING");
     let parent = OrderTestBuilder::new(OrderType::Limit)
+        .time_in_force(time_in_force)
         .trader_id(trader_id)
         .instrument_id(instrument.id())
         .client_order_id(parent_id)
@@ -11802,6 +11893,24 @@ fn test_cross_instrument_oto_cancel_does_not_replay_cached_market(
         "instrument_close" => {
             publish_expired_close(&context.test_clock, &instrument, Price::from("1500.00"), 2);
         }
+        "session_close" => {
+            context.test_clock.borrow_mut().set_time(2.into());
+            let status = InstrumentStatus::new(
+                instrument.id(),
+                MarketStatusAction::Close,
+                2.into(),
+                2.into(),
+                None,
+                None,
+                None,
+                None,
+                None,
+            );
+            msgbus::publish_any(
+                nautilus_common::msgbus::switchboard::get_instrument_status_topic(instrument.id()),
+                &status,
+            );
+        }
         _ => unreachable!(),
     }
 
@@ -11831,7 +11940,7 @@ fn test_cross_instrument_oto_cancel_does_not_replay_cached_market(
     );
     assert_eq!(
         context.cache.borrow().order(&parent_id).unwrap().status(),
-        OrderStatus::Canceled
+        parent_status
     );
     assert_eq!(
         context.cache.borrow().order(&child_id).unwrap().status(),

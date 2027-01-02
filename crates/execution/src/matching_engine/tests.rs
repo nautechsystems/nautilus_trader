@@ -2648,7 +2648,7 @@ fn test_deferred_canceled_oto_child_lifecycle(#[case] cache_missing: bool, #[cas
         assert_eq!(
             engine
                 .orders
-                .closed_oto_order_ids
+                .pending_terminal_order_ids
                 .borrow()
                 .iter()
                 .copied()
@@ -2679,7 +2679,7 @@ fn test_deferred_canceled_oto_child_lifecycle(#[case] cache_missing: bool, #[cas
         engine.iterate(UnixNanos::from(4), AggressorSide::NoAggressor);
     }
 
-    assert!(engine.orders.closed_oto_order_ids.borrow().is_empty());
+    assert!(engine.orders.pending_terminal_order_ids.borrow().is_empty());
 }
 
 #[rstest]
@@ -7747,7 +7747,7 @@ fn test_parent_modify_does_not_resize_canceled_oto_child() {
     assert!(
         !engine
             .orders
-            .closed_oto_order_ids
+            .pending_terminal_order_ids
             .borrow()
             .contains(&child_id)
     );
@@ -8730,7 +8730,7 @@ fn test_restore_open_order_respects_oto_terminal(#[case] terminal: Option<OrderE
     let captured = events.clone();
     engine.set_event_handler(Rc::new(move |event| captured.borrow_mut().push(event)));
     match terminal {
-        Some(OrderEventType::Expired) => engine.expire_order(&child),
+        Some(OrderEventType::Expired) => engine.expire_order(&child, &[]),
         Some(_) => engine.cancel_order(&child, None),
         None => {
             let accepted =

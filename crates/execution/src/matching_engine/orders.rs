@@ -19,7 +19,7 @@ use std::{cell::RefCell, collections::VecDeque, rc::Rc};
 
 use indexmap::{IndexMap, IndexSet};
 use nautilus_common::cache::Cache;
-use nautilus_core::UUID4;
+use nautilus_core::{UUID4, UnixNanos};
 use nautilus_model::{
     events::{OrderTriggered, OrderUpdated},
     identifiers::{AccountId, ClientOrderId, InstrumentId},
@@ -48,13 +48,15 @@ pub(super) struct PendingTrigger {
 /// Each engine keeps its own book, pending fills, and fee evaluation.
 #[derive(Clone, Debug, Default)]
 pub struct MatchingOrders {
+    // Session boundaries can affect linked orders working on other instruments.
+    pub(super) working_since: Rc<RefCell<IndexMap<ClientOrderId, UnixNanos>>>,
     pub(super) pending_updates: Rc<RefCell<IndexMap<ClientOrderId, Vec<OrderUpdated>>>>,
     pub(super) pending_triggers: Rc<RefCell<IndexMap<ClientOrderId, PendingTrigger>>>,
     pub(super) cached_filled_qty: Rc<RefCell<IndexMap<ClientOrderId, Quantity>>>,
     pub(super) pending_oto_order_ids: Rc<RefCell<IndexSet<ClientOrderId>>>,
     pub(super) released_oto_order_ids: Rc<RefCell<IndexSet<ClientOrderId>>>,
     pub(super) rejected_oto_parent_ids: Rc<RefCell<IndexSet<ClientOrderId>>>,
-    pub(super) closed_oto_order_ids: Rc<RefCell<IndexSet<ClientOrderId>>>,
+    pub(super) pending_terminal_order_ids: Rc<RefCell<IndexSet<ClientOrderId>>>,
     pub(super) commands: Rc<RefCell<VecDeque<OtoCommand>>>,
 }
 
@@ -78,7 +80,7 @@ pub enum OtoCommand {
         quantity: Quantity,
         causation_id: Option<UUID4>,
     },
-    /// Cancels a child ahead of all queued commands.
+    /// Cancels a linked order ahead of all queued commands.
     ///
     /// `cancel_contingencies` controls cancellation of linked orders. The cascade skips the linked
     /// order IDs in `excluded`.
@@ -139,13 +141,14 @@ impl MatchingOrders {
                 .is_some_and(|order| order.instrument_id() != instrument_id)
         };
 
+        self.working_since.borrow_mut().retain(|id, _| keep(id));
         self.pending_updates.borrow_mut().retain(|id, _| keep(id));
         self.pending_triggers.borrow_mut().retain(|id, _| keep(id));
         self.cached_filled_qty.borrow_mut().retain(|id, _| keep(id));
         self.pending_oto_order_ids.borrow_mut().retain(keep);
         self.released_oto_order_ids.borrow_mut().retain(keep);
         self.rejected_oto_parent_ids.borrow_mut().retain(keep);
-        self.closed_oto_order_ids.borrow_mut().retain(keep);
+        self.pending_terminal_order_ids.borrow_mut().retain(keep);
         self.commands.borrow_mut().retain(|command| {
             command.instrument_id() != instrument_id && !matches!(command,
                 OtoCommand::Release { parent_instrument_id, .. } if *parent_instrument_id == instrument_id)
@@ -229,10 +232,11 @@ mod tests {
                 .cached_filled_qty
                 .borrow_mut()
                 .insert(id, Quantity::from(qty));
+            orders.working_since.borrow_mut().insert(id, 1.into());
             orders.pending_oto_order_ids.borrow_mut().insert(id);
             orders.released_oto_order_ids.borrow_mut().insert(id);
             orders.rejected_oto_parent_ids.borrow_mut().insert(id);
-            orders.closed_oto_order_ids.borrow_mut().insert(id);
+            orders.pending_terminal_order_ids.borrow_mut().insert(id);
         }
 
         orders.commands.borrow_mut().push_back(OtoCommand::Release {
@@ -267,6 +271,10 @@ mod tests {
 
         orders.reset(first, &cache);
         assert_eq!(
+            *orders.working_since.borrow(),
+            IndexMap::from([(second_id, UnixNanos::from(1))])
+        );
+        assert_eq!(
             *orders.pending_updates.borrow(),
             IndexMap::from([(second_id, vec![update])])
         );
@@ -291,7 +299,7 @@ mod tests {
             IndexSet::from([second_id])
         );
         assert_eq!(
-            *orders.closed_oto_order_ids.borrow(),
+            *orders.pending_terminal_order_ids.borrow(),
             IndexSet::from([second_id])
         );
 

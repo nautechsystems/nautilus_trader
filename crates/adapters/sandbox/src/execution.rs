@@ -1504,22 +1504,11 @@ impl SandboxInner {
     fn process_instrument_status(&mut self, status: &InstrumentStatus) {
         let instrument_id = status.instrument_id;
 
-        if let Some(engine) = self.matching_engines.get_mut(&instrument_id) {
-            engine.process_status(status.action);
-            return;
-        }
-
-        let instrument = self.cache.borrow().instrument(&instrument_id).cloned();
-        if let Some(instrument) = instrument {
-            self.ensure_matching_engine(&instrument);
-
-            if let Some(engine) = self.matching_engines.get_mut(&instrument_id) {
-                engine.process_status(status.action);
-            }
-        } else {
-            log::warn!(
-                "Ignoring instrument status for {instrument_id}: instrument missing from cache",
-            );
+        if self.ensure_engine_for(instrument_id)
+            && let Some(engine) = self.matching_engines.get_mut(&instrument_id)
+        {
+            engine.process_status(status.action, status.ts_event);
+            self.drain_oto_commands();
         }
     }
 
@@ -1807,7 +1796,7 @@ impl SandboxInner {
             let instrument = self.cache.borrow().instrument(&instrument_id).cloned();
             let Some(instrument) = instrument else {
                 log::warn!(
-                    "Cannot process command for {instrument_id}: instrument missing from cache",
+                    "Cannot initialize matching engine for {instrument_id}: instrument missing from cache",
                 );
                 return false;
             };
@@ -1877,6 +1866,8 @@ impl SandboxInner {
                     self.account_id,
                     Some(cmd.command_id),
                 );
+                // A fill can cancel a later leg on a different instrument.
+                self.drain_oto_commands();
             }
         }
 
@@ -1884,7 +1875,6 @@ impl SandboxInner {
             self.sync_expired_cleanup_many(&cleanup_instrument_ids);
         }
 
-        self.drain_oto_commands();
         unresolved
     }
 
