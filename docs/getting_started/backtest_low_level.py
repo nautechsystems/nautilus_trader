@@ -11,9 +11,8 @@
 # %% [markdown]
 # ## Prerequisites
 # - Python 3.13-3.15
-# - [NautilusTrader](https://pypi.org/project/nautilus_trader/) 2.x installed
-#   (`pip install -U --pre nautilus_trader`). Include `--pre` while 2.x ships as
-#   `2.0.0rcN` so pip considers release candidates.
+# - A [matching NautilusTrader build](installation#match-examples-to-your-build) that
+#   exports `TwapAlgorithm` from `nautilus_trader.trading`. The `2.0.0rc12` wheel lacks this class.
 # - pandas (`pip install pandas`), used by the reports at the end. The wheel
 #   declares no runtime dependencies.
 

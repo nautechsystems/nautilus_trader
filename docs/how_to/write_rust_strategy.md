@@ -8,6 +8,10 @@ For background on strategy concepts and order management, see the
 [Strategies](../concepts/strategies.md) and [Rust](../concepts/rust.md)
 concept guides.
 
+Use the [`develop` Git dependencies](../concepts/rust.md#project-setup) for the order builders
+in this guide. Keep all Nautilus crates on the same source. The `0.71` crates use positional
+arguments instead. See the [strategy example for 0.71.0](https://github.com/nautechsystems/nautilus_trader/blob/v2.0.0rc12/docs/how_to/write_rust_strategy.md).
+
 ## Define the struct
 
 A strategy stores a `StrategyCore` field for runtime wiring. Normal strategy

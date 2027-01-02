@@ -44,6 +44,8 @@ the drive path in `DataCatalogConfig.path`.
 
 | Setting                          | Default | Meaning                                                   |
 | -------------------------------- | ------- | --------------------------------------------------------- |
+| `flush_interval_ms`              | 1000    | Positive interval in milliseconds, checked on writes.     |
+| `replace_existing`               | `false` | Keep the existing run directory when opening the writer.  |
 | `promotion_interval_ms`          | Unset   | No interval-based promotion; must be positive when set.   |
 | `promote_on_close`               | `true`  | Promote staged files when the sink closes.                |
 | `delete_feather_after_promotion` | `false` | Retain source Feather files after a successful promotion. |
@@ -133,7 +135,8 @@ column, which promotion uses to write each identifier's catalog directory. Promo
 column, so promoted files have the same schema as files written directly to the catalog.
 
 A flush appends the records buffered since the previous flush to the open file without starting a new
-file. Promotion first seals the open files, so each promotion takes the
+file. The writer checks `flush_interval_ms` on writes. It starts no separate flush timer, so a quiet
+stream can leave rows buffered beyond that interval. Promotion first seals the open files, so each promotion takes the
 records written so far, apart from those interval promotion holds back; it does not promise immediate
 catalog visibility. With no promotion interval,
 records remain staged until close-time promotion or manual conversion. Queries see the records after
@@ -159,9 +162,12 @@ inspect the exception's `__cause__` for the close error.
 
 If a promotion fails, preserve its staged files and investigate the error before retrying promotion.
 With `promote_on_close=False`, closing can intentionally leave a completed
-run staged for later conversion through `ParquetDataCatalog.convert_stream_to_data()`. Pass the
-run's `environment`, such as `Environment.LIVE`, to convert a run outside the default backtest
-folder.
+run staged for later conversion through `ParquetDataCatalog.convert_stream_to_data()`. Open the
+catalog at `writer_path`. Pass the run directory name as a string for `instance_id` and select the
+stored family with `data_type`. Repeat for each data or record type you need. To convert all staged
+instrument classes, pass `NautilusDataType.Instrument` once. Conversion rejects individual instrument
+class selectors. Pass the run's `environment`, such as `Environment.LIVE`, to convert a run outside
+the default backtest folder.
 
 Promotion sets aside a staged file whose rows overlap intervals already in the catalog: it renames
 the file to `.feather.refused`, numbering the name when an earlier refused file holds it, and later
