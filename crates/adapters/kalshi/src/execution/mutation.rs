@@ -1146,6 +1146,7 @@ pub(super) mod tests {
         use std::{collections::HashMap, sync::atomic::AtomicUsize};
 
         use futures_util::StreamExt;
+        use nautilus_testkit::clock::with_clock_hold;
         use serde_json::{Value, json};
         use tokio::{
             io::{AsyncReadExt, AsyncWriteExt},
@@ -1421,7 +1422,10 @@ pub(super) mod tests {
         }
 
         async fn check_outcome(change: Change, reply: Reply, terminal_first: bool) {
-            tokio::time::timeout(Duration::from_secs(15), async {
+            let timed =
+                reply == Reply::Timeout || (change == Change::Cancel && reply == Reply::Held);
+
+            let outcome = Box::pin(async {
                 let (mut submission, mut output, mut refreshes) =
                     submit::tests::pending_with_id("native-change");
                 let id = submission.order.client_order_id();
@@ -1471,8 +1475,7 @@ pub(super) mod tests {
 
                 let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-                let timed =
-                    reply == Reply::Timeout || (change == Change::Cancel && reply == Reply::Held);
+
                 let deadline_secs = if timed { 2 } else { 30 };
                 let command_id = UUID4::new();
                 let config = KalshiDataClientConfig {
@@ -1539,8 +1542,8 @@ pub(super) mod tests {
                     deadline: Instant::now() + ADMISSION_TIMEOUT,
                     refresh: submission.refresh.clone(),
                     cancellation: CancellationToken::new(),
+                    resolved: AtomicBool::new(false),
                 };
-                let started = Instant::now();
 
                 let mut task = tokio::spawn(mutation.run());
                 tokio::select! {
@@ -1571,7 +1574,11 @@ pub(super) mod tests {
                 gate.sent.notified().await;
 
                 if timed {
+                    let tick = Duration::from_millis(1);
+                    let deadline = Duration::from_secs(deadline_secs);
+                    tokio::time::advance(deadline.checked_sub(tick).unwrap()).await;
                     assert!(futures_util::poll!(&mut task).is_pending());
+                    tokio::time::advance(tick * 2).await;
                 }
                 let task = async {
                     tokio::select! {
@@ -1587,10 +1594,6 @@ pub(super) mod tests {
                         .expect("missing POST outcome with final 429 headers and the body held");
                 } else {
                     task.await;
-                }
-
-                if timed {
-                    assert!(started.elapsed() >= Duration::from_secs(deadline_secs));
                 }
 
                 if terminal_first {
@@ -1653,11 +1656,23 @@ pub(super) mod tests {
                 gate.done.cancel();
                 peer.await.unwrap();
                 assert!(wire.is_empty(), "unexpected additional HTTP write");
+
+                if timed {
+                    tokio::time::resume();
+                }
+
                 ws_client.stop().await.unwrap();
                 ws_peer.await.unwrap();
-            })
-            .await
-            .expect("single mutation case exceeded its watchdog");
+            });
+
+            if timed {
+                tokio::time::pause();
+                with_clock_hold("single mutation HTTP deadline", outcome).await;
+            } else {
+                tokio::time::timeout(Duration::from_secs(15), outcome)
+                    .await
+                    .expect("single mutation case exceeded its watchdog");
+            }
         }
 
         fn assert_pending(
