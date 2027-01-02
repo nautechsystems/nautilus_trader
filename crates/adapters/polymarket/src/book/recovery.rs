@@ -189,6 +189,9 @@ fn is_retryable_error(error: &PolymarketWsError, has_accepted_snapshot: bool) ->
 fn cycle_outcome_result(outcome: CycleMarketOutcome) -> Result<(), PolymarketWsError> {
     match outcome {
         CycleMarketOutcome::Completed => Ok(()),
+        CycleMarketOutcome::SnapshotLost => Err(PolymarketWsError::InvalidSnapshot(
+            "Early book snapshot could not be retained before subscribe write completed".into(),
+        )),
         CycleMarketOutcome::ConnectionChanged => Err(PolymarketWsError::Connection(
             "Market subscription cycle interrupted by reconnect".into(),
         )),
@@ -367,6 +370,7 @@ mod tests {
         CycleMarketOutcome::SendFailed(SendError::BufferFull),
         false
     )]
+    #[case::snapshot_lost(SubscriptionStart::Initial, CycleMarketOutcome::SnapshotLost, false)]
     #[tokio::test]
     async fn recovery_uses_slow_retry_only_for_missing_initial_snapshot(
         #[case] subscription_start: SubscriptionStart,
