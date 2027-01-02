@@ -54,7 +54,7 @@ pre-commit-fragment = "pre-commit/yaml.yaml"
 
 [tombi]
 kind = "tool"
-version = "1.12.2"
+version = "1.12.11"
 ci = true
 releases = "pypi:tombi"
 pre-commit-dependency = "tombi=={version}"
@@ -124,7 +124,7 @@ releases = "crates:cargo-machete"
 
 [cargo-nextest]
 kind = "tool"
-version = "0.9.154"
+version = "0.9.155"
 releases = "crates:cargo-nextest"
 
 [cargo-vet]
@@ -178,7 +178,7 @@ pre-commit-fragment = "pre-commit/gitlint.yaml"
 
 [hadolint]
 kind = "tool"
-version = "2.17.0"
+version = "2.19.0"
 releases = "github:hadolint/hadolint"
 pre-commit-repository = "https://github.com/AleksaC/hadolint-py"
 pre-commit-revision = "v{version}"
@@ -186,7 +186,7 @@ pre-commit-fragment = "pre-commit/docker.yaml"
 
 [mermaid-lint]
 kind = "tool"
-version = "0.86.0"
+version = "0.88.0"
 releases = "npm:@mermaid-lint/cli"
 pre-commit-dependency = "@mermaid-lint/cli@{version}"
 pre-commit-hooks = ["mermaid-lint"]
@@ -202,7 +202,7 @@ pre-commit-fragment = "pre-commit/typos.yaml"
 
 [zizmor]
 kind = "tool"
-version = "1.33.1"
+version = "1.34.0"
 releases = "pypi:zizmor"
 pre-commit-repository = "https://github.com/zizmorcore/zizmor-pre-commit"
 pre-commit-revision = "v{version}"

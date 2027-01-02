@@ -12,16 +12,16 @@ documentation.workspace = true
 repository.workspace = true
 homepage.workspace = true
 
+[package.metadata.docs.rs]
+features = ["high-precision"]
+rustdoc-args = ["--cfg", "docsrs"]
+
 [lints]
 workspace = true
 
 [features]
 default = []
 high-precision = ["nautilus-persistence/high-precision"]
-
-[package.metadata.docs.rs]
-features = ["high-precision"]
-rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
 nautilus-common = { workspace = true }

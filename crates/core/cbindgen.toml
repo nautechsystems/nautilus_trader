@@ -6,6 +6,9 @@ sys_includes = ["stdint.h"]
 no_includes = true
 tab_width = 4
 
+[enum]
+rename_variants = "ScreamingSnakeCase"
+
 [export]
 # A list of additional items to always include in the generated bindings if they're
 # found but otherwise don't appear to be used by the public API.
@@ -13,9 +16,6 @@ tab_width = 4
 # default: []
 # Explicit export declaration needed. CVec is not returned from a function in this module.
 include = ["CVec", "StackStr"]
-
-[enum]
-rename_variants = "ScreamingSnakeCase"
 
 [export.rename]
 "bool" = "uint8_t"

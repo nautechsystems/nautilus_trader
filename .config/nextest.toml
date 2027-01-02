@@ -5,15 +5,6 @@ redis-tests = { max-threads = 1 }
 [profile.default]
 # Default settings
 
-[profile.ci]
-# GitHub Actions runners have 4 vCPUs and 16GB RAM.
-# Limit parallelism to avoid OOM kills from too many concurrent test processes.
-test-threads = 2
-# Kill hung tests after 10 minutes so the run fails fast with the test name,
-# instead of stalling until the workflow timeout with no logs to attribute.
-# Tests with a per-test slow-timeout override keep their own settings.
-slow-timeout = { period = "120s", terminate-after = 5 }
-
 [[profile.default.overrides]]
 # DeFi currency tests share Redis with tests that flush the whole database
 filter = "package(=nautilus-infrastructure) & (test(/^(test_cache_redis|test_redis_queries|redis::msgbus)::serial_tests::/) | test(/^defi_currency::redis_tests::/))"
@@ -35,3 +26,12 @@ slow-timeout = { period = "300s" }
 [[profile.default.overrides]]
 filter = "(binary(integration) & (test(/^data_client::/) | test(/^exec_client::/) | test(/^websocket::/) | test(/::.*exec_client/))) | (!binary(integration) & (test(exec_client) | test(data_client_tests)))"
 retries = 3
+
+[profile.ci]
+# GitHub Actions runners have 4 vCPUs and 16GB RAM.
+# Limit parallelism to avoid OOM kills from too many concurrent test processes.
+test-threads = 2
+# Kill hung tests after 10 minutes so the run fails fast with the test name,
+# instead of stalling until the workflow timeout with no logs to attribute.
+# Tests with a per-test slow-timeout override keep their own settings.
+slow-timeout = { period = "120s", terminate-after = 5 }

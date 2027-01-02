@@ -1,6 +1,6 @@
 version = 1
 repository = "https://github.com/nautechsystems/nautilus_engineering"
-revision = "8cf4a15e248a5ae005b08bf675dd4f1787494f58"
+revision = "1fdccd82f62db7a819334515d2460f4ab8ea47fb"
 manifest_sha256 = "51eb99636768605609e163b8d5a389b5fae262ae090ec7d4e5784ea137647292"
 marker_file = ".nautilus-engineering.syncing"
 profiles = ["sync"]
@@ -26,7 +26,7 @@ executable = false
 [[file]]
 artifact = "pre-commit-toml"
 path = ".nautilus-engineering/pre-commit/toml.yaml"
-sha256 = "563f9cabae7cc77339f4f16c8a658d1e93ff4122a6d7a3298646691c014e6a1a"
+sha256 = "8979c41b2bdf80b9a562f06f712fe8fb63ef5dd99fc04e51ee35a146f992191c"
 executable = false
 
 [[file]]
@@ -38,19 +38,19 @@ executable = false
 [[file]]
 artifact = "pre-commit-zizmor"
 path = ".nautilus-engineering/pre-commit/zizmor.yaml"
-sha256 = "c507d59dbd62ee7474687ee92b2e93229fc6b35cfa3b2cf5f5419a6b367a2768"
+sha256 = "44dd1616c73a652d0b72f3803aa3c4a5e83e097b0572b44d5d40519c92fa0faa"
 executable = false
 
 [[file]]
 artifact = "tombi-config"
 path = ".nautilus-engineering/tombi.toml"
-sha256 = "0aa784b0e6dd6d9e22e29411458d11ab7767eb8d6b80288a87202fac6bb2b50b"
+sha256 = "3740cf5df62606a5cac7e1d4be9df5e7bb8a9906be390b9037117311cabf6257"
 executable = false
 
 [[file]]
 artifact = "shared-tool-catalog"
 path = ".nautilus-engineering/tools.toml"
-sha256 = "3f6def41c360eaddac0c161b026422911bb13fcf1d7c3e2976308ed37705d654"
+sha256 = "049f99db717084ba0de3f648e9c4e6f36d73d647ef1c36a7f66d1488b052ace4"
 executable = false
 
 [[file]]

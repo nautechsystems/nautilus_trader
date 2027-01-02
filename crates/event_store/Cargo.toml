@@ -12,6 +12,10 @@ documentation.workspace = true
 repository.workspace = true
 homepage.workspace = true
 
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
 [lints]
 workspace = true
 
@@ -29,10 +33,6 @@ defi = [
 ]
 live = ["nautilus-common/live"]
 persistence = ["dep:nautilus-persistence"]
-
-[package.metadata.docs.rs]
-all-features = true
-rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
 nautilus-common = { workspace = true, features = ["build-info-event-store"] }

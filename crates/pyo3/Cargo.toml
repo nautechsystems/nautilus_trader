@@ -13,6 +13,10 @@ repository.workspace = true
 homepage.workspace = true
 publish = false # Never publish to crates.io
 
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
 [lints]
 workspace = true
 
@@ -135,10 +139,6 @@ tracing-bridge = [
   "nautilus-common/tracing-bridge",
   "nautilus-system/tracing-bridge",
 ]
-
-[package.metadata.docs.rs]
-all-features = true
-rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
 nautilus-analysis = { workspace = true, features = ["python"] }

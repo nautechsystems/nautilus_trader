@@ -10,6 +10,11 @@ repository.workspace = true
 homepage.workspace = true
 publish = false
 
+[package.metadata.cargo-machete]
+ignored = [
+  "rust_decimal", # Used by the `dec!` macro expansion in the CoinAPI and FinFeed tutorial binaries
+]
+
 [lints]
 workspace = true
 
@@ -35,11 +40,6 @@ examples = [
   "dep:rust_decimal",
   "dep:rust_decimal_macros",
   "dep:tokio",
-]
-
-[package.metadata.cargo-machete]
-ignored = [
-  "rust_decimal", # Used by the `dec!` macro expansion in the CoinAPI and FinFeed tutorial binaries
 ]
 
 [dependencies]

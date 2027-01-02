@@ -43,6 +43,26 @@ docs = "https://nautilustrader.io/docs"
 requires = ["maturin==1.16.0", "patchelf"]
 build-backend = "maturin"
 
+[dependency-groups]
+dev = ["maturin==1.16.0", "ruff>=0.17.8", "ty>=1.5.0"]
+test = [
+  "pyarrow>=27.0.0",
+  "polars",
+  "pytest>=9.2.0",
+  "pytest-asyncio>=1.5.0",
+  "pytest-cov>=7.1.0",
+  "pytest-memray>=1.10.0; sys_platform == 'darwin' or sys_platform == 'linux'",
+  "pytest-xdist[psutil]>=3.9.0",
+  "uvicorn>=0.58.0",
+  "uvloop>=0.24.0; sys_platform != 'win32'",
+]
+docs = [
+  "furo==2025.12.19",
+  "linkify-it-py>=2.2.3,<3.0.0",
+  "myst-parser>=5.2.1,<6.0.0",
+  "sphinx-comments>=0.0.3,<1.0.0",
+]
+
 [tool.maturin]
 manifest-path = "../crates/pyo3/Cargo.toml"
 module-name = "nautilus_trader._libnautilus"
@@ -147,26 +167,6 @@ no-build-package = [
   "urllib3",
   "uvicorn",
   "uvloop",
-]
-
-[dependency-groups]
-dev = ["maturin==1.16.0", "ruff>=0.17.8", "ty>=1.5.0"]
-test = [
-  "pyarrow>=27.0.0",
-  "polars",
-  "pytest>=9.2.0",
-  "pytest-asyncio>=1.5.0",
-  "pytest-cov>=7.1.0",
-  "pytest-memray>=1.10.0; sys_platform == 'darwin' or sys_platform == 'linux'",
-  "pytest-xdist[psutil]>=3.9.0",
-  "uvicorn>=0.58.0",
-  "uvloop>=0.24.0; sys_platform != 'win32'",
-]
-docs = [
-  "furo==2025.12.19",
-  "linkify-it-py>=2.2.3,<3.0.0",
-  "myst-parser>=5.2.1,<6.0.0",
-  "sphinx-comments>=0.0.3,<1.0.0",
 ]
 
 [tool.ruff]
@@ -522,11 +522,11 @@ lines-after-imports = 2
 split-on-trailing-comma = true
 known-first-party = ["nautilus_trader"]
 
-[tool.ruff.format]
-docstring-code-format = true
-
 [tool.ruff.lint.mccabe]
 max-complexity = 10
+
+[tool.ruff.format]
+docstring-code-format = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

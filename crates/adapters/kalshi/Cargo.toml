@@ -12,6 +12,20 @@ documentation.workspace = true
 repository.workspace = true
 homepage.workspace = true
 
+[package.metadata]
+cargo-fuzz = true
+
+[package.metadata.cargo-machete]
+ignored = [
+  "ahash", # Used by the shared book stress tests the harness includes by path
+  "parking_lot", # Used by the shared book stress tests the harness includes by path
+  "rust_decimal_macros", # Used by the shared book stress tests the harness includes by path
+]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
 [lints]
 workspace = true
 
@@ -48,20 +62,6 @@ simulation = [
   "nautilus-live/simulation",
   "nautilus-network/simulation",
 ]
-
-[package.metadata]
-cargo-fuzz = true
-
-[package.metadata.cargo-machete]
-ignored = [
-  "ahash", # Used by the shared book stress tests the harness includes by path
-  "parking_lot", # Used by the shared book stress tests the harness includes by path
-  "rust_decimal_macros", # Used by the shared book stress tests the harness includes by path
-]
-
-[package.metadata.docs.rs]
-all-features = true
-rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
 nautilus-common = { workspace = true, features = ["live"] }

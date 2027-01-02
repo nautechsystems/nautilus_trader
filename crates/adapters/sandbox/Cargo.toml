@@ -12,6 +12,11 @@ documentation.workspace = true
 repository.workspace = true
 homepage.workspace = true
 
+[package.metadata.docs.rs]
+# Python docs depend on the local pyo3-stub-gen patch for now, which published crates do not carry
+features = ["example-databento", "high-precision"]
+rustdoc-args = ["--cfg", "docsrs"]
+
 [lints]
 workspace = true
 
@@ -40,11 +45,6 @@ python = [
 ]
 high-precision = ["nautilus-model/high-precision"]
 example-databento = ["nautilus-databento/live", "nautilus-live/node"]
-
-[package.metadata.docs.rs]
-# Python docs depend on the local pyo3-stub-gen patch for now, which published crates do not carry
-features = ["example-databento", "high-precision"]
-rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
 nautilus-common = { workspace = true, features = ["live"] }

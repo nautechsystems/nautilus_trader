@@ -65,9 +65,16 @@ repos:
         entry: tombi format
         language: python
         types: [toml]
-        exclude: \.lock$
-        additional_dependencies:
-          - tombi==1.12.2
+        exclude: &tombi_exclude "\\.lock$|(^|/)pylock\\.([^./]+\\.)?toml$"
+        additional_dependencies: &tombi_dependencies
+          - tombi==1.12.11
+      - id: tombi-lint
+        name: tombi-lint
+        entry: tombi lint
+        language: python
+        types: [toml]
+        exclude: *tombi_exclude
+        additional_dependencies: *tombi_dependencies
 
   - repo: https://github.com/adrienverge/yamllint
     rev: v1.38.0
@@ -76,7 +83,7 @@ repos:
         args: [--strict]
 
   - repo: https://github.com/zizmorcore/zizmor-pre-commit
-    rev: v1.33.1
+    rev: v1.34.0
     hooks:
       - id: zizmor
         name: zizmor (security)
@@ -92,7 +99,7 @@ repos:
       - id: yamlfmt
 
   - repo: https://github.com/AleksaC/hadolint-py
-    rev: v2.17.0
+    rev: v2.19.0
     hooks:
       - id: hadolint
         name: dockerfile-lint
@@ -595,6 +602,6 @@ repos:
         entry: mermaid-lint
         language: node
         language_version: "24.24.0"
-        additional_dependencies: ["@mermaid-lint/cli@0.86.0"]
+        additional_dependencies: ["@mermaid-lint/cli@0.88.0"]
         args: [--fix, --no-semantic, --quiet]
         types: [markdown]

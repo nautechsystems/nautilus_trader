@@ -12,6 +12,19 @@ documentation.workspace = true
 repository.workspace = true
 homepage.workspace = true
 
+[package.metadata.docs.rs]
+# Python docs depend on the local pyo3-stub-gen patch for now, which published crates do not carry
+features = [
+  "defi",
+  "high-precision",
+  "indicators",
+  "live",
+  "sbe",
+  "simulation",
+  "tracing-bridge",
+]
+rustdoc-args = ["--cfg", "docsrs"]
+
 [lints]
 workspace = true
 
@@ -47,19 +60,6 @@ high-precision = [
 ]
 sbe = ["dep:nautilus-serialization", "nautilus-serialization/sbe"]
 tracing-bridge = ["tracing", "tracing-subscriber"]
-
-[package.metadata.docs.rs]
-# Python docs depend on the local pyo3-stub-gen patch for now, which published crates do not carry
-features = [
-  "defi",
-  "high-precision",
-  "indicators",
-  "live",
-  "sbe",
-  "simulation",
-  "tracing-bridge",
-]
-rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
 nautilus-core = { workspace = true }

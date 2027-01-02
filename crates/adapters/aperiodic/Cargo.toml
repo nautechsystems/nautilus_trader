@@ -12,6 +12,13 @@ documentation.workspace = true
 repository.workspace = true
 homepage.workspace = true
 
+[package.metadata]
+cargo-fuzz = true
+
+[package.metadata.docs.rs]
+features = ["examples", "high-precision"]
+rustdoc-args = ["--cfg", "docsrs"]
+
 [lints]
 workspace = true
 
@@ -40,13 +47,6 @@ simulation = [
   "nautilus-live/simulation",
   "nautilus-network/simulation",
 ]
-
-[package.metadata]
-cargo-fuzz = true
-
-[package.metadata.docs.rs]
-features = ["examples", "high-precision"]
-rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
 nautilus-common = { workspace = true, features = ["live"] }

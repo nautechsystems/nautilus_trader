@@ -1,9 +1,7 @@
 #!/usr/bin/env bash
 # Enforces Cargo.toml conventions:
 # 1. Dependencies within groups (separated by blank lines) must be alphabetically ordered
-# 2. Sections must be in standard order: package, lints, lib, features,
-#    package.metadata.cargo-machete, package.metadata.docs.rs, dependencies,
-#    dev-dependencies, build-dependencies, bench, bin, example, test
+# 2. Sections must follow the standard order in docs/developer_guide/rust.md
 # 3. Crates with [lib] or [[bin]] must have [lints] workspace = true
 # 4. All [[bin]] and [[example]] sections must have doc = false; [[bin]] must also have test = false
 # 5. [package] section must have required fields in correct order
@@ -280,26 +278,24 @@ if [[ -n "$optional_group_violations" ]]; then
 fi
 
 # Check 2: Section ordering
-# Expected order (not all required): package, lints, lib, features, package.metadata.docs.rs,
-#                                    dependencies, dev-dependencies, build-dependencies, bench, bin, example, test
 section_violations=$(rg_workspace --files -g "Cargo.toml" --glob "!target/*" crates/ 2> /dev/null | while read -r file; do
   is_standalone_fuzz_workspace "$file" && continue
   awk '
   BEGIN {
-    # Manually assign order indices
     order_map["package"] = 1
-    order_map["lints"] = 2
-    order_map["lib"] = 3
-    order_map["features"] = 4
-    order_map["package.metadata.cargo-machete"] = 5
-    order_map["package.metadata.docs.rs"] = 6
-    order_map["dependencies"] = 7
-    order_map["dev-dependencies"] = 8
-    order_map["build-dependencies"] = 9
-    order_map["bench"] = 10
-    order_map["bin"] = 11
-    order_map["example"] = 12
-    order_map["test"] = 13
+    order_map["package.metadata"] = 2
+    order_map["package.metadata.cargo-machete"] = 3
+    order_map["package.metadata.docs.rs"] = 4
+    order_map["lints"] = 5
+    order_map["lib"] = 6
+    order_map["features"] = 7
+    order_map["dependencies"] = 8
+    order_map["dev-dependencies"] = 9
+    order_map["build-dependencies"] = 10
+    order_map["bench"] = 11
+    order_map["bin"] = 12
+    order_map["example"] = 13
+    order_map["test"] = 14
     prev_section = ""
     prev_idx = 0
   }
@@ -789,10 +785,10 @@ if [[ $VIOLATIONS -gt 0 ]]; then
   echo -e "${YELLOW}To fix:${NC}"
   echo "  - Sort dependencies alphabetically within each group (groups separated by blank lines)"
   echo "  - Keep optional crates in their own group; mix with required crates only in all-nautilus-* groups"
-  echo "  - Order sections: [package], [lints], [lib], [features],"
-  echo "    [package.metadata.cargo-machete], [package.metadata.docs.rs],"
-  echo "    [dependencies], [dev-dependencies], [build-dependencies], [[bench]], [[bin]], [[example]]"
-  echo "  - Add [lints] workspace = true after [package] for all crates"
+  echo "  - Order sections: [package], [package.metadata], [package.metadata.cargo-machete],"
+  echo "    [package.metadata.docs.rs], [lints], [lib], [features], [dependencies],"
+  echo "    [dev-dependencies], [build-dependencies], [[bench]], [[bin]], [[example]], [[test]]"
+  echo "  - Add [lints] workspace = true after the package and its metadata for all crates"
   echo "  - Add doc = false to all [[bin]] and [[example]] sections"
   echo "  - Add test = false to all [[bin]] sections"
   echo "  - [package] fields must be in order: name, version.workspace, edition.workspace,"

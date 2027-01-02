@@ -2,6 +2,11 @@
 line-width = 80
 trailing-comment-space-width = 1
 
+[lint.rules]
+key-empty = "error"
+dotted-keys-out-of-order = "error"
+tables-out-of-order = "error"
+
 # Catalog schemas are remote and can make Tombi write TOML 1.1, which `tomllib` cannot parse on Python 3.14
 [schema]
 enabled = false

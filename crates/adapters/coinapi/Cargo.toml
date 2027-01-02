@@ -12,6 +12,19 @@ documentation.workspace = true
 repository.workspace = true
 homepage.workspace = true
 
+[package.metadata]
+cargo-fuzz = true
+
+[package.metadata.cargo-machete]
+ignored = [
+  "rust_decimal_macros", # Used by the shared book stress tests the harness includes by path
+]
+
+[package.metadata.docs.rs]
+# Python docs depend on the local pyo3-stub-gen patch for now, which published crates do not carry
+features = ["high-precision", "simulation"]
+rustdoc-args = ["--cfg", "docsrs"]
+
 [lints]
 workspace = true
 
@@ -44,19 +57,6 @@ simulation = [
   "nautilus-live/simulation",
   "nautilus-network/simulation",
 ]
-
-[package.metadata]
-cargo-fuzz = true
-
-[package.metadata.cargo-machete]
-ignored = [
-  "rust_decimal_macros", # Used by the shared book stress tests the harness includes by path
-]
-
-[package.metadata.docs.rs]
-# Python docs depend on the local pyo3-stub-gen patch for now, which published crates do not carry
-features = ["high-precision", "simulation"]
-rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
 nautilus-common = { workspace = true, features = ["live"] }

@@ -12,6 +12,16 @@ documentation.workspace = true
 repository.workspace = true
 homepage.workspace = true
 
+[package.metadata.cargo-machete]
+ignored = [
+  "toml", # Used by build.rs to read pyproject.toml version metadata
+]
+
+[package.metadata.docs.rs]
+# Python docs depend on the local pyo3-stub-gen patch for now, which published crates do not carry
+features = ["ffi", "simulation"]
+rustdoc-args = ["--cfg", "docsrs"]
+
 [lints]
 workspace = true
 
@@ -25,16 +35,6 @@ simulation = ["madsim"]
 extension-module = ["python", "pyo3/extension-module", "dep:toml"]
 ffi = []
 python = ["pyo3", "pyo3-stub-gen", "strum"]
-
-[package.metadata.cargo-machete]
-ignored = [
-  "toml", # Used by build.rs to read pyproject.toml version metadata
-]
-
-[package.metadata.docs.rs]
-# Python docs depend on the local pyo3-stub-gen patch for now, which published crates do not carry
-features = ["ffi", "simulation"]
-rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
 ahash = { workspace = true }

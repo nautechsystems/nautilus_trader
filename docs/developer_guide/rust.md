@@ -161,11 +161,12 @@ exception.
 - Keep the standard section order:
 
   1. Package.
+  1. Package metadata.
+  1. `cargo-machete` metadata.
+  1. docs.rs metadata.
   1. Lints.
   1. Library.
   1. Features.
-  1. `cargo-machete` metadata.
-  1. docs.rs metadata.
   1. Dependencies.
   1. Development dependencies.
   1. Build dependencies.

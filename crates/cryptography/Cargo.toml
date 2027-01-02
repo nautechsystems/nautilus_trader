@@ -12,15 +12,15 @@ documentation.workspace = true
 repository.workspace = true
 homepage.workspace = true
 
+[package.metadata.docs.rs]
+rustdoc-args = ["--cfg", "docsrs"]
+
 [lints]
 workspace = true
 
 [lib]
 name = "nautilus_cryptography"
 crate-type = ["rlib"]
-
-[package.metadata.docs.rs]
-rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
 log = { workspace = true }

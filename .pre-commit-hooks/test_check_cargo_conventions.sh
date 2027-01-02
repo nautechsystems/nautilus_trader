@@ -56,13 +56,19 @@ printf '%s\n' \
   'repository.workspace = true' \
   'homepage.workspace = true' \
   '' \
+  '[package.metadata]' \
+  'cargo-fuzz = true' \
+  '' \
+  '[package.metadata.cargo-machete]' \
+  'ignored = ["alpha"]' \
+  '' \
+  '[package.metadata.docs.rs]' \
+  'readme = "README.md"' \
+  '' \
   '[lints]' \
   'workspace = true' \
   '' \
   '[lib]' \
-  '' \
-  '[package.metadata.docs.rs]' \
-  'readme = "README.md"' \
   '' \
   '[dependencies]' \
   'nautilus-alpha = { workspace = true }' \
@@ -130,6 +136,8 @@ printf '%s\n' \
   '[lib]' \
   'crate-type = ["cdylib", "rlib"]' \
   '' \
+  '[features]' \
+  '' \
   '[package.metadata.cargo-machete]' \
   'ignored = ["ghost"]' \
   '' \
@@ -156,6 +164,7 @@ fi
 for heading in \
   "Dependency ordering violations:" \
   "Section ordering violations:" \
+  "[package.metadata.cargo-machete] should come before [features]" \
   "Missing [lints] section:" \
   "Missing doc = false or test = false:" \
   "[package] section violations:" \

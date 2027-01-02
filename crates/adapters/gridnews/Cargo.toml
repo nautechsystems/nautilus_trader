@@ -13,6 +13,11 @@ repository.workspace = true
 homepage.workspace = true
 publish = true
 
+[package.metadata.cargo-machete]
+ignored = [
+  "arrow", # Used by code that `arrow_custom_data` generates
+]
+
 [lints]
 workspace = true
 
@@ -32,11 +37,6 @@ simulation = [
   "nautilus-core/simulation",
   "nautilus-live/simulation",
   "nautilus-network/simulation",
-]
-
-[package.metadata.cargo-machete]
-ignored = [
-  "arrow", # Used by code that `arrow_custom_data` generates
 ]
 
 [dependencies]
