@@ -540,6 +540,8 @@ async fn handle_http_request(State(state): State<TestServerState>, req: Request)
         "/derivatives/api/v3/sendorder"
             | "/derivatives/api/v3/editorder"
             | "/derivatives/api/v3/cancelorder"
+            | "/0/private/AddOrder"
+            | "/0/private/AddOrderBatch"
             | "/0/private/AmendOrder"
     ) {
         let (parts, body) = req.into_parts();
@@ -12089,6 +12091,127 @@ async fn test_submit_denies_unsupported_order_type(#[case] spot: bool, #[case] l
     assert_eq!(state.batch_submit_request_count.load(Ordering::Relaxed), 0);
 }
 
+// A Kraken Spot trailing stop trails from submission at a positive distance and takes its limit as an
+// exact offset from its trigger, so an order on other terms is denied before it is submitted, and the
+// rest of its list still goes out.
+#[rstest]
+#[case::activation_price(
+    OrderType::TrailingStopMarket,
+    |order: &mut OrderTestBuilder| { order.activation_price(Price::from("48000")); },
+    "Kraken Spot trailing stops trail from submission and do not support an activation price"
+)]
+#[case::activation_price_with_limit(
+    OrderType::TrailingStopLimit,
+    |order: &mut OrderTestBuilder| { order.activation_price(Price::from("48000")); },
+    "Kraken Spot trailing stops trail from submission and do not support an activation price"
+)]
+#[case::zero_offset(
+    OrderType::TrailingStopMarket,
+    |order: &mut OrderTestBuilder| { order.trailing_offset(dec!(0)); },
+    "Kraken Spot trailing stops require a positive trailing offset: received 0"
+)]
+#[case::negative_offset(
+    OrderType::TrailingStopLimit,
+    |order: &mut OrderTestBuilder| { order.trailing_offset(dec!(-100)); },
+    "Kraken Spot trailing stops require a positive trailing offset: received -100"
+)]
+#[case::initial_price(
+    OrderType::TrailingStopLimit,
+    |order: &mut OrderTestBuilder| { order.price(Price::from("47500")); },
+    "Kraken Spot trailing stops take their limit from the offsets and do not support an initial price"
+)]
+#[case::initial_trigger_price(
+    OrderType::TrailingStopMarket,
+    |order: &mut OrderTestBuilder| { order.trigger_price(Price::from("47600")); },
+    "Kraken Spot trailing stops do not support activation trigger prices"
+)]
+#[case::offset_difference_that_rounds(
+    OrderType::TrailingStopLimit,
+    |order: &mut OrderTestBuilder| { order.trailing_offset(dec!(0.1)).limit_offset(Decimal::MIN); },
+    "Kraken Spot needs the exact difference between the trailing and limit offsets, which 0.1 and \
+     -79228162514264337593543950335 do not have"
+)]
+#[case::offset_difference_out_of_range(
+    OrderType::TrailingStopLimit,
+    |order: &mut OrderTestBuilder| { order.limit_offset(Decimal::MIN); },
+    "Kraken Spot needs the exact difference between the trailing and limit offsets, which 100 and \
+     -79228162514264337593543950335 do not have"
+)]
+#[tokio::test]
+async fn test_spot_submit_denies_a_trailing_stop_kraken_cannot_hold(
+    #[case] order_type: OrderType,
+    #[case] change_terms: fn(&mut OrderTestBuilder),
+    #[case] expected: &str,
+    #[values(false, true)] list: bool,
+) {
+    let (client, mut rx, cache, state) =
+        connected_spot_client_with_command_responses(CommandResponses::default()).await;
+
+    while rx.try_recv().is_ok() {}
+
+    let mut builder = OrderTestBuilder::new(order_type);
+    builder
+        .trader_id(test_trader_id())
+        .strategy_id(test_strategy_id())
+        .instrument_id(test_spot_instrument_id())
+        .client_order_id(ClientOrderId::from("spot-trailing-denied"))
+        .side(OrderSide::Sell)
+        .quantity(Quantity::from("0.1"))
+        .trailing_offset(dec!(100))
+        .trailing_offset_type(TrailingOffsetType::Price);
+
+    if order_type == OrderType::TrailingStopLimit {
+        builder.limit_offset(dec!(110));
+    }
+
+    change_terms(&mut builder);
+
+    let order = builder.build();
+    cache
+        .borrow_mut()
+        .add_order(order.clone(), None, None, false)
+        .unwrap();
+    let sibling =
+        add_spot_limit_order_to_cache(&cache, ClientOrderId::from("spot-trailing-sibling"));
+
+    if list {
+        client
+            .submit_order_list(submit_order_list_command(
+                "OL-TRAILING-DENIED",
+                test_spot_instrument_id(),
+                &[order.clone(), sibling.clone()],
+            ))
+            .unwrap();
+    } else {
+        client.submit_order(submit_order_command(&order)).unwrap();
+    }
+
+    let event = rx.try_recv().expect("missing OrderDenied");
+
+    let ExecutionEvent::Order(OrderEventAny::Denied(denied)) = event else {
+        panic!("Expected OrderDenied, was {event:?}");
+    };
+
+    assert_eq!(denied.client_order_id, order.client_order_id());
+    assert_eq!(denied.reason, expected);
+
+    if list {
+        let event = rx.try_recv().expect("missing OrderSubmitted");
+
+        let ExecutionEvent::Order(OrderEventAny::Submitted(submitted)) = event else {
+            panic!("Expected OrderSubmitted, was {event:?}");
+        };
+
+        assert_eq!(submitted.client_order_id, sibling.client_order_id());
+        wait_for_count(&state.submit_request_count, 1).await;
+    } else {
+        assert_no_order_event_matching(&mut rx, |_| true).await;
+        assert_eq!(state.submit_request_count.load(Ordering::Relaxed), 0);
+    }
+
+    assert_eq!(state.batch_submit_request_count.load(Ordering::Relaxed), 0);
+}
+
 #[rstest]
 #[case::spot(true)]
 #[case::futures(false)]
@@ -14304,8 +14427,9 @@ async fn test_futures_modify_sends_trigger_price_as_stop_price(
 }
 
 /// Adds a Spot sell of 0.1 BTC/USDT of `order_type` to the cache with `trigger_price`, created by
-/// reconciliation when `reconciliation` is set. A stop-limit has limit 47500, and a trailing stop
-/// trails 100 behind the market, a trailing-stop-limit with limit 47500 and limit offset 10.
+/// reconciliation when `reconciliation` is set. A stop-limit has limit 47500. A trailing stop trails
+/// 100 behind the market, a trailing-stop-limit with limit offset 10 and, once it has a trigger,
+/// limit 47500.
 fn add_spot_conditional_order_to_cache(
     cache: &Rc<RefCell<Cache>>,
     client_order_id: ClientOrderId,
@@ -14327,10 +14451,9 @@ fn add_spot_conditional_order_to_cache(
         builder.trigger_price(Price::from(trigger_price));
     }
 
-    if matches!(
-        order_type,
-        OrderType::StopLimit | OrderType::TrailingStopLimit
-    ) {
+    if order_type == OrderType::StopLimit
+        || (order_type == OrderType::TrailingStopLimit && trigger_price.is_some())
+    {
         builder.price(Price::from("47500"));
     }
 
@@ -14366,9 +14489,100 @@ fn add_spot_conditional_order_to_cache(
     order
 }
 
+// A Spot trailing stop reaches Kraken over REST with its distance from the market behind a `+` and,
+// for a trailing-stop-limit, the offset from its trigger to its limit. The WebSocket route falls
+// back to REST.
+#[rstest]
+#[case::market(OrderType::TrailingStopMarket, false, &[("ordertype", "trailing-stop"), ("price", "%2B100")])]
+#[case::limit(
+    OrderType::TrailingStopLimit,
+    false,
+    &[("ordertype", "trailing-stop-limit"), ("price", "%2B100"), ("price2", "%2B90")]
+)]
+#[case::limit_with_websocket_trading(
+    OrderType::TrailingStopLimit,
+    true,
+    &[("ordertype", "trailing-stop-limit"), ("price", "%2B100"), ("price2", "%2B90")]
+)]
+#[tokio::test]
+async fn test_spot_submit_sends_trailing_offsets_as_relative_prices(
+    #[case] order_type: OrderType,
+    #[case] use_ws_trade: bool,
+    #[case] expected: &[(&str, &str)],
+) {
+    let (addr, state) = start_test_server().await.unwrap();
+    let (mut client, _rx, cache) =
+        create_test_spot_execution_client_with(addr, |config| config.use_ws_trade = use_ws_trade);
+    add_test_spot_account_to_cache(&cache);
+    client.connect().await.unwrap();
+    let order = add_spot_conditional_order_to_cache(
+        &cache,
+        ClientOrderId::new("spot-submit-trailing-001"),
+        order_type,
+        None,
+        false,
+        None,
+    );
+
+    client.submit_order(submit_order_command(&order)).unwrap();
+
+    wait_for_count(&state.submit_request_count, 1).await;
+    let mut fields = recorded_command_fields(&state, "/0/private/AddOrder").await;
+    fields.retain(|(key, _)| matches!(key.as_str(), "ordertype" | "price" | "price2"));
+    assert_eq!(fields, owned_fields(expected));
+    assert!(state.ws_submit_requests.lock().unwrap().is_empty());
+}
+
+// A trailing-stop-limit in an order list goes out in the batch's JSON body with the same relative
+// prices as a single one.
+#[rstest]
+#[tokio::test]
+async fn test_spot_batch_submit_sends_trailing_offsets_as_relative_prices() {
+    let (client, _rx, cache, state) =
+        connected_spot_client_with_command_responses(CommandResponses::default()).await;
+
+    let orders = [
+        add_spot_limit_order_to_cache(&cache, ClientOrderId::from("spot-list-trailing-001")),
+        add_spot_conditional_order_to_cache(
+            &cache,
+            ClientOrderId::from("spot-list-trailing-002"),
+            OrderType::TrailingStopLimit,
+            None,
+            false,
+            None,
+        ),
+    ];
+
+    client
+        .submit_order_list(submit_order_list_command(
+            "SPOT-LIST-TRAILING",
+            test_spot_instrument_id(),
+            &orders,
+        ))
+        .unwrap();
+
+    wait_for_count(&state.batch_submit_request_count, 1).await;
+    let requests = state.command_requests.lock().await.clone();
+
+    let [request] = requests.as_slice() else {
+        panic!("expected one batch request, was {requests:?}");
+    };
+
+    let body: Value = serde_json::from_str(&request[request.find('{').unwrap()..]).unwrap();
+    let trailing = &body["orders"][1];
+    assert_eq!(
+        (
+            &trailing["ordertype"],
+            &trailing["price"],
+            &trailing["price2"]
+        ),
+        (&json!("trailing-stop-limit"), &json!("+100"), &json!("+90")),
+    );
+}
+
 /// A Spot REST amend sends a modify's trigger price as `trigger_price`, beside any new quantity
 /// or limit price, and a modify without one sends none. A trailing stop's modify that restates its
-/// trigger leaves it out, while an order that cannot trail at Kraken keeps a restated one.
+/// trigger or limit leaves it out, while an order that cannot trail at Kraken keeps a restated one.
 #[rstest]
 #[case::stop_limit_trigger_only(
     OrderType::StopLimit,
@@ -14433,6 +14647,30 @@ fn add_spot_conditional_order_to_cache(
     None,
     Some("47600"),
     &[("order_qty", "0.2"), ("txid", "V-1")]
+)]
+#[case::trailing_stop_limit_quantity_with_restated_limit(
+    OrderType::TrailingStopLimit,
+    false,
+    Some("0.2"),
+    Some("47500"),
+    None,
+    &[("order_qty", "0.2"), ("txid", "V-1")]
+)]
+#[case::trailing_stop_limit_quantity_with_restated_prices(
+    OrderType::TrailingStopLimit,
+    false,
+    Some("0.2"),
+    Some("47500"),
+    Some("47600"),
+    &[("order_qty", "0.2"), ("txid", "V-1")]
+)]
+#[case::reconciled_stop_limit_price_only(
+    OrderType::StopLimit,
+    true,
+    None,
+    Some("47900"),
+    None,
+    &[("limit_price", "47900"), ("txid", "V-1")]
 )]
 #[case::reconciled_take_profit_quantity_with_restated_trigger(
     OrderType::MarketIfTouched,
@@ -14533,6 +14771,173 @@ async fn test_spot_modify_denies_a_trailing_stop_trigger(
     assert_no_order_event_matching(&mut rx, |_| true).await;
     assert_eq!(state.modify_request_count.load(Ordering::Relaxed), 0);
     assert!(state.ws_amend_requests.lock().unwrap().is_empty());
+}
+
+// Kraken holds a trailing-stop-limit's limit at an offset from the trigger, so a modify that moves
+// the limit is denied before either route sends it, also beside a resize, also once the order has
+// triggered and also when the order holds no limit, as it is submitted. A restated limit alone
+// changes nothing.
+#[rstest]
+#[case::moved(
+    Some("47600"),
+    None,
+    Some("47400"),
+    "Moving the limit of a Kraken Spot trailing stop is not supported"
+)]
+#[case::moved_without_a_held_limit(
+    None,
+    None,
+    Some("47400"),
+    "Moving the limit of a Kraken Spot trailing stop is not supported"
+)]
+#[case::moved_beside_a_resize(
+    Some("47600"),
+    Some("0.2"),
+    Some("47400"),
+    "Moving the limit of a Kraken Spot trailing stop is not supported"
+)]
+#[case::restated_alone(
+    Some("47600"),
+    None,
+    Some("47500"),
+    "Kraken Spot amend has nothing to change: the limit is unchanged"
+)]
+#[tokio::test]
+async fn test_spot_modify_denies_a_trailing_stop_limit_price(
+    #[case] known_trigger: Option<&str>,
+    #[case] quantity: Option<&str>,
+    #[case] price: Option<&str>,
+    #[case] reason: &str,
+    #[values(false, true)] use_ws_trade: bool,
+    #[values(false, true)] triggered: bool,
+) {
+    let (addr, state) = start_test_server().await.unwrap();
+    let (mut client, mut rx, cache) =
+        create_test_spot_execution_client_with(addr, |config| config.use_ws_trade = use_ws_trade);
+    add_test_spot_account_to_cache(&cache);
+    client.connect().await.unwrap();
+    let order = add_spot_conditional_order_to_cache(
+        &cache,
+        ClientOrderId::new("spot-modify-trailing-limit"),
+        OrderType::TrailingStopLimit,
+        known_trigger,
+        false,
+        Some("V-1"),
+    );
+
+    if triggered {
+        let triggered = OrderTriggered::new(
+            order.trader_id(),
+            order.strategy_id(),
+            order.instrument_id(),
+            order.client_order_id(),
+            UUID4::new(),
+            UnixNanos::default(),
+            UnixNanos::default(),
+            false,
+            Some(VenueOrderId::from("V-1")),
+            Some(test_account_id()),
+            None,
+        );
+
+        cache
+            .borrow_mut()
+            .update_order(&OrderEventAny::Triggered(triggered))
+            .unwrap();
+    }
+
+    let modify = stop_limit_modify_command(&order, quantity, price, None);
+    let command_id = modify.command_id;
+    client.modify_order(modify).unwrap();
+
+    let event = recv_until(&mut rx, |event| matches!(event, ExecutionEvent::Order(_))).await;
+
+    let ExecutionEvent::Order(OrderEventAny::ModifyDenied(denied)) = event else {
+        panic!("Expected ModifyDenied, was {event:?}");
+    };
+
+    assert_eq!(
+        (denied.reason.as_str(), denied.causation_id),
+        (reason, Some(command_id)),
+    );
+    assert_no_order_event_matching(&mut rx, |_| true).await;
+    assert_eq!(state.modify_request_count.load(Ordering::Relaxed), 0);
+    assert!(state.ws_amend_requests.lock().unwrap().is_empty());
+}
+
+// Reconciliation holds a trailing-stop-limit as a stop-limit only once it has triggered, when its
+// limit is an absolute price. A modify of the limit goes over REST whichever route is configured,
+// since a WebSocket amend would read it as an offset, and so does one of a stop-limit whose Kraken
+// type the client has not recorded.
+#[rstest]
+#[case::moved(true, None)]
+#[case::moved_beside_a_resize(true, Some("0.2"))]
+#[case::unrecorded(false, None)]
+#[tokio::test]
+async fn test_spot_modify_moves_a_reconciled_trailing_stop_limit_over_rest(
+    #[case] recorded: bool,
+    #[case] quantity: Option<&str>,
+    #[values(false, true)] use_ws_trade: bool,
+) {
+    let (addr, state) = start_test_server().await.unwrap();
+    let (mut client, mut rx, cache) =
+        create_test_spot_execution_client_with(addr, |config| config.use_ws_trade = use_ws_trade);
+    add_test_spot_account_to_cache(&cache);
+    client.connect().await.unwrap();
+
+    if recorded {
+        state
+            .ws_message_tx
+            .send(
+                json!({"channel": "executions", "type": "update", "data": [{
+                    "order_id": "V-1",
+                    "symbol": "BTC/USDT",
+                    "side": "sell",
+                    "order_type": "trailing-stop-limit",
+                    "exec_type": "pending_new",
+                    "order_status": "pending_new",
+                    "order_qty": 0.1,
+                    "time_in_force": "GTC",
+                    "triggers": {"reference": "last", "price": 100.0, "price_type": "quote"},
+                    "timestamp": "2026-10-13T00:00:00.000000Z",
+                }]})
+                .to_string(),
+            )
+            .unwrap();
+        recv_until(&mut rx, |event| matches!(event, ExecutionEvent::Report(_))).await;
+    }
+
+    let order = add_spot_conditional_order_to_cache(
+        &cache,
+        ClientOrderId::new("spot-modify-reconciled-limit"),
+        OrderType::StopLimit,
+        Some("47600"),
+        true,
+        Some("V-1"),
+    );
+
+    client
+        .modify_order(stop_limit_modify_command(
+            &order,
+            quantity,
+            Some("47400"),
+            None,
+        ))
+        .unwrap();
+
+    wait_for_count(&state.modify_request_count, 1).await;
+    assert_no_order_event_matching(&mut rx, |_| true).await;
+    assert!(state.ws_amend_requests.lock().unwrap().is_empty());
+
+    let mut expected = vec![("limit_price", "47400"), ("txid", "V-1")];
+    if let Some(quantity) = quantity {
+        expected.insert(1, ("order_qty", quantity));
+    }
+
+    assert_eq!(
+        recorded_command_requests(&state, "/0/private/AmendOrder").await,
+        [owned_fields(&expected)],
+    );
 }
 
 /// A stop-market or stop-limit order reconciliation created, whose Kraken type the client has not
@@ -14636,15 +15041,17 @@ async fn test_spot_modify_denies_an_amend_left_with_nothing_to_change(
     assert!(state.ws_amend_requests.lock().unwrap().is_empty());
 }
 
-/// Over the WebSocket amend too, a modify that restates a trailing stop's trigger goes out
-/// without it, as does one on a reconciled stop whose Kraken type is unrecorded.
+// Over the WebSocket amend too, a modify that restates a trailing stop's trigger or limit goes out
+// without it, as does a restated trigger on a reconciled stop whose Kraken type is unrecorded.
 #[rstest]
-#[case::held_as_trailing_stop(OrderType::TrailingStopMarket, false)]
-#[case::unrecorded_reconciled_stop(OrderType::from(KrakenOrderType::TrailingStop), true)]
+#[case::held_as_trailing_stop(OrderType::TrailingStopMarket, false, None)]
+#[case::held_as_trailing_stop_limit(OrderType::TrailingStopLimit, false, Some("47500"))]
+#[case::unrecorded_reconciled_stop(OrderType::from(KrakenOrderType::TrailingStop), true, None)]
 #[tokio::test]
 async fn test_spot_ws_modify_leaves_a_restated_trailing_stop_trigger_out(
     #[case] order_type: OrderType,
     #[case] reconciliation: bool,
+    #[case] price: Option<&str>,
 ) {
     let (addr, state) = start_test_server().await.unwrap();
     let (mut client, _rx, cache) =
@@ -14664,7 +15071,7 @@ async fn test_spot_ws_modify_leaves_a_restated_trailing_stop_trigger_out(
         .modify_order(stop_limit_modify_command(
             &order,
             Some("0.2"),
-            None,
+            price,
             Some("47600"),
         ))
         .unwrap();

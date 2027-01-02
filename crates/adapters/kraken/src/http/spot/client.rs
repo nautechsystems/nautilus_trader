@@ -74,6 +74,7 @@ use crate::{
             KrakenAssetClass, KrakenEnvironment, KrakenOrderSide, KrakenOrderType,
             KrakenProductType, product_type_from_symbol,
         },
+        order_params::trailing_stop_prices,
         parse::{
             bar_type_to_spot_interval, normalize_currency_code, normalize_spot_symbol, parse_bar,
             parse_fill_report, parse_order_status_report, parse_spot_instrument,
@@ -3609,18 +3610,17 @@ impl KrakenSpotHttpClient {
         );
 
         if is_trailing {
-            if trigger_price.is_some() {
-                anyhow::bail!(
-                    "Kraken Spot trailing stops do not support activation trigger prices"
-                );
-            }
+            let (trailing_price, limit_price) = trailing_stop_prices(
+                order_side,
+                price,
+                trigger_price,
+                trailing_offset,
+                limit_offset,
+            )?;
+            builder.price(trailing_price);
 
-            if let Some(offset) = trailing_offset {
-                builder.price(offset.to_string());
-            }
-
-            if let Some(offset) = limit_offset {
-                builder.price2(offset.to_string());
+            if let Some(limit_price) = limit_price {
+                builder.price2(limit_price);
             }
         } else if is_conditional {
             if let Some(trigger) = trigger_price {
@@ -4184,38 +4184,228 @@ mod tests {
         assert_eq!(params.price, Some("50000".to_string()));
     }
 
-    #[rstest]
-    fn test_build_add_order_params_sets_trailing_offsets() {
+    fn trailing_params(
+        order_side: OrderSide,
+        price: Option<Price>,
+        trailing_offset: Option<Decimal>,
+        limit_offset: Option<Decimal>,
+    ) -> anyhow::Result<KrakenSpotAddOrderParams> {
         let client = KrakenSpotHttpClient::default();
         let instrument_id = cache_test_spot_instrument(&client);
 
-        let params = client
-            .build_add_order_params(
+        let order_type = if limit_offset.is_some() {
+            OrderType::TrailingStopLimit
+        } else {
+            OrderType::TrailingStopMarket
+        };
+
+        client.build_add_order_params(
+            instrument_id,
+            ClientOrderId::new("spot-trailing"),
+            order_side,
+            order_type,
+            Quantity::from("0.01"),
+            TimeInForce::Gtc,
+            None,
+            price,
+            None,
+            Some(TriggerType::LastPrice),
+            trailing_offset,
+            limit_offset,
+            false,
+            false,
+            false,
+            Some(Quantity::from("0.005")),
+            None,
+            AccountType::Cash,
+        )
+    }
+
+    // A trailing order's `price` is its distance from the market with a `+` on both sides, and its
+    // `price2` leads from the trigger to the limit. `limit_offset` is measured from the market, so
+    // with the market at 1000 a SELL trailing by 50 with a limit offset of 75 has its trigger at
+    // 950 and its limit at 925, which is `-25`.
+    #[rstest]
+    #[case::sell_limit_below_trigger(OrderSide::Sell, "50", Some("75"), "+50", Some("-25"))]
+    #[case::sell_limit_above_trigger(OrderSide::Sell, "50", Some("25"), "+50", Some("+25"))]
+    #[case::sell_limit_at_trigger(OrderSide::Sell, "50", Some("50"), "+50", Some("+0"))]
+    #[case::sell_limit_at_market(OrderSide::Sell, "50", Some("0"), "+50", Some("+50"))]
+    #[case::sell_limit_above_market(OrderSide::Sell, "50", Some("-10"), "+50", Some("+60"))]
+    #[case::sell_market(OrderSide::Sell, "50", None, "+50", None)]
+    #[case::buy_limit_above_trigger(OrderSide::Buy, "50", Some("75"), "+50", Some("+25"))]
+    #[case::buy_limit_below_trigger(OrderSide::Buy, "50", Some("25"), "+50", Some("-25"))]
+    #[case::buy_limit_at_trigger(OrderSide::Buy, "50.0", Some("50.00"), "+50.0", Some("+0.00"))]
+    #[case::buy_limit_at_market(OrderSide::Buy, "50", Some("0"), "+50", Some("-50"))]
+    #[case::buy_limit_below_market(OrderSide::Buy, "50", Some("-10"), "+50", Some("-60"))]
+    #[case::buy_market(OrderSide::Buy, "50", None, "+50", None)]
+    #[case::fractional(OrderSide::Buy, "0.5", Some("0.75"), "+0.5", Some("+0.25"))]
+    fn test_build_add_order_params_sends_trailing_offsets_as_relative_prices(
+        #[case] order_side: OrderSide,
+        #[case] trailing_offset: Decimal,
+        #[case] limit_offset: Option<&str>,
+        #[case] expected_price: &str,
+        #[case] expected_price2: Option<&str>,
+    ) {
+        let limit_offset = limit_offset.map(|offset| offset.parse().unwrap());
+        let params =
+            trailing_params(order_side, None, Some(trailing_offset), limit_offset).unwrap();
+
+        assert_eq!(params.price.as_deref(), Some(expected_price));
+        assert_eq!(params.price2.as_deref(), expected_price2);
+        assert_eq!(params.trigger, None);
+        assert_eq!(params.displayvol, Some("0.005".to_string()));
+    }
+
+    #[rstest]
+    fn test_build_add_order_params_rejects_a_trailing_offset_that_is_not_positive(
+        #[values(OrderSide::Buy, OrderSide::Sell)] order_side: OrderSide,
+        #[values("0", "-0.5")] trailing_offset: Decimal,
+        #[values(None, Some(Decimal::ONE))] limit_offset: Option<Decimal>,
+    ) {
+        let error =
+            trailing_params(order_side, None, Some(trailing_offset), limit_offset).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Kraken Spot trailing stops require a positive trailing offset: received \
+                 {trailing_offset}"
+            )
+        );
+    }
+
+    #[rstest]
+    fn test_build_add_order_params_rejects_a_trailing_stop_without_a_trailing_offset(
+        #[values(None, Some(Decimal::ONE))] limit_offset: Option<Decimal>,
+    ) {
+        let error = trailing_params(OrderSide::Sell, None, None, limit_offset).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "Kraken Spot trailing stops require a trailing offset"
+        );
+    }
+
+    // Kraken moves the limit with the trigger from the start, so it cannot hold a limit that only
+    // gives way once the market has moved far enough.
+    #[rstest]
+    fn test_build_add_order_params_rejects_a_trailing_stop_with_an_initial_price(
+        #[values(OrderSide::Buy, OrderSide::Sell)] order_side: OrderSide,
+    ) {
+        let price = Some(Price::from("49900"));
+        let error =
+            trailing_params(order_side, price, Some(Decimal::ONE), Some(Decimal::TWO)).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "Kraken Spot trailing stops take their limit from the offsets and do not support an \
+             initial price"
+        );
+    }
+
+    // `Decimal` rounds a difference that needs more digits than it holds, which would move the
+    // limit, whichever of the two offsets the rounding swallows.
+    #[rstest]
+    #[case::out_of_range("1", "-79228162514264337593543950335")]
+    #[case::rounds_at_the_boundary("0.1", "-79228162514264337593543950335")]
+    #[case::rounds_the_trailing_offset_away("0.0000000000000000000000000001", "10")]
+    #[case::rounds_the_limit_offset_away("10", "0.0000000000000000000000000001")]
+    fn test_build_add_order_params_rejects_offsets_without_an_exact_difference(
+        #[values(OrderSide::Buy, OrderSide::Sell)] order_side: OrderSide,
+        #[case] trailing_offset: Decimal,
+        #[case] limit_offset: Decimal,
+    ) {
+        let error = trailing_params(order_side, None, Some(trailing_offset), Some(limit_offset))
+            .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Kraken Spot needs the exact difference between the trailing and limit offsets, \
+                 which {trailing_offset} and {limit_offset} do not have"
+            )
+        );
+    }
+
+    // An order that cannot be built must not take the others of its batch with it.
+    #[rstest]
+    #[tokio::test]
+    async fn test_submit_orders_batch_sends_the_orders_beside_an_invalid_trailing_stop() {
+        let app = Router::new().route(
+            "/0/private/AddOrder",
+            post(|| async {
+                (
+                    [(header::CONTENT_TYPE, "application/json")],
+                    include_str!("../../../test_data/http_add_order_spot.json"),
+                )
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let client = KrakenSpotHttpClient::with_credentials(
+            "test".to_string(),
+            "c2VjcmV0".to_string(),
+            KrakenEnvironment::Live,
+            Some(format!("http://{addr}")),
+            10,
+            None,
+            None,
+            None,
+            None,
+            5,
+        )
+        .unwrap();
+
+        let instrument_id = cache_test_spot_instrument(&client);
+
+        let order = |price, trailing_offset, limit_offset| {
+            (
                 instrument_id,
-                ClientOrderId::new("spot-trailing"),
+                ClientOrderId::new("spot-batch-trailing"),
                 OrderSide::Sell,
                 OrderType::TrailingStopLimit,
                 Quantity::from("0.01"),
                 TimeInForce::Gtc,
                 None,
-                Some(Price::from("49900")),
+                price,
                 None,
-                Some(TriggerType::LastPrice),
-                Some(Decimal::from(50)),
-                Some(Decimal::from(25)),
-                false,
-                false,
-                false,
-                Some(Quantity::from("0.005")),
                 None,
+                Some(trailing_offset),
+                Some(limit_offset),
+                false,
+                false,
+                false,
+                None,
+                None,
+            )
+        };
+
+        let statuses = client
+            .submit_orders_batch(
+                vec![
+                    order(None, Decimal::ZERO, Decimal::ONE),
+                    order(None, Decimal::new(1, 1), Decimal::MIN),
+                    order(Some(Price::from("49900")), Decimal::ONE, Decimal::TWO),
+                    order(None, Decimal::ONE, Decimal::TWO),
+                ],
                 AccountType::Cash,
             )
+            .await
             .unwrap();
 
-        assert_eq!(params.price, Some("50".to_string()));
-        assert_eq!(params.price2, Some("25".to_string()));
-        assert_eq!(params.trigger, None);
-        assert_eq!(params.displayvol, Some("0.005".to_string()));
+        assert!(
+            statuses[..3]
+                .iter()
+                .all(|status| status.starts_with("validation_error: ")),
+            "{statuses:?}"
+        );
+        assert_eq!(statuses[3..], ["placed"]);
     }
 
     #[rstest]

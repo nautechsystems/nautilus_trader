@@ -844,7 +844,9 @@ fn status_tracked(
             state.update_identity_quantity(&client_order_id, report.quantity);
         }
 
-        state.record_sent_prices(client_order_id, report.price, report.trigger_price);
+        let (price, trigger_price) =
+            restatable_prices(identity.order_type, report.price, report.trigger_price);
+        state.record_sent_prices(client_order_id, price, trigger_price);
 
         let updated = OrderUpdated::new(
             trader_id,
@@ -858,8 +860,8 @@ fn status_tracked(
             false,
             Some(venue_order_id),
             Some(account_id),
-            report.price,
-            report.trigger_price,
+            price,
+            trigger_price,
             None,
             false,
             None,
@@ -2845,6 +2847,44 @@ mod tests {
             );
             assert_eq!(state.lookup_order_client_id(VENUE_ORDER_ID), Some(cid));
         }
+    }
+
+    // A resized trailing stop takes the new quantity and keeps its prices, since the frame can state
+    // its limit as an offset from the trigger.
+    #[rstest]
+    #[case::amended(KrakenExecType::Amended)]
+    #[case::restated(KrakenExecType::Restated)]
+    fn test_trailing_stop_limit_amendment_keeps_its_prices(#[case] exec_type: KrakenExecType) {
+        let (state, cid) = tracked_state(
+            OrderType::TrailingStopLimit,
+            Some((Some("26500.0"), Some("26550.0"))),
+        );
+        let (emitter, mut rx) = emitter(true);
+
+        let entry = KrakenWsExecutionData {
+            exec_type,
+            ..snapshot_entry(
+                "trailing-stop-limit",
+                "new",
+                2.0,
+                Some(50.0),
+                Some((50.0, "quote")),
+            )
+        };
+
+        dispatch(&entry, &state, &emitter);
+
+        let events = drain(&mut rx);
+        assert_eq!(
+            events.iter().map(sent).collect::<Vec<_>>(),
+            [updated("2.0", None, None)],
+        );
+        assert_eq!(
+            state
+                .sent_prices(&cid)
+                .map(|sent| (sent.price, sent.trigger_price)),
+            Some((Some(Price::from("26500.0")), Some(Price::from("26550.0")))),
+        );
     }
 
     /// An accepted order's amendment updates its terms however many other orders dispatch accepts

@@ -468,7 +468,23 @@ stores L3 data with the same schema as L2. L3 produces more events per instrumen
 | `STOP_LIMIT`           | ✓    | ✓       | Conditional limit order (stop-loss-limit).                            |
 | `LIMIT_IF_TOUCHED`     | ✓    | ✓       | Spot: `take-profit-limit`; Futures: `take_profit` with `limit_price`. |
 | `TRAILING_STOP_MARKET` | ✓    | -       | Trailing stop with `trailing_offset`.                                 |
-| `TRAILING_STOP_LIMIT`  | ✓    | -       | Trailing stop-limit with `limit_offset`.                              |
+| `TRAILING_STOP_LIMIT`  | ✓    | -       | Trailing stop-limit with `trailing_offset` and `limit_offset`.        |
+
+Spot trailing stops take a positive `trailing_offset` of type `PRICE` and trail from submission. The
+adapter denies one with an `activation_price` or an initial `trigger_price`, which Kraken has no field
+for.
+
+Nautilus measures `trailing_offset` and `limit_offset` from the market price, while Kraken measures
+the limit from the trigger, so the adapter sends the difference between the two. A `limit_offset`
+larger than `trailing_offset` puts the limit past the trigger, which leaves room to fill once the
+order triggers.
+
+The adapter denies a trailing stop-limit with an initial `price`, so leave it unset. Nautilus keeps
+that limit until the offset gives a better one, while Kraken takes the limit from the offsets alone,
+so the order could fill at a worse price than the one it states.
+
+The risk engine values a Spot trailing stop from the last trade it has cached, and denies the order
+without one. Subscribe to trades for the instrument before you submit it.
 
 ### Time in force
 
@@ -612,6 +628,17 @@ reconciliation created and whose Kraken type the adapter has not read is denied
 a moved trigger and leaves a restated one out. When the local order is missing,
 the adapter checks the recorded venue type and denies the trigger if the type is
 trailing or unknown. A modify left with nothing to change is denied.
+
+A modify that moves the limit price of a trailing stop-limit is denied too,
+because Kraken holds it at an offset from the trigger, and one that restates the
+limit goes out without it. This also applies once the order has triggered. To
+change the limit, cancel the order and submit a new one: a trailing stop before
+the trigger, or a limit order after it. A trailing stop-limit that
+reconciliation rebuilt has already triggered, so its limit is an absolute price
+and can be modified. That amend goes over REST even with `use_ws_trade=True`,
+because Kraken's WebSocket amend reads a new limit on this order type as an
+offset by default, and so does one of a rebuilt stop-limit whose Kraken type the
+adapter has not read.
 
 Kraken Futures reports each edit's outcome in `editStatus.status`. `edited` and `filled` confirm the
 edit, and the private feeds carry the update or the fills. These statuses refuse the edit and emit
@@ -1118,11 +1145,11 @@ client has accepted restates the order as a report until the read ends, stating 
 delivered, so the node applies it in stream order with the order's fill reports and infers no fill
 from it. After the read, an entry restates the order as an order update, sent only when a quantity,
 price or trigger price it states differs from what the client last sent the engine, and carrying
-only the terms the order's type takes. A trailing stop's entry restates its quantity alone. Such an
-update keeps a pending cancel, and a modify whose terms the entry does not state yet stays pending.
-A restatement or amendment during the read that changes the terms of an order with a cancel pending
-since before the restart reaches the engine only as an acceptance, which ends the pending cancel and
-leaves the order at its cached terms.
+only the terms the order's type takes. A trailing stop's entry or amendment restates its quantity
+alone. Such an update keeps a pending cancel, and a modify whose terms the entry does not state yet
+stays pending. A restatement or amendment during the read that changes the terms of an order with a
+cancel pending since before the restart reaches the engine only as an acceptance, which ends the
+pending cancel and leaves the order at its cached terms.
 
 A restored order's fill reported during the read also joins the startup mass status when the read's
 row of the order counts it, with a filled quantity that reaches the frame's `cum_qty`, and the trade

@@ -13,14 +13,18 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-//! Pure builder functions that convert Nautilus execution commands into Kraken WS param structs.
+//! Pure functions that convert Nautilus execution commands and order terms into Kraken order
+//! parameters.
 
+use anyhow::Context;
 use nautilus_common::messages::execution::{CancelOrder, ModifyOrder, SubmitOrder};
 use nautilus_core::{nanos::UnixNanos, string::secret::SecretString};
 use nautilus_model::{
     enums::{OrderSide, OrderType, TimeInForce, TriggerType},
     orders::{Order, any::OrderAny},
+    types::Price,
 };
+use rust_decimal::Decimal;
 
 use crate::{
     common::{
@@ -237,6 +241,63 @@ pub(crate) fn compute_ws_time_in_force(
         }
         _ => anyhow::bail!("Unsupported time in force: {time_in_force:?}"),
     }
+}
+
+// Returns the relative `price` and `price2` of a Kraken Spot trailing stop. Kraken measures the limit
+// from the trigger, Nautilus measures both offsets from the market.
+pub(crate) fn trailing_stop_prices(
+    order_side: OrderSide,
+    price: Option<Price>,
+    trigger_price: Option<Price>,
+    trailing_offset: Option<Decimal>,
+    limit_offset: Option<Decimal>,
+) -> anyhow::Result<(String, Option<String>)> {
+    // Trailing only ever improves an initial limit, which Kraken's offsets cannot express
+    if price.is_some() {
+        anyhow::bail!(
+            "Kraken Spot trailing stops take their limit from the offsets and do not support an initial price"
+        );
+    }
+
+    if trigger_price.is_some() {
+        anyhow::bail!("Kraken Spot trailing stops do not support activation trigger prices");
+    }
+
+    let trailing_offset =
+        trailing_offset.context("Kraken Spot trailing stops require a trailing offset")?;
+
+    if trailing_offset <= Decimal::ZERO {
+        anyhow::bail!(
+            "Kraken Spot trailing stops require a positive trailing offset: received {trailing_offset}"
+        );
+    }
+
+    let trigger_to_limit = limit_offset
+        .map(|limit_offset| {
+            let (from, to) = match order_side {
+                OrderSide::Buy => (limit_offset, trailing_offset),
+                OrderSide::Sell => (trailing_offset, limit_offset),
+            };
+
+            // `checked_sub` rounds a difference it cannot hold, and each check alone misses some
+            from.checked_sub(to)
+                .filter(|difference| {
+                    difference.checked_add(to) == Some(from)
+                        && from.checked_sub(*difference) == Some(to)
+                })
+                .with_context(|| {
+                    format!(
+                        "Kraken Spot needs the exact difference between the trailing and limit \
+                         offsets, which {trailing_offset} and {limit_offset} do not have"
+                    )
+                })
+        })
+        .transpose()?;
+
+    Ok((
+        format!("{trailing_offset:+}"),
+        trigger_to_limit.map(|offset| format!("{offset:+}")),
+    ))
 }
 
 #[cfg(test)]

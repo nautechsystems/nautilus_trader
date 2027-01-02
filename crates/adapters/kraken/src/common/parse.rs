@@ -2380,8 +2380,8 @@ mod tests {
     }
 
     /// An untriggered trailing-stop-limit carries no price whatever its `descr.price2` holds, so an
-    /// unsigned offset, the form Nautilus submits, never reads as its limit. The input is
-    /// synthetic: a captured untriggered row with its offset written unsigned.
+    /// unsigned offset never reads as its limit. The input is synthetic: a captured untriggered row
+    /// with its offset written unsigned.
     #[rstest]
     fn test_parse_order_status_report_prices_no_untriggered_trailing_stop_limit() {
         let order_id = "OCAP07-TRLMT-000007";
