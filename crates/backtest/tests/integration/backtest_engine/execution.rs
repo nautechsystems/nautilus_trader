@@ -54,7 +54,8 @@ use nautilus_model::{
     },
     events::{
         OrderAccepted, OrderEventAny, OrderEventType, OrderFilled, OrderInitialized,
-        OrderModifyRejected, OrderSubmitted, OrderTriggered, OrderUpdated, PositionOpened,
+        OrderModifyRejected, OrderRejected, OrderSubmitted, OrderTriggered, OrderUpdated,
+        PositionOpened,
     },
     identifiers::{
         AccountId, ClientId, ClientOrderId, ExecAlgorithmId, InstrumentId, PositionId, StrategyId,
@@ -74,6 +75,7 @@ use rstest::rstest;
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use tempfile::TempDir;
+use ustr::Ustr;
 
 use super::*;
 
@@ -3888,4 +3890,491 @@ fn test_add_strategy_registers_configured_hedging_oms_type() {
         .expect("Order should be cached");
 
     assert_eq!(cached_order.status(), OrderStatus::Initialized);
+}
+
+struct PostOnlyStopLimitRejectProbe {
+    core: StrategyCore,
+    instrument_id: InstrumentId,
+    client_order_id: ClientOrderId,
+    triggered_events: Rc<RefCell<Vec<u64>>>,
+    rejected_events: Rc<RefCell<Vec<u64>>>,
+    order_event_log: Rc<RefCell<Vec<(OrderEventType, u64)>>>,
+}
+
+nautilus_strategy!(PostOnlyStopLimitRejectProbe, {
+    fn on_order_triggered(&mut self, event: OrderTriggered) {
+        self.triggered_events
+            .borrow_mut()
+            .push(event.ts_event.as_u64());
+    }
+
+    fn on_order_rejected(&mut self, event: OrderRejected) {
+        self.rejected_events
+            .borrow_mut()
+            .push(event.ts_event.as_u64());
+    }
+
+    fn on_order_event(&mut self, event: OrderEventAny) {
+        self.order_event_log
+            .borrow_mut()
+            .push((event.event_type(), event.ts_event().as_u64()));
+    }
+});
+
+impl Debug for PostOnlyStopLimitRejectProbe {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct(stringify!(PostOnlyStopLimitRejectProbe))
+            .finish()
+    }
+}
+
+impl DataActor for PostOnlyStopLimitRejectProbe {
+    fn on_start(&mut self) -> anyhow::Result<()> {
+        self.subscribe_quotes(self.instrument_id, None, None);
+        let base = 1_735_689_600_000_000_000_u64;
+        self.clock()
+            .set_time_alert_ns("submit", UnixNanos::from(base + 10), None, None)?;
+        self.clock()
+            .set_time_alert_ns("accept", UnixNanos::from(base + 14), None, None)?;
+        Ok(())
+    }
+
+    fn on_time_event(&mut self, event: &TimeEvent) -> anyhow::Result<()> {
+        if event.name.as_str() == "submit" {
+            let order = self
+                .order()
+                .stop_limit()
+                .instrument_id(self.instrument_id)
+                .order_side(OrderSide::Sell)
+                .quantity(Quantity::from("3.000"))
+                .price(Price::from("96.00"))
+                .trigger_price(Price::from("98.00"))
+                .trigger_type(TriggerType::BidAsk)
+                .post_only(true)
+                .client_order_id(self.client_order_id)
+                .call();
+            self.submit_order(order, None, None, None)?;
+        }
+
+        Ok(())
+    }
+}
+
+#[rstest]
+fn test_backtest_post_only_stop_limit_delivers_trigger_and_reject(
+    crypto_perpetual_ethusdt: CryptoPerpetual,
+) {
+    let base = 1_735_689_600_000_000_000_u64;
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt);
+    let instrument_id = instrument.id();
+    let mut engine = BacktestEngine::new(BacktestEngineConfig::default()).unwrap();
+    engine
+        .add_venue(
+            SimulatedVenueConfig::builder()
+                .venue(instrument_id.venue)
+                .oms_type(OmsType::Netting)
+                .account_type(AccountType::Margin)
+                .book_type(BookType::L1_MBP)
+                .starting_balances(vec![Money::from("100_000 USDT")])
+                .use_message_queue(true)
+                .fee_model(
+                    FeeModelAny::Fixed(FixedFeeModel::new(Money::from("0 USDT"), None).unwrap())
+                        .into(),
+                )
+                .build()
+                .unwrap(),
+        )
+        .unwrap();
+    engine.add_instrument(&instrument).unwrap();
+
+    let client_order_id = ClientOrderId::from("O-STOP-LIMIT-POST-ONLY");
+    let triggered_events = Rc::new(RefCell::new(Vec::new()));
+    let rejected_events = Rc::new(RefCell::new(Vec::new()));
+    let order_event_log = Rc::new(RefCell::new(Vec::new()));
+    engine
+        .add_strategy(PostOnlyStopLimitRejectProbe {
+            core: StrategyCore::new(StrategyConfig::default()),
+            instrument_id,
+            client_order_id,
+            triggered_events: triggered_events.clone(),
+            rejected_events: rejected_events.clone(),
+            order_event_log: order_event_log.clone(),
+        })
+        .unwrap();
+
+    let quotes = vec![
+        Data::Quote(QuoteTick::new(
+            instrument_id,
+            Price::from("100.00"),
+            Price::from("101.00"),
+            Quantity::from("3.000"),
+            Quantity::from("3.000"),
+            (base + 1).into(),
+            (base + 1).into(),
+        )),
+        Data::Quote(QuoteTick::new(
+            instrument_id,
+            Price::from("97.00"),
+            Price::from("101.00"),
+            Quantity::from("3.000"),
+            Quantity::from("3.000"),
+            (base + 28).into(),
+            (base + 28).into(),
+        )),
+    ];
+    engine.add_data(quotes, None, true, true).unwrap();
+    engine.run(None, None, None, false).unwrap();
+
+    assert_eq!(*triggered_events.borrow(), vec![base + 28]);
+    assert_eq!(*rejected_events.borrow(), vec![base + 28]);
+
+    let event_log = order_event_log.borrow();
+    let trigger_idx = event_log
+        .iter()
+        .position(|(ty, _)| *ty == OrderEventType::Triggered)
+        .expect("on_order_event must receive OrderTriggered");
+    let reject_idx = event_log
+        .iter()
+        .position(|(ty, _)| *ty == OrderEventType::Rejected)
+        .expect("on_order_event must receive OrderRejected");
+    assert!(trigger_idx < reject_idx);
+
+    let cache = engine.kernel().cache.borrow();
+    let order = cache.order(&client_order_id).unwrap();
+    assert_eq!(order.status(), OrderStatus::Rejected);
+    assert_eq!(order.is_triggered(), Some(true));
+}
+
+struct ContingentPostOnlyStopLimitProbe {
+    core: StrategyCore,
+    instrument_id: InstrumentId,
+    stop_id: ClientOrderId,
+    limit_id: ClientOrderId,
+    contingency: ContingencyType,
+    reciprocal: bool,
+    rejected_reasons: Rc<RefCell<Vec<(ClientOrderId, Ustr)>>>,
+}
+
+nautilus_strategy!(ContingentPostOnlyStopLimitProbe, {
+    fn on_order_rejected(&mut self, event: OrderRejected) {
+        self.rejected_reasons
+            .borrow_mut()
+            .push((event.client_order_id, event.reason));
+    }
+});
+
+impl Debug for ContingentPostOnlyStopLimitProbe {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct(stringify!(ContingentPostOnlyStopLimitProbe))
+            .finish()
+    }
+}
+
+impl DataActor for ContingentPostOnlyStopLimitProbe {
+    fn on_start(&mut self) -> anyhow::Result<()> {
+        self.subscribe_quotes(self.instrument_id, None, None);
+        let base = 1_735_689_600_000_000_000_u64;
+        self.clock()
+            .set_time_alert_ns("submit", UnixNanos::from(base + 10), None, None)?;
+        Ok(())
+    }
+
+    fn on_time_event(&mut self, event: &TimeEvent) -> anyhow::Result<()> {
+        if event.name.as_str() == "submit" {
+            let trader_id = self.trader_id().expect("strategy must have trader_id");
+            let strategy_id = self.strategy_id().expect("strategy must have strategy_id");
+            let mut stop_builder = OrderTestBuilder::new(OrderType::StopLimit);
+            stop_builder
+                .trader_id(trader_id)
+                .strategy_id(strategy_id)
+                .instrument_id(self.instrument_id)
+                .client_order_id(self.stop_id)
+                .side(OrderSide::Sell)
+                .trigger_type(TriggerType::BidAsk)
+                .trigger_price(Price::from("101.00"))
+                .price(Price::from("96.00"))
+                .quantity(Quantity::from("1.000"))
+                .post_only(true)
+                .ts_init(event.ts_event)
+                .submit(false);
+
+            if self.reciprocal {
+                stop_builder
+                    .contingency_type(self.contingency)
+                    .linked_order_ids(vec![self.limit_id]);
+            }
+
+            let stop_order = stop_builder.build();
+            let limit_order = OrderTestBuilder::new(OrderType::Limit)
+                .trader_id(trader_id)
+                .strategy_id(strategy_id)
+                .instrument_id(self.instrument_id)
+                .client_order_id(self.limit_id)
+                .side(OrderSide::Sell)
+                .price(Price::from("110.00"))
+                .quantity(Quantity::from("1.000"))
+                .contingency_type(self.contingency)
+                .linked_order_ids(vec![self.stop_id])
+                .ts_init(event.ts_event)
+                .submit(false)
+                .build();
+            self.submit_order_list(vec![stop_order, limit_order], None, None, None)?;
+        }
+
+        Ok(())
+    }
+}
+
+#[rstest]
+#[case::oco_reciprocal(ContingencyType::Oco, true)]
+#[case::ouo_reciprocal(ContingencyType::Ouo, true)]
+#[case::oco_one_way(ContingencyType::Oco, false)]
+#[case::ouo_one_way(ContingencyType::Ouo, false)]
+fn test_backtest_deferred_post_only_stop_limit_rejects_linked_contingent_leg(
+    #[case] contingency: ContingencyType,
+    #[case] reciprocal: bool,
+    crypto_perpetual_ethusdt: CryptoPerpetual,
+) {
+    let base = 1_735_689_600_000_000_000_u64;
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt);
+    let instrument_id = instrument.id();
+    let mut engine = BacktestEngine::new(BacktestEngineConfig::default()).unwrap();
+    engine
+        .add_venue(
+            SimulatedVenueConfig::builder()
+                .venue(instrument_id.venue)
+                .oms_type(OmsType::Netting)
+                .account_type(AccountType::Margin)
+                .book_type(BookType::L1_MBP)
+                .starting_balances(vec![Money::from("100_000 USDT")])
+                .use_message_queue(false)
+                .reject_stop_orders(false)
+                .support_contingent_orders(true)
+                .fee_model(
+                    FeeModelAny::Fixed(FixedFeeModel::new(Money::from("0 USDT"), None).unwrap())
+                        .into(),
+                )
+                .build()
+                .unwrap(),
+        )
+        .unwrap();
+    engine.add_instrument(&instrument).unwrap();
+
+    let stop_id = ClientOrderId::from("O-CONTINGENT-STOP-PO");
+    let limit_id = ClientOrderId::from("O-CONTINGENT-LIMIT");
+    let rejected_reasons = Rc::new(RefCell::new(Vec::new()));
+    engine
+        .add_strategy(ContingentPostOnlyStopLimitProbe {
+            core: StrategyCore::new(StrategyConfig::default()),
+            instrument_id,
+            stop_id,
+            limit_id,
+            contingency,
+            reciprocal,
+            rejected_reasons: rejected_reasons.clone(),
+        })
+        .unwrap();
+
+    let quotes = vec![
+        Data::Quote(QuoteTick::new(
+            instrument_id,
+            Price::from("100.00"),
+            Price::from("101.00"),
+            Quantity::from("3.000"),
+            Quantity::from("3.000"),
+            (base + 1).into(),
+            (base + 1).into(),
+        )),
+        Data::Quote(QuoteTick::new(
+            instrument_id,
+            Price::from("100.00"),
+            Price::from("101.00"),
+            Quantity::from("3.000"),
+            Quantity::from("3.000"),
+            (base + 20).into(),
+            (base + 20).into(),
+        )),
+    ];
+    engine.add_data(quotes, None, true, true).unwrap();
+    engine.run(None, None, None, false).unwrap();
+
+    let cache = engine.kernel().cache.borrow();
+    let stop_order = cache.order(&stop_id).unwrap();
+    let limit_order = cache.order(&limit_id).unwrap();
+    assert_eq!(stop_order.status(), OrderStatus::Rejected);
+    assert_eq!(stop_order.is_triggered(), Some(true));
+    assert_eq!(limit_order.status(), OrderStatus::Rejected);
+
+    let reasons = rejected_reasons.borrow();
+    assert_eq!(reasons.len(), 2);
+    assert_eq!(reasons[0].0, stop_id);
+    assert!(
+        reasons[0].1.as_str().starts_with("POST_ONLY"),
+        "expected POST_ONLY rejection on stop leg, was {}",
+        reasons[0].1
+    );
+    assert_eq!(reasons[1].0, limit_id);
+    assert_eq!(
+        reasons[1].1.as_str(),
+        format!("Contingent order {stop_id} already closed")
+    );
+}
+
+struct OuoRejectedStopSameQuoteFillProbe {
+    core: StrategyCore,
+    instrument_id: InstrumentId,
+    stop_id: ClientOrderId,
+    limit_fill_id: ClientOrderId,
+    limit_rest_id: ClientOrderId,
+}
+
+nautilus_strategy!(OuoRejectedStopSameQuoteFillProbe);
+
+impl Debug for OuoRejectedStopSameQuoteFillProbe {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct(stringify!(OuoRejectedStopSameQuoteFillProbe))
+            .finish()
+    }
+}
+
+impl DataActor for OuoRejectedStopSameQuoteFillProbe {
+    fn on_start(&mut self) -> anyhow::Result<()> {
+        self.subscribe_quotes(self.instrument_id, None, None);
+        let base = 1_735_689_600_000_000_000_u64;
+        self.clock()
+            .set_time_alert_ns("submit", UnixNanos::from(base + 10), None, None)?;
+        Ok(())
+    }
+
+    fn on_time_event(&mut self, event: &TimeEvent) -> anyhow::Result<()> {
+        if event.name.as_str() == "submit" {
+            let trader_id = self.trader_id().expect("strategy must have trader_id");
+            let strategy_id = self.strategy_id().expect("strategy must have strategy_id");
+            let stop_order = OrderTestBuilder::new(OrderType::StopLimit)
+                .trader_id(trader_id)
+                .strategy_id(strategy_id)
+                .instrument_id(self.instrument_id)
+                .client_order_id(self.stop_id)
+                .side(OrderSide::Buy)
+                .trigger_type(TriggerType::BidAsk)
+                .trigger_price(Price::from("102.00"))
+                .price(Price::from("105.00"))
+                .quantity(Quantity::from("1.000"))
+                .post_only(true)
+                .contingency_type(ContingencyType::Ouo)
+                .linked_order_ids(vec![self.limit_fill_id, self.limit_rest_id])
+                .ts_init(event.ts_event)
+                .submit(false)
+                .build();
+            let limit_fill = OrderTestBuilder::new(OrderType::Limit)
+                .trader_id(trader_id)
+                .strategy_id(strategy_id)
+                .instrument_id(self.instrument_id)
+                .client_order_id(self.limit_fill_id)
+                .side(OrderSide::Sell)
+                .price(Price::from("102.00"))
+                .quantity(Quantity::from("1.000"))
+                .contingency_type(ContingencyType::Ouo)
+                .linked_order_ids(vec![self.stop_id])
+                .ts_init(event.ts_event)
+                .submit(false)
+                .build();
+            let limit_rest = OrderTestBuilder::new(OrderType::Limit)
+                .trader_id(trader_id)
+                .strategy_id(strategy_id)
+                .instrument_id(self.instrument_id)
+                .client_order_id(self.limit_rest_id)
+                .side(OrderSide::Sell)
+                .price(Price::from("110.00"))
+                .quantity(Quantity::from("1.000"))
+                .ts_init(event.ts_event)
+                .submit(false)
+                .build();
+            self.submit_order_list(vec![stop_order, limit_fill, limit_rest], None, None, None)?;
+        }
+
+        Ok(())
+    }
+}
+
+#[rstest]
+fn test_backtest_deferred_ouo_post_only_stop_rejection_keeps_sibling_limit_working(
+    crypto_perpetual_ethusdt: CryptoPerpetual,
+) {
+    let base = 1_735_689_600_000_000_000_u64;
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt);
+    let instrument_id = instrument.id();
+    let mut engine = BacktestEngine::new(BacktestEngineConfig::default()).unwrap();
+    engine
+        .add_venue(
+            SimulatedVenueConfig::builder()
+                .venue(instrument_id.venue)
+                .oms_type(OmsType::Netting)
+                .account_type(AccountType::Margin)
+                .book_type(BookType::L1_MBP)
+                .starting_balances(vec![Money::from("100_000 USDT")])
+                .use_message_queue(false)
+                .reject_stop_orders(false)
+                .support_contingent_orders(true)
+                .fee_model(
+                    FeeModelAny::Fixed(FixedFeeModel::new(Money::from("0 USDT"), None).unwrap())
+                        .into(),
+                )
+                .build()
+                .unwrap(),
+        )
+        .unwrap();
+    engine.add_instrument(&instrument).unwrap();
+
+    let stop_id = ClientOrderId::from("O-OUO-STOP-PO");
+    let limit_fill_id = ClientOrderId::from("O-OUO-LIMIT-FILL");
+    let limit_rest_id = ClientOrderId::from("O-OUO-LIMIT-REST");
+    engine
+        .add_strategy(OuoRejectedStopSameQuoteFillProbe {
+            core: StrategyCore::new(StrategyConfig::default()),
+            instrument_id,
+            stop_id,
+            limit_fill_id,
+            limit_rest_id,
+        })
+        .unwrap();
+
+    let quotes = vec![
+        Data::Quote(QuoteTick::new(
+            instrument_id,
+            Price::from("100.00"),
+            Price::from("101.00"),
+            Quantity::from("3.000"),
+            Quantity::from("3.000"),
+            (base + 1).into(),
+            (base + 1).into(),
+        )),
+        Data::Quote(QuoteTick::new(
+            instrument_id,
+            Price::from("103.00"),
+            Price::from("104.00"),
+            Quantity::from("3.000"),
+            Quantity::from("3.000"),
+            (base + 28).into(),
+            (base + 28).into(),
+        )),
+    ];
+    engine.add_data(quotes, None, true, true).unwrap();
+    engine.run(None, None, None, false).unwrap();
+
+    let cache = engine.kernel().cache.borrow();
+    let stop_order = cache.order(&stop_id).unwrap();
+    let limit_fill = cache.order(&limit_fill_id).unwrap();
+    let limit_rest = cache.order(&limit_rest_id).unwrap();
+
+    assert_eq!(stop_order.status(), OrderStatus::Rejected);
+    assert_eq!(stop_order.is_triggered(), Some(true));
+    assert!(
+        !stop_order
+            .events()
+            .iter()
+            .any(|event| matches!(event, OrderEventAny::Canceled(_)))
+    );
+    assert_eq!(limit_fill.status(), OrderStatus::Filled);
+    assert_eq!(limit_rest.status(), OrderStatus::Accepted);
 }

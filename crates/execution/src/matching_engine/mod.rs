@@ -2816,14 +2816,20 @@ impl OrderMatchingEngine {
                     let contingency_type = order.contingency_type();
 
                     for client_order_id in linked_order_ids {
+                        let deferred_rejected = self.is_deferred_rejected(*client_order_id);
+
                         match cache_borrow.order(client_order_id) {
                             Some(contingent_order)
                                 if matches!(
                                     contingency_type,
                                     Some(ContingencyType::Oco | ContingencyType::Ouo)
                                 ) && !order.is_closed()
-                                    && contingent_order.is_closed()
-                                    && !Self::is_rejected_oto_sibling(order, &contingent_order) =>
+                                    && (contingent_order.is_closed() || deferred_rejected)
+                                    && !Self::is_rejected_oto_sibling(
+                                        order,
+                                        &contingent_order,
+                                        deferred_rejected,
+                                    ) =>
                             {
                                 break 'validate Some(
                                     format!("Contingent order {client_order_id} already closed")
@@ -2941,8 +2947,12 @@ impl OrderMatchingEngine {
         }
     }
 
-    fn is_rejected_oto_sibling(order: &OrderAny, sibling: &OrderAny) -> bool {
-        sibling.status() == OrderStatus::Rejected
+    fn is_rejected_oto_sibling(
+        order: &OrderAny,
+        sibling: &OrderAny,
+        deferred_rejected: bool,
+    ) -> bool {
+        (sibling.status() == OrderStatus::Rejected || deferred_rejected)
             && order
                 .parent_order_id()
                 .is_some_and(|parent_id| sibling.parent_order_id() == Some(parent_id))
@@ -3321,6 +3331,7 @@ impl OrderMatchingEngine {
                 .filter(|order| {
                     order.account_id() == Some(account_id)
                         && (order.is_inflight() || order.is_open())
+                        && !self.is_deferred_rejected(order.client_order_id())
                         && !self.inflight_orders.contains(order.client_order_id())
                 });
 
@@ -3368,7 +3379,9 @@ impl OrderMatchingEngine {
             return;
         }
 
-        if !order.is_inflight() && !order.is_open() {
+        if (!order.is_inflight() && !order.is_open())
+            || self.is_deferred_rejected(command.client_order_id)
+        {
             self.purge_stale_core_entry(command.client_order_id);
             return;
         }
@@ -3442,6 +3455,11 @@ impl OrderMatchingEngine {
                 Some(order) => order,
                 None => continue,
             };
+
+            if self.is_deferred_rejected(client_order_id) {
+                self.purge_stale_core_entry(client_order_id);
+                continue;
+            }
 
             if !order.is_inflight() && !order.is_open() {
                 self.purge_stale_core_entry(client_order_id);
@@ -3663,6 +3681,10 @@ impl OrderMatchingEngine {
                     .order(id)
                     .is_some_and(|order| order.status() != OrderStatus::Rejected)
             });
+        self.orders
+            .rejected_order_ids
+            .borrow_mut()
+            .retain(|id| cache.order(id).is_some_and(|order| !order.is_closed()));
     }
 
     fn purge_applied_oto_terminals(&self) {
@@ -5147,7 +5169,7 @@ impl OrderMatchingEngine {
     }
 
     fn prepare_order_fill(&mut self, order: &mut OrderAny) -> bool {
-        if order.is_closed() {
+        if order.is_closed() || self.is_deferred_rejected(order.client_order_id()) {
             self.purge_stale_core_entry(order.client_order_id());
             return false;
         }
@@ -6243,6 +6265,7 @@ impl OrderMatchingEngine {
             || child.leaves_qty().is_zero()
             || child.is_active_local()
             || self.orders.closed_oto_order_ids.borrow().contains(&id)
+            || self.is_deferred_rejected(id)
             || self.inflight_orders.contains(id)
         {
             return Ok(());
@@ -6717,6 +6740,7 @@ impl OrderMatchingEngine {
             && self.orders.pending_updates.borrow().is_empty()
             && self.orders.pending_triggers.borrow().is_empty()
             && self.orders.rejected_oto_parent_ids.borrow().is_empty()
+            && self.orders.rejected_order_ids.borrow().is_empty()
             && self.orders.closed_oto_order_ids.borrow().is_empty()
     }
 
@@ -6990,7 +7014,7 @@ impl OrderMatchingEngine {
     }
 
     fn accept_order(&mut self, order: &mut OrderAny) {
-        if order.is_closed() {
+        if order.is_closed() || self.is_deferred_rejected(order.client_order_id()) {
             // Temporary guard to prevent invalid processing
             return;
         }
@@ -7105,7 +7129,9 @@ impl OrderMatchingEngine {
         cancel_contingencies: Option<bool>,
         excluded: &[ClientOrderId],
     ) {
-        if self.inflight_orders.contains(order.client_order_id()) {
+        if self.inflight_orders.contains(order.client_order_id())
+            || self.is_deferred_rejected(order.client_order_id())
+        {
             return;
         }
 
@@ -7415,7 +7441,7 @@ impl OrderMatchingEngine {
             }
         };
 
-        if order.is_closed() {
+        if order.is_closed() || self.is_deferred_rejected(client_order_id) {
             log::debug!("Cannot trigger stop order: {client_order_id} already closed");
             return;
         }
@@ -7625,7 +7651,7 @@ impl OrderMatchingEngine {
             .cached_filled_qty
             .borrow_mut()
             .swap_remove(&client_order_id);
-        let event = self.create_order_rejected(
+        self.generate_order_rejected(
             order,
             format!(
                 "POST_ONLY {} {} order limit px of {} would have been a TAKER: bid={}, ask={}",
@@ -7641,15 +7667,6 @@ impl OrderMatchingEngine {
             )
             .into(),
         );
-
-        if let Err(e) = self.cache.borrow_mut().update_order(&event) {
-            log::debug!(
-                "Failed to apply rejected event for {} after post-only trigger: {e}",
-                order.client_order_id(),
-            );
-        }
-
-        self.dispatch_order_event(event);
     }
 
     fn set_cached_matching_liquidity_side(
@@ -7976,14 +7993,23 @@ impl OrderMatchingEngine {
         self.release_oto_child_after_resize(parent, id, sizing.quantity)
     }
 
+    fn is_deferred_rejected(&self, client_order_id: ClientOrderId) -> bool {
+        self.orders
+            .rejected_order_ids
+            .borrow()
+            .contains(&client_order_id)
+    }
+
     fn contingent_order_is_closed(&self, order: &OrderAny) -> bool {
+        let client_order_id = order.client_order_id();
         order.is_closed()
             || order.leaves_qty().is_zero()
             || self
                 .orders
                 .closed_oto_order_ids
                 .borrow()
-                .contains(&order.client_order_id())
+                .contains(&client_order_id)
+            || self.is_deferred_rejected(client_order_id)
     }
 
     fn oto_child_remaining(
@@ -8263,15 +8289,29 @@ impl OrderMatchingEngine {
     }
 
     fn generate_order_rejected(&self, order: &OrderAny, reason: Ustr) {
+        let client_order_id = order.client_order_id();
+
         if order.contingency_type() == Some(ContingencyType::Oto) {
             self.orders
                 .rejected_oto_parent_ids
                 .borrow_mut()
-                .insert(order.client_order_id());
+                .insert(client_order_id);
         }
+
+        self.orders
+            .rejected_order_ids
+            .borrow_mut()
+            .insert(client_order_id);
 
         let event = self.create_order_rejected(order, reason);
         self.dispatch_oto_terminal(order, event);
+
+        if self.cached_order_is_closed(client_order_id) {
+            self.orders
+                .rejected_order_ids
+                .borrow_mut()
+                .swap_remove(&client_order_id);
+        }
     }
 
     fn publish_order_initialized(&self, order: &OrderAny) {
