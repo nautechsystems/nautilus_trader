@@ -1677,12 +1677,22 @@ impl ExecutionClient for KalshiExecutionClient {
             fills.push(report);
         }
 
-        validate_fill_coverage(
+        if let Err(e) = validate_fill_coverage(
             snapshot.orders.iter(),
             &fills,
             start,
             Some(snapshot.ts_init),
-        )?;
+        ) {
+            let mut private = self
+                .private
+                .lock()
+                .expect("private state lock is not poisoned");
+
+            // The coverage error takes precedence over notice conflicts
+            let _ =
+                private.observe_fill_reports(&self.core.cache(), &fills, Some(&omitted_history));
+            return Err(e);
+        }
 
         let mut positions = Vec::new();
 
