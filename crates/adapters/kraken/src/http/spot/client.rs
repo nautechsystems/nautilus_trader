@@ -1666,9 +1666,14 @@ impl KrakenSpotHttpClient {
     /// Records tokenized pair renames, altname aliases, and leverage tiers in batched updates so
     /// single and batch cache paths preserve identical HTTP lookup metadata.
     fn record_instrument_metadata(&self, instruments: &[InstrumentAny]) {
+        enum AliasUpdate {
+            Insert(Ustr, Ustr),
+            Rename { previous: Ustr, current: Ustr },
+        }
+
         let existing = self.instruments_cache.load();
         let mut seen_tokenized: AHashMap<Ustr, InstrumentAny> = AHashMap::new();
-        let mut aliases: Vec<(Ustr, Ustr)> = Vec::new();
+        let mut alias_updates: Vec<AliasUpdate> = Vec::new();
         let mut tiers: Vec<(Ustr, LeverageTiers)> = Vec::new();
 
         for instrument in instruments {
@@ -1685,16 +1690,24 @@ impl KrakenSpotHttpClient {
                     && previous.quote_currency == current.quote_currency
                     && previous.raw_symbol != current.raw_symbol
                 {
-                    aliases.push((previous.raw_symbol.inner(), current.raw_symbol.inner()));
+                    alias_updates.push(AliasUpdate::Rename {
+                        previous: previous.raw_symbol.inner(),
+                        current: current.raw_symbol.inner(),
+                    });
                 }
+
                 seen_tokenized.insert(symbol, instrument.clone());
             }
 
             if let Some(altname) = instrument
                 .info()
                 .and_then(|info| info.get_str(KRAKEN_ALTNAME_KEY))
+                && altname != instrument.raw_symbol().as_str()
             {
-                aliases.push((Ustr::from(altname), instrument.raw_symbol().inner()));
+                alias_updates.push(AliasUpdate::Insert(
+                    Ustr::from(altname),
+                    instrument.raw_symbol().inner(),
+                ));
             }
 
             if let Some(instrument_tiers) = instrument
@@ -1706,10 +1719,24 @@ impl KrakenSpotHttpClient {
             }
         }
 
-        if !aliases.is_empty() {
+        if !alias_updates.is_empty() {
             self.pair_aliases.rcu(|m| {
-                for (alias, pair_name) in &aliases {
-                    m.insert(*alias, *pair_name);
+                for update in &alias_updates {
+                    match *update {
+                        AliasUpdate::Insert(alias, pair_name) => {
+                            m.insert(alias, pair_name);
+                        }
+                        AliasUpdate::Rename { previous, current } => {
+                            for target in m.values_mut() {
+                                if *target == previous {
+                                    *target = current;
+                                }
+                            }
+
+                            m.insert(previous, current);
+                            m.remove(&current);
+                        }
+                    }
                 }
             });
         }
@@ -4015,6 +4042,85 @@ mod tests {
                 .get_cloned(&Ustr::from("XXBTZUSDT")),
             Some((vec![2, 3], vec![2, 3]))
         );
+    }
+
+    #[rstest]
+    fn test_cache_instruments_preserves_existing_aliases_across_tokenized_rename() {
+        let tokenized_fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../test_data/http_asset_pairs_tokenized.json"
+        ))
+        .unwrap();
+        let legacy_def: AssetPairInfo =
+            serde_json::from_value(tokenized_fixture["result"]["AAPLxUSD"].clone()).unwrap();
+        let mut legacy = parse_tokenized_instrument(
+            "AAPLSPVUSD",
+            &legacy_def,
+            UnixNanos::from(1),
+            UnixNanos::from(1),
+        )
+        .unwrap();
+
+        if let InstrumentAny::TokenizedAsset(asset) = &mut legacy {
+            let mut info: IndexMap<_, _> = asset
+                .info
+                .iter()
+                .flat_map(Params::borrowed_entries)
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            info.insert(KRAKEN_ALTNAME_KEY.to_owned(), "AAPLALTUSD".into());
+            asset.info = Some(Params::new(info));
+        }
+
+        let renamed_def: AssetPairInfo =
+            serde_json::from_value(tokenized_fixture["result"]["AAPLxUSD"].clone()).unwrap();
+        let renamed = parse_tokenized_instrument(
+            "AAPLxUSD",
+            &renamed_def,
+            UnixNanos::from(2),
+            UnixNanos::from(2),
+        )
+        .unwrap();
+
+        let mut renamed_again_def = renamed_def;
+        renamed_again_def.altname = Ustr::from("AAPLxV2USD");
+        let renamed_again = parse_tokenized_instrument(
+            "AAPLxV2USD",
+            &renamed_again_def,
+            UnixNanos::from(3),
+            UnixNanos::from(3),
+        )
+        .unwrap();
+
+        let client = KrakenSpotHttpClient::default();
+        client.cache_instruments(&[legacy]);
+        assert_eq!(
+            client
+                .get_instrument_by_raw_symbol("AAPLALTUSD")
+                .unwrap()
+                .raw_symbol()
+                .as_str(),
+            "AAPLSPVUSD"
+        );
+
+        client.cache_instruments(&[renamed]);
+
+        for alias in ["AAPLxUSD", "AAPLSPVUSD", "AAPLALTUSD"] {
+            let resolved = client
+                .get_instrument_by_raw_symbol(alias)
+                .unwrap_or_else(|| panic!("expected alias {alias} to resolve after first rename"));
+            assert_eq!(resolved.raw_symbol().as_str(), "AAPLxUSD");
+            assert_eq!(resolved.ts_init(), UnixNanos::from(2));
+        }
+
+        client.cache_instruments(&[renamed_again]);
+
+        for alias in ["AAPLxV2USD", "AAPLxUSD", "AAPLSPVUSD", "AAPLALTUSD"] {
+            let resolved = client
+                .get_instrument_by_raw_symbol(alias)
+                .unwrap_or_else(|| panic!("expected alias {alias} to resolve after second rename"));
+            assert_eq!(resolved.raw_symbol().as_str(), "AAPLxV2USD");
+            assert_eq!(resolved.ts_init(), UnixNanos::from(3));
+        }
     }
 
     #[tokio::test]
