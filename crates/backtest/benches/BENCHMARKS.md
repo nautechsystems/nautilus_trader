@@ -209,6 +209,7 @@ artifact identity. A profile share selects a target; it never establishes an ela
 | 2026-12-23 | Matching engine cleanup                 |    95% CIs, <5% slowdown | 5.97% less preloaded passive time      | Retained               |
 | 2026-12-28 | Simulated L1 queue updates              |    95% CIs, <5% slowdown | 2.92% less typed passive run time      | Retained               |
 | 2027-01-02 | L2 depth level reuse                    |    95% CIs, <5% slowdown | 45.47% less 10-level refresh time      | Retained               |
+| 2027-01-02 | First-order replacement without hashing |    95% CIs, <5% slowdown | 15.17% less Deribit L2 replay time     | Retained               |
 
 ### 2026-08-29: L1 replacement
 
@@ -1511,6 +1512,51 @@ This list comes from reading the call sites, not from usage data.
   `crates/data/benches/engine.rs`. The other rows use a standalone program, kept outside the repository, that
   replays fixed updates through the public `OrderBook` methods.
 - **Verification**: Book state matches the baseline after each of 120,000 random updates in each build.
+
+### 2027-01-02: First-order replacement without hashing
+
+Replaying Deribit L2 deltas, 94% of them updates, takes 15% to 17% less time. Standard precision falls from 62 ns to
+53 ns per delta.
+
+For a nonzero size, `BookLevel::update` overwrites the first order in place when its ID matches, instead of hashing the
+ID to find it. L2 levels normally hold one order, so this covers most L2 size updates.
+
+Changes in elapsed time, with 95% t intervals across link layouts:
+
+| Workload                          |                 Standard |           High precision | High precision and `defi` |
+| --------------------------------- | -----------------------: | -----------------------: | ------------------------: |
+| L2 deltas, Deribit replay         | -15.17% [-15.83, -14.50] | -17.07% [-17.68, -16.44] |  -15.04% [-16.18, -13.89] |
+| L2 deltas, mixed actions          |    -2.60% [-3.53, -1.65] |    -3.69% [-4.59, -2.78] |     -3.29% [-3.90, -2.69] |
+| L3 deltas, NASDAQ replay          |    -0.15% [-0.88, +0.57] |    -0.66% [-1.60, +0.29] |     -0.39% [-1.26, +0.48] |
+| L3 cancel and add, 10-order queue |    +0.02% [-0.47, +0.51] |    +0.24% [-0.78, +1.27] |     -0.36% [-1.30, +0.59] |
+| L1 quote                          |    -0.02% [-0.64, +0.60] |    -1.28% [-3.73, +1.23] |     -0.72% [-4.60, +3.32] |
+| L1 trade                          |    -0.95% [-3.22, +1.37] |    -0.33% [-5.05, +4.63] |     -1.51% [-4.11, +1.16] |
+| L1 refresh                        |    +0.17% [-1.89, +2.28] |    -0.45% [-3.25, +2.43] |     +0.51% [-1.09, +2.15] |
+| 10-level refresh                  |    -1.00% [-2.04, +0.05] |    +0.53% [-0.57, +1.64] |     -0.07% [-1.17, +1.03] |
+
+The mixed-actions row shows a repeat with 24 blocks per build and a third baseline copy, because identical copies
+varied by more than the gain in single blocks. The first run gave -2.59%, -4.08%, and -2.32%. Ranges cover single blocks:
+
+| Comparison of identical baseline copies |              Standard |        High precision | High precision and `defi` |
+| --------------------------------------- | --------------------: | --------------------: | ------------------------: |
+| Deribit replay, A/A change              | -0.01% [-0.43, +0.42] | +0.11% [-0.15, +0.38] |     +0.06% [-0.50, +0.62] |
+| Deribit replay, A/A range               |      -1.07% to +2.29% |      -0.41% to +1.21% |          -2.80% to +1.13% |
+| Mixed actions, A/A change               | +0.06% [-0.68, +0.81] | -0.32% [-1.53, +0.91] |     +0.21% [-0.91, +1.34] |
+| Mixed actions, A/A range                |      -2.98% to +3.10% |      -4.59% to +4.14% |          -2.52% to +5.62% |
+| Mixed actions, third copy change        | -0.11% [-0.54, +0.33] | -0.01% [-0.98, +0.97] |     +0.70% [-0.40, +1.81] |
+| Mixed actions, third copy range         |      -2.39% to +2.36% |      -5.39% to +6.15% |          -3.64% to +9.37% |
+
+- **Timing checks**: The A/A intervals include zero for every workload. The widest is [-13.07%, +6.84%], for L1 trades
+  with `defi`. The highest upper bound for the change is 4.63%, for L1 trades in high precision.
+- **Profiling**: On the first 400,000 Deribit deltas in standard precision, Callgrind counts 21% fewer instructions per
+  delta, and DHAT counts the same number of heap allocations as the baseline.
+- **Inputs**: The replays apply the first 2,000,000 deltas of `tardis_BTC-PERPETUAL.DERIBIT_2020-04-01_deltas.parquet`
+  and all 1,779,561 deltas of `itch_AAPL.XNAS_2019-01-30_deltas.parquet` from `test_data/large`.
+- **Method**: A standalone program, kept outside the repository, replays the inputs through the public `OrderBook`
+  methods. The build profile and host match the [L2 depth level reuse](#2027-01-02-l2-depth-level-reuse) entry, and the
+  baseline includes that change. Each result uses six link layouts and averages the log ratios across
+  them. Each layout has three blocks of fresh executable copies, or four in the repeat.
+- **Verification**: Book state matches the baseline every 997 deltas on both replays in each build.
 
 ## v1.231.0 and v2 comparison
 

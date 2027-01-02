@@ -172,6 +172,7 @@ Released on TBD (UTC).
 - Optimized queue position updates in L1 backtests with queue tracking enabled
 - Optimized `OrderBook::get_avg_px_for_quantity` when the `defi` feature is disabled
 - Optimized L2 `OrderBook` refreshes from depth snapshots with up to 10 levels per side
+- Optimized L2 `OrderBook` size updates at existing price levels
 - Optimized raw value validation in `Quantity::from_raw_checked`
 - Optimized order fill voids and fill price restatements
 - Optimized `SimulatedExchange` liquidation checks to avoid cloning cached account and positions
