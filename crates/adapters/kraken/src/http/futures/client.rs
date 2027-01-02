@@ -71,11 +71,11 @@ use crate::{
             KrakenTriggerSignal, product_type_from_symbol,
         },
         parse::{
-            bar_type_to_futures_resolution, normalize_asset_key, parse_bar,
-            parse_futures_fill_report, parse_futures_instrument,
-            parse_futures_order_event_status_report, parse_futures_order_status_details_report,
-            parse_futures_order_status_report, parse_futures_order_type_time_in_force,
-            parse_futures_position_status_report, parse_futures_public_execution,
+            bar_type_to_futures_resolution, normalize_asset_key, parse_futures_fill_report,
+            parse_futures_instrument, parse_futures_order_event_status_report,
+            parse_futures_order_status_details_report, parse_futures_order_status_report,
+            parse_futures_order_type_time_in_force, parse_futures_position_status_report,
+            parse_futures_public_execution, parse_historical_bar, parse_rfc3339_timestamp,
             parse_venue_order_id,
         },
         urls::get_kraken_http_base_url,
@@ -88,6 +88,7 @@ use crate::{
             kraken_http_should_retry,
         },
         models::OhlcData,
+        unix_nanos_bounds,
     },
 };
 
@@ -331,6 +332,20 @@ impl KrakenFuturesRawHttpClient {
         authenticate: bool,
         timeout_secs: Option<u64>,
     ) -> anyhow::Result<T, KrakenHttpError> {
+        let response = self
+            .send_request_raw(method, endpoint, url, authenticate, timeout_secs)
+            .await?;
+        Self::deserialize_body(&response)
+    }
+
+    async fn send_request_raw(
+        &self,
+        method: Method,
+        endpoint: &str,
+        url: String,
+        authenticate: bool,
+        timeout_secs: Option<u64>,
+    ) -> Result<HttpResponse, KrakenHttpError> {
         // Serialize authenticated requests to ensure nonces arrive at Kraken in order.
         // Without this, concurrent requests can race through the network and arrive
         // out-of-order, causing "Invalid nonce" errors.
@@ -414,15 +429,7 @@ impl KrakenFuturesRawHttpClient {
                     )));
                 }
 
-                let response_text = String::from_utf8(response.body.to_vec()).map_err(|e| {
-                    KrakenHttpError::ParseError(format!("Failed to parse response as UTF-8: {e}"))
-                })?;
-
-                serde_json::from_str(&response_text).map_err(|e| {
-                    KrakenHttpError::ParseError(format!(
-                        "Failed to deserialize futures response: {e}"
-                    ))
-                })
+                Ok(response)
             }
         };
 
@@ -542,6 +549,17 @@ impl KrakenFuturesRawHttpClient {
         serde_json::from_str(response_text).map_err(|e| {
             KrakenHttpError::ParseError(format!("Failed to deserialize futures response: {e}"))
         })
+    }
+
+    fn read_continuation_token(response: &HttpResponse, token: &mut Option<String>) {
+        // Kraken documents the token in the response header and shows it in the body.
+        if token.as_deref().is_none_or(str::is_empty) {
+            *token = response
+                .headers
+                .get(NEXT_CONTINUATION_TOKEN_HEADER)
+                .filter(|value| !value.is_empty())
+                .cloned();
+        }
     }
 
     async fn send_request_with_body<T: DeserializeOwned>(
@@ -813,29 +831,25 @@ impl KrakenFuturesRawHttpClient {
 
         let mut url = format!("{}{endpoint}", self.base_url.expose());
 
-        let mut query_params = Vec::new();
-        if let Some(since_ts) = since {
-            query_params.push(format!("since={since_ts}"));
-        }
+        let query = serde_urlencoded::to_string([
+            ("since", since.map(|ts| ts.to_string())),
+            ("before", before.map(|ts| ts.to_string())),
+            ("sort", sort.map(str::to_owned)),
+            ("continuation_token", continuation_token.map(str::to_owned)),
+        ])
+        .map_err(|e| KrakenHttpError::RequestNotStarted(format!("Failed to encode params: {e}")))?;
 
-        if let Some(before_ts) = before {
-            query_params.push(format!("before={before_ts}"));
-        }
-
-        if let Some(sort_order) = sort {
-            query_params.push(format!("sort={sort_order}"));
-        }
-
-        if let Some(token) = continuation_token {
-            query_params.push(format!("continuationToken={token}"));
-        }
-
-        if !query_params.is_empty() {
+        if !query.is_empty() {
             url.push('?');
-            url.push_str(&query_params.join("&"));
+            url.push_str(&query);
         }
 
-        self.send_request(Method::GET, &endpoint, url, false).await
+        let response = self
+            .send_request_raw(Method::GET, &endpoint, url, false, None)
+            .await?;
+        let mut page: FuturesPublicExecutionsResponse = Self::deserialize_body(&response)?;
+        Self::read_continuation_token(&response, &mut page.continuation_token);
+        Ok(page)
     }
 
     /// Requests all open orders (requires authentication).
@@ -903,20 +917,7 @@ impl KrakenFuturesRawHttpClient {
         let page: FuturesOrderHistoryResponse = Self::deserialize_body(&response)?;
         let mut events = page.into_order_events()?;
 
-        // Kraken documents the token in the response header and shows it in the body, so a page
-        // that carries it in the header alone must not read as the last one.
-        if events
-            .continuation_token
-            .as_deref()
-            .is_none_or(str::is_empty)
-        {
-            events.continuation_token = response
-                .headers
-                .get(NEXT_CONTINUATION_TOKEN_HEADER)
-                .filter(|token| !token.is_empty())
-                .cloned();
-        }
-
+        Self::read_continuation_token(&response, &mut events.continuation_token);
         Ok(events)
     }
 
@@ -1196,44 +1197,21 @@ pub(crate) struct FuturesBatchSubmitItem {
     pub status: FuturesSendStatus,
 }
 
-/// Public trades as the venue sends them for one request, oldest first.
-pub(crate) struct FuturesPublicTrades {
-    pub(crate) trades: Vec<TradeTick>,
-    // The trades of the first page, which the result does not exceed
-    page_len: usize,
-}
+pub(crate) fn finalize_trades(
+    trades: &mut Vec<TradeTick>,
+    start: Option<Timestamp>,
+    end: Option<Timestamp>,
+    limit: Option<u64>,
+) {
+    let (start_ns, end_ns) = unix_nanos_bounds(start, end);
+    trades.retain_mut(|trade| {
+        trade.ts_init = trade.ts_event;
+        (start_ns..=end_ns).contains(&trade.ts_event.as_u64())
+    });
 
-impl FuturesPublicTrades {
-    // Bounds, order, and `ts_init` follow `ts_event`, so a trade needs its final time before this
-    pub(crate) fn into_bounded(
-        self,
-        start: Option<Timestamp>,
-        end: Option<Timestamp>,
-        limit: Option<u64>,
-    ) -> Vec<TradeTick> {
-        let (start_ns, end_ns) = unix_nanos_bounds(start, end);
-        let mut trades = self.trades;
-        trades.retain(|trade| (start_ns..=end_ns).contains(&trade.ts_event.as_u64()));
-
-        for trade in &mut trades {
-            // The data engine trims responses on `ts_init`
-            trade.ts_init = trade.ts_event;
-        }
-
-        // Feed times can reorder the trades of one millisecond
-        trades.sort_by_key(|trade| trade.ts_event);
-
-        let page_len = self.page_len as u64;
-        let limit = limit.map_or(page_len, |limit| limit.min(page_len));
-        apply_count_limit(&mut trades, start, Some(limit));
-
-        trades
-    }
-}
-
-fn unix_nanos_bounds(start: Option<Timestamp>, end: Option<Timestamp>) -> (u64, u64) {
-    let nanos = |dt: Timestamp| u64::try_from(dt.as_nanosecond()).unwrap_or(0);
-    (start.map_or(0, nanos), end.map_or(u64::MAX, nanos))
+    // Feed times can reorder trades within a millisecond.
+    trades.sort_by_key(|trade| trade.ts_event);
+    apply_count_limit(trades, start, limit);
 }
 
 /// High-level HTTP client for the Kraken Futures REST API.
@@ -1572,29 +1550,41 @@ impl KrakenFuturesHttpClient {
             })
     }
 
+    /// Returns historical trades in chronological order with `ts_init` set to the trade time.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the instrument is missing from the cache or a request fails.
     pub async fn request_trades(
         &self,
         instrument_id: InstrumentId,
         start: Option<Timestamp>,
         end: Option<Timestamp>,
-        limit: Option<u64>,
+        mut limit: Option<u64>,
     ) -> anyhow::Result<Vec<TradeTick>, KrakenHttpError> {
-        let public_trades = self
-            .fetch_public_trades(instrument_id, start, end, limit)
-            .await?;
-
-        Ok(public_trades.into_bounded(start, end, limit))
+        let mut trades = Vec::new();
+        self.collect_trades(
+            instrument_id,
+            start,
+            end,
+            &mut limit,
+            &mut trades,
+            async |_, _| {},
+        )
+        .await?;
+        finalize_trades(&mut trades, start, end, limit);
+        Ok(trades)
     }
 
-    // Reads the trades of the milliseconds from `start` through `end`, which `into_bounded` then
-    // cuts to the exact bounds
-    pub(crate) async fn fetch_public_trades(
+    pub(crate) async fn collect_trades(
         &self,
         instrument_id: InstrumentId,
         start: Option<Timestamp>,
         end: Option<Timestamp>,
-        limit: Option<u64>,
-    ) -> anyhow::Result<FuturesPublicTrades, KrakenHttpError> {
+        limit: &mut Option<u64>,
+        trades: &mut Vec<TradeTick>,
+        match_feed: impl AsyncFn(&Self, &mut [TradeTick]),
+    ) -> Result<(), KrakenHttpError> {
         let instrument = self
             .get_cached_instrument(&instrument_id.symbol.inner())
             .ok_or_else(|| {
@@ -1614,53 +1604,67 @@ impl KrakenFuturesHttpClient {
         // newest page with `sort=desc` (reversed to ascending below)
         let sort = if start.is_some() { "asc" } else { "desc" };
 
-        let parse = |response: &FuturesPublicExecutionsResponse| -> Vec<TradeTick> {
-            response
-                .elements
-                .iter()
-                .filter_map(|element| {
-                    let execution = &element.event.execution.execution;
-                    parse_futures_public_execution(execution, &instrument, UnixNanos::default())
-                        .inspect_err(|e| log::warn!("Failed to parse futures trade tick: {e}"))
-                        .ok()
-                })
-                .collect()
+        let parse = |element: &FuturesPublicExecutionElement| {
+            let execution = &element.event.execution.execution;
+            parse_futures_public_execution(execution, &instrument, UnixNanos::default())
+                .inspect_err(|e| log::warn!("Failed to parse futures trade tick: {e}"))
+                .ok()
         };
 
-        let response = self
-            .inner
-            .get_public_executions(&raw_symbol, since, before, Some(sort), None)
-            .await?;
-        let mut trades = parse(&response);
-        let page_len = trades.len();
+        let (start_ns, end_ns) = unix_nanos_bounds(start, end);
 
-        if let Some(token) = response.continuation_token.as_deref() {
-            let (start_ns, end_ns) = unix_nanos_bounds(start, end);
-
-            // The exact bounds can cut rows from a full page: a feed time is up to 1 millisecond
-            // later than the one here. Read as many more from the next page
-            let at_risk = trades
-                .iter()
-                .map(|trade| trade.ts_event.as_u64())
-                .filter(|ts| *ts < start_ns || ts.saturating_add(999_999) > end_ns)
-                .count();
-
-            if at_risk > 0 && limit.is_none_or(|limit| limit as usize + at_risk > page_len) {
-                let next = self
-                    .inner
-                    .get_public_executions(&raw_symbol, since, before, Some(sort), Some(token))
-                    .await?;
-                trades.extend(parse(&next).into_iter().take(at_risk));
+        let fetch = async |token: Option<&str>| {
+            let response = self
+                .inner
+                .get_public_executions(&raw_symbol, since, before, Some(sort), token)
+                .await?;
+            let mut page: Vec<_> = response.elements.iter().filter_map(parse).collect();
+            if start.is_none() {
+                page.reverse();
             }
+
+            Ok::<_, KrakenHttpError>((page, response.continuation_token))
+        };
+
+        let (first, token) = fetch(None).await?;
+        *trades = first;
+        let size = trades.len() as u64;
+        let wanted = limit.unwrap_or(size).min(size);
+        *limit = Some(wanted);
+
+        // Keep matches in the caller's buffer even if shutdown interrupts a feed lookup.
+        match_feed(self, trades).await;
+        trades.retain(|trade| (start_ns..=end_ns).contains(&trade.ts_event.as_u64()));
+
+        if (trades.len() as u64) < wanted
+            && let Some(token) = token
+        {
+            let (mut next, _) = fetch(Some(&token)).await?;
+            let page = if start.is_none() {
+                let count = next.len();
+                next.append(trades);
+                *trades = next;
+                &mut trades[..count]
+            } else {
+                let offset = trades.len();
+                trades.extend(next);
+                &mut trades[offset..]
+            };
+
+            match_feed(self, page).await;
         }
 
-        if start.is_none() {
-            trades.reverse();
-        }
-
-        Ok(FuturesPublicTrades { trades, page_len })
+        Ok(())
     }
 
+    /// Returns completed bars whose close times fall within the inclusive bounds.
+    ///
+    /// `ts_event` marks the open and `ts_init` marks the close.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the instrument is missing from the cache, the interval is
+    /// unsupported, or the request fails.
     pub async fn request_bars(
         &self,
         bar_type: BarType,
@@ -1695,9 +1699,11 @@ impl KrakenFuturesHttpClient {
                 .div_ceil(NANOSECONDS_IN_SECOND)
                 .cast_signed()
         });
+
         let to = end.map(|_| {
             (end_ns.saturating_sub(interval_ns.as_u64()) / NANOSECONDS_IN_SECOND).cast_signed()
         });
+
         // Read before the request: a candle closed by now is also complete in the response
         let now_ns = self.generate_ts_init();
 
@@ -1720,11 +1726,8 @@ impl KrakenFuturesHttpClient {
                 count: 0,
             };
 
-            match parse_bar(&ohlc, &instrument, bar_type, UnixNanos::default()) {
-                Ok(mut bar) => {
-                    // The data engine trims responses on `ts_init`
-                    bar.ts_init = bar.ts_event + interval_ns;
-
+            match parse_historical_bar(&ohlc, &instrument, bar_type, interval_ns) {
+                Ok(bar) => {
                     // Kraken also returns the candle which is still forming
                     if bar.ts_init > now_ns || !(start_ns..=end_ns).contains(&bar.ts_init.as_u64())
                     {
@@ -1821,28 +1824,18 @@ impl KrakenFuturesHttpClient {
             })?;
 
         let raw_symbol = instrument.raw_symbol().to_string();
-        let ts_init = self.generate_ts_init();
-        let start_ns = start.map(|dt| u64::try_from(dt.as_nanosecond()).unwrap_or(0));
-        let end_ns = end.map(|dt| u64::try_from(dt.as_nanosecond()).unwrap_or(0));
-
+        let (start_ns, end_ns) = unix_nanos_bounds(start, end);
         let response = self.inner.get_historical_funding_rates(&raw_symbol).await?;
-
         let mut rates = Vec::new();
 
         for entry in &response.rates {
-            let ts_event = entry.timestamp.parse::<Timestamp>().map_or(ts_init, |dt| {
-                UnixNanos::from(u64::try_from(dt.as_nanosecond()).unwrap_or(0))
-            });
-
-            if let Some(s) = start_ns
-                && ts_event.as_u64() < s
-            {
+            let Ok(ts_event) = parse_rfc3339_timestamp(&entry.timestamp, "funding.timestamp")
+                .inspect_err(|e| log::warn!("Failed to parse Kraken funding rate: {e}"))
+            else {
                 continue;
-            }
+            };
 
-            if let Some(e) = end_ns
-                && ts_event.as_u64() > e
-            {
+            if !(start_ns..=end_ns).contains(&ts_event.as_u64()) {
                 continue;
             }
 

@@ -22,7 +22,7 @@ use indexmap::IndexMap;
 use nautilus_core::{
     Params,
     datetime::{NANOSECONDS_IN_MILLISECOND, NANOSECONDS_IN_SECOND},
-    nanos::UnixNanos,
+    nanos::{DurationNanos, UnixNanos},
     uuid::UUID4,
 };
 use nautilus_model::{
@@ -655,10 +655,28 @@ pub fn parse_bar(
     let close = parse_price_with_precision(&ohlc.close, price_precision, "ohlc.close")?;
     let volume = parse_quantity_with_precision(&ohlc.volume, size_precision, "ohlc.volume")?;
 
-    let ts_event = UnixNanos::from((ohlc.time as u64) * 1_000_000_000);
+    let nanos = u64::try_from(ohlc.time)
+        .ok()
+        .and_then(|seconds| seconds.checked_mul(NANOSECONDS_IN_SECOND))
+        .context("Invalid Kraken candle timestamp")?;
+    let ts_event = UnixNanos::from(nanos);
 
     Bar::new_checked(bar_type, open, high, low, close, volume, ts_event, ts_init)
         .context("Failed to construct Bar from Kraken OHLC")
+}
+
+pub(crate) fn parse_historical_bar(
+    ohlc: &OhlcData,
+    instrument: &InstrumentAny,
+    bar_type: BarType,
+    interval: DurationNanos,
+) -> anyhow::Result<Bar> {
+    let mut bar = parse_bar(ohlc, instrument, bar_type, UnixNanos::default())?;
+    bar.ts_init = bar
+        .ts_event
+        .checked_add(interval)
+        .context("Kraken candle close timestamp overflows UnixNanos")?;
+    Ok(bar)
 }
 
 fn parse_price_with_precision(value: &str, precision: u8, field: &str) -> anyhow::Result<Price> {

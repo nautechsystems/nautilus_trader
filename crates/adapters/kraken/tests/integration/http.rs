@@ -20,7 +20,7 @@ use std::{
     net::SocketAddr,
     path::PathBuf,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
@@ -40,7 +40,9 @@ use nautilus_common::{
     live::runner::replace_data_event_sender,
     messages::{
         DataEvent, DataResponse,
-        data::{BarsResponse, InstrumentResponse, RequestInstrument, TradesResponse},
+        data::{
+            BarsResponse, InstrumentResponse, RequestInstrument, RequestTrades, TradesResponse,
+        },
     },
     testing::wait_until_async,
 };
@@ -130,6 +132,8 @@ struct TestServerState {
     /// Spot trades responses by their `since`, returned instead of the fixture file.
     spot_trades_pages: Arc<tokio::sync::Mutex<HashMap<String, String>>>,
     trades_requests: Arc<AtomicUsize>,
+    trade_refill_failure: Arc<OnceLock<TradeRefillFailure>>,
+    invalid_funding_time: Arc<AtomicBool>,
 }
 
 impl Default for TestServerState {
@@ -170,6 +174,8 @@ impl Default for TestServerState {
             futures_executions_requests: Arc::new(AtomicUsize::new(0)),
             spot_trades_pages: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             trades_requests: Arc::new(AtomicUsize::new(0)),
+            trade_refill_failure: Arc::default(),
+            invalid_funding_time: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -347,6 +353,7 @@ async fn mock_ohlc(
             .unwrap()
             .retain(|row| row[0].as_i64().unwrap() >= since);
     }
+
     Response::builder()
         .status(StatusCode::OK)
         .header("content-type", "application/json")
@@ -363,17 +370,45 @@ async fn mock_order_book() -> Response {
         .unwrap()
 }
 
+#[derive(Debug)]
+enum TradeRefillFailure {
+    Forbidden,
+    Hanging(tokio::sync::Notify),
+}
+
+impl TradeRefillFailure {
+    async fn respond(&self) -> Response {
+        match self {
+            Self::Forbidden => Response::builder()
+                .status(StatusCode::FORBIDDEN)
+                .body(Body::empty())
+                .unwrap(),
+            Self::Hanging(entered) => {
+                entered.notify_one();
+                std::future::pending().await
+            }
+        }
+    }
+}
+
 async fn mock_trades(
     Query(params): Query<HashMap<String, String>>,
     state: Arc<TestServerState>,
 ) -> Response {
     let since = params.get("since").cloned().unwrap_or_default();
     *state.last_trades_query.lock().await = Some(params);
-    state.trades_requests.fetch_add(1, Ordering::Relaxed);
+
+    if state.trades_requests.fetch_add(1, Ordering::Relaxed) > 0
+        && let Some(failure) = state.trade_refill_failure.get()
+    {
+        return failure.respond().await;
+    }
+
     let data = match state.spot_trades_pages.lock().await.get(&since) {
         Some(json) => serde_json::from_str(json).unwrap(),
         None => load_test_data("http_trades.json"),
     };
+
     Response::builder()
         .status(StatusCode::OK)
         .header("content-type", "application/json")
@@ -647,12 +682,28 @@ async fn mock_cancel_order_futures() -> Response {
         .unwrap()
 }
 
-async fn mock_futures_public_executions(
-    params: &HashMap<String, String>,
-    page: Option<usize>,
-) -> Response {
+async fn mock_futures_public_executions(req: Request, state: &TestServerState) -> Response {
+    let params = Query::<HashMap<String, String>>::try_from_uri(req.uri()).map_or_default(|q| q.0);
+    let token = params.get("continuation_token");
+    let failure = state.trade_refill_failure.get();
+
+    if token.is_some()
+        && let Some(failure) = failure
+    {
+        return failure.respond().await;
+    }
+
     let mut data = load_test_data("http_futures_public_executions.json");
+    data["continuationToken"] = serde_json::Value::Null;
     let elements = data["elements"].as_array_mut().unwrap();
+
+    if failure.is_some() {
+        // Leave one eligible trade on the first page after filtering out the oldest.
+        let time = elements[1]["timestamp"].as_i64().unwrap() + 1;
+        elements[1]["timestamp"] = time.into();
+        elements[1]["event"]["Execution"]["execution"]["timestamp"] = time.into();
+    }
+
     let param = |name: &str| params.get(name).and_then(|v| v.parse::<i64>().ok());
 
     // Kraken returns the executions at or after `since` and before `before`. The fixture is
@@ -668,18 +719,25 @@ async fn mock_futures_public_executions(
         elements.reverse();
     }
 
-    if let Some(page) = page {
-        elements.drain(..param("continuationToken").unwrap_or(0) as usize);
+    let mut response = Response::builder().status(StatusCode::OK);
+
+    if let Some(page) = *state.futures_executions_page.lock().await {
+        if token.is_some_and(|value| value == "next+/=") {
+            elements.drain(..page);
+        }
 
         if elements.len() > page {
             elements.truncate(page);
-            let next = param("continuationToken").unwrap_or(0) as usize + page;
-            data["continuationToken"] = serde_json::json!(next.to_string());
+            response = response.header("Next-Continuation-Token", "next+/=");
         }
     }
 
-    Response::builder()
-        .status(StatusCode::OK)
+    state
+        .futures_executions_requests
+        .fetch_add(1, Ordering::Relaxed);
+    *state.last_executions_query.lock().await = Some(params);
+
+    response
         .header("content-type", "application/json")
         .body(Body::from(data.to_string()))
         .unwrap()
@@ -694,8 +752,12 @@ async fn mock_futures_orderbook() -> Response {
         .unwrap()
 }
 
-async fn mock_futures_historical_funding_rates() -> Response {
-    let data = load_test_data("http_futures_historical_funding_rates.json");
+async fn mock_futures_historical_funding_rates(state: &TestServerState) -> Response {
+    let mut data = load_test_data("http_futures_historical_funding_rates.json");
+    if state.invalid_funding_time.load(Ordering::Relaxed) {
+        data["rates"][0]["timestamp"] = serde_json::json!("invalid");
+    }
+
     Response::builder()
         .status(StatusCode::OK)
         .header("content-type", "application/json")
@@ -721,7 +783,7 @@ async fn mock_handler(req: Request, state: Arc<TestServerState>) -> Response {
             "/derivatives/api/v3/cancelallorders" => mock_cancel_order_futures().await,
             "/derivatives/api/v3/orderbook" => mock_futures_orderbook().await,
             "/derivatives/api/v4/historicalfundingrates" => {
-                mock_futures_historical_funding_rates().await
+                mock_futures_historical_funding_rates(&state).await
             }
             _ => Response::builder()
                 .status(StatusCode::NOT_FOUND)
@@ -734,15 +796,7 @@ async fn mock_handler(req: Request, state: Arc<TestServerState>) -> Response {
         return match path {
             p if p.starts_with("/api/history/v3/orders") => mock_futures_order_events().await,
             p if p.contains("/market/") && p.contains("/executions") => {
-                let params = Query::<HashMap<String, String>>::try_from_uri(req.uri())
-                    .map_or_default(|q| q.0);
-                let page = *state.futures_executions_page.lock().await;
-                let response = mock_futures_public_executions(&params, page).await;
-                state
-                    .futures_executions_requests
-                    .fetch_add(1, Ordering::Relaxed);
-                *state.last_executions_query.lock().await = Some(params);
-                response
+                mock_futures_public_executions(req, &state).await
             }
             _ => Response::builder()
                 .status(StatusCode::NOT_FOUND)
@@ -755,7 +809,11 @@ async fn mock_handler(req: Request, state: Arc<TestServerState>) -> Response {
         return mock_futures_candles(req, state.clone()).await;
     }
 
-    match path {
+    mock_spot_handler(req, state).await
+}
+
+async fn mock_spot_handler(req: Request, state: Arc<TestServerState>) -> Response {
+    match req.uri().path() {
         "/0/public/Time" => mock_server_time().await,
         "/0/public/SystemStatus" => mock_system_status().await,
         "/0/public/AssetPairs" => {
@@ -1944,35 +2002,8 @@ async fn test_spot_domain_request_trades_missing_cached_instrument_returns_parse
 #[rstest]
 #[tokio::test]
 async fn test_spot_domain_request_trades() {
-    let state = Arc::new(TestServerState::default());
-    let app = create_router(state);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let base_url = format!("http://{addr}");
-
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
-
-    wait_for_server(addr, "/0/public/Time").await;
-
-    let client = KrakenSpotHttpClient::new(
-        KrakenEnvironment::Live,
-        Some(base_url),
-        10,
-        None,
-        None,
-        None,
-        None,
-        5,
-    )
-    .unwrap();
-
-    // First load instruments to populate cache
-    let instruments = client.request_instruments(None).await.unwrap();
-    client.cache_instruments(&instruments);
-
-    // Create a valid instrument ID from cached instruments (normalized to BTC)
+    let (addr, _state) = start_test_server().await;
+    let client = load_spot_client(addr).await;
     let instrument_id = InstrumentId::from("BTC/USDT.KRAKEN");
 
     let result = client.request_trades(instrument_id, None, None, None).await;
@@ -2002,35 +2033,8 @@ async fn test_spot_domain_request_trades() {
 #[rstest]
 #[tokio::test]
 async fn test_spot_domain_request_bars() {
-    let state = Arc::new(TestServerState::default());
-    let app = create_router(state);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let base_url = format!("http://{addr}");
-
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
-
-    wait_for_server(addr, "/0/public/Time").await;
-
-    let client = KrakenSpotHttpClient::new(
-        KrakenEnvironment::Live,
-        Some(base_url),
-        10,
-        None,
-        None,
-        None,
-        None,
-        5,
-    )
-    .unwrap();
-
-    // First load instruments to populate cache
-    let instruments = client.request_instruments(None).await.unwrap();
-    client.cache_instruments(&instruments);
-
-    // Create a BarType for 1-minute bars (normalized to BTC)
+    let (addr, _state) = start_test_server().await;
+    let client = load_spot_client(addr).await;
     let bar_type = BarType::from("BTC/USDT.KRAKEN-1-MINUTE-LAST-INTERNAL");
 
     let end = Timestamp::from_second(1_762_777_140).unwrap();
@@ -2038,13 +2042,11 @@ async fn test_spot_domain_request_bars() {
     assert!(result.is_ok(), "Failed to request bars: {result:?}");
 
     let bars = result.unwrap();
-    let times: Vec<_> = bars.iter().map(|b| (b.ts_event, b.ts_init)).collect();
-    let expected = [1_762_777_020, 1_762_777_080].map(|open: u64| {
-        (
-            UnixNanos::from(open * 1_000_000_000),
-            UnixNanos::from((open + 60) * 1_000_000_000),
-        )
-    });
+    let times: Vec<_> = bars
+        .iter()
+        .map(|b| (b.ts_event.as_u64(), b.ts_init.as_u64()))
+        .collect();
+    let expected = bar_rows(&[1_762_777_020, 1_762_777_080], 60);
     assert_eq!(times, expected);
 }
 
@@ -2084,6 +2086,41 @@ async fn load_futures_client(addr: SocketAddr) -> KrakenFuturesHttpClient {
 
 fn timestamp(nanos: u64) -> Timestamp {
     Timestamp::from_nanosecond(i128::from(nanos)).unwrap()
+}
+
+fn trim_trades_response(
+    instrument_id: InstrumentId,
+    trades: Vec<TradeTick>,
+    start: Option<u64>,
+    end: Option<u64>,
+) -> Vec<(String, u64, u64)> {
+    let mut response = DataResponse::Trades(TradesResponse::new(
+        UUID4::new(),
+        *KRAKEN_CLIENT_ID,
+        instrument_id,
+        trades,
+        start.map(UnixNanos::from),
+        end.map(UnixNanos::from),
+        UnixNanos::default(),
+        None,
+    ));
+    response.trim_to_bounds();
+
+    let DataResponse::Trades(response) = response else {
+        unreachable!();
+    };
+
+    response
+        .data
+        .iter()
+        .map(|t| {
+            (
+                t.trade_id.to_string(),
+                t.ts_event.as_u64(),
+                t.ts_init.as_u64(),
+            )
+        })
+        .collect()
 }
 
 /// Returns the `(ts_event, ts_init)` rows left after the data engine trims the response.
@@ -2243,17 +2280,18 @@ async fn test_futures_domain_request_bars_selects_by_close(
 }
 
 #[rstest]
-#[case::all(None, &[1_731_715_200, 1_731_718_800])]
-#[case::latest(Some(1), &[1_731_718_800])]
+#[case::all(4_102_444_800_000, None, &[1_731_715_200, 1_731_718_800])]
+#[case::latest(4_102_444_800_000, Some(1), &[1_731_718_800])]
+#[case::close_overflow(18_446_744_073_000, Some(1), &[1_731_718_800])]
 #[tokio::test]
-async fn test_futures_domain_request_bars_drops_the_forming_candle(
+async fn test_futures_domain_request_bars_drops_incomplete_candles(
+    #[case] open_ms: u64,
     #[case] limit: Option<u64>,
     #[case] opens: &[u64],
 ) {
     let (addr, state) = start_test_server().await;
     let mut candles = load_test_data("http_futures_candles_trade.json");
-    // Opens in 2100, so it has not closed yet
-    candles["candles"][2]["time"] = serde_json::json!(4_102_444_800_000_u64);
+    candles["candles"][2]["time"] = serde_json::json!(open_ms);
     *state.futures_candles_json.lock().await = Some(candles.to_string());
     let client = load_futures_client(addr).await;
     let bar_type = BarType::from("PI_XBTUSD.KRAKEN-1-HOUR-LAST-EXTERNAL");
@@ -2271,14 +2309,17 @@ async fn test_futures_domain_request_bars_drops_the_forming_candle(
 
 // The fixture holds rates at 1752163200, 1752192000, and 1752220800, oldest first as Kraken sends
 #[rstest]
-#[case::count_only(None, &[1_752_192_000, 1_752_220_800])]
-#[case::from_start(Some(1_752_163_200_000_000_000), &[1_752_163_200, 1_752_192_000])]
+#[case::count_only(None, false, &[1_752_192_000, 1_752_220_800])]
+#[case::invalid_time(None, true, &[1_752_192_000, 1_752_220_800])]
+#[case::from_start(Some(1_752_163_200_000_000_000), false, &[1_752_163_200, 1_752_192_000])]
 #[tokio::test]
 async fn test_futures_domain_request_funding_rates_limits_in_time_order(
     #[case] start: Option<u64>,
+    #[case] invalid: bool,
     #[case] expected: &[u64],
 ) {
-    let (addr, _state) = start_test_server().await;
+    let (addr, state) = start_test_server().await;
+    state.invalid_funding_time.store(invalid, Ordering::Relaxed);
     let client = load_futures_client(addr).await;
     let instrument_id = InstrumentId::from("PF_ETHUSD.KRAKEN");
 
@@ -2312,31 +2353,7 @@ async fn test_futures_domain_request_trades_filters_before_the_limit() {
         .await
         .unwrap();
 
-    let mut response = DataResponse::Trades(TradesResponse::new(
-        UUID4::new(),
-        *KRAKEN_CLIENT_ID,
-        instrument_id,
-        trades,
-        Some(UnixNanos::from(start)),
-        None,
-        UnixNanos::default(),
-        None,
-    ));
-    response.trim_to_bounds();
-    let DataResponse::Trades(response) = response else {
-        unreachable!();
-    };
-    let rows: Vec<_> = response
-        .data
-        .iter()
-        .map(|t| {
-            (
-                t.trade_id.to_string(),
-                t.ts_event.as_u64(),
-                t.ts_init.as_u64(),
-            )
-        })
-        .collect();
+    let rows = trim_trades_response(instrument_id, trades, Some(start), None);
 
     assert_eq!(
         rows,
@@ -2348,11 +2365,36 @@ async fn test_futures_domain_request_trades_filters_before_the_limit() {
     );
 }
 
+#[rstest]
+#[case::within_millisecond(timestamp(1_764_206_270_368_000_001))]
+#[case::beyond_unix_nanos(Timestamp::MAX)]
+#[tokio::test]
+async fn test_futures_domain_request_trades_skips_refill_for_complete_page(#[case] end: Timestamp) {
+    let (addr, state) = start_test_server().await;
+    *state.futures_executions_page.lock().await = Some(2);
+    let client = load_futures_client(addr).await;
+    let trades = client
+        .request_trades("PF_ETHUSD.KRAKEN".into(), None, Some(end), Some(2))
+        .await
+        .unwrap();
+
+    let ids: Vec<_> = trades.iter().map(|t| t.trade_id.as_str()).collect();
+    assert_eq!(
+        ids,
+        [
+            "553b3f49-d671-4eb4-94c9-db1c447f8a74",
+            "419060e5-869d-41bf-9b6a-33dd7f365d89"
+        ]
+    );
+    assert_eq!(state.futures_executions_requests.load(Ordering::Relaxed), 1);
+}
+
 // The venue fills a page from the start of the millisecond, so a page of 2 holds only the two
 // executions at 1764206268219 ms, which are before a start just past them
 #[rstest]
 #[case::start_past_the_page(1, None, &["419060e5-869d-41bf-9b6a-33dd7f365d89"], 2)]
 #[case::limit_past_the_page(1, Some(1), &["419060e5-869d-41bf-9b6a-33dd7f365d89"], 2)]
+#[case::max_limit(1, Some(u64::MAX), &["419060e5-869d-41bf-9b6a-33dd7f365d89"], 2)]
 #[case::start_at_the_page(
     0,
     None,
@@ -2394,34 +2436,160 @@ fn spot_trades_page(rows: &[(u64, f64)], last: &str) -> String {
     serde_json::json!({"error": [], "result": {"XBTUSDT": rows, "last": last}}).to_string()
 }
 
+#[rstest]
+#[case::spot(KrakenProductType::Spot, "BTC/USDT.KRAKEN", 999, "2")]
+#[case::futures(
+    KrakenProductType::Futures,
+    "PF_ETHUSD.KRAKEN",
+    1,
+    "553b3f49-d671-4eb4-94c9-db1c447f8a74"
+)]
+#[tokio::test]
+async fn test_request_trades_failed_refill_returns_partial_response(
+    #[case] product: KrakenProductType,
+    #[case] id: InstrumentId,
+    #[case] count: usize,
+    #[case] first: &str,
+    #[values(false, true)] disconnect: bool,
+) {
+    let (addr, state) = start_test_server().await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    replace_data_event_sender(tx);
+    let config = create_data_config(addr, product);
+
+    let mut client: Box<dyn DataClient> = match product {
+        KrakenProductType::Spot => {
+            Box::new(KrakenSpotDataClient::new(*KRAKEN_CLIENT_ID, config).unwrap())
+        }
+        KrakenProductType::Futures => {
+            Box::new(KrakenFuturesDataClient::new(*KRAKEN_CLIENT_ID, config).unwrap())
+        }
+    };
+
+    let load_id = UUID4::new();
+    client
+        .request_instrument(RequestInstrument::new(
+            id,
+            None,
+            None,
+            None,
+            load_id,
+            UnixNanos::default(),
+            None,
+        ))
+        .unwrap();
+    collect_data_events_until_response(&mut rx, load_id, Duration::from_secs(5)).await;
+
+    let failure = state.trade_refill_failure.get_or_init(|| {
+        if disconnect {
+            TradeRefillFailure::Hanging(tokio::sync::Notify::new())
+        } else {
+            TradeRefillFailure::Forbidden
+        }
+    });
+
+    let (start, end) = match product {
+        KrakenProductType::Spot => {
+            let start = 1_762_795_433_971_745_000;
+            let mut rows = vec![(1, 1_762_795_433.971_744_5)];
+            rows.extend((2..=1_000).map(|i| (i, 1_762_795_433.0 + i as f64)));
+            state
+                .spot_trades_pages
+                .lock()
+                .await
+                .insert((start - 1_000).to_string(), spot_trades_page(&rows, "next"));
+            (Some(timestamp(start)), None)
+        }
+        KrakenProductType::Futures => {
+            *state.futures_executions_page.lock().await = Some(2);
+            (Some(timestamp(1_764_206_268_219_000_001)), None)
+        }
+    };
+
+    let request_id = UUID4::new();
+    client
+        .request_trades(RequestTrades::new(
+            id,
+            start,
+            end,
+            None,
+            None,
+            request_id,
+            UnixNanos::default(),
+            None,
+        ))
+        .unwrap();
+
+    if let TradeRefillFailure::Hanging(entered) = failure {
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .unwrap();
+        client.disconnect().await.unwrap();
+    }
+
+    let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let DataEvent::RequestFailed(failure) = event else {
+        panic!("expected a failed refill")
+    };
+
+    let Some(DataResponse::Trades(response)) = failure.response else {
+        panic!("missing partial trades")
+    };
+
+    assert_eq!(failure.request_id, request_id);
+
+    let reason = if disconnect { "cancelled" } else { "403" };
+    assert!(failure.reason.contains(reason), "{}", failure.reason);
+    assert_eq!(response.correlation_id, request_id);
+    assert_eq!(response.single_instrument_id().unwrap(), id);
+    assert_eq!(response.data.len(), count);
+    assert_eq!(response.data[0].trade_id.as_str(), first);
+    assert!(
+        response
+            .data
+            .iter()
+            .all(|trade| trade.ts_init == trade.ts_event)
+    );
+}
+
 // A page of 1,000 trades from 10218208 to 10219207, and the page from its `last`, which repeats
 // the boundary trade
 #[rstest]
-#[case::full(1_000, 1_762_795_433_971_745_000, None, 10_218_209..=10_219_208, 2)]
-#[case::limit_of_a_page(1_000, 1_762_795_433_971_745_000, Some(1_000), 10_218_209..=10_219_208, 2)]
-#[case::limit_within_the_page(1_000, 1_762_795_433_971_745_000, Some(2), 10_218_209..=10_218_210, 1)]
-#[case::nothing_before_start(1_000, 1_762_795_433_971_744_500, None, 10_218_208..=10_219_207, 1)]
-#[case::page_not_full(999, 1_762_795_433_971_745_000, None, 10_218_209..=10_219_206, 1)]
+#[case::full(1_000, 1_762_795_433_971_745_000, None, None, 10_218_209..=10_219_208, 2)]
+#[case::limit_of_a_page(1_000, 1_762_795_433_971_745_000, Some(1_000), None, 10_218_209..=10_219_208, 2)]
+#[case::limit_within_the_page(1_000, 1_762_795_433_971_745_000, Some(2), None, 10_218_209..=10_218_210, 1)]
+#[case::nothing_before_start(1_000, 1_762_795_433_971_744_500, None, None, 10_218_208..=10_219_207, 1)]
+#[case::end_within_page(1_000, 1_762_795_433_971_745_000, None, Some(1_762_795_459_000_000_000), 10_218_209..=10_218_210, 1)]
+#[case::page_not_full(999, 1_762_795_433_971_745_000, None, None, 10_218_209..=10_219_206, 1)]
 #[tokio::test]
 async fn test_spot_domain_request_trades_fills_a_page_cut_by_the_start(
     #[case] rows: u64,
     #[case] start: u64,
     #[case] limit: Option<u64>,
+    #[case] end: Option<u64>,
     #[case] expected: std::ops::RangeInclusive<u64>,
     #[case] requests: usize,
 ) {
     let (addr, state) = start_test_server().await;
     let mut page = vec![(10_218_208, 1_762_795_433.971_744_5)];
     page.extend((1..rows).map(|i| (10_218_208 + i, 1_762_795_457.846_737_4 + (i - 1) as f64)));
+
     if rows == 1_000 {
         page[999].1 = 1_762_820_035.982_277_6;
     }
+
     let last = "1762820035982277754";
+
     let next = [
         (10_219_207, 1_762_820_035.982_277_6),
         (10_219_208, 1_762_820_040.5),
         (10_219_209, 1_762_820_041.5),
     ];
+
     state.spot_trades_pages.lock().await.extend([
         ((start - 1_000).to_string(), spot_trades_page(&page, last)),
         (last.to_string(), spot_trades_page(&next, last)),
@@ -2430,7 +2598,12 @@ async fn test_spot_domain_request_trades_fills_a_page_cut_by_the_start(
     let instrument_id = InstrumentId::from("BTC/USDT.KRAKEN");
 
     let trades = client
-        .request_trades(instrument_id, Some(timestamp(start)), None, limit)
+        .request_trades(
+            instrument_id,
+            Some(timestamp(start)),
+            end.map(timestamp),
+            limit,
+        )
         .await
         .unwrap();
 
@@ -2488,31 +2661,7 @@ async fn test_spot_domain_request_trades_keeps_venue_precision(
         .await
         .unwrap();
 
-    let mut response = DataResponse::Trades(TradesResponse::new(
-        UUID4::new(),
-        *KRAKEN_CLIENT_ID,
-        instrument_id,
-        trades,
-        start.map(UnixNanos::from),
-        end.map(UnixNanos::from),
-        UnixNanos::default(),
-        None,
-    ));
-    response.trim_to_bounds();
-    let DataResponse::Trades(response) = response else {
-        unreachable!();
-    };
-    let rows: Vec<_> = response
-        .data
-        .iter()
-        .map(|t| {
-            (
-                t.trade_id.to_string(),
-                t.ts_event.as_u64(),
-                t.ts_init.as_u64(),
-            )
-        })
-        .collect();
+    let rows = trim_trades_response(instrument_id, trades, start, end);
     let expected: Vec<_> = expected
         .iter()
         .map(|(id, ts)| (id.to_string(), *ts, *ts))
@@ -3793,35 +3942,8 @@ async fn test_futures_domain_request_trades_missing_cached_instrument_returns_pa
 #[rstest]
 #[tokio::test]
 async fn test_futures_domain_request_trades() {
-    let state = Arc::new(TestServerState::default());
-    let app = create_router(state.clone());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let base_url = format!("http://{addr}");
-
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
-
-    wait_for_server(addr, "/0/public/Time").await;
-
-    let client = KrakenFuturesHttpClient::new(
-        KrakenEnvironment::Live,
-        Some(base_url),
-        10,
-        None,
-        None,
-        None,
-        None,
-        5,
-    )
-    .unwrap();
-
-    let instruments = client.request_instruments().await.unwrap();
-    client.cache_instruments(&instruments);
-
-    // PF_ETHUSD is in mock instruments; trades may be partially parsed
-    // due to mock execution data having BTC-level prices
+    let (addr, state) = start_test_server().await;
+    let client = load_futures_client(addr).await;
     let instrument_id = InstrumentId::from("PF_ETHUSD.KRAKEN");
 
     // Count-only requests fetch the most recent page with `sort=desc`
@@ -3982,33 +4104,8 @@ async fn test_futures_domain_request_instruments_rejects_partial_catalog() {
 #[rstest]
 #[tokio::test]
 async fn test_futures_domain_request_bars() {
-    let state = Arc::new(TestServerState::default());
-    let app = create_router(state);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let base_url = format!("http://{addr}");
-
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
-
-    wait_for_server(addr, "/0/public/Time").await;
-
-    let client = KrakenFuturesHttpClient::new(
-        KrakenEnvironment::Live,
-        Some(base_url),
-        10,
-        None,
-        None,
-        None,
-        None,
-        5,
-    )
-    .unwrap();
-
-    let instruments = client.request_instruments().await.unwrap();
-    client.cache_instruments(&instruments);
-
+    let (addr, _state) = start_test_server().await;
+    let client = load_futures_client(addr).await;
     let bar_type = BarType::from("PI_XBTUSD.KRAKEN-1-HOUR-LAST-INTERNAL");
 
     let end = Timestamp::from_second(1_731_722_400).unwrap();
@@ -4016,13 +4113,11 @@ async fn test_futures_domain_request_bars() {
     assert!(result.is_ok(), "Failed to request futures bars: {result:?}");
 
     let bars = result.unwrap();
-    let times: Vec<_> = bars.iter().map(|b| (b.ts_event, b.ts_init)).collect();
-    let expected = [1_731_715_200, 1_731_718_800].map(|open: u64| {
-        (
-            UnixNanos::from(open * 1_000_000_000),
-            UnixNanos::from((open + 3_600) * 1_000_000_000),
-        )
-    });
+    let times: Vec<_> = bars
+        .iter()
+        .map(|b| (b.ts_event.as_u64(), b.ts_init.as_u64()))
+        .collect();
+    let expected = bar_rows(&[1_731_715_200, 1_731_718_800], 3_600);
     assert_eq!(times, expected);
 }
 
@@ -4119,33 +4214,8 @@ async fn test_futures_domain_request_book_snapshot() {
 #[rstest]
 #[tokio::test]
 async fn test_futures_domain_request_funding_rates() {
-    let state = Arc::new(TestServerState::default());
-    let app = create_router(state);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let base_url = format!("http://{addr}");
-
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
-
-    wait_for_server(addr, "/0/public/Time").await;
-
-    let client = KrakenFuturesHttpClient::new(
-        KrakenEnvironment::Live,
-        Some(base_url),
-        10,
-        None,
-        None,
-        None,
-        None,
-        5,
-    )
-    .unwrap();
-
-    let instruments = client.request_instruments().await.unwrap();
-    client.cache_instruments(&instruments);
-
+    let (addr, _state) = start_test_server().await;
+    let client = load_futures_client(addr).await;
     let instrument_id = InstrumentId::from("PF_ETHUSD.KRAKEN");
     let end = Timestamp::from_second(1_752_220_800).unwrap();
     let result = client

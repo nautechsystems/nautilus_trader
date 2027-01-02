@@ -1566,6 +1566,7 @@ mod tests {
         Unpaged,
         // Lists only the first captured trade.
         FirstTradeOnly,
+        Paged,
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -1635,7 +1636,6 @@ mod tests {
         let captured = include_str!("../../../test_data/http_futures_executions_unified.json");
         let mut response: Value = serde_json::from_str(captured).unwrap();
         let recent = state.recent_trades.lock().clone();
-
         if !recent.is_empty() {
             let captured = response["elements"][0].clone();
             let elements = recent.iter().map(|trade| {
@@ -1647,6 +1647,25 @@ mod tests {
             });
 
             response["elements"] = elements.collect();
+        }
+
+        if matches!(*state.history.lock(), History::Paged) {
+            let rows = response["elements"].as_array_mut().unwrap();
+
+            // The two matched trades straddle the page boundary. The unmatched one comes last.
+            if query
+                .get("continuation_token")
+                .is_some_and(|token| token == "next")
+            {
+                rows.remove(1);
+                rows.reverse();
+            } else {
+                rows.truncate(2);
+                let earlier = &mut rows[0]["event"]["Execution"]["execution"];
+                earlier["uid"] = json!("earlier");
+                earlier["timestamp"] = json!(1_798_460_954_977_i64);
+                response["continuationToken"] = json!("next");
+            }
         }
 
         // Kraken returns the executions at or after `since` and before `before`
@@ -1661,6 +1680,7 @@ mod tests {
                 let time = execution["timestamp"].as_i64().unwrap();
                 time >= since && time < before
             });
+
         Json(response).into_response()
     }
 
@@ -1694,6 +1714,10 @@ mod tests {
         let history = *state.history.lock();
 
         if !recent.is_empty() {
+            if matches!(history, History::HangingOnce) && previous == 1 {
+                return std::future::pending().await;
+            }
+
             let last_time = query.get("lastTime");
             let last_time = last_time.filter(|_| !matches!(history, History::Unpaged));
             return Json(history_page(&recent, last_time)).into_response();
@@ -1701,7 +1725,7 @@ mod tests {
 
         match history {
             History::HangingOnce if previous == 0 => std::future::pending().await,
-            History::Served | History::HangingOnce | History::Unpaged => {
+            History::Served | History::HangingOnce | History::Unpaged | History::Paged => {
                 include_str!("../../../test_data/http_futures_trade_history.json").into_response()
             }
             History::Refused => StatusCode::FORBIDDEN.into_response(),
@@ -3061,6 +3085,13 @@ mod tests {
             ("119637463", true),
         ]
     )]
+    #[case::refill_after_matching(
+        History::Paged,
+        "2026-12-28T00:00:00Z",
+        Some("2026-12-28T12:29:14.978300Z"),
+        None,
+        &[("earlier", false), ("4869708f-57ec-41ee-8afe-8227a457af86", false)]
+    )]
     #[case::only_the_first_listed(
         History::FirstTradeOnly,
         "2026-12-28T00:00:00Z",
@@ -3122,18 +3153,23 @@ mod tests {
             .iter()
             .map(|t| (t.trade_id.to_string(), t.ts_event, t.ts_init))
             .collect();
+
         let expected: Vec<_> = expected
             .iter()
             .map(|(id, listed)| {
-                let time = if *listed {
+                let time = if *id == "earlier" {
+                    "2026-12-28T12:29:14.977Z"
+                } else if *listed {
                     "2026-12-28T12:29:14.978413349Z"
                 } else {
                     CAPTURED_TRADE_TIME
                 };
+
                 let time = UnixNanos::from(time);
                 (id.to_string(), time, time)
             })
             .collect();
+
         assert_eq!(received, expected);
         client.disconnect().await.unwrap();
     }
@@ -3308,6 +3344,74 @@ mod tests {
         let oldest = apply_feed_ids(&history, &mut []);
 
         assert_eq!(oldest, Some(UnixNanos::from(CAPTURED_TRADE_TIME)));
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_requested_trades_keep_matches_on_disconnect() {
+        let venue = Venue::start().await;
+        let (mut client, mut receiver) = venue.client(KrakenEnvironment::Live);
+        client.clock = Box::leak(Box::new(AtomicTime::new(false, START)));
+        client.connect().await.unwrap();
+        *venue.state.history.lock() = History::HangingOnce;
+
+        let now = Timestamp::from(START) - Duration::from_nanos(123_456);
+        venue
+            .state
+            .recent_trades
+            .lock()
+            .extend((0..101).map(|sequence_id| RecentTrade {
+                sequence_id,
+                time: now - Duration::from_millis(100 - sequence_id),
+            }));
+
+        let request_id = UUID4::new();
+        client
+            .request_trades(RequestTrades::new(
+                xbt(),
+                Some(now - Duration::from_millis(100)),
+                None,
+                NonZeroUsize::new(1),
+                Some(*KRAKEN_CLIENT_ID),
+                request_id,
+                START,
+                None,
+            ))
+            .unwrap();
+
+        tokio::time::timeout(WAIT, async {
+            while venue.state.history_requests.load(Ordering::SeqCst) < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        client.disconnect().await.unwrap();
+
+        let failure = tokio::time::timeout(WAIT, async {
+            loop {
+                if let DataEvent::RequestFailed(failure) = receiver.recv().await.unwrap() {
+                    break failure;
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        let Some(DataResponse::Trades(response)) = failure.response else {
+            panic!("missing matched trades")
+        };
+
+        let trade = &response.data[0];
+        assert_eq!(failure.request_id, request_id);
+        assert_eq!(response.data.len(), 1);
+        assert_eq!(trade.trade_id.as_str(), "1");
+        assert_eq!(
+            trade.ts_event,
+            UnixNanos::from(now - Duration::from_millis(99))
+        );
+        assert_eq!(trade.ts_init, trade.ts_event);
     }
 
     // Every trade a live copy can still follow needs the feed's ID, also when one history page is

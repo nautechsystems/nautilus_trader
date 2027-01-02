@@ -39,17 +39,25 @@
 use std::time::Duration;
 
 use ahash::AHashMap;
-use nautilus_common::{live::sender::EventSender, messages::DataEvent};
-use nautilus_core::AtomicMap;
+use nautilus_common::{
+    live::sender::EventSender,
+    messages::{
+        DataEvent,
+        data::{DataRequestFailed, DataResponse, RequestTrades, TradesResponse},
+    },
+};
+use nautilus_core::{AtomicMap, UnixNanos, datetime::datetime_to_unix_nanos};
 use nautilus_live::task::TaskSpawner;
 use nautilus_model::{
-    identifiers::InstrumentId,
+    data::TradeTick,
+    identifiers::{ClientId, InstrumentId},
     instruments::{Instrument, InstrumentAny},
 };
 
 use crate::{
     book::sync::spawn_recovery,
     common::lookup_instrument_in_snapshot,
+    http::KrakenHttpError,
     websocket::spot_v2::{
         client::KrakenSpotWebSocketClient,
         level_2::{L2BookState, L2Depths, L2ResyncRequest, L2Subscription},
@@ -61,6 +69,50 @@ mod spot;
 
 pub use futures::KrakenFuturesDataClient;
 pub use spot::KrakenSpotDataClient;
+
+fn send_trades_response(
+    sender: &EventSender<DataEvent>,
+    request: RequestTrades,
+    client_id: ClientId,
+    trades: Vec<TradeTick>,
+    result: Option<Result<(), KrakenHttpError>>,
+    ts_init: UnixNanos,
+) {
+    let request_id = request.request_id;
+    let has_trades = !trades.is_empty();
+
+    let response = || {
+        DataResponse::Trades(TradesResponse::new(
+            request_id,
+            client_id,
+            request.instrument_ids,
+            trades,
+            datetime_to_unix_nanos(request.start),
+            datetime_to_unix_nanos(request.end),
+            ts_init,
+            request.params,
+        ))
+    };
+
+    let failure = match result {
+        Some(Ok(())) => None,
+        Some(Err(e)) => Some(e.to_string()),
+        None => Some("Kraken trades request cancelled".to_string()),
+    };
+
+    let event = match failure {
+        None => DataEvent::Response(response()),
+        Some(reason) => DataEvent::RequestFailed(DataRequestFailed {
+            request_id,
+            reason,
+            response: has_trades.then(response),
+        }),
+    };
+
+    if let Err(e) = sender.send(event) {
+        log::error!("Failed to complete trades request {request_id}: {e}");
+    }
+}
 
 fn spawn_l2_resyncs(
     spawner: &TaskSpawner,
