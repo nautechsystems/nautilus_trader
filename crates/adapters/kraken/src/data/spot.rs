@@ -985,16 +985,15 @@ impl KrakenSpotDataClient {
 
         for pair in pairs {
             let previous = lookup_instrument_in_snapshot(&current, pair.symbol.as_str());
-            let (base_asset, is_published) = match previous {
-                Some(InstrumentAny::TokenizedAsset(asset)) => (asset, true),
-                Some(_) => continue,
-                None => {
-                    let Some(asset) = bootstrap_tokenized.get(&pair.symbol) else {
-                        continue;
-                    };
+            let (base_asset, is_published) =
+                if let Some(asset) = bootstrap_tokenized.get(&pair.symbol) {
                     (asset, false)
-                }
-            };
+                } else {
+                    match previous {
+                        Some(InstrumentAny::TokenizedAsset(asset)) => (asset, true),
+                        _ => continue,
+                    }
+                };
 
             let existing = ws_precisions.get(&pair.symbol).copied().unwrap_or_default();
             let candidate = match merge_ws_precision(existing, pair, ts_init) {
@@ -2258,18 +2257,26 @@ fn merge_ws_precision(
         ));
     }
 
-    if price_updated {
-        next.price_ts_event = Some(
-            next.price_ts_event
-                .map_or(ts_event, |prev| prev.max(ts_event)),
-        );
+    let price_changed = price_updated
+        && (current.price_ts_event.is_none()
+            || next.effective_price_precision() != current.effective_price_precision());
+    let qty_changed = qty_updated
+        && (current.qty_ts_event.is_none()
+            || next.qty_precision != current.qty_precision
+            || next.qty_increment != current.qty_increment);
+
+    if price_changed {
+        next.price_ts_event = Some(match next.price_ts_event {
+            None => ts_event,
+            Some(prev) => ts_event.max(UnixNanos::from(prev.as_u64().saturating_add(1))),
+        });
     }
 
-    if qty_updated {
-        next.qty_ts_event = Some(
-            next.qty_ts_event
-                .map_or(ts_event, |prev| prev.max(ts_event)),
-        );
+    if qty_changed {
+        next.qty_ts_event = Some(match next.qty_ts_event {
+            None => ts_event,
+            Some(prev) => ts_event.max(UnixNanos::from(prev.as_u64().saturating_add(1))),
+        });
     }
 
     Ok(next)
@@ -4321,6 +4328,108 @@ mod tests {
         assert_eq!(bar.open.precision, 2);
         assert_eq!(bar.open, Price::from("729.04"));
         assert!(harness.receiver.try_recv().is_err());
+    }
+
+    #[rstest]
+    fn test_unchanged_ws_instrument_snapshot_does_not_republish_and_same_ns_change_advances_ts() {
+        let mut harness = L2Harness::new(false);
+        let spyx = make_spyx_tokenized();
+        let spyx_id = spyx.id();
+        harness
+            .instruments
+            .insert(spyx_id, InstrumentAny::TokenizedAsset(spyx.clone()));
+
+        // Initial WS precision confirmation publishes once.
+        let pair_5dp = KrakenWsInstrumentPair {
+            symbol: Ustr::from("SPYx/USD"),
+            price_precision: Some(2),
+            ws_display_price_precision: Some(5),
+            qty_precision: Some(6),
+            qty_increment: Some(dec!(0.000001)),
+        };
+        harness.handle(KrakenSpotWsMessage::Instrument {
+            pairs: vec![pair_5dp.clone()],
+            is_snapshot: true,
+        });
+        assert!(matches!(
+            harness.receiver.try_recv(),
+            Ok(DataEvent::Data(Data::Instrument(_)))
+        ));
+        let first_price_ts = harness
+            .instruments
+            .load()
+            .get(&spyx_id)
+            .unwrap()
+            .info()
+            .and_then(|i| i.get(KRAKEN_WS_PRICE_TS_KEY))
+            .and_then(serde_json::Value::as_u64)
+            .unwrap();
+
+        // Identical reconnect WS snapshot must not bump timestamps or republish.
+        harness.handle(KrakenSpotWsMessage::Instrument {
+            pairs: vec![pair_5dp],
+            is_snapshot: true,
+        });
+        assert!(harness.receiver.try_recv().is_err());
+        let same_price_ts = harness
+            .instruments
+            .load()
+            .get(&spyx_id)
+            .unwrap()
+            .info()
+            .and_then(|i| i.get(KRAKEN_WS_PRICE_TS_KEY))
+            .and_then(serde_json::Value::as_u64)
+            .unwrap();
+        assert_eq!(same_price_ts, first_price_ts);
+
+        // A real precision change at the same nanosecond must strictly advance price_ts_event.
+        let existing = *harness
+            .ws_precisions
+            .lock()
+            .get(&Ustr::from("SPYx/USD"))
+            .unwrap();
+        let ts_same = existing.price_ts_event.unwrap();
+        let changed = merge_ws_precision(
+            existing,
+            &KrakenWsInstrumentPair {
+                symbol: Ustr::from("SPYx/USD"),
+                price_precision: Some(2),
+                ws_display_price_precision: Some(6),
+                qty_precision: None,
+                qty_increment: None,
+            },
+            ts_same,
+        )
+        .unwrap();
+        assert!(changed.price_ts_event.unwrap() > ts_same);
+
+        // During a reconnect bootstrap (when self.instruments still holds the prior session's
+        // definition while bootstrap_tokenized holds the new REST snapshot), incoming frames must
+        // validate against bootstrap_tokenized and defer publishing to connect().
+        let mut new_session_spyx = spyx;
+        new_session_spyx.price_increment = Price::from("0.05");
+        harness
+            .bootstrap_tokenized
+            .lock()
+            .insert(Ustr::from("SPYx/USD"), new_session_spyx.clone());
+        harness.ws_precisions.lock().clear();
+
+        harness.handle(KrakenSpotWsMessage::Instrument {
+            pairs: vec![KrakenWsInstrumentPair {
+                symbol: Ustr::from("SPYx/USD"),
+                price_precision: Some(2),
+                ws_display_price_precision: Some(6),
+                qty_precision: None,
+                qty_increment: None,
+            }],
+            is_snapshot: true,
+        });
+        assert!(harness.receiver.try_recv().is_err());
+
+        let mut publish_batch = vec![InstrumentAny::TokenizedAsset(new_session_spyx)];
+        apply_ws_precisions(&mut publish_batch, &harness.ws_precisions);
+        assert_eq!(publish_batch[0].price_precision(), 6);
+        assert_eq!(publish_batch[0].price_increment(), Price::from("0.050000"));
     }
 
     #[rstest]
