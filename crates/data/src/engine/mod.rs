@@ -615,6 +615,13 @@ impl DataEngine {
 
         self.clear_option_chain_managers();
 
+        // A spread quote subscriber can call this while its aggregator is borrowed, so leave
+        // the aggregators unborrowed: `cancel_timers` below stops their timers
+        for (_, state) in self.spread_quote_states.drain() {
+            state.unsubscribe_leg_quotes();
+        }
+        self.clear_book_state();
+
         // Continuous-future source handlers live outside bar_aggregator_handlers,
         // so release them before dropping the aggregators
         let mut cf_sources = Vec::new();
