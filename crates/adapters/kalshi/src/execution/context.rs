@@ -1955,6 +1955,34 @@ impl PrivateState {
         same_market.then_some(expected)
     }
 
+    pub(super) fn order_fills_covered<'a>(
+        &self,
+        context: &OrderAny,
+        source: &VenueOrder,
+        fills: impl Iterator<Item = &'a Fill>,
+    ) -> bool {
+        let recorded: HashSet<_> = context.trade_ids().into_iter().copied().collect();
+
+        let filled = fills
+            .filter(|fill| fill.order_id == source.order_id)
+            .filter(|fill| {
+                TradeId::new_checked(&fill.fill_id).is_ok_and(|id| {
+                    !recorded.contains(&id)
+                        && !self.fill_accounted(context.client_order_id(), id)
+                        && !self.mismatched_fill_identity(
+                            id,
+                            &source.order_id,
+                            context.instrument_id(),
+                        )
+                })
+            })
+            .try_fold(context.filled_qty().as_decimal(), |total, fill| {
+                total.checked_add(fill.count_fp.0)
+            });
+
+        filled.is_some_and(|filled| filled >= source.fill_count_fp.0)
+    }
+
     pub(super) fn has_disputed_fill(
         &self,
         instrument: InstrumentId,
@@ -1966,14 +1994,25 @@ impl PrivateState {
     }
 
     fn mismatched_fill_notice(&self, fill: &FillReport) -> bool {
-        self.notices_fills
-            .get(&fill.trade_id)
-            .is_some_and(|notice| {
-                notice.order.is_some_and(|expected| {
-                    expected != fill.venue_order_id
-                        || notice.instrument.is_some_and(|id| id != fill.instrument_id)
-                })
+        self.mismatched_fill_identity(
+            fill.trade_id,
+            fill.venue_order_id.as_str(),
+            fill.instrument_id,
+        )
+    }
+
+    fn mismatched_fill_identity(
+        &self,
+        trade_id: TradeId,
+        venue_order_id: &str,
+        instrument_id: InstrumentId,
+    ) -> bool {
+        self.notices_fills.get(&trade_id).is_some_and(|notice| {
+            notice.order.is_some_and(|expected| {
+                expected.as_str() != venue_order_id
+                    || notice.instrument.is_some_and(|id| id != instrument_id)
             })
+        })
     }
 
     pub(super) fn clear_notices(&mut self, cutoff: u64, crosses: &[CrossCandidate]) {
@@ -5768,6 +5807,58 @@ pub(super) mod tests {
                 .order
                 .filled_qty(),
             Quantity::from("0.75")
+        );
+    }
+
+    #[rstest]
+    #[case::new_fill("fill-b", 1, true)]
+    #[case::newer_than_order_snapshot("fill-b", 2, true)]
+    #[case::replayed_fill("fill-a", 1, false)]
+    #[case::accounted_elsewhere("fill-c", 1, false)]
+    #[case::disputed_fill("fill-d", 1, false)]
+    fn order_fill_coverage_counts_only_new_matching_fills(
+        #[case] fill_id: &str,
+        #[case] count: u32,
+        #[case] covered: bool,
+    ) {
+        use nautilus_model::orders::stubs::{OrderFilledTestBuilder, TestOrderStubs};
+
+        let instrument = instrument();
+        let mut order = source(&instrument, OrderSide::Buy);
+        order.fill_count_fp.0 = 2.into();
+        let local = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id)
+            .quantity(Quantity::from("3.00"))
+            .price(Price::from("0.60"))
+            .build();
+        let mut context = TestOrderStubs::make_accepted_order(&local);
+        let recorded = OrderFilledTestBuilder::new(&context, &instrument.into())
+            .trade_id("fill-a".into())
+            .last_qty(Quantity::from("1.00"))
+            .build();
+        context.apply(recorded).unwrap();
+
+        let mut state = PrivateState::new();
+        state.fills.add("fill-c".into());
+        state
+            .notice_fill(&serde_json::json!({
+                "trade_id": "fill-d",
+                "order_id": "order-b",
+                "market_ticker": order.ticker,
+            }))
+            .unwrap();
+        let fixtures: Value =
+            serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+        let mut fill: Fill = serde_json::from_value(fixtures["fills"]["fills"][0].clone()).unwrap();
+        fill.fill_id = fill_id.into();
+        fill.ticker = order.ticker.clone();
+        fill.market_ticker = order.ticker.clone();
+        fill.order_id = order.order_id.clone();
+        fill.count_fp.0 = count.into();
+
+        assert_eq!(
+            state.order_fills_covered(&context, &order, std::iter::once(&fill)),
+            covered
         );
     }
 
