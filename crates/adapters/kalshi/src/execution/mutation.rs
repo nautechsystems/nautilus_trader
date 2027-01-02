@@ -108,6 +108,10 @@ impl Mutation {
                     log::warn!("Kalshi change requires recovery: {e}");
                 }
             }
+            Err(e) if e.is_rate_limited() => {
+                self.reject(submit::RATE_LIMITED_REASON);
+                return;
+            }
             Err(e) => match submit::classify_failure(&e) {
                 CommandFailure::NotSent(_) => {
                     self.reject_validation(&submit::rejection_reason(&e));
@@ -294,7 +298,7 @@ impl Mutation {
 
                 let ack = self
                     .http
-                    .amend_order(venue_id.as_str(), self.subaccount, &amendment)
+                    .amend_order_for_execution(venue_id.as_str(), self.subaccount, &amendment)
                     .await?;
 
                 let remaining = match ack.remaining_count {
@@ -307,7 +311,7 @@ impl Mutation {
             Prepared::Decrease { request, .. } => {
                 let ack = self
                     .http
-                    .decrease_order(venue_id.as_str(), self.subaccount, request)
+                    .decrease_order_for_execution(venue_id.as_str(), self.subaccount, request)
                     .await?;
 
                 if ack.remaining_count.0 < Decimal::ZERO
@@ -1135,5 +1139,685 @@ pub(super) mod tests {
         let state = state.lock().unwrap();
         assert_eq!(state.orders[&id].order.status(), OrderStatus::Accepted);
         assert!(state.mutations.is_empty());
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    mod http_outcomes {
+        use std::{collections::HashMap, sync::atomic::AtomicUsize};
+
+        use futures_util::StreamExt;
+        use nautilus_testkit::clock::with_clock_hold;
+        use serde_json::{Value, json};
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+            sync::{Notify, Semaphore, mpsc},
+            task::JoinSet,
+        };
+
+        use super::*;
+        use crate::config::KalshiDataClientConfig;
+
+        mod http_request {
+            include!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/common/http_request.rs"
+            ));
+        }
+
+        #[allow(dead_code, reason = "shared key fixtures serve several suites")]
+        mod keys {
+            include!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/integration/keys.rs"
+            ));
+        }
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Change {
+            Amend,
+            Decrease,
+            Cancel,
+        }
+
+        impl Change {
+            fn command(self, order: &OrderAny, command_id: UUID4, now: UnixNanos) -> Command {
+                let trader = order.trader_id();
+                let strategy = order.strategy_id();
+                let instrument = order.instrument_id();
+                let id = order.client_order_id();
+                let venue = order.venue_order_id();
+
+                match self {
+                    Self::Cancel => Command::Cancel(
+                        CancelOrder::new(
+                            trader, None, strategy, instrument, id, venue, command_id, now, None,
+                            None, None,
+                        ),
+                        None,
+                    ),
+                    Self::Amend | Self::Decrease => Command::Modify(ModifyOrder::new(
+                        trader,
+                        None,
+                        strategy,
+                        instrument,
+                        id,
+                        venue,
+                        (self == Self::Decrease).then(|| Quantity::from("0.50")),
+                        (self == Self::Amend).then(|| Price::from("0.500000")),
+                        None,
+                        command_id,
+                        now,
+                        None,
+                        None,
+                        None,
+                    )),
+                }
+            }
+
+            fn terms(self) -> Option<(Quantity, Price)> {
+                match self {
+                    Self::Amend => Some((Quantity::from("1.25"), Price::from("0.500000"))),
+                    Self::Decrease => Some((Quantity::from("0.50"), Price::from("0.600000"))),
+                    Self::Cancel => None,
+                }
+            }
+
+            fn assert_wire(self, (line, body): (String, Vec<u8>), order: &OrderAny) {
+                let ticker = order.instrument_id().symbol.to_string();
+                let fixtures: Value =
+                    serde_json::from_str(include_str!("../../test_data/rest_requests.json"))
+                        .unwrap();
+                let (path, expected) = match self {
+                    Self::Amend => {
+                        let mut expected = fixtures["native_amend"].clone();
+                        expected["ticker"] = ticker.into();
+                        expected["exchange_index"] = 2.into();
+                        (
+                            "POST /portfolio/events/orders/native-1/amend?subaccount=0 HTTP/1.1"
+                                .into(),
+                            expected,
+                        )
+                    }
+                    Self::Decrease => {
+                        let mut expected = fixtures["native_decrease"].clone();
+                        expected["market_ticker"] = ticker.into();
+                        expected["exchange_index"] = 2.into();
+                        (
+                            "POST /portfolio/events/orders/native-1/decrease?subaccount=0 HTTP/1.1"
+                                .into(),
+                            expected,
+                        )
+                    }
+                    Self::Cancel => (
+                        format!(
+                            "DELETE /portfolio/events/orders/native-1?subaccount=0&exchange_index=2&market_ticker={ticker} HTTP/1.1"
+                        ),
+                        Value::Null,
+                    ),
+                };
+                assert_eq!(line, path);
+
+                if self == Self::Cancel {
+                    assert!(body.is_empty());
+                } else {
+                    assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), expected);
+                }
+            }
+        }
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Reply {
+            Empty,
+            Held,
+            Short,
+            Gzip,
+            Json,
+            Invalid,
+            Unavailable,
+            Lost,
+            Timeout,
+            MalformedSuccess,
+        }
+
+        impl Reply {
+            fn rejects(self, change: Change) -> bool {
+                match self {
+                    Self::Empty | Self::Json | Self::Invalid => true,
+                    Self::Held | Self::Short | Self::Gzip => change != Change::Cancel,
+                    Self::Unavailable | Self::Lost | Self::Timeout | Self::MalformedSuccess => {
+                        false
+                    }
+                }
+            }
+
+            fn response(self) -> String {
+                let (status, length, encoding, body) = match self {
+                    Self::Empty => (429, 0, "", ""),
+                    Self::Held => (429, 2, "", ""),
+                    Self::Short => (429, 5, "", "x"),
+                    Self::Gzip => (429, 1, "Content-Encoding: gzip\r\n", "x"),
+                    Self::Json => {
+                        let body = r#"{"error":{"code":"too_many_requests"}}"#;
+                        (429, body.len(), "", body)
+                    }
+                    Self::Invalid => (429, 1, "", "{"),
+                    Self::Unavailable => {
+                        let body = r#"{"error":{"code":"invalid_order"}}"#;
+                        (503, body.len(), "", body)
+                    }
+                    Self::MalformedSuccess => (200, 1, "", "{"),
+                    Self::Lost | Self::Timeout => return String::new(),
+                };
+                format!(
+                    "HTTP/1.1 {status} Response\r\nContent-Length: {length}\r\n{encoding}Connection: close\r\n\r\n{body}"
+                )
+            }
+        }
+
+        struct ReplyGate {
+            release: Semaphore,
+            sent: Notify,
+            done: CancellationToken,
+        }
+
+        async fn serve(
+            listener: TcpListener,
+            reply: Reply,
+            gate: Arc<ReplyGate>,
+            writes: mpsc::UnboundedSender<(String, Vec<u8>)>,
+        ) {
+            let mut fixtures: Value =
+                serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+            fixtures["limits"]["write"] = json!({"refill_rate": 1, "bucket_capacity": 200});
+            fixtures["limits"]["grants"] = json!([]);
+            fixtures["costs"] = json!({"default_cost": 100, "endpoint_costs": []});
+            let mut connections = JoinSet::new();
+
+            loop {
+                tokio::select! {
+                    biased;
+                    accepted = listener.accept() => {
+                        let (mut stream, _) = accepted.unwrap();
+                        let gate = Arc::clone(&gate);
+                        let writes = writes.clone();
+                        let limits = fixtures["limits"].to_string();
+                        let costs = fixtures["costs"].to_string();
+                        connections.spawn(async move {
+                            let headers = http_request::read_headers(&mut stream).await;
+                            let line = headers.lines().next().unwrap();
+                            let discovery = match line {
+                                "GET /account/limits HTTP/1.1" => Some(limits),
+                                "GET /account/endpoint_costs HTTP/1.1" => Some(costs),
+                                _ => None,
+                            };
+
+                            if let Some(body) = discovery {
+                                let response = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                    body.len()
+                                );
+                                stream.write_all(response.as_bytes()).await.unwrap();
+                                stream.shutdown().await.unwrap();
+                                return;
+                            }
+
+                            let length = headers.lines().find_map(|line| {
+                                line.to_ascii_lowercase().strip_prefix("content-length:")
+                                    .map(|value| value.trim().parse::<usize>().unwrap())
+                            }).unwrap_or(0);
+                            let mut body = vec![0; length];
+                            stream.read_exact(&mut body).await.unwrap();
+                            writes.send((line.to_owned(), body)).unwrap();
+
+                            tokio::select! {
+                                permit = gate.release.acquire() => permit.unwrap().forget(),
+                                () = gate.done.cancelled() => return,
+                            }
+                            stream.write_all(reply.response().as_bytes()).await.unwrap();
+                            gate.sent.notify_one();
+
+                            if matches!(reply, Reply::Held | Reply::Timeout) {
+                                gate.done.cancelled().await;
+                            } else {
+                                stream.shutdown().await.unwrap();
+                            }
+                        });
+                    }
+                    Some(result) = connections.join_next() => result.unwrap(),
+                    () = gate.done.cancelled() => break,
+                }
+            }
+
+            while let Some(result) = connections.join_next().await {
+                result.unwrap();
+            }
+        }
+
+        #[rstest]
+        #[tokio::test]
+        async fn single_mutation_http_outcome(
+            #[values(Change::Amend, Change::Decrease, Change::Cancel)] change: Change,
+            #[values(
+                Reply::Empty,
+                Reply::Held,
+                Reply::Short,
+                Reply::Gzip,
+                Reply::Json,
+                Reply::Invalid,
+                Reply::Unavailable,
+                Reply::Lost,
+                Reply::Timeout,
+                Reply::MalformedSuccess
+            )]
+            reply: Reply,
+        ) {
+            check_outcome(change, reply, false).await;
+        }
+
+        #[rstest]
+        #[tokio::test]
+        async fn single_cancel_429_after_full_fill() {
+            check_outcome(Change::Cancel, Reply::Empty, true).await;
+        }
+
+        async fn check_outcome(change: Change, reply: Reply, terminal_first: bool) {
+            let timed =
+                reply == Reply::Timeout || (change == Change::Cancel && reply == Reply::Held);
+
+            let outcome = Box::pin(async {
+                let (mut submission, mut output, mut refreshes) =
+                    submit::tests::pending_with_id("native-change");
+                let id = submission.order.client_order_id();
+                assert_eq!(submission.order.order_side(), OrderSide::Buy);
+                let venue_id = VenueOrderId::from("native-1");
+                let accepted = {
+                    let mut state = submission.state.lock().unwrap();
+                    state
+                        .ledger
+                        .refresh(Decimal::new(10_001, 4), HashMap::new())
+                        .unwrap();
+                    state
+                        .submit(
+                            &mut submission.order,
+                            Decimal::new(75, 2),
+                            None,
+                            &submission.emitter,
+                            Some(submission.command_id),
+                        )
+                        .unwrap();
+                    let accepted_at = get_atomic_clock_realtime().get_time_ns();
+                    state
+                        .acknowledge(
+                            id,
+                            venue_id,
+                            accepted_at,
+                            Decimal::ZERO,
+                            &submission.emitter,
+                            Some(submission.command_id),
+                        )
+                        .unwrap();
+                    state.orders[&id].order.clone()
+                };
+                assert!(matches!(
+                    output.try_recv().unwrap(),
+                    ExecutionEvent::Account(_)
+                ));
+                assert!(matches!(
+                    output.try_recv().unwrap(),
+                    ExecutionEvent::Order(OrderEventAny::Submitted(_))
+                ));
+                assert!(matches!(
+                    output.try_recv().unwrap(),
+                    ExecutionEvent::Order(OrderEventAny::Accepted(_))
+                ));
+                assert!(output.is_empty());
+
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+
+                let deadline_secs = if timed { 2 } else { 30 };
+                let command_id = UUID4::new();
+                let config = KalshiDataClientConfig {
+                    api_key_id: Some(format!("mutation-{command_id}").into()),
+                    private_key: Some(keys::rsa_pkcs8().into()),
+                    base_url_http: Some(
+                        format!("http://{}", listener.local_addr().unwrap()).into(),
+                    ),
+                    base_url_ws: Some(
+                        format!("ws://{}/ws", ws_listener.local_addr().unwrap()).into(),
+                    ),
+                    http_timeout_secs: deadline_secs,
+                    ..Default::default()
+                };
+
+                let ws_peer = tokio::spawn(async move {
+                    let (stream, _) = ws_listener.accept().await.unwrap();
+                    let mut peer = tokio_tungstenite::accept_async(stream).await.unwrap();
+                    while peer.next().await.is_some() {}
+                });
+                let gate = Arc::new(ReplyGate {
+                    release: Semaphore::new(0),
+                    sent: Notify::new(),
+                    done: CancellationToken::new(),
+                });
+                let (writes, mut wire) = mpsc::unbounded_channel();
+                let peer = tokio::spawn(serve(listener, reply, Arc::clone(&gate), writes));
+                let http = KalshiHttpClient::new_authenticated(&config).unwrap();
+                let (ws_client, _ws_events) = KalshiWebSocketClient::new(config).unwrap();
+                ws_client.connect().await.unwrap();
+                let epoch = ws_client.connection_epoch().unwrap();
+                http.refresh_quota().await.unwrap();
+
+                let now = get_atomic_clock_realtime().get_time_ns();
+                let command = change.command(&accepted, command_id, now);
+                {
+                    let mut state = submission.state.lock().unwrap();
+                    state.epoch = Some(epoch);
+                    state.mutations.insert(
+                        id,
+                        PendingMutation {
+                            command_id,
+                            causation_id: command_id,
+                            started: now,
+                            dispatched: false,
+                            acknowledgement: None,
+                            terms: None,
+                        },
+                    );
+                }
+                submission.ready.store(true, Ordering::Release);
+                let mutation = Mutation {
+                    command,
+                    order: accepted.clone(),
+                    definition: submission.definition.clone(),
+                    shard: 2,
+                    subaccount: 0,
+                    http: http.clone(),
+                    state: Arc::clone(&submission.state),
+                    emitter: submission.emitter.clone(),
+                    ready: Arc::clone(&submission.ready),
+                    ws_client: ws_client.clone(),
+                    epoch,
+                    deadline: Instant::now() + ADMISSION_TIMEOUT,
+                    refresh: submission.refresh.clone(),
+                    cancellation: CancellationToken::new(),
+                    resolved: AtomicBool::new(false),
+                };
+
+                let mut task = tokio::spawn(mutation.run());
+                tokio::select! {
+                    request = wire.recv() => change.assert_wire(request.unwrap(), &accepted),
+                    result = &mut task => panic!("mutation exited before the write: {result:?}"),
+                }
+                assert!(!submission.ready.load(Ordering::Acquire));
+                assert_working_order(&submission.state.lock().unwrap(), &accepted);
+                assert_pending(&submission.state.lock().unwrap(), id, command_id, change);
+                assert!(output.is_empty());
+
+                if terminal_first {
+                    apply_full_fill(&submission, &accepted);
+                    let ExecutionEvent::Order(OrderEventAny::Filled(fill)) =
+                        output.try_recv().unwrap()
+                    else {
+                        panic!("expected the terminal fill");
+                    };
+                    assert_eq!(fill.trade_id.as_str(), "fill-a");
+                    assert_eq!(fill.last_qty, Quantity::from("1.25"));
+                    assert_eq!(fill.last_px, Price::from("0.600000"));
+                    assert_eq!(fill.commission.unwrap().as_decimal(), Decimal::new(1, 4));
+                    assert!(output.is_empty());
+                    assert_terminal(&submission, &accepted);
+                }
+
+                gate.release.add_permits(1);
+                gate.sent.notified().await;
+
+                if timed {
+                    let tick = Duration::from_millis(1);
+                    let deadline = Duration::from_secs(deadline_secs);
+                    tokio::time::advance(deadline.checked_sub(tick).unwrap()).await;
+                    assert!(futures_util::poll!(&mut task).is_pending());
+                    tokio::time::advance(tick * 2).await;
+                }
+                let task = async {
+                    tokio::select! {
+                        biased;
+                        extra = wire.recv() => panic!("unexpected additional HTTP write: {extra:?}"),
+                        result = task => result.unwrap(),
+                    }
+                };
+
+                if reply == Reply::Held && change != Change::Cancel {
+                    tokio::time::timeout(Duration::from_secs(5), task)
+                        .await
+                        .expect("missing POST outcome with final 429 headers and the body held");
+                } else {
+                    task.await;
+                }
+
+                if terminal_first {
+                    assert_terminal(&submission, &accepted);
+                } else {
+                    let state = submission.state.lock().unwrap();
+                    assert_working_order(&state, &accepted);
+
+                    if reply.rejects(change) {
+                        let ExecutionEvent::Order(event) =
+                            output.try_recv().expect("missing 429 rejection")
+                        else {
+                            panic!("expected an order event");
+                        };
+
+                        match change {
+                            Change::Amend | Change::Decrease => {
+                                assert!(matches!(event, OrderEventAny::ModifyRejected(_)));
+                            }
+                            Change::Cancel => {
+                                assert!(matches!(event, OrderEventAny::CancelRejected(_)));
+                            }
+                        }
+                        let event = event.into_boxed();
+                        assert_eq!(event.trader_id(), accepted.trader_id());
+                        assert_eq!(event.strategy_id(), accepted.strategy_id());
+                        assert_eq!(event.instrument_id(), accepted.instrument_id());
+                        assert_eq!(event.client_order_id(), id);
+                        assert_eq!(event.venue_order_id(), Some(venue_id));
+                        assert_eq!(event.account_id(), Some(submission.emitter.account_id()));
+                        assert_eq!(event.reason().unwrap().as_str(), "rate limited (HTTP 429)");
+                        assert_eq!(event.causation_id(), Some(command_id));
+                        assert_eq!(event.ts_event(), accepted.ts_last());
+                        assert!(event.ts_init() >= event.ts_event());
+                        assert!(!event.reconciliation());
+                        assert!(!state.mutations.contains_key(&id));
+                    } else {
+                        assert_pending(&state, id, command_id, change);
+                        assert!(state.check_amendments(&[]).is_err());
+                    }
+                }
+                assert!(output.is_empty());
+                assert!(matches!(
+                    refreshes.try_recv().unwrap(),
+                    PrivateStreamCommand::Refresh
+                ));
+                assert!(refreshes.is_empty());
+                assert!(
+                    submission
+                        .state
+                        .lock()
+                        .unwrap()
+                        .mutations_dispatched
+                        .contains(&command_id)
+                );
+                assert!(!submission.ready.load(Ordering::Acquire));
+
+                let ticker = accepted.instrument_id().symbol.to_string();
+                tokio::spawn(assert_one_charge(http, ticker)).await.unwrap();
+                gate.done.cancel();
+                peer.await.unwrap();
+                assert!(wire.is_empty(), "unexpected additional HTTP write");
+
+                if timed {
+                    tokio::time::resume();
+                }
+
+                ws_client.stop().await.unwrap();
+                ws_peer.await.unwrap();
+            });
+
+            if timed {
+                tokio::time::pause();
+                with_clock_hold("single mutation HTTP deadline", outcome).await;
+            } else {
+                tokio::time::timeout(Duration::from_secs(15), outcome)
+                    .await
+                    .expect("single mutation case exceeded its watchdog");
+            }
+        }
+
+        fn assert_pending(
+            state: &PrivateState,
+            id: ClientOrderId,
+            command_id: UUID4,
+            change: Change,
+        ) {
+            let pending = &state.mutations[&id];
+            assert_eq!(pending.command_id, command_id);
+            assert!(pending.dispatched);
+            assert!(pending.acknowledgement.is_none());
+            assert_eq!(pending.terms, change.terms());
+            assert!(state.mutations_dispatched.contains(&command_id));
+        }
+
+        fn assert_working_order(state: &PrivateState, accepted: &OrderAny) {
+            let current = &state.orders[&accepted.client_order_id()].order;
+            assert_eq!(current.status(), OrderStatus::Accepted);
+            assert_eq!(current.quantity(), Quantity::from("1.25"));
+            assert_eq!(current.price(), Some(Price::from("0.600000")));
+            assert_eq!(current.filled_qty(), Quantity::from("0.00"));
+            assert_eq!(current.leaves_qty(), Quantity::from("1.25"));
+            assert_eq!(current.venue_order_id(), accepted.venue_order_id());
+            let balance = state.ledger.balance().unwrap();
+            assert_eq!(balance.total.as_decimal(), Decimal::new(10_001, 4));
+            assert_eq!(balance.locked.as_decimal(), Decimal::new(75, 2));
+            assert_eq!(balance.free.as_decimal(), Decimal::new(2_501, 4));
+        }
+
+        async fn assert_one_charge(http: KalshiHttpClient, ticker: String) {
+            let checks = Arc::new(AtomicUsize::new(0));
+            let observed = Arc::clone(&checks);
+            let http = http.with_dispatch_check(CancellationToken::new(), move || {
+                observed.fetch_add(1, Ordering::Relaxed);
+                false
+            });
+            let query = AccountQuery {
+                subaccount: 0,
+                exchange_index: 2,
+            };
+            let first = http.cancel_order_for_market("probe-one", &query, Some(&ticker));
+            tokio::pin!(first);
+            assert!(
+                matches!(
+                    futures_util::poll!(first.as_mut()),
+                    std::task::Poll::Ready(Err(KalshiHttpError::Canceled { dispatched: false }))
+                ),
+                "one write charge must leave one probe available"
+            );
+            let second = http.cancel_order_for_market("probe-two", &query, Some(&ticker));
+            tokio::pin!(second);
+            assert!(futures_util::poll!(second.as_mut()).is_pending());
+            assert_eq!(checks.load(Ordering::Relaxed), 1);
+        }
+
+        fn apply_full_fill(submission: &submit::Submission, accepted: &OrderAny) {
+            let fixtures: Value =
+                serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+            let created =
+                jiff::Timestamp::from_nanosecond(i128::from(accepted.ts_last().as_u64())).unwrap();
+            let filled_at = jiff::Timestamp::from_nanosecond(created.as_nanosecond() + 1).unwrap();
+            let ticker = accepted.instrument_id().symbol.to_string();
+
+            let mut source = fixtures["order"]["order"].clone();
+            for (key, value) in [
+                ("order_id", json!("native-1")),
+                ("client_order_id", json!("native-change")),
+                ("ticker", json!(ticker)),
+                ("exchange_index", json!(2)),
+                ("book_side", json!("bid")),
+                ("outcome_side", json!("yes")),
+                ("status", json!("executed")),
+                ("yes_price_dollars", json!("0.600000")),
+                ("no_price_dollars", json!("0.400000")),
+                ("initial_count_fp", json!("1.25")),
+                ("fill_count_fp", json!("1.25")),
+                ("remaining_count_fp", json!("0.00")),
+                ("created_time", json!(created.to_string())),
+                ("last_update_time", json!(filled_at.to_string())),
+            ] {
+                source[key] = value;
+            }
+            let source = serde_json::from_value(source).unwrap();
+
+            let mut fill = fixtures["fills"]["fills"][0].clone();
+            for (key, value) in [
+                ("order_id", json!("native-1")),
+                ("ticker", json!(ticker)),
+                ("market_ticker", json!(ticker)),
+                ("exchange_index", json!(2)),
+                ("book_side", json!("bid")),
+                ("outcome_side", json!("yes")),
+                ("yes_price_dollars", json!("0.600000")),
+                ("no_price_dollars", json!("0.400000")),
+                ("count_fp", json!("1.25")),
+                ("fee_cost", json!("0.0001")),
+                ("created_time", json!(filled_at.to_string())),
+                ("ts", json!(filled_at.as_second())),
+            ] {
+                fill[key] = value;
+            }
+            let report = reports::fill(
+                &serde_json::from_value(fill).unwrap(),
+                &submission.definition,
+                submission.emitter.account_id(),
+                &source,
+                get_atomic_clock_realtime().get_time_ns(),
+            )
+            .unwrap();
+            let mut state = submission.state.lock().unwrap();
+            state
+                .positions
+                .insert(submission.definition.id, Decimal::ZERO);
+            let ts_init = report.ts_init;
+            let plan = state
+                .plan_order(
+                    &source,
+                    &[report],
+                    &submission.definition,
+                    &submission.emitter,
+                    ts_init,
+                )
+                .unwrap()
+                .unwrap();
+            state.apply_plans(vec![plan], &submission.emitter).unwrap();
+        }
+
+        fn assert_terminal(submission: &submit::Submission, accepted: &OrderAny) {
+            let state = submission.state.lock().unwrap();
+            let id = accepted.client_order_id();
+            let order = &state.orders[&id].order;
+            assert_eq!(order.status(), OrderStatus::Filled);
+            assert_eq!(order.filled_qty(), Quantity::from("1.25"));
+            assert_eq!(order.leaves_qty(), Quantity::from("0.00"));
+            assert_eq!(order.venue_order_id(), accepted.venue_order_id());
+            assert_eq!(
+                state.positions[&order.instrument_id()],
+                Decimal::new(125, 2)
+            );
+            assert!(!state.mutations.contains_key(&id));
+            assert_eq!(
+                state.ledger.balance().unwrap().locked.as_decimal(),
+                Decimal::ZERO
+            );
+        }
     }
 }

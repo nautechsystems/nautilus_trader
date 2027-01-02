@@ -877,6 +877,14 @@ Repeating a command never sends the same order or cancellation twice:
 - **Market close**: After `close_time`, Kalshi rejects all order operations, including cancellation,
   with HTTP 409 `market_inactive` and cancels resting orders shortly after close. The adapter
   reports the rejection as `OrderRejected`, `OrderModifyRejected`, or `OrderCancelRejected`.
+- **HTTP 429 on a single change** rejects only that change. For an amend or decrease, the
+  execution client uses the final response headers even if the body stalls or is unreadable.
+  For a single cancel, the HTTP client must return the 429 after reading the response body.
+  If that read or content decoding fails, the cancel stays in recovery. For a matching change
+  on an open order, the client emits `OrderModifyRejected` or `OrderCancelRejected` with
+  reason `rate limited (HTTP 429)` and the command ID in `causation_id`. The refusal preserves
+  working terms, fills, and the standing reservation. Recovery refreshes readiness. The
+  adapter does not retry the write.
 - **Admission window**: A single change requires an active connection on the generation that
   captured it and no irreversible settlement block; it does not wait for recovery. It has 15
   seconds from capture to complete preparation. Batch cancellation admits each chunk only without an
