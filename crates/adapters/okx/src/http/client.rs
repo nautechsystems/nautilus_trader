@@ -3741,7 +3741,7 @@ impl OKXHttpClient {
         let limit = limit.filter(|&limit| limit > 0);
 
         if let (Some(s), Some(e)) = (start, end) {
-            anyhow::ensure!(s < e, "Invalid time range: start={s:?} end={e:?}");
+            anyhow::ensure!(s <= e, "Invalid time range: start={s:?} end={e:?}");
         }
 
         let now = self.inner.clock.get_time_ns().to_datetime_utc();
@@ -3880,7 +3880,8 @@ impl OKXHttpClient {
 
     /// Requests historical bars for the given bar type and time range.
     ///
-    /// The aggregation source must be `EXTERNAL`. Time range validation ensures start < end.
+    /// The aggregation source must be `EXTERNAL`. A `start` after `end` is an error, and equal
+    /// bounds select the bar that closes then.
     /// Returns bars sorted oldest to newest.
     /// Each bar uses the candle open time as `ts_event` and its close time as `ts_init`.
     /// Requests without an end may include an unconfirmed candle with a future `ts_init`.
@@ -4007,7 +4008,7 @@ impl OKXHttpClient {
         );
 
         if let (Some(s), Some(e)) = (start, end) {
-            anyhow::ensure!(s < e, "Invalid time range: start={s:?} end={e:?}");
+            anyhow::ensure!(s <= e, "Invalid time range: start={s:?} end={e:?}");
         }
 
         let now = self.inner.clock.get_time_ns().to_datetime_utc();

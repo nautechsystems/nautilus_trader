@@ -5052,6 +5052,206 @@ async fn test_data_client_request_trades_pagination(
     }
 }
 
+// A continuous future request that starts at the roll asks the old contract for equal bounds
+#[rstest]
+#[case::minute("1-MINUTE", "1", 1_766_483_640_000, 60_000)]
+#[case::hour("1-HOUR", "60", 1_766_484_000_000, 3_600_000)]
+#[case::day("1-DAY", "1D", 1_766_534_400_000, 86_400_000)]
+#[tokio::test]
+async fn test_data_client_request_bars_with_start_at_end(
+    #[case] spec: &str,
+    #[case] resolution: &str,
+    #[case] close: u64,
+    #[case] slot: u64,
+) {
+    let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
+    let (client, state, mut rx) = start_history_client(instrument_id).await;
+    let bar_type = BarType::from(format!("{instrument_id}-{spec}-LAST-EXTERNAL").as_str());
+    let bound = UnixNanos::from_millis(close).to_datetime_utc();
+    let request_id = UUID4::new();
+
+    // The reply also holds the candles closing before and after the bound
+    *state.chart_ticks.lock() = Some(vec![
+        close - 3 * slot,
+        close - 2 * slot,
+        close - slot,
+        close,
+        close + slot,
+    ]);
+
+    client
+        .request_bars(RequestBars::new(
+            bar_type,
+            Some(bound),
+            Some(bound),
+            None,
+            Some(*DERIBIT_CLIENT_ID),
+            request_id,
+            UnixNanos::default(),
+            None,
+        ))
+        .unwrap();
+    wait_until_async(
+        || async { client.command_tasks.all_finished() },
+        TEST_TIMEOUT,
+    )
+    .await;
+
+    let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+    let [DataEvent::Response(DataResponse::Bars(response))] = events.as_slice() else {
+        panic!("expected one bars response, was {events:?}");
+    };
+
+    assert_eq!(response.correlation_id, request_id);
+    let times: Vec<_> = response
+        .data
+        .iter()
+        .map(|bar| (bar.ts_event, bar.ts_init))
+        .collect();
+    assert_eq!(
+        times,
+        [(
+            UnixNanos::from_millis(close - slot),
+            UnixNanos::from_millis(close),
+        )]
+    );
+
+    let chart_request = state.chart_request.lock();
+    let chart_request = chart_request.as_ref().unwrap();
+    assert_eq!(chart_request.instrument_name, "BTC-PERPETUAL");
+    assert_eq!(chart_request.start_timestamp, (close - slot).cast_signed());
+    assert_eq!(chart_request.end_timestamp, close.cast_signed());
+    assert_eq!(chart_request.resolution, resolution);
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_data_client_request_trades_with_start_at_end() {
+    let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
+    let (client, state, mut rx) = start_history_client(instrument_id).await;
+    let fixture = load_json("http_get_last_trades_perpetual_with_combo_tags.json");
+    let rows = &fixture["result"]["trades"].as_array().unwrap()[..3];
+
+    // The reply also holds the trades before and after the bound
+    state
+        .trade_history_responses
+        .lock()
+        .push_back(TradeHistoryResponse::Ready(
+            json!({"jsonrpc": "2.0", "result": {"trades": rows, "has_more": false}}),
+        ));
+    let time = UnixNanos::from_millis(1_779_107_382_435);
+    let bound = time.to_datetime_utc();
+    let request_id = UUID4::new();
+
+    client
+        .request_trades(RequestTrades::new(
+            instrument_id,
+            Some(bound),
+            Some(bound),
+            None,
+            Some(*DERIBIT_CLIENT_ID),
+            request_id,
+            UnixNanos::default(),
+            None,
+        ))
+        .unwrap();
+    wait_until_async(
+        || async { client.command_tasks.all_finished() },
+        TEST_TIMEOUT,
+    )
+    .await;
+
+    let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+    let [DataEvent::Response(DataResponse::Trades(response))] = events.as_slice() else {
+        panic!("expected one trades response, was {events:?}");
+    };
+
+    assert_eq!(response.correlation_id, request_id);
+    assert_eq!(
+        &response.data[..],
+        &[TradeTick::new(
+            instrument_id,
+            Price::from("77304.5"),
+            Quantity::from("10"),
+            AggressorSide::Buy,
+            TradeId::new("COMBO-244343039"),
+            time,
+            time,
+        )]
+    );
+    assert_eq!(
+        state.trade_history_requests.lock().as_slice(),
+        [json!({
+            "instrument_name": "BTC-PERPETUAL",
+            "start_timestamp": 1_779_107_382_435_u64,
+            "end_timestamp": 1_779_107_382_435_u64,
+            "count": 1000,
+            "sorting": "asc",
+        })]
+    );
+}
+
+#[rstest]
+#[case::bars("bars", "BTC-PERPETUAL.DERIBIT-1-MINUTE-LAST-EXTERNAL")]
+#[case::trades("trades", "BTC-PERPETUAL.DERIBIT")]
+#[tokio::test]
+async fn test_data_client_request_history_with_start_after_end_fails(
+    #[case] kind: &str,
+    #[case] target: &str,
+) {
+    let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
+    let (client, state, mut rx) = start_history_client(instrument_id).await;
+    let start = jiff::Timestamp::from_millisecond(1_766_483_640_001).unwrap();
+    let end = jiff::Timestamp::from_millisecond(1_766_483_640_000).unwrap();
+    let request_id = UUID4::new();
+
+    if kind == "bars" {
+        client.request_bars(RequestBars::new(
+            BarType::from(target),
+            Some(start),
+            Some(end),
+            None,
+            Some(*DERIBIT_CLIENT_ID),
+            request_id,
+            UnixNanos::default(),
+            None,
+        ))
+    } else {
+        client.request_trades(RequestTrades::new(
+            instrument_id,
+            Some(start),
+            Some(end),
+            None,
+            Some(*DERIBIT_CLIENT_ID),
+            request_id,
+            UnixNanos::default(),
+            None,
+        ))
+    }
+    .unwrap();
+    wait_until_async(
+        || async { client.command_tasks.all_finished() },
+        TEST_TIMEOUT,
+    )
+    .await;
+
+    let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+    let [DataEvent::RequestFailed(failure)] = events.as_slice() else {
+        panic!("expected one failed request, was {events:?}");
+    };
+
+    assert_eq!(failure.request_id, request_id);
+    assert_eq!(
+        failure.reason,
+        format!(
+            "failed to request Deribit {kind} for {target}: Invalid time range: start={start:?} end={end:?}"
+        )
+    );
+    assert!(failure.response.is_none());
+    assert!(state.chart_request.lock().is_none());
+    assert!(state.trade_history_requests.lock().is_empty());
+}
+
 const FUNDING_HISTORY: &str = include_str!("../../test_data/http_get_funding_rate_history.json");
 const FUNDING_TIMESTAMPS_MS: [u64; 5] = [
     1_797_429_600_000,

@@ -1475,7 +1475,7 @@ impl DeribitHttpClient {
         let start_dt = start.unwrap_or(end_dt - jiff::SignedDuration::from_hours(1));
 
         if let (Some(s), Some(e)) = (start, end) {
-            anyhow::ensure!(s < e, "Invalid time range: start={s:?} end={e:?}");
+            anyhow::ensure!(s <= e, "Invalid time range: start={s:?} end={e:?}");
         }
 
         let start_ms = start_dt.as_millisecond();
@@ -1740,7 +1740,7 @@ impl DeribitHttpClient {
         let start_dt = start.unwrap_or(end_dt - jiff::SignedDuration::from_hours(1));
 
         if let (Some(s), Some(e)) = (start, end) {
-            anyhow::ensure!(s < e, "Invalid time range: start={s:?} end={e:?}");
+            anyhow::ensure!(s <= e, "Invalid time range: start={s:?} end={e:?}");
         }
 
         // Convert BarType to Deribit resolution

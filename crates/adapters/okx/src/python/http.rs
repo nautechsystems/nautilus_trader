@@ -585,7 +585,8 @@ impl OKXHttpClient {
 
     /// Requests historical bars for the given bar type and time range.
     ///
-    /// The aggregation source must be `EXTERNAL`. Time range validation ensures start < end.
+    /// The aggregation source must be `EXTERNAL`. A `start` after `end` is an error, and equal
+    /// bounds select the bar that closes then.
     /// Returns bars sorted oldest to newest.
     /// Each bar uses the candle open time as `ts_event` and its close time as `ts_init`.
     /// Requests without an end may include an unconfirmed candle with a future `ts_init`.
