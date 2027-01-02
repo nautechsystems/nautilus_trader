@@ -86,11 +86,15 @@ the backtest engine waits for the matching price and processes all market data a
 timestamp before retrying exercise. This lets a simultaneous expiry of the future block delivery.
 Streaming batches must keep **all data for a timestamp together**. `BacktestNode` does this automatically.
 
-`SimulatedVenueConfig.defer_option_settlement` defaults to `true`. The backtest engine schedules
-settlement after all market data at the expiry timestamp, without waiting for the next timestamp.
-When driving `SimulatedExchange` directly, schedule expiry processing after that timestamp's data,
-or explicitly set `defer_option_settlement` to `false` for immediate settlement. Immediate settlement
-can use an **older underlying price** if an update with the same timestamp has yet to be processed.
+When driving `SimulatedExchange` directly, call `process_instrument_expirations(ts_now)` after
+all data with the same `ts_init`. Do this at expiry and again when a delayed settlement or expiry
+notice arrives. For options in `futures_settlement_option_ids`, `process_instrument_close` records
+the price and leaves exercise to this step, even if `defer_option_settlement` is `false`.
+
+For other options, `SimulatedVenueConfig.defer_option_settlement` defaults to `true`. The backtest
+engine schedules settlement at the end of the expiry timestamp. Setting the flag to `false` allows
+immediate settlement, which can use an **older underlying price** if an update with the same
+timestamp has yet to be processed.
 
 ### Command settling
 

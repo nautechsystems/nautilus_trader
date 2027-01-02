@@ -183,7 +183,7 @@ the underlying future's official settlement. The set defaults to empty.
 For example, two calls on the same future trade on the same venue. Set
 `futures_settlement_option_ids={call_150.id}` and leave `call_155.id` out of the set. If the last
 trade was 140 and the future settles at 160, the 155 call expires unexercised. The 150 call
-exercises when the settlement arrives and delivers the future at 150.
+exercises at the end of the settlement timestamp and delivers the future at 150.
 
 Supply a `SETTLEMENT` [InstrumentClose](data/instrument_close.md) for the underlying future.
 Set `ts_event` to the option expiry and `ts_init` to the time the price became available.
@@ -196,6 +196,9 @@ can still close an unexercised option after the future expires.
 An end-of-session close or a settlement from another session cannot resolve exercise.
 Send one final price per future and expiry. A conflicting price for a retained settlement stops
 the backtest.
+
+If you drive `SimulatedExchange` directly, [process expirations](backtesting/execution-flow.md#deferred-option-settlement)
+after the last event at each relevant timestamp.
 
 ## Simulated spread execution
 

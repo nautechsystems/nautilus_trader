@@ -26,12 +26,13 @@ use nautilus_core::{UUID4, UnixNanos};
 use nautilus_execution::models::fee::{FeeModelAny, MakerTakerFeeModel};
 use nautilus_model::{
     data::{
-        Bar, BarType, BookOrder, InstrumentStatus, OrderBookDelta, OrderBookDeltas, QuoteTick,
-        TradeTick,
+        Bar, BarType, BookOrder, InstrumentClose, InstrumentStatus, OrderBookDelta,
+        OrderBookDeltas, QuoteTick, TradeTick,
     },
     enums::{
-        AccountType, AggressorSide, AssetClass, BookAction, BookType, LiquiditySide, MarketStatus,
-        MarketStatusAction, OmsType, OptionKind, OptionPremiumStyle, OrderSide, OrderType,
+        AccountType, AggressorSide, AssetClass, BookAction, BookType, InstrumentCloseType,
+        LiquiditySide, MarketStatus, MarketStatusAction, OmsType, OptionKind, OptionPremiumStyle,
+        OrderSide, OrderType, SettlementType,
     },
     events::{OrderEventAny, OrderFilled},
     identifiers::{
@@ -50,7 +51,7 @@ use rstest::rstest;
 use ustr::Ustr;
 
 use super::{
-    get_exchange, get_exchange_with_config, get_exchange_with_oms,
+    add_fx_position, get_exchange, get_exchange_with_config, get_exchange_with_oms,
     register_order_event_saving_handler,
 };
 
@@ -1513,4 +1514,125 @@ fn test_futures_style_option_rejects_incompatible_terms(
     let error = exchange.add_instrument(option.into_any()).unwrap_err();
     assert_eq!(error.to_string(), expected);
     assert_eq!(exchange.instrument_ids().count(), 0);
+}
+
+fn futures_option_exchange(
+    scheduled_expiry: UnixNanos,
+    defer: bool,
+) -> (
+    Rc<RefCell<SimulatedExchange>>,
+    InstrumentId,
+    InstrumentId,
+    Price,
+) {
+    let mut future = futures_contract_es(Some(0.into()), Some(2_000.into()));
+    future.id = InstrumentId::from("FUTURE.SIM");
+    let mut option = option_contract_appl();
+    option.id = InstrumentId::from("CALL.SIM");
+    option.activation_ns = 0.into();
+    option.expiration_ns = scheduled_expiry;
+    option.asset_class = future.asset_class;
+    option.underlying = future.underlying;
+    option.underlying_instrument_id = Some(future.id);
+    option.settlement_type = Some(SettlementType::Physical);
+    option.multiplier = future.multiplier;
+    let strike = option.strike_price;
+    let future_id = future.id;
+    let option_id = option.id;
+    let config = SimulatedVenueConfig::builder()
+        .venue(future_id.venue)
+        .futures_settlement_option_ids([option_id].into())
+        .defer_option_settlement(defer)
+        .oms_type(OmsType::Netting)
+        .account_type(AccountType::Margin)
+        .book_type(BookType::L1_MBP)
+        .starting_balances(vec![Money::from("1_000_000 USD")])
+        .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
+        .build()
+        .unwrap();
+    let exchange = get_exchange_with_config(config);
+    let future = future.into_any();
+    let option = option.into_any();
+    let cache = exchange.borrow().cache().clone();
+    cache.borrow_mut().add_instrument(future.clone()).unwrap();
+    add_fx_position(&mut cache.borrow_mut(), &option, "OPT", "1", "5.00");
+    exchange.borrow_mut().add_instrument(future).unwrap();
+    exchange.borrow_mut().add_instrument(option).unwrap();
+    (exchange, option_id, future_id, strike)
+}
+
+#[rstest]
+#[case::settlement_first(&[InstrumentCloseType::Settlement, InstrumentCloseType::ContractExpired])]
+#[case::expiry_first(&[InstrumentCloseType::ContractExpired, InstrumentCloseType::Settlement])]
+#[case::deliverable(&[InstrumentCloseType::Settlement])]
+fn test_direct_exchange_futures_option_exercise(
+    #[case] closes: &[InstrumentCloseType],
+    #[values(0, 10)] delay: u64,
+    #[values(false, true)] early: bool,
+    #[values(false, true)] defer: bool,
+) {
+    let expiry = UnixNanos::from(1_000);
+    let received = UnixNanos::from(expiry.as_u64() + delay);
+    let scheduled = if early { 1_500.into() } else { expiry };
+    let (exchange, option_id, future_id, strike) = futures_option_exchange(scheduled, defer);
+    let mut exchange = exchange.borrow_mut();
+    let events = register_order_event_saving_handler();
+
+    if early {
+        exchange
+            .process_instrument_close(InstrumentClose::new(
+                option_id,
+                Price::from("0.00"),
+                InstrumentCloseType::ContractExpired,
+                expiry,
+                expiry,
+            ))
+            .unwrap();
+    }
+
+    if received > expiry {
+        exchange.process_instrument_expirations(expiry);
+        assert!(events.get_messages().is_empty());
+    }
+
+    for &kind in closes {
+        let (price, ts_event) = if kind == InstrumentCloseType::Settlement {
+            (Price::from("160.00"), expiry)
+        } else {
+            (Price::from("0.00"), received)
+        };
+        let close = InstrumentClose::new(future_id, price, kind, ts_event, received);
+        exchange.process_instrument_close(close).unwrap();
+    }
+
+    let fills = || {
+        events
+            .get_messages()
+            .into_iter()
+            .filter_map(|event| match event {
+                OrderEventAny::Filled(fill) => Some((
+                    fill.instrument_id,
+                    fill.last_qty,
+                    fill.last_px,
+                    fill.ts_event,
+                )),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(fills(), vec![], "Exercise before end of timestamp");
+    exchange.process_instrument_expirations(received);
+    exchange.process_instrument_expirations(received);
+
+    if closes.contains(&InstrumentCloseType::ContractExpired) {
+        assert!(events.get_messages().is_empty());
+    } else {
+        assert_eq!(
+            fills(),
+            vec![
+                (option_id, Quantity::from(1), Price::from("0.00"), received),
+                (future_id, Quantity::from(1), strike, received)
+            ]
+        );
+    }
 }

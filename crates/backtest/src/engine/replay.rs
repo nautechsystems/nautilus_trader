@@ -669,7 +669,7 @@ impl BacktestEngine {
             }
             DataRef::InstrumentStatus(status) => exchange_ref.process_instrument_status(*status)?,
             DataRef::InstrumentClose(close) => {
-                exchange_ref.process_instrument_close_deferred(*close)?;
+                exchange_ref.process_instrument_close(*close)?;
                 drop(exchange_ref);
 
                 // A physical option can trade on a different venue from its underlying

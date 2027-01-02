@@ -887,12 +887,19 @@ impl SimulatedExchange {
     }
 
     /// Processes instrument expirations due at the given timestamp.
+    ///
+    /// When driving the exchange directly, call this after all market data for
+    /// `ts_now`, including any delayed settlement or expiry notices.
     pub fn process_instrument_expirations(&mut self, ts_now: UnixNanos) {
+        // An explicit expiry notice can precede the option's scheduled expiration.
+        self.retry_option_exercises(ts_now);
+
         for matching_engine in self.matching_engines.values_mut() {
-            if matching_engine
-                .instrument
-                .expiration_ns()
-                .is_some_and(|expiration_ns| ts_now >= expiration_ns)
+            if !matching_engine.is_expiration_processed()
+                && matching_engine
+                    .instrument
+                    .expiration_ns()
+                    .is_some_and(|expiration_ns| ts_now >= expiration_ns)
             {
                 if let Some(key) = matching_engine.futures_exercise_key()
                     && let Some(mark) = self.exercise_settlements.get(&key)
@@ -1139,20 +1146,15 @@ impl SimulatedExchange {
 
     /// Processes an instrument close event.
     ///
+    /// Futures settlement prices are recorded here. Call
+    /// [`Self::process_instrument_expirations`] after the last event at this timestamp
+    /// so a simultaneous expiry of the underlying can block delivery.
+    ///
     /// # Errors
     ///
     /// Returns an error if module pre-processing, matching engine processing, or option
     /// variation settlement fails.
     pub fn process_instrument_close(&mut self, close: InstrumentClose) -> anyhow::Result<()> {
-        self.process_instrument_close_deferred(close)?;
-        self.retry_option_exercises(close.ts_init);
-        Ok(())
-    }
-
-    pub(crate) fn process_instrument_close_deferred(
-        &mut self,
-        close: InstrumentClose,
-    ) -> anyhow::Result<()> {
         self.pre_process_modules(|| Data::from(close))?;
         let mut accepted = false;
         self.dispatch_market_data(close.instrument_id, |matching_engine| {

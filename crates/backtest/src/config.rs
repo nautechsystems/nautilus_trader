@@ -247,12 +247,13 @@ impl Default for BacktestEngineConfig {
 ///
 /// # Option Settlement Deferral
 ///
-/// With `defer_option_settlement`, the caller schedules expiration processing after
-/// all market data at the expiry timestamp. This defaults to `true`; `BacktestEngine`
-/// schedules the required expiry timers.
+/// With `defer_option_settlement` (the default), the caller schedules expiration
+/// processing after all market data at the expiry timestamp. `BacktestEngine`
+/// schedules the required timers. Explicit contract closes normally bypass deferral.
 ///
-/// Cancellation and market closure remain immediate; explicit contract-close events
-/// bypass deferral, and automatic checks after expiry can also settle.
+/// Options in `futures_settlement_option_ids` always wait until the end of the
+/// timestamp for exercise, even on explicit closes. Cancellation and market
+/// closure remain immediate.
 #[allow(missing_debug_implementations)]
 #[expect(
     clippy::struct_excessive_bools,
