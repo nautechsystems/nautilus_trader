@@ -74,7 +74,7 @@ use crate::{
             KrakenAssetClass, KrakenEnvironment, KrakenOrderSide, KrakenOrderType,
             KrakenProductType, product_type_from_symbol,
         },
-        order_params::trailing_stop_prices,
+        order_params::{trailing_stop_prices, validate_and_scale_order_price},
         parse::{
             bar_type_to_spot_interval, normalize_currency_code, normalize_spot_symbol, parse_bar,
             parse_fill_report, parse_order_status_report, parse_spot_instrument,
@@ -3406,7 +3406,7 @@ impl KrakenSpotHttpClient {
         price: Option<Price>,
         trigger_price: Option<Price>,
     ) -> anyhow::Result<Option<VenueOrderId>> {
-        let _ = self
+        let instrument = self
             .get_cached_instrument(&instrument_id.symbol.inner())
             .ok_or_else(|| InstrumentLookupError::not_found(instrument_id))?;
 
@@ -3428,11 +3428,16 @@ impl KrakenSpotHttpClient {
         }
 
         if let Some(p) = price {
-            builder.limit_price(p.to_string());
+            let (_, wire_price) = validate_and_scale_order_price(&instrument, p, "price")
+                .map_err(anyhow::Error::msg)?;
+            builder.limit_price(wire_price.to_string());
         }
 
         if let Some(tp) = trigger_price {
-            builder.trigger_price(tp.to_string());
+            let (_, wire_trigger) =
+                validate_and_scale_order_price(&instrument, tp, "trigger_price")
+                    .map_err(anyhow::Error::msg)?;
+            builder.trigger_price(wire_trigger.to_string());
         }
 
         let params = builder
@@ -3624,14 +3629,21 @@ impl KrakenSpotHttpClient {
             }
         } else if is_conditional {
             if let Some(trigger) = trigger_price {
-                builder.price(trigger.to_string());
+                let (_, wire_trigger) =
+                    validate_and_scale_order_price(&instrument, trigger, "trigger_price")
+                        .map_err(anyhow::Error::msg)?;
+                builder.price(wire_trigger.to_string());
             }
 
             if let Some(limit) = price {
-                builder.price2(limit.to_string());
+                let (_, wire_limit) = validate_and_scale_order_price(&instrument, limit, "price")
+                    .map_err(anyhow::Error::msg)?;
+                builder.price2(wire_limit.to_string());
             }
         } else if let Some(limit) = price {
-            builder.price(limit.to_string());
+            let (_, wire_limit) = validate_and_scale_order_price(&instrument, limit, "price")
+                .map_err(anyhow::Error::msg)?;
+            builder.price(wire_limit.to_string());
         }
 
         if is_conditional {

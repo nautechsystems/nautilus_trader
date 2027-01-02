@@ -84,6 +84,9 @@ pub enum KrakenWsChannel {
     #[serde(rename = "spread")]
     #[strum(serialize = "spread")]
     Spread,
+    #[serde(rename = "instrument")]
+    #[strum(serialize = "instrument")]
+    Instrument,
     // Private channels
     #[serde(rename = "executions")]
     #[strum(serialize = "executions")]

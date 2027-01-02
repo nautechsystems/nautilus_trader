@@ -128,7 +128,31 @@ pub(crate) const KRAKEN_LEVERAGE_TIERS_KEY: &str = "kraken_leverage_tiers";
 
 /// Instrument `info` key for the scale at which Kraken sends a Spot pair's prices on the wire.
 ///
-/// `AssetPairs` declares it as `pair_decimals`. The instrument's price precision comes from
-/// `tick_size`, and for a handful of pairs that is one digit below the wire scale, so the key is
-/// present only when the two differ. The `book` checksum is computed over wire-scale strings.
+/// `AssetPairs` declares it as `pair_decimals` when finer than the tick-size precision. For
+/// tokenized assets, the WebSocket v2 `instrument` channel raises `price_precision` to
+/// `max(ws_display_price_precision, tick_precision)` and records `ws_display_price_precision`
+/// here whenever it differs from `price_precision` so L2 `book` checksums hash prices at the
+/// venue's wire scale.
 pub(crate) const KRAKEN_PAIR_DECIMALS_KEY: &str = "kraken_pair_decimals";
+
+/// Instrument `info` key for the scale at which Kraken sends a Spot pair's quantities on the wire.
+///
+/// For tokenized assets, the WebSocket v2 `instrument` channel may report a `qty_precision`
+/// coarser than REST `AssetPairs` `lot_decimals`. The instrument's `size_precision` stays at least
+/// as fine as `lot_decimals` so historical `TradesHistory` fills retain their exact quantities,
+/// while L2 `book` checksums hash quantities at this wire scale when present.
+pub(crate) const KRAKEN_QTY_DECIMALS_KEY: &str = "kraken_qty_decimals";
+
+/// Instrument `info` key storing the nanosecond timestamp of the latest Spot WebSocket v2
+/// `instrument` confirmation for a tokenized asset's price display scale.
+///
+/// Kept independent of REST `ts_init` / `ts_event` so execution preserves newer WebSocket price
+/// precision across REST refreshes without overwriting unconfirmed quantity fields.
+pub(crate) const KRAKEN_WS_PRICE_TS_KEY: &str = "kraken_ws_price_ts";
+
+/// Instrument `info` key storing the nanosecond timestamp of the latest Spot WebSocket v2
+/// `instrument` confirmation for a tokenized asset's quantity precision/increment.
+///
+/// Kept independent of REST `ts_init` / `ts_event` so execution preserves newer WebSocket quantity
+/// precision across REST refreshes without overwriting unconfirmed price fields.
+pub(crate) const KRAKEN_WS_QTY_TS_KEY: &str = "kraken_ws_qty_ts";

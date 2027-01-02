@@ -311,8 +311,15 @@ level goes unnoticed until that level enters the top ten.
 Spot checksums use `pair_decimals` for prices and `lot_decimals` for quantities from
 `AssetPairs`. Some pairs have a wire price scale one digit finer than their tick size. The
 instrument retains that finer scale in its metadata so checksum rendering does not truncate
-price digits. Futures checksums use the instrument's price and size precision.
-Demo Futures `book` messages carry no checksum.
+price digits. For tokenized assets (xStocks), REST `AssetPairs` reports the order tick precision
+and `lot_decimals`, while the Spot v2 `book` channel renders levels at the wire scales from the
+`instrument` channel (`ws_display_price_precision` and `qty_precision`). During `connect()`, the
+Spot data client subscribes to `instrument` with `include_tokenized_assets: true`, awaits the
+initial snapshot with a bounded timeout, merges the wire display scales onto the REST definitions
+before publishing them (keeping the REST `price_increment` tick enforced on orders), and retains
+Kraken's active wire price and quantity scales in metadata for checksum validation. Futures
+checksums use the instrument's price and size precision. Demo Futures `book` messages carry no
+checksum.
 
 Repeated checksum mismatches keep the book in recovery. To disable L2 checksum validation:
 

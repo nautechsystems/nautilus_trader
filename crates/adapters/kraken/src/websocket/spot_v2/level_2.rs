@@ -44,7 +44,8 @@ use super::{
     parse::parse_book_deltas,
 };
 use crate::{
-    book::sync::BookSyncTracker, common::consts::KRAKEN_PAIR_DECIMALS_KEY,
+    book::sync::BookSyncTracker,
+    common::consts::{KRAKEN_PAIR_DECIMALS_KEY, KRAKEN_QTY_DECIMALS_KEY},
     websocket::error::KrakenWsError,
 };
 
@@ -418,6 +419,24 @@ impl L2BookState {
         }
     }
 
+    /// Invalidates an active shadow book after a mid-session instrument definition update so
+    /// consumers receive a fresh snapshot instead of incremental deltas against a cleared book.
+    pub(crate) fn resync_if_active(
+        &mut self,
+        instrument_id: InstrumentId,
+        subscription: L2Subscription,
+        now: Instant,
+        reason: &str,
+    ) -> Option<L2ResyncRequest> {
+        if !self.books.contains_key(&instrument_id)
+            || self.live_request.get(&instrument_id) != Some(&subscription.latest_request)
+        {
+            return None;
+        }
+
+        self.invalidate(instrument_id, subscription, now, reason)
+    }
+
     pub(crate) fn reject_subscription(
         &mut self,
         instrument_id: InstrumentId,
@@ -725,7 +744,7 @@ fn checksum_mismatch(
     let local = compute_checksum(
         shadow,
         price_wire_scale(instrument),
-        instrument.size_precision(),
+        qty_wire_scale(instrument),
         buffer,
         scratch,
     );
@@ -740,8 +759,8 @@ fn checksum_mismatch(
 
 /// The scale the venue sends prices at.
 ///
-/// `AssetPairs` declares it as `pair_decimals`, carried on the instrument only when it is finer
-/// than the tick-size precision the instrument's prices use.
+/// `AssetPairs` declares it as `pair_decimals`, and for tokenized assets the WebSocket v2
+/// `instrument` channel updates it from `ws_display_price_precision`.
 fn price_wire_scale(instrument: &InstrumentAny) -> u8 {
     instrument
         .info()
@@ -749,6 +768,20 @@ fn price_wire_scale(instrument: &InstrumentAny) -> u8 {
         .and_then(serde_json::Value::as_u64)
         .and_then(|scale| u8::try_from(scale).ok())
         .unwrap_or_else(|| instrument.price_precision())
+}
+
+/// The scale the venue sends quantities at.
+///
+/// For tokenized assets, the WebSocket v2 `instrument` channel may report a `qty_precision`
+/// different from the instrument's `size_precision` (which preserves REST `lot_decimals` for
+/// historical fills).
+fn qty_wire_scale(instrument: &InstrumentAny) -> u8 {
+    instrument
+        .info()
+        .and_then(|info| info.get(KRAKEN_QTY_DECIMALS_KEY))
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|scale| u8::try_from(scale).ok())
+        .unwrap_or_else(|| instrument.size_precision())
 }
 
 /// Computes Kraken's `book` checksum over the top ten levels of each side of `book`.
@@ -1300,5 +1333,72 @@ mod tests {
             .process_book(&message, &unscaled, 0, true, &depths, TS)
             .unwrap();
         assert!(outcome.deltas.is_none());
+    }
+
+    #[rstest]
+    fn test_checksum_uses_qty_wire_scale_from_metadata() {
+        use nautilus_model::enums::{CurrencyType, OrderSide};
+
+        let mut map = IndexMap::new();
+        map.insert(
+            KRAKEN_QTY_DECIMALS_KEY.to_string(),
+            serde_json::Value::from(6_u64),
+        );
+        let tokenized = InstrumentAny::CurrencyPair(
+            CurrencyPair::builder()
+                .instrument_id(InstrumentId::new(Symbol::new("SPYx/USD"), *KRAKEN_VENUE))
+                .raw_symbol(Symbol::new("SPYxUSD"))
+                .base_currency(Currency::new("SPYx", 8, 0, "SPYx", CurrencyType::Crypto))
+                .quote_currency(Currency::USD())
+                .price_precision(5)
+                .size_precision(8)
+                .price_increment(Price::from("0.01000"))
+                .size_increment(Quantity::from("0.00000100"))
+                .info(Params::new(map))
+                .ts_event(TS)
+                .ts_init(TS)
+                .build()
+                .unwrap(),
+        );
+
+        let mut buffer = String::new();
+        let mut scratch = String::new();
+        let mut book = OrderBook::new(tokenized.id(), BookType::L2_MBP);
+        let bid = BookOrder::new(
+            OrderSide::Buy,
+            Price::from("729.04000"),
+            Quantity::from("1.50000000"),
+            1,
+        );
+        let ask = BookOrder::new(
+            OrderSide::Sell,
+            Price::from("729.05123"),
+            Quantity::from("2.25000000"),
+            2,
+        );
+        book.add(bid, 0, 1, TS);
+        book.add(ask, 0, 2, TS);
+
+        // Wire checksum hashes 5-decimal prices and 6-decimal quantities (not 8-decimal size_precision).
+        let expected = compute_checksum(&book, 5, 6, &mut buffer, &mut scratch);
+        let message = KrakenWsBookData {
+            symbol: Ustr::from("SPYx/USD"),
+            bids: Some(vec![level(dec!(729.04000), dec!(1.500000))]),
+            asks: Some(vec![level(dec!(729.05123), dec!(2.250000))]),
+            checksum: Some(expected),
+            timestamp: book_data(GUIDE_SNAPSHOT).timestamp,
+        };
+
+        let mut state = L2BookState::new(true);
+        let depths = L2Depths::default();
+        depths.insert("SPYx/USD", 10, 1);
+        let sub = depths.subscription("SPYx/USD").unwrap();
+        state.start_stream(tokenized.id(), sub, Instant::now());
+
+        let outcome = state
+            .process_book(&message, &tokenized, 0, true, &depths, TS)
+            .unwrap();
+        assert!(outcome.resync.is_none());
+        assert!(outcome.deltas.is_some());
     }
 }
