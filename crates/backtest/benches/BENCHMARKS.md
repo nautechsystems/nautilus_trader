@@ -208,6 +208,7 @@ artifact identity. A profile share selects a target; it never establishes an ela
 | 2026-12-23 | In-place replay heap update             |    95% CIs, <5% slowdown | No clear preloaded typed replay gain   | Rejected               |
 | 2026-12-23 | Matching engine cleanup                 |    95% CIs, <5% slowdown | 5.97% less preloaded passive time      | Retained               |
 | 2026-12-28 | Simulated L1 queue updates              |    95% CIs, <5% slowdown | 2.92% less typed passive run time      | Retained               |
+| 2027-01-02 | L2 depth level reuse                    |    95% CIs, <5% slowdown | 45.47% less 10-level refresh time      | Retained               |
 
 ### 2026-08-29: L1 replacement
 
@@ -1445,6 +1446,71 @@ with a third baseline copy.
 | Standard candidate       | `4703295d343eba10fdb3a54f4732e9b11170655c239b2f64d9c78d5377f328a6` | `abcaf568df1e81f27ba162d249425d20be7e850a` |
 | High-precision baseline  | `8e22275a2c8c62aadbb12dfdd1277daf3db0a8fb7146928dbce3dc6e3926cd97` | `34418d1bcf2a3004981fb57f26f7498676934c72` |
 | High-precision candidate | `35bb3d37bdeed49cc62d60874aef6c818686dda37cefbc80bf3c7e41d944dac8` | `60202ecf0007dd549a2eff5fb49f637adbc71cb3` |
+
+### 2027-01-02: L2 depth level reuse
+
+Applying a 10-level `OrderBookDepth` snapshot to an L2 book that already holds 10 levels per side takes
+43% to 48% less time. Standard precision falls from 1.62 us to 0.88 us.
+
+The [December 16 trials](#2026-12-16-rejected-replay-optimizations) also reused order maps but slowed
+delta processing. This form moves old `BookLevel` values into the new ladders and cuts a 10-level refresh
+from 42 heap allocations to 2.
+
+- **Deltas**: Snapshots that reuse levels insert them through a separate function. `BookLadder::add`, `OrderBook::add`,
+  `OrderBook::delete`, `apply_deltas`, and `apply_delta_inner` compile to the same instructions as the baseline in
+  all three builds.
+- **Limits**: Reuse applies to L2 books when each side of the snapshot has at most 10 entries, including padding, and
+  no more entries than that side of the book has levels.
+- **Memory**: Before the new ladders allocate, the book clears each order map that it can reuse and trims it to the
+  capacity that a new map allocates for its first order. It frees the old bid tree and any unused bid levels before
+  the new ask ladder allocates. A row that repeats an order ID goes through `BookLadder::add`, which can allocate, so
+  the book first frees the remaining old levels of that side.
+- **Measured heap**: Across 2,592 snapshot transitions per build, retained heap matches the baseline. Peak heap grows by
+  at most 1,336 bytes in standard precision and 1,952 bytes in both high-precision builds. With `defi`, 40,000 random
+  snapshots that mix price precisions and repeat raw prices stay within the same limits.
+
+A rejected form shared one generic insertion function between snapshots and deltas. It slowed mixed deltas with
+`defi` by 1.45% [+0.70%, +2.21%], although Callgrind counted 0.09% fewer instructions for them.
+
+Changes in elapsed time, with 95% t intervals across link layouts (`-` marks unmeasured cells):
+
+| Workload                     |                 Standard |           High precision | High precision and `defi` |
+| ---------------------------- | -----------------------: | -----------------------: | ------------------------: |
+| 10-level refresh             | -45.47% [-45.96, -44.98] | -47.53% [-47.79, -47.26] |  -43.21% [-44.43, -41.96] |
+| 10-level refresh with deltas | -34.45% [-35.89, -32.98] | -35.50% [-36.21, -34.79] |  -32.65% [-33.34, -31.95] |
+| First snapshot               |    -0.20% [-1.13, +0.75] |    +0.99% [-0.54, +2.55] |     -0.02% [-1.42, +1.40] |
+| 64-level refresh             |    +0.10% [-0.35, +0.55] |    -1.71% [-2.16, -1.26] |     -1.02% [-2.95, +0.95] |
+| L1 refresh                   |    -0.00% [-1.80, +1.83] |    -0.14% [-1.27, +1.01] |     +1.57% [+0.78, +2.37] |
+| L2 deltas, growing book      |    +0.03% [-0.38, +0.44] |    -0.28% [-0.99, +0.44] |     +0.02% [-0.27, +0.31] |
+| L2 deltas, mixed actions     |    +0.09% [-0.35, +0.52] |    +0.16% [-0.38, +0.70] |     +0.47% [-0.08, +1.02] |
+| Read 128 levels              |    +1.05% [-0.62, +2.75] |    +0.85% [-0.51, +2.24] |     -0.62% [-1.93, +0.70] |
+| `DataEngine` JSON snapshots  |                        - |                        - |  -12.73% [-13.18, -12.28] |
+| `DataEngine` JSON deltas     |                        - |                        - |     -0.75% [-2.60, +1.14] |
+
+The A/A intervals include zero for every result in the table. The row for `DataEngine` JSON deltas shows a repeat,
+because the A/A interval of the first run excluded zero (-0.33% [-0.55%, -0.11%]). That run gave -0.67%
+[-1.46%, +0.12%].
+
+**Accepted slowdown**: L1 refreshes are slower with `defi`, by 1.57% [+0.78%, +2.37%] in the table and by 0.97%
+[+0.29%, +1.66%] in a repeat. That is 3 to 4 ns per snapshot, against about 780 ns saved per 10-level L2 refresh.
+Standard and high precision show no confirmed slowdown. Callgrind counts 0.4% to 0.9% more instructions for an L1
+refresh across the three builds.
+
+Few callers take this path. The matching engine converts a depth snapshot to a quote for an L1 book, which leaves
+managed `L1_MBP` depth subscriptions, direct Rust and Python calls, and the C function `orderbook_apply_depth`.
+This list comes from reading the call sites, not from usage data.
+
+- **Build**: Rust 1.101.0 builds the baseline `cbefa655c1d4982a6ec69b9a1127022ec00ba305` and the same revision with
+  this change as `bench-lto`. L1 refreshes, mixed deltas, and 128-level reads use 12 link layouts, and the other
+  rows use six. LLD shuffles `.text*` for all but one layout.
+- **Host**: A shared Ryzen 9 7950X runs Linux 6.8.0-163-generic with `powersave` and ASLR enabled.
+  Each process runs on CPU 30.
+- **Timing**: Each layout uses six blocks of [fresh executable copies](../../../docs/developer_guide/benchmarking.md#compare-fresh-executable-copies),
+  summarized by the geometric mean of the block ratios. The `DataEngine` rows are the `engine/json` cases of
+  `DataEngine external ingress/OrderBookDepth` and `DataEngine external ingress/OrderBookDeltas` in
+  `crates/data/benches/engine.rs`. The other rows use a standalone program, kept outside the repository, that
+  replays fixed updates through the public `OrderBook` methods.
+- **Verification**: Book state matches the baseline after each of 120,000 random updates in each build.
 
 ## v1.231.0 and v2 comparison
 
