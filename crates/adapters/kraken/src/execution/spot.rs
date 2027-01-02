@@ -1827,19 +1827,13 @@ impl ExecutionClient for KrakenSpotExecutionClient {
                 .await
                 .context("Failed to load Kraken spot instruments")?;
             let cache_tokenized: AHashMap<InstrumentId, TokenizedAsset> = {
-                let current = self.instruments.load();
                 let cache = self.core.cache();
                 snapshot
                     .instruments
                     .iter()
                     .filter_map(|instrument| {
                         let id = instrument.id();
-                        let cached = current
-                            .get(&id)
-                            .cloned()
-                            .or_else(|| cache.instrument(&id).cloned())?;
-
-                        match cached {
+                        match cache.instrument(&id).cloned()? {
                             InstrumentAny::TokenizedAsset(asset)
                                 if ws_price_ts(&asset).is_some() || ws_qty_ts(&asset).is_some() =>
                             {
@@ -1872,6 +1866,18 @@ impl ExecutionClient for KrakenSpotExecutionClient {
                             }
                         }
 
+                        m.insert(id, next.clone());
+                        accepted.push(next);
+                    } else if let (
+                        Some(InstrumentAny::TokenizedAsset(existing)),
+                        Some(ws_confirmed),
+                    ) = (m.get(&id), cache_tokenized.get(&id))
+                        && (ws_price_ts(ws_confirmed) > ws_price_ts(existing)
+                            || ws_qty_ts(ws_confirmed) > ws_qty_ts(existing))
+                    {
+                        let mut next_asset = existing.clone();
+                        preserve_tokenized_ws_precision(&mut next_asset, ws_confirmed);
+                        let next = InstrumentAny::TokenizedAsset(next_asset);
                         m.insert(id, next.clone());
                         accepted.push(next);
                     }
@@ -5106,6 +5112,78 @@ mod tests {
         assert!(!rejected_ids.contains(&ClientOrderId::from("MIX-MKT-3")));
         assert!(capture.rest_add_bodies.lock().is_empty());
         assert!(capture.rest_batch_bodies.lock().is_empty());
+
+        client.disconnect().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_spot_exec_connect_merges_newer_shared_cache_ws_precision_when_local_has_older_ws()
+    {
+        use indexmap::IndexMap;
+        use nautilus_common::clients::ExecutionClient;
+        use nautilus_model::{
+            enums::{AssetClass, CurrencyType},
+            instruments::{Instrument, tokenized_asset::TokenizedAsset},
+            types::Currency,
+        };
+
+        use super::KRAKEN_WS_PRICE_TS_KEY;
+
+        let (addr, _capture) = start_tokenized_exec_mock_server().await;
+        let (mut client, _rx, cache) = setup_tokenized_exec_client(addr, false);
+        let aaplx_id = InstrumentId::from("AAPLx/USD.KRAKEN");
+
+        let make_aaplx = |price_dp: u8, price_inc: &str, ws_price_ts: u64, ts_init: u64| {
+            let mut info = IndexMap::new();
+            info.insert(KRAKEN_WS_PRICE_TS_KEY.to_string(), json!(ws_price_ts));
+            let aaplx = Currency::new("AAPLx", 8, 0, "AAPLx", CurrencyType::Crypto);
+            InstrumentAny::TokenizedAsset(
+                TokenizedAsset::builder()
+                    .instrument_id(aaplx_id)
+                    .raw_symbol(Symbol::new("AAPLxUSD"))
+                    .asset_class(AssetClass::Equity)
+                    .base_currency(aaplx)
+                    .quote_currency(Currency::USD())
+                    .price_precision(price_dp)
+                    .size_precision(8)
+                    .price_increment(Price::from(price_inc))
+                    .size_increment(Quantity::from("0.00000001"))
+                    .maybe_info(Some(Params::new(info)))
+                    .ts_event(UnixNanos::from(ws_price_ts))
+                    .ts_init(UnixNanos::from(ts_init))
+                    .build()
+                    .unwrap(),
+            )
+        };
+
+        // Local execution cache already holds an older 5dp WS-confirmed entry while the shared
+        // cache holds a newer 6dp WS-confirmed entry from DataClient.
+        client.on_instrument(make_aaplx(5, "0.01000", 150, 100));
+        cache
+            .borrow_mut()
+            .add_instrument(make_aaplx(6, "0.010000", 250, 100))
+            .unwrap();
+
+        client.connect().await.unwrap();
+
+        let exec_inst = client.instruments.load().get(&aaplx_id).cloned().unwrap();
+        assert_eq!(exec_inst.price_precision(), 6);
+        assert_eq!(exec_inst.price_increment(), Price::from("0.010000"));
+        assert_eq!(
+            exec_inst
+                .info()
+                .and_then(|i| i.get(KRAKEN_WS_PRICE_TS_KEY))
+                .and_then(serde_json::Value::as_u64),
+            Some(250)
+        );
+        assert_eq!(
+            client
+                .http
+                .get_cached_instrument(&aaplx_id.symbol.inner())
+                .unwrap()
+                .price_precision(),
+            6
+        );
 
         client.disconnect().await.unwrap();
     }
