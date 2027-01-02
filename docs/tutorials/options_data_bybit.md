@@ -53,8 +53,9 @@ flowchart LR
 - A working Rust toolchain ([rustup.rs](https://rustup.rs)).
 - The NautilusTrader repository cloned and building.
 
-The examples need no Bybit API key. They leave `api_key` and `api_secret` unset. The data client then uses
-Bybit's public market data endpoints. It does not read credentials from the environment.
+The examples use public market data endpoints and need no Bybit API key. They leave `api_key` and
+`api_secret` unset, so the data client checks the environment variables for the selected network.
+If either credential is missing, the client runs without credentials.
 
 :::warning
 Bybit demo trading uses `stream-demo.bybit.com` only for private streams.
@@ -457,8 +458,8 @@ at 78,500.*
 ![Underlying trajectory and open interest](./assets/options_data_bybit/panel_c_underlying_oi.png)
 
 **Figure 3.** *Bybit's underlying price reported in each Greeks update (top) and open interest by strike at
-the last update (bottom). OI concentrates in the [70,000, 76,000] USDT band: at-the-money to slightly
-out-of-the-money strikes.*
+the last update (bottom). The largest open interest bars in this capture fall in the
+[77,000, 80,000] USDT strike range.*
 
 ![CALL spread per chain snapshot](./assets/options_data_bybit/panel_d_call_spread.png)
 

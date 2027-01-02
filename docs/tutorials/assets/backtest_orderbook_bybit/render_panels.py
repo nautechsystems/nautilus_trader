@@ -34,6 +34,7 @@ from nautilus_trader.common import DataActor
 from nautilus_trader.common import LogLevel
 from nautilus_trader.config import BacktestEngineConfig
 from nautilus_trader.config import DataActorConfig
+from nautilus_trader.config import DataEngineConfig
 from nautilus_trader.config import LoggerConfig
 from nautilus_trader.execution import MakerTakerFeeModel
 from nautilus_trader.model import AccountType
@@ -167,6 +168,7 @@ def run_backtest(nrows: int = 1_000_000) -> object:
     deltas.sort(key=lambda x: x.ts_init)
 
     config = BacktestEngineConfig(
+        data_engine=DataEngineConfig(buffer_deltas=True, emit_quotes_from_book=True),
         trader_id=TraderId.from_str("BACKTESTER-001"),
         logging=LoggerConfig(stdout_level=LogLevel.ERROR),
     )
@@ -209,6 +211,8 @@ def run_backtest(nrows: int = 1_000_000) -> object:
 
     samples_df = pd.DataFrame(sampler.samples)
     fills = engine.generate_fills_report()
+    if not fills.empty:
+        fills = fills.loc[fills["order_type"] == "LIMIT"]
 
     if not samples_df.empty:
         median_mid = (samples_df["bid"].median() + samples_df["ask"].median()) / 2.0

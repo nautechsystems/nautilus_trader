@@ -53,15 +53,15 @@ flowchart LR
         CA["cancel_all_orders()"]
         SK["shift = signal_skew - inventory_skew"]
         QU["bid = anchor - half_spread + shift<br/>ask = anchor + half_spread + shift"]
-        PO["submit post-only bid/ask"]
+        PO["submit eligible post-only orders"]
     end
 
-    DQ --> DS --> DR --> SK
-    DR -.-> RD
+    DQ --> DS --> DR
+    DR -.->|stored signal| RD
     LQ --> RD
     RD -->|yes| LM --> TH
     RD -->|no| LQ
-    TH -->|yes| CA --> SK --> QU --> PO --> EX
+    TH -->|yes| SK --> QU --> CA --> PO --> EX
     TH -->|no| LQ
 ```
 
@@ -73,7 +73,7 @@ lifecycle, inventory, and quote state remain inside the same event-driven runtim
 - A Rust toolchain (MSRV 1.101.0 or newer).
 - A Cargo project with the Nautilus, Lighter, and Databento crates as
   dependencies (see [Project setup](#project-setup)).
-- Python 3.13+ to regenerate the rendered panels.
+- Python 3.13-3.15 to regenerate the panels.
 - A Databento API key with live access to Databento US Equities Mini
   (`EQUS.MINI`), the default dataset for the bundled `NVDA.EQUS` route. Higher tiers such as `EQUS.PLUS` need a separate Databento license.
   When your account has that entitlement, select a tier with `venue_dataset_map`.
@@ -117,6 +117,7 @@ nautilus-live = { git = "https://github.com/nautechsystems/nautilus_trader.git",
 nautilus-model = { git = "https://github.com/nautechsystems/nautilus_trader.git", branch = "develop", features = ["high-precision"] }
 nautilus-trading = { git = "https://github.com/nautechsystems/nautilus_trader.git", branch = "develop", features = ["examples", "high-precision"] }
 
+dotenvy = "0.15"
 tokio = { version = "1", features = ["full"] }
 ```
 
@@ -182,7 +183,8 @@ You can run the example in two ways:
 - In your own project, copy the node setup below into `main` with the crates from [Project setup](#project-setup).
 
 The Python example at [`examples/live/lighter/nvda_composite_mm.py`][python-example-script] uses the same Rust
-strategy through PyO3.
+strategy through PyO3. It defaults to testnet and always adds the strategy. Only the Rust example has
+a `DRY_RUN` switch. Selecting mainnet in Python allows the strategy to place orders with real funds.
 
 From a checkout, with the credential variables set, the shipped binary connects
 the data and execution clients. It defaults to `DRY_RUN = false`, which adds the
@@ -277,7 +279,7 @@ if !DRY_RUN {
 ```
 
 To connect without adding the order-submitting strategy, edit the constant near the top of the
-example source:
+Rust example:
 
 ```rust
 const DRY_RUN: bool = true;
@@ -345,11 +347,11 @@ quote cycle occurs when any of these conditions holds:
 
 The strategy then performs these actions:
 
-1. Cancels open orders.
-1. Reads current net position and pending exposure from the cache.
-1. Calculates one bid and one ask.
-1. Removes any side that exceeds `max_position`.
-1. Submits the remaining sides as post-only limits.
+1. Reads its net position and the remaining quantities of open and in-flight orders from the cache.
+1. Calculates the bid and ask and rounds them to valid ticks. If the prices meet or cross, it drops both.
+1. Drops any side that would exceed `max_position`, including pending exposure on that side.
+1. Requests cancellation of its existing target orders.
+1. Submits any remaining sides as post-only limits.
 
 ## Panels
 

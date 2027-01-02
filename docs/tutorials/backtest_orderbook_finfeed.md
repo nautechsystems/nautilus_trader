@@ -61,8 +61,10 @@ only when the catalog path does not exist, so later runs need no API key or netw
   [FinFeed authentication](../integrations/finfeed.md#authentication-and-environment).
 - **Rust**: A source checkout. To use the crates in your own project, see
   [Run a Backtest (Rust)](../how_to/run_rust_backtest.md) for setup and dependencies.
-- **Python**: Python 3.13, 3.14, or 3.15, NautilusTrader 2.x (`pip install -U --pre nautilus_trader`),
-  and pandas (`pip install pandas`).
+- **Python**: Python 3.13-3.15, pandas (`pip install pandas`), and a
+  [matching NautilusTrader build](../getting_started/installation.md#match-examples-to-your-build)
+  with the FinFeed adapter and `nautilus_trader.trading.OrderBookImbalance`. The `2.0.0rc12` wheel
+  lacks this strategy class.
 
 Run the complete program from the repository root. For Python in a source checkout, build the
 Python extension first.

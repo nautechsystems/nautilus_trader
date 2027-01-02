@@ -27,8 +27,8 @@ entry occurs only when both signals agree.
   position on the next quote tick. Entry timing stays tied to the live
   top of book rather than to bar closes.
 
-The strategy closes the position when the Hurst estimate decreases through a lower threshold or the
-holding-time cap is reached.
+The strategy requests a close when the Hurst estimate falls below the exit threshold or the
+position reaches its holding-time cap.
 
 The strategy is shipped as
 [`HurstVpinDirectional`](https://github.com/nautechsystems/nautilus_trader/tree/develop/crates/trading/src/examples/strategies/hurst_vpin_directional)
@@ -65,9 +65,8 @@ sampling frame.
 ## Data preparation
 
 Kraken Futures is published by Tardis under the historical slug `cryptofacilities`. The first day of each
-month is free without an API key. This sample is sufficient for a single-day setup check. A full backtest
-needs at least two sessions to fill the 128-bar Hurst window. Those historical ranges require a paid Tardis
-API key (see the tip below).
+month is free without an API key. This sample is sufficient for a single-day setup check. The 14-day run shown below
+uses a paid Tardis API key. Warmup depends on traded volume, so the number of sessions needed can vary.
 
 ```bash
 mkdir -p /tmp/tardis_kraken
@@ -172,8 +171,8 @@ let bar_type = BarType::from("PF_XBTUSD.KRAKEN-2000000-VALUE-LAST-INTERNAL");
 ```
 
 Each bar closes after **USD 2,000,000** of traded notional. A session typically produces fewer than 150 bars
-and can fall short of the 128-bar Hurst window. Thus, the default configuration needs multiple sessions for
-warmup. For a single-day run, reduce the bar size to **USD 500,000** or reduce `hurst_window` and
+and can fall short of the 128 returns needed for Hurst. Warmup can span multiple sessions.
+For a single-day run, reduce the bar size to **USD 500,000** or reduce `hurst_window` and
 `vpin_window` accordingly. For full multi-day backtests, use the defaults.
 
 :::note
@@ -211,7 +210,7 @@ flowchart LR
     subgraph Gates ["Decision gates"]
         E{"Flat AND<br/>Hurst >= 0.55 AND<br/>VPIN >= 0.30"}
         R{"Open AND<br/>Hurst < 0.50"}
-        X{"Open AND<br/>held > max_holding_secs"}
+        X{"Open AND<br/>held >= max_holding_secs"}
     end
 
     subgraph Orders ["Orders"]
@@ -248,7 +247,7 @@ flowchart LR
   If a position is already open, it checks the holding-time cap.
 
 Regime exit occurs in the bar pipeline when Hurst decreases to less than `hurst_exit`. Holding timeout occurs
-in the quote pipeline when the position has been open longer than `max_holding_secs`.
+in the quote pipeline on the first quote at or after `max_holding_secs` while the position is open and no exit is pending.
 
 ![Signal dashboard during an active trading window](./assets/hurst_vpin_kraken/panel_b_dashboard.png)
 
@@ -281,7 +280,7 @@ Prado formulation. That classification was only necessary when aggressor side wa
 
 ![VPIN distribution across the backtest](./assets/hurst_vpin_kraken/panel_d_vpin_hist.png)
 
-**Figure 3.** *VPIN distribution across all bars with the 0.30 entry threshold.*
+**Figure 3.** *VPIN distribution for bars with a Hurst estimate. The line marks the 0.30 entry threshold.*
 
 ### Configuration
 
@@ -297,7 +296,8 @@ Prado formulation. That classification was only necessary when aggressor side wa
 | `vpin_threshold`   | `0.30`           | Minimum VPIN for flow to be considered informed.                  |
 | `max_holding_secs` | `1800`           | Seconds a position may be held (default `3600`; overridden here). |
 
-Set `hurst_window` and `vpin_window` to values in `[1, 16_384]`.
+Set `hurst_window` and `vpin_window` to values in `[1, 16_384]`. The Hurst regression needs at least
+two usable lags. With the default lags, a window of fewer than eight returns cannot produce an estimate.
 
 :::tip
 Dollar-bar size, Hurst lags, and VPIN window are all coupled. Smaller
@@ -373,15 +373,19 @@ engine.add_strategy(HurstVpinDirectional::new(config))?;
 engine.run(None, None, None, false)?;
 ```
 
-With the default 128/50 windows and USD 2,000,000 bars, a single-day sample stays in warmup for the whole run.
-The engine aggregates dollar bars and drives the strategy on individual trades and quotes. Hurst and VPIN do
-not emit until the windows are full. For signal updates and entries or exits on a single day, reduce the bar
-size or windows as described above. Alternatively, provide two or more sessions of data.
+With the default USD 2,000,000 bars, the single-day sample stays in warmup. The strategy needs 128
+log returns (at least 129 bar closes) for Hurst. It computes VPIN from the available nonempty buckets,
+but waits for all 50 buckets before entering. For more bars in a single day, reduce the bar size as
+described above, or load more sessions.
 
-A 14-day run (2024-01-15 to 2024-01-28) on this configuration prints 1,224 bars and produces only 2 entries, 1
-partial cover, and 1 close. Entries are sparse by design: Hurst and VPIN must meet their respective thresholds
-on the same quote. The remaining size after the partial IOC cover stays open through the rest of the session.
-A Netting OMS leaves this residual position when an exit IOC only fills part of the position.
+The recorded 14-day run (2024-01-15 to 2024-01-28) shows 1,224 logged bars, two entries, one partial
+cover, and one close. Entries are sparse because Hurst and VPIN must meet their thresholds on the
+same quote. In this capture, the remaining position stays open for the rest of the session after a
+partial IOC exit.
+
+A partial fill reduces the net position. Once the cancellation clears the pending exit, the strategy
+can try again on a later bar or quote if an exit condition holds. On stop it requests closure of
+remaining positions. Check the fills to see how much actually closed.
 
 The wiring above is shipped as a runnable binary:
 
@@ -402,14 +406,23 @@ bar-close line.*
 
 ![Decision space across every bar](./assets/hurst_vpin_kraken/panel_c_decision_scatter.png)
 
-**Figure 5.** *Per-bar Hurst vs. VPIN across the backtest, colored by signed
+**Figure 5.** *Hurst vs. VPIN for each logged bar, colored by signed
 VPIN. Shaded quadrant marks the entry-eligible region.*
 
 ### Regenerate the panels
 
-The backtest strategy logs `Hurst=… VPIN=… signed=… bar_close=…` on every bar close. It also logs standard
-`OrderFilled` events on entries and exits. These logs make the panels above fully reproducible from the run's
-stdout.
+The renderer needs a log with both Hurst estimates and fills. The strategy logs
+`Hurst=… VPIN=… signed=… bar_close=…` only when it can estimate Hurst. The single-day setup check
+does not produce the data for these panels.
+
+To replay the dates shown, download daily trades and quotes for January 15 through 28, 2024, with
+[paid Tardis access](#data-preparation). In the example binary, call `load_trades` and `load_quotes`
+for each date in order, keeping the instrument ID and precisions above. Extend the respective vectors
+with each day's records, then pass the combined data to `engine.add_data` once. Run the engine once
+for the entire period so the strategy retains its windows across sessions.
+
+By default the renderer replaces the recorded figures. To keep them, set `OUT` in the renderer
+to a separate existing directory such as `Path.home() / "kraken-panels"`.
 
 After building NautilusTrader from source, run these commands from the repository root:
 

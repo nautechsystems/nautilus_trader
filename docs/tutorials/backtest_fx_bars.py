@@ -14,10 +14,8 @@
 # The strategy is `EMACross`, a teaching example that compares a fast EMA
 # against a slow EMA on bar closes:
 #
-# - **Fast EMA crosses above slow EMA**: any short position is closed and a new
-#   long is opened.
-# - **Fast EMA crosses below slow EMA**: any long position is closed and a new
-#   short is opened.
+# - **Fast EMA at or above slow EMA**: Close any short position and buy if not already long.
+# - **Fast EMA below slow EMA**: Close any long position and sell if not already short.
 #
 # The venue is a simulated FX ECN with a `MARGIN` account, `HEDGING` OMS, and
 # multi-currency starting balances of 1,000,000 USD and 10,000,000 JPY. A
@@ -69,7 +67,7 @@
 # %% [markdown]
 # ## Prerequisites
 #
-# - Python 3.13+
+# - Python 3.13-3.15
 # - [NautilusTrader](https://pypi.org/project/nautilus_trader/) 2.x installed
 #   (`pip install -U --pre nautilus_trader`). The `visualization` extra is only
 #   needed if you also want to regenerate the panels at the end of the tutorial.
@@ -201,9 +199,10 @@ engine.add_data(ticks)
 # %% [markdown]
 # ## Strategy
 #
-# Trade size is one million USD per order. EMACross cancels and replaces the
-# position on every crossover, so the strategy is in some position for nearly
-# the whole month.
+# Each order trades one million USD. Once both EMAs initialize, the strategy
+# opens a position and reverses it when the signal changes. It requests a
+# final close when the backtest stops. In this 28-day replay, the strategy
+# holds a position for about 99.8% of the elapsed time.
 
 # %%
 strategy_config = EMACrossConfig(
@@ -230,7 +229,7 @@ engine.run()
 # ## Reports
 #
 # `engine.generate_*` returns DataFrames covering the account state, the
-# fills, and the closed positions.
+# filled orders, and the open and closed positions.
 
 # %%
 engine.generate_account_report(SIM)

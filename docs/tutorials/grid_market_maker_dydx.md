@@ -1,16 +1,15 @@
 # On-Chain Grid Market Making with Short-Term Orders (dYdX)
 
 This tutorial runs the shipped `GridMarketMaker` strategy on dYdX v4 through the Rust `LiveNode`. The strategy
-places symmetric limit orders around the mid and skews the grid to manage inventory. The venue cycles
-short-term orders through time-to-block expiry instead of explicit cancels.
+places symmetric limit orders around the mid and skews the grid to manage inventory. Short-term orders
+expire at a target block height. The strategy also requests cancellation when it requotes.
 
 ## Introduction
 
 A grid market maker maintains a ladder of resting buy and sell limits at
-fixed price intervals around the current mid. When an order fills, the
-strategy profits from the spread between the buy and sell levels.
-Inventory management keeps net exposure within `max_position` so the grid
-does not accumulate a directional position.
+fixed percentage steps around the mid. A buy followed by a sell at a
+higher price captures the difference before fees. A single fill leaves
+directional exposure. The strategy limits new orders based on `max_position`.
 
 ```mermaid
 flowchart LR
@@ -20,7 +19,7 @@ flowchart LR
 
     subgraph Strategy ["GridMarketMaker"]
         M["mid = (bid + ask) / 2"]
-        TH{{"|mid - last_mid|<br/>>= requote_threshold_bps<br/>OR no resting orders"}}
+        TH{{"Mid move in bps >= requote_threshold_bps<br/>OR anchor reset<br/>OR no open or in-flight orders"}}
         CA["cancel_all_orders()"]
         SK["skew = skew_factor * net_position"]
         GR["Geometric grid:<br/>buy_n = mid * (1 - bps/10000)^n - skew<br/>sell_n = mid * (1 + bps/10000)^n - skew"]
@@ -28,13 +27,13 @@ flowchart LR
     end
 
     subgraph Adapter ["dYdX execution adapter"]
-        CL{{"expire_time_secs<br/>< max_short_term_secs?"}}
+        CL{{"Remaining lifetime positive<br/>and <= max_short_term_secs?"}}
         ST["Short-term path:<br/>GoodTilBlock = current + N"]
         LT["Long-term path:<br/>standard cancel-on-replace"]
     end
 
     Q --> M --> TH
-    TH -->|yes| CA --> SK --> GR --> SUB
+    TH -->|yes| SK --> GR --> CA --> SUB
     TH -->|no| Q
     SUB --> CL
     CL -->|yes| ST
@@ -88,7 +87,7 @@ export DYDX_TESTNET_WALLET_ADDRESS="dydx1..."
 
 ### Geometric grid pricing
 
-Each level is a fixed percentage (basis points) away from mid:
+Starting from the mid, each level compounds the same percentage step from the previous unskewed level:
 
 ```text
 Buy level N:  mid * (1 - bps/10000)^N - skew
@@ -147,17 +146,17 @@ strategy cancels all open orders and places a fresh grid:
 
 ## Configuration
 
-| Parameter               | Type           | Default    | Description                                                              |
-| ----------------------- | -------------- | ---------- | ------------------------------------------------------------------------ |
-| `instrument_id`         | `InstrumentId` | *required* | Instrument to trade (e.g. `ETH-USD-PERP.DYDX`).                          |
-| `max_position`          | `Quantity`     | *required* | Maximum net exposure (long or short).                                    |
-| `trade_size`            | `Quantity`     | `None`     | Size per grid level. If `None`, uses instrument's `min_quantity` or 1.0. |
-| `num_levels`            | `usize`        | `3`        | Number of buy and sell levels.                                           |
-| `grid_step_bps`         | `u32`          | `10`       | Grid spacing in basis points (10 = 0.1%).                                |
-| `skew_factor`           | `f64`          | `0.0`      | How aggressively to shift the grid based on inventory.                   |
-| `requote_threshold_bps` | `u32`          | `5`        | Minimum mid-price move in bps before re-quoting.                         |
-| `expire_time_secs`      | `Option<u64>`  | `None`     | Order expiry in seconds. Uses GTD when set, GTC otherwise.               |
-| `on_cancel_resubmit`    | `bool`         | `false`    | Resubmit grid on next quote after an unexpected cancel.                  |
+| Parameter               | Type               | Default    | Description                                                              |
+| ----------------------- | ------------------ | ---------- | ------------------------------------------------------------------------ |
+| `instrument_id`         | `InstrumentId`     | *required* | Instrument to trade (e.g. `ETH-USD-PERP.DYDX`).                          |
+| `max_position`          | `Quantity`         | *required* | Maximum net exposure (long or short).                                    |
+| `trade_size`            | `Option<Quantity>` | `None`     | Size per grid level. If `None`, uses instrument's `min_quantity` or 1.0. |
+| `num_levels`            | `usize`            | `3`        | Number of buy and sell levels.                                           |
+| `grid_step_bps`         | `u32`              | `10`       | Grid spacing in basis points (10 = 0.1%).                                |
+| `skew_factor`           | `f64`              | `0.0`      | How aggressively to shift the grid based on inventory.                   |
+| `requote_threshold_bps` | `u32`              | `5`        | Minimum mid-price move in bps before re-quoting.                         |
+| `expire_time_secs`      | `Option<u64>`      | `None`     | Order expiry in seconds. Uses GTD when set, GTC otherwise.               |
+| `on_cancel_resubmit`    | `bool`             | `false`    | Resubmit grid on next quote after an unexpected cancel.                  |
 
 ### Choosing parameters
 
@@ -184,7 +183,8 @@ strategy cancels all open orders and places a fresh grid:
 When `expire_time_secs=8`, orders are classified as short-term by the
 adapter:
 
-1. The adapter checks `8s < max_short_term_secs (40 blocks * ~0.5s = ~20s)`.
+1. The adapter checks that the remaining lifetime is positive and at most
+   `max_short_term_secs` (40 blocks at about 0.5 seconds per block, or about 20 seconds).
 1. The adapter submits the order as short-term with
    `GoodTilBlock = current_height + N`.
 1. The order expires on chain after approximately eight seconds if it does not fill.
@@ -204,18 +204,18 @@ section in the integration guide for full details.
 
 ### Unexpected cancels and `on_cancel_resubmit`
 
-The `pending_self_cancels` set distinguishes self-initiated from
-unexpected cancels:
+With `on_cancel_resubmit=true`, the strategy uses `pending_self_cancels` to distinguish its own
+requote cancellations from unexpected cancellations.
 
-1. When the strategy calls `cancel_all_orders`, it records all open order
-   IDs in `pending_self_cancels`.
+1. Before calling `cancel_all_orders` during a requote, the strategy records its open and in-flight
+   order IDs in `pending_self_cancels`.
 1. When `on_order_canceled` runs:
    - If the order ID is in `pending_self_cancels`, it is a self-cancel and requires no action.
-   - Otherwise, the strategy did not initiate the cancel (short-term order expiry, self-trade prevention, or a risk limit).
-     With `on_cancel_resubmit=true`, it resets `last_quoted_mid` so the next quote triggers a full grid resubmission.
+   - Otherwise, it resets `last_quoted_mid` so the next quote triggers a full grid resubmission.
+     Short-term order expiry, self-trade prevention, or a risk limit can trigger such a cancel.
 
-This prevents unnecessary requotes during the strategy's own cancel requests, while it still responds to
-unexpected cancels.
+This prevents unnecessary requotes during the strategy's own cancel requests. With the flag off,
+cancellations leave the anchor unchanged. Shutdown skips this tracking regardless of the flag.
 
 The `on_order_filled` callback also removes fully filled orders from `pending_self_cancels`. If an order fills
 before the cancel acknowledgement arrives, this prevents stale entries from accumulating. Partial fills retain
@@ -259,6 +259,8 @@ DYDX_WALLET_ADDRESS=dydx1...
 This command places real orders on **dYdX mainnet** by default.
 The `DYDX_NETWORK` constant near the top of `crates/adapters/dydx/examples/node_grid_mm.rs` is `DydxNetwork::Mainnet`.
 The example reads `DYDX_PRIVATE_KEY` and `DYDX_WALLET_ADDRESS`.
+Requotes can arrive in bursts, even when the price barely moves. The eight-second expiry does not limit
+the submission rate. See the [recorded run](#what-a-35-second-mainnet-run-produces).
 To run against testnet, set `DYDX_NETWORK` to `DydxNetwork::Testnet` and rebuild.
 The example then reads
 `DYDX_TESTNET_PRIVATE_KEY` and `DYDX_TESTNET_WALLET_ADDRESS`.
@@ -273,9 +275,9 @@ cargo run --example dydx-grid-mm --package nautilus-dydx --features examples
 Press **Ctrl+C** to stop the node. The shutdown sequence:
 
 1. The node receives SIGINT, the trader stops, and `on_stop` runs.
-1. The strategy cancels all orders and closes positions.
+1. The strategy requests cancellation of its orders and closure of its positions.
 1. The node processes residual events during a 5-second grace period (`delay_post_stop_secs`).
-1. The clients disconnect and the node exits.
+1. The clients disconnect and the node exits. Check the account for remaining orders and positions.
 
 ## Code walkthrough
 
@@ -361,10 +363,10 @@ flowchart TB
     A[LiveNode starts] --> B[connect: HTTP instruments + WebSocket channels]
     B --> C[on_start subscribes to quotes]
     C --> D[on_quote]
-    D --> E{should_requote?}
+    D --> E{Threshold met, anchor reset, or grid empty?}
     E -->|no| D
-    E -->|yes| F[cancel_all_orders]
-    F --> G[compute grid with skew]
+    E -->|yes| F[compute grid with skew and exposure limits]
+    F --> G[cancel_all_orders]
     G --> H[submit GTD short-term limits]
     H --> I[on_order_filled]
     H --> J[on_order_canceled]
@@ -392,21 +394,19 @@ fn on_start(&mut self) -> anyhow::Result<()> {
     let instrument_id = self.config.instrument_id;
     let (instrument, size_precision, min_quantity) = {
         let cache = self.cache();
-        let instrument = cache
-            .instrument(&instrument_id)
-            .ok_or_else(|| anyhow::anyhow!("Instrument {instrument_id} not found in cache"))?;
-        (
-            instrument.clone(),
-            instrument.size_precision(),
-            instrument.min_quantity(),
-        )
+        let instrument = cache.try_instrument(&instrument_id)?;
+        let size_precision = instrument.size_precision();
+        let min_quantity = instrument.min_quantity();
+        (instrument, size_precision, min_quantity)
     };
-    self.price_precision = Some(instrument.price_precision());
+
     self.instrument = Some(instrument);
 
     if self.trade_size.is_none() {
-        self.trade_size =
-            Some(min_quantity.unwrap_or_else(|| Quantity::new(1.0, size_precision)));
+        self.trade_size = Some(min_quantity.map_or_else(
+            || Quantity::from_decimal_dp(Decimal::ONE, size_precision),
+            Ok,
+        )?);
     }
 
     self.subscribe_quotes(instrument_id, None, None);
@@ -416,35 +416,40 @@ fn on_start(&mut self) -> anyhow::Result<()> {
 
 ### Quote handler (`on_quote`, abbreviated)
 
+The strategy computes the decimal midpoint and checks both open and in-flight orders. The excerpt
+omits the exposure calculation and self-cancel tracking. Before requesting cancellation, the strategy
+counts each client order ID once and uses the unfilled quantity for each side's exposure.
+The `true` argument to `cancel_all_orders` limits cancellation to this strategy's orders.
+If the replacement grid is empty, the handler returns without advancing `last_quoted_mid`.
+
 ```rust
 fn on_quote(&mut self, quote: &QuoteTick) -> anyhow::Result<()> {
-    let mid_f64 = (quote.bid_price.as_f64() + quote.ask_price.as_f64()) / 2.0;
-    let mid = Price::new(
-        mid_f64,
-        self.price_precision
-            .expect("price_precision should be resolved in on_start"),
-    );
+    let mid = quote_midpoint(quote)?;
+    let instrument_id = self.config.instrument_id;
+    let strategy_id = self.strategy_id().expect("Strategy must be registered");
+    let inst = Some(&instrument_id);
+    let sid = Some(&strategy_id);
+    let has_resting = {
+        let cache = self.cache();
+        cache.orders_open_count(None, inst, sid, None, None) > 0
+            || cache.orders_inflight_count(None, inst, sid, None, None) > 0
+    };
 
-    if !self.should_requote(mid) {
-        return Ok(()); // Mid hasn't moved enough, keep existing grid
+    if !self.should_requote(mid) && has_resting {
+        return Ok(());
     }
-
-    self.cancel_all_orders(
-        instrument_id,
-        None,
-        None,
-        true, // Restrict cancellation to this strategy.
-        None,
-    )?;
 
     let (net_position, worst_long, worst_short) = { /* ... */ };
-
-    let grid = self.grid_orders(mid, net_position, worst_long, worst_short);
+    let grid = self.grid_orders(mid, net_position, worst_long, worst_short)?;
+    self.cancel_all_orders(instrument_id, None, None, true, None)?;
 
     if grid.is_empty() {
-        return Ok(()); // Don't advance requote anchor when fully constrained
+        return Ok(());
     }
 
+    let trade_size = self
+        .trade_size
+        .ok_or_else(|| anyhow::anyhow!("Cannot handle quote: trade size is not resolved"))?;
     let (tif, expire_time) = match self.config.expire_time_secs {
         Some(secs) => {
             let expire_ns = self.clock().timestamp_ns() + DurationNanos::try_from_secs(secs)?;
@@ -480,32 +485,46 @@ The `grid_orders` method calculates geometric grid prices and enforces `max_posi
 ```rust
 fn grid_orders(
     &self,
-    mid: Price,
-    net_position: f64,
+    mid: Decimal,
+    net_position: Decimal,
     worst_long: Decimal,
     worst_short: Decimal,
-) -> Vec<(OrderSide, Price)> {
-    let instrument = self
-        .instrument
-        .as_ref()
-        .expect("instrument should be resolved in on_start");
-    let mid_f64 = mid.as_f64();
-    let skew_f64 = self.config.skew_factor * net_position;
-    let pct = self.config.grid_step_bps as f64 / 10_000.0;
-    let trade_size = self
-        .trade_size
-        .expect("trade_size should be resolved in on_start")
-        .as_decimal();
+) -> anyhow::Result<Vec<(OrderSide, Price)>> {
+    let Some(instrument) = self.instrument.as_ref() else {
+        anyhow::bail!("Cannot compute grid orders: instrument is not resolved");
+    };
+
+    let skew = Decimal::try_from(self.config.skew_factor)?
+        .checked_mul(net_position)
+        .context("Grid inventory skew exceeds the decimal range")?;
+    let step = Decimal::new(i64::from(self.config.grid_step_bps), 4);
+
+    let Some(trade_size) = self.trade_size else {
+        anyhow::bail!("Cannot compute grid orders: trade_size is not resolved");
+    };
+    let trade_size = trade_size.as_decimal();
     let max_pos = self.config.max_position.as_decimal();
     let mut projected_long = worst_long;
     let mut projected_short = worst_short;
     let mut orders = Vec::new();
 
-    for level in 1..=self.config.num_levels {
-        let buy_f64 = mid_f64 * (1.0 - pct).powi(level as i32) - skew_f64;
-        let sell_f64 = mid_f64 * (1.0 + pct).powi(level as i32) - skew_f64;
-        let buy_price = instrument.next_bid_price(buy_f64, 0);
-        let sell_price = instrument.next_ask_price(sell_f64, 0);
+    let mut buy = mid;
+    let mut sell = buy;
+    for _ in 0..self.config.num_levels {
+        buy = buy
+            .checked_mul(Decimal::ONE - step)
+            .context("Grid buy level exceeds the decimal range")?;
+        sell = sell
+            .checked_mul(Decimal::ONE + step)
+            .context("Grid sell level exceeds the decimal range")?;
+        let buy_target = buy
+            .checked_sub(skew)
+            .context("Skewed grid buy price exceeds the decimal range")?;
+        let sell_target = sell
+            .checked_sub(skew)
+            .context("Skewed grid sell price exceeds the decimal range")?;
+        let buy_price = instrument.next_price_from_decimal(OrderSide::Buy, buy_target, 0);
+        let sell_price = instrument.next_price_from_decimal(OrderSide::Sell, sell_target, 0);
 
         if let Some(buy_price) = buy_price
             && projected_long + trade_size <= max_pos
@@ -522,17 +541,20 @@ fn grid_orders(
         }
     }
 
-    orders
+    Ok(orders)
 }
 ```
 
 ## What a 35-second mainnet run produces
 
-A 35-second mainnet run on `ETH-USD-PERP.DYDX` with the example config (`grid_step_bps=100`, `num_levels=3`,
-`skew_factor=0.5`, `requote_threshold_bps=10`, `expire_time_secs=8`) captures 47 requote events, 276 order
-submissions, 67 accepts, and 54 cancels. ETH was trading near 2,281 USD. The price never moved sufficiently to
-trigger the 10 bps requote threshold. Thus, most cycles start from periodic 8-second short-term order expiry
-rather than price movement.
+A 35-second mainnet capture on `ETH-USD-PERP.DYDX` uses `grid_step_bps=100`, `num_levels=3`,
+`skew_factor=0.5`, `requote_threshold_bps=10`, and `expire_time_secs=8`. It records 47 requotes,
+276 submissions, 67 acceptances, and 54 cancellations. The log contains 209 more submissions
+than acceptances. The counts alone do not explain that gap.
+
+ETH trades near 2,281 USD and stays within the 10 bps threshold. Eight-second expiry alone cannot
+explain the burst in Figure 3. An empty grid, a rejection, or an unexpected cancellation can trigger
+a requote on the next tick. Check the individual order events to identify the cause.
 
 ![ETH-USD-PERP mid with theoretical grid bands](./assets/grid_market_maker_dydx/panel_a_grid_overlay.png)
 
@@ -542,13 +564,13 @@ bps step). Mid is near 2,281 USD. The inner buy and sell levels are at ~2,258 an
 ![Order lifetime distribution](./assets/grid_market_maker_dydx/panel_b_order_lifetime.png)
 
 **Figure 2.** *Time from `OrderAccepted` to `OrderCanceled` per short-term order, in seconds. The mass near
-[7, 8] seconds matches the `expire_time_secs=8` setting. The smaller cluster below 6 seconds is
-strategy-initiated cancels during requote transitions.*
+[7, 8] seconds matches the `expire_time_secs=8` setting. Some orders last less than six seconds.
+A requote can cancel an order early, though the histogram alone cannot establish the cause.*
 
 ![Orders submitted per 250-ms bucket](./assets/grid_market_maker_dydx/panel_c_orders_per_cycle.png)
 
-**Figure 3.** *Order submission count per 250-ms bucket, split by side. Each requote cycle places six orders
-(3 buys + 3 sells). The spacing between bursts is the requote interval.*
+**Figure 3.** *Order submission count per 250-ms bucket, split by side. The largest bucket contains about
+140 submissions. A single grid has at most six orders (three per side), so a bucket can span many requotes.*
 
 ![Short-term order timeline](./assets/grid_market_maker_dydx/panel_d_short_term_timeline.png)
 
@@ -559,24 +581,39 @@ set to ~16 blocks ahead, giving the eight-second expiry.*
 
 ### Regenerate the panels
 
-:::warning
-The capture run places real orders on dYdX mainnet by default. To capture a testnet run instead,
-set `DYDX_NETWORK` to `DydxNetwork::Testnet` before building (see [Run the example](#run-the-example)).
+Render the panels offline from a saved log. The midpoint plot uses `Requoting grid` lines.
+The submission plot needs `[SUBMIT_ORDER]` lines, which the default Info level omits.
+The lifetime histogram stays empty unless a submitted order has matching `OrderAccepted` and
+`OrderCanceled` events. The renderer labels panels with missing data.
+
+:::warning[Capture on testnet]
+The example submits **mainnet orders by default**. For a fresh log, edit
+`crates/adapters/dydx/examples/node_grid_mm.rs` before building. Set `DYDX_NETWORK` to
+`DydxNetwork::Testnet` and `stdout_level` to `LevelFilter::Debug`. Use the
+[testnet credentials](#run-the-example) and confirm the network and account before starting.
 :::
 
-After building NautilusTrader from source, run these commands from the repository root:
+To time a 35-second testnet session separately from compilation, build the release binary first.
+
+```bash
+cargo build --release --example dydx-grid-mm --package nautilus-dydx --features examples
+```
+
+After confirming the testnet build, run `./target/release/examples/dydx-grid-mm > dydx_testnet.log 2>&1`
+with a fresh log filename. Press Ctrl+C after 35 seconds, wait for shutdown, and check the account.
+Testnet results differ from the mainnet capture.
+
+The renderer writes panels beside the script. After building NautilusTrader from source, run a copy
+in a temporary directory to keep your testnet plots separate from the mainnet figures.
+Start from the repository root.
 
 ```bash
 make sync
-
-cargo build --release --example dydx-grid-mm --package nautilus-dydx --features examples
-
-# Capture a 35-second mainnet run.
-timeout 35 ./target/release/examples/dydx-grid-mm > /tmp/dydx_main.log 2>&1
-
-DYDX_LOG=/tmp/dydx_main.log \
-    uv run --project python --no-sync \
-        python docs/tutorials/assets/grid_market_maker_dydx/render_panels.py
+panel_dir=$(mktemp -d)
+cp docs/tutorials/assets/grid_market_maker_dydx/render_panels.py "$panel_dir/"
+DYDX_LOG=/path/to/dydx_testnet.log \
+    uv run --project python --no-sync python "$panel_dir/render_panels.py"
+echo "$panel_dir"
 ```
 
 ## Monitoring and understanding output
@@ -605,8 +642,8 @@ example sets `stdout_level: LevelFilter::Info`, so change it to `LevelFilter::De
    grid.
 1. **Expiry**: short-term orders expire on chain after approximately eight seconds.
    The indexer emits a cancel event for each, and the next quote refreshes the grid.
-1. **Shutdown**: all orders canceled, positions closed, WebSocket
-   disconnected.
+1. **Shutdown**: the strategy requests order cancellations and position closes before the WebSocket
+   disconnects. Verify open orders and positions at the venue after shutdown.
 
 ## Customization tips
 

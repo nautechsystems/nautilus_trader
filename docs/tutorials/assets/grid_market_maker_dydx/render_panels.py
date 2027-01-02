@@ -4,13 +4,11 @@ Render the dYdX grid market maker tutorial panels from a captured live run.
 After building NautilusTrader from source, run these commands from the repository root:
 
     make sync
-    # Capture a live run (mainnet by default; for testnet, set the DYDX_NETWORK
-    # constant in node_grid_mm.rs to DydxNetwork::Testnet and rebuild).
-    timeout 35 ./target/release/examples/dydx-grid-mm > /tmp/dydx_main.log 2>&1
-
-    DYDX_LOG=/tmp/dydx_main.log \
-        uv run --project python --no-sync \
-            python docs/tutorials/assets/grid_market_maker_dydx/render_panels.py
+    panel_dir=$(mktemp -d)
+    cp docs/tutorials/assets/grid_market_maker_dydx/render_panels.py "$panel_dir/"
+    DYDX_LOG=/path/to/dydx_testnet.log \
+        uv run --project python --no-sync python "$panel_dir/render_panels.py"
+    echo "$panel_dir"
 
 The renderer parses ``Requoting`` lines for the mid trajectory and
 ``[SUBMIT_ORDER]`` / ``OrderAccepted`` / ``OrderCanceled`` events for the
@@ -178,7 +176,7 @@ def panel_b_order_lifetime(submits, accepts, cancels) -> go.Figure:
             )
 
     if not rows:
-        apply_layout(fig, "Order lifetime distribution (no completed orders)", height=420)
+        apply_layout(fig, "Order lifetime distribution (no matched cancellations)", height=420)
         return fig
     df = pd.DataFrame(rows)
     fig.add_trace(
@@ -322,6 +320,9 @@ def main() -> None:
         f"requotes={len(requotes)} submits={len(submits)} "
         f"accepts={len(accepts)} cancels={len(cancels)}",
     )
+
+    if requotes.empty and not submits:
+        raise SystemExit("No grid requotes or [SUBMIT_ORDER] lines found in the log.")
 
     panels = {
         "panel_a_grid_overlay.png": panel_a_grid_overlay(requotes),

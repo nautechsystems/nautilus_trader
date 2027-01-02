@@ -77,7 +77,7 @@ proxy data for AX EURUSD-PERP backtests.
 
 ## Prerequisites
 
-- Python 3.13+
+- Python 3.13-3.15
 - [NautilusTrader installed](../getting_started/installation.md) with the
   [`visualization` extra](../getting_started/installation.md#extras), which
   provides pandas.
@@ -264,6 +264,7 @@ Get reports from the engine:
 ```python
 print(engine.generate_account_report(venue=AX))
 print(engine.generate_order_fills_report())
+print(engine.generate_fills_report())
 print(engine.generate_positions_report())
 
 engine.reset()
@@ -276,11 +277,17 @@ same strategy and setup pattern. It is at
 
 ## What the run produces
 
-A replay of TrueFX EUR/USD December 2025 through `BBMeanReversion(20, 2sd, RSI 14)` produces 44,591 1-minute
-mid bars. It closes 1,089 positions across 2,178 fills. Cumulative realized pnl ends at **-1,287 USD**. The
-strategy loses money steadily through the month, with no clear recovery from a change in regime. Mean
-reversion without a regime filter pays the spread on every cycle. EUR/USD trends strongly upward through the
-second half of December, and the strategy repeatedly trades against that trend.
+The figures show a historical replay of TrueFX EUR/USD for December 2025 with an earlier version of
+`BBMeanReversion(20, 2sd, RSI 14)`. The recording covers 44,591 1-minute mid bars, 1,089 closed positions,
+and 2,178 fills. Cumulative realized PnL ends at **-1,287 USD** after commissions. The current strategy
+uses Wilder's RSI on a [0, 100] scale, so signals and results can differ.
+
+At 1.17 USD per EUR, a 1,000 EUR market fill costs 0.585 USD in taker fees
+before rounding. Across 2,178 fills at that price, the unrounded fees would total 1,274.13 USD.
+For your replay, add the USD amounts in the `commission` column of `generate_fills_report()`.
+
+The strategy pays the spread on each round trip. EUR/USD trends upward through the second half
+of December, and the strategy repeatedly trades against that trend.
 
 ![EUR/USD 1-minute mid bars across December 2025 with BB envelope](./assets/fx_mean_reversion_ax/panel_a_overview.png)
 
@@ -292,8 +299,8 @@ feed.*
 
 **Figure 2.** *Twelve-hour zoom around the dataset midpoint. Top: mid with
 BB envelope, long entries (triangles up), short entries (triangles down),
-and closing fills (crosses). Bottom: RSI(14) with the 30 buy / 70 sell
-thresholds.*
+and closing fills (crosses). The lower panel shows the recorded RSI(14)
+thresholds of 0.30 for buys and 0.70 for sells. The current example uses 30 and 70.*
 
 ![Decision space scatter](./assets/fx_mean_reversion_ax/panel_c_decision_scatter.png)
 
@@ -304,14 +311,14 @@ and RSI.*
 
 ![Cumulative realized pnl per closed position](./assets/fx_mean_reversion_ax/panel_d_pnl.png)
 
-**Figure 4.** *Cumulative realized USD pnl across closed positions. The
-curve declines roughly linearly, dominated by spread and small adverse
-moves on each cycle.*
+**Figure 4.** *Cumulative realized PnL in USD across closed positions, including commissions.
+The curve declines roughly linearly through the month.*
 
 ### Regenerate the panels
 
 A self-contained renderer runs the backtest again and calculates BB and RSI on the captured bars. It writes
-PNG panels with the shared `nautilus_dark` tearsheet theme.
+PNG panels with the shared `nautilus_dark` tearsheet theme. By default it replaces the recorded figures.
+To keep them, set `OUT` in the renderer to a separate existing directory such as `Path.home() / "fx-panels"`.
 
 After building NautilusTrader from source, run these commands from the repository root:
 

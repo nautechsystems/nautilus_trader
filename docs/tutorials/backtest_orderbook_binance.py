@@ -58,9 +58,9 @@
 # %% [markdown]
 # ## Prerequisites
 #
-# - Python 3.13+
-# - [NautilusTrader](https://pypi.org/project/nautilus_trader/) 2.x installed
-#   (`pip install -U --pre nautilus_trader`)
+# - Python 3.13-3.15
+# - A [matching NautilusTrader build](../getting_started/installation.md#match-examples-to-your-build)
+#   that exports `OrderBookImbalance` from `nautilus_trader.trading`. The `2.0.0rc12` wheel lacks this class.
 # - pandas (`pip install pandas`). The wheel declares no runtime dependencies.
 # - The sibling
 #   [`orderbook_data.py`](https://github.com/nautechsystems/nautilus_trader/blob/develop/docs/tutorials/orderbook_data.py)
@@ -76,9 +76,9 @@
 
 # %%
 import os
-import shutil
 from decimal import Decimal
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pandas as pd
 from nautilus_trader.adapters.binance import load_binance_order_book_deltas
@@ -90,6 +90,7 @@ from nautilus_trader.config import (
     BacktestRunConfig,
     BacktestVenueConfig,
     DataCatalogConfig,
+    DataEngineConfig,
     LoggerConfig,
 )
 from nautilus_trader.core.datetime import dt_to_unix_nanos
@@ -177,19 +178,14 @@ deltas[:10]
 # %% [markdown]
 # ### Set up the data catalog
 #
-# Persist the instrument and deltas to a fresh `ParquetDataCatalog` so the
-# `BacktestNode` can lazy-load by time range. The tutorial writes the catalog
-# to `catalog/` under the working directory and replaces that directory on
-# each run.
+# Write the instrument and deltas to a temporary Parquet catalog so
+# `BacktestNode` can load them by time range. Keep the directory until
+# the reports are ready.
 
 # %%
-CATALOG_PATH = Path.cwd() / "catalog"
-
-if CATALOG_PATH.exists():
-    shutil.rmtree(CATALOG_PATH)
-CATALOG_PATH.mkdir()
-
-catalog = ParquetDataCatalog(str(CATALOG_PATH))
+catalog_dir = TemporaryDirectory()
+CATALOG_PATH = catalog_dir.name
+catalog = ParquetDataCatalog(CATALOG_PATH)
 
 # %%
 catalog.write_instruments([BTCUSDT_BINANCE])
@@ -216,6 +212,10 @@ deltas[:10]
 # `BacktestNode` ingests data from the catalog and builds a `BacktestEngine`
 # per `BacktestRunConfig`. The venue book type must match the data: deltas
 # carry full L2 information so we use `L2_MBP`.
+#
+# This replay contains only book deltas. Enable `emit_quotes_from_book` so
+# the risk engine has a price for the market order that the strategy sends
+# on stop if a position remains open.
 
 # %%
 instrument = catalog.instruments()[0]
@@ -223,7 +223,7 @@ book_type = BookType.L2_MBP
 
 data_configs = [
     BacktestDataConfig(
-        catalog=DataCatalogConfig(path=str(CATALOG_PATH)),
+        catalog=DataCatalogConfig(path=CATALOG_PATH),
         data_type=NautilusDataType.OrderBookDelta,
         instrument_id=instrument.id,
     ),
@@ -253,6 +253,7 @@ strategy_config = OrderBookImbalanceConfig(
 
 config = BacktestRunConfig(
     engine=BacktestEngineConfig(
+        data_engine=DataEngineConfig(emit_quotes_from_book=True),
         logging=LoggerConfig(stdout_level=LogLevel.ERROR),
     ),
     data=data_configs,
@@ -284,6 +285,10 @@ node.generate_positions_report(config.id)
 # %%
 node.generate_account_report(config.id, venue=Venue("BINANCE"))
 
+# %%
+node.dispose()
+catalog_dir.cleanup()
+
 # %% [markdown]
 # ## What the run produces
 #
@@ -296,16 +301,16 @@ node.generate_account_report(config.id, venue=Venue("BINANCE"))
 # events to be informative; the strategy fires the same way on the smaller
 # default window.
 #
-# Across the active update window the strategy submits 47 FOK limit orders
-# and accumulates a net 14 BTC short. Every trigger lands on the bid side,
-# implying ask size dominated bid size for nearly every imbalance event in
-# the recorded window.
+# In the recorded window the strategy submits 47 FOK limit orders. Sells
+# dominate, but some buys reduce the short position. Figure 4 ends near
+# -14 BTC. The plots show FOK fills only. Check the positions report for
+# the position after the strategy requests a close on stop.
 #
 # ![Top of book during the active window with FOK fills](./assets/backtest_orderbook_binance/panel_a_top_book.png)
 #
 # **Figure 1.** *BTCUSDT mid, best bid, and best ask during the FOK trigger
-# window. Triangles down are short entries at the bid; the cross is the
-# closing fill. The strategy is on the bid side throughout.*
+# window. The downward triangle marks the short entry at the bid.
+# The position stays open from that entry through the end of the view.*
 #
 # ![Imbalance ratio distribution](./assets/backtest_orderbook_binance/panel_b_imbalance_dist.png)
 #
@@ -331,6 +336,8 @@ node.generate_account_report(config.id, venue=Venue("BINANCE"))
 # A self-contained renderer re-runs the backtest with a sampling actor that
 # captures top of book once per second, then writes PNG panels to the asset
 # directory using the shared `nautilus_dark` tearsheet theme.
+# To keep the recorded figures, set `OUT` in the renderer to a separate
+# existing directory, such as `Path.home() / "binance-panels"`, before running it.
 #
 # After building NautilusTrader from source, run these commands from the repository root:
 #

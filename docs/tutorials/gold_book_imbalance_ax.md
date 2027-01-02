@@ -62,7 +62,7 @@ signals with sklearn](https://databento.com/blog/hft-sklearn-python).
 
 ## Prerequisites
 
-- Python 3.13+
+- Python 3.13-3.15
 - [NautilusTrader installed](../getting_started/installation.md).
 - A clone of the NautilusTrader repository. The snippets read
   `crates/adapters/databento/publishers.json` and import the strategy from
@@ -252,6 +252,7 @@ Get reports from the engine:
 ```python
 print(engine.generate_account_report(venue=AX))
 print(engine.generate_order_fills_report())
+print(engine.generate_fills_report())
 print(engine.generate_positions_report())
 
 engine.reset()
@@ -263,10 +264,14 @@ The runnable example is at
 
 ## What the run produces
 
-A replay of 2024-11-15 GC.v.0 mbp-1 (one trading day) through `OrderBookImbalance(0.10, 1.0, 5s)` produces
-2,378 FOK fills. These fills net into 5 closed position cycles. Cumulative realized pnl ends at **-4,170
-USD**. The strategy loses money steadily across the day, mostly from spread costs on incremental FOK fills
-that increase existing positions.
+The figures show a historical replay of GC.v.0 mbp-1 for 2024-11-15 (one trading day) with the
+1.x quote-tick strategy `OrderBookImbalance(0.10, 1.0, 5s)`. Its 2,378 fills net into five closed
+position cycles. Cumulative realized PnL ends at **-4,170 USD** after commissions.
+The current AX strategy can produce different fills and results.
+
+At a price of 2,560 USD, the 0.05% taker fee costs 1.28 USD per
+contract. Incremental FOK fills incur fees even when they add to an existing position. Sum the
+commissions in your replay's fills report to separate fees from trading PnL.
 
 ![GC.v.0 top of book around an active cycle](./assets/gold_book_imbalance_ax/panel_a_top_book.png)
 
@@ -288,14 +293,14 @@ fifty contracts; the mid traverses about a fifteen-dollar range.*
 
 ![Cumulative realized pnl per closed position](./assets/gold_book_imbalance_ax/panel_d_pnl.png)
 
-**Figure 4.** *Cumulative realized USD pnl across the five closed position
-cycles. The slope is consistently negative and the per-cycle pnl is
-dominated by spread.*
+**Figure 4.** *Cumulative realized PnL in USD falls across the five closed position cycles.
+The curve includes both execution prices and commissions.*
 
 ### Regenerate the panels
 
 A self-contained renderer runs the backtest again with a quote-sampling actor. It writes PNGs to the asset
-directory with the `nautilus_dark` tearsheet theme.
+directory with the `nautilus_dark` tearsheet theme. To keep the recorded figures, set `OUT` in the renderer
+to a separate existing directory such as `Path.home() / "gold-panels"`.
 
 After building NautilusTrader from source, run these commands from the repository root:
 
@@ -324,6 +329,10 @@ The same `OrderBookImbalance` strategy runs live against the AX sandbox. The lau
 in place of the `BacktestEngine`. It configures AX data and execution clients for `AxEnvironment.SANDBOX`. See
 the live example:
 [`ax_book_imbalance.py`](https://github.com/nautechsystems/nautilus_trader/tree/develop/examples/live/architect_ax/ax_book_imbalance.py).
+
+The script submits sandbox orders by default (`DRY_RUN = False`). It sets
+`LiveRiskEngineConfig(bypass=True)`, which skips pre-trade risk checks and order rate limits.
+Set `DRY_RUN = True` in the script to observe the feed without placing orders.
 
 For connection setup and API key configuration, see the
 [AX Exchange integration guide](../integrations/architect_ax.md).

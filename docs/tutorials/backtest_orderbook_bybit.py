@@ -51,9 +51,9 @@
 # %% [markdown]
 # ## Prerequisites
 #
-# - Python 3.13+
-# - [NautilusTrader](https://pypi.org/project/nautilus_trader/) 2.x installed
-#   (`pip install -U --pre nautilus_trader`)
+# - Python 3.13-3.15
+# - A [matching NautilusTrader build](../getting_started/installation.md#match-examples-to-your-build)
+#   that exports `OrderBookImbalance` from `nautilus_trader.trading`. The `2.0.0rc12` wheel lacks this class.
 # - pandas (`pip install pandas`). The wheel declares no runtime dependencies.
 # - The sibling
 #   [`orderbook_data.py`](https://github.com/nautechsystems/nautilus_trader/blob/develop/docs/tutorials/orderbook_data.py)
@@ -68,9 +68,9 @@
 
 # %%
 import os
-import shutil
 from decimal import Decimal
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pandas as pd
 from nautilus_trader.backtest import BacktestNode
@@ -81,6 +81,7 @@ from nautilus_trader.config import (
     BacktestRunConfig,
     BacktestVenueConfig,
     DataCatalogConfig,
+    DataEngineConfig,
     LoggerConfig,
 )
 from nautilus_trader.core.datetime import dt_to_unix_nanos
@@ -112,7 +113,7 @@ from orderbook_data import (
 # ## Loading data
 #
 # Place the daily archive under `NAUTILUS_DATA_DIR/Bybit/` (default
-# `~/Downloads/Data/Bybit/`) to replay a full day. The tutorial otherwise reads
+# `~/Downloads/Data/Bybit/`). If the file is missing, the tutorial reads
 # the test data sample.
 
 # %%
@@ -157,17 +158,14 @@ deltas[:10]
 # %% [markdown]
 # ### Set up the data catalog
 #
-# The tutorial writes the catalog to `catalog/` under the working directory
-# and replaces that directory on each run.
+# Write the instrument and deltas to a temporary Parquet catalog so
+# `BacktestNode` can load them by time range. Keep the directory until
+# the reports are ready.
 
 # %%
-CATALOG_PATH = Path.cwd() / "catalog"
-
-if CATALOG_PATH.exists():
-    shutil.rmtree(CATALOG_PATH)
-CATALOG_PATH.mkdir()
-
-catalog = ParquetDataCatalog(str(CATALOG_PATH))
+catalog_dir = TemporaryDirectory()
+CATALOG_PATH = catalog_dir.name
+catalog = ParquetDataCatalog(CATALOG_PATH)
 
 # %%
 catalog.write_instruments([XRPUSDT_BYBIT])
@@ -190,6 +188,10 @@ deltas[:10]
 
 # %% [markdown]
 # ## Configure the backtest
+#
+# This replay contains only book deltas. Enable `emit_quotes_from_book` so
+# the risk engine has a price for the market order that the strategy sends
+# on stop if a position remains open.
 
 # %%
 instrument = catalog.instruments()[0]
@@ -197,7 +199,7 @@ book_type = BookType.L2_MBP
 
 data_configs = [
     BacktestDataConfig(
-        catalog=DataCatalogConfig(path=str(CATALOG_PATH)),
+        catalog=DataCatalogConfig(path=CATALOG_PATH),
         data_type=NautilusDataType.OrderBookDelta,
         instrument_id=instrument.id,
     ),
@@ -227,6 +229,7 @@ strategy_config = OrderBookImbalanceConfig(
 
 config = BacktestRunConfig(
     engine=BacktestEngineConfig(
+        data_engine=DataEngineConfig(emit_quotes_from_book=True),
         logging=LoggerConfig(stdout_level=LogLevel.ERROR),
     ),
     data=data_configs,
@@ -258,17 +261,24 @@ node.generate_positions_report(config.id)
 # %%
 node.generate_account_report(config.id, venue=Venue("BYBIT"))
 
+# %%
+node.dispose()
+catalog_dir.cleanup()
+
 # %% [markdown]
 # ## What the run produces
 #
-# The figures below come from a full-day `ob500` archive. The test data sample
-# replays 3,967 deltas and fires 2 of these orders.
+# The test data sample replays 3,967 deltas in 50 book updates. Two FOK limit
+# orders each buy 1 XRP. On stop, a market order sells 2 XRP, leaving the
+# position flat.
 #
-# The Bybit `ob500` archive sometimes starts a minute before the file's
-# nominal date, so the first trades land just before midnight UTC and the
-# rest inside the file's day. With a 1M delta cap, the active window is
-# roughly the first minute. The strategy fires 43 FOK orders during that
-# window.
+# The figures below show a recorded run with the first million deltas
+# from the full-day `ob500` archive. The archive can start just before
+# midnight UTC. In this run the strategy submits 43 FOK orders in roughly
+# the first minute. Figure 1 includes the closing fill after the last
+# sample in Figure 4, which ends about 6 XRP short. Newly rendered plots
+# include only FOK fills. Check the positions report for the final position
+# after shutdown.
 #
 # ![Top of book during the active minute with FOK fills](./assets/backtest_orderbook_bybit/panel_a_top_book.png)
 #
@@ -297,6 +307,8 @@ node.generate_account_report(config.id, venue=Venue("BYBIT"))
 # A self-contained renderer re-runs the backtest with a sampling actor that
 # captures top of book once per second, then writes PNG panels to the asset
 # directory using the shared `nautilus_dark` tearsheet theme.
+# To keep the recorded figures, set `OUT` in the renderer to a separate
+# existing directory, such as `Path.home() / "bybit-panels"`, before running it.
 #
 # After building NautilusTrader from source, run these commands from the repository root:
 #
@@ -312,7 +324,8 @@ node.generate_account_report(config.id, venue=Venue("BYBIT"))
 #
 # - **Tighter trigger**. Drop `trigger_imbalance_ratio` to 0.10 to require a
 #   ten-to-one lean.
-# - **Longer window**. Bump `nrows` to ten or twenty million for a multi-hour
-#   replay.
+# - **Longer window**. Set `nrows` to 10 or 20 million deltas. The replay
+#   duration depends on the rate of book updates. With the daily archive
+#   in place, set `nrows = None` to replay the full day.
 # - **Cross-venue replay**. Run the same strategy in two engines (one Bybit,
 #   one Binance) and compare imbalance distributions.

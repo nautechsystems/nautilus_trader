@@ -644,6 +644,11 @@ def panel_e_hurst_only(bars: pd.DataFrame) -> go.Figure:
 
 def main() -> None:
     bars, fills = parse_log(LOG_PATH)
+    if bars.empty:
+        raise SystemExit("No Hurst estimates in the log. Check warmup data and Info logging.")
+
+    if fills.empty:
+        raise SystemExit("No OrderFilled events in the log. Use a replay with strategy entries.")
     bars = bars.sort_values("ts").reset_index(drop=True)
     entries, partials, closes, intervals = walk_fills(fills)
     in_pos = in_position_mask(pd.DatetimeIndex(bars["ts"]), intervals)
@@ -656,9 +661,7 @@ def main() -> None:
     # Zoom to the active trading window (first day with fills).
     fill_events = entries + partials + closes
     zoom_start = min(e["ts"] for e in entries) - pd.Timedelta(minutes=30)
-    last_event = (
-        max(e["ts"] for e in fill_events) if fill_events else zoom_start + pd.Timedelta(hours=2)
-    )
+    last_event = max(e["ts"] for e in fill_events)
     zoom_end = last_event + pd.Timedelta(minutes=30)
 
     panels = {
