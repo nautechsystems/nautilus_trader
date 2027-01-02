@@ -1139,7 +1139,7 @@ dependencies = [
 
 [[package]]
 name = "nautilus-common"
-version = "0.72.0"
+version = "0.72.0-dev"
 dependencies = [
  "ahash",
  "anyhow",
@@ -1171,7 +1171,7 @@ dependencies = [
 
 [[package]]
 name = "nautilus-core"
-version = "0.72.0"
+version = "0.72.0-dev"
 dependencies = [
  "ahash",
  "anyhow",
@@ -1193,7 +1193,7 @@ dependencies = [
 
 [[package]]
 name = "nautilus-cryptography"
-version = "0.72.0"
+version = "0.72.0-dev"
 dependencies = [
  "log",
  "rustls",
@@ -1202,7 +1202,7 @@ dependencies = [
 
 [[package]]
 name = "nautilus-execution"
-version = "0.72.0"
+version = "0.72.0-dev"
 dependencies = [
  "ahash",
  "anyhow",
@@ -1227,7 +1227,7 @@ dependencies = [
 
 [[package]]
 name = "nautilus-lighter"
-version = "0.72.0"
+version = "0.72.0-dev"
 dependencies = [
  "ahash",
  "anyhow",
@@ -1275,7 +1275,7 @@ dependencies = [
 
 [[package]]
 name = "nautilus-live"
-version = "0.72.0"
+version = "0.72.0-dev"
 dependencies = [
  "ahash",
  "anyhow",
@@ -1303,7 +1303,7 @@ dependencies = [
 
 [[package]]
 name = "nautilus-macros"
-version = "0.72.0"
+version = "0.72.0-dev"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1312,7 +1312,7 @@ dependencies = [
 
 [[package]]
 name = "nautilus-model"
-version = "0.72.0"
+version = "0.72.0-dev"
 dependencies = [
  "ahash",
  "anyhow",
@@ -1341,7 +1341,7 @@ dependencies = [
 
 [[package]]
 name = "nautilus-network"
-version = "0.72.0"
+version = "0.72.0-dev"
 dependencies = [
  "ahash",
  "anyhow",

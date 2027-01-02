@@ -1018,6 +1018,7 @@ test-scripts:  #-- Run repository script tests
 	$(call run_script_test,bash scripts/ci/test-package-cli-artifact.bash)
 	$(call run_script_test,bash scripts/ci/test-plan.bash)
 	$(call run_script_test,bash scripts/ci/test-publish-cargo-crates-check.bash)
+	$(call run_script_test,bash scripts/ci/test-publish-cli-r2-upload.bash)
 	$(call run_script_test,bash scripts/ci/test-publish-cli-r2-upload-installer.bash)
 	$(call run_script_test,bash scripts/ci/test-publish-wheels.bash)
 	$(call run_script_test,bash scripts/ci/test-release-github-assets.bash)

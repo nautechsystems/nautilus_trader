@@ -687,6 +687,41 @@ if [[ -s "$dev_build_cargo_log" ]]; then
   fail "--check mode should not run cargo publish."
 fi
 
+dev_version_output="${work_dir}/dev-version-output.txt"
+
+assert_release_rejected() {
+  local metadata=$1
+  local expected=$2
+  local mode=${3:-}
+
+  if run_publish_script "$mode" "$metadata" \
+    "$exists_file" "$dev_build_curl_log" "$dev_build_cargo_log" "mock-token" \
+    > "$dev_version_output" 2>&1; then
+    fail "${mode:-publish} accepted $expected for release."
+  fi
+  assert_contains "$dev_version_output" "Cannot release $expected" \
+    "release should identify the development version."
+}
+
+for version in "1.0.0-dev" "1.0.0-dev+ci.1"; do
+  dev_version_metadata="${work_dir}/${version}.json"
+  jq --arg version "$version" '(.packages[] | select(.name == "mock-root").version) = $version' \
+    "$dev_build_metadata" > "$dev_version_metadata"
+  GITHUB_REF=refs/heads/nightly run_publish_check "$dev_version_metadata" "$exists_file" \
+    "$dev_build_curl_log" "$dev_build_cargo_log" > "$dev_version_output" 2>&1
+  GITHUB_REF=refs/heads/master assert_release_rejected "$dev_version_metadata" "mock-root $version" --check
+  GITHUB_REF="" assert_release_rejected "$dev_version_metadata" "mock-root $version"
+done
+dev_requirement_metadata="${work_dir}/dev-requirement-metadata.json"
+for req in "^1.0.0-dev" ">=1.0.0-dev, <1.1.0"; do
+  jq --arg req "$req" '(.packages[].dependencies[] | select(.name == "mock-build").req) = $req' \
+    "$dev_build_metadata" > "$dev_requirement_metadata"
+  GITHUB_REF=refs/heads/master assert_release_rejected "$dev_requirement_metadata" "mock-build $req" --check
+done
+if [[ -s "$dev_build_curl_log" || -s "$dev_build_cargo_log" ]]; then
+  fail "development versions must stop release before registry access or publication."
+fi
+
 dry_run_exists_file="${work_dir}/dry-run-existing-crates.txt"
 dry_run_output="${work_dir}/dry-run-output.txt"
 dry_run_curl_log="${work_dir}/dry-run-curl.log"
@@ -695,7 +730,7 @@ dry_run_expected_cargo_log="${work_dir}/dry-run-expected-cargo.log"
 printf '%s\n' 'nautilus-cli 0.63.0' > "$dry_run_exists_file"
 : > "$dry_run_curl_log"
 : > "$dry_run_cargo_log"
-run_publish_script "--dry-run" "$dev_build_metadata" "$dry_run_exists_file" \
+GITHUB_REF=refs/heads/nightly run_publish_script "--dry-run" "${work_dir}/1.0.0-dev.json" "$dry_run_exists_file" \
   "$dry_run_curl_log" "$dry_run_cargo_log" "mock-token" \
   > "$dry_run_output" 2>&1
 
@@ -718,7 +753,7 @@ assert_contains "$dry_run_output" "Cargo published consumer graph is valid" \
 assert_not_contains "$dry_run_output" "CARGO_REGISTRY_TOKEN not set." \
   "--dry-run mode should not require CARGO_REGISTRY_TOKEN."
 
-assert_contains "$dry_run_curl_log" "https://crates.io/api/v1/crates/mock-root/1.0.0" \
+assert_contains "$dry_run_curl_log" "https://crates.io/api/v1/crates/mock-root/1.0.0-dev" \
   "--dry-run mode must select pending packages using the registry."
 
 (

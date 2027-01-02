@@ -24,13 +24,12 @@ if [[ -z "$BASE_VERSION" ]]; then
   exit 1
 fi
 
-SUFFIX=""
+VERSION="$BASE_VERSION"
 if [[ "$BRANCH_NAME" == "develop" ]]; then
-  SUFFIX=".dev$(date +%Y%m%d)+${GITHUB_RUN_NUMBER:-0}"
+  VERSION="${BASE_VERSION%-dev}.dev$(date +%Y%m%d)+${GITHUB_RUN_NUMBER:-0}"
 elif [[ "$BRANCH_NAME" == "nightly" ]]; then
-  SUFFIX="a$(date +%Y%m%d)"
+  VERSION="${BASE_VERSION%-dev}a$(date +%Y%m%d)"
 fi
-VERSION="${BASE_VERSION}${SUFFIX}"
 
 echo "Base version: $BASE_VERSION"
 echo "Computed version: $VERSION"
@@ -44,7 +43,10 @@ fi
 mkdir -p "$ART_DIR/versioned" "$ART_DIR/latest"
 
 # Normalize artifacts into latest names and prepare versioned copies
-mapfile -t FILES < <(find "$ART_DIR" -maxdepth 2 -type f \( -name 'nautilus-*.tar.gz' -o -name 'nautilus-*.zip' \) | sort)
+FILES=()
+while IFS= read -r path; do
+  FILES+=("$path")
+done < <(find "$ART_DIR" -maxdepth 2 -type f \( -name 'nautilus-*.tar.gz' -o -name 'nautilus-*.zip' \) | sort)
 if [[ ${#FILES[@]} -eq 0 ]]; then
   echo "No CLI archives found under $ART_DIR" >&2
   exit 1

@@ -237,6 +237,13 @@ allows build suffixes, so also verify that the prerelease suffix matches exactly
 The Python version drives the `v<python-version>` release tag. Versions ending
 in `aN`, `bN`, or `rcN` create a GitHub pre-release. Final versions create a normal release.
 
+During development, append `-dev` to the next Rust crate version (for example, `0.72.0-dev`).
+Keep `[workspace.package].version` and the versions of all local dependencies in
+`[workspace.dependencies]` in sync. After each change, use Cargo to refresh both the root
+`Cargo.lock` and `crates/adapters/lighter/fuzz/pornin/Cargo.lock`.
+The release preflight on `master` and the crates.io publish script reject `-dev` in crate versions
+and local dependency requirements.
+
 ## Crates.io publishing
 
 The `build` workflow publishes Cargo crates from the `publish-cargo-crates` job. The job uses
@@ -285,6 +292,8 @@ Wrong trusted-publishing repositories and checksum or sparse-index mismatches al
 ### Pre-release (on `develop`)
 
 - [ ] Finalize `RELEASES.md`: review all items, remove empty sections
+- [ ] Remove `-dev` from the Rust crate [versions](#versioning) and refresh both lockfiles
+- [ ] Check the release publish plan with `GITHUB_REF=refs/heads/master bash scripts/ci/publish-cargo-crates.sh --check`
 - [ ] Check the Python package and workspace crate [versions](#versioning) and run `make check-package-version`
 - [ ] Ensure crates.io Trusted Publishing is configured for every crate that CI publishes:
   `bash scripts/ci/check-crates-io-trusted-publishing.sh`
@@ -323,6 +332,7 @@ Wrong trusted-publishing repositories and checksum or sparse-index mismatches al
 - [ ] Add horizontal separator `---` below the completed release
 - [ ] Add the next version template at the top of `RELEASES.md` (see below)
 - [ ] Set the next release version in `python/pyproject.toml` and `NAUTILUS_VERSION` in `crates/core/build.rs`
+- [ ] Set the next Rust crate [versions](#versioning) with `-dev` and refresh both lockfiles
 - [ ] Run `make check-package-version`
 - [ ] Bump crate versions in tutorial and how-to `Cargo.toml` snippets
   (`docs/concepts/rust.md`, `docs/how_to/run_rust_backtest.md`,
