@@ -191,6 +191,31 @@ fn test_sources_combine_pending_frontiers(
 }
 
 #[rstest]
+fn test_pending_refill_still_gates_equal_keys_after_another_source_drains() {
+    let first = ScriptSource::new(vec![
+        Step::Batch(vec![1]),
+        pending_ts(3),
+        Step::Batch(vec![3]),
+        Step::Complete,
+    ]);
+    let second = ScriptSource::new(vec![Step::Batch(vec![2]), Step::Complete]);
+    let polls = Rc::clone(&first.polls);
+    let mut it = DataIterator::new();
+    it.add_data("static", vec![quote("STATIC.SIM", 3)], true);
+    it.add_source("first", Box::new(first), false).unwrap();
+    it.add_source("second", Box::new(second), true).unwrap();
+
+    assert_eq!(ready(it.next_stream_item()).0, quote("SOURCE.SIM", 1));
+    assert_eq!(polls.get(), 1);
+    assert_eq!(ready(it.next_stream_item()).0, quote("SOURCE.SIM", 2));
+    it.advance();
+    assert_eq!(polls.get(), 2);
+    assert_eq!(ready(it.next_stream_item()).0, quote("SOURCE.SIM", 3));
+    assert_eq!(ready(it.next_stream_item()).0, quote("STATIC.SIM", 3));
+    assert!(it.is_done());
+}
+
+#[rstest]
 fn test_selective_polling_only_polls_blocking_sources() {
     let far = ScriptSource::new(vec![pending_ts(20)]);
     let blocking = ScriptSource::new(vec![pending_ts(10), pending_ts(15)]);

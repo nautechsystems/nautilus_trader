@@ -600,3 +600,29 @@ fn test_source_moves_book_frame_and_reports_unsupported_reset() {
     );
     assert!(!it.is_done());
 }
+
+#[rstest]
+fn test_source_refill_preserves_merge_order_across_reset() {
+    let first = ScriptSource::new(vec![
+        Step::Batch(vec![1]),
+        Step::Batch(vec![3]),
+        Step::Complete,
+    ]);
+    let second = ScriptSource::new(vec![Step::Batch(vec![2, 4]), Step::Complete]);
+
+    let mut it = DataIterator::new();
+    it.add_data("static", vec![quote("STATIC.SIM", 3)], true);
+    it.add_source("first", Box::new(first), false).unwrap();
+    it.add_source("second", Box::new(second), true).unwrap();
+
+    assert_eq!(ready(it.next()), quote("SOURCE.SIM", 1));
+    it.reset_all_cursors().unwrap();
+
+    assert_eq!(ready(it.next()), quote("SOURCE.SIM", 1));
+    assert_eq!(ready(it.next()), quote("SOURCE.SIM", 2));
+    assert_eq!(ready(it.next()), quote("SOURCE.SIM", 3));
+    assert_eq!(ready(it.next()), quote("STATIC.SIM", 3));
+    assert_eq!(ready(it.next()), quote("SOURCE.SIM", 4));
+    assert_eq!(it.next().unwrap(), ReplayPoll::Complete);
+    assert!(it.is_done());
+}
