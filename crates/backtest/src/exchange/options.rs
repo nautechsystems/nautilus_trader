@@ -13,9 +13,9 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-//! Futures-style option variation clearing for [`SimulatedExchange`].
+//! Physical option exercise and futures-style option variation clearing for [`SimulatedExchange`].
 
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use nautilus_common::{
     cache::Cache,
     msgbus::{self, MessagingSwitchboard},
@@ -24,7 +24,7 @@ use nautilus_core::UnixNanos;
 use nautilus_model::{
     accounts::{AccountAny, margin::OptionVariation},
     data::InstrumentClose,
-    enums::{AccountType, InstrumentCloseType, OptionPremiumStyle},
+    enums::{AccountType, InstrumentCloseType, OptionPremiumStyle, SettlementType},
     events::AccountState,
     identifiers::AccountId,
     instruments::{Instrument, InstrumentAny},
@@ -35,10 +35,43 @@ use rust_decimal::Decimal;
 use super::SimulatedExchange;
 
 impl SimulatedExchange {
-    pub(super) fn validate_option_variation_instrument(
+    pub(super) fn validate_option_instrument(
         &self,
         instrument: &InstrumentAny,
     ) -> anyhow::Result<()> {
+        if self
+            .futures_settlement_option_ids
+            .contains(&instrument.id())
+        {
+            let underlying = match instrument {
+                InstrumentAny::OptionContract(option)
+                    if option.settlement_type == Some(SettlementType::Physical) =>
+                {
+                    option.underlying_instrument_id
+                }
+                InstrumentAny::CryptoOption(option)
+                    if option.settlement_type == Some(SettlementType::Physical) =>
+                {
+                    option.underlying_instrument_id
+                }
+                _ => None,
+            };
+            let Some(id) = underlying else {
+                anyhow::bail!(
+                    "Futures settlement requires a physical option with an underlying: {}",
+                    instrument.id()
+                );
+            };
+
+            if let Some(underlying) = self.cache.borrow().instrument(&id) {
+                anyhow::ensure!(
+                    matches!(underlying, InstrumentAny::FuturesContract(_)),
+                    "Expected a futures contract for option {}, was {id}",
+                    instrument.id()
+                );
+            }
+        }
+
         if is_futures_style(instrument) {
             let instrument_id = instrument.id();
             let currency = instrument.settlement_currency();
@@ -59,6 +92,107 @@ impl SimulatedExchange {
         }
 
         Ok(())
+    }
+
+    pub(crate) fn process_futures_close(&mut self, close: InstrumentClose) -> anyhow::Result<()> {
+        if self.futures_settlement_option_ids.is_empty() {
+            return Ok(());
+        }
+
+        let id = close.instrument_id;
+
+        if !matches!(
+            self.cache.borrow().instrument(&id),
+            Some(InstrumentAny::FuturesContract(_))
+        ) || !self
+            .futures_settlement_option_ids
+            .iter()
+            .filter_map(|option_id| self.matching_engines.get(option_id))
+            .any(|engine| {
+                engine
+                    .futures_exercise_key()
+                    .is_some_and(|(future, _)| future == id)
+            })
+        {
+            return Ok(());
+        }
+
+        let mut cache = self.cache.borrow_mut();
+
+        let expired = cache.instrument_expiry_close(&id).is_some();
+
+        if close.close_type == InstrumentCloseType::ContractExpired {
+            if !expired {
+                cache.cache_instrument_close(close);
+            }
+            return Ok(());
+        }
+
+        if close.close_type != InstrumentCloseType::Settlement {
+            return Ok(());
+        }
+
+        if close.ts_event > close.ts_init || close.close_price.is_sentinel() {
+            log::warn!("Ignoring invalid futures settlement {close}");
+            return Ok(());
+        }
+
+        // A later expiry notice can select a backfill older than the latest cached report.
+        // Keep the terminal close intact so a settlement cannot reopen delivery.
+        let key = (id, close.ts_event);
+        let latest = cache.instrument_close(&id);
+
+        if let Some(prior) = self.exercise_settlements.get(&key).or(latest)
+            && prior.close_type == InstrumentCloseType::Settlement
+            && prior.ts_event == close.ts_event
+        {
+            anyhow::ensure!(
+                prior.close_price == close.close_price,
+                "Conflicting futures settlement prices for {id} at {}",
+                close.ts_event
+            );
+        } else if !expired && latest.is_none_or(|prior| prior.ts_event <= close.ts_event) {
+            cache.cache_instrument_close(close);
+        }
+
+        self.exercise_settlements.insert(key, close);
+        self.exercise_retry_due = true;
+        Ok(())
+    }
+
+    // Resolve each option against its effective expiry, including delayed expiry notices.
+    // A same-timestamp expiry of the underlying must be visible before physical delivery.
+    pub(crate) fn retry_option_exercises(&mut self, ts_now: UnixNanos) {
+        if !self.exercise_retry_due {
+            return;
+        }
+        self.exercise_retry_due = false;
+
+        for id in &self.futures_settlement_option_ids {
+            if let Some(engine) = self.matching_engines.get_mut(id)
+                && !engine.is_expiration_processed()
+                && let Some(key) = engine.futures_exercise_key()
+                && let Some(mark) = self.exercise_settlements.get(&key)
+                && mark.ts_init <= ts_now
+            {
+                engine.process_futures_option_expiration(ts_now, *mark);
+            }
+        }
+    }
+
+    pub(super) fn prune_exercise_settlements(&mut self, ts_now: UnixNanos) {
+        if self.exercise_settlements.is_empty() {
+            return;
+        }
+        let active: AHashSet<_> = self
+            .futures_settlement_option_ids
+            .iter()
+            .filter_map(|id| self.matching_engines.get(id))
+            .filter(|engine| !engine.is_expiration_processed())
+            .filter_map(|engine| engine.futures_exercise_key().map(|(id, _)| id))
+            .collect();
+        self.exercise_settlements
+            .retain(|(id, _), mark| mark.ts_init >= ts_now || active.contains(id));
     }
 
     pub(crate) fn option_variation_due(&self, ts_now: UnixNanos) -> bool {

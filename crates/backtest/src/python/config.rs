@@ -15,7 +15,12 @@
 
 //! Python bindings for backtest configuration types.
 
-use std::{collections::HashMap, fmt::Display, str::FromStr, time::Duration};
+use std::{
+    collections::{BTreeSet, HashMap},
+    fmt::Display,
+    str::FromStr,
+    time::Duration,
+};
 
 use nautilus_common::{
     cache::CacheConfig, config::ConfigError, enums::Environment, logging::logger::LoggerConfig,
@@ -354,6 +359,7 @@ impl BacktestVenueConfig {
         order_priority_reset_policy = None,
         use_message_queue = None,
         defer_option_settlement = None,
+        futures_settlement_option_ids = None,
     ))]
     #[expect(clippy::too_many_arguments)]
     fn py_new(
@@ -399,6 +405,7 @@ impl BacktestVenueConfig {
         order_priority_reset_policy: Option<OrderPriorityResetPolicy>,
         use_message_queue: Option<bool>,
         defer_option_settlement: Option<bool>,
+        futures_settlement_option_ids: Option<BTreeSet<InstrumentId>>,
     ) -> pyo3::PyResult<Self> {
         let oms_type = enum_from_python(oms_type)?;
         let account_type = enum_from_python(account_type)?;
@@ -457,6 +464,7 @@ impl BacktestVenueConfig {
             .maybe_order_priority_reset_policy(order_priority_reset_policy)
             .maybe_oto_trigger_mode(oto_trigger_mode)
             .maybe_defer_option_settlement(defer_option_settlement)
+            .maybe_futures_settlement_option_ids(futures_settlement_option_ids)
             .maybe_base_currency(base_currency)
             .maybe_default_leverage(default_leverage)
             .maybe_leverages(leverages.map(|m| m.into_iter().collect()))
@@ -615,6 +623,13 @@ impl BacktestVenueConfig {
     #[pyo3(name = "defer_option_settlement")]
     fn py_defer_option_settlement(&self) -> bool {
         self.defer_option_settlement()
+    }
+
+    /// Returns the option IDs that require the underlying futures settlement at expiry.
+    #[getter]
+    #[pyo3(name = "futures_settlement_option_ids")]
+    fn py_futures_settlement_option_ids(&self) -> BTreeSet<InstrumentId> {
+        self.futures_settlement_option_ids().clone()
     }
 
     #[getter]

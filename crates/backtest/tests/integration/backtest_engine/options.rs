@@ -13,7 +13,7 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, collections::BTreeSet, rc::Rc};
 
 use nautilus_backtest::{
     config::{BacktestEngineConfig, SimulatedVenueConfig},
@@ -37,7 +37,7 @@ use nautilus_model::{
     enums::{
         AccountType, AggregationSource, BarAggregation, BookType, ExerciseStyle,
         InstrumentCloseType, LiquiditySide, OmsType, OptionPremiumStyle, OrderSide, OrderType,
-        PriceType, SettlementType,
+        PositionSide, PriceType, SettlementType,
     },
     events::{OrderEventAny, OrderFilled},
     identifiers::{
@@ -784,14 +784,29 @@ fn test_option_premium_cash_flows(
     #[case] settlement_type: SettlementType,
     #[case] early_expiry: bool,
     #[case] expected: [&str; 4],
+    #[values(false, true)] use_settlement: bool,
 ) {
     let venue = Venue::from("SIM");
     let mut engine = BacktestEngine::new(BacktestEngineConfig::default()).unwrap();
+    let expiration = 4_000_000_000;
+
+    let InstrumentAny::OptionContract(mut option) = option_contract(venue, expiration.into())
+    else {
+        unreachable!();
+    };
+
     let fee = FixedFeeModel::new(Money::from("2 USD"), Some(false)).unwrap();
     engine
         .add_venue(
             SimulatedVenueConfig::builder()
                 .venue(venue)
+                .futures_settlement_option_ids(
+                    if use_settlement && settlement_type == SettlementType::Physical {
+                        BTreeSet::from([option.id])
+                    } else {
+                        BTreeSet::new()
+                    },
+                )
                 .oms_type(OmsType::Netting)
                 .account_type(AccountType::Margin)
                 .book_type(BookType::L1_MBP)
@@ -801,13 +816,6 @@ fn test_option_premium_cash_flows(
                 .unwrap(),
         )
         .unwrap();
-
-    let expiration = 4_000_000_000;
-
-    let InstrumentAny::OptionContract(mut option) = option_contract(venue, expiration.into())
-    else {
-        unreachable!();
-    };
 
     option.exercise_style = Some(ExerciseStyle::European);
     option.settlement_type = Some(settlement_type);
@@ -858,7 +866,31 @@ fn test_option_premium_cash_flows(
         3_000_000_000.into(),
     );
 
-    let expiry_data = if early_expiry {
+    let mut marks = vec![
+        Data::InstrumentClose(first_mark),
+        Data::InstrumentClose(duplicate),
+    ];
+    let mut expiry_data = Vec::new();
+
+    if use_settlement && settlement_type == SettlementType::Physical {
+        // A premature expiry notice must not suppress the option's own variation settlement
+        marks.push(Data::InstrumentClose(InstrumentClose::new(
+            id,
+            Price::from("0.00"),
+            InstrumentCloseType::ContractExpired,
+            expiration.into(),
+            2_500_000_000.into(),
+        )));
+        expiry_data.push(Data::InstrumentClose(InstrumentClose::new(
+            underlying_id,
+            Price::from("160.00"),
+            InstrumentCloseType::Settlement,
+            expiration.into(),
+            expiration.into(),
+        )));
+    }
+
+    if early_expiry {
         let ts = 3_500_000_000_u64.into();
 
         let close = InstrumentClose::new(
@@ -869,10 +901,10 @@ fn test_option_premium_cash_flows(
             ts,
         );
 
-        Data::InstrumentClose(close)
+        expiry_data.push(Data::InstrumentClose(close));
     } else {
-        trade(underlying_id, "160.00", "1", expiration + 1)
-    };
+        expiry_data.push(trade(underlying_id, "160.00", "1", expiration + 1));
+    }
 
     let mut start = None;
 
@@ -884,15 +916,9 @@ fn test_option_premium_cash_flows(
             ],
             expected[0],
         ),
-        (
-            vec![
-                Data::InstrumentClose(first_mark),
-                Data::InstrumentClose(duplicate),
-            ],
-            expected[1],
-        ),
+        (marks, expected[1]),
         (vec![Data::InstrumentClose(later_mark)], expected[2]),
-        (vec![expiry_data], expected[3]),
+        (expiry_data, expected[3]),
     ]
     .into_iter()
     .enumerate()
@@ -1455,6 +1481,790 @@ fn test_option_expiry_resolves_origin_account_after_opening_order_purge() {
         cache
             .positions_open(None, Some(&option_id), None, None, None)
             .is_empty()
+    );
+}
+
+fn prepare_futures_option(
+    kind: OptionKind,
+    underlying: InstrumentId,
+    use_settlement: bool,
+) -> (BacktestEngine, InstrumentId) {
+    let venue = Venue::from("SIM");
+    let mut engine = BacktestEngine::new(BacktestEngineConfig::default()).unwrap();
+    let expiry = CALL_OPTION_EXPIRATION;
+    let mut future = futures_contract_es(Some(0.into()), Some((expiry + 1_000).into()));
+    future.id = underlying;
+    future.multiplier = Quantity::from(100);
+    let InstrumentAny::OptionContract(mut option) = option_contract(venue, expiry.into()) else {
+        unreachable!();
+    };
+
+    option.asset_class = future.asset_class;
+    option.underlying = future.underlying;
+    option.underlying_instrument_id = Some(underlying);
+    option.option_kind = kind;
+    let id = option.id;
+    let mut add_venue = |id| {
+        engine
+            .add_venue(
+                SimulatedVenueConfig::builder()
+                    .venue(id)
+                    .futures_settlement_option_ids(if id == venue && use_settlement {
+                        BTreeSet::from([option.id])
+                    } else {
+                        BTreeSet::new()
+                    })
+                    .oms_type(OmsType::Netting)
+                    .account_type(AccountType::Margin)
+                    .book_type(BookType::L1_MBP)
+                    .starting_balances(vec![Money::from("1_000_000 USD")])
+                    .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
+                    .build()
+                    .unwrap(),
+            )
+            .unwrap();
+    };
+    add_venue(venue);
+    if underlying.venue != venue {
+        add_venue(underlying.venue);
+    }
+
+    engine.add_instrument(&future.into_any()).unwrap();
+    engine.add_instrument(&option.into()).unwrap();
+    engine
+        .add_strategy(OpenOptionOnQuote::new(id, Quantity::from(1)))
+        .unwrap();
+
+    (engine, id)
+}
+
+#[rstest]
+#[case::cash(SettlementType::Cash, true, "physical option")]
+#[case::missing_underlying(SettlementType::Physical, false, "physical option")]
+#[case::equity(SettlementType::Physical, true, "futures contract")]
+fn test_futures_option_exercise_rejects_ineligible_contracts(
+    #[case] settlement_type: SettlementType,
+    #[case] has_underlying: bool,
+    #[case] message: &str,
+) {
+    let venue = Venue::from("SIM");
+    let equity = option_underlying_equity(venue);
+    let InstrumentAny::OptionContract(mut option) =
+        option_contract(venue, CALL_OPTION_EXPIRATION.into())
+    else {
+        unreachable!();
+    };
+    option.settlement_type = Some(settlement_type);
+    option.underlying_instrument_id = has_underlying.then(|| equity.id());
+    let mut engine = BacktestEngine::new(BacktestEngineConfig::default()).unwrap();
+    engine
+        .add_venue(
+            SimulatedVenueConfig::builder()
+                .venue(venue)
+                .futures_settlement_option_ids(BTreeSet::from([option.id]))
+                .oms_type(OmsType::Netting)
+                .account_type(AccountType::Margin)
+                .book_type(BookType::L1_MBP)
+                .starting_balances(vec![Money::from("1_000_000 USD")])
+                .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
+                .build()
+                .unwrap(),
+        )
+        .unwrap();
+    engine.add_instrument(&equity).unwrap();
+    let option_id = option.id;
+    let error = engine.add_instrument(&option.into()).unwrap_err();
+    assert!(error.to_string().contains(message), "{error}");
+    assert!(
+        engine
+            .kernel()
+            .cache
+            .borrow()
+            .instrument(&option_id)
+            .is_none()
+    );
+}
+
+#[rstest]
+#[case::exercise_call(
+    OptionKind::Call,
+    Some("140"),
+    Some("160"),
+    0,
+    Some(PositionSide::Long)
+)]
+#[case::exercise_put(
+    OptionKind::Put,
+    Some("160"),
+    Some("140"),
+    0,
+    Some(PositionSide::Short)
+)]
+#[case::let_expire(
+    OptionKind::Call,
+    Some("160"),
+    Some("140"),
+    0,
+    Some(PositionSide::Flat)
+)]
+#[case::at_strike(OptionKind::Put, Some("140"), Some("150"), 0, Some(PositionSide::Flat))]
+#[case::no_trade(OptionKind::Call, None, Some("160"), 0, Some(PositionSide::Long))]
+#[case::negative(OptionKind::Put, None, Some("-37"), 0, Some(PositionSide::Short))]
+#[case::missing(OptionKind::Call, Some("160"), None, 0, None)]
+#[case::previous(OptionKind::Call, Some("160"), Some("165"), -1, None)]
+#[case::later(OptionKind::Call, Some("160"), Some("165"), 1, None)]
+fn test_futures_option_exercise_price(
+    #[case] kind: OptionKind,
+    #[case] last: Option<&str>,
+    #[case] settlement: Option<&str>,
+    #[case] offset: i64,
+    #[case] expected: Option<PositionSide>,
+) {
+    let expiry = CALL_OPTION_EXPIRATION;
+    let underlying_id = InstrumentId::from("FUTURE.SIM");
+    let (mut engine, id) = prepare_futures_option(kind, underlying_id, true);
+    let mut data = vec![quote_with_size(id, "5.00", "5.10", "1", expiry - 100)];
+
+    if let Some(last) = last {
+        data.push(trade(underlying_id, last, "1", expiry - 50));
+    }
+
+    if let Some(price) = settlement {
+        let ts = expiry.checked_add_signed(offset).unwrap().into();
+        data.push(Data::InstrumentClose(InstrumentClose::new(
+            underlying_id,
+            Price::from(price),
+            InstrumentCloseType::Settlement,
+            ts,
+            ts,
+        )));
+    }
+
+    engine.add_data(data, None, true, true).unwrap();
+    engine
+        .run(None, Some((expiry + 2).into()), None, false)
+        .unwrap();
+
+    let cache = engine.kernel().cache.borrow();
+    let open = cache.positions_open_refs(None, Some(&id), None, None, None);
+    let closed = cache.positions_closed_refs(None, Some(&id), None, None, None);
+    let delivered = cache.positions_open_refs(None, Some(&underlying_id), None, None, None);
+
+    assert_eq!(open.len(), usize::from(expected.is_none()));
+    assert_eq!(closed.len(), usize::from(expected.is_some()));
+    if let Some(position) = closed.first() {
+        assert_eq!(position.avg_px_close, Some(Decimal::ZERO));
+    }
+
+    match expected {
+        None | Some(PositionSide::Flat) => assert!(delivered.is_empty()),
+        Some(side) => {
+            assert_eq!(delivered.len(), 1);
+            assert_eq!(delivered[0].quantity, Quantity::from(1));
+            assert_eq!(delivered[0].side, side);
+            assert_eq!(delivered[0].avg_px_open, dec!(150));
+        }
+    }
+}
+
+#[rstest]
+#[case::scheduled(false, 0)]
+#[case::delayed(false, 10)]
+#[case::early(true, 0)]
+#[case::early_delayed(true, 10)]
+fn test_futures_option_exercise_timing(
+    #[case] early: bool,
+    #[case] delay: u64,
+    #[values("FUTURE.SIM", "FUTURE.CME")] symbol: &str,
+) {
+    let underlying = InstrumentId::from(symbol);
+    let (mut engine, id) = prepare_futures_option(OptionKind::Call, underlying, true);
+    let expiry = CALL_OPTION_EXPIRATION - if early { 20 } else { 0 };
+    let received = expiry + delay;
+    let mut data = vec![
+        quote_with_size(id, "5.00", "5.10", "1", expiry - 100),
+        trade(underlying, "140.00", "1", expiry - 50),
+    ];
+
+    if early {
+        data.push(Data::InstrumentClose(InstrumentClose::new(
+            id,
+            Price::from("0.00"),
+            InstrumentCloseType::ContractExpired,
+            expiry.into(),
+            expiry.into(),
+        )));
+    } else {
+        data.push(quote_with_size(id, "4.00", "4.10", "1", expiry));
+    }
+
+    let settlement = InstrumentClose::new(
+        underlying,
+        Price::from("160.00"),
+        InstrumentCloseType::Settlement,
+        expiry.into(),
+        received.into(),
+    );
+    data.push(Data::InstrumentClose(settlement));
+    data.push(Data::InstrumentClose(InstrumentClose {
+        ts_init: (received + 1).into(),
+        ..settlement
+    }));
+
+    engine.add_data(data, None, true, true).unwrap();
+    engine.run(None, None, None, false).unwrap();
+
+    let cache = engine.kernel().cache.borrow();
+    let closed = cache.positions_closed_refs(None, Some(&id), None, None, None);
+    let delivered = cache.positions_open_refs(None, Some(&underlying), None, None, None);
+    assert_eq!(closed.len(), 1);
+    assert_eq!(closed[0].ts_closed, Some(received.into()));
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0].ts_opened, received);
+    assert_eq!(delivered[0].quantity, Quantity::from(1));
+    assert_eq!(delivered[0].avg_px_open, dec!(150));
+}
+
+#[rstest]
+#[case::trade_based(false, InstrumentCloseType::Settlement, Price::from("140"), 0, true)]
+#[case::session(true, InstrumentCloseType::EndOfSession, Price::from("160"), 0, false)]
+#[case::invalid(true, InstrumentCloseType::Settlement, ERROR_PRICE, 0, false)]
+#[case::premature(true, InstrumentCloseType::Settlement, Price::from("160"), 1, false)]
+fn test_futures_option_exercise_source(
+    #[case] use_settlement: bool,
+    #[case] close_type: InstrumentCloseType,
+    #[case] price: Price,
+    #[case] lead: u64,
+    #[case] delivered: bool,
+) {
+    let underlying = InstrumentId::from("FUTURE.SIM");
+    let (mut engine, id) = prepare_futures_option(OptionKind::Call, underlying, use_settlement);
+    let expiry = CALL_OPTION_EXPIRATION;
+    let data = vec![
+        quote_with_size(id, "5.00", "5.10", "1", expiry - 100),
+        trade(underlying, "160.00", "1", expiry - 50),
+        Data::InstrumentClose(InstrumentClose::new(
+            underlying,
+            price,
+            close_type,
+            expiry.into(),
+            (expiry - lead).into(),
+        )),
+    ];
+    engine.add_data(data, None, true, true).unwrap();
+    engine.run(None, Some(expiry.into()), None, false).unwrap();
+
+    let cache = engine.kernel().cache.borrow();
+    assert_eq!(
+        cache.has_positions_open(None, Some(&id), None, None, None),
+        !delivered
+    );
+    assert_eq!(
+        cache.has_positions_open(None, Some(&underlying), None, None, None),
+        delivered
+    );
+}
+
+#[rstest]
+fn test_futures_option_exercise_backfill_preserves_latest_close() {
+    let underlying = InstrumentId::from("FUTURE.CME");
+    let (mut engine, id) = prepare_futures_option(OptionKind::Call, underlying, true);
+    let expiry = CALL_OPTION_EXPIRATION;
+    let later = InstrumentClose::new(
+        underlying,
+        Price::from("140.00"),
+        InstrumentCloseType::Settlement,
+        (expiry + 1).into(),
+        (expiry + 1).into(),
+    );
+    let data = vec![
+        quote_with_size(id, "5.00", "5.10", "1", expiry - 100),
+        Data::InstrumentClose(later),
+        Data::InstrumentClose(InstrumentClose {
+            close_price: Price::from("160.00"),
+            ts_event: expiry.into(),
+            ts_init: (expiry + 2).into(),
+            ..later
+        }),
+    ];
+    engine.add_data(data, None, true, true).unwrap();
+    engine.run(None, None, None, false).unwrap();
+
+    let cache = engine.kernel().cache.borrow();
+    let delivered = cache.positions_open_refs(None, Some(&underlying), None, None, None);
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0].ts_opened, expiry + 2);
+    assert_eq!(cache.instrument_close(&underlying), Some(&later));
+}
+
+#[rstest]
+#[case::late_option_notice(true, 1)]
+#[case::early_future_expiry(false, 0)]
+#[case::at_future_expiry(false, 1_000)]
+fn test_futures_option_exercise_rejects_invalid_expiry(
+    #[case] option_notice: bool,
+    #[case] delay: u64,
+) {
+    let underlying = InstrumentId::from("FUTURE.CME");
+    let (mut engine, id) = prepare_futures_option(OptionKind::Call, underlying, true);
+    let expiry = CALL_OPTION_EXPIRATION;
+    let mut data = vec![quote_with_size(id, "5.00", "5.10", "1", expiry - 100)];
+
+    if delay < 1_000 {
+        let ts = if option_notice {
+            expiry + 1
+        } else {
+            expiry - 10
+        };
+        data.push(Data::InstrumentClose(InstrumentClose::new(
+            if option_notice { id } else { underlying },
+            Price::from("0.00"),
+            InstrumentCloseType::ContractExpired,
+            ts.into(),
+            ts.into(),
+        )));
+    }
+
+    data.push(Data::InstrumentClose(InstrumentClose::new(
+        underlying,
+        Price::from("160.00"),
+        InstrumentCloseType::Settlement,
+        (expiry + u64::from(option_notice)).into(),
+        (expiry + delay).into(),
+    )));
+    engine.add_data(data, None, true, true).unwrap();
+    engine.run(None, None, None, false).unwrap();
+
+    let cache = engine.kernel().cache.borrow();
+    assert!(cache.has_positions_open(None, Some(&id), None, None, None));
+    assert!(
+        cache
+            .positions_refs(None, Some(&underlying), None, None, None)
+            .is_empty()
+    );
+}
+
+#[rstest]
+fn test_futures_option_exercise_rejects_conflicting_prices(#[values(false, true)] backfill: bool) {
+    let underlying = InstrumentId::from("FUTURE.SIM");
+    let (mut engine, id) = prepare_futures_option(OptionKind::Call, underlying, true);
+    let expiry = CALL_OPTION_EXPIRATION;
+    let mark = InstrumentClose::new(
+        underlying,
+        Price::from("160.00"),
+        InstrumentCloseType::Settlement,
+        expiry.into(),
+        expiry.into(),
+    );
+    let mut data = vec![quote_with_size(id, "5.00", "5.10", "1", expiry - 100)];
+
+    if backfill {
+        data.push(Data::InstrumentClose(InstrumentClose {
+            ts_event: (expiry + 1).into(),
+            ts_init: (expiry + 1).into(),
+            ..mark
+        }));
+    }
+
+    for price in ["160.00", "140.00"] {
+        data.push(Data::InstrumentClose(InstrumentClose {
+            close_price: Price::from(price),
+            ts_init: (expiry + if backfill { 2 } else { 0 }).into(),
+            ..mark
+        }));
+    }
+
+    engine.add_data(data, None, true, true).unwrap();
+    let error = engine.run(None, None, None, false).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("Conflicting futures settlement prices")
+    );
+}
+
+#[rstest]
+fn test_futures_option_exercise_ignores_unrelated_future() {
+    let (mut engine, id) =
+        prepare_futures_option(OptionKind::Call, InstrumentId::from("FUTURE.CME"), true);
+    let expiry = CALL_OPTION_EXPIRATION;
+    let mut other = futures_contract_es(Some(0.into()), Some((expiry + 1_000).into()));
+    other.id = InstrumentId::from("OTHER.CME");
+    let other_id = other.id;
+    engine.add_instrument(&other.into_any()).unwrap();
+
+    let mut data = vec![quote_with_size(id, "5.00", "5.10", "1", expiry - 100)];
+
+    for price in ["160.00", "140.00"] {
+        data.push(Data::InstrumentClose(InstrumentClose::new(
+            other_id,
+            Price::from(price),
+            InstrumentCloseType::Settlement,
+            expiry.into(),
+            expiry.into(),
+        )));
+    }
+
+    engine.add_data(data, None, true, true).unwrap();
+    engine.run(None, None, None, false).unwrap();
+    let cache = engine.kernel().cache.borrow();
+    assert!(cache.has_positions_open(None, Some(&id), None, None, None));
+    assert!(cache.instrument_close(&other_id).is_none());
+}
+
+#[rstest]
+#[case::notice_first(false, 0)]
+#[case::mark_first(true, 0)]
+#[case::late_notice(true, 1)]
+#[case::intervening_mark(true, 2)]
+fn test_futures_option_exercise_early_notice_and_backfill(
+    #[case] mark_first: bool,
+    #[case] notice_delay: u64,
+) {
+    let future = InstrumentId::from("FUTURE.CME");
+    let (mut engine, id) = prepare_futures_option(OptionKind::Call, future, true);
+    let early = CALL_OPTION_EXPIRATION - 20;
+    let received = early + 2;
+    let later = InstrumentClose::new(
+        future,
+        Price::from("140.00"),
+        InstrumentCloseType::Settlement,
+        (early + 1).into(),
+        (early + 1).into(),
+    );
+    let notice = Data::InstrumentClose(InstrumentClose::new(
+        id,
+        Price::from("0.00"),
+        InstrumentCloseType::ContractExpired,
+        early.into(),
+        (received + notice_delay).into(),
+    ));
+    let backfill = Data::InstrumentClose(InstrumentClose {
+        close_price: Price::from("160.00"),
+        ts_event: early.into(),
+        ts_init: received.into(),
+        ..later
+    });
+    let mut data = vec![
+        quote_with_size(id, "5.00", "5.10", "1", early - 100),
+        Data::InstrumentClose(later),
+        notice,
+        backfill,
+    ];
+
+    if mark_first {
+        data.swap(2, 3);
+    }
+
+    let mut latest = later;
+    if notice_delay > 1 {
+        latest.ts_event = received.into();
+        latest.ts_init = (received + 1).into();
+        data.insert(3, Data::InstrumentClose(latest));
+    }
+
+    engine.add_data(data, None, true, true).unwrap();
+    engine.run(None, None, None, false).unwrap();
+    let cache = engine.kernel().cache.borrow();
+    let delivered = cache.positions_open_refs(None, Some(&future), None, None, None);
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0].ts_opened, received + notice_delay);
+    assert_eq!(cache.instrument_close(&future), Some(&latest));
+}
+
+#[rstest]
+#[case::out_of_the_money("140.00", true)]
+#[case::in_the_money("160.00", false)]
+fn test_futures_option_exercise_after_future_expires(
+    #[case] price: &str,
+    #[case] can_close: bool,
+    #[values(false, true)] mark_first: bool,
+    #[values(0, 10, 1_000)] delay: u64,
+    #[values("FUTURE.SIM", "FUTURE.CME")] symbol: &str,
+) {
+    let future = InstrumentId::from(symbol);
+    let (mut engine, id) = prepare_futures_option(OptionKind::Call, future, true);
+    let expiry = CALL_OPTION_EXPIRATION;
+    let received = expiry + delay;
+    let terminal = InstrumentClose::new(
+        future,
+        Price::from("0.00"),
+        InstrumentCloseType::ContractExpired,
+        received.into(),
+        received.into(),
+    );
+    let mut data = vec![
+        quote_with_size(id, "5.00", "5.10", "1", expiry - 100),
+        Data::InstrumentClose(terminal),
+        Data::InstrumentClose(InstrumentClose::new(
+            future,
+            Price::from(price),
+            InstrumentCloseType::Settlement,
+            expiry.into(),
+            received.into(),
+        )),
+    ];
+
+    if mark_first {
+        data.swap(1, 2);
+    }
+
+    engine.add_data(data, None, true, true).unwrap();
+    engine.run(None, None, None, false).unwrap();
+    let cache = engine.kernel().cache.borrow();
+    let closed = cache.positions_closed_refs(None, Some(&id), None, None, None);
+    if can_close {
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].ts_closed, Some(received.into()));
+    } else {
+        assert!(closed.is_empty());
+        assert!(cache.has_positions_open(None, Some(&id), None, None, None));
+    }
+    assert!(
+        cache
+            .positions_refs(None, Some(&future), None, None, None)
+            .is_empty()
+    );
+    assert_eq!(cache.instrument_expiry_close(&future), Some(&terminal));
+}
+
+#[rstest]
+#[case::quote(false, false)]
+#[case::expiry_notice(true, false)]
+#[case::early_notice(true, true)]
+fn test_futures_option_exercise_interleaved(
+    #[case] notice: bool,
+    #[case] early: bool,
+    #[values(false, true)] terminal: bool,
+    #[values("FUTURE.SIM", "FUTURE.CME")] symbol: &str,
+) {
+    let future = InstrumentId::from(symbol);
+    let (mut engine, id) = prepare_futures_option(OptionKind::Call, future, true);
+    let expiry = CALL_OPTION_EXPIRATION - if early { 20 } else { 0 };
+    let received = expiry + 10;
+    let mark = InstrumentClose::new(
+        future,
+        Price::from("160.00"),
+        InstrumentCloseType::Settlement,
+        expiry.into(),
+        received.into(),
+    );
+    let mut data = vec![
+        quote_with_size(id, "5.00", "5.10", "1", expiry - 100),
+        Data::InstrumentClose(mark),
+        if notice {
+            Data::InstrumentClose(InstrumentClose::new(
+                id,
+                Price::from("0.00"),
+                InstrumentCloseType::ContractExpired,
+                expiry.into(),
+                received.into(),
+            ))
+        } else {
+            quote_with_size(id, "4.00", "4.10", "1", received)
+        },
+    ];
+
+    if terminal {
+        data.push(Data::InstrumentClose(InstrumentClose::new(
+            future,
+            Price::from("0.00"),
+            InstrumentCloseType::ContractExpired,
+            received.into(),
+            received.into(),
+        )));
+    } else {
+        data.push(Data::InstrumentClose(mark));
+    }
+
+    let states = Rc::new(RefCell::new(Vec::new()));
+    let observed = states.clone();
+    let cache_ref = engine.kernel().cache.clone();
+    engine.set_replay_observer(Some(Box::new(move || {
+        let cache = cache_ref.borrow();
+        observed.borrow_mut().push((
+            cache
+                .positions_closed_refs(None, Some(&id), None, None, None)
+                .len(),
+            cache
+                .positions_refs(None, Some(&future), None, None, None)
+                .len(),
+        ));
+    })));
+    engine.add_data(data, None, true, true).unwrap();
+    engine.run(None, None, None, false).unwrap();
+    let cache = engine.kernel().cache.borrow();
+    let expected = usize::from(!terminal);
+    assert_eq!(
+        *states.borrow(),
+        vec![(0, 0), (0, 0), (0, 0), (expected, expected)]
+    );
+    assert_eq!(
+        cache.has_positions_open(None, Some(&id), None, None, None),
+        terminal
+    );
+
+    if !terminal {
+        let delivered = cache.positions_open_refs(None, Some(&future), None, None, None);
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0].ts_opened, received);
+        assert_eq!(delivered[0].quantity, Quantity::from(1));
+        assert_eq!(delivered[0].avg_px_open, dec!(150));
+    }
+}
+
+#[rstest]
+#[case::expired_earlier(-1, false)]
+#[case::same_close_first(0, false)]
+#[case::same_mark_first(0, true)]
+#[case::expires_later(1, true)]
+fn test_futures_option_exercise_adjacent_timestamps(
+    #[case] offset: i64,
+    #[case] mark_first: bool,
+    #[values(false, true)] streaming: bool,
+    #[values("FUTURE.SIM", "FUTURE.CME")] symbol: &str,
+) {
+    let future = InstrumentId::from(symbol);
+    let (mut engine, id) = prepare_futures_option(OptionKind::Call, future, true);
+    let expiry = CALL_OPTION_EXPIRATION;
+    let received = expiry + 10;
+    let terminal_ts = received.checked_add_signed(offset).unwrap();
+    let mark = Data::InstrumentClose(InstrumentClose::new(
+        future,
+        Price::from("160.00"),
+        InstrumentCloseType::Settlement,
+        expiry.into(),
+        received.into(),
+    ));
+    let terminal = Data::InstrumentClose(InstrumentClose::new(
+        future,
+        Price::from("0.00"),
+        InstrumentCloseType::ContractExpired,
+        terminal_ts.into(),
+        terminal_ts.into(),
+    ));
+    let mut data = vec![quote_with_size(id, "5.00", "5.10", "1", expiry - 100)];
+    let rows = Rc::new(RefCell::new(Vec::new()));
+    let observed = rows.clone();
+    let cache_ref = engine.kernel().cache.clone();
+    engine.set_replay_observer(Some(Box::new(move || {
+        let cache = cache_ref.borrow();
+        observed.borrow_mut().push(
+            cache
+                .positions_refs(None, Some(&future), None, None, None)
+                .len(),
+        );
+    })));
+
+    let mut start = None;
+
+    if streaming {
+        engine
+            .add_data(std::mem::take(&mut data), None, true, true)
+            .unwrap();
+        let boundary = (expiry - 1).into();
+        engine.run(None, Some(boundary), None, true).unwrap();
+        engine.clear_data();
+        start = Some(boundary);
+    }
+
+    if mark_first {
+        data.extend([mark, terminal]);
+    } else {
+        data.extend([terminal, mark]);
+    }
+    engine.add_data(data, None, true, true).unwrap();
+    engine
+        .run(start, Some((received + 1).into()), None, streaming)
+        .unwrap();
+    if streaming {
+        engine.end().unwrap();
+    }
+
+    let cache = engine.kernel().cache.borrow();
+    let positions = cache.positions_refs(None, Some(&future), None, None, None);
+
+    if offset > 0 {
+        assert_eq!(*rows.borrow(), vec![0, 1, 1]);
+        assert_eq!(positions.len(), 1);
+        assert_eq!(positions[0].ts_opened, received);
+        assert_eq!(positions[0].ts_closed, Some(terminal_ts.into()));
+        assert_eq!(positions[0].avg_px_open, dec!(150));
+        assert!(!cache.has_positions_open(None, Some(&id), None, None, None));
+    } else {
+        assert_eq!(*rows.borrow(), vec![0, 0, 0]);
+        assert!(positions.is_empty());
+        assert!(cache.has_positions_open(None, Some(&id), None, None, None));
+    }
+}
+
+#[rstest]
+#[case::settlement_only("140.00", "160.00", dec!(150))]
+#[case::last_trade_only("160.00", "140.00", dec!(155))]
+fn test_futures_option_exercise_mixed_sources(
+    #[case] last: &str,
+    #[case] settlement: &str,
+    #[case] delivery_price: Decimal,
+    #[values("FUTURE.SIM", "FUTURE.CME")] symbol: &str,
+) {
+    let future = InstrumentId::from(symbol);
+    let (mut engine, first_id) = prepare_futures_option(OptionKind::Call, future, true);
+    let expiry = CALL_OPTION_EXPIRATION;
+    let Some(InstrumentAny::OptionContract(mut other)) = engine
+        .kernel()
+        .cache
+        .borrow()
+        .instrument(&first_id)
+        .cloned()
+    else {
+        unreachable!();
+    };
+    let other_id = InstrumentId::from("CALL155.SIM");
+    other.id = other_id;
+    other.raw_symbol = other_id.symbol;
+    other.strike_price = Price::from("155.00");
+    engine.add_instrument(&other.into()).unwrap();
+    let mut strategy = OpenOptionOnQuote::new(other_id, Quantity::from(1));
+    strategy.core = StrategyCore::new(StrategyConfig {
+        strategy_id: Some(StrategyId::from("SECOND-CALL-002")),
+        order_id_tag: Some("002".to_string()),
+        ..Default::default()
+    });
+    engine.add_strategy(strategy).unwrap();
+
+    let received = expiry + 10;
+    let data = vec![
+        quote_with_size(first_id, "5.00", "5.10", "1", expiry - 100),
+        quote_with_size(other_id, "3.00", "3.10", "1", expiry - 90),
+        trade(future, last, "1", expiry - 50),
+        Data::InstrumentClose(InstrumentClose::new(
+            future,
+            Price::from(settlement),
+            InstrumentCloseType::Settlement,
+            expiry.into(),
+            received.into(),
+        )),
+    ];
+    engine.add_data(data, None, true, true).unwrap();
+    engine.run(None, None, None, false).unwrap();
+
+    let cache = engine.kernel().cache.borrow();
+    for (id, expected) in [(first_id, received), (other_id, expiry)] {
+        let options = cache.positions_closed_refs(None, Some(&id), None, None, None);
+        assert_eq!(options.len(), 1);
+        assert_eq!(options[0].ts_closed, Some(expected.into()));
+    }
+    let delivered = cache.positions_refs(None, Some(&future), None, None, None);
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0].quantity, Quantity::from(1));
+    assert_eq!(delivered[0].avg_px_open, delivery_price);
+    assert_eq!(
+        delivered[0].ts_opened,
+        if delivery_price == dec!(150) {
+            received
+        } else {
+            expiry
+        }
     );
 }
 

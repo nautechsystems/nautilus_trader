@@ -163,6 +163,7 @@ class BacktestEngine:
         liquidation_cancel_open_orders: bool = True,
         order_priority_reset_policy: execution.OrderPriorityResetPolicy = execution.OrderPriorityResetPolicy.PRICE_CHANGE,
         defer_option_settlement: bool = True,
+        futures_settlement_option_ids: set[model.InstrumentId] | None = None,
     ) -> None: ...
     def change_fill_model(self, venue: model.Venue, fill_model: typing.Any) -> None: ...
     def add_data(
@@ -448,6 +449,8 @@ class BacktestVenueConfig:
     @property
     def defer_option_settlement(self) -> bool: ...
     @property
+    def futures_settlement_option_ids(self) -> set[model.InstrumentId]: ...
+    @property
     def base_currency(self) -> model.Currency | None: ...
     @property
     def default_leverage(self) -> decimal.Decimal | None: ...
@@ -509,6 +512,7 @@ class BacktestVenueConfig:
         order_priority_reset_policy: execution.OrderPriorityResetPolicy | None = None,
         use_message_queue: bool | None = None,
         defer_option_settlement: bool | None = None,
+        futures_settlement_option_ids: set[model.InstrumentId] | None = None,
     ) -> BacktestVenueConfig: ...
 
 @typing.final

@@ -178,6 +178,9 @@ pub struct SimulatedExchange {
     pending_funding_rates: BTreeMap<(UnixNanos, InstrumentId), FundingRateUpdate>,
     funding_settlements: AHashSet<(UnixNanos, InstrumentId)>,
     option_variation_expirations: BTreeSet<(UnixNanos, InstrumentId)>,
+    futures_settlement_option_ids: BTreeSet<InstrumentId>,
+    exercise_settlements: BTreeMap<(InstrumentId, UnixNanos), InstrumentClose>,
+    exercise_retry_due: bool,
     leverages: AHashMap<InstrumentId, Decimal>,
     modules: Vec<SimulationModuleHandle>,
     callback_error: Option<String>,
@@ -279,6 +282,9 @@ impl SimulatedExchange {
             pending_funding_rates: BTreeMap::new(),
             funding_settlements: AHashSet::new(),
             option_variation_expirations: BTreeSet::new(),
+            futures_settlement_option_ids: config.futures_settlement_option_ids,
+            exercise_settlements: BTreeMap::new(),
+            exercise_retry_due: false,
             leverages: config.leverages,
             modules: config.modules,
             callback_error: None,
@@ -494,7 +500,7 @@ impl SimulatedExchange {
         }
 
         OrderMatchingEngine::validate_account_instrument(self.account_type, &instrument)?;
-        self.validate_option_variation_instrument(&instrument)?;
+        self.validate_option_instrument(&instrument)?;
 
         let instrument_id = instrument.id();
         let raw_id = self
@@ -502,6 +508,10 @@ impl SimulatedExchange {
             .checked_add(1)
             .ok_or_else(|| anyhow::anyhow!("matching engine raw ID exhausted at u32::MAX"))?;
         self.last_raw_id = raw_id;
+
+        let mut config = self.matching_engine_config.clone();
+        config.use_futures_settlement_for_exercise =
+            self.futures_settlement_option_ids.contains(&instrument_id);
 
         let mut matching_engine = OrderMatchingEngine::new(
             instrument.clone(),
@@ -513,7 +523,7 @@ impl SimulatedExchange {
             self.account_type,
             self.clock.clone(),
             Rc::clone(&self.cache),
-            self.matching_engine_config.clone(),
+            config,
         );
 
         if let Some(handler) = &self.event_handler {
@@ -537,7 +547,7 @@ impl SimulatedExchange {
     /// Applies replay definitions using the existing matching engine lifecycle.
     pub(crate) fn update_instrument(&mut self, instrument: &InstrumentAny) -> anyhow::Result<()> {
         let instrument_id = instrument.id();
-        self.validate_option_variation_instrument(instrument)?;
+        self.validate_option_instrument(instrument)?;
 
         if let Some(engine) = self.matching_engines.get_mut(&instrument_id) {
             anyhow::ensure!(
@@ -877,17 +887,31 @@ impl SimulatedExchange {
     }
 
     /// Processes instrument expirations due at the given timestamp.
+    ///
+    /// When driving the exchange directly, call this after all market data for
+    /// `ts_now`, including any delayed settlement or expiry notices.
     pub fn process_instrument_expirations(&mut self, ts_now: UnixNanos) {
+        // An explicit expiry notice can precede the option's scheduled expiration.
+        self.retry_option_exercises(ts_now);
+
         for matching_engine in self.matching_engines.values_mut() {
-            if matching_engine
-                .instrument
-                .expiration_ns()
-                .is_some_and(|expiration_ns| ts_now >= expiration_ns)
+            if !matching_engine.is_expiration_processed()
+                && matching_engine
+                    .instrument
+                    .expiration_ns()
+                    .is_some_and(|expiration_ns| ts_now >= expiration_ns)
             {
-                matching_engine.process_instrument_expiration(ts_now);
+                if let Some(key) = matching_engine.futures_exercise_key()
+                    && let Some(mark) = self.exercise_settlements.get(&key)
+                {
+                    matching_engine.process_futures_option_expiration(ts_now, *mark);
+                } else {
+                    matching_engine.process_instrument_expiration(ts_now);
+                }
             }
         }
 
+        self.prune_exercise_settlements(ts_now);
         self.drain_oto_commands();
     }
 
@@ -1122,16 +1146,36 @@ impl SimulatedExchange {
 
     /// Processes an instrument close event.
     ///
+    /// Futures settlement prices are recorded here. Call
+    /// [`Self::process_instrument_expirations`] after the last event at this timestamp
+    /// so a simultaneous expiry of the underlying can block delivery.
+    ///
     /// # Errors
     ///
     /// Returns an error if module pre-processing, matching engine processing, or option
     /// variation settlement fails.
     pub fn process_instrument_close(&mut self, close: InstrumentClose) -> anyhow::Result<()> {
         self.pre_process_modules(|| Data::from(close))?;
+        let mut accepted = false;
         self.dispatch_market_data(close.instrument_id, |matching_engine| {
-            matching_engine.process_instrument_close(close);
+            accepted = matching_engine.process_instrument_close(close);
             Ok(())
         })?;
+
+        if !accepted {
+            return Ok(());
+        }
+
+        self.process_futures_close(close)?;
+
+        // A delayed option expiry notice can select a previously received settlement
+        if close.close_type == InstrumentCloseType::ContractExpired
+            && self
+                .futures_settlement_option_ids
+                .contains(&close.instrument_id)
+        {
+            self.exercise_retry_due = true;
+        }
 
         if let Some(instrument) = self.instruments.get(&close.instrument_id)
             && is_futures_style(instrument)
@@ -1354,6 +1398,8 @@ impl SimulatedExchange {
 
         self.pending_funding_rates.clear();
         self.funding_settlements.clear();
+        self.exercise_settlements.clear();
+        self.exercise_retry_due = false;
         self.option_variation_expirations = self
             .instruments
             .values()

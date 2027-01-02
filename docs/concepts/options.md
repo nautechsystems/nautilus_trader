@@ -138,6 +138,7 @@ The simulator exercises options at expiry for every `exercise_style`.
 - Set `underlying_instrument_id` and `settlement_type` from the contract if the adapter leaves them unset.
 - Load the underlying under its exact ID, including its venue. Its quote currency must match the strike currency.
 - Supply trade ticks for a tradable underlying or index price updates for an `IndexInstrument`.
+  For physical options on futures, you can select the [futures settlement price](#exercise-at-the-futures-settlement-price).
 
 If an input is missing at expiry, the option market closes and positions stay open. Later option data,
 an `InstrumentClose`, or another expiry timer on the venue can trigger a retry.
@@ -171,6 +172,33 @@ For cross-venue netting delivery, an open position owned by another account bloc
 Strategy positions are keyed by instrument and strategy. Use distinct strategy IDs to keep separate
 strategy positions when trading the same underlying on different accounts. Unclaimed `EXTERNAL`
 positions use the delivery account and instrument.
+
+#### Exercise at the futures settlement price
+
+By default, the simulator uses the last trade to decide whether to exercise a physical option on a
+`FuturesContract`. Pass a set of **option** IDs as `futures_settlement_option_ids` to
+`BacktestEngine.add_venue` or `BacktestVenueConfig` on the option venue. Only those contracts use
+the underlying future's official settlement. The set defaults to empty.
+
+For example, two calls on the same future trade on the same venue. Set
+`futures_settlement_option_ids={call_150.id}` and leave `call_155.id` out of the set. If the last
+trade was 140 and the future settles at 160, the 155 call expires unexercised. The 150 call
+exercises at the end of the settlement timestamp and delivers the future at 150.
+
+Supply a `SETTLEMENT` [InstrumentClose](data/instrument_close.md) for the underlying future.
+Set `ts_event` to the option expiry and `ts_init` to the time the price became available.
+An early `CONTRACT_EXPIRED` close on the option moves the required event time to that earlier expiry.
+The simulator keeps the option pending until it receives the matching settlement. The settlement
+and the expiry notice can arrive in either order. The backtest engine processes all market data
+at the same replay timestamp before retrying exercise. If the future expires at that timestamp,
+the simulator blocks physical delivery even when the settlement arrives first. A late report
+can still close an unexercised option after the future expires.
+An end-of-session close or a settlement from another session cannot resolve exercise.
+Send one final price per future and expiry. A conflicting price for a retained settlement stops
+the backtest.
+
+If you drive `SimulatedExchange` directly, [process expirations](backtesting/execution-flow.md#deferred-option-settlement)
+after the last event at each relevant timestamp.
 
 ## Simulated spread execution
 

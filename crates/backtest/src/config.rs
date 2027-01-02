@@ -15,7 +15,7 @@
 
 //! Configuration types for the backtest engine, venues, data, and run parameters.
 
-use std::time::Duration;
+use std::{collections::BTreeSet, time::Duration};
 
 use ahash::AHashMap;
 use nautilus_common::{
@@ -247,12 +247,13 @@ impl Default for BacktestEngineConfig {
 ///
 /// # Option Settlement Deferral
 ///
-/// With `defer_option_settlement`, the caller schedules expiration processing after
-/// all market data at the expiry timestamp. This defaults to `true`; `BacktestEngine`
-/// schedules the required expiry timers.
+/// With `defer_option_settlement` (the default), the caller schedules expiration
+/// processing after all market data at the expiry timestamp. `BacktestEngine`
+/// schedules the required timers. Explicit contract closes normally bypass deferral.
 ///
-/// Cancellation and market closure remain immediate; explicit contract-close events
-/// bypass deferral, and automatic checks after expiry can also settle.
+/// Options in `futures_settlement_option_ids` always wait until the end of the
+/// timestamp for exercise, even on explicit closes. Cancellation and market
+/// closure remain immediate.
 #[allow(missing_debug_implementations)]
 #[expect(
     clippy::struct_excessive_bools,
@@ -348,6 +349,9 @@ pub struct SimulatedVenueConfig {
     /// If option settlement waits for expiry processing after same-timestamp market data.
     #[builder(default = true)]
     pub defer_option_settlement: bool,
+    /// Physical option IDs that use the underlying future's settlement to determine exercise.
+    #[builder(default)]
+    pub futures_settlement_option_ids: BTreeSet<InstrumentId>,
     /// The market order price protection distance in ticks, or zero to disable protection.
     #[builder(default = 0)]
     pub price_protection_points: u32,
@@ -392,6 +396,12 @@ impl SimulatedVenueConfig {
         if self.starting_balances.is_empty() {
             errors.push(ConfigError::empty_field("starting_balances"));
         }
+
+        check_settlement_option_ids(
+            &mut errors,
+            self.venue.as_str(),
+            &self.futures_settlement_option_ids,
+        );
 
         check_margin_settings(
             &mut errors,
@@ -494,6 +504,9 @@ pub struct BacktestVenueConfig {
     /// If option settlement waits for expiry processing after same-timestamp market data.
     #[builder(default = true)]
     defer_option_settlement: bool,
+    /// Physical option IDs that use the underlying future's settlement to determine exercise.
+    #[builder(default)]
+    futures_settlement_option_ids: BTreeSet<InstrumentId>,
     /// The account base currency for the exchange. Use `None` for multi-currency accounts.
     base_currency: Option<Currency>,
     /// The account default leverage, or `None` to use the account-type default.
@@ -578,6 +591,12 @@ impl BacktestVenueConfig {
                 format!("must be a valid venue identifier ({e})"),
             ));
         }
+
+        check_settlement_option_ids(
+            &mut errors,
+            self.name.as_str(),
+            &self.futures_settlement_option_ids,
+        );
 
         check_margin_settings(
             &mut errors,
@@ -718,6 +737,12 @@ impl BacktestVenueConfig {
         self.defer_option_settlement
     }
 
+    /// Returns the option IDs that require the underlying futures settlement at expiry.
+    #[must_use]
+    pub fn futures_settlement_option_ids(&self) -> &BTreeSet<InstrumentId> {
+        &self.futures_settlement_option_ids
+    }
+
     #[must_use]
     pub fn base_currency(&self) -> Option<Currency> {
         self.base_currency
@@ -824,6 +849,21 @@ impl BacktestVenueConfig {
     }
 }
 
+fn check_settlement_option_ids(
+    errors: &mut ConfigErrorCollector,
+    venue: &str,
+    option_ids: &BTreeSet<InstrumentId>,
+) {
+    for id in option_ids {
+        if id.venue.as_str() != venue {
+            errors.push(ConfigError::invalid_value(
+                "futures_settlement_option_ids",
+                format!("option {id} must belong to venue {venue}"),
+            ));
+        }
+    }
+}
+
 fn check_margin_settings<'a>(
     errors: &mut ConfigErrorCollector,
     default_leverage: Option<Decimal>,
@@ -900,6 +940,7 @@ fn build_simulated_venue(
         .order_priority_reset_policy(config.order_priority_reset_policy())
         .oto_full_trigger(config.oto_trigger_mode() == OtoTriggerMode::Full)
         .defer_option_settlement(config.defer_option_settlement())
+        .futures_settlement_option_ids(config.futures_settlement_option_ids().clone())
         .price_protection_points(config.price_protection_points())
         .liquidation_enabled(config.liquidation_enabled())
         .liquidation_trigger_ratio(config.liquidation_trigger_ratio())
@@ -1377,10 +1418,22 @@ mod tests {
             .unwrap()
     }
 
+    #[rstest]
+    fn test_settlement_exercise_ids_belong_to_the_option_venue() {
+        let mut config = minimal_venue();
+        assert!(config.futures_settlement_option_ids().is_empty());
+        config
+            .futures_settlement_option_ids
+            .insert(InstrumentId::from("CALL.OTHER"));
+        let error = config.validate().unwrap_err();
+        assert!(error.to_string().contains("futures_settlement_option_ids"));
+    }
+
     #[cfg(feature = "streaming")]
     #[rstest]
     fn test_venue_config_forwards_runtime_policy() {
         let instrument_id = InstrumentId::from("EUR/USD.SIM");
+        let option_id = InstrumentId::from("CALL.SIM");
         let config = BacktestVenueConfig::builder()
             .name("SIM")
             .oms_type(OmsType::Netting)
@@ -1390,6 +1443,7 @@ mod tests {
             .base_currency(Currency::USD())
             .default_leverage(Decimal::new(25, 1))
             .leverages(AHashMap::from_iter([(instrument_id, Decimal::new(35, 1))]))
+            .futures_settlement_option_ids(BTreeSet::from([option_id]))
             .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()))
             .routing(true)
             .reject_stop_orders(false)
@@ -1420,6 +1474,10 @@ mod tests {
         let runtime = config.to_simulated().unwrap();
 
         assert_eq!(runtime.venue, Venue::from("SIM"));
+        assert_eq!(
+            runtime.futures_settlement_option_ids,
+            BTreeSet::from([option_id])
+        );
         assert_eq!(runtime.oms_type, OmsType::Netting);
         assert_eq!(runtime.account_type, AccountType::Margin);
         assert_eq!(runtime.book_type, BookType::L1_MBP);

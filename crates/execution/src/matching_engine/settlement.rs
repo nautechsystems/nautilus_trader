@@ -17,9 +17,10 @@ use ahash::AHashMap;
 use nautilus_core::{UUID4, UnixNanos};
 use nautilus_model::{
     accounts::{Account, AccountAny},
+    data::InstrumentClose,
     enums::{
-        LiquiditySide, OmsType, OptionKind, OptionPremiumStyle, OrderSide, OrderType, PriceType,
-        SettlementType, TimeInForce,
+        InstrumentCloseType, LiquiditySide, OmsType, OptionKind, OptionPremiumStyle, OrderSide,
+        OrderType, PriceType, SettlementType, TimeInForce,
     },
     events::{OrderEventAny, OrderFilled},
     identifiers::{
@@ -37,7 +38,64 @@ use super::OrderMatchingEngine;
 use crate::engine::netting_position_id;
 
 impl OrderMatchingEngine {
-    pub(super) fn process_option_expiry(&mut self, ts_now: UnixNanos) -> anyhow::Result<bool> {
+    fn option_terms(&self) -> (Option<InstrumentId>, Option<SettlementType>) {
+        match &self.instrument {
+            InstrumentAny::OptionContract(option) => {
+                (option.underlying_instrument_id, option.settlement_type)
+            }
+            InstrumentAny::CryptoOption(option) => {
+                (option.underlying_instrument_id, option.settlement_type)
+            }
+            _ => (None, None),
+        }
+    }
+
+    fn option_expiry_time(&self) -> Option<UnixNanos> {
+        self.instrument
+            .expiration_ns()
+            .into_iter()
+            .chain(self.instrument_close.map(|close| close.ts_event))
+            .filter(|ts| !ts.is_zero())
+            .min()
+    }
+
+    /// Returns the underlying future and effective option expiry for settlement-based exercise.
+    #[must_use]
+    pub fn futures_exercise_key(&self) -> Option<(InstrumentId, UnixNanos)> {
+        if !self.config.use_futures_settlement_for_exercise {
+            return None;
+        }
+        let (Some(id), Some(SettlementType::Physical)) = self.option_terms() else {
+            return None;
+        };
+
+        Some((id, self.option_expiry_time()?))
+    }
+
+    pub(super) fn invalid_exercise_close(&self, close: InstrumentClose) -> bool {
+        self.config.use_futures_settlement_for_exercise
+            && (close.ts_event.is_zero()
+                || close.ts_event > close.ts_init
+                || self
+                    .option_expiry_time()
+                    .is_some_and(|expiry| close.ts_event > expiry))
+    }
+
+    /// Processes scheduled expiry using the underlying settlement for this expiry.
+    /// The latest cached close may already describe a different event.
+    pub fn process_futures_option_expiration(
+        &mut self,
+        timestamp_ns: UnixNanos,
+        settlement: InstrumentClose,
+    ) {
+        self.check_instrument_expiration(timestamp_ns, false, &[], Some(settlement));
+    }
+
+    pub(super) fn process_option_expiry(
+        &mut self,
+        ts_now: UnixNanos,
+        settlement: Option<InstrumentClose>,
+    ) -> anyhow::Result<bool> {
         let instrument_id = self.instrument.id();
 
         let positions: Vec<Position> = {
@@ -53,15 +111,7 @@ impl OrderMatchingEngine {
             return Ok(true);
         }
 
-        let (underlying_id, settlement_type) = match &self.instrument {
-            InstrumentAny::OptionContract(option) => {
-                (option.underlying_instrument_id, option.settlement_type)
-            }
-            InstrumentAny::CryptoOption(option) => {
-                (option.underlying_instrument_id, option.settlement_type)
-            }
-            _ => unreachable!("Option expiry requires a vanilla option"),
-        };
+        let (underlying_id, settlement_type) = self.option_terms();
 
         let Some(settlement_type) = settlement_type else {
             return Ok(self.option_settlement_retry(
@@ -114,10 +164,30 @@ impl OrderMatchingEngine {
             "Underlying {underlying_id} is priced in {underlying_currency}, option {instrument_id} has a {strike_currency} strike"
         );
 
-        // Index levels arrive as IndexPriceUpdate events, separately from trade prices
+        let use_settlement = self.config.use_futures_settlement_for_exercise;
         let underlying_price = {
             let cache = self.cache.borrow();
-            if matches!(underlying_instrument, InstrumentAny::IndexInstrument(_)) {
+
+            if use_settlement {
+                anyhow::ensure!(
+                    matches!(underlying_instrument, InstrumentAny::FuturesContract(_)),
+                    "Expected a futures contract for option {instrument_id}, was {underlying_id}"
+                );
+
+                // Only the exchange can release an exercise price after same-timestamp data.
+                // Reading the latest cached close here would let a quote trigger early delivery.
+                settlement
+                    .as_ref()
+                    .filter(|close| {
+                        close.instrument_id == underlying_id
+                            && close.close_type == InstrumentCloseType::Settlement
+                            && Some(close.ts_event) == self.option_expiry_time()
+                            && close.ts_event <= close.ts_init
+                            && close.ts_init <= ts_now
+                            && !close.close_price.is_sentinel()
+                    })
+                    .map(|close| close.close_price)
+            } else if matches!(underlying_instrument, InstrumentAny::IndexInstrument(_)) {
                 cache.index_price(&underlying_id).map(|ip| ip.value)
             } else {
                 cache.price(&underlying_id, PriceType::Last)
@@ -126,6 +196,14 @@ impl OrderMatchingEngine {
 
         let underlying_price = match underlying_price {
             Some(p) => p,
+            None if use_settlement => {
+                return Ok(self.option_settlement_retry(
+                    "missing-futures-settlement",
+                    &format!(
+                        "No settlement for future {underlying_id} at expiry of option {instrument_id}"
+                    ),
+                ));
+            }
             None => {
                 return Ok(self.option_settlement_retry(
                     "missing-underlying-price",
@@ -369,20 +447,23 @@ impl OrderMatchingEngine {
         let underlying_id = underlying_instrument.id();
         let futures_style =
             underlying_instrument.premium_style() == Some(OptionPremiumStyle::FuturesStyle);
+        let futures_exercise = self.config.use_futures_settlement_for_exercise;
 
         let account_type = {
             let cache = self.cache.borrow();
             let account = cache.account_ref(&position.account_id);
-            if futures_style {
-                if let Some(close) = cache.instrument_expiry_close(&underlying_id)
-                    && close.ts_init <= ts_now
-                {
-                    anyhow::bail!(
-                        "Cannot deliver {underlying_id}: underlying expired at {}",
-                        close.ts_init
-                    );
-                }
 
+            if (futures_style || futures_exercise)
+                && let Some(close) = cache.instrument_expiry_close(&underlying_id)
+                && close.ts_init <= ts_now
+            {
+                anyhow::bail!(
+                    "Cannot deliver {underlying_id}: underlying expired at {}",
+                    close.ts_init
+                );
+            }
+
+            if futures_style {
                 let currency = underlying_instrument.settlement_currency();
                 anyhow::ensure!(
                     matches!(account.as_deref(), Some(AccountAny::Margin(margin)) if margin.balance_total(Some(currency)).is_some()),
@@ -397,7 +478,8 @@ impl OrderMatchingEngine {
         Self::validate_account_instrument(account_type, underlying_instrument)?;
         if let Some(expiration) = underlying_instrument.expiration_ns()
             && expiration != UnixNanos::default()
-            && (expiration < ts_now || (futures_style && expiration == ts_now))
+            && (expiration < ts_now
+                || ((futures_style || futures_exercise) && expiration == ts_now))
         {
             anyhow::bail!("Cannot deliver {underlying_id}: underlying expired at {expiration}");
         }

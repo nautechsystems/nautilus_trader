@@ -521,6 +521,39 @@ def test_venue_config_accepts_enum_strings_and_defaults_book_type() -> None:
     assert config.account_type == AccountType.MARGIN
     assert config.book_type == BookType.L1_MBP
     assert config.oto_trigger_mode == OtoTriggerMode.FULL
+    assert config.futures_settlement_option_ids == set()
+
+
+def test_venue_config_futures_settlement_option_ids() -> None:
+    """
+    Test the venue retains each option ID selected for futures settlement.
+    """
+    option_ids = {InstrumentId.from_str("CALL.SIM"), InstrumentId.from_str("PUT.SIM")}
+
+    config = BacktestVenueConfig(
+        name="SIM",
+        oms_type=OmsType.NETTING,
+        account_type=AccountType.MARGIN,
+        book_type=BookType.L1_MBP,
+        starting_balances=["100000 USD"],
+        futures_settlement_option_ids=option_ids,
+    )
+
+    assert config.futures_settlement_option_ids == option_ids
+
+
+def test_venue_config_rejects_settlement_option_from_a_different_venue() -> None:
+    """
+    Test the option must belong to the configured venue.
+    """
+    with pytest.raises(ValueError, match="futures_settlement_option_ids"):
+        BacktestVenueConfig(
+            name="SIM",
+            oms_type=OmsType.NETTING,
+            account_type=AccountType.MARGIN,
+            starting_balances=["100000 USD"],
+            futures_settlement_option_ids={InstrumentId.from_str("CALL.OTHER")},
+        )
 
 
 def test_venue_config_optional_params() -> None:

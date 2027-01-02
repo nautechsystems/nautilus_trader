@@ -3653,7 +3653,7 @@ fn assert_option_settlement_error(
     expected_error: &str,
     quantity: &str,
 ) {
-    let result = engine.process_option_expiry(2.into());
+    let result = engine.process_option_expiry(2.into(), None);
 
     let error = result.expect_err("Invalid option settlement inputs must fail");
     assert!(

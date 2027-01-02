@@ -668,7 +668,17 @@ impl BacktestEngine {
                 Self::schedule_funding_settlement_if_required(clock, venue, settlement_ns);
             }
             DataRef::InstrumentStatus(status) => exchange_ref.process_instrument_status(*status)?,
-            DataRef::InstrumentClose(close) => exchange_ref.process_instrument_close(*close)?,
+            DataRef::InstrumentClose(close) => {
+                exchange_ref.process_instrument_close(*close)?;
+                drop(exchange_ref);
+
+                // A physical option can trade on a different venue from its underlying
+                for (other, exchange) in venues {
+                    if *other != venue {
+                        exchange.borrow_mut().process_futures_close(*close)?;
+                    }
+                }
+            }
             DataRef::Instrument(_)
             | DataRef::IndexPrice(_)
             | DataRef::OptionGreeks(_)
@@ -898,6 +908,10 @@ impl BacktestEngine {
         ts_now: UnixNanos,
         mut settlement_scope: SettlementScope,
     ) -> anyhow::Result<()> {
+        for exchange in self.venues.values() {
+            exchange.borrow_mut().retry_option_exercises(ts_now);
+        }
+
         loop {
             self.settle_venues(ts_now, settlement_scope)?;
 

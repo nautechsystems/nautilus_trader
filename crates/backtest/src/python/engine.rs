@@ -15,7 +15,7 @@
 
 //! Python bindings for [`BacktestEngine`].
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 #[cfg(feature = "examples")]
 use std::fmt::Debug;
 
@@ -126,6 +126,10 @@ impl PyBacktestEngine {
 
     /// Adds a simulated exchange with the given parameters to the engine.
     ///
+    /// For each physical option in `futures_settlement_option_ids`, exercise requires the
+    /// underlying future's settlement for the option's effective expiry. Other options
+    /// retain their existing pricing rules.
+    ///
     /// # Liquidation parameters
     ///
     /// - `liquidation_enabled` (bool, default `False`): if margin liquidation should be
@@ -178,6 +182,7 @@ impl PyBacktestEngine {
             liquidation_cancel_open_orders = true,
             order_priority_reset_policy = OrderPriorityResetPolicy::PriceChange,
             defer_option_settlement = true,
+            futures_settlement_option_ids = None,
         )
     )]
     #[expect(
@@ -223,6 +228,7 @@ impl PyBacktestEngine {
         liquidation_cancel_open_orders: bool,
         order_priority_reset_policy: OrderPriorityResetPolicy,
         defer_option_settlement: bool,
+        futures_settlement_option_ids: Option<BTreeSet<InstrumentId>>,
     ) -> PyResult<()> {
         let leverages: AHashMap<InstrumentId, Decimal> =
             leverages.map_or_default(|m| m.into_iter().collect());
@@ -295,6 +301,7 @@ impl PyBacktestEngine {
             .order_priority_reset_policy(order_priority_reset_policy)
             .oto_trigger_mode(oto_trigger_mode)
             .defer_option_settlement(defer_option_settlement)
+            .maybe_futures_settlement_option_ids(futures_settlement_option_ids)
             .price_protection_points(price_protection_points.unwrap_or_default())
             .liquidation_enabled(liquidation_enabled)
             .liquidation_trigger_ratio(liquidation_trigger_ratio.unwrap_or(1.0))

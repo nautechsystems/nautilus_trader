@@ -53,6 +53,9 @@ pub struct OrderMatchingEngineConfig {
     pub oto_full_trigger: bool,
     #[builder(default)]
     pub defer_option_settlement: bool,
+    /// Requires the underlying future's settlement at expiry for physical exercise.
+    #[builder(default)]
+    pub use_futures_settlement_for_exercise: bool,
     pub price_protection_points: Option<u32>,
     /// The queue-priority reset policy for successful modify commands.
     #[builder(default)]
@@ -133,6 +136,7 @@ mod tests {
         );
         assert!(!config.oto_full_trigger);
         assert!(!config.defer_option_settlement);
+        assert!(!config.use_futures_settlement_for_exercise);
         assert_eq!(config.price_protection_points, None);
     }
 
