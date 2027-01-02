@@ -527,6 +527,13 @@ impl CoinbaseExecutionClient {
             mass_status.set_report_window(start, complete);
         }
 
+        if self.fills_start.is_some() {
+            let mut lifecycle = self.lifecycle.lock();
+            for report in &order_reports {
+                lifecycle.record_open(report);
+            }
+        }
+
         mass_status.add_order_reports(order_reports);
         mass_status.add_fill_reports(fill_reports);
         mass_status.add_position_reports(position_reports);
@@ -685,7 +692,7 @@ impl CoinbaseExecutionClient {
             )
         })?;
 
-        let report =
+        let (report, ts_fill, ts_update) =
             parse_order_status_report_with_times(order, instrument, self.core.account_id, ts_init)
                 .with_context(|| {
                     format!(
@@ -694,7 +701,7 @@ impl CoinbaseExecutionClient {
                     )
                 })?;
 
-        Ok(Some(report))
+        Ok(Some((report, ts_fill, ts_update.ts_edit.is_some())))
     }
 
     fn position_report(

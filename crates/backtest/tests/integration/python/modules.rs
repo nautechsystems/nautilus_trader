@@ -184,6 +184,45 @@ fn extract_native_simulation_module(
     }))
 }
 
+fn extract_conflicting_simulation_module(
+    _py: Python<'_>,
+    obj: &Bound<'_, PyAny>,
+) -> PyResult<SimulationModuleHandle> {
+    let binding = obj.extract::<PyRef<'_, NativeSimulationModuleBinding>>()?;
+    Ok(SimulationModuleHandle::new(NativeRustSimulationModule {
+        calls: binding.calls.clone(),
+    }))
+}
+
+#[rstest]
+fn test_register_simulation_module_extractor_rejects_only_a_conflicting_extractor() {
+    Python::initialize();
+
+    Python::attach(|py| {
+        register_simulation_module_extractor::<NativeSimulationModuleBinding>(
+            py,
+            extract_native_simulation_module,
+        )
+        .unwrap();
+
+        let duplicate = register_simulation_module_extractor::<NativeSimulationModuleBinding>(
+            py,
+            extract_native_simulation_module,
+        );
+        let conflict = register_simulation_module_extractor::<NativeSimulationModuleBinding>(
+            py,
+            extract_conflicting_simulation_module,
+        );
+
+        assert!(duplicate.is_ok());
+        assert_eq!(
+            conflict.unwrap_err().to_string(),
+            "A different simulation module extractor is already registered for \
+             'NativeSimulationModuleTest'"
+        );
+    });
+}
+
 #[rstest]
 fn test_registered_native_simulation_module_dispatch() {
     Python::initialize();

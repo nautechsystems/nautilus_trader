@@ -87,9 +87,9 @@ Raw HTTP clients preserve caller-provided parameters, and Spot WebSocket orders 
 See the `bin/` directory for example usage:
 
 ```bash
-cargo run --bin kraken-http-spot-raw
-cargo run --bin kraken-http-spot-public
-cargo run --bin kraken-ws-spot-data
+cargo run --bin kraken-http-spot-raw --features examples
+cargo run --bin kraken-http-spot-public --features examples
+cargo run --bin kraken-ws-spot-data --features examples
 ```
 
 ## Documentation

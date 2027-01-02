@@ -6,8 +6,8 @@ The domain model is shared with the Python package, which runs user components
 on the same Rust engine through PyO3.
 
 :::warning
-The Rust API is under active development. Method signatures and trait
-requirements may change between releases.
+Method signatures and trait requirements can change between `0.x` minor releases.
+See [Versioning](../getting_started/versioning.md) for API stability and deprecation rules.
 :::
 
 ## System implementations

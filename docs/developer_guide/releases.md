@@ -237,6 +237,13 @@ allows build suffixes, so also verify that the prerelease suffix matches exactly
 The Python version drives the `v<python-version>` release tag. Versions ending
 in `aN`, `bN`, or `rcN` create a GitHub pre-release. Final versions create a normal release.
 
+During development, append `-dev` to the next Rust crate version (for example, `0.72.0-dev`).
+Keep `[workspace.package].version` and the versions of all local dependencies in
+`[workspace.dependencies]` in sync. After each change, use Cargo to refresh both the root
+`Cargo.lock` and `crates/adapters/lighter/fuzz/pornin/Cargo.lock`.
+The release preflight on `master` and the crates.io publish script reject `-dev` in crate versions
+and local dependency requirements.
+
 ## Crates.io publishing
 
 The `build` workflow publishes Cargo crates from the `publish-cargo-crates` job. The job uses
@@ -285,6 +292,10 @@ Wrong trusted-publishing repositories and checksum or sparse-index mismatches al
 ### Pre-release (on `develop`)
 
 - [ ] Finalize `RELEASES.md`: review all items, remove empty sections
+- [ ] Check [Versioning](../getting_started/versioning.md) for notice periods, trading behavior changes,
+  and data migrations
+- [ ] Remove `-dev` from the Rust crate [versions](#versioning) and refresh both lockfiles
+- [ ] Check the release publish plan with `GITHUB_REF=refs/heads/master bash scripts/ci/publish-cargo-crates.sh --check`
 - [ ] Check the Python package and workspace crate [versions](#versioning) and run `make check-package-version`
 - [ ] Ensure crates.io Trusted Publishing is configured for every crate that CI publishes:
   `bash scripts/ci/check-crates-io-trusted-publishing.sh`
@@ -323,6 +334,7 @@ Wrong trusted-publishing repositories and checksum or sparse-index mismatches al
 - [ ] Add horizontal separator `---` below the completed release
 - [ ] Add the next version template at the top of `RELEASES.md` (see below)
 - [ ] Set the next release version in `python/pyproject.toml` and `NAUTILUS_VERSION` in `crates/core/build.rs`
+- [ ] Set the next Rust crate [versions](#versioning) with `-dev` and refresh both lockfiles
 - [ ] Run `make check-package-version`
 - [ ] Bump crate versions in tutorial and how-to `Cargo.toml` snippets
   (`docs/concepts/rust.md`, `docs/how_to/run_rust_backtest.md`,
@@ -330,7 +342,15 @@ Wrong trusted-publishing repositories and checksum or sparse-index mismatches al
 
 ## Release notes
 
-This section documents the standards for writing release notes in `RELEASES.md`.
+Compare with the previous stable release, including changes announced in release candidates.
+In `RELEASES.md`, report changes to trading results even when signatures stay the same.
+Use the relevant section and link to longer migration instructions as needed.
+
+- For backtests, identify the inputs that trigger a different result and how the result changes.
+  For example, a fill model correction can change which orders fill at the same timestamp.
+- For live trading, name the affected venues or order types and any action users must take before restart.
+- For incompatible storage changes, identify the supported source formats, migration steps, and how to
+  verify the result before switching to the new data.
 
 ### Sections
 
@@ -366,12 +386,13 @@ New features and user-visible improvements.
 
 ### Breaking Changes
 
-Changes that may break existing code.
+Changes that require users to update code, configuration, or stored data, or adapt to a change in
+documented behavior.
 
 **Format**:
 
 ```markdown
-- Removed `nautilus_trader.analysis.statistics` subpackage - must import from `nautilus_trader.analysis`
+- Removed the `old_name` keyword deprecated in 2.1.0. Use `new_name` instead
 - Renamed `BinanceAccountType.USDT_FUTURE` to `USDT_FUTURES`
 - Changed `start` parameter to required for `Actor` data request methods
 ```
@@ -380,6 +401,8 @@ Changes that may break existing code.
 
 - Start with "Removed", "Renamed", or "Changed".
 - Explain migration path briefly.
+- Cite any prior notice. For urgent exceptions, explain why, who the change affects, and what users
+  must do before upgrading.
 
 ### Security
 
@@ -448,17 +471,24 @@ Changes to guides and examples.
 
 ### Deprecations
 
-Features marked for removal.
+In the release notes and API documentation, name the deprecated feature, the first stable version
+with the notice, and the migration steps. Never name a removal version in notices or warnings.
+
+- In Python, emit a `DeprecationWarning` with the deprecation version and migration steps when you
+  can detect use. Test that the old call still works and warns.
+- In Rust, mark the public item with `#[deprecated(since = "0.72.0", note = "Use new_name instead")]`.
+  Use the crate version that introduces the deprecation and give the replacement in the note.
+- If there is no item to deprecate, announce the change and migration steps in the release notes.
 
 **Format**:
 
 ```markdown
-- Deprecated `some_config_option`; disable (`False`) to maintain consistent behavior. Will be removed in future version
+- Deprecated the `old_name` keyword in 2.1.0. Use `new_name` instead. It may be removed in a future version
 ```
 
-**Guidelines**:
-
-- Explain migration path and provide alternatives.
+For covered APIs, verify the [deprecation period](../getting_started/versioning.md#deprecation-period)
+before a breaking change. Only an urgent exception can shorten it. If there was no notice, verify
+that the grace period or an urgent exception applies.
 
 ## Attribution
 

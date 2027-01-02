@@ -126,24 +126,28 @@ harness = false
 [[bin]]
 name = "binance-spot-http-public"
 path = "bin/http_public.rs"
+required-features = ["examples"]
 doc = false
 test = false
 
 [[bin]]
 name = "binance-spot-ws-data"
 path = "bin/ws_spot_data.rs"
+required-features = ["examples"]
 doc = false
 test = false
 
 [[bin]]
 name = "binance-spot-http-capture-fixtures"
 path = "bin/capture_spot_http_fixtures.rs"
+required-features = ["examples"]
 doc = false
 test = false
 
 [[bin]]
 name = "binance-spot-ws-user-data-capture"
 path = "bin/capture_spot_ws_user_data.rs"
+required-features = ["examples"]
 doc = false
 test = false
 

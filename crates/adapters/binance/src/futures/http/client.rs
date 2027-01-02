@@ -3079,12 +3079,60 @@ impl BinanceFuturesHttpClient {
         working_type: Option<BinanceWorkingType>,
         good_till_date: Option<i64>,
     ) -> anyhow::Result<OrderStatusReport> {
+        self.submit_algo_order_with_post_only(
+            account_id,
+            instrument_id,
+            client_order_id,
+            order_side,
+            order_type,
+            quantity,
+            time_in_force,
+            price,
+            trigger_price,
+            reduce_only,
+            false,
+            close_position,
+            position_side,
+            activation_price,
+            callback_rate,
+            working_type,
+            good_till_date,
+        )
+        .await
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) async fn submit_algo_order_with_post_only(
+        &self,
+        account_id: AccountId,
+        instrument_id: InstrumentId,
+        client_order_id: ClientOrderId,
+        order_side: OrderSide,
+        order_type: OrderType,
+        quantity: Quantity,
+        time_in_force: TimeInForce,
+        price: Option<Price>,
+        trigger_price: Option<Price>,
+        reduce_only: bool,
+        post_only: bool,
+        close_position: bool,
+        position_side: Option<BinancePositionSide>,
+        activation_price: Option<Price>,
+        callback_rate: Option<String>,
+        working_type: Option<BinanceWorkingType>,
+        good_till_date: Option<i64>,
+    ) -> anyhow::Result<OrderStatusReport> {
         let (symbol, price_precision, size_precision) =
             self.execution_precisions_by_id(instrument_id)?;
 
         let binance_side = BinanceSide::try_from(order_side)?;
         let binance_order_type = order_type_to_binance_futures(order_type)?;
-        let binance_tif = BinanceTimeInForce::try_from(time_in_force)?;
+
+        let binance_tif = if post_only {
+            BinanceTimeInForce::Gtx
+        } else {
+            BinanceTimeInForce::try_from(time_in_force)?
+        };
 
         let requires_trigger_price = matches!(
             order_type,

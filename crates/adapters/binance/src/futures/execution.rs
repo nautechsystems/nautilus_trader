@@ -712,6 +712,7 @@ impl BinanceFuturesExecutionClient {
                     client_order_id,
                     venue_order_id: None,
                     operation: PendingOperation::Place,
+                    cancel_identity: None,
                 },
             );
 
@@ -738,7 +739,7 @@ impl BinanceFuturesExecutionClient {
         self.spawn_task("submit_order", async move {
             let result = if use_algo_api {
                 http_client
-                    .submit_algo_order(
+                    .submit_algo_order_with_post_only(
                         account_id,
                         instrument_id,
                         client_order_id,
@@ -749,6 +750,7 @@ impl BinanceFuturesExecutionClient {
                         price,
                         trigger_price,
                         reduce_only,
+                        post_only,
                         close_position,
                         position_side,
                         activation_price,
@@ -918,6 +920,7 @@ impl BinanceFuturesExecutionClient {
                     client_order_id,
                     venue_order_id,
                     operation: PendingOperation::Cancel,
+                    cancel_identity: None,
                 },
             );
 
@@ -1567,6 +1570,13 @@ fn determine_futures_order_lifetime(
     use_gtd: bool,
     ts_now: UnixNanos,
 ) -> Result<FuturesOrderLifetime, OrderDeniedReason> {
+    if post_only
+        && is_algo_order_type(order_type)
+        && matches!(time_in_force, TimeInForce::Ioc | TimeInForce::Fok)
+    {
+        return Err(OrderDeniedReason::unsupported_post_only());
+    }
+
     if time_in_force != TimeInForce::Gtd {
         return Ok(FuturesOrderLifetime {
             time_in_force,
@@ -1576,7 +1586,7 @@ fn determine_futures_order_lifetime(
 
     if !use_gtd {
         log::warn!(
-            "Binance Futures GTD submitted as GTC because use_gtd=false. Enable manage_gtd_expiry on the submitting strategy"
+            "Binance Futures omits goodTillDate because use_gtd=false. Enable manage_gtd_expiry on the submitting strategy"
         );
         return Ok(FuturesOrderLifetime {
             time_in_force: TimeInForce::Gtc,
@@ -7426,6 +7436,72 @@ pub(super) mod tests {
     }
 
     #[rstest]
+    #[case::usdm(BinanceProductType::UsdM, "BTCUSDT-PERP.BINANCE", "0.001")]
+    #[case::coinm(BinanceProductType::CoinM, "BTCUSD_260925.BINANCE", "1")]
+    fn test_submit_conditional_limit_denies_incompatible_post_only(
+        #[case] product_type: BinanceProductType,
+        #[case] instrument_id: &str,
+        #[case] quantity: &str,
+        #[values(OrderType::StopLimit, OrderType::LimitIfTouched)] order_type: OrderType,
+        #[values(OrderSide::Buy, OrderSide::Sell)] side: OrderSide,
+        #[values(TimeInForce::Ioc, TimeInForce::Fok, TimeInForce::Gtd)] time_in_force: TimeInForce,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let (mut client, cache) = test_execution_client_for_product(
+            format!("http://{}", listener.local_addr().unwrap()),
+            product_type,
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        client.emitter.set_sender(tx);
+        let mut builder = OrderTestBuilder::new(order_type);
+        builder
+            .instrument_id(InstrumentId::from(instrument_id))
+            .side(side)
+            .quantity(Quantity::from(quantity))
+            .price(Price::from("50000.0"))
+            .trigger_price(Price::from("50000.0"))
+            .trigger_type(TriggerType::MarkPrice)
+            .time_in_force(time_in_force)
+            .post_only(true);
+
+        if time_in_force == TimeInForce::Gtd {
+            builder.expire_time(UnixNanos::from_seconds(2_000_000_000));
+        }
+
+        let order = builder.build();
+        let command = SubmitOrder::from_order(
+            &order,
+            client.core.trader_id,
+            Some(*BINANCE_CLIENT_ID),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+        );
+        let command_id = command.command_id;
+        cache
+            .borrow_mut()
+            .add_order(order.clone(), None, None, false)
+            .unwrap();
+
+        client.submit_order(command).unwrap();
+
+        let ExecutionEvent::Order(OrderEventAny::Denied(denied)) = rx.try_recv().unwrap() else {
+            panic!("Expected OrderDenied");
+        };
+
+        assert_eq!(denied.client_order_id, order.client_order_id());
+        assert_eq!(denied.causation_id, Some(command_id));
+        assert_eq!(denied.reason.as_str(), "UNSUPPORTED_POST_ONLY");
+        assert_eq!(
+            rx.try_recv().unwrap_err(),
+            tokio::sync::mpsc::error::TryRecvError::Empty
+        );
+        assert!(client.pending_tasks.is_empty());
+        assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    }
+
+    #[rstest]
     fn test_unsupported_order_type_denies_the_batch_with_a_list_reason() {
         let (mut client, cache) = test_execution_client("http://127.0.0.1:1".to_string());
         let instrument_id = InstrumentId::from("BTCUSDT-PERP.BINANCE");
@@ -7525,6 +7601,13 @@ pub(super) mod tests {
     pub(in crate::futures) fn test_execution_client(
         base_url_http: String,
     ) -> (BinanceFuturesExecutionClient, Rc<RefCell<Cache>>) {
+        test_execution_client_for_product(base_url_http, BinanceProductType::UsdM)
+    }
+
+    fn test_execution_client_for_product(
+        base_url_http: String,
+        product_type: BinanceProductType,
+    ) -> (BinanceFuturesExecutionClient, Rc<RefCell<Cache>>) {
         let cache = Rc::new(RefCell::new(Cache::default()));
         let core = ExecutionClientCore::new(
             TraderId::from("TESTER-001"),
@@ -7537,7 +7620,7 @@ pub(super) mod tests {
             cache.clone(),
         );
         let config = BinanceExecutionClientConfig {
-            product_type: BinanceProductType::UsdM,
+            product_type,
             base_url_http: Some(base_url_http),
             use_ws_trading: false,
             api_key: Some("test_api_key".into()),

@@ -1161,6 +1161,24 @@ fn test_decode_ohlcv_msg() {
 }
 
 #[rstest]
+fn test_decode_ohlcv_msg_with_partial_undef_price_returns_error() {
+    let msg = dbn::OhlcvMsg {
+        hd: dbn::RecordHeader::new::<dbn::OhlcvMsg>(dbn::rtype::OHLCV_1S, 1, 1, 1_000_000_000),
+        open: 100 * 1_000_000_000,
+        high: dbn::UNDEF_PRICE,
+        low: 99 * 1_000_000_000,
+        close: 101 * 1_000_000_000,
+        volume: 10,
+    };
+
+    let instrument_id = InstrumentId::from("ESM4.GLBX");
+    let err = decode_ohlcv_msg(&msg, instrument_id, 2, Some(0.into()), true)
+        .expect_err("partially undefined OHLCV prices must return an error instead of panicking");
+
+    assert!(err.to_string().contains("same precision"));
+}
+
+#[rstest]
 fn test_decode_definition_msg_equity() {
     let path = test_data_path().join("test_data.definition.equity.dbn.zst");
     let mut dbn_stream = Decoder::from_zstd_file(path)

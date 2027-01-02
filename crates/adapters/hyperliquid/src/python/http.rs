@@ -13,7 +13,7 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use std::collections::HashMap;
+use std::{collections::HashMap, str::FromStr};
 
 use nautilus_core::python::{IntoPyObjectNautilusExt, to_pyvalue_err};
 use nautilus_model::{
@@ -135,9 +135,10 @@ impl HyperliquidHttpClient {
     ///
     /// This is required for generating reports with the correct account ID.
     #[pyo3(name = "set_account_id")]
-    fn py_set_account_id(&mut self, account_id: &str) {
-        let account_id = AccountId::from(account_id);
+    fn py_set_account_id(&mut self, account_id: &str) -> PyResult<()> {
+        let account_id = AccountId::new_checked(account_id).map_err(to_pyvalue_err)?;
         self.set_account_id(account_id);
+        Ok(())
     }
 
     /// Gets the user address derived from the private key (if client has credentials).
@@ -571,7 +572,10 @@ impl HyperliquidHttpClient {
         instrument_id: Option<&str>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.clone();
-        let instrument_id = instrument_id.map(InstrumentId::from);
+        let instrument_id = instrument_id
+            .map(InstrumentId::from_str)
+            .transpose()
+            .map_err(to_pyvalue_err)?;
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let account_address = client.get_account_address().map_err(to_pyvalue_err)?;
@@ -611,8 +615,14 @@ impl HyperliquidHttpClient {
         client_order_id: Option<&str>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.clone();
-        let venue_order_id = venue_order_id.map(VenueOrderId::from);
-        let client_order_id = client_order_id.map(ClientOrderId::from);
+        let venue_order_id = venue_order_id
+            .map(VenueOrderId::new_checked)
+            .transpose()
+            .map_err(to_pyvalue_err)?;
+        let client_order_id = client_order_id
+            .map(ClientOrderId::new_checked)
+            .transpose()
+            .map_err(to_pyvalue_err)?;
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             if venue_order_id.is_none() && client_order_id.is_none() {
@@ -675,7 +685,10 @@ impl HyperliquidHttpClient {
         instrument_id: Option<&str>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.clone();
-        let instrument_id = instrument_id.map(InstrumentId::from);
+        let instrument_id = instrument_id
+            .map(InstrumentId::from_str)
+            .transpose()
+            .map_err(to_pyvalue_err)?;
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let account_address = client.get_account_address().map_err(to_pyvalue_err)?;
@@ -725,7 +738,10 @@ impl HyperliquidHttpClient {
         instrument_id: Option<&str>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.clone();
-        let instrument_id = instrument_id.map(InstrumentId::from);
+        let instrument_id = instrument_id
+            .map(InstrumentId::from_str)
+            .transpose()
+            .map_err(to_pyvalue_err)?;
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let account_address = client.get_account_address().map_err(to_pyvalue_err)?;
@@ -832,7 +848,10 @@ impl HyperliquidHttpClient {
         instrument_id: Option<&str>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let client = self.clone();
-        let instrument_id = instrument_id.map(InstrumentId::from);
+        let instrument_id = instrument_id
+            .map(InstrumentId::from_str)
+            .transpose()
+            .map_err(to_pyvalue_err)?;
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let account_address = client.get_account_address().map_err(to_pyvalue_err)?;

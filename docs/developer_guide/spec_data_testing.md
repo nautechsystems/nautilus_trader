@@ -1286,7 +1286,11 @@ Historical book delta, quote, trade, and bar requests default to a one-hour look
 requests default to seven days. Use timezone-aware datetimes for `request_start` and `request_end`.
 An unset start uses the default lookback before `request_end`, or before now when the end is unset.
 Both bounds must be at or before the actor's current time, and the start must be at or before the end.
-Set `request_limit` to include a record limit in the request.
+
+`DataTester` passes `request_limit` to the adapter for these historical requests.
+Instrument and book snapshot requests omit `request_start`, `request_end`, and `request_limit`.
+For snapshots, `book_depth` specifies the requested number of levels. Check whether the adapter
+honors the requested limit or depth.
 
 | Parameter                     | Type                 | Default  | Affected groups |
 | ----------------------------- | -------------------- | -------- | --------------- |
@@ -1321,7 +1325,7 @@ Set `request_limit` to include a record limit in the request.
 | `book_type`                   | `BookType`           | `L2_MBP` | 2               |
 | `book_depth`                  | `PositiveInt?`       | `None`   | 2               |
 | `book_interval_ms`            | `PositiveInt`        | `1000`   | 2               |
-| `book_levels_to_print`        | `PositiveInt`        | `10`     | 2               |
+| `book_levels_to_print`        | `NonNegativeInt`     | `10`     | 2               |
 | `manage_book`                 | `bool`               | `True`   | 2               |
 | `log_data`                    | `bool`               | `True`   | All             |
 | `log_events`                  | `bool`               | `True`   | All             |

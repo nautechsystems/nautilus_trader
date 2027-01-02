@@ -634,7 +634,8 @@ archive fallback after a live-definition 404.
   applies only to trades.
 - **Shard filtering**: Historical orders, fills, positions, and live settlements have no shard-query
   filter. Low-level callers must filter returned records by `exchange_index` before reconciliation.
-  A single-order response must also match the client's account and shard.
+  A single-order response must also match the client's account and shard. Recovery also requires
+  the requested venue order ID.
 - **Atomicity**: Cursor pages and separate source reads do not form an atomic snapshot. Repeat a
   request at the handoff when point-in-time completeness is required.
 - **Position handoff**: For complete position history, page through live positions with
@@ -642,6 +643,8 @@ archive fallback after a live-definition 404.
   and ticker. A settled position can remain live after its last update predates the cutoff.
 - **Settlement records**: `/portfolio/settlements` contains only settled positions still in the live
   data set. Archived positions do not expose the same settlement-record fields.
+- **Conflicting settlement records**: `get_all_settlements` keeps one copy of equal records for a
+  shard and ticker. Records that differ fail the request and any recovery that needs it.
 
 ### Bars
 
@@ -839,7 +842,23 @@ the account net but cannot reserve a strategy position against an external fill.
   until it resolves, the client stops, or the client explicitly reconnects. Stop and explicit
   reconnect fence queued work from the old transport generation; do not assume that cancellation
   survives reconnection.
-- **Command params**: Batch cancel and cancel-all reject nonempty command parameters.
+- **Per-order denial**: In batch cancel and cancel-all, an owned order whose cancellation fails
+  initial validation or preparation receives `OrderCancelDenied`. The other cancellations continue
+  to dispatch. Without an active connection, every owned order is denied and no request is sent.
+- **Closed and duplicate orders**: Batch cancel denies an order that is already closed. It resolves
+  each entry separately, so a second entry for an order whose cancellation is in flight is denied.
+- **Command params**: Batch cancel and cancel-all deny every owned order when the command has
+  nonempty parameters.
+
+Repeating a command never sends the same order or cancellation twice:
+
+- **Repeated batch cancel**: Each child command ID identifies one cancellation. A repeat skips
+  pending and dispatched cancellations, and processes the others again.
+- **Repeated cancel-all**: The `causation_id`, or the command ID when it is unset, identifies the
+  command. A repeat sends nothing, and returns an error while an order that it denied is still open.
+  To cancel that order, send a new command, which takes a new snapshot.
+- **Repeated order list**: A repeat of the command ID sends nothing, and returns an error if every
+  child was denied or rejected.
 
 #### Modification and cancellation
 
@@ -854,7 +873,7 @@ the account net but cannot reserve a strategy position against an external fill.
 - **Price changes and quantity increases**: Use `amend` with the requested total, including fills.
   Expiry and client identity are preserved.
 - **Unsupported changes**: Trigger-price and expiration-only changes are unsupported. Modification
-  and cancellation reject nonempty command parameters.
+  and cancellation deny nonempty command parameters.
 - **Market close**: After `close_time`, Kalshi rejects all order operations, including cancellation,
   with HTTP 409 `market_inactive` and cancels resting orders shortly after close. The adapter
   reports the rejection as `OrderRejected`, `OrderModifyRejected`, or `OrderCancelRejected`.
@@ -896,16 +915,20 @@ managing an uncertain modification or cancellation again.
   or `OrderCancelDenied` with reason `VALIDATION_FAILED: <detail>` and the command ID in
   `causation_id`.
 - **Ownership failures**: Commands whose ownership cannot be established fail without an order
-  event.
+  event. When only some orders in a batch cancel are not owned, the client processes the owned
+  orders and returns an error that lists the others.
 - **Shutdown**: Shutdown denies orders still in admission.
 - **Connection changes**: A connection change before transmission stops the queued write. A
   session change also stops a single reduce-only submission; a reduce-only list child is checked
   only at admission. Submissions receive `OrderRejected`, and modifications or cancellations
   receive matching denials. Retry proven-unsent commands after the client
-  reconnects, or after readiness returns for a reduce-only session change.
+  reconnects, or after readiness returns for a reduce-only session change. To retry cancel-all, send
+  a new command.
 - **Uncertain outcomes**: Timeouts, cancellation after transmission, malformed success responses,
   and other uncertain outcomes retain order identity, command context, and funds for recovery. They
-  do not create a rejection. Reconcile venue evidence before retrying.
+  do not create a rejection. A missing REST order or a `404` response alone never establishes
+  rejection. Reconcile venue evidence before retrying. For single post-only limit orders, see
+  [Post-only crosses](#post-only-crosses).
 - **Unresolved commands**: An unresolved outcome has no automatic expiry or operator override.
   Expiry alone never releases an ambiguous hold. The outcome can block writes after an explicit
   reconnect and keep `is_connected()` false, preventing a `LiveNode` restart.
@@ -1070,11 +1093,6 @@ explains the rounding mechanics; it does not establish `fee_cost` semantics.
 - **Incomplete passes**: Each pass applies the order, fill, and position evidence that REST reports,
   even when some notices still await coverage. Readiness returns only after a pass covers every
   notice. Conflicting order terms remain pending across retries until REST covers them.
-- **Post-only crosses**: When Create Order confirms a post-only cross, the adapter emits one
-  `OrderRejected` with `due_post_only=true` and releases the order's hold. The rejection covers a
-  matching `PostOnlyCrossCancel` notice even if it arrived first and REST omits the order. The
-  notice alone cannot reject the create. All other order, fill, and position evidence still
-  requires normal coverage.
 - **Continuous order flow**: When a pass covers every notice received before it started its REST
   reads, it clears those notices and advances its history window. Later notices that still lack
   coverage wait for the next pass. The window stays bounded while a strategy submits and cancels
@@ -1089,6 +1107,34 @@ explains the rounding mechanics; it does not establish `fee_cost` semantics.
   cancellation is held, each pass fails and retries until REST shows those fills.
 - **Position-only fills**: A fill that only a position notice reports does not hold a cancellation.
   `OrderCanceled` can then come before that fill, which applies to the canceled order.
+
+#### Post-only crosses
+
+When Create Order confirms a post-only cross, the adapter emits one `OrderRejected` with
+`due_post_only=true` and releases the reservation unless venue evidence already establishes the
+order. The rejection covers a matching `PostOnlyCrossCancel` notice even if the notice arrives
+first and REST omits the order.
+
+For a single post-only limit order with an unknown submission outcome, recovery can emit the
+same rejection and release the reservation only when all of the following conditions hold.
+
+- **Create Order**: The request must no longer be pending. A retained HTTP `2xx` reply blocks
+  notice-based rejection even if the body is malformed. Order IDs in the reply can also rule
+  out rejection of other submissions. A `duplicate_client_order_id` response requires ordinary
+  reconciliation.
+- **Private notice**: The `PostOnlyCrossCancel` notice must identify both the client and venue
+  order IDs, match the account scope and submitted terms, and show a canceled order with
+  nothing filled or remaining.
+- **Recovery checks**: The pass must start its REST reads after the notice and stay on one
+  connection. Recovery must cover all other notices and pass the usual consistency checks.
+  The adapter reconciles any REST order matching either ID normally, even a canceled order
+  with no fills. A linked fill, conflicting identity, or unapplied report also blocks rejection.
+  Order or fill evidence from an earlier failed pass can still block rejection.
+
+A rejection can reach the strategy before recovery finishes. If publication then stops, the
+adapter keeps the reservation released but does not restore readiness. If both the Create Order
+reply and the private notice are lost, the order can remain `Submitted` indefinitely with its
+reservation held.
 
 #### Recovered orders
 

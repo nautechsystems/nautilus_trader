@@ -413,10 +413,8 @@ impl DeribitHttpClient {
     /// Fetches user trades from Deribit and converts them to Nautilus `FillReport`.
     /// Automatically paginates through all results using time-cursor advancement.
     ///
-    /// Every instrument is in scope. A trade whose instrument is not cached is an unresolved
-    /// historical record and fails this request. A trade for a cached instrument that cannot be
-    /// parsed, including a commission outside the representable money range, also fails the
-    /// request. No fill reports are returned.
+    /// When no instrument is specified, every instrument is in scope. In-scope trades inside the
+    /// request window require a cached instrument.
     ///
     /// # Strategy
     /// - Uses `/private/get_user_trades_by_instrument_and_time` when instrument is provided
@@ -426,8 +424,11 @@ impl DeribitHttpClient {
     ///
     /// Returns an error if:
     /// - The request fails.
-    /// - A trade for a cached instrument cannot be parsed.
-    /// - An in-scope trade inside the request window cannot be resolved.
+    /// - Pagination cannot cover the request window.
+    /// - A trade that cannot be excluded by the filters has invalid required data or cannot be
+    ///   converted to a fill report, including its commission.
+    /// - An in-scope trade inside the request window has no cached instrument.
+    /// - Copies of the same trade for the same order contain conflicting fill data.
     #[pyo3(name = "request_fill_reports")]
     #[pyo3(signature = (account_id, instrument_id=None, start=None, end=None))]
     fn py_request_fill_reports<'py>(

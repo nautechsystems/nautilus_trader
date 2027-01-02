@@ -5,7 +5,8 @@
 Set up a Python 3.13-3.15 environment and install the package:
 
 ```bash
-pip install -U --pre nautilus_trader
+python -m pip install -U --pre nautilus_trader
+python -m pip install numpy pandas
 ```
 
 PyPI publishes NautilusTrader 2.x as `2.0.0rcN` pre-releases. Include `--pre` until `2.0.0` is
@@ -15,7 +16,10 @@ released. Confirm the install with:
 python -c "import nautilus_trader; print(nautilus_trader.__version__)"
 ```
 
-See the [Installation](installation) guide for platform support and source builds.
+The quickstart uses NumPy and pandas. The wheel does not install them.
+See [Installation](installation) for platform support and
+[matching examples to your build](installation#match-examples-to-your-build).
+Before upgrading, check [Versioning](versioning.md) for compatibility and deprecation rules.
 
 ## 2. Run the quickstart
 
@@ -40,6 +44,11 @@ order book imbalance, grid market making) once the engine mechanics are clear.
 - **Building adapters** - see the [Developer guide](../developer_guide/).
 
 ## Backtesting API levels
+
+The low-level and high-level tutorials on `develop` require a
+[matching build](installation#match-examples-to-your-build). The `2.0.0rc12` wheel lacks
+`TwapAlgorithm` for the low-level tutorial and `EmaCross` for the high-level tutorial.
+The quickstart defines its own Python strategy and needs neither class.
 
 NautilusTrader provides two API levels for backtesting:
 

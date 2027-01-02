@@ -119,24 +119,27 @@ toml = { workspace = true }
 name = "websocket"
 harness = false
 
-# Run with `cargo run -p nautilus-deribit --bin deribit-http-public`
+# Run with `cargo run -p nautilus-deribit --bin deribit-http-public --features examples`
 [[bin]]
 name = "deribit-http-public"
 path = "bin/http_public.rs"
+required-features = ["examples"]
 doc = false
 test = false
 
-# Run with `cargo run -p nautilus-deribit --bin deribit-http-private`
+# Run with `cargo run -p nautilus-deribit --bin deribit-http-private --features examples`
 [[bin]]
 name = "deribit-http-private"
 path = "bin/http_private.rs"
+required-features = ["examples"]
 doc = false
 test = false
 
-# Run with `cargo run -p nautilus-deribit --bin deribit-ws-data`
+# Run with `cargo run -p nautilus-deribit --bin deribit-ws-data --features examples`
 [[bin]]
 name = "deribit-ws-data"
 path = "bin/ws_data.rs"
+required-features = ["examples"]
 doc = false
 test = false
 

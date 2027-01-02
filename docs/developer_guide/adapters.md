@@ -425,6 +425,9 @@ invariants, and no mandatory categories that the adapter does not use.
 | 9.4  | Operations          | Document recovery, troubleshooting, and any venue behavior an operator must understand.        |
 | 9.5  | Final verification  | Verify links, generated output, examples, and the focused documentation checks.                |
 
+For adapters with a public Python package, add an `automodule` page under `docs/api_reference/adapters/`
+and list it in that directory's `index.md` toctree. Include public constants with `autodata`.
+
 **Exit**: A user can configure, test, operate, and diagnose the adapter without reading its source.
 
 ## Rust adapter patterns
@@ -525,6 +528,14 @@ redaction or zeroization conventions.
 - Treat serialization as plaintext. `SecretString` uses the underlying string for wire-format
   compatibility, so never serialize a config, credential, or authentication model for diagnostics.
 - Do not use ordinary `SecretString` equality to verify attacker-controlled secrets. It is not constant-time.
+- Do not move secrets into `Box<str>` or `Box<[u8]>`. Shrinking spare capacity can reallocate the buffer
+  and leave an unzeroized copy in freed memory. Use `SecretString` or `Zeroizing<Vec<u8>>`. The
+  [Nautilus conventions hook](https://github.com/nautechsystems/nautilus_trader/blob/develop/.pre-commit-hooks/check_nautilus_conventions.sh)
+  rejects these types in adapters. If the value is not a secret, or its buffer cannot shrink, add
+  `// box-ok: <reason>` to the line, or alone on the line above.
+- Before you build or decode a secret, allocate a zeroizing buffer with enough capacity for the full
+  value. Growth can leave a partial copy in freed memory, and a decoder that returns its own buffer
+  can drop partial output when it fails.
 - Borrow plaintext through `expose_secret()` only at the signing, encoding, or transport boundary
   that needs it.
 - Consume with `into_inner()` only to transfer ownership. If the receiving API requires `String`, create the

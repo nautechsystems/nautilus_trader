@@ -325,6 +325,22 @@ pub fn parse_ws_liquidation(
 }
 
 /// Parses an order book depth message into [`OrderBookDeltas`].
+///
+/// A snapshot returns a `Clear` followed by one `Add` per level, all with `F_SNAPSHOT`.
+/// An empty snapshot returns only the `Clear`.
+///
+/// Sizes are rounded to the instrument's size precision. An incremental level produces an
+/// `Update` for a positive size or a `Delete` for a zero size at its price and side.
+///
+/// Each price level delta carries `F_MBP`. The final delta of each batch carries `F_LAST`.
+///
+/// # Errors
+///
+/// Returns an error if:
+/// - The timestamp or a book level is invalid.
+/// - The update ID or sequence is negative.
+/// - A snapshot contains a level whose parsed size is zero.
+/// - An incremental message contains no levels.
 pub fn parse_orderbook_deltas(
     msg: &BybitWsOrderbookDepthMsg,
     instrument: &InstrumentAny,
@@ -373,10 +389,10 @@ pub fn parse_orderbook_deltas(
             exact_price,
         )?;
 
-        let action = if size.is_zero() {
-            BookAction::Delete
-        } else if is_snapshot {
+        let action = if is_snapshot {
             BookAction::Add
+        } else if size.is_zero() {
+            BookAction::Delete
         } else {
             BookAction::Update
         };
@@ -805,6 +821,7 @@ pub fn parse_ws_order_status_report(
         order.trigger_direction,
         &order.trigger_price,
         &order.last_price_on_created,
+        None,
     )?;
     let order_type = parse_bybit_order_type(
         order.order_type,
@@ -1545,13 +1562,21 @@ mod tests {
         let deltas = parse_orderbook_deltas(&msg, &instrument, TS).unwrap();
 
         assert_eq!(deltas.instrument_id, instrument.id());
-        assert_eq!(deltas.deltas.len(), 5);
-        assert_eq!(deltas.deltas[0].action, BookAction::Clear);
-        assert!(
+        let snapshot_flag = RecordFlag::F_SNAPSHOT as u8;
+        let level_flags = snapshot_flag | RecordFlag::F_MBP as u8;
+        assert_eq!(
             deltas
                 .deltas
                 .iter()
-                .all(|delta| RecordFlag::F_SNAPSHOT.matches(delta.flags))
+                .map(|delta| (delta.action, delta.flags))
+                .collect::<Vec<_>>(),
+            [
+                (BookAction::Clear, snapshot_flag),
+                (BookAction::Add, level_flags),
+                (BookAction::Add, level_flags),
+                (BookAction::Add, level_flags),
+                (BookAction::Add, level_flags | RecordFlag::F_LAST as u8),
+            ],
         );
         assert_eq!(
             deltas.deltas[1].order.price,
@@ -1564,10 +1589,6 @@ mod tests {
         let last = deltas.deltas.last().unwrap();
         assert_eq!(last.order.side, OrderSide::Sell.into());
         assert_eq!(last.order.price, instrument.make_price(27451.50));
-        assert_eq!(
-            last.flags & RecordFlag::F_LAST as u8,
-            RecordFlag::F_LAST as u8
-        );
     }
 
     #[rstest]
@@ -1582,8 +1603,35 @@ mod tests {
 
         assert_eq!(deltas.deltas.len(), 1);
         assert_eq!(deltas.deltas[0].action, BookAction::Clear);
-        assert!(RecordFlag::F_SNAPSHOT.matches(deltas.deltas[0].flags));
-        assert!(RecordFlag::F_LAST.matches(deltas.deltas[0].flags));
+        assert_eq!(
+            deltas.deltas[0].flags,
+            RecordFlag::F_SNAPSHOT as u8 | RecordFlag::F_LAST as u8,
+        );
+    }
+
+    #[rstest]
+    #[case::zero_bid(&[0], &[])]
+    #[case::zero_ask(&[], &[1])]
+    #[case::all_zero(&[0, 1], &[0, 1])]
+    fn parse_orderbook_snapshot_rejects_zero_size(#[case] bids: &[usize], #[case] asks: &[usize]) {
+        let instrument = linear_instrument();
+        let mut msg: BybitWsOrderbookDepthMsg =
+            serde_json::from_str(&load_test_json("ws_orderbook_snapshot.json")).unwrap();
+
+        for &index in bids {
+            msg.data.b[index][1] = "0".to_string();
+        }
+
+        for &index in asks {
+            msg.data.a[index][1] = "0".to_string();
+        }
+
+        let err = parse_orderbook_deltas(&msg, &instrument, TS).unwrap_err();
+
+        assert_eq!(
+            format!("{err:#}"),
+            "failed to construct OrderBookDelta from Bybit book level: invalid `Quantity` for 'order.size' not positive, was 0.000",
+        );
     }
 
     #[rstest]
@@ -1599,20 +1647,15 @@ mod tests {
         assert_eq!(bid.action, BookAction::Update);
         assert_eq!(bid.order.side, OrderSide::Buy.into());
         assert_eq!(bid.order.size, instrument.make_qty(0.400, None));
+        assert_eq!(bid.flags, RecordFlag::F_MBP as u8);
 
         let ask = &deltas.deltas[1];
-        assert!(
-            deltas
-                .deltas
-                .iter()
-                .all(|delta| !RecordFlag::F_SNAPSHOT.matches(delta.flags))
-        );
         assert_eq!(ask.action, BookAction::Delete);
         assert_eq!(ask.order.side, OrderSide::Sell.into());
         assert_eq!(ask.order.size, instrument.make_qty(0.0, None));
         assert_eq!(
-            ask.flags & RecordFlag::F_LAST as u8,
-            RecordFlag::F_LAST as u8
+            ask.flags,
+            RecordFlag::F_MBP as u8 | RecordFlag::F_LAST as u8,
         );
     }
 

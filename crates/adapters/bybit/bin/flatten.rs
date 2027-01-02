@@ -21,7 +21,7 @@
 //!
 //! Run with:
 //! ```bash
-//! cargo run -p nautilus-bybit --bin bybit-flatten
+//! cargo run -p nautilus-bybit --bin bybit-flatten --features examples
 //! ```
 //!
 //! Environment variables (any of):

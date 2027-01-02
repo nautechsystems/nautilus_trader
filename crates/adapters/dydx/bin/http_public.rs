@@ -21,19 +21,19 @@
 //! Usage:
 //! ```bash
 //! # Test against testnet (default)
-//! cargo run --bin dydx-http-public -p nautilus-dydx
+//! cargo run --bin dydx-http-public --features examples -p nautilus-dydx
 //!
 //! # Test against mainnet
-//! cargo run --bin dydx-http-public -p nautilus-dydx -- --mainnet
+//! cargo run --bin dydx-http-public --features examples -p nautilus-dydx -- --mainnet
 //!
 //! # Test specific symbol
-//! cargo run --bin dydx-http-public -p nautilus-dydx -- --symbol ETH-USD
+//! cargo run --bin dydx-http-public --features examples -p nautilus-dydx -- --symbol ETH-USD
 //!
 //! # Show instrument summary (grouped by type and base asset)
-//! cargo run --bin dydx-http-public -p nautilus-dydx -- --summary
+//! cargo run --bin dydx-http-public --features examples -p nautilus-dydx -- --summary
 //!
 //! # Custom URL via environment variable
-//! DYDX_HTTP_URL=https://indexer.dydx.trade cargo run --bin dydx-http-public -p nautilus-dydx
+//! DYDX_HTTP_URL=https://indexer.dydx.trade cargo run --bin dydx-http-public --features examples -p nautilus-dydx
 //! ```
 
 use std::{collections::HashMap, env};

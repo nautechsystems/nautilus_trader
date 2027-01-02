@@ -75,6 +75,9 @@ allowance flags from the same generator.
 `make clippy-strict-audit` uses `--force-warn` to report candidate lints even at deliberately allowed
 sites; findings do not fail that audit.
 
+Cargo links every `[[bin]]` of a package before it runs that package's integration tests. Give an
+adapter binary that no test runs `required-features = ["examples"]`, so test builds skip it.
+
 ### All-targets checks in pre-flight
 
 `make pre-flight` runs `check-all-targets` for the host with HyperSync and SBE enabled. On Linux,

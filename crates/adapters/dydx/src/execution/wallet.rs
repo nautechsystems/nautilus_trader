@@ -49,7 +49,7 @@ const BECH32_PREFIX_DYDX: &str = "dydx";
 pub struct Wallet {
     /// Raw private key bytes (32 bytes for secp256k1).
     /// Stored separately because `SigningKey` doesn't implement Clone or expose bytes.
-    private_key_bytes: Zeroizing<Box<[u8]>>,
+    private_key_bytes: Zeroizing<Box<[u8]>>, // box-ok: allocated at exact length
     /// Pre-computed dYdX address (bech32 encoded).
     #[zeroize(skip)]
     address: String,

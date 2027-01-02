@@ -650,6 +650,30 @@ pub(super) struct Shared {
     pub events: tokio::sync::mpsc::UnboundedSender<KalshiWsEvent>,
 }
 
+impl Shared {
+    pub(super) fn is_desired(&self, topic: &str) -> bool {
+        self.state
+            .lock()
+            .expect("client state lock is not poisoned")
+            .desired
+            .contains_key(topic)
+    }
+
+    pub(super) fn confirm_desired(&self, topic: &str, args: &KalshiSubscription) {
+        let desired = self
+            .state
+            .lock()
+            .expect("client state lock is not poisoned")
+            .desired
+            .get(topic)
+            == Some(args);
+
+        if desired {
+            self.subscriptions.confirm_subscribe(topic);
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct ClientState {
     pub desired: BTreeMap<String, KalshiSubscription>,

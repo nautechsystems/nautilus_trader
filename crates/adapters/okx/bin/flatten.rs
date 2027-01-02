@@ -21,7 +21,7 @@
 //!
 //! Run with:
 //! ```text
-//! cargo run -p nautilus-okx --bin okx-flatten
+//! cargo run -p nautilus-okx --bin okx-flatten --features examples
 //! ```
 //!
 //! Environment variables:

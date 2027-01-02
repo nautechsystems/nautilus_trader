@@ -91,6 +91,7 @@ from nautilus_trader.model import TradeId
 from nautilus_trader.model import TraderId
 from nautilus_trader.model import TradeTick
 from nautilus_trader.model import Venue
+from nautilus_trader.trading import ExecutionAlgorithm
 from nautilus_trader.trading import Strategy
 from tests.providers import TestInstrumentProvider
 from tests.unit.common.actor import TestActor
@@ -1767,5 +1768,44 @@ def test_option_chain_subscription_sources(component_type: type) -> None:
         assert tuple(signature.parameters) == OPTION_CHAIN_SUBSCRIPTION_PARAMETERS
         assert signature.parameters["leg_source"].kind is inspect.Parameter.KEYWORD_ONLY
         assert signature.parameters["params"].kind is inspect.Parameter.KEYWORD_ONLY
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("wildcard", ["*", "?"])
+@pytest.mark.parametrize("component_type", [DataActor, Strategy, ExecutionAlgorithm])
+def test_custom_data_and_signal_wildcard_topics_raise_value_error(
+    component_type: type,
+    wildcard: str,
+) -> None:
+    """
+    Reject wildcard topics in custom data and signal operations instead of panicking.
+    """
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True, run_analysis=False))
+    component = component_type()
+    if component_type is Strategy:
+        engine.add_strategy(component)
+    elif component_type is ExecutionAlgorithm:
+        engine.add_exec_algorithm(component)
+    else:
+        engine.add_actor(component)
+
+    wildcard_type = DataType(f"Custom{wildcard}Type")
+    custom_data = nautilus_trader.model.CustomData(wildcard_type, Signal("sig", "1", 1, 1))
+    try:
+        engine.run(streaming=True)
+
+        with pytest.raises(ValueError, match="invalid characters"):
+            component.publish_data(wildcard_type, custom_data)
+
+        with pytest.raises(ValueError, match="invalid characters"):
+            component.publish_signal(f"bad{wildcard}signal", "1")
+
+        if component_type is not ExecutionAlgorithm:
+            with pytest.raises(ValueError, match="invalid characters"):
+                component.subscribe_data(wildcard_type)
+
+            with pytest.raises(ValueError, match="invalid characters"):
+                component.unsubscribe_data(wildcard_type)
     finally:
         engine.dispose()

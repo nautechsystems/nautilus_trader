@@ -308,3 +308,27 @@ def test_sandbox_exec_tester_uses_simulated_exec_and_runs(
     assert "data_client_args" in captured
     assert "exec_client_args" not in captured
     assert captured["run_called"] is True
+
+
+def test_sandbox_config_rejects_invalid_default_account_id() -> None:
+    """
+    Reject invalid derived account IDs and accept an explicit valid one.
+    """
+    venue = Venue.from_str("-SIM")
+    balances = [Money(100000.0, Currency.from_str("USD"))]
+
+    with pytest.raises(ValueError, match=r"AccountId|issuer|empty|invalid"):
+        SandboxExecutionClientConfig(
+            venue=venue,
+            starting_balances=balances,
+        )
+
+    explicit_account_id = AccountId.from_str("SIM-001")
+
+    config = SandboxExecutionClientConfig(
+        venue=venue,
+        starting_balances=balances,
+        account_id=explicit_account_id,
+    )
+
+    assert config.account_id == explicit_account_id

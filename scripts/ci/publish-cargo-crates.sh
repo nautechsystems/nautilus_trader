@@ -126,17 +126,29 @@ consumer_seed_lock="${work_dir}/consumer-seed.lock"
 
 cargo metadata --no-deps --format-version=1 > "$metadata_file"
 
-jq -r '
+release=false
+if [[ "$publish_mode" == publish || "${GITHUB_REF:-}" == refs/heads/master ]]; then
+  release=true
+fi
+
+jq -r --argjson release "$release" '
   def crates_io_publishable:
     .publish == null or (.publish | index("crates-io"));
 
+  def check_version($version):
+    if $release and any($version | split(",")[]; split("+")[0] | endswith("-dev")) then
+      error("Cannot release \(.name) \($version). Remove -dev from workspace crate and dependency versions.")
+    else . end;
+
   [.packages[]
     | select(.source == null and crates_io_publishable)
+    | check_version(.version)
     | {
         name,
         version,
         deps: ([.dependencies[]
           | select(.path != null)
+          | check_version(.req)
           | .name
         ] | unique)
       }

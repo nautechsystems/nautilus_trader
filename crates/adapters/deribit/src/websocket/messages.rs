@@ -866,45 +866,54 @@ pub struct DeribitUserTradeMsg {
     pub profit_loss: Option<Decimal>,
 }
 
-// HTTP history and edit replies decode the same trade with different field requirements
-#[derive(Debug, Deserialize)]
-#[serde(remote = "DeribitUserTradeMsg")]
-pub(super) struct DeribitUserTradeNotification {
-    trade_id: String,
-    order_id: String,
-    instrument_name: Ustr,
-    direction: String,
-    #[serde(deserialize_with = "deserialize_decimal_token_borrowed")]
-    price: Decimal,
-    #[serde(deserialize_with = "deserialize_decimal_token_borrowed")]
-    amount: Decimal,
-    #[serde(deserialize_with = "deserialize_decimal_token_borrowed")]
-    fee: Decimal,
-    fee_currency: String,
-    timestamp: u64,
-    trade_seq: u64,
-    #[serde(default)]
-    liquidity: String,
-    #[serde(default)]
-    order_type: String,
-    #[serde(deserialize_with = "deserialize_decimal_token_or_zero_borrowed")]
-    index_price: Decimal,
-    #[serde(deserialize_with = "deserialize_decimal_token_or_zero_borrowed")]
-    mark_price: Decimal,
-    tick_direction: i8,
-    state: String,
-    label: Option<String>,
-    #[serde(default)]
-    reduce_only: bool,
-    #[serde(default)]
-    post_only: bool,
-    liquidation: Option<String>,
-    #[serde(
-        default,
-        deserialize_with = "deserialize_optional_decimal_token_borrowed"
-    )]
-    profit_loss: Option<Decimal>,
+macro_rules! deribit_user_trade_decoder {
+    ($visibility:vis $name:ident, $deserialize_economics:literal) => {
+        #[derive(Debug, Deserialize)]
+        #[serde(remote = "DeribitUserTradeMsg")]
+        $visibility struct $name {
+            trade_id: String,
+            order_id: String,
+            instrument_name: Ustr,
+            direction: String,
+            #[serde(deserialize_with = $deserialize_economics)]
+            price: Decimal,
+            #[serde(deserialize_with = $deserialize_economics)]
+            amount: Decimal,
+            #[serde(deserialize_with = $deserialize_economics)]
+            fee: Decimal,
+            fee_currency: String,
+            timestamp: u64,
+            trade_seq: u64,
+            #[serde(default)]
+            liquidity: String,
+            #[serde(default)]
+            order_type: String,
+            #[serde(deserialize_with = "deserialize_decimal_token_or_zero_borrowed")]
+            index_price: Decimal,
+            #[serde(deserialize_with = "deserialize_decimal_token_or_zero_borrowed")]
+            mark_price: Decimal,
+            tick_direction: i8,
+            state: String,
+            label: Option<String>,
+            #[serde(default)]
+            reduce_only: bool,
+            #[serde(default)]
+            post_only: bool,
+            liquidation: Option<String>,
+            #[serde(
+                default,
+                deserialize_with = "deserialize_optional_decimal_token_borrowed"
+            )]
+            profit_loss: Option<Decimal>,
+        }
+    };
 }
+
+deribit_user_trade_decoder!(
+    pub(super) DeribitUserTradeNotification,
+    "deserialize_decimal_token_borrowed"
+);
+deribit_user_trade_decoder!(pub(crate) DeribitUserTradeHistory, "decimal::deserialize_json");
 
 /// Portfolio/margin message from user.portfolio subscription.
 #[derive(Clone, Debug, Deserialize)]

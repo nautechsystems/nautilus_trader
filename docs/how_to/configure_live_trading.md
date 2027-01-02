@@ -39,9 +39,12 @@ behavior and Ctrl+C (SIGINT) support.
 
 ## LiveNodeConfig
 
-`LiveNodeConfig` owns the node's core component settings. Register data and execution clients with
-`LiveNode.builder(...)`, not through client dictionaries on this config. For background on config
-defaults and `Option<T>` semantics, see
+`LiveNodeConfig` owns the node's core component settings. Register clients directly with
+`LiveNode.builder(...)`, or set `data_clients` and `exec_clients` on the config and pass it to
+`LiveNode.build(...)` or `LiveNodeBuilder.from_config(...)`. Supply the corresponding
+`data_factories` and `exec_factories` for configs without an importable factory.
+See [Client registration](../developer_guide/python_adapters.md#register-clients-with-the-node)
+for factory lookup and routing. For background on defaults and `Option<T>` semantics, see
 the [Configuration](../concepts/configuration.md) concept guide.
 
 ```python
@@ -79,7 +82,7 @@ builder = LiveNodeBuilder.from_config("My Node", config)
 | `trader_id`                   | "TRADER-001" | Unique trader identifier (name-tag format); the tag must be unique across nodes. |
 | `instance_id`                 | `None`       | Optional unique instance identifier.                                             |
 | `timeout_connection_secs`     | 60.0         | Connection timeout in seconds.                                                   |
-| `timeout_reconciliation_secs` | 30.0         | Reconciliation timeout in seconds.                                               |
+| `timeout_reconciliation_secs` | 30.0         | Timeout for startup reconciliation and each continuous report collection.        |
 | `timeout_portfolio_secs`      | 10.0         | Portfolio initialization timeout.                                                |
 | `timeout_disconnection_secs`  | 10.0         | Disconnection timeout.                                                           |
 | `delay_post_stop_secs`        | 10.0         | Delay for residual events after stopping.                                        |
@@ -149,8 +152,9 @@ result?;
 Set `CacheConfig.flush_on_start = true` to clear the attached backing instead of restoring it. A
 Postgres backing clears only the node's trader rows.
 
-Python injects the same database config through `LiveNodeBuilder`. The node constructs and owns the
-adapter when it starts:
+For native clients, Python injects the same database config through `LiveNodeBuilder`. The node
+constructs and owns the adapter when it starts. Nodes with custom Python clients cannot use a
+cache database backing in either launch mode because their callbacks require an asyncio loop.
 
 ```python
 from nautilus_trader.common import Environment
@@ -276,7 +280,10 @@ node = (
     .with_external_msgbus_factory(redis_config)
     .build()
 )
-node.run()
+try:
+    node.run()
+finally:
+    node.dispose()
 ```
 
 Existing code can continue passing `RedisMessageBusFactory(redis_config)` to
@@ -294,14 +301,16 @@ fields and Python custom-data registration.
 
 ## Multi-venue configuration
 
-A node can connect to multiple clients. This example registers Binance spot and USD-M futures data
-clients before building the node:
+A node can connect to multiple venues or register multiple clients for one venue. This example
+registers Binance Spot and USD-M futures data clients. It selects public JSON streams for Spot
+because the default SBE streams require Ed25519 credentials.
 
 ```python
 from nautilus_trader.adapters.binance import BinanceDataClientConfig
 from nautilus_trader.adapters.binance import BinanceDataClientFactory
 from nautilus_trader.adapters.binance import BinanceEnvironment
 from nautilus_trader.adapters.binance import BinanceProductType
+from nautilus_trader.adapters.binance import BinanceSpotMarketDataMode
 from nautilus_trader.common import Environment
 from nautilus_trader.live import LiveNode
 from nautilus_trader.model import TraderId
@@ -318,6 +327,7 @@ node = (
         BinanceDataClientConfig(
             product_type=BinanceProductType.SPOT,
             environment=BinanceEnvironment.LIVE,
+            spot_market_data_mode=BinanceSpotMarketDataMode.Json,
         ),
     )
     .add_data_client(
@@ -331,6 +341,11 @@ node = (
     .build()
 )
 ```
+
+Both clients use the `BINANCE` venue. A venue route selects only one client. Pass
+`client_id=ClientId("BINANCE_SPOT")` or `client_id=ClientId("BINANCE_FUTURES")` when requesting
+or subscribing to data so the command reaches the intended market. Import `ClientId` from
+`nautilus_trader.model`.
 
 ## ExecutionEngine configuration
 
@@ -378,6 +393,13 @@ Continuous reconciliation keeps runtime execution state aligned after startup by
 in-flight orders, polling open orders, checking position status, and auditing own order books.
 Configure the loop with these settings. For runtime state-transition rules, retry coordination,
 and caveats, see [Runtime checks](../concepts/execution/reconciliation.md#runtime-checks).
+
+`submission_recovery_policy` defaults to `SubmissionRecoveryPolicy.RETAIN_UNRESOLVED`.
+When automatic recovery exhausts its retries, an unacknowledged submission can remain unresolved
+until a later venue event or report arrives. If retained submissions remain unresolved after
+`delay_post_stop_secs`, shutdown returns an error. See
+[Terminal reconciliation provenance](../concepts/execution/policies.md#terminal-reconciliation-provenance)
+for pending cancels, updates, and local resolution.
 
 | Setting                              | Default        | Description                                                                                                                                                                                    |
 | ------------------------------------ | -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

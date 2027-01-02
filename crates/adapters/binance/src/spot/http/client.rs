@@ -134,6 +134,7 @@ use crate::{
         enums::{
             BinanceCancelReplaceMode, BinanceOrderResponseType, BinanceSpotOrderType,
             order_type_to_binance_spot, time_in_force_to_binance_spot,
+            validate_conditional_post_only,
         },
         sbe::{
             generated::symbol_status::SymbolStatus,
@@ -4115,6 +4116,7 @@ impl BinanceSpotHttpClient {
     /// Returns an error if:
     /// - The instrument is not cached.
     /// - The order type or time-in-force is unsupported.
+    /// - `post_only` is `true` for `OrderType::StopLimit` or `OrderType::LimitIfTouched`.
     /// - Stop orders are submitted without a trigger price.
     /// - The request fails or SBE decoding fails.
     #[expect(clippy::too_many_arguments)]
@@ -4191,6 +4193,15 @@ impl BinanceSpotHttpClient {
             None
         };
 
+        if quote_quantity && binance_order_type != BinanceSpotOrderType::Market {
+            return Err(Self::command_validation_error(
+                "quoteOrderQty is only supported for MARKET orders",
+            ));
+        }
+
+        validate_conditional_post_only(order_type, post_only)
+            .map_err(|e| Self::command_validation_error(e.to_string()))?;
+
         let qty_str = quantity.to_string();
         let price_str = price.map(|p| p.to_string());
         let stop_price_str = trigger_price.map(|p| p.to_string());
@@ -4198,12 +4209,6 @@ impl BinanceSpotHttpClient {
             .filter(|qty| *qty < quantity)
             .map(|qty| qty.to_string());
         let client_id_str = encode_broker_id(&client_order_id, BINANCE_NAUTILUS_SPOT_BROKER_ID);
-
-        if quote_quantity && binance_order_type != BinanceSpotOrderType::Market {
-            return Err(Self::command_validation_error(
-                "quoteOrderQty is only supported for MARKET orders",
-            ));
-        }
 
         let (base_qty, quote_qty) = if quote_quantity {
             (None, Some(qty_str.as_str()))

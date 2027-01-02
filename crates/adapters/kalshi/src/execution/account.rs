@@ -77,6 +77,10 @@ impl AccountLedger {
             .remove(&ReservationId::Client(client_order_id));
     }
 
+    pub(super) fn client_reservation(&self, id: ClientOrderId) -> Option<Decimal> {
+        self.reservations.get(&ReservationId::Client(id)).copied()
+    }
+
     pub(super) fn has_external(&self, venue_order_id: VenueOrderId) -> bool {
         self.reservations
             .contains_key(&ReservationId::Venue(venue_order_id))

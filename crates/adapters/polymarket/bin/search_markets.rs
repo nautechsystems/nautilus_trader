@@ -22,8 +22,8 @@
 //! # Usage
 //!
 //! ```sh
-//! cargo run -p nautilus-polymarket --bin polymarket-search-markets
-//! cargo run -p nautilus-polymarket --bin polymarket-search-markets -- "world cup"
+//! cargo run -p nautilus-polymarket --bin polymarket-search-markets --features examples
+//! cargo run -p nautilus-polymarket --bin polymarket-search-markets --features examples -- "world cup"
 //! ```
 
 use std::sync::Arc;

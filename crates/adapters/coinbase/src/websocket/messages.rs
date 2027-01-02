@@ -321,6 +321,8 @@ pub struct WsOrderUpdate {
     pub reject_reason: String,
     #[serde(default)]
     pub total_value_after_fees: String,
+    #[serde(default)]
+    pub limit_price: Option<String>,
 }
 
 /// Heartbeat event.

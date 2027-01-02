@@ -902,6 +902,7 @@ mod tests {
             cancel_reason: String::new(),
             reject_reason: String::new(),
             total_value_after_fees: String::new(),
+            limit_price: None,
         };
         update.creation_time = String::new();
 
@@ -1023,6 +1024,7 @@ mod tests {
             cancel_reason: String::new(),
             reject_reason: String::new(),
             total_value_after_fees: String::new(),
+            limit_price: None,
         };
 
         let instrument = test_instrument();

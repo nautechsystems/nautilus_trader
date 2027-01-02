@@ -19,7 +19,7 @@ use jiff::Timestamp;
 use nautilus_core::python::{IntoPyObjectNautilusExt, to_pyvalue_err};
 use nautilus_model::{
     data::BarType,
-    identifiers::{AccountId, InstrumentId},
+    identifiers::{AccountId, InstrumentId, Symbol},
     instruments::InstrumentAny,
     python::instruments::{instrument_any_to_pyobject, pyobject_to_instrument_any},
 };
@@ -156,8 +156,8 @@ impl DydxHttpClient {
     /// Gets an instrument from the cache by `InstrumentId`.
     #[pyo3(name = "get_instrument")]
     fn py_get_instrument(&self, py: Python<'_>, symbol: &str) -> PyResult<Option<Py<PyAny>>> {
-        use nautilus_model::identifiers::Symbol;
-        let instrument_id = InstrumentId::new(Symbol::new(symbol), *DYDX_VENUE);
+        let symbol = Symbol::new_checked(symbol).map_err(to_pyvalue_err)?;
+        let instrument_id = InstrumentId::new(symbol, *DYDX_VENUE);
         let instrument = self.get_instrument(&instrument_id);
         match instrument {
             Some(inst) => Ok(Some(instrument_any_to_pyobject(py, inst)?)),

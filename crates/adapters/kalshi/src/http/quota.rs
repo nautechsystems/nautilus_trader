@@ -165,17 +165,12 @@ impl KalshiQuota {
     }
 
     pub(super) fn set_basic_limits(&self) -> Result<(), KalshiHttpError> {
+        let Limits { read, write, .. } = Limits::basic();
         self.set_limits(
             &AccountLimits {
                 usage_tier: ApiUsageTier::Basic,
-                read: BucketLimit {
-                    refill_rate: BASIC_READ_TOKENS_PER_SEC.into(),
-                    bucket_capacity: BASIC_READ_TOKENS_PER_SEC.into(),
-                },
-                write: BucketLimit {
-                    refill_rate: BASIC_WRITE_TOKENS_PER_SEC.into(),
-                    bucket_capacity: BASIC_WRITE_TOKENS_PER_SEC.into(),
-                },
+                read,
+                write,
                 grants: Vec::new(),
             },
             0,
@@ -208,7 +203,7 @@ impl KalshiQuota {
         let meter = self.meter.lock().expect("quota lock is not poisoned");
         meter.require_write_limits()?;
 
-        let size = meter.write.bucket_capacity as u128 / meter.cost(charge);
+        let size = meter.limits.write.bucket_capacity as u128 / meter.cost(charge);
         let size =
             usize::try_from(size)
                 .ok()
@@ -226,10 +221,10 @@ impl Display for KalshiQuota {
         write!(
             f,
             "Read {}/s, capacity {}; write {}/s, capacity {}; limits loaded {}, costs loaded {}",
-            meter.read.refill_rate,
-            meter.read.bucket_capacity,
-            meter.write.refill_rate,
-            meter.write.bucket_capacity,
+            meter.limits.read.refill_rate,
+            meter.limits.read.bucket_capacity,
+            meter.limits.write.refill_rate,
+            meter.limits.write.bucket_capacity,
             meter.limits_loaded,
             meter.costs.is_some()
         )
@@ -301,26 +296,15 @@ fn limits_ttl(limits: &AccountLimits, unix_ms: i64) -> Result<Duration, KalshiHt
 }
 
 #[derive(Debug)]
-struct Meter<C: Clock> {
-    clock: C,
+struct Limits {
     read: BucketLimit,
     write: BucketLimit,
     balance: BucketLimit,
-    buckets: HashMap<Bucket, Balance<C::Instant>>,
-    tier: Option<ApiUsageTier>,
-    override_limits: Option<AccountLimits>,
-    fallback_tier: Option<ApiUsageTier>,
-    costs: Option<EndpointCosts>,
-    costs_refreshed: Option<C::Instant>,
-    limits_loaded: bool,
-    refreshed: Option<C::Instant>,
-    ttl: Duration,
 }
 
-impl<C: Clock> Meter<C> {
-    fn new(clock: C) -> Self {
+impl Limits {
+    fn basic() -> Self {
         Self {
-            clock,
             read: BucketLimit {
                 refill_rate: BASIC_READ_TOKENS_PER_SEC.into(),
                 bucket_capacity: BASIC_READ_TOKENS_PER_SEC.into(),
@@ -333,12 +317,42 @@ impl<C: Clock> Meter<C> {
                 refill_rate: 1,
                 bucket_capacity: 1,
             },
+        }
+    }
+
+    fn get(&self, bucket: Bucket) -> &BucketLimit {
+        match bucket {
+            Bucket::Read => &self.read,
+            Bucket::Balance => &self.balance,
+            Bucket::Write(_) | Bucket::Auto => &self.write,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Meter<C: Clock> {
+    clock: C,
+    limits: Limits,
+    buckets: HashMap<Bucket, Balance<C::Instant>>,
+    tier: Option<ApiUsageTier>,
+    override_limits: Option<AccountLimits>,
+    fallback_tier: Option<ApiUsageTier>,
+    costs: Option<(EndpointCosts, C::Instant)>,
+    limits_loaded: bool,
+    refreshed: Option<C::Instant>,
+    ttl: Duration,
+}
+
+impl<C: Clock> Meter<C> {
+    fn new(clock: C) -> Self {
+        Self {
+            clock,
+            limits: Limits::basic(),
             buckets: HashMap::new(),
             tier: None,
             override_limits: None,
             fallback_tier: None,
             costs: None,
-            costs_refreshed: None,
             limits_loaded: false,
             refreshed: None,
             ttl: DISCOVERY_TTL,
@@ -369,8 +383,8 @@ impl<C: Clock> Meter<C> {
     fn set_limits(&mut self, limits: &AccountLimits, unix_ms: i64) -> Result<(), KalshiHttpError> {
         let ttl = limits_ttl(limits, unix_ms)?;
         self.update_balances();
-        self.read = limits.read.clone();
-        self.write = limits.write.clone();
+        self.limits.read = limits.read.clone();
+        self.limits.write = limits.write.clone();
         self.tier = Some(limits.usage_tier.clone());
 
         let rate = if matches!(
@@ -386,7 +400,7 @@ impl<C: Clock> Meter<C> {
             1
         };
 
-        self.balance = BucketLimit {
+        self.limits.balance = BucketLimit {
             refill_rate: rate,
             bucket_capacity: rate,
         };
@@ -409,35 +423,28 @@ impl<C: Clock> Meter<C> {
             return Err(KalshiHttpError::Quota("invalid venue endpoint costs"));
         }
 
-        self.costs = Some(costs);
-        self.costs_refreshed = Some(self.clock.now());
+        self.costs = Some((costs, self.clock.now()));
         Ok(())
     }
 
     fn discovery_failed(&mut self) {
         self.update_balances();
 
-        self.read = BucketLimit {
-            refill_rate: BASIC_READ_TOKENS_PER_SEC.into(),
-            bucket_capacity: BASIC_READ_TOKENS_PER_SEC.into(),
-        };
+        let Limits {
+            read,
+            write,
+            balance,
+        } = Limits::basic();
+        self.limits.read = read;
+        self.limits.balance = balance;
 
         if self.override_limits.is_none() {
-            self.write = BucketLimit {
-                refill_rate: BASIC_WRITE_TOKENS_PER_SEC.into(),
-                bucket_capacity: BASIC_WRITE_TOKENS_PER_SEC.into(),
-            };
+            self.limits.write = write;
         }
-
-        self.balance = BucketLimit {
-            refill_rate: 1,
-            bucket_capacity: 1,
-        };
 
         self.clamp_balances();
         self.limits_loaded = false;
         self.costs = None;
-        self.costs_refreshed = None;
         self.refreshed = Some(self.clock.now());
         self.ttl = Duration::from_secs(5);
     }
@@ -487,7 +494,7 @@ impl<C: Clock> Meter<C> {
         let mut wait = Duration::ZERO;
 
         for key in &keys {
-            let limit = self.limit(*key).clone();
+            let limit = self.limits.get(*key);
             if cost > limit.bucket_capacity as u128 {
                 return Err(KalshiHttpError::Quota(
                     "request token cost exceeds bucket capacity",
@@ -497,8 +504,8 @@ impl<C: Clock> Meter<C> {
             let balance = self
                 .buckets
                 .entry(*key)
-                .or_insert_with(|| Balance::new(&limit, now));
-            balance.refill(&limit, now);
+                .or_insert_with(|| Balance::new(limit, now));
+            balance.refill(limit, now);
             let missing = (cost * TOKEN_SCALE).saturating_sub(balance.tokens);
             let nanos = missing.div_ceil(limit.refill_rate as u128);
             let nanos = u64::try_from(nanos)
@@ -535,14 +542,17 @@ impl<C: Clock> Meter<C> {
     }
 
     fn costs_expired(&self) -> bool {
-        self.costs_refreshed.is_some_and(|last| {
-            let elapsed: u64 = self.clock.now().duration_since(last).into();
+        self.costs.as_ref().is_some_and(|(_, last)| {
+            let elapsed: u64 = self.clock.now().duration_since(*last).into();
             Duration::from_nanos(elapsed) >= DISCOVERY_TTL
         })
     }
 
     fn cost(&self, charge: &Charge) -> u128 {
-        let Some(costs) = &self.costs else { return 50 };
+        let Some((costs, _)) = &self.costs else {
+            return 50;
+        };
+
         costs
             .endpoint_costs
             .iter()
@@ -559,36 +569,16 @@ impl<C: Clock> Meter<C> {
             .map_or(costs.default_cost, |cost| cost.cost) as u128
     }
 
-    fn limit(&self, key: Bucket) -> &BucketLimit {
-        match key {
-            Bucket::Read => &self.read,
-            Bucket::Balance => &self.balance,
-            _ => &self.write,
-        }
-    }
-
     fn update_balances(&mut self) {
         let now = self.clock.now();
-
         for (key, balance) in &mut self.buckets {
-            let limit = match key {
-                Bucket::Read => &self.read,
-                Bucket::Balance => &self.balance,
-                _ => &self.write,
-            };
-
-            balance.refill(limit, now);
+            balance.refill(self.limits.get(*key), now);
         }
     }
 
     fn clamp_balances(&mut self) {
         for (key, balance) in &mut self.buckets {
-            let limit = match key {
-                Bucket::Read => &self.read,
-                Bucket::Balance => &self.balance,
-                _ => &self.write,
-            };
-
+            let limit = self.limits.get(*key);
             balance.tokens = balance
                 .tokens
                 .min(limit.bucket_capacity as u128 * TOKEN_SCALE);
@@ -995,7 +985,7 @@ mod tests {
                 .is_definitely_not_sent()
         );
         assert_eq!(
-            meter.read,
+            meter.limits.read,
             BucketLimit {
                 refill_rate: 200,
                 bucket_capacity: 200
@@ -1066,8 +1056,8 @@ mod tests {
 
         let limits = AccountLimits {
             usage_tier: "basic".into(),
-            read: meter.read.clone(),
-            write: meter.write.clone(),
+            read: meter.limits.read.clone(),
+            write: meter.limits.write.clone(),
             grants: vec![],
         };
 
@@ -1086,8 +1076,8 @@ mod tests {
 
         let limits = AccountLimits {
             usage_tier: "expert".into(),
-            read: meter.read.clone(),
-            write: meter.write.clone(),
+            read: meter.limits.read.clone(),
+            write: meter.limits.write.clone(),
             grants: vec![super::super::models::UsageGrant {
                 exchange_instance: "event_contract".into(),
                 level: "expert".into(),
@@ -1109,8 +1099,8 @@ mod tests {
 
         let limits = AccountLimits {
             usage_tier: "expert".into(),
-            read: meter.read.clone(),
-            write: meter.write.clone(),
+            read: meter.limits.read.clone(),
+            write: meter.limits.write.clone(),
             grants: vec![super::super::models::UsageGrant {
                 exchange_instance: "event_contract".into(),
                 level: "expert".into(),

@@ -17,10 +17,10 @@ use nautilus_common::{
     cache::database::CacheDatabaseFactory,
     python::cache::get_global_cache_database_factory_registry,
 };
-use nautilus_core::python::to_pyruntime_err;
+use nautilus_core::python::{to_pyruntime_err, to_pyvalue_err};
 use pyo3::prelude::*;
 
-use crate::redis::cache::RedisCacheConfig;
+use crate::redis::{cache::RedisCacheConfig, validate_redis_credentials};
 
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
 #[pymethods]
@@ -43,9 +43,10 @@ impl RedisCacheConfig {
         exponent_base: Option<u64>,
         max_delay: Option<u64>,
         factor: Option<u64>,
-    ) -> Self {
+    ) -> PyResult<Self> {
         let default = Self::default();
-        Self {
+
+        let config = Self {
             host,
             port,
             username,
@@ -57,7 +58,10 @@ impl RedisCacheConfig {
             exponent_base: exponent_base.unwrap_or(default.exponent_base),
             max_delay: max_delay.unwrap_or(default.max_delay),
             factor: factor.unwrap_or(default.factor),
-        }
+        };
+
+        validate_redis_credentials(&config).map_err(to_pyvalue_err)?;
+        Ok(config)
     }
 
     #[getter]

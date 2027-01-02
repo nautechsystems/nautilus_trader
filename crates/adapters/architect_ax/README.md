@@ -72,13 +72,13 @@ export AX_API_KEY="your-sandbox-api-key"
 export AX_API_SECRET="your-sandbox-api-secret"
 
 # HTTP client example
-cargo run -p nautilus-architect-ax --bin ax-http-public
+cargo run -p nautilus-architect-ax --bin ax-http-public --features examples
 
 # WebSocket data client example
-cargo run -p nautilus-architect-ax --bin ax-ws-data
+cargo run -p nautilus-architect-ax --bin ax-ws-data --features examples
 
 # WebSocket orders client example
-cargo run -p nautilus-architect-ax --bin ax-ws-orders
+cargo run -p nautilus-architect-ax --bin ax-ws-orders --features examples
 ```
 
 ## Documentation

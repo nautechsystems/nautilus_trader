@@ -1208,6 +1208,10 @@ impl DeribitWebSocketClient {
     }
 
     async fn send_subscribe(&self, channels: Vec<String>) -> DeribitWsResult<()> {
+        self.queue_subscribe(channels)
+    }
+
+    fn queue_subscribe(&self, channels: Vec<String>) -> DeribitWsResult<()> {
         let _guard = self.subscriptions_lock.lock();
         self.validate_book_intervals(&channels)?;
         let mut channels_to_subscribe = Vec::new();
@@ -1276,6 +1280,10 @@ impl DeribitWebSocketClient {
     }
 
     async fn send_unsubscribe(&self, channels: Vec<String>) -> DeribitWsResult<()> {
+        self.queue_unsubscribe(channels)
+    }
+
+    pub(crate) fn queue_unsubscribe(&self, channels: Vec<String>) -> DeribitWsResult<()> {
         let _guard = self.subscriptions_lock.lock();
         let mut channels_to_unsubscribe = Vec::new();
 
@@ -1451,6 +1459,23 @@ impl DeribitWebSocketClient {
     ) -> DeribitWsResult<()> {
         let channel = grouped_book_channel(instrument_id, group, depth, interval);
         self.send_unsubscribe(vec![channel]).await
+    }
+
+    pub(crate) fn queue_subscribe_book_deltas(&self, channel: &str) -> DeribitWsResult<()> {
+        self.check_channel_auth_requirement(channel)?;
+        self.queue_subscribe(vec![channel.to_owned()])
+    }
+
+    pub(crate) fn check_channel_auth_requirement(&self, channel: &str) -> DeribitWsResult<()> {
+        if DeribitWsChannel::requires_auth(channel) {
+            self.check_auth_requirement(DeribitUpdateInterval::Raw)?;
+        }
+
+        Ok(())
+    }
+
+    pub(crate) fn has_subscription_reference(&self, channel: &str) -> bool {
+        self.subscriptions_state.get_reference_count(channel) > 0
     }
 
     pub(crate) async fn unsubscribe_book_depth(
@@ -2262,7 +2287,7 @@ fn non_grouped_book_instrument(channel: &str) -> Option<&str> {
         .then_some(instrument)
 }
 
-fn grouped_book_channel(
+pub(crate) fn grouped_book_channel(
     instrument_id: InstrumentId,
     group: &str,
     depth: u32,

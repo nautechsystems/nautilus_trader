@@ -123,26 +123,29 @@ harness = false
 [[bin]]
 name = "tardis-csv"
 path = "bin/example_csv.rs"
+required-features = ["examples"]
 doc = false
 test = false
 
 [[bin]]
 name = "tardis-http"
 path = "bin/example_http.rs"
+required-features = ["examples"]
 doc = false
 test = false
 
 [[bin]]
 name = "tardis-replay"
 path = "bin/example_replay.rs"
-required-features = ["replay"]
+required-features = ["examples", "replay"]
 doc = false
 test = false
 
-# Run with `cargo run --bin stream-deltas-bench --profile bench`
+# Run with `cargo run --bin stream-deltas-bench --features examples --profile bench`
 [[bin]]
 name = "stream-deltas-bench"
 path = "bin/stream_deltas_bench.rs"
+required-features = ["examples"]
 doc = false
 test = false
 

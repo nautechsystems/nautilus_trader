@@ -13,12 +13,14 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-//! Backend bindings for identity, clock access, and streaming data in [`DataActor`](super::DataActor).
+//! Backend bindings for identity, configuration, clock, cache, system control, publishing,
+//! synthetics, subscriptions, and requests in [`DataActor`](super::DataActor).
 //!
 //! - **Native actors** use the provided implementations.
 //! - **Actors without a native core** implement the traits required by the facade methods they use.
-//! - **Native wrappers** can call `subscribe_*_native` on a core to install handlers for the
-//!   concrete registered actor type.
+//! - **Native wrappers** can call `subscribe_*_native` on a core (or
+//!   [`subscribe_component_state_native`] on the actor) to install handlers for the concrete
+//!   registered actor type.
 
 #![allow(
     clippy::missing_errors_doc,
@@ -28,31 +30,45 @@
 
 use std::{fmt::Debug, num::NonZeroUsize};
 
-use nautilus_core::Params;
+use jiff::Timestamp;
+use nautilus_core::{Params, UUID4, UnixNanos};
 use nautilus_model::{
     data::{
-        DataType,
+        CustomData, DataType,
         option_chain::{OptionChainLegSource, OptionChainReference, OptionChainSlice, StrikeRange},
     },
     enums::BookType,
-    identifiers::{ActorId, ClientId, OptionSeriesId, Venue},
+    identifiers::{ActorId, ClientId, ComponentId, OptionSeriesId, TraderId, Venue},
+    instruments::SyntheticInstrument,
 };
 #[cfg(feature = "defi")]
 use nautilus_model::{defi::Blockchain, identifiers::InstrumentId};
 
-use super::{DataActor, DataActorCore, DataActorNative, data_actor::deliver_actor};
+#[doc(hidden)]
+pub use super::data_actor::subscribe_component_state_native;
+use super::{
+    DataActor, DataActorConfig, DataActorCore, DataActorNative, data_actor::deliver_actor,
+};
+#[doc(hidden)]
+pub use crate::cache::CacheApiBackend;
 #[cfg(feature = "defi")]
 use crate::defi::switchboard::{
     get_defi_blocks_topic, get_defi_collect_topic, get_defi_flash_topic, get_defi_liquidity_topic,
     get_defi_pool_swaps_topic, get_defi_pool_topic,
 };
 use crate::{
+    cache::CacheApi,
     clock::ClockApi,
-    messages::data::{IntoBarTypes, IntoInstrumentIds},
+    messages::{
+        data::{IntoBarTypes, IntoInstrumentIds},
+        system::{QueueStateChanged, SocketStateChanged},
+    },
     msgbus::{
         ShareableMessageHandler, TypedHandler,
         switchboard::{get_instruments_pattern, get_option_chain_topic},
     },
+    runner::SystemChannel,
+    signal::Signal,
 };
 
 macro_rules! actor_callback {
@@ -82,6 +98,723 @@ where
 
     fn binding_clock(&self) -> ClockApi<'_> {
         self.core().clock_api()
+    }
+}
+
+#[doc(hidden)]
+#[diagnostic::on_unimplemented(
+    message = "this DataActor method requires a DataActorIdentityBinding implementation"
+)]
+pub trait DataActorIdentityBinding {
+    fn binding_trader_id(&self) -> Option<TraderId>;
+
+    fn binding_is_registered(&self) -> bool;
+}
+
+impl<T> DataActorIdentityBinding for T
+where
+    T: DataActorNative + ?Sized,
+{
+    fn binding_trader_id(&self) -> Option<TraderId> {
+        self.core().trader_id()
+    }
+
+    fn binding_is_registered(&self) -> bool {
+        self.core().is_registered()
+    }
+}
+
+#[doc(hidden)]
+#[diagnostic::on_unimplemented(
+    message = "this DataActor method requires a DataActorConfigBinding implementation"
+)]
+pub trait DataActorConfigBinding {
+    fn binding_config(&self) -> &DataActorConfig;
+}
+
+impl<T> DataActorConfigBinding for T
+where
+    T: DataActorNative + ?Sized,
+{
+    fn binding_config(&self) -> &DataActorConfig {
+        &self.core().config
+    }
+}
+
+/// Backend binding for [`DataActor::cache`].
+///
+/// External core-free bindings can construct a standalone [`CacheApi`] via
+/// [`CacheApi::from_backend`] with a [`CacheApiBackend`] implementation, or delegate to a native
+/// actor's [`DataActor::cache`].
+#[doc(hidden)]
+#[diagnostic::on_unimplemented(
+    message = "this DataActor method requires a DataActorCacheBinding implementation"
+)]
+pub trait DataActorCacheBinding {
+    fn binding_cache(&self) -> CacheApi<'_>;
+}
+
+impl<T> DataActorCacheBinding for T
+where
+    T: DataActorNative + ?Sized,
+{
+    fn binding_cache(&self) -> CacheApi<'_> {
+        self.core().cache_api()
+    }
+}
+
+#[doc(hidden)]
+#[diagnostic::on_unimplemented(
+    message = "this DataActor method requires a DataActorSystemBinding implementation"
+)]
+pub trait DataActorSystemBinding {
+    fn binding_shutdown_system(&self, reason: Option<String>);
+}
+
+impl<T> DataActorSystemBinding for T
+where
+    T: DataActorNative + ?Sized,
+{
+    fn binding_shutdown_system(&self, reason: Option<String>) {
+        self.core().shutdown_system(reason);
+    }
+}
+
+#[doc(hidden)]
+#[diagnostic::on_unimplemented(
+    message = "this DataActor method requires a DataActorPublishBinding implementation"
+)]
+pub trait DataActorPublishBinding {
+    fn binding_publish_data(&self, data_type: &DataType, data: &CustomData);
+
+    fn binding_publish_signal(&self, name: &str, value: String, ts_event: UnixNanos);
+}
+
+impl<T> DataActorPublishBinding for T
+where
+    T: DataActorNative + ?Sized,
+{
+    fn binding_publish_data(&self, data_type: &DataType, data: &CustomData) {
+        self.core().publish_data(data_type, data);
+    }
+
+    fn binding_publish_signal(&self, name: &str, value: String, ts_event: UnixNanos) {
+        self.core().publish_signal(name, value, ts_event);
+    }
+}
+
+#[doc(hidden)]
+#[diagnostic::on_unimplemented(
+    message = "this DataActor method requires a DataActorSyntheticBinding implementation"
+)]
+pub trait DataActorSyntheticBinding {
+    fn binding_add_synthetic(&self, synthetic: SyntheticInstrument) -> anyhow::Result<()>;
+
+    fn binding_update_synthetic(&self, synthetic: SyntheticInstrument) -> anyhow::Result<()>;
+}
+
+impl<T> DataActorSyntheticBinding for T
+where
+    T: DataActorNative + ?Sized,
+{
+    fn binding_add_synthetic(&self, synthetic: SyntheticInstrument) -> anyhow::Result<()> {
+        self.core().add_synthetic(synthetic)
+    }
+
+    fn binding_update_synthetic(&self, synthetic: SyntheticInstrument) -> anyhow::Result<()> {
+        self.core().update_synthetic(synthetic)
+    }
+}
+
+#[cfg(feature = "live")]
+#[doc(hidden)]
+#[diagnostic::on_unimplemented(
+    message = "this DataActor method requires a DataActorSocketReconnectBinding implementation"
+)]
+pub trait DataActorSocketReconnectBinding {
+    fn binding_reconnect_socket(&self, client_id: ClientId, endpoint: &str) -> anyhow::Result<()>;
+}
+
+#[cfg(feature = "live")]
+impl<T> DataActorSocketReconnectBinding for T
+where
+    T: DataActorNative + ?Sized,
+{
+    fn binding_reconnect_socket(&self, client_id: ClientId, endpoint: &str) -> anyhow::Result<()> {
+        DataActorCore::reconnect_socket(self.core(), client_id, endpoint)
+    }
+}
+
+#[doc(hidden)]
+#[diagnostic::on_unimplemented(
+    message = "this DataActor method requires a DataActorSignalBinding implementation"
+)]
+pub trait DataActorSignalBinding {
+    fn binding_subscribe_signal(&mut self, name: &str, priority: Option<u32>);
+
+    fn binding_unsubscribe_signal(&mut self, name: &str);
+}
+
+impl<T> DataActorSignalBinding for T
+where
+    T: DataActor + DataActorNative + Debug + 'static,
+{
+    fn binding_subscribe_signal(&mut self, name: &str, priority: Option<u32>) {
+        subscribe_signal_native::<Self>(self.core_mut(), name, priority);
+    }
+
+    fn binding_unsubscribe_signal(&mut self, name: &str) {
+        DataActorCore::unsubscribe_signal(self.core_mut(), name);
+    }
+}
+
+/// Installs a native signal subscription using the actor core.
+///
+/// Delivers signals to the registered actor `T` under the core's actor ID via
+/// [`DataActor::handle_signal`] on native delivery (or its queued delivery override).
+///
+/// # Panics
+///
+/// Panics if the core is unregistered with a trader.
+#[doc(hidden)]
+pub fn subscribe_signal_native<T>(core: &mut DataActorCore, name: &str, priority: Option<u32>)
+where
+    T: DataActor + DataActorNative + Debug + 'static,
+{
+    let actor_id = core.actor_id().inner();
+
+    // Signals are published as `CustomData` wrapping a `Signal`; downcast
+    // the inner value so subscribers receive the typed `Signal` in `on_signal`.
+    let handler = ShareableMessageHandler::from_typed(move |data: &CustomData| {
+        if let Some(signal) = data.data.as_any().downcast_ref::<Signal>() {
+            deliver_actor(actor_id, signal, "signal", T::handle_signal);
+        }
+    });
+
+    DataActorCore::subscribe_signal(core, handler, name, priority);
+}
+
+#[doc(hidden)]
+#[diagnostic::on_unimplemented(
+    message = "this DataActor method requires a DataActorComponentStateBinding implementation"
+)]
+pub trait DataActorComponentStateBinding {
+    fn binding_subscribe_component_state(
+        &mut self,
+        component_id: Option<ComponentId>,
+        priority: Option<u32>,
+    );
+
+    fn binding_unsubscribe_component_state(&mut self, component_id: Option<ComponentId>);
+}
+
+impl<T> DataActorComponentStateBinding for T
+where
+    T: DataActor + DataActorNative + Debug + 'static,
+{
+    fn binding_subscribe_component_state(
+        &mut self,
+        component_id: Option<ComponentId>,
+        priority: Option<u32>,
+    ) {
+        subscribe_component_state_native(self, component_id, priority);
+    }
+
+    fn binding_unsubscribe_component_state(&mut self, component_id: Option<ComponentId>) {
+        DataActorCore::unsubscribe_component_state(self.core_mut(), component_id);
+    }
+}
+
+#[doc(hidden)]
+#[diagnostic::on_unimplemented(
+    message = "this DataActor method requires a DataActorQueueStateBinding implementation"
+)]
+pub trait DataActorQueueStateBinding {
+    fn binding_subscribe_queue_state(
+        &mut self,
+        channel: Option<SystemChannel>,
+        priority: Option<u32>,
+    );
+
+    fn binding_unsubscribe_queue_state(&mut self, channel: Option<SystemChannel>);
+}
+
+impl<T> DataActorQueueStateBinding for T
+where
+    T: DataActor + DataActorNative + Debug + 'static,
+{
+    fn binding_subscribe_queue_state(
+        &mut self,
+        channel: Option<SystemChannel>,
+        priority: Option<u32>,
+    ) {
+        subscribe_queue_state_native::<Self>(self.core_mut(), channel, priority);
+    }
+
+    fn binding_unsubscribe_queue_state(&mut self, channel: Option<SystemChannel>) {
+        DataActorCore::unsubscribe_queue_state(self.core_mut(), channel);
+    }
+}
+
+/// Installs a native queue state subscription using the actor core.
+///
+/// Delivers events to the registered actor `T` under the core's actor ID via
+/// [`DataActor::handle_queue_state`] on native delivery (or its queued delivery override).
+///
+/// # Panics
+///
+/// Panics if the core is unregistered with a trader.
+#[doc(hidden)]
+pub fn subscribe_queue_state_native<T>(
+    core: &mut DataActorCore,
+    channel: Option<SystemChannel>,
+    priority: Option<u32>,
+) where
+    T: DataActor + DataActorNative + Debug + 'static,
+{
+    let actor_id = core.actor_id().inner();
+    let handler = ShareableMessageHandler::from_typed(move |event: &QueueStateChanged| {
+        deliver_actor(actor_id, event, "queue state change", T::handle_queue_state);
+    });
+
+    DataActorCore::subscribe_queue_state(core, handler, channel, priority);
+}
+
+#[doc(hidden)]
+#[diagnostic::on_unimplemented(
+    message = "this DataActor method requires a DataActorSocketStateBinding implementation"
+)]
+pub trait DataActorSocketStateBinding {
+    fn binding_subscribe_socket_state(
+        &mut self,
+        client_id: Option<ClientId>,
+        endpoint: Option<&str>,
+        priority: Option<u32>,
+    );
+
+    fn binding_unsubscribe_socket_state(
+        &mut self,
+        client_id: Option<ClientId>,
+        endpoint: Option<&str>,
+    );
+}
+
+impl<T> DataActorSocketStateBinding for T
+where
+    T: DataActor + DataActorNative + Debug + 'static,
+{
+    fn binding_subscribe_socket_state(
+        &mut self,
+        client_id: Option<ClientId>,
+        endpoint: Option<&str>,
+        priority: Option<u32>,
+    ) {
+        subscribe_socket_state_native::<Self>(self.core_mut(), client_id, endpoint, priority);
+    }
+
+    fn binding_unsubscribe_socket_state(
+        &mut self,
+        client_id: Option<ClientId>,
+        endpoint: Option<&str>,
+    ) {
+        DataActorCore::unsubscribe_socket_state(self.core_mut(), client_id, endpoint);
+    }
+}
+
+/// Installs a native socket state subscription using the actor core.
+///
+/// Delivers events to the registered actor `T` under the core's actor ID via
+/// [`DataActor::handle_socket_state`] on native delivery (or its queued delivery override).
+///
+/// # Panics
+///
+/// Panics if the core is unregistered with a trader.
+#[doc(hidden)]
+pub fn subscribe_socket_state_native<T>(
+    core: &mut DataActorCore,
+    client_id: Option<ClientId>,
+    endpoint: Option<&str>,
+    priority: Option<u32>,
+) where
+    T: DataActor + DataActorNative + Debug + 'static,
+{
+    let actor_id = core.actor_id().inner();
+
+    let handler = ShareableMessageHandler::from_typed(move |event: &SocketStateChanged| {
+        deliver_actor(
+            actor_id,
+            event,
+            "socket state change",
+            T::handle_socket_state,
+        );
+    });
+
+    DataActorCore::subscribe_socket_state(core, handler, client_id, endpoint, priority);
+}
+
+#[doc(hidden)]
+#[diagnostic::on_unimplemented(
+    message = "this DataActor method requires a DataActorRequestBinding implementation"
+)]
+pub trait DataActorRequestBinding {
+    fn binding_request_data(
+        &mut self,
+        data_type: DataType,
+        client_id: ClientId,
+        start: Option<Timestamp>,
+        end: Option<Timestamp>,
+        limit: Option<NonZeroUsize>,
+        params: Option<Params>,
+    ) -> anyhow::Result<UUID4>;
+
+    fn binding_request_instrument(
+        &mut self,
+        instrument_ids: impl IntoInstrumentIds,
+        start: Option<Timestamp>,
+        end: Option<Timestamp>,
+        client_id: Option<ClientId>,
+        params: Option<Params>,
+    ) -> anyhow::Result<UUID4>;
+
+    fn binding_request_instruments(
+        &mut self,
+        venue: Option<Venue>,
+        start: Option<Timestamp>,
+        end: Option<Timestamp>,
+        client_id: Option<ClientId>,
+        params: Option<Params>,
+    ) -> anyhow::Result<UUID4>;
+
+    fn binding_request_book_snapshot(
+        &mut self,
+        instrument_ids: impl IntoInstrumentIds,
+        depth: Option<NonZeroUsize>,
+        client_id: Option<ClientId>,
+        params: Option<Params>,
+    ) -> anyhow::Result<UUID4>;
+
+    fn binding_request_book_deltas(
+        &mut self,
+        instrument_ids: impl IntoInstrumentIds,
+        start: Option<Timestamp>,
+        end: Option<Timestamp>,
+        limit: Option<NonZeroUsize>,
+        client_id: Option<ClientId>,
+        params: Option<Params>,
+    ) -> anyhow::Result<UUID4>;
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "matches the book depth request signature"
+    )]
+    fn binding_request_book_depth(
+        &mut self,
+        instrument_ids: impl IntoInstrumentIds,
+        start: Option<Timestamp>,
+        end: Option<Timestamp>,
+        limit: Option<NonZeroUsize>,
+        depth: Option<NonZeroUsize>,
+        client_id: Option<ClientId>,
+        params: Option<Params>,
+    ) -> anyhow::Result<UUID4>;
+
+    fn binding_request_quotes(
+        &mut self,
+        instrument_ids: impl IntoInstrumentIds,
+        start: Option<Timestamp>,
+        end: Option<Timestamp>,
+        limit: Option<NonZeroUsize>,
+        client_id: Option<ClientId>,
+        params: Option<Params>,
+    ) -> anyhow::Result<UUID4>;
+
+    fn binding_request_trades(
+        &mut self,
+        instrument_ids: impl IntoInstrumentIds,
+        start: Option<Timestamp>,
+        end: Option<Timestamp>,
+        limit: Option<NonZeroUsize>,
+        client_id: Option<ClientId>,
+        params: Option<Params>,
+    ) -> anyhow::Result<UUID4>;
+
+    fn binding_request_bars(
+        &mut self,
+        bar_types: impl IntoBarTypes,
+        start: Option<Timestamp>,
+        end: Option<Timestamp>,
+        limit: Option<NonZeroUsize>,
+        client_id: Option<ClientId>,
+        params: Option<Params>,
+    ) -> anyhow::Result<UUID4>;
+
+    fn binding_request_funding_rates(
+        &mut self,
+        instrument_ids: impl IntoInstrumentIds,
+        start: Option<Timestamp>,
+        end: Option<Timestamp>,
+        limit: Option<NonZeroUsize>,
+        client_id: Option<ClientId>,
+        params: Option<Params>,
+    ) -> anyhow::Result<UUID4>;
+}
+
+impl<T> DataActorRequestBinding for T
+where
+    T: DataActor + DataActorNative + Debug + 'static,
+{
+    fn binding_request_data(
+        &mut self,
+        data_type: DataType,
+        client_id: ClientId,
+        start: Option<Timestamp>,
+        end: Option<Timestamp>,
+        limit: Option<NonZeroUsize>,
+        params: Option<Params>,
+    ) -> anyhow::Result<UUID4> {
+        let handler = self.response_handler();
+
+        DataActorCore::request_data(
+            self.core_mut(),
+            data_type,
+            client_id,
+            start,
+            end,
+            limit,
+            params,
+            handler,
+        )
+    }
+
+    fn binding_request_instrument(
+        &mut self,
+        instrument_ids: impl IntoInstrumentIds,
+        start: Option<Timestamp>,
+        end: Option<Timestamp>,
+        client_id: Option<ClientId>,
+        params: Option<Params>,
+    ) -> anyhow::Result<UUID4> {
+        let handler = self.response_handler();
+
+        DataActorCore::request_instrument(
+            self.core_mut(),
+            instrument_ids,
+            start,
+            end,
+            client_id,
+            params,
+            handler,
+        )
+    }
+
+    fn binding_request_instruments(
+        &mut self,
+        venue: Option<Venue>,
+        start: Option<Timestamp>,
+        end: Option<Timestamp>,
+        client_id: Option<ClientId>,
+        params: Option<Params>,
+    ) -> anyhow::Result<UUID4> {
+        let handler = self.response_handler();
+
+        DataActorCore::request_instruments(
+            self.core_mut(),
+            venue,
+            start,
+            end,
+            client_id,
+            params,
+            handler,
+        )
+    }
+
+    fn binding_request_book_snapshot(
+        &mut self,
+        instrument_ids: impl IntoInstrumentIds,
+        depth: Option<NonZeroUsize>,
+        client_id: Option<ClientId>,
+        params: Option<Params>,
+    ) -> anyhow::Result<UUID4> {
+        let handler = self.response_handler();
+
+        DataActorCore::request_book_snapshot(
+            self.core_mut(),
+            instrument_ids,
+            depth,
+            client_id,
+            params,
+            handler,
+        )
+    }
+
+    fn binding_request_book_deltas(
+        &mut self,
+        instrument_ids: impl IntoInstrumentIds,
+        start: Option<Timestamp>,
+        end: Option<Timestamp>,
+        limit: Option<NonZeroUsize>,
+        client_id: Option<ClientId>,
+        params: Option<Params>,
+    ) -> anyhow::Result<UUID4> {
+        let handler = self.response_handler();
+
+        DataActorCore::request_book_deltas(
+            self.core_mut(),
+            instrument_ids,
+            start,
+            end,
+            limit,
+            client_id,
+            params,
+            handler,
+        )
+    }
+
+    fn binding_request_book_depth(
+        &mut self,
+        instrument_ids: impl IntoInstrumentIds,
+        start: Option<Timestamp>,
+        end: Option<Timestamp>,
+        limit: Option<NonZeroUsize>,
+        depth: Option<NonZeroUsize>,
+        client_id: Option<ClientId>,
+        params: Option<Params>,
+    ) -> anyhow::Result<UUID4> {
+        let handler = self.response_handler();
+
+        DataActorCore::request_book_depth(
+            self.core_mut(),
+            instrument_ids,
+            start,
+            end,
+            limit,
+            depth,
+            client_id,
+            params,
+            handler,
+        )
+    }
+
+    fn binding_request_quotes(
+        &mut self,
+        instrument_ids: impl IntoInstrumentIds,
+        start: Option<Timestamp>,
+        end: Option<Timestamp>,
+        limit: Option<NonZeroUsize>,
+        client_id: Option<ClientId>,
+        params: Option<Params>,
+    ) -> anyhow::Result<UUID4> {
+        let handler = self.response_handler();
+
+        DataActorCore::request_quotes(
+            self.core_mut(),
+            instrument_ids,
+            start,
+            end,
+            limit,
+            client_id,
+            params,
+            handler,
+        )
+    }
+
+    fn binding_request_trades(
+        &mut self,
+        instrument_ids: impl IntoInstrumentIds,
+        start: Option<Timestamp>,
+        end: Option<Timestamp>,
+        limit: Option<NonZeroUsize>,
+        client_id: Option<ClientId>,
+        params: Option<Params>,
+    ) -> anyhow::Result<UUID4> {
+        let handler = self.response_handler();
+
+        DataActorCore::request_trades(
+            self.core_mut(),
+            instrument_ids,
+            start,
+            end,
+            limit,
+            client_id,
+            params,
+            handler,
+        )
+    }
+
+    fn binding_request_bars(
+        &mut self,
+        bar_types: impl IntoBarTypes,
+        start: Option<Timestamp>,
+        end: Option<Timestamp>,
+        limit: Option<NonZeroUsize>,
+        client_id: Option<ClientId>,
+        params: Option<Params>,
+    ) -> anyhow::Result<UUID4> {
+        let handler = self.response_handler();
+
+        DataActorCore::request_bars(
+            self.core_mut(),
+            bar_types,
+            start,
+            end,
+            limit,
+            client_id,
+            params,
+            handler,
+        )
+    }
+
+    fn binding_request_funding_rates(
+        &mut self,
+        instrument_ids: impl IntoInstrumentIds,
+        start: Option<Timestamp>,
+        end: Option<Timestamp>,
+        limit: Option<NonZeroUsize>,
+        client_id: Option<ClientId>,
+        params: Option<Params>,
+    ) -> anyhow::Result<UUID4> {
+        let handler = self.response_handler();
+
+        DataActorCore::request_funding_rates(
+            self.core_mut(),
+            instrument_ids,
+            start,
+            end,
+            limit,
+            client_id,
+            params,
+            handler,
+        )
+    }
+}
+
+#[doc(hidden)]
+#[diagnostic::on_unimplemented(
+    message = "this DataActor method requires a DataActorRequestGroupBinding implementation"
+)]
+pub trait DataActorRequestGroupBinding {
+    fn binding_request_group(
+        &mut self,
+        request_ids: Vec<UUID4>,
+        request_id: Option<UUID4>,
+    ) -> anyhow::Result<UUID4>;
+}
+
+impl<T> DataActorRequestGroupBinding for T
+where
+    T: DataActor + DataActorNative + ?Sized,
+{
+    fn binding_request_group(
+        &mut self,
+        request_ids: Vec<UUID4>,
+        request_id: Option<UUID4>,
+    ) -> anyhow::Result<UUID4> {
+        self.core().check_registered();
+        let id = self
+            .core()
+            .register_request_group(request_ids, request_id, None)?;
+        self.drain_request_groups();
+        Ok(id)
     }
 }
 
@@ -854,12 +1587,40 @@ stream_binding! {
 
 #[cfg(test)]
 mod tests {
+    use std::{cell::RefCell, rc::Rc, sync::Arc};
+
+    use indexmap::IndexMap;
     use nautilus_core::UnixNanos;
-    use nautilus_model::{data::BarType, identifiers::InstrumentId};
+    use nautilus_model::{
+        data::BarType,
+        identifiers::{InstrumentId, Symbol},
+    };
     use rstest::rstest;
     use ustr::Ustr;
 
     use super::*;
+    use crate::{
+        actor::{
+            DataActorConfig,
+            registry::{get_actor_unchecked, register_actor},
+        },
+        cache::Cache,
+        clock::VirtualClock,
+        component::Component,
+        enums::ComponentState,
+        messages::{
+            data::{DataCommand, DataResponseEnvelope},
+            system::{
+                ComponentStateChanged, QueueCondition, QueueState, QueueStateChanged, SocketState,
+                SocketStateChanged,
+            },
+        },
+        msgbus::{
+            self,
+            stubs::{TypedIntoMessageSavingHandler, get_typed_into_message_saving_handler},
+            switchboard::{MessagingSwitchboard, get_signal_topic},
+        },
+    };
 
     #[rstest]
     fn actor_behavior_requires_no_native_core() {
@@ -1356,5 +2117,1033 @@ mod tests {
             Some(subscription_client()),
             Some(subscription_params()),
         );
+    }
+
+    #[rstest]
+    fn test_native_unsized_non_debug_non_static_bindings() {
+        struct NonDebugNonStaticActor<'a> {
+            core: DataActorCore,
+            _borrow: &'a (),
+        }
+
+        impl DataActor for NonDebugNonStaticActor<'_> {}
+
+        impl DataActorNative for NonDebugNonStaticActor<'_> {
+            fn core(&self) -> &DataActorCore {
+                &self.core
+            }
+
+            fn core_mut(&mut self) -> &mut DataActorCore {
+                &mut self.core
+            }
+        }
+
+        fn assert_unsized_bindings<T: DataActor + DataActorNative + ?Sized>() {
+            let _: fn(&T) -> Option<TraderId> = T::trader_id;
+            let _: fn(&T) -> bool = T::is_registered;
+            let _: fn(&T) -> &DataActorConfig = T::config;
+            let _: fn(&T) -> CacheApi<'_> = T::cache;
+            let _: fn(&T, Option<String>) = T::shutdown_system;
+            let _: fn(&T, &DataType, &CustomData) = T::publish_data;
+            let _: fn(&T, &str, String, UnixNanos) = T::publish_signal;
+            let _: fn(&T, SyntheticInstrument) -> anyhow::Result<()> = T::add_synthetic;
+            let _: fn(&T, SyntheticInstrument) -> anyhow::Result<()> = T::update_synthetic;
+            let _: fn(&mut T, Vec<UUID4>, Option<UUID4>) -> anyhow::Result<UUID4> =
+                T::request_group;
+            #[cfg(feature = "live")]
+            let _: fn(&T, ClientId, &str) -> anyhow::Result<()> = T::reconnect_socket;
+        }
+
+        assert_unsized_bindings::<NonDebugNonStaticActor<'_>>();
+        let marker = ();
+
+        let mut actor = NonDebugNonStaticActor {
+            core: DataActorCore::new(DataActorConfig::default()),
+            _borrow: &marker,
+        };
+
+        assert_eq!(actor.trader_id(), None);
+        assert!(!actor.is_registered());
+        assert_eq!(actor.config().actor_id, None);
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        actor
+            .core
+            .register(TraderId::from("TRADER-UNSIZED"), clock, cache)
+            .unwrap();
+        assert_eq!(actor.trader_id(), Some(TraderId::from("TRADER-UNSIZED")));
+        assert!(actor.is_registered());
+        let _cache = actor.cache();
+        assert!(actor.request_group(vec![], None).is_err());
+    }
+
+    #[rstest]
+    fn test_core_free_actor_forwards_identity_config_cache_control_publish_and_synthetics() {
+        struct NativeDelegate(DataActorCore);
+
+        impl DataActor for NativeDelegate {}
+
+        impl DataActorNative for NativeDelegate {
+            fn core(&self) -> &DataActorCore {
+                &self.0
+            }
+
+            fn core_mut(&mut self) -> &mut DataActorCore {
+                &mut self.0
+            }
+        }
+
+        struct ControlProbe<'a> {
+            config: DataActorConfig,
+            native: &'a NativeDelegate,
+            calls: RefCell<Vec<String>>,
+        }
+
+        impl DataActor for ControlProbe<'_> {}
+
+        impl DataActorIdentityBinding for ControlProbe<'_> {
+            fn binding_trader_id(&self) -> Option<TraderId> {
+                self.calls.borrow_mut().push("trader_id".to_string());
+                Some(TraderId::from("TRADER-PORTABLE"))
+            }
+
+            fn binding_is_registered(&self) -> bool {
+                self.calls.borrow_mut().push("is_registered".to_string());
+                true
+            }
+        }
+
+        impl DataActorConfigBinding for ControlProbe<'_> {
+            fn binding_config(&self) -> &DataActorConfig {
+                self.calls.borrow_mut().push("config".to_string());
+                &self.config
+            }
+        }
+
+        impl DataActorCacheBinding for ControlProbe<'_> {
+            fn binding_cache(&self) -> CacheApi<'_> {
+                self.calls.borrow_mut().push("cache".to_string());
+                DataActor::cache(self.native)
+            }
+        }
+
+        impl DataActorSystemBinding for ControlProbe<'_> {
+            fn binding_shutdown_system(&self, reason: Option<String>) {
+                self.calls
+                    .borrow_mut()
+                    .push(format!("shutdown_system:{reason:?}"));
+            }
+        }
+
+        impl DataActorPublishBinding for ControlProbe<'_> {
+            fn binding_publish_data(&self, data_type: &DataType, data: &CustomData) {
+                self.calls.borrow_mut().push(format!(
+                    "publish_data:{}:{}",
+                    data_type.type_name(),
+                    data.data_type.type_name()
+                ));
+            }
+
+            fn binding_publish_signal(&self, name: &str, value: String, ts_event: UnixNanos) {
+                self.calls.borrow_mut().push(format!(
+                    "publish_signal:{name}:{value}:{}",
+                    ts_event.as_u64()
+                ));
+            }
+        }
+
+        impl DataActorSyntheticBinding for ControlProbe<'_> {
+            fn binding_add_synthetic(&self, synthetic: SyntheticInstrument) -> anyhow::Result<()> {
+                self.calls
+                    .borrow_mut()
+                    .push(format!("add_synthetic:{}", synthetic.id));
+                Ok(())
+            }
+
+            fn binding_update_synthetic(
+                &self,
+                synthetic: SyntheticInstrument,
+            ) -> anyhow::Result<()> {
+                self.calls
+                    .borrow_mut()
+                    .push(format!("update_synthetic:{}", synthetic.id));
+                anyhow::bail!("synthetic update rejected")
+            }
+        }
+
+        #[cfg(feature = "live")]
+        impl DataActorSocketReconnectBinding for ControlProbe<'_> {
+            fn binding_reconnect_socket(
+                &self,
+                client_id: ClientId,
+                endpoint: &str,
+            ) -> anyhow::Result<()> {
+                self.calls
+                    .borrow_mut()
+                    .push(format!("reconnect_socket:{client_id}:{endpoint}"));
+                anyhow::bail!("reconnect rejected")
+            }
+        }
+
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let mut native = NativeDelegate(DataActorCore::new(DataActorConfig::default()));
+        native
+            .0
+            .register(TraderId::from("TRADER-NATIVE"), clock, cache)
+            .unwrap();
+        let actor_id = ActorId::from("PORTABLE-CTRL-001");
+
+        let probe = ControlProbe {
+            config: DataActorConfig {
+                actor_id: Some(actor_id),
+                ..Default::default()
+            },
+            native: &native,
+            calls: RefCell::new(Vec::new()),
+        };
+
+        assert_eq!(probe.trader_id(), Some(TraderId::from("TRADER-PORTABLE")));
+        assert!(probe.is_registered());
+        assert_eq!(probe.config().actor_id, Some(actor_id));
+        assert!(
+            probe
+                .cache()
+                .instruments(&Venue::from("SIM"), None)
+                .is_empty()
+        );
+        probe.shutdown_system(Some("maintenance".to_string()));
+
+        let payload_signal = Signal::new(
+            Ustr::from("alpha"),
+            "1.5".to_string(),
+            UnixNanos::from(42),
+            UnixNanos::from(42),
+        );
+
+        let routing_type = DataType::new("RoutedData", None, None);
+        let custom = CustomData::new(Arc::new(payload_signal), custom_type());
+        probe.publish_data(&routing_type, &custom);
+        probe.publish_signal("beta", "2.5".to_string(), UnixNanos::from(99));
+
+        let synthetic = SyntheticInstrument::build_checked(
+            Symbol::from("ETH-BTC"),
+            2,
+            vec![instruments()[0], instruments()[1]],
+            "ETH/USDT.SIM / BTC/USDT.SIM",
+            UnixNanos::from(1),
+            UnixNanos::from(1),
+        )
+        .unwrap();
+        probe.add_synthetic(synthetic.clone()).unwrap();
+        assert_eq!(
+            probe.update_synthetic(synthetic).unwrap_err().to_string(),
+            "synthetic update rejected"
+        );
+
+        #[cfg(feature = "live")]
+        assert_eq!(
+            probe
+                .reconnect_socket(ClientId::from("BINANCE"), "market")
+                .unwrap_err()
+                .to_string(),
+            "reconnect rejected"
+        );
+
+        let expected = vec![
+            "trader_id".to_string(),
+            "is_registered".to_string(),
+            "config".to_string(),
+            "cache".to_string(),
+            "shutdown_system:Some(\"maintenance\")".to_string(),
+            "publish_data:RoutedData:PortableData".to_string(),
+            "publish_signal:beta:2.5:99".to_string(),
+            "add_synthetic:ETH-BTC.SYNTH".to_string(),
+            "update_synthetic:ETH-BTC.SYNTH".to_string(),
+            #[cfg(feature = "live")]
+            "reconnect_socket:BINANCE:market".to_string(),
+        ];
+        assert_eq!(*probe.calls.borrow(), expected);
+    }
+
+    #[rstest]
+    fn test_core_free_actor_forwards_signal_and_system_subscriptions() {
+        struct SystemSubProbe {
+            calls: Vec<String>,
+        }
+
+        impl DataActor for SystemSubProbe {}
+
+        impl DataActorSignalBinding for SystemSubProbe {
+            fn binding_subscribe_signal(&mut self, name: &str, priority: Option<u32>) {
+                self.calls
+                    .push(format!("subscribe_signal:{name}:{priority:?}"));
+            }
+
+            fn binding_unsubscribe_signal(&mut self, name: &str) {
+                self.calls.push(format!("unsubscribe_signal:{name}"));
+            }
+        }
+
+        impl DataActorComponentStateBinding for SystemSubProbe {
+            fn binding_subscribe_component_state(
+                &mut self,
+                component_id: Option<ComponentId>,
+                priority: Option<u32>,
+            ) {
+                self.calls.push(format!(
+                    "subscribe_component_state:{component_id:?}:{priority:?}"
+                ));
+            }
+
+            fn binding_unsubscribe_component_state(&mut self, component_id: Option<ComponentId>) {
+                self.calls
+                    .push(format!("unsubscribe_component_state:{component_id:?}"));
+            }
+        }
+
+        impl DataActorQueueStateBinding for SystemSubProbe {
+            fn binding_subscribe_queue_state(
+                &mut self,
+                channel: Option<SystemChannel>,
+                priority: Option<u32>,
+            ) {
+                self.calls
+                    .push(format!("subscribe_queue_state:{channel:?}:{priority:?}"));
+            }
+
+            fn binding_unsubscribe_queue_state(&mut self, channel: Option<SystemChannel>) {
+                self.calls
+                    .push(format!("unsubscribe_queue_state:{channel:?}"));
+            }
+        }
+
+        impl DataActorSocketStateBinding for SystemSubProbe {
+            fn binding_subscribe_socket_state(
+                &mut self,
+                client_id: Option<ClientId>,
+                endpoint: Option<&str>,
+                priority: Option<u32>,
+            ) {
+                self.calls.push(format!(
+                    "subscribe_socket_state:{client_id:?}:{endpoint:?}:{priority:?}"
+                ));
+            }
+
+            fn binding_unsubscribe_socket_state(
+                &mut self,
+                client_id: Option<ClientId>,
+                endpoint: Option<&str>,
+            ) {
+                self.calls.push(format!(
+                    "unsubscribe_socket_state:{client_id:?}:{endpoint:?}"
+                ));
+            }
+        }
+
+        let mut probe = SystemSubProbe { calls: Vec::new() };
+        let comp_id = ComponentId::from("STRAT-001");
+        let client_id = ClientId::from("BINANCE");
+
+        probe.subscribe_signal("alpha", Some(5));
+        probe.unsubscribe_signal("alpha");
+        probe.subscribe_component_state(Some(comp_id), Some(10));
+        probe.unsubscribe_component_state(Some(comp_id));
+        probe.subscribe_queue_state(Some(SystemChannel::DataEvents), Some(3));
+        probe.unsubscribe_queue_state(Some(SystemChannel::DataEvents));
+        probe.subscribe_socket_state(Some(client_id), Some("public"), Some(7));
+        probe.unsubscribe_socket_state(Some(client_id), Some("public"));
+
+        assert_eq!(
+            probe.calls,
+            vec![
+                "subscribe_signal:alpha:Some(5)",
+                "unsubscribe_signal:alpha",
+                "subscribe_component_state:Some(\"STRAT-001\"):Some(10)",
+                "unsubscribe_component_state:Some(\"STRAT-001\")",
+                "subscribe_queue_state:Some(DataEvents):Some(3)",
+                "unsubscribe_queue_state:Some(DataEvents)",
+                "subscribe_socket_state:Some(\"BINANCE\"):Some(\"public\"):Some(7)",
+                "unsubscribe_socket_state:Some(\"BINANCE\"):Some(\"public\")",
+            ]
+        );
+    }
+
+    #[rstest]
+    fn test_core_free_actor_forwards_requests_and_request_groups() {
+        struct RequestProbe {
+            calls: Vec<&'static str>,
+            expected_start: Option<Timestamp>,
+            expected_end: Option<Timestamp>,
+            expected_limit: Option<NonZeroUsize>,
+            expected_depth: Option<NonZeroUsize>,
+            expected_client: ClientId,
+            expected_params: Params,
+            expected_ids: Vec<UUID4>,
+            expected_group_id: UUID4,
+            returned_ids: Vec<UUID4>,
+            fail_next: bool,
+        }
+
+        impl RequestProbe {
+            fn record(&mut self, name: &'static str) -> anyhow::Result<UUID4> {
+                self.calls.push(name);
+
+                if self.fail_next {
+                    self.fail_next = false;
+                    anyhow::bail!("{name} rejected");
+                }
+
+                let id = UUID4::new();
+                self.returned_ids.push(id);
+                Ok(id)
+            }
+        }
+
+        impl DataActor for RequestProbe {}
+
+        impl DataActorRequestBinding for RequestProbe {
+            fn binding_request_data(
+                &mut self,
+                data_type: DataType,
+                client_id: ClientId,
+                start: Option<Timestamp>,
+                end: Option<Timestamp>,
+                limit: Option<NonZeroUsize>,
+                params: Option<Params>,
+            ) -> anyhow::Result<UUID4> {
+                anyhow::ensure!(data_type == custom_type());
+                anyhow::ensure!(client_id == self.expected_client);
+                anyhow::ensure!(start == self.expected_start);
+                anyhow::ensure!(end == self.expected_end);
+                anyhow::ensure!(limit == self.expected_limit);
+                anyhow::ensure!(params == Some(self.expected_params.clone()));
+                self.record("request_data")
+            }
+
+            fn binding_request_instrument(
+                &mut self,
+                instrument_ids: impl IntoInstrumentIds,
+                start: Option<Timestamp>,
+                end: Option<Timestamp>,
+                client_id: Option<ClientId>,
+                params: Option<Params>,
+            ) -> anyhow::Result<UUID4> {
+                anyhow::ensure!(instrument_ids.into_instrument_ids()? == instruments().to_vec());
+                anyhow::ensure!(start == self.expected_start);
+                anyhow::ensure!(end == self.expected_end);
+                anyhow::ensure!(client_id == Some(self.expected_client));
+                anyhow::ensure!(params == Some(self.expected_params.clone()));
+                self.record("request_instrument")
+            }
+
+            fn binding_request_instruments(
+                &mut self,
+                venue: Option<Venue>,
+                start: Option<Timestamp>,
+                end: Option<Timestamp>,
+                client_id: Option<ClientId>,
+                params: Option<Params>,
+            ) -> anyhow::Result<UUID4> {
+                anyhow::ensure!(venue == Some(Venue::from("XNAS")));
+                anyhow::ensure!(start == self.expected_start);
+                anyhow::ensure!(end == self.expected_end);
+                anyhow::ensure!(client_id == Some(self.expected_client));
+                anyhow::ensure!(params == Some(self.expected_params.clone()));
+                self.record("request_instruments")
+            }
+
+            fn binding_request_book_snapshot(
+                &mut self,
+                instrument_ids: impl IntoInstrumentIds,
+                depth: Option<NonZeroUsize>,
+                client_id: Option<ClientId>,
+                params: Option<Params>,
+            ) -> anyhow::Result<UUID4> {
+                anyhow::ensure!(instrument_ids.into_instrument_ids()? == instruments().to_vec());
+                anyhow::ensure!(depth == self.expected_depth);
+                anyhow::ensure!(client_id == Some(self.expected_client));
+                anyhow::ensure!(params == Some(self.expected_params.clone()));
+                self.record("request_book_snapshot")
+            }
+
+            fn binding_request_book_deltas(
+                &mut self,
+                instrument_ids: impl IntoInstrumentIds,
+                start: Option<Timestamp>,
+                end: Option<Timestamp>,
+                limit: Option<NonZeroUsize>,
+                client_id: Option<ClientId>,
+                params: Option<Params>,
+            ) -> anyhow::Result<UUID4> {
+                anyhow::ensure!(instrument_ids.into_instrument_ids()? == instruments().to_vec());
+                anyhow::ensure!(start == self.expected_start);
+                anyhow::ensure!(end == self.expected_end);
+                anyhow::ensure!(limit == self.expected_limit);
+                anyhow::ensure!(client_id == Some(self.expected_client));
+                anyhow::ensure!(params == Some(self.expected_params.clone()));
+                self.record("request_book_deltas")
+            }
+
+            fn binding_request_book_depth(
+                &mut self,
+                instrument_ids: impl IntoInstrumentIds,
+                start: Option<Timestamp>,
+                end: Option<Timestamp>,
+                limit: Option<NonZeroUsize>,
+                depth: Option<NonZeroUsize>,
+                client_id: Option<ClientId>,
+                params: Option<Params>,
+            ) -> anyhow::Result<UUID4> {
+                anyhow::ensure!(instrument_ids.into_instrument_ids()? == instruments().to_vec());
+                anyhow::ensure!(start == self.expected_start);
+                anyhow::ensure!(end == self.expected_end);
+                anyhow::ensure!(limit == self.expected_limit);
+                anyhow::ensure!(depth == self.expected_depth);
+                anyhow::ensure!(client_id == Some(self.expected_client));
+                anyhow::ensure!(params == Some(self.expected_params.clone()));
+                self.record("request_book_depth")
+            }
+
+            fn binding_request_quotes(
+                &mut self,
+                instrument_ids: impl IntoInstrumentIds,
+                start: Option<Timestamp>,
+                end: Option<Timestamp>,
+                limit: Option<NonZeroUsize>,
+                client_id: Option<ClientId>,
+                params: Option<Params>,
+            ) -> anyhow::Result<UUID4> {
+                anyhow::ensure!(instrument_ids.into_instrument_ids()? == instruments().to_vec());
+                anyhow::ensure!(start == self.expected_start);
+                anyhow::ensure!(end == self.expected_end);
+                anyhow::ensure!(limit == self.expected_limit);
+                anyhow::ensure!(client_id == Some(self.expected_client));
+                anyhow::ensure!(params == Some(self.expected_params.clone()));
+                self.record("request_quotes")
+            }
+
+            fn binding_request_trades(
+                &mut self,
+                instrument_ids: impl IntoInstrumentIds,
+                start: Option<Timestamp>,
+                end: Option<Timestamp>,
+                limit: Option<NonZeroUsize>,
+                client_id: Option<ClientId>,
+                params: Option<Params>,
+            ) -> anyhow::Result<UUID4> {
+                anyhow::ensure!(instrument_ids.into_instrument_ids()? == instruments().to_vec());
+                anyhow::ensure!(start == self.expected_start);
+                anyhow::ensure!(end == self.expected_end);
+                anyhow::ensure!(limit == self.expected_limit);
+                anyhow::ensure!(client_id == Some(self.expected_client));
+                anyhow::ensure!(params == Some(self.expected_params.clone()));
+                self.record("request_trades")
+            }
+
+            fn binding_request_bars(
+                &mut self,
+                bar_types: impl IntoBarTypes,
+                start: Option<Timestamp>,
+                end: Option<Timestamp>,
+                limit: Option<NonZeroUsize>,
+                client_id: Option<ClientId>,
+                params: Option<Params>,
+            ) -> anyhow::Result<UUID4> {
+                anyhow::ensure!(bar_types.into_bar_types()? == bars().to_vec());
+                anyhow::ensure!(start == self.expected_start);
+                anyhow::ensure!(end == self.expected_end);
+                anyhow::ensure!(limit == self.expected_limit);
+                anyhow::ensure!(client_id == Some(self.expected_client));
+                anyhow::ensure!(params == Some(self.expected_params.clone()));
+                self.record("request_bars")
+            }
+
+            fn binding_request_funding_rates(
+                &mut self,
+                instrument_ids: impl IntoInstrumentIds,
+                start: Option<Timestamp>,
+                end: Option<Timestamp>,
+                limit: Option<NonZeroUsize>,
+                client_id: Option<ClientId>,
+                params: Option<Params>,
+            ) -> anyhow::Result<UUID4> {
+                anyhow::ensure!(instrument_ids.into_instrument_ids()? == instruments().to_vec());
+                anyhow::ensure!(start == self.expected_start);
+                anyhow::ensure!(end == self.expected_end);
+                anyhow::ensure!(limit == self.expected_limit);
+                anyhow::ensure!(client_id == Some(self.expected_client));
+                anyhow::ensure!(params == Some(self.expected_params.clone()));
+                self.record("request_funding_rates")
+            }
+        }
+
+        impl DataActorRequestGroupBinding for RequestProbe {
+            fn binding_request_group(
+                &mut self,
+                request_ids: Vec<UUID4>,
+                request_id: Option<UUID4>,
+            ) -> anyhow::Result<UUID4> {
+                anyhow::ensure!(request_ids == self.expected_ids);
+                anyhow::ensure!(request_id == Some(self.expected_group_id));
+                self.record("request_group")
+            }
+        }
+
+        let start = Some(Timestamp::from_second(1_700_000_000).unwrap());
+        let end = Some(Timestamp::from_second(1_700_003_600).unwrap());
+        let limit = NonZeroUsize::new(250);
+        let depth = NonZeroUsize::new(25);
+        let client_id = subscription_client();
+        let params = subscription_params();
+        let child_ids = vec![UUID4::new(), UUID4::new()];
+        let expected_group_id = UUID4::new();
+
+        let mut probe = RequestProbe {
+            calls: Vec::new(),
+            expected_start: start,
+            expected_end: end,
+            expected_limit: limit,
+            expected_depth: depth,
+            expected_client: client_id,
+            expected_params: params.clone(),
+            expected_ids: child_ids.clone(),
+            expected_group_id,
+            returned_ids: Vec::new(),
+            fail_next: false,
+        };
+
+        let actual_ids = vec![
+            probe
+                .request_data(
+                    custom_type(),
+                    client_id,
+                    start,
+                    end,
+                    limit,
+                    Some(params.clone()),
+                )
+                .unwrap(),
+            probe
+                .request_instrument(
+                    instruments(),
+                    start,
+                    end,
+                    Some(client_id),
+                    Some(params.clone()),
+                )
+                .unwrap(),
+            probe
+                .request_instruments(
+                    Some(Venue::from("XNAS")),
+                    start,
+                    end,
+                    Some(client_id),
+                    Some(params.clone()),
+                )
+                .unwrap(),
+            probe
+                .request_book_snapshot(instruments(), depth, Some(client_id), Some(params.clone()))
+                .unwrap(),
+            probe
+                .request_book_deltas(
+                    instruments(),
+                    start,
+                    end,
+                    limit,
+                    Some(client_id),
+                    Some(params.clone()),
+                )
+                .unwrap(),
+            probe
+                .request_book_depth(
+                    instruments(),
+                    start,
+                    end,
+                    limit,
+                    depth,
+                    Some(client_id),
+                    Some(params.clone()),
+                )
+                .unwrap(),
+            probe
+                .request_quotes(
+                    instruments(),
+                    start,
+                    end,
+                    limit,
+                    Some(client_id),
+                    Some(params.clone()),
+                )
+                .unwrap(),
+            probe
+                .request_trades(
+                    instruments(),
+                    start,
+                    end,
+                    limit,
+                    Some(client_id),
+                    Some(params.clone()),
+                )
+                .unwrap(),
+            probe
+                .request_bars(
+                    bars(),
+                    start,
+                    end,
+                    limit,
+                    Some(client_id),
+                    Some(params.clone()),
+                )
+                .unwrap(),
+            probe
+                .request_funding_rates(
+                    instruments(),
+                    start,
+                    end,
+                    limit,
+                    Some(client_id),
+                    Some(params.clone()),
+                )
+                .unwrap(),
+            probe
+                .request_group(child_ids.clone(), Some(expected_group_id))
+                .unwrap(),
+        ];
+
+        assert_eq!(actual_ids, probe.returned_ids);
+
+        probe.fail_next = true;
+        assert_eq!(
+            probe
+                .request_quotes(
+                    instruments(),
+                    start,
+                    end,
+                    limit,
+                    Some(client_id),
+                    Some(params),
+                )
+                .unwrap_err()
+                .to_string(),
+            "request_quotes rejected"
+        );
+
+        probe.fail_next = true;
+        assert_eq!(
+            probe
+                .request_group(child_ids, Some(expected_group_id))
+                .unwrap_err()
+                .to_string(),
+            "request_group rejected"
+        );
+
+        assert_eq!(
+            probe.calls,
+            vec![
+                "request_data",
+                "request_instrument",
+                "request_instruments",
+                "request_book_snapshot",
+                "request_book_deltas",
+                "request_book_depth",
+                "request_quotes",
+                "request_trades",
+                "request_bars",
+                "request_funding_rates",
+                "request_group",
+                "request_quotes",
+                "request_group",
+            ]
+        );
+    }
+
+    #[rstest]
+    fn test_native_signal_and_system_subscriptions_deliver_events() {
+        #[derive(Debug)]
+        struct RecordingSystemActor {
+            core: DataActorCore,
+            signals: Rc<RefCell<Vec<String>>>,
+            component_states: Rc<RefCell<Vec<ComponentState>>>,
+            queue_states: Rc<RefCell<Vec<SystemChannel>>>,
+            socket_states: Rc<RefCell<Vec<SocketState>>>,
+        }
+
+        impl DataActorNative for RecordingSystemActor {
+            fn core(&self) -> &DataActorCore {
+                &self.core
+            }
+
+            fn core_mut(&mut self) -> &mut DataActorCore {
+                &mut self.core
+            }
+        }
+
+        impl DataActor for RecordingSystemActor {
+            fn on_signal(&mut self, signal: &Signal) -> anyhow::Result<()> {
+                self.signals.borrow_mut().push(signal.value.clone());
+                Ok(())
+            }
+
+            fn on_component_state(&mut self, event: &ComponentStateChanged) -> anyhow::Result<()> {
+                self.component_states.borrow_mut().push(event.state);
+                Ok(())
+            }
+
+            fn on_queue_state(&mut self, event: &QueueStateChanged) -> anyhow::Result<()> {
+                self.queue_states.borrow_mut().push(event.channel);
+                Ok(())
+            }
+
+            fn on_socket_state(&mut self, event: &SocketStateChanged) -> anyhow::Result<()> {
+                self.socket_states.borrow_mut().push(event.state);
+                Ok(())
+            }
+        }
+
+        let unique = UUID4::new();
+        let actor_id = ActorId::from(format!("SYS-NATIVE-{unique}"));
+        let trader_id = TraderId::from("TRADER-SYS");
+        let signals = Rc::new(RefCell::new(Vec::new()));
+        let component_states = Rc::new(RefCell::new(Vec::new()));
+        let queue_states = Rc::new(RefCell::new(Vec::new()));
+        let socket_states = Rc::new(RefCell::new(Vec::new()));
+
+        let mut actor = RecordingSystemActor {
+            core: DataActorCore::new(DataActorConfig {
+                actor_id: Some(actor_id),
+                ..Default::default()
+            }),
+            signals: signals.clone(),
+            component_states: component_states.clone(),
+            queue_states: queue_states.clone(),
+            socket_states: socket_states.clone(),
+        };
+
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        actor.core.register(trader_id, clock, cache).unwrap();
+        Component::initialize(&mut actor).unwrap();
+        Component::start(&mut actor).unwrap();
+
+        let signal_name = format!("sig_{unique}");
+        let watched_component = ComponentId::from(format!("COMP-{unique}"));
+        let watched_client = ClientId::from(format!("CLIENT-{unique}"));
+
+        register_actor(actor);
+
+        {
+            let mut registered = get_actor_unchecked::<RecordingSystemActor>(&actor_id.inner());
+            subscribe_signal_native::<RecordingSystemActor>(
+                registered.core_mut(),
+                &signal_name,
+                None,
+            );
+            subscribe_component_state_native(&mut *registered, Some(watched_component), None);
+            subscribe_queue_state_native::<RecordingSystemActor>(
+                registered.core_mut(),
+                Some(SystemChannel::DataEvents),
+                None,
+            );
+            subscribe_socket_state_native::<RecordingSystemActor>(
+                registered.core_mut(),
+                Some(watched_client),
+                Some("ws"),
+                None,
+            );
+        }
+
+        let signal = Signal::new(
+            Ustr::from(&signal_name),
+            "42".to_string(),
+            UnixNanos::from(1),
+            UnixNanos::from(1),
+        );
+
+        let signal_data = CustomData::new(
+            Arc::new(signal),
+            DataType::new(&format!("Signal{}", signal_name.to_uppercase()), None, None),
+        );
+
+        let signal_topic = get_signal_topic(&signal_name);
+        msgbus::publish_any(signal_topic, &signal_data);
+
+        let comp_event = ComponentStateChanged::new(
+            trader_id,
+            watched_component.inner(),
+            Ustr::from("Strategy"),
+            ComponentState::Running,
+            IndexMap::new(),
+            UUID4::new(),
+            UnixNanos::from(2),
+            UnixNanos::from(2),
+        );
+
+        let comp_topic = MessagingSwitchboard::component_state_changed_topic(watched_component);
+        msgbus::publish_any(comp_topic, &comp_event);
+
+        let queue_event = QueueStateChanged::new(
+            trader_id,
+            SystemChannel::DataEvents,
+            QueueCondition::Backlogged,
+            QueueState::Triggered,
+            10,
+            10,
+            UUID4::new(),
+            UnixNanos::from(3),
+            UnixNanos::from(3),
+        );
+
+        let queue_topic =
+            MessagingSwitchboard::queue_state_changed_topic(SystemChannel::DataEvents);
+        msgbus::publish_any(queue_topic, &queue_event);
+
+        let socket_event = SocketStateChanged::new(
+            trader_id,
+            watched_client,
+            None,
+            Ustr::from("ws"),
+            SocketState::Disconnected,
+            UUID4::new(),
+            UnixNanos::from(4),
+            UnixNanos::from(4),
+        );
+
+        let socket_topic = MessagingSwitchboard::socket_state_changed_topic(watched_client, "ws");
+        msgbus::publish_any(socket_topic, &socket_event);
+
+        assert_eq!(*signals.borrow(), vec!["42"]);
+        assert_eq!(*component_states.borrow(), vec![ComponentState::Running]);
+        assert_eq!(*queue_states.borrow(), vec![SystemChannel::DataEvents]);
+        assert_eq!(*socket_states.borrow(), vec![SocketState::Disconnected]);
+
+        // Unsubscribe stops further delivery
+        {
+            let mut registered = get_actor_unchecked::<RecordingSystemActor>(&actor_id.inner());
+            registered.unsubscribe_signal(&signal_name);
+            registered.unsubscribe_component_state(Some(watched_component));
+            registered.unsubscribe_queue_state(Some(SystemChannel::DataEvents));
+            registered.unsubscribe_socket_state(Some(watched_client), Some("ws"));
+        }
+
+        msgbus::publish_any(signal_topic, &signal_data);
+        msgbus::publish_any(comp_topic, &comp_event);
+        msgbus::publish_any(queue_topic, &queue_event);
+        msgbus::publish_any(socket_topic, &socket_event);
+
+        assert_eq!(signals.borrow().len(), 1);
+        assert_eq!(component_states.borrow().len(), 1);
+        assert_eq!(queue_states.borrow().len(), 1);
+        assert_eq!(socket_states.borrow().len(), 1);
+    }
+
+    #[rstest]
+    fn test_native_request_binding_preserves_response_handler_override() {
+        #[derive(Debug)]
+        struct CustomResponseActor {
+            core: DataActorCore,
+            custom_handler_used: Rc<RefCell<usize>>,
+            group_responses: Vec<UUID4>,
+        }
+
+        impl DataActorNative for CustomResponseActor {
+            fn core(&self) -> &DataActorCore {
+                &self.core
+            }
+
+            fn core_mut(&mut self) -> &mut DataActorCore {
+                &mut self.core
+            }
+        }
+
+        impl DataActor for CustomResponseActor {
+            fn on_data_response(&mut self, response: &DataResponseEnvelope) -> anyhow::Result<()> {
+                self.group_responses.push(*response.correlation_id());
+                Ok(())
+            }
+
+            fn response_handler(&self) -> TypedHandler<DataResponseEnvelope> {
+                let count = self.custom_handler_used.clone();
+                TypedHandler::from(move |_envelope: &DataResponseEnvelope| {
+                    *count.borrow_mut() += 1;
+                })
+            }
+        }
+
+        let (endpoint_handler, commands): (_, TypedIntoMessageSavingHandler<DataCommand>) =
+            get_typed_into_message_saving_handler(Some(Ustr::from("DataEngine.queue_execute")));
+        msgbus::register_data_command_endpoint(
+            MessagingSwitchboard::data_engine_queue_execute(),
+            endpoint_handler,
+        );
+
+        let custom_handler_used = Rc::new(RefCell::new(0));
+
+        let mut actor = CustomResponseActor {
+            core: DataActorCore::new(DataActorConfig::default()),
+            custom_handler_used: custom_handler_used.clone(),
+            group_responses: Vec::new(),
+        };
+
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        actor
+            .core
+            .register(TraderId::from("TRADER-REQ"), clock, cache)
+            .unwrap();
+        Component::initialize(&mut actor).unwrap();
+        Component::start(&mut actor).unwrap();
+
+        let quotes_id = actor
+            .request_quotes(
+                instruments()[0],
+                None,
+                None,
+                None,
+                Some(ClientId::from("BINANCE")),
+                None,
+            )
+            .unwrap();
+        let bars_id = actor
+            .request_bars(
+                bars()[0],
+                None,
+                None,
+                None,
+                Some(ClientId::from("BINANCE")),
+                None,
+            )
+            .unwrap();
+        let depth_id = actor
+            .request_book_depth(
+                instruments()[0],
+                None,
+                None,
+                None,
+                NonZeroUsize::new(10),
+                Some(ClientId::from("BINANCE")),
+                None,
+            )
+            .unwrap();
+
+        for request_id in [quotes_id, bars_id, depth_id] {
+            let registered_handler = msgbus::get_message_bus()
+                .borrow()
+                .get_response_handler(&request_id)
+                .cloned()
+                .expect("request should register custom response handler");
+
+            let envelope = DataResponseEnvelope::terminal(request_id, None);
+            registered_handler.handle(&envelope);
+        }
+
+        assert_eq!(commands.get_messages().len(), 3);
+        assert_eq!(*custom_handler_used.borrow(), 3);
+
+        // Complete a child natively so request_group drains immediately
+        let completed_envelope = DataResponseEnvelope::terminal(quotes_id, None);
+        actor.handle_response(&completed_envelope);
+        let group_id = actor.request_group(vec![quotes_id], None).unwrap();
+        assert_eq!(actor.group_responses, vec![quotes_id, group_id]);
     }
 }

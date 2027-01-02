@@ -61,9 +61,14 @@ let mut node = LiveNode::builder(trader_id, Environment::Live)?
     .build()?;
 ```
 
-After the data path works, add an execution client to the builder before calling `.build()`:
+After the data path works, replace the node construction above with the following block.
+Keep the testnet `data_config` and add the execution client before calling `.build()`.
 
 ```rust
+use nautilus_lighter::{config::LighterExecutionClientConfig, factories::LighterExecutionClientFactory};
+use nautilus_model::identifiers::AccountId;
+
+let account_id = AccountId::from("LIGHTER-001");
 let exec_config = LighterExecutionClientConfig::builder()
     .account_id(account_id)
     .environment(LighterEnvironment::Testnet)
@@ -111,7 +116,10 @@ Python uses the Rust engine through PyO3. Install a Python development wheel out
 checkout, or build the package from source before running these examples. See
 [Python installation][python-install].
 
-From the repository root with Python installed:
+The commands below use the checkout's `python/.venv` after a
+[source build](../getting_started/installation.md#from-source). Run them from the repository root.
+If you installed a matching wheel in a separate environment, activate it and run the scripts with
+`python` in place of `uv run --project python --no-sync python`.
 
 ```bash
 uv run --project python --no-sync python examples/live/lighter/data_tester.py
@@ -139,7 +147,8 @@ builder = LiveNode.builder(
 
 Use the execution tester only after the data tester works. Edit the `LIGHTER_DEPLOYMENT` and
 `LIGHTER_ENVIRONMENT` constants in `exec_tester.py` to select the deployment and network.
-The example defaults to Lighter Testnet.
+The example defaults to Lighter Testnet and sets `LiveRiskEngineConfig(bypass=True)`, which skips
+the risk engine's pre-trade checks.
 
 :::warning[Execution testers can submit orders]
 Both execution testers enable order submission by default. The Rust tester defaults to mainnet,
@@ -164,11 +173,14 @@ replace the tester with a strategy:
 - Use [Composite market making on Lighter RWA][lighter-rwa-composite-mm] when you need the full
   Databento signal setup.
 
-For emergency cleanup, `cargo run --bin lighter-flatten -p nautilus-lighter` cancels open orders
-and closes positions for the selected deployment account. Stop other account writers and review
-[Emergency account cleanup](../integrations/lighter.md#emergency-account-cleanup) before use. The
-tool submits one account-wide cancellation and one position-close pass. It does not reconcile until
-the account is flat.
+:::danger[Account-wide cleanup defaults to Lighter Mainnet]
+The `lighter-flatten` command reads `LIGHTER_DEPLOYMENT` and `LIGHTER_ENVIRONMENT` from the
+environment independently of the tester constants. Set both explicitly and confirm the account.
+Stop other account writers and review [Emergency account cleanup](../integrations/lighter.md#emergency-account-cleanup)
+before running `cargo run --bin lighter-flatten --features examples -p nautilus-lighter`.
+The tool submits one account-wide cancellation and one position-close pass. It does not confirm
+or retry the requests. Verify open orders and positions afterward.
+:::
 
 [lighter-rwa-composite-mm]: ../tutorials/lighter_rwa_composite_mm.md
 [python-install]: ../getting_started/installation.md#development-wheels

@@ -101,7 +101,7 @@ use crate::{
         },
         task::{spawn_task, terminate_tasks},
     },
-    config::OKXExecutionClientConfig,
+    config::{EVENTS_EXECUTION_DISABLED, OKXExecutionClientConfig},
     http::{
         client::{
             AlgoOrderReportSweep, ChaseOrderLink, FillHistory, OKXActiveOrderReportError,
@@ -1819,6 +1819,10 @@ impl ExecutionClient for OKXExecutionClient {
         true
     }
 
+    fn supports_order_status_query(&self, instrument_id: InstrumentId) -> bool {
+        !self.http_client.is_event_contract(instrument_id)
+    }
+
     fn provides_bulk_position_coverage(&self, instrument_id: InstrumentId) -> bool {
         if self.http_client.is_spread(instrument_id) {
             return false;
@@ -1829,6 +1833,7 @@ impl ExecutionClient for OKXExecutionClient {
             instrument_type,
             OKXInstrumentType::Spot | OKXInstrumentType::Margin
         ) && self.config.instrument_types.contains(&instrument_type)
+            && !self.http_client.is_event_contract(instrument_id)
     }
 
     fn get_account(&self) -> Option<AccountAny> {
@@ -1921,6 +1926,7 @@ impl ExecutionClient for OKXExecutionClient {
     }
 
     fn query_order(&self, cmd: QueryOrder) -> anyhow::Result<()> {
+        validate_report_instrument(&self.http_client, cmd.instrument_id)?;
         let http_client = self.http_client.clone();
         let account_id = self.core.account_id;
         let emitter = self.emitter.clone();
@@ -2522,11 +2528,10 @@ impl ExecutionClient for OKXExecutionClient {
             return Ok(());
         }
 
+        let orders = self.core.get_orders_for_list(&cmd.order_list)?;
+        let event_contract = self.http_client.is_event_contract(cmd.instrument_id);
         let inst_type = okx_instrument_type_from_symbol(cmd.instrument_id.symbol.as_str());
         let trade_mode = self.trade_mode_for_order(cmd.instrument_id, cmd.params.as_ref());
-
-        // Validate all orders before emitting any submitted events
-        let orders = self.core.get_orders_for_list(&cmd.order_list)?;
 
         // Pre-validate every order so an invalid leg denies the whole list atomically;
         // otherwise sibling legs would be left in the cache without a terminal event.
@@ -2534,25 +2539,35 @@ impl ExecutionClient for OKXExecutionClient {
             .iter()
             .filter_map(|order| {
                 let params = cmd.params.as_ref();
-                self.validate_order(order, trade_mode, OrderSubmission::List, params)
-                    .and_then(|()| {
-                        AlgoOrderExecution::from_params(order, OrderSubmission::List, params)
+                event_contract
+                    .then(|| OrderDeniedReason::ValidationFailed {
+                        detail: EVENTS_EXECUTION_DISABLED.to_string(),
                     })
-                    .and_then(|_| {
-                        self.validate_trade_mode(
-                            cmd.instrument_id,
-                            self.order_position_side(order, cmd.params.as_ref()),
-                            trade_mode,
-                        )
+                    .or_else(|| {
+                        self.validate_order(order, trade_mode, OrderSubmission::List, params)
+                            .and_then(|()| {
+                                AlgoOrderExecution::from_params(
+                                    order,
+                                    OrderSubmission::List,
+                                    params,
+                                )
+                            })
+                            .and_then(|_| {
+                                self.validate_trade_mode(
+                                    cmd.instrument_id,
+                                    self.order_position_side(order, params),
+                                    trade_mode,
+                                )
+                            })
+                            .and_then(|()| {
+                                validate_submit_position_id(
+                                    cmd.instrument_id,
+                                    self.order_position_side(order, params),
+                                    cmd.position_id,
+                                )
+                            })
+                            .err()
                     })
-                    .and_then(|()| {
-                        validate_submit_position_id(
-                            cmd.instrument_id,
-                            self.order_position_side(order, cmd.params.as_ref()),
-                            cmd.position_id,
-                        )
-                    })
-                    .err()
                     .map(|reason| (order.client_order_id(), reason))
             })
             .collect();
@@ -2668,7 +2683,9 @@ impl ExecutionClient for OKXExecutionClient {
     }
 
     fn modify_order(&self, cmd: ModifyOrder) -> anyhow::Result<()> {
-        let reason = if self
+        let reason = if self.http_client.is_event_contract(cmd.instrument_id) {
+            Some(EVENTS_EXECUTION_DISABLED)
+        } else if self
             .ws_dispatch_state
             .spawned_chase_id(cmd.client_order_id)
             .is_some()
@@ -3109,8 +3126,11 @@ impl OKXExecutionClient {
         };
 
         let supported_order_types = match (is_spread, instrument_type) {
-            (true, _) | (_, OKXInstrumentType::Option | OKXInstrumentType::Events) => {
-                LIMIT_ONLY_ORDER_TYPES
+            (true, _) | (_, OKXInstrumentType::Option) => LIMIT_ONLY_ORDER_TYPES,
+            (_, OKXInstrumentType::Events) => {
+                return Err(OrderDeniedReason::ValidationFailed {
+                    detail: EVENTS_EXECUTION_DISABLED.to_string(),
+                });
             }
             _ => OKX_SUPPORTED_ORDER_TYPES,
         };
@@ -3491,6 +3511,8 @@ impl OKXReportClient {
             anyhow::bail!("generate_order_status_report requires instrument_id");
         };
 
+        validate_report_instrument(&self.http_client, instrument_id)?;
+
         if cmd.client_order_id.is_none() && cmd.venue_order_id.is_none() {
             anyhow::bail!(
                 "generate_order_status_report requires client_order_id or venue_order_id"
@@ -3675,6 +3697,7 @@ impl OKXReportClient {
         let mut complete = true;
 
         if let Some(instrument_id) = cmd.instrument_id {
+            validate_report_instrument(&self.http_client, instrument_id)?;
             let sweep = self
                 .http_client
                 .request_order_status_reports_scoped(
@@ -3875,6 +3898,7 @@ impl OKXReportClient {
         let mut complete = true;
 
         if let Some(instrument_id) = cmd.instrument_id {
+            validate_report_instrument(&self.http_client, instrument_id)?;
             let sweep = self
                 .http_client
                 .request_fill_reports_scoped(
@@ -3948,6 +3972,8 @@ impl OKXReportClient {
         let mut complete = true;
 
         if let Some(instrument_id) = cmd.instrument_id {
+            validate_report_instrument(&self.http_client, instrument_id)?;
+
             if self.http_client.is_spread(instrument_id) {
                 return Ok((reports, complete));
             }
@@ -4153,6 +4179,17 @@ impl OKXReportClient {
             recovered.push(regular_report.clone());
         }
     }
+}
+
+fn validate_report_instrument(
+    http_client: &OKXHttpClient,
+    instrument_id: InstrumentId,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !http_client.is_event_contract(instrument_id),
+        "{EVENTS_EXECUTION_DISABLED}: {instrument_id}",
+    );
+    Ok(())
 }
 
 fn finish_order_report_sweep(
@@ -5147,12 +5184,27 @@ mod tests {
     }
 
     #[rstest]
-    #[case::cash("BTC-USDT.OKX", OKXTradeMode::Cash)]
-    #[case::option("BTC-USD-241217-92000-C.OKX", OKXTradeMode::Cross)]
-    #[case::event("BTC-ABOVE-DAILY-260224-1600-65000.OKX", OKXTradeMode::Cross)]
-    fn test_validate_order_denies_unsupported_reduce_only(
+    #[case::cash(
+        "BTC-USDT.OKX",
+        OKXTradeMode::Cash,
+        OrderDeniedReason::UnsupportedReduceOnly
+    )]
+    #[case::option(
+        "BTC-USD-241217-92000-C.OKX",
+        OKXTradeMode::Cross,
+        OrderDeniedReason::UnsupportedReduceOnly
+    )]
+    #[case::event(
+        "BTC-ABOVE-DAILY-260224-1600-65000.OKX",
+        OKXTradeMode::Cross,
+        OrderDeniedReason::ValidationFailed {
+            detail: "OKX EVENTS execution is disabled".to_string(),
+        }
+    )]
+    fn test_validate_order_denies_reduce_only(
         #[case] instrument_id: &str,
         #[case] trade_mode: OKXTradeMode,
+        #[case] expected: OrderDeniedReason,
     ) {
         let order = OrderTestBuilder::new(OrderType::Limit)
             .instrument_id(InstrumentId::from(instrument_id))
@@ -5170,7 +5222,7 @@ mod tests {
                 OrderSubmission::Single,
                 None
             ),
-            Err(OrderDeniedReason::UnsupportedReduceOnly)
+            Err(expected)
         );
     }
 
@@ -8758,7 +8810,7 @@ mod tests {
     }
 
     #[rstest]
-    fn test_validate_order_allows_event_limit_using_cached_product_type() {
+    fn test_validate_order_denies_event_limit_using_cached_product_type() {
         let client = build_test_exec_client();
         let instrument_id = InstrumentId::from("BTC-ABOVE-DAILY-260224-C.OKX");
         let mut instrument = binary_option();
@@ -8782,7 +8834,9 @@ mod tests {
                 OrderSubmission::Single,
                 Some(&params),
             ),
-            Ok(())
+            Err(OrderDeniedReason::ValidationFailed {
+                detail: EVENTS_EXECUTION_DISABLED.to_string(),
+            }),
         );
     }
 
@@ -8793,9 +8847,6 @@ mod tests {
     #[case::option_list("ETH-USD-271231-2000-C.OKX", OrderType::Market, true)]
     #[case::spread_market("BCH-USDT_BCH-USDT-SWAP.OKX", OrderType::Market, false)]
     #[case::spread_stop("BCH-USDT_BCH-USDT-SWAP.OKX", OrderType::StopMarket, false)]
-    #[case::event_market("BTC-ABOVE-DAILY-261224-1600-65000.OKX", OrderType::Market, false)]
-    #[case::event_stop("BTC-ABOVE-DAILY-261224-1600-65000.OKX", OrderType::StopMarket, false)]
-    #[case::event_market_list("BTC-ABOVE-DAILY-261224-1600-65000.OKX", OrderType::Market, true)]
     fn test_submit_denies_unsupported_product_order_type(
         #[case] instrument: &str,
         #[case] order_type: OrderType,
@@ -8826,17 +8877,6 @@ mod tests {
             ]
             .into(),
         );
-
-        if okx_instrument_type_from_symbol(instrument_id.symbol.as_str())
-            == OKXInstrumentType::Events
-        {
-            let mut event = binary_option();
-            event.id = instrument_id;
-            event.raw_symbol = instrument_id.symbol;
-            client
-                .http_client
-                .cache_instrument(InstrumentAny::BinaryOption(event));
-        }
 
         let order = OrderTestBuilder::new(order_type)
             .instrument_id(instrument_id)
@@ -10213,6 +10253,55 @@ mod tests {
         assert_eq!(report.ts_init, ts_init);
         client.add_flat_derivative_position_reports(&[], &[], &mut reports, ts_init);
         assert_eq!(reports.len(), 1 + usize::from(other_leg_present));
+    }
+
+    #[rstest]
+    fn test_event_position_is_not_reported_flat_when_cached_symbol_looks_like_option() {
+        let (mut client, cache) = build_test_exec_client_configured(|config| {
+            config.instrument_types = vec![OKXInstrumentType::Option];
+            config.instrument_families = Some(vec!["BTC-USD".to_string()]);
+        });
+
+        let instrument_id = InstrumentId::from("BTC-ABOVE-DAILY-260224-C.OKX");
+        let mut event = binary_option();
+        event.id = instrument_id;
+        event.raw_symbol = instrument_id.symbol;
+        let instrument = InstrumentAny::BinaryOption(event);
+        client.on_instrument(instrument.clone());
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument_id)
+            .side(OrderSide::Buy)
+            .price(Price::from("0.42"))
+            .quantity(Quantity::from("2"))
+            .build();
+        let fill = TestOrderEventStubs::filled(
+            &order,
+            &instrument,
+            Some(TradeId::from("TEVENT1")),
+            Some(PositionId::from("P-EVENT-1")),
+            Some(Price::from("0.42")),
+            None,
+            None,
+            None,
+            None,
+            Some(client.account_id()),
+        );
+        let position = Position::new(&instrument, fill.into());
+        cache
+            .borrow_mut()
+            .add_position(&position, OmsType::Netting)
+            .unwrap();
+
+        let mut reports = Vec::new();
+        client.add_flat_derivative_position_reports(&[], &[], &mut reports, UnixNanos::default());
+
+        assert!(!client.provides_bulk_position_coverage(instrument_id));
+        assert!(reports.is_empty());
+        let cache = cache.borrow();
+        let retained = cache.position(&position.id).unwrap();
+        assert_eq!(retained.quantity, Quantity::from("2"));
+        assert_eq!(retained.avg_px_open, Decimal::new(42, 2));
+        assert_eq!(retained.side, PositionSide::Long);
     }
 
     #[rstest]

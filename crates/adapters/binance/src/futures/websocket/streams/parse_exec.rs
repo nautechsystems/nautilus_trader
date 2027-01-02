@@ -334,6 +334,10 @@ pub fn parse_futures_algo_update_to_order_status(
         None, // report_id
     );
 
+    report.post_only = algo_data
+        .order_type
+        .is_post_only_algo(Some(algo_data.time_in_force));
+
     if let Some(price) = price {
         report.price = Some(price);
     }
@@ -1020,6 +1024,37 @@ mod tests {
             UnixNanos::from(1_750_515_742_303_000_000_u64)
         );
         assert_eq!(report.ts_init, ts_init);
+    }
+
+    #[rstest]
+    #[case(BinanceTimeInForce::Gtx, true)]
+    #[case(BinanceTimeInForce::Gtc, false)]
+    fn test_parse_algo_update_to_order_status_preserves_post_only(
+        #[case] time_in_force: BinanceTimeInForce,
+        #[case] post_only: bool,
+        #[values(BinanceFuturesOrderType::Stop, BinanceFuturesOrderType::TakeProfit)]
+        order_type: BinanceFuturesOrderType,
+    ) {
+        let mut msg: BinanceFuturesAlgoUpdateMsg =
+            load_user_data_fixture("algo_update_canceled.json");
+        msg.algo_order.order_type = order_type;
+        msg.algo_order.time_in_force = time_in_force;
+        let ts_init = UnixNanos::from(1_000_000_000_u64);
+
+        let report = parse_futures_algo_update_to_order_status(
+            &msg.algo_order,
+            msg.event_time,
+            instrument_id(),
+            PRICE_PRECISION,
+            SIZE_PRECISION,
+            account_id(),
+            ts_init,
+        )
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(report.time_in_force, TimeInForce::Gtc);
+        assert_eq!(report.post_only, post_only);
     }
 
     #[rstest]

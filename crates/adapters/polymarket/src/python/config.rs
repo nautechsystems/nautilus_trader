@@ -276,8 +276,14 @@ impl PolymarketExecutionClientConfig {
     ) -> PyResult<Self> {
         let default = Self::default();
 
+        let account_id = account_id
+            .map(AccountId::new_checked)
+            .transpose()
+            .map_err(to_pyvalue_err)?
+            .unwrap_or(default.account_id);
+
         let config = Self {
-            account_id: account_id.map_or(default.account_id, |s| AccountId::from(s.as_str())),
+            account_id,
             private_key: private_key.map(SecretString::from),
             api_key: api_key.map(SecretString::from),
             api_secret: api_secret.map(SecretString::from),

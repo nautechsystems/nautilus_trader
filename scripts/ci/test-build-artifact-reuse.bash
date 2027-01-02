@@ -386,7 +386,7 @@ BASE_FEATURES=$(bash "$REPO_ROOT/scripts/cargo-features.bash")
 
 run_changed_script clippy-changed.sh ""
 grep -Fq \
-  "clippy --locked --workspace --lib --bins --tests --features $BASE_FEATURES --profile nextest -- -D warnings" \
+  "clippy --locked --workspace --lib --bins --tests --features $BASE_FEATURES,examples --profile nextest -- -D warnings" \
   "$CARGO_LOG" || fail "Clippy features do not match the shared feature set"
 
 run_changed_script doc-changed.sh ""
@@ -398,7 +398,7 @@ grep -Fq \
 # to it alone must force a full workspace run rather than be filtered out.
 run_changed_script clippy-changed.sh "scripts/cargo-features.bash"
 grep -Fq \
-  "clippy --locked --workspace --lib --bins --tests --features $BASE_FEATURES --profile nextest -- -D warnings" \
+  "clippy --locked --workspace --lib --bins --tests --features $BASE_FEATURES,examples --profile nextest -- -D warnings" \
   "$CARGO_LOG" || fail "Shared feature change did not force a full workspace Clippy run"
 
 run_changed_script doc-changed.sh "scripts/cargo-features.bash"
@@ -636,6 +636,9 @@ printf '%s\n' \
   '    [[ " ${MAKEFLAGS:-} " == *" GH_TOKEN=alternate "* ]] || exit 1' \
   '  fi' \
   'fi' \
+  'if [[ "${2:-}" == check-all-targets && -n "${CARGO_BUILD_TARGET+set}" ]]; then' \
+  '  exit 18' \
+  'fi' \
   'printf "%s\n" "$*" >> "${MAKE_LOG:?}"' \
   'if [ -n "${MAKE_FAIL_TARGET:-}" ] && [ "${2:-}" = "$MAKE_FAIL_TARGET" ]; then' \
   '  exit 17' \
@@ -757,8 +760,10 @@ PYTHON_STEPS
 if grep -Fxq -- '--no-print-directory check-cargo-cooldown' "$MAKE_LOG"; then
   fail "Pre-flight repeated the host Clippy cooldown prerequisite"
 fi
-grep -Fxq -- '--no-print-directory check-all-targets CARGO_BUILD_TARGET=host-tuple EXTRA_FEATURES=hypersync,nautilus-common/sbe' "$MAKE_LOG" ||
+grep -Fxq -- '--no-print-directory check-all-targets EXTRA_FEATURES=hypersync,nautilus-common/sbe' "$MAKE_LOG" ||
   fail "Pre-flight did not check all host targets with HyperSync and SBE"
+CARGO_BUILD_TARGET=aarch64-apple-darwin run_pre_flight Linux ||
+  fail "Pre-flight passed an inherited build target to the host all-targets check"
 
 EXPECT_GITHUB_TOKENS=overrides run_pre_flight Darwin '' GITHUB_TOKEN=explicit GH_TOKEN=alternate
 [[ "$(pre_flight_lint_steps)" == $'check-all-targets\nruff\ncheck-code-sim' ]] ||

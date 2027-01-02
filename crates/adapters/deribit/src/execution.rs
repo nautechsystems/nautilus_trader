@@ -2793,6 +2793,7 @@ mod tests {
         types::{Currency, Money, Price, Quantity},
     };
     use rstest::rstest;
+    use rust_decimal_macros::dec;
 
     use super::*;
     use crate::{
@@ -3075,6 +3076,61 @@ mod tests {
         assert_eq!(
             params.label.as_deref(),
             Some(order.client_order_id().as_str())
+        );
+    }
+
+    #[rstest]
+    #[case::native_limit_if_touched(
+        (native_spot_instrument(), dec!(46000), dec!(45000)),
+        OrderType::LimitIfTouched,
+        TimeInForce::Ioc,
+        TriggerType::MarkPrice,
+        "take_limit",
+        "immediate_or_cancel",
+        "mark_price"
+    )]
+    #[case::routed_stop_limit(
+        (routed_spot_instrument(), dec!(46000.50), dec!(45000.25)),
+        OrderType::StopLimit,
+        TimeInForce::Gtc,
+        TriggerType::Default,
+        "stop_limit",
+        "good_til_cancelled",
+        "last_price"
+    )]
+    fn spot_conditional_limit_order_params(
+        #[case] fixture: (InstrumentAny, Decimal, Decimal),
+        #[case] order_type: OrderType,
+        #[case] tif: TimeInForce,
+        #[case] trigger_type: TriggerType,
+        #[case] expected_order_type: &str,
+        #[case] expected_tif: &str,
+        #[case] expected_trigger: &str,
+    ) {
+        let (client, _, _) = submission_test_rig(TimeInForce::Gtc);
+        let (instrument, price, trigger_price) = fixture;
+        let instrument_id = instrument.id();
+        client.http_client.cache_instruments(&[instrument]);
+        let order = OrderTestBuilder::new(order_type)
+            .instrument_id(instrument_id)
+            .quantity(Quantity::from("0.0042"))
+            .price(Price::from_decimal(price).unwrap())
+            .trigger_price(Price::from_decimal(trigger_price).unwrap())
+            .trigger_type(trigger_type)
+            .time_in_force(tif)
+            .build();
+        let params = client.build_order_params(&order).unwrap();
+        let wire = serde_json::to_value(&params).unwrap();
+        let wire_price = wire["price"].as_number().unwrap().to_string();
+        let wire_trigger_price = wire["trigger_price"].as_number().unwrap().to_string();
+
+        assert_eq!(wire["type"], expected_order_type);
+        assert_eq!(wire["time_in_force"], expected_tif);
+        assert_eq!(wire["trigger"], expected_trigger);
+        assert_eq!(Decimal::from_str_exact(&wire_price).unwrap(), price);
+        assert_eq!(
+            Decimal::from_str_exact(&wire_trigger_price).unwrap(),
+            trigger_price
         );
     }
 
@@ -3481,6 +3537,20 @@ mod tests {
         }
 
         instrument
+    }
+
+    fn native_spot_instrument() -> InstrumentAny {
+        let response: DeribitJsonRpcResponse<DeribitInstrument> =
+            serde_json::from_str(include_str!("../test_data/http_get_instrument_spot.json"))
+                .unwrap();
+
+        parse_deribit_instrument_any(
+            &response.result.unwrap(),
+            UnixNanos::default(),
+            UnixNanos::default(),
+        )
+        .unwrap()
+        .unwrap()
     }
 
     fn perpetual_instrument() -> InstrumentAny {

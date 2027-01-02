@@ -1120,6 +1120,7 @@ impl Bar {
     /// - `high` is not >= `close`.
     /// - `low` is not <= `open`.
     /// - `low` is not <= `close`.
+    /// - `open`, `high`, `low`, and `close` do not share the same precision.
     ///
     /// # Notes
     ///
@@ -1140,12 +1141,15 @@ impl Bar {
         check_predicate_true(high >= close, "high >= close")?;
         check_predicate_true(low <= close, "low <= close")?;
         check_predicate_true(low <= open, "low <= open")?;
-
-        debug_assert!(
+        anyhow::ensure!(
             open.precision == high.precision
                 && open.precision == low.precision
                 && open.precision == close.precision,
-            "Bar prices must share a uniform precision (Arrow encoding assumes it)"
+            "Bar prices must share the same precision, was open={}, high={}, low={}, close={}",
+            open.precision,
+            high.precision,
+            low.precision,
+            close.precision,
         );
 
         Ok(Self {
@@ -1170,6 +1174,7 @@ impl Bar {
     /// - `high` is not >= `close`.
     /// - `low` is not <= `open`.
     /// - `low` is not <= `close`.
+    /// - `open`, `high`, `low`, and `close` do not share the same precision.
     #[expect(clippy::too_many_arguments)]
     #[must_use]
     pub fn new(
@@ -2612,6 +2617,9 @@ mod tests {
     #[case("100.0", "105.0", "95.0", "90.0", "low <= close")]
     #[case("100.0", "110.0", "105.0", "108.0", "low <= open")]
     #[case("100.0", "90.0", "110.0", "120.0", "high >= open")] // First failing predicate reported
+    #[case("100.0", "105.00", "95.0", "102.0", "same precision")]
+    #[case("100.0", "105.0", "95.00", "102.0", "same precision")]
+    #[case("100.0", "105.0", "95.0", "102.00", "same precision")]
     fn test_bar_new_checked_conditions(
         #[case] open: &str,
         #[case] high: &str,

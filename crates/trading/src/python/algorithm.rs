@@ -37,6 +37,7 @@ use nautilus_common::{
         execution::TradingCommand,
         system::{ComponentStateChanged, QueueStateChanged, SocketStateChanged},
     },
+    msgbus::switchboard::validate_custom_topic,
     python::{
         cache::PyCache,
         clock::PyClock,
@@ -970,6 +971,7 @@ impl PyExecutionAlgorithm {
     #[pyo3(name = "publish_data")]
     fn py_publish_data(&self, data_type: &DataType, data: &CustomData) -> PyResult<()> {
         self.ensure_registered_for_data()?;
+        validate_custom_topic(data_type).map_err(to_pyvalue_err)?;
 
         // The publication runs with access released, so a synchronous subscriber can use this
         // component
@@ -994,6 +996,7 @@ impl PyExecutionAlgorithm {
         let value_str: String = value.bind(py).str()?.extract()?;
         let ts_event = UnixNanos::from(ts_event);
         let data = self.inner()?.core().signal_data(name, value_str, ts_event);
+        validate_custom_topic(&data.data_type).map_err(to_pyvalue_err)?;
 
         // The publication runs with access released, so a synchronous subscriber can use this
         // component

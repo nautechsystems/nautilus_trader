@@ -4,7 +4,8 @@ Released on TBD (UTC).
 
 ### Enhancements
 
-- Added `DataActor` streaming data subscriptions and unsubscriptions without a native core
+- Added `DataActor` streaming, signal, and system-event subscriptions and unsubscriptions without a native core
+- Added `DataActor` identity, config, cache, control, publish, synthetic, and request calls without a native core
 - Added support for `Strategy` order, position, query, portfolio, and market exit calls without a native core
 - Added `ExecutionAlgorithm::submit_params` and spawn, order, and subscription calls without a native core
 - Added Python `SplitAlgorithm` and `TwapAlgorithm` for `add_exec_algorithm` on engines and nodes
@@ -46,6 +47,7 @@ Released on TBD (UTC).
 - Changed Python `ExecutionMassStatus.to_dict()` to encode nested `avg_px` values as strings when set
 - Changed Python `@customdataclass` `to_dict()` to encode set `Decimal` fields as `str`; parse `str` with `Decimal`
 - Changed `RedbBackend::run_dir` and `run_path` to return `Result`; handle `EventStoreError`
+- Changed `Bar::new_checked` and Python `Bar` to reject mixed OHLC price precisions; use uniform precision
 - Changed exhaustive `ExecTesterConfig` literals to require `bracket_exit_reduce_only` (`true`) (#6080), thanks @faysou
 - Changed exhaustive `FinFeedDataClientConfig` literals to require `ws` (use `..Default::default()`)
 - Changed exhaustive `GridNewsEvent` literals to require `withheld`
@@ -59,6 +61,7 @@ Released on TBD (UTC).
 ### Security
 
 - Fixed `RedbBackend` accessing files outside the instance directory and retention selecting them for reclamation
+- Fixed adapter credential construction that could leave unzeroized secret copies in freed memory
 
 ### Fixes
 
@@ -82,6 +85,10 @@ Released on TBD (UTC).
 - Fixed Python `OrderTriggered` and `OrderModifyRejected` `to_dict()` encoding unset IDs as `"None"`
 - Fixed Python `AccountState` `to_dict()` encoding unset `base_currency` as `"None"`; `from_dict()` accepts both
 - Fixed Python `InstrumentClose.__repr__` returning `InstrumentStatus` instead of `InstrumentClose`
+- Fixed Python `BookOrder` and `OrderBook` panicking on an unspecified order side
+- Fixed Python `Cache` `reset`, `dispose`, and eviction panicking if a finalizer re-enters
+- Fixed Python `RedisCacheConfig` and `RedisMessageBusConfig` accepting a username without a password
+- Fixed Python custom data and signal calls panicking on wildcard topics instead of raising `ValueError`
 - Fixed recurring calendar time bar schedules drifting off the calendar grid (#6002), thanks @faysou
 - Fixed continuous futures to keep the old contract at the roll timestamp (#6032), thanks @faysou
 - Fixed reconciliation replacing valid fills after position flips (#6003), thanks @yutianjiang39
@@ -97,6 +104,7 @@ Released on TBD (UTC).
 - Fixed `DataTester` to log errors from instrument and book snapshot requests
 - Fixed duplicate client and engine shutdown when backtests abort during startup or finalization
 - Fixed `FXRolloverInterestModule` to log rollover totals sorted by currency code
+- Fixed Architect AX `preview_aggressive_limit_order` panicking on out-of-range or over-precision limit prices
 - Fixed Binance Spot sending `icebergQty` when `display_qty` is not below the order quantity
 - Fixed Binance book snapshot and bulk instrument requests hanging on failure or cancellation
 - Fixed Binance trade, bar, and open interest requests hanging on failure or cancellation
@@ -122,16 +130,23 @@ Released on TBD (UTC).
 - Fixed Coinbase publishing book snapshots and updates with repeated or lower sequence numbers
 - Fixed Coinbase restarting order book recovery after a fresh snapshot restored the book
 - Fixed Databento CME order modifies that lose queue priority (#6016), thanks @ahmetsbilgin
+- Fixed Databento `set_price_precision` and OHLCV decoding panicking on invalid symbols or mixed-precision bars
+- Fixed dYdX Python encoder, HTTP, and order submitter panicking on invalid identifiers, prices, or quantities
 - Fixed Hyperliquid order books resetting after accepting a snapshot on reconnect
 - Fixed Hyperliquid losing book subscriptions when unsubscribe and resubscribe overlap
 - Fixed Hyperliquid delta-only streams emitting depth snapshots after a rejected depth subscription
 - Fixed Hyperliquid leaving unsupported custom data requests pending
 - Fixed Hyperliquid weekly and monthly bar requests looking back only 1,000 minutes by default
+- Fixed Hyperliquid HTTP client panicking on invalid account, instrument, or order IDs
 - Fixed Interactive Brokers sending a display size when `display_qty` is not below the order quantity
 - Fixed Kalshi `connect` tearing down a recovering data session (#6021), thanks @wangschien
 - Fixed Kalshi recovery failing after a post-only cross cancel (#6036), thanks @wangschien
 - Fixed Kalshi `trade` subscribe rejections pausing healthy books (#6047), thanks @wangschien
 - Fixed Kalshi WebSocket startup timeouts hiding transport disconnects (#6052), thanks @wangschien
+- Fixed Kalshi batch cancel and cancel-all leaving orders without an outcome when one order failed validation
+- Fixed Kalshi repeated cancel-all and order list commands reporting success after orders were denied
+- Fixed Kalshi recovery accepting conflicting settlement records and responses for the wrong order
+- Fixed Kalshi final closes publishing while recovery detects unapplied fills
 - Fixed Kraken Futures dropping cancels for resting external orders (#6019), thanks @zhaow-de
 - Fixed Kraken Futures batch error and `filled` cancel reply parsing (#6044), thanks @zhaow-de
 - Fixed Kraken Spot sending `displayvol` when `display_qty` is not below the order quantity
@@ -145,6 +160,8 @@ Released on TBD (UTC).
 - Fixed Polymarket reporting empty Relayer status lookups as submit errors (#6049), thanks @imbolc
 - Fixed Polymarket ignoring tick size corrections in book snapshots (#6054), thanks @imbolc
 - Fixed Polymarket position wait panicking on large timeouts (#6061), thanks @imbolc
+- Fixed Polymarket `PolymarketExecutionClientConfig` panicking on invalid account IDs
+- Fixed Sandbox `SandboxExecutionClientConfig` panicking on invalid derived account IDs
 
 ### Internal Improvements
 
@@ -159,11 +176,14 @@ Released on TBD (UTC).
 - Refined Databento live session handling, historical range queries, and DBN record dispatch
 - Improved test coverage for Hyperliquid compact `l2` depth-only stream recovery
 - Improved Kalshi resting order recovery query reuse and test coverage (#6046), thanks @wangschien
+- Refined Kalshi order and fill recovery, settlement checks, WebSocket handling, and HTTP quota limits
 - Added deterministic simulation tests for Lighter market data and order execution
 - Added fuzz targets for Lighter wire decoding, execution reports, and numeric parsing
 - Standardized the location of OKX algo order acknowledgment models
 - Optimized queue position updates in L1 backtests with queue tracking enabled
 - Optimized `OrderBook::get_avg_px_for_quantity` when the `defi` feature is disabled
+- Optimized L2 `OrderBook` refreshes from depth snapshots with up to 10 levels per side
+- Optimized L2 `OrderBook` size updates at existing price levels
 - Optimized raw value validation in `Quantity::from_raw_checked`
 - Optimized order fill voids and fill price restatements
 - Optimized `SimulatedExchange` liquidation checks to avoid cloning cached account and positions

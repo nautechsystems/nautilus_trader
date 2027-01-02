@@ -172,10 +172,11 @@ name = "micros"
 path = "benches/micros.rs"
 harness = false
 
-# cargo run -p nautilus-lighter --bin lighter-flatten
+# cargo run -p nautilus-lighter --bin lighter-flatten --features examples
 [[bin]]
 name = "lighter-flatten"
 path = "bin/flatten.rs"
+required-features = ["examples"]
 doc = false
 test = false
 

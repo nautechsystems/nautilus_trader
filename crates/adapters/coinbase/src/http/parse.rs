@@ -791,7 +791,7 @@ pub(crate) fn parse_order_status_report_with_times(
     instrument: &InstrumentAny,
     account_id: AccountId,
     ts_init: UnixNanos,
-) -> anyhow::Result<(OrderStatusReport, UnixNanos, bool)> {
+) -> anyhow::Result<(OrderStatusReport, UnixNanos, OrderUpdateTime)> {
     let instrument_id = instrument.id();
     let price_precision = instrument.price_precision();
     let size_precision = instrument.size_precision();
@@ -888,7 +888,22 @@ pub(crate) fn parse_order_status_report_with_times(
         &[&order.reject_message, &order.reject_reason],
     );
 
-    Ok((report, ts_fill.unwrap_or(ts_accepted), ts_edit.is_some()))
+    let valid_fill = ts_fill.filter(|ts| valid_order_time(*ts, ts_created));
+
+    let ts_update = OrderUpdateTime {
+        ts_last: valid_fill.max(ts_edit).or(ts_created),
+        ts_fill: valid_fill,
+        ts_edit,
+    };
+
+    Ok((report, ts_fill.unwrap_or(ts_accepted), ts_update))
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct OrderUpdateTime {
+    pub(crate) ts_last: Option<UnixNanos>,
+    pub(crate) ts_fill: Option<UnixNanos>,
+    pub(crate) ts_edit: Option<UnixNanos>,
 }
 
 // The client that places an order chooses this ID, so another tool can set one Nautilus rejects
@@ -1322,8 +1337,12 @@ fn last_edit_time(order: &Order, ts_created: Option<UnixNanos>) -> Option<UnixNa
         .iter()
         .filter_map(|edit| edit.get("replace_accept_timestamp")?.as_str())
         .filter_map(parse_optional_timestamp)
-        .filter(|ts| !ts.is_zero() && ts_created.is_none_or(|created| *ts >= created))
+        .filter(|ts| valid_order_time(*ts, ts_created))
         .max()
+}
+
+fn valid_order_time(ts: UnixNanos, ts_created: Option<UnixNanos>) -> bool {
+    !ts.is_zero() && ts_created.is_none_or(|created| ts >= created)
 }
 
 fn parse_optional_timestamp(timestamp: &str) -> Option<UnixNanos> {

@@ -36,7 +36,7 @@
 //! # Usage
 //!
 //! ```sh
-//! cargo run -p nautilus-polymarket --bin trending_markets
+//! cargo run -p nautilus-polymarket --bin polymarket-trending-markets --features examples
 //! ```
 
 use std::sync::Arc;

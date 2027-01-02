@@ -18,7 +18,7 @@
 //! Run with:
 //!
 //! ```bash
-//! cargo run -p nautilus-coinbase --bin coinbase-http-public
+//! cargo run -p nautilus-coinbase --bin coinbase-http-public --features examples
 //! ```
 //!
 //! Requires no credentials. Hits the live Coinbase Advanced Trade endpoints

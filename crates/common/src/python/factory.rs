@@ -20,21 +20,29 @@
 //! [`FactoryRegistry`] of extractors keyed by Python class name, then resolves an owned
 //! `Box<dyn Factory>` from an arbitrary Python object at configuration time.
 
+use std::{any::TypeId, fmt::Debug};
+
 use ahash::AHashMap;
 use nautilus_core::python::to_pynotimplemented_err;
 use parking_lot::Mutex;
 use pyo3::{Py, PyAny, PyResult, Python};
 
-/// Function type for extracting a Python object into a boxed factory.
-pub type FactoryExtractor<T> = fn(Python<'_>, Py<PyAny>) -> PyResult<Box<T>>;
+type FactoryExtractor<T> = Box<dyn Fn(Python<'_>, Py<PyAny>) -> PyResult<Box<T>> + Send + Sync>;
 
 /// Registry of Python factory extractors keyed by Python class name.
 ///
 /// The `label` names the factory kind in error messages, for example `"message bus factory"`.
-#[derive(Debug)]
 pub struct FactoryRegistry<T: ?Sized> {
     label: &'static str,
-    extractors_by_type: Mutex<AHashMap<String, FactoryExtractor<T>>>,
+    extractors_by_type: Mutex<AHashMap<String, (TypeId, FactoryExtractor<T>)>>,
+}
+
+impl<T: ?Sized> Debug for FactoryRegistry<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct(stringify!(FactoryRegistry))
+            .field("label", &self.label)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<T: ?Sized> FactoryRegistry<T> {
@@ -50,19 +58,20 @@ impl<T: ?Sized> FactoryRegistry<T> {
     /// Registers an extractor for a Python factory type name.
     ///
     /// Registering the same extractor again succeeds without change, so a Python module
-    /// initializer can run more than once per process.
+    /// initializer can run more than once per process. Pass the function itself, see
+    /// [`extractor_type_id`].
     ///
     /// # Errors
     ///
     /// Returns an error if a different extractor is already registered for the type name.
-    pub fn register(
-        &self,
-        type_name: String,
-        extractor: FactoryExtractor<T>,
-    ) -> anyhow::Result<()> {
+    pub fn register<F>(&self, type_name: String, extractor: F) -> anyhow::Result<()>
+    where
+        F: Fn(Python<'_>, Py<PyAny>) -> PyResult<Box<T>> + Send + Sync + 'static,
+    {
+        let extractor_id = extractor_type_id(&extractor);
         let mut extractors = self.extractors_by_type.lock();
-        if let Some(registered) = extractors.get(&type_name) {
-            if std::ptr::fn_addr_eq(*registered, extractor) {
+        if let Some((registered_id, _)) = extractors.get(&type_name) {
+            if *registered_id == extractor_id {
                 return Ok(());
             }
 
@@ -72,7 +81,7 @@ impl<T: ?Sized> FactoryRegistry<T> {
             );
         }
 
-        extractors.insert(type_name, extractor);
+        extractors.insert(type_name, (extractor_id, Box::new(extractor)));
         Ok(())
     }
 
@@ -88,7 +97,7 @@ impl<T: ?Sized> FactoryRegistry<T> {
             .extract::<String>(py)?;
         let extractors = self.extractors_by_type.lock();
         match extractors.get(&type_name) {
-            Some(extractor) => extractor(py, factory),
+            Some((_, extractor)) => extractor(py, factory),
             None => Err(to_pynotimplemented_err(format!(
                 "No {label} extractor registered for '{type_name}'",
                 label = self.label
@@ -97,10 +106,54 @@ impl<T: ?Sized> FactoryRegistry<T> {
     }
 }
 
+/// Returns the identity of an extractor function.
+///
+/// Function addresses cannot identify an extractor: the compiler can give different functions one
+/// address, or one function several. Each function and non-capturing closure has its own type.
+///
+/// # Examples
+///
+/// ```
+/// use nautilus_common::python::factory::extractor_type_id;
+///
+/// fn extract_one() {}
+/// fn extract_two() {}
+///
+/// assert_eq!(
+///     extractor_type_id(&extract_one),
+///     extractor_type_id(&extract_one)
+/// );
+/// assert_ne!(
+///     extractor_type_id(&extract_one),
+///     extractor_type_id(&extract_two)
+/// );
+/// ```
+///
+/// Types with a nonzero size, such as function pointers, fail to compile, because different
+/// extractors can share one such type:
+///
+/// ```compile_fail
+/// use nautilus_common::python::factory::extractor_type_id;
+///
+/// fn extract_one() {}
+///
+/// let pointer: fn() = extract_one;
+/// let _ = extractor_type_id(&pointer);
+/// ```
+#[must_use]
+pub fn extractor_type_id<F: 'static>(_extractor: &F) -> TypeId {
+    const {
+        assert!(
+            size_of::<F>() == 0,
+            "extractor must be a function or non-capturing closure, not a function pointer"
+        );
+    };
+
+    TypeId::of::<F>()
+}
+
 #[cfg(test)]
 mod tests {
-    use std::fmt::Debug;
-
     use pyo3::{exceptions::PyNotImplementedError, types::PyDict};
     use rstest::rstest;
 
@@ -122,7 +175,7 @@ mod tests {
 
     #[expect(
         clippy::unnecessary_wraps,
-        reason = "signature must match the FactoryExtractor fn pointer"
+        reason = "signature must match the registry extractor"
     )]
     fn extract_one(_py: Python<'_>, _factory: Py<PyAny>) -> PyResult<Box<dyn StubFactory>> {
         Ok(Box::new(StubFactoryOne))
@@ -130,7 +183,7 @@ mod tests {
 
     #[expect(
         clippy::unnecessary_wraps,
-        reason = "signature must match the FactoryExtractor fn pointer"
+        reason = "signature must match the registry extractor"
     )]
     fn extract_conflicting(_py: Python<'_>, _factory: Py<PyAny>) -> PyResult<Box<dyn StubFactory>> {
         Ok(Box::new(StubFactoryOne))

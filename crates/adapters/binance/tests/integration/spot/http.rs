@@ -32,6 +32,7 @@ use nautilus_binance::{
         enums::BinanceSpotOrderType,
         http::{
             client::{BinanceRawSpotHttpClient, BinanceSpotHttpClient},
+            error::BinanceSpotHttpError,
             models::BinanceCancelOpenOrdersResponse,
             query::{AccountInfoParams, DepthParams},
         },
@@ -2093,12 +2094,33 @@ async fn test_domain_request_fill_reports() {
 }
 
 #[rstest]
-#[case::no_display_qty(None, None)]
-#[case::below_quantity(Some("0.04"), Some("0.04"))]
-#[case::equal_to_quantity(Some("0.1"), None)]
-#[case::above_quantity(Some("0.2"), None)]
+#[case::no_display_qty(OrderType::Limit, false, None, "LIMIT", None, None)]
+#[case::below_quantity(OrderType::Limit, false, None, "LIMIT", Some("0.04"), Some("0.04"))]
+#[case::equal_to_quantity(OrderType::Limit, false, None, "LIMIT", Some("0.1"), None)]
+#[case::above_quantity(OrderType::Limit, false, None, "LIMIT", Some("0.2"), None)]
+#[case::stop_limit(
+    OrderType::StopLimit,
+    false,
+    Some("49000.00"),
+    "STOP_LOSS_LIMIT",
+    None,
+    None
+)]
+#[case::limit_if_touched(
+    OrderType::LimitIfTouched,
+    false,
+    Some("48000.00"),
+    "TAKE_PROFIT_LIMIT",
+    None,
+    None
+)]
+#[case::limit_maker(OrderType::Limit, true, None, "LIMIT_MAKER", None, None)]
 #[tokio::test]
 async fn test_domain_submit_order(
+    #[case] order_type: OrderType,
+    #[case] post_only: bool,
+    #[case] trigger_price: Option<&str>,
+    #[case] expected_type: &str,
     #[case] display_qty: Option<&str>,
     #[case] expected_iceberg_qty: Option<&str>,
 ) {
@@ -2122,12 +2144,12 @@ async fn test_domain_submit_order(
             instrument_id,
             client_order_id,
             OrderSide::Buy,
-            OrderType::Limit,
+            order_type,
             Quantity::from("0.1"),
             TimeInForce::Gtc,
             Some(Price::from("50000.00")),
-            None,
-            false,
+            trigger_price.map(Price::from),
+            post_only,
             false,
             display_qty.map(Quantity::from),
             true,
@@ -2138,11 +2160,80 @@ async fn test_domain_submit_order(
     let params = state.new_order_params.lock().take().unwrap();
     assert_eq!(report.venue_order_id, VenueOrderId::from("99999"));
     assert_eq!(report.client_order_id, Some(client_order_id));
+    assert_eq!(params["symbol"], "BTCUSDT");
+    assert_eq!(params["type"], expected_type);
+    assert_eq!(params["side"], "BUY");
+    assert_eq!(params["price"], "50000.00");
+    assert_eq!(params.get("stopPrice").map(String::as_str), trigger_price);
+    assert_eq!(
+        params.get("timeInForce").map(String::as_str),
+        (!post_only).then_some("GTC")
+    );
     assert_eq!(params["quantity"], "0.1");
     assert_eq!(
         params.get("icebergQty").map(String::as_str),
         expected_iceberg_qty
     );
+}
+
+#[rstest]
+#[case::stop_limit_buy(OrderType::StopLimit, OrderSide::Buy, true, false)]
+#[case::stop_limit_sell(OrderType::StopLimit, OrderSide::Sell, true, false)]
+#[case::lit_buy(OrderType::LimitIfTouched, OrderSide::Buy, true, false)]
+#[case::lit_sell(OrderType::LimitIfTouched, OrderSide::Sell, true, false)]
+#[case::no_credentials(OrderType::StopLimit, OrderSide::Buy, false, false)]
+#[case::quote_quantity(OrderType::StopLimit, OrderSide::Buy, false, true)]
+#[tokio::test]
+async fn test_domain_submit_conditional_post_only_denied_before_signing(
+    #[case] order_type: OrderType,
+    #[case] side: OrderSide,
+    #[case] authenticated: bool,
+    #[case] quote_quantity: bool,
+) {
+    let state = Arc::new(TestServerState::default());
+    let addr = start_test_server(state.clone()).await;
+    let client = create_domain_client_with_instruments(
+        format!("http://{addr}"),
+        authenticated.then(|| "test_api_key".to_string()),
+        authenticated.then(|| "test_api_secret".to_string()),
+    )
+    .await;
+    let requests = *state.request_count.lock();
+
+    let error = client
+        .submit_order(
+            AccountId::from("BINANCE-001"),
+            InstrumentId::from("BTCUSDT.BINANCE"),
+            ClientOrderId::from("conditional-post-only"),
+            side,
+            order_type,
+            Quantity::from("0.1"),
+            TimeInForce::Gtc,
+            Some(Price::from("50000.00")),
+            Some(Price::from("50000.00")),
+            true,
+            quote_quantity,
+            None,
+            true,
+        )
+        .await
+        .unwrap_err();
+
+    let expected = if quote_quantity {
+        "quoteOrderQty is only supported for MARKET orders"
+    } else {
+        "UNSUPPORTED_POST_ONLY"
+    };
+
+    assert!(
+        matches!(
+            error.downcast_ref::<BinanceSpotHttpError>(),
+            Some(BinanceSpotHttpError::ValidationError(reason)) if reason == expected
+        ),
+        "{error}"
+    );
+    assert_eq!(*state.request_count.lock(), requests);
+    assert_eq!(*state.new_order_params.lock(), None);
 }
 
 #[rstest]

@@ -17,14 +17,14 @@
 //!
 //! Run with:
 //! ```bash
-//! cargo run -p nautilus-bybit --bin bybit-http
+//! cargo run -p nautilus-bybit --bin bybit-http --features examples
 //! ```
 //!
 //! For authenticated endpoints, set environment variables:
 //! ```bash
 //! export BYBIT_TESTNET_API_KEY=your_key
 //! export BYBIT_TESTNET_API_SECRET=your_secret
-//! cargo run -p nautilus-bybit --bin bybit-http
+//! cargo run -p nautilus-bybit --bin bybit-http --features examples
 //! ```
 
 use nautilus_bybit::{

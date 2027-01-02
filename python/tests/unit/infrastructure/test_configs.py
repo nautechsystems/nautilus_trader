@@ -76,6 +76,16 @@ def test_redis_config_accepts_explicit_kwargs(config_type) -> None:
     assert config.factor == 4
 
 
+@pytest.mark.parametrize("config_type", [RedisCacheConfig, RedisMessageBusConfig])
+@pytest.mark.parametrize("password", [None, ""])
+def test_redis_config_rejects_username_without_password(config_type, password) -> None:
+    """
+    Reject Redis configs that supply a username without a password.
+    """
+    with pytest.raises(ValueError, match="username supplied without password"):
+        config_type(username="user", password=password)
+
+
 def test_postgres_cache_config_defaults() -> None:
     """
     Test postgres cache config defaults.

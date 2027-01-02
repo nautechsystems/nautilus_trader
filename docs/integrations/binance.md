@@ -231,10 +231,19 @@ skips the minimum-notional check when the original order is reduce-only. If the 
 
 Only *limit* order types support `post_only`.
 
-| Order Type   | Spot | USDT Futures | Coin Futures | Notes                                               |
-| ------------ | ---- | ------------ | ------------ | --------------------------------------------------- |
-| `LIMIT`      | ✓    | ✓            | ✓            | Uses `LIMIT_MAKER` for Spot, `GTX` TIF for Futures. |
-| `STOP_LIMIT` | -    | ✓            | ✓            | Futures only.                                       |
+| Order Type         | Spot | USDT Futures | Coin Futures | Notes                                                                               |
+| ------------------ | ---- | ------------ | ------------ | ----------------------------------------------------------------------------------- |
+| `LIMIT`            | ✓    | ✓            | ✓            | `LIMIT_MAKER` on Spot, `GTX` on Futures, or [`RPI`](#rpi) on eligible USD-M orders. |
+| `STOP_LIMIT`       | -    | ✓            | ✓            | Futures send `STOP` with `GTX`.                                                     |
+| `LIMIT_IF_TOUCHED` | -    | ✓            | ✓            | Futures send `TAKE_PROFIT` with `GTX`.                                              |
+
+On **Spot**, the adapter denies `STOP_LIMIT` and `LIMIT_IF_TOUCHED` orders with `post_only=True` before submission.
+If this check fails first, the adapter emits `OrderDenied` with `UNSUPPORTED_POST_ONLY`. In an OCO list, both legs
+receive the denial if either leg fails the check. Set `post_only=False` only if your strategy can accept a taker
+fill when the order triggers.
+
+Submit each post-only Futures conditional limit separately with `GTC` or [locally managed `GTD`](#gtd-policy).
+The adapter denies `IOC`, `FOK`, and native `GTD` for these orders before submission.
 
 ### Time in force
 
@@ -269,7 +278,8 @@ order without an expiry.
 
 `use_gtd=True` is the default. It uses native USD-M GTD and rejects native GTD on Spot and COIN-M.
 Set `use_gtd=False` only when the submitting strategy has `manage_gtd_expiry=True`. The adapter
-then warns and sends `GTC`, while Nautilus cancels the order at its local expiry.
+warns when it maps `GTD` to `GTC`. For post-only Futures conditional limits, it still sends `GTX`.
+Nautilus cancels the order at its local expiry.
 
 ### Advanced order features
 
@@ -305,6 +315,8 @@ quantity for the selected leg as a standalone order.
 | Batch Modify | -    | -            | -            | Not implemented.                        |
 | Batch Cancel | -*   | ✓            | ✓            | *Spot falls back to individual cancels. |
 
+If a Futures order list contains a conditional order, the adapter denies the entire list before submission.
+
 For individual and batch Futures cancels, the adapter checks the target venue order ID against the cache.
 If an individual cancel targets a triggered conditional order's child, the adapter checks both the
 supplied ID and the child order ID.
@@ -313,21 +325,16 @@ It still sends the other valid cancels in the batch.
 
 #### Cancel all orders behavior
 
-By default, `Strategy.cancel_all_orders()` sends individual cancels for orders associated with that
-strategy. When `strategy_only=False` is used, the strategy sends a broad `CancelAllOrders` command
-to the adapter. The adapter includes orders in both open and inflight (SUBMITTED) states so that it
-also cancels orders not yet acknowledged by Binance.
+By default, `Strategy.cancel_all_orders()` sends individual cancels only for that strategy's orders.
+With `strategy_only=False`, the strategy sends a broad `CancelAllOrders` command that includes
+other strategies' orders in the execution client's account.
 
-**Multi-strategy safety**: When multiple strategies trade the same instrument,
-the adapter compares orders associated with the requesting strategy against all orders
-for that instrument. If all orders are associated with the strategy, a single cancel-all API
-call is used. Otherwise, per-strategy cancels are sent (batch for regular
-orders, individual for algo orders) to avoid affecting other strategies.
+For a broad command without `order_side`, the adapter asks Binance to cancel all open orders for the instrument.
+This can include orders that Binance has accepted but the cache still shows as `SUBMITTED`.
 
-**Side filter**: A `CancelAllOrders` command with `order_side` set cancels only open orders on that side for
-the instrument. Spot sends one cancel per matching order, while Futures batches regular orders and cancels
-algo orders individually. A side-filtered request selects from open orders only, so an inflight (`SUBMITTED`)
-order not yet acknowledged by Binance survives one. Use an unfiltered cancel-all to include it.
+With a **side filter** (`order_side`) on the broad command, the Binance adapter selects only open orders
+in the cache for that account, instrument, and side. It skips `SUBMITTED` orders. Spot sends one cancel per
+matching order. Futures batches regular orders and cancels algo orders individually.
 
 **Futures algo orders**: Conditional order types (`STOP_MARKET`, `STOP_LIMIT`,
 `TAKE_PROFIT`, `TAKE_PROFIT_MARKET`, `TRAILING_STOP_MARKET`) require a
@@ -1011,25 +1018,27 @@ the next diff.
 
 #### Snapshot pacing
 
-Snapshot requests draw on a per-client share of the venue request-weight budget, so a burst of
-resyncs, such as after a reconnect, waits for budget instead of exceeding it:
+Within each data client, explicit snapshot requests and order book recovery share a snapshot budget.
+Both count toward the [general REST quota](#adapter-pacing). During a burst of resyncs, such as after
+a reconnect, the client waits for enough snapshot weight before sending each request.
 
 | Product | Snapshot budget  | Burst (half the budget) | Default recovery snapshot cost |
 | ------- | ---------------- | ----------------------- | ------------------------------ |
-| Spot    | 1,200 per minute | 600                     | 250 (5000 levels)              |
+| Spot    | 3,000 per minute | 1,500                   | 250 (5000 levels)              |
 | Futures | 1,200 per minute | 600                     | 20 (1000 levels)               |
 
 Futures recovery cost scales with the configured diff-depth subscription depth.
 
 - Waiting for the first snapshot-pacer reservation does not consume recovery attempts or the 180-second budget.
   After that reservation, REST quota and cooldown waits count against the snapshot timeout.
-- Explicit snapshot requests draw on the same budget. A Global Spot request for [5001, 7500] levels
-  costs 500 per attempt.
+- A Global Spot request for [5001, 7500] levels costs 500 per attempt.
 - Each HTTP attempt, including retries, spends snapshot weight immediately before transmission.
   Queued reservations do not accumulate send credit during a cooldown. An unsent attempt releases its
   reservation on cancellation, timeout, or failure.
 - HTTP retries wait for weight inside the read attempt timeout and, during book recovery, the snapshot
   timeout. A retry can time out while waiting for weight.
+
+Direct calls to `BinanceSpotHttpClient::request_book_snapshot` use only the general REST quota.
 
 ### Live recovery validation
 
@@ -1536,13 +1545,12 @@ modifications draw from the order-count buckets below.
 
 | Product          | Request weight | Order operations                               |
 | ---------------- | -------------- | ---------------------------------------------- |
-| Spot             | 1,200/minute   | 10/second, 100,000-order burst at 1/day refill |
+| Spot             | 6,000/minute   | 10/second, 100,000-order burst at 1/day refill |
 | Futures (shared) | 2,400/minute   | 300/10 seconds, 1,200/minute                   |
 | Portfolio Margin | 6,000/minute   | 1,200/minute                                   |
 
-The adapter caps each minute quota in the table. The local Spot weight cap of 1,200 per minute is
-below Binance's allowance of 6,000. Binance tracks Spot unfilled orders over 10 seconds and one day.
-The fixed minute cap covers Spot request weight only.
+The adapter caps each minute quota in the table. Binance tracks Spot unfilled orders over 10 seconds
+and one day. The fixed minute cap covers Spot request weight only.
 
 If a request exceeds the remaining budget, ordinary reads wait for the next UTC minute within
 their timeout, subject to pacing and cooldowns. REST mutations fail locally as `RateLimitBlocked`.

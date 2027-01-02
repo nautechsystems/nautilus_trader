@@ -76,6 +76,17 @@ To use local code, follow [Build Python from source](#7-build-python-from-source
 PyPI wheels target Python 3.13-3.15.
 Build from source when you need local Rust changes, a debug build, or a platform wheel that is not available.
 
+### Match examples to your build
+
+Use examples from the Git tag that matches your installed release. For example, the
+[`2.0.0rc12` backtests](https://github.com/nautechsystems/nautilus_trader/tree/v2.0.0rc12/docs/getting_started)
+register built-in components by name. The `develop` examples import `EmaCross` and `TwapAlgorithm`
+directly. Those imports fail on `2.0.0rc12` even though the package version starts with `2.`.
+
+For examples from `develop`, use a matching [development wheel](#development-wheels) or
+[build from the same checkout](#from-source). After a source build, run the examples with
+`uv run --project python --no-sync python` from the repository root.
+
 ### Stable 1.x wheels
 
 To install the latest compatible stable 1.x wheel, select 1.x explicitly.
@@ -374,7 +385,9 @@ ImportError: cannot import name 'BacktestEngine' from 'nautilus_trader.backtest'
 TypeError: Struct types cannot define __init__
 ```
 
-These come from running 2.x documentation against a 1.x install. Check what you have:
+These errors can occur when running 2.x documentation against a 1.x install. If a 2.x install
+also fails to import a built-in strategy or algorithm, [match the examples to your build](#match-examples-to-your-build).
+Check the installed version:
 
 ```bash
 python -c "import nautilus_trader; print(nautilus_trader.__version__)"
@@ -406,13 +419,7 @@ On Linux, compare `ldd --version` with the wheel's `manylinux` tag. If no wheel 
 
 ## Versioning and releases
 
-NautilusTrader is still under active development. Some features may be incomplete, and while
-the API is becoming more stable, breaking changes can occur between releases.
-We strive to document these changes in the release notes on a **best-effort basis**.
-
-We aim to follow a **bi-weekly release schedule**, though experimental or larger features may cause delays.
-
-Use NautilusTrader only if you are prepared to adapt to these changes.
+See [Versioning](versioning.md) for API compatibility, deprecations, and upgrade guidance.
 
 ## Redis
 

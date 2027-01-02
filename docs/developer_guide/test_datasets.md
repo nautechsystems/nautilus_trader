@@ -23,7 +23,10 @@ removes downloads with mismatched checksums. CI runs this setup after restoring 
 
 The `ensure_test_data_exists()` function only checks for a local file. A test that needs a missing
 fixture fails with a message naming the setup command, without downloading data. Setup and tests both
-honor `TEST_DATA_ROOT_PATH`.
+honor `TEST_DATA_ROOT_PATH`. Set it to the **parent** of `test_data/`. Rust resolves relative paths
+from the workspace root when Cargo runs a workspace package. For a standalone test or benchmark
+binary that reads fixtures, set an absolute path, such as `TEST_DATA_ROOT_PATH="$PWD"` from the
+repository root.
 
 **User-fetched data** applies when a vendor license, entitlement model, or access control does not permit
 public redistribution by NautilusTrader. This restriction covers both the public repo and the public R2 bucket. In

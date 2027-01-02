@@ -1265,10 +1265,11 @@ Native `try_cache_ref()` and `try_clock_mut()` return these errors. Their `cache
 
 The portable Rust facades also report access conflicts:
 
-- [CacheApi](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/common/src/cache/api.rs) infallible read methods panic with `ReadConflict` and
-  operation `cache read`. `get()` returns the conflict through `anyhow::Result` with operation `get`. Fallible
-  `try_*` lookups return it through the lookup error's `Access` variant, with the method name as the
-  operation, such as `try_position`.
+- [CacheApi](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/common/src/cache/api.rs), with native backing, panics with the `ReadConflict`
+  message and operation `cache read` on infallible read methods. `get()` returns the conflict through
+  `anyhow::Result` with operation `get`. Fallible `try_*` lookups return it through the lookup error's
+  `Access` variant, with the method name as the operation, such as `try_position`. Caches with a custom
+  backend delegate to it instead of running these native borrow checks.
 - [ClockApi](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/common/src/clock/api.rs), with native backing, panics with `ReadConflict` on
   conflicting reads. Timer and alert setters return `WriteConflict` through `anyhow::Result`. `cancel_timer()`
   and `cancel_timers()` panic on that conflict. Clock diagnostics name the attempted method. Handler-backed

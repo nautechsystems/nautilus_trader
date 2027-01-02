@@ -17,7 +17,7 @@
 //!
 //! Usage:
 //! ```bash
-//! cargo run --bin ax-flatten -p nautilus-architect-ax
+//! cargo run --bin ax-flatten --features examples -p nautilus-architect-ax
 //! ```
 //!
 //! Environment variables:
