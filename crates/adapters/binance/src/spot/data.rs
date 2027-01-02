@@ -16,7 +16,7 @@
 //! Live market data client implementation for the Binance Spot adapter.
 
 use std::{
-    num::NonZeroUsize,
+    num::{NonZeroU32, NonZeroUsize},
     str::FromStr,
     sync::{
         Arc,
@@ -87,7 +87,6 @@ use crate::{
         },
         consts::{
             BINANCE_PARTIAL_BOOK_DEPTH, BINANCE_SPOT_DEPTH_DEFAULT, BINANCE_SPOT_KLINE_LIMIT_MAX,
-            BINANCE_SPOT_REQUEST_WEIGHT_PER_MINUTE as SNAPSHOT_WEIGHT_PER_MINUTE,
             BINANCE_SPOT_SBE_WS_DEMO_URL, BINANCE_SPOT_SBE_WS_TESTNET_URL, BINANCE_SPOT_SBE_WS_URL,
             BINANCE_TRADE_LIMIT_MAX, BINANCE_VENUE, BINANCE_WS_HEARTBEAT_SECS,
         },
@@ -132,6 +131,8 @@ use crate::{
 };
 
 const BOOK_DEPTHS_JSON: [usize; 3] = [5, 10, 20];
+
+const SNAPSHOT_WEIGHT_PER_MINUTE: NonZeroU32 = NonZeroU32::new(3_000).expect("non-zero");
 
 // Recovery uses the 250-weight tier to seed books
 const SNAPSHOT_DEPTH: u32 = 5000;
@@ -2401,7 +2402,7 @@ mod tests {
     };
 
     #[tokio::test(start_paused = true)]
-    async fn full_depth_snapshot_pacing_prevents_http_admission_timeouts() {
+    async fn nine_full_depth_snapshots_are_paced_without_admission_timeouts() {
         let pacer = Arc::new(SnapshotPacer::new(SNAPSHOT_WEIGHT_PER_MINUTE));
         let quota = Quota::per_minute(BINANCE_SPOT_REQUEST_WEIGHT_PER_MINUTE);
         let request_key = Ustr::from("snapshot");
@@ -2417,7 +2418,9 @@ mod tests {
         let weight = depth_request_weight(SNAPSHOT_DEPTH);
         let mut snapshots = tokio::task::JoinSet::new();
 
-        for _ in 0..6 {
+        let started = tokio::time::Instant::now();
+
+        for _ in 0..9 {
             let pacer = pacer.clone();
             let client = client.clone();
 
@@ -2432,16 +2435,18 @@ mod tests {
                     },
                 )
                 .await
-                .is_ok()
+                .expect("HTTP admission timed out");
+
+                started.elapsed()
             });
         }
 
-        let mut admitted = Vec::new();
-        while let Some(snapshot) = snapshots.join_next().await {
-            admitted.push(snapshot.unwrap());
-        }
+        let mut admitted = snapshots.join_all().await;
+        admitted.sort_unstable();
 
-        assert_eq!(admitted, vec![true; 6]);
+        // Six spend the 1,500 burst, then one every 10s as the other 1,500 refills each minute
+        let expected = [0, 0, 0, 0, 0, 0, 10, 20, 30].map(Duration::from_secs);
+        assert_eq!(admitted, expected);
     }
 
     #[rstest]

@@ -1011,25 +1011,27 @@ the next diff.
 
 #### Snapshot pacing
 
-Snapshot requests draw on a per-client share of the venue request-weight budget, so a burst of
-resyncs, such as after a reconnect, waits for budget instead of exceeding it:
+Within each data client, explicit snapshot requests and order book recovery share a snapshot budget.
+Both count toward the [general REST quota](#adapter-pacing). During a burst of resyncs, such as after
+a reconnect, the client waits for enough snapshot weight before sending each request.
 
 | Product | Snapshot budget  | Burst (half the budget) | Default recovery snapshot cost |
 | ------- | ---------------- | ----------------------- | ------------------------------ |
-| Spot    | 1,200 per minute | 600                     | 250 (5000 levels)              |
+| Spot    | 3,000 per minute | 1,500                   | 250 (5000 levels)              |
 | Futures | 1,200 per minute | 600                     | 20 (1000 levels)               |
 
 Futures recovery cost scales with the configured diff-depth subscription depth.
 
 - Waiting for the first snapshot-pacer reservation does not consume recovery attempts or the 180-second budget.
   After that reservation, REST quota and cooldown waits count against the snapshot timeout.
-- Explicit snapshot requests draw on the same budget. A Global Spot request for [5001, 7500] levels
-  costs 500 per attempt.
+- A Global Spot request for [5001, 7500] levels costs 500 per attempt.
 - Each HTTP attempt, including retries, spends snapshot weight immediately before transmission.
   Queued reservations do not accumulate send credit during a cooldown. An unsent attempt releases its
   reservation on cancellation, timeout, or failure.
 - HTTP retries wait for weight inside the read attempt timeout and, during book recovery, the snapshot
   timeout. A retry can time out while waiting for weight.
+
+Direct calls to `BinanceSpotHttpClient::request_book_snapshot` use only the general REST quota.
 
 ### Live recovery validation
 
@@ -1536,13 +1538,12 @@ modifications draw from the order-count buckets below.
 
 | Product          | Request weight | Order operations                               |
 | ---------------- | -------------- | ---------------------------------------------- |
-| Spot             | 1,200/minute   | 10/second, 100,000-order burst at 1/day refill |
+| Spot             | 6,000/minute   | 10/second, 100,000-order burst at 1/day refill |
 | Futures (shared) | 2,400/minute   | 300/10 seconds, 1,200/minute                   |
 | Portfolio Margin | 6,000/minute   | 1,200/minute                                   |
 
-The adapter caps each minute quota in the table. The local Spot weight cap of 1,200 per minute is
-below Binance's allowance of 6,000. Binance tracks Spot unfilled orders over 10 seconds and one day.
-The fixed minute cap covers Spot request weight only.
+The adapter caps each minute quota in the table. Binance tracks Spot unfilled orders over 10 seconds
+and one day. The fixed minute cap covers Spot request weight only.
 
 If a request exceeds the remaining budget, ordinary reads wait for the next UTC minute within
 their timeout, subject to pacing and cooldowns. REST mutations fail locally as `RateLimitBlocked`.
