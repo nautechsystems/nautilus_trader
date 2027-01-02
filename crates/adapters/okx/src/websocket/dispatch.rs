@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -20,10 +20,10 @@
 //! orders and registered external limit orders, produce order events. Untracked
 //! orders fall back to execution reports for downstream reconciliation.
 
-use std::{collections::VecDeque, fmt::Debug, hash::Hash, sync::Arc};
+use std::{collections::VecDeque, fmt::Debug, hash::Hash, ops::ControlFlow, sync::Arc};
 
 use ahash::{AHashMap, AHashSet};
-use dashmap::DashMap;
+use dashmap::{DashMap, mapref::entry::Entry};
 use nautilus_common::{
     cache::fifo::{FifoCache, FifoCacheMap},
     live::dst::time::{self, Duration, Instant},
@@ -51,6 +51,7 @@ use nautilus_model::{
     types::{Currency, Quantity},
 };
 use parking_lot::{Mutex, MutexGuard};
+use rust_decimal::Decimal;
 use ustr::Ustr;
 
 use crate::{
@@ -85,9 +86,10 @@ use crate::{
         parse::{
             FeeCache, FilledQtyCache, OrderStateSnapshot, ParsedOrderEvent, is_quote_sized_order,
             is_terminal_order_state, parse_algo_order_msg, parse_algo_order_status_report,
-            parse_order_event, parse_order_msg, parse_order_status_report,
-            parse_quote_order_quantity, parse_spread_order_event, parse_spread_order_msg,
-            update_fee_fill_caches,
+            parse_cumulative_fill_quantity, parse_order_event, parse_order_msg,
+            parse_order_status_report, parse_quote_order_quantity, parse_spread_order_event,
+            parse_spread_order_msg, per_fill_fee, update_fee_fill_caches,
+            update_fee_fill_caches_if_increased, update_fee_fill_caches_with_quantity,
         },
     },
 };
@@ -335,6 +337,7 @@ where
 pub struct WsDispatchState {
     pub order_identities: DashMap<ClientOrderId, OrderIdentity>,
     order_contexts: DashMap<ClientOrderId, OrderContext>,
+    regular_order_updates: DashMap<ClientOrderId, RegularOrderUpdate>,
     pub(crate) algo_order_states: DashMap<ClientOrderId, AlgoOrderState>,
     pub(crate) pending_orders: Arc<DashMap<String, PendingOrderInfo>>,
     pub(crate) pending_cancels: Arc<DashMap<String, PendingOrderInfo>>,
@@ -351,6 +354,13 @@ pub struct WsDispatchState {
     linked_child_notify: tokio::sync::Notify,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct RegularOrderUpdate {
+    ord_id: Ustr,
+    ts_last: UnixNanos,
+    wire_size: Option<Decimal>,
+}
+
 #[derive(Debug)]
 pub(crate) struct AlgoOrderState {
     pub(crate) order_type: OKXAlgoOrderType,
@@ -364,6 +374,7 @@ impl Default for WsDispatchState {
         Self {
             order_identities: DashMap::new(),
             order_contexts: DashMap::new(),
+            regular_order_updates: DashMap::new(),
             algo_order_states: DashMap::new(),
             pending_orders: Arc::new(DashMap::new()),
             pending_cancels: Arc::new(DashMap::new()),
@@ -613,6 +624,7 @@ impl WsDispatchState {
         let pending = self.pending_linked_children.lock();
         let removed_context = self.order_contexts.remove(&client_order_id);
         self.order_identities.remove(&client_order_id);
+        self.regular_order_updates.remove(&client_order_id);
         self.algo_order_states.remove(&client_order_id);
         drop(pending);
 
@@ -2448,91 +2460,21 @@ fn dispatch_order_messages(
                 continue;
             }
 
-            let previous_fee = fee_cache.get(&msg.ord_id).copied();
-            let previous_filled_qty = filled_qty_cache.get(&msg.ord_id).copied();
-            let previous_state = order_state_cache
-                .get(&client_order_id)
-                .filter(|_| chase_context.is_none());
-
-            match parse_order_event(
+            dispatch_tracked_order_update(
                 msg,
                 client_order_id,
-                account_id,
-                emitter.trader_id(),
-                ident.strategy_id,
+                &ident,
                 instrument,
-                previous_fee,
-                previous_filled_qty,
-                previous_state,
+                emitter,
+                state,
+                account_id,
+                chase_context,
+                lifecycle_bindings.as_deref_mut(),
+                fee_cache,
+                filled_qty_cache,
+                order_state_cache,
                 ts_init,
-            ) {
-                Ok(mut event) => {
-                    if let Some(context) = chase_context
-                        && let ParsedOrderEvent::StatusOnly(report) = &mut event
-                    {
-                        project_chase_order_report(report, context);
-                    }
-
-                    let needs_status =
-                        matches!(event, ParsedOrderEvent::Fill(_) | ParsedOrderEvent::Skipped);
-                    update_order_state_cache(msg, instrument, client_order_id, order_state_cache);
-                    dispatch_imported_order_update(
-                        client_order_id,
-                        msg.state,
-                        parse_millisecond_timestamp(msg.u_time),
-                        ts_init,
-                        emitter,
-                        state,
-                        order_state_cache,
-                        &event,
-                    );
-                    emit_quote_order_update(
-                        msg,
-                        &event,
-                        previous_filled_qty,
-                        &ident,
-                        instrument,
-                        emitter,
-                        state,
-                        ts_init,
-                    );
-                    dispatch_parsed_order_event(
-                        event,
-                        client_order_id,
-                        account_id,
-                        VenueOrderId::new(msg.ord_id),
-                        &ident,
-                        instrument,
-                        msg.state,
-                        emitter,
-                        state,
-                        order_state_cache,
-                        ts_init,
-                    );
-
-                    dispatch_filled_order_status(
-                        msg,
-                        Some(client_order_id),
-                        instrument,
-                        emitter,
-                        state,
-                        ts_init,
-                        needs_status,
-                        chase_context,
-                    );
-
-                    if state.contains_terminal(&client_order_id)
-                        && let Some(bindings) = lifecycle_bindings.as_mut()
-                        && let Some(binding) =
-                            bindings.venue_by_client.get(&client_order_id).copied()
-                    {
-                        bindings.finish(client_order_id, binding);
-                    }
-
-                    update_fee_fill_caches(msg, instrument, fee_cache, filled_qty_cache);
-                }
-                Err(e) => log::error!("Failed to parse order event for {client_order_id}: {e}"),
-            }
+            );
         } else if state.contains_terminal(&client_order_id) {
             dispatch_terminal_order_fill_as_report(
                 msg,
@@ -2567,6 +2509,234 @@ fn dispatch_order_messages(
             );
         }
     }
+}
+
+#[expect(clippy::too_many_arguments)]
+fn dispatch_tracked_order_update(
+    msg: &OKXOrderMsg,
+    client_order_id: ClientOrderId,
+    ident: &OrderIdentity,
+    instrument: &InstrumentAny,
+    emitter: &ExecutionEventEmitter,
+    state: &WsDispatchState,
+    account_id: AccountId,
+    chase_context: Option<OrderContext>,
+    lifecycle_bindings: Option<&mut OrderLifecycleBindings>,
+    fee_cache: &mut FeeCache,
+    filled_qty_cache: &mut FilledQtyCache,
+    order_state_cache: &mut AHashMap<ClientOrderId, OrderStateSnapshot>,
+    ts_init: UnixNanos,
+) {
+    let previous_filled_qty = filled_qty_cache.get(&msg.ord_id).copied();
+    let previous_state = order_state_cache
+        .get(&client_order_id)
+        .filter(|_| chase_context.is_none());
+    let filled_qty = parse_cumulative_fill_quantity(msg, instrument.size_precision());
+    let is_regular_order =
+        chase_context.is_none() && !OKX_CONDITIONAL_ORDER_TYPES.contains(&ident.order_type);
+
+    let late_qty_without_fee = filled_qty.filter(|current| {
+        is_regular_order
+            && previous_filled_qty.is_some_and(|previous| *current < previous)
+            && per_fill_fee(msg).is_none()
+    });
+
+    // The first trade's cumulative fee already describes that trade alone
+    let previous_fee = if late_qty_without_fee.is_some_and(|qty| qty.is_positive())
+        && let Some(cumulative) = msg.acc_fill_sz.as_deref()
+        && let Ok(cumulative) = cumulative.parse::<Decimal>()
+        && let Ok(last_qty) = msg.fill_sz.parse::<Decimal>()
+        && last_qty == cumulative
+    {
+        None
+    } else {
+        fee_cache.get(&msg.ord_id).copied()
+    };
+
+    let event = parse_order_event(
+        msg,
+        client_order_id,
+        account_id,
+        emitter.trader_id(),
+        ident.strategy_id,
+        instrument,
+        previous_fee,
+        previous_filled_qty,
+        previous_state,
+        ts_init,
+    );
+
+    let mut event = match event {
+        Ok(event) => event,
+        Err(e) => {
+            log::error!("Failed to parse order event for {client_order_id}: {e}");
+            return;
+        }
+    };
+
+    // A cumulative fee spanning several trades needs the preceding snapshot
+    if let ParsedOrderEvent::Fill(report) = &event
+        && let Some(current) = late_qty_without_fee
+        && report.last_qty < current
+        && !state.contains_trade(report.instrument_id, report.trade_id)
+    {
+        log::error!(
+            "Missing per-fill fee for late OKX fill: order_id={}, trade_id={}",
+            msg.ord_id,
+            report.trade_id,
+        );
+        return;
+    }
+
+    let update = RegularOrderUpdate {
+        ord_id: msg.ord_id,
+        ts_last: parse_millisecond_timestamp(msg.u_time),
+        wire_size: msg.sz.parse::<Decimal>().ok(),
+    };
+
+    if is_regular_order
+        && !is_terminal_order_state(msg.state)
+        && let ControlFlow::Break(quote_quantity) = record_regular_order_update(
+            state,
+            client_order_id,
+            update,
+            previous_state,
+            filled_qty,
+            previous_filled_qty,
+        )
+    {
+        if let ParsedOrderEvent::Fill(report) = &event {
+            emit_quote_order_update(
+                msg,
+                &event,
+                previous_filled_qty,
+                quote_quantity
+                    .or_else(|| previous_state.map(|snapshot| snapshot.quantity.as_decimal())),
+                ident,
+                instrument,
+                emitter,
+                state,
+                ts_init,
+            );
+            dispatch_tracked_order_fill(
+                report,
+                ident,
+                instrument.quote_currency(),
+                emitter,
+                state,
+                None,
+                ts_init,
+            );
+        }
+
+        update_fee_fill_caches_if_increased(
+            msg,
+            filled_qty,
+            previous_filled_qty,
+            fee_cache,
+            filled_qty_cache,
+        );
+        return;
+    }
+
+    if let Some(context) = chase_context
+        && let ParsedOrderEvent::StatusOnly(report) = &mut event
+    {
+        project_chase_order_report(report, context);
+    }
+
+    let needs_status = matches!(event, ParsedOrderEvent::Fill(_) | ParsedOrderEvent::Skipped);
+    update_order_state_cache(
+        msg,
+        instrument,
+        client_order_id,
+        update.wire_size,
+        order_state_cache,
+    );
+    dispatch_imported_order_update(
+        client_order_id,
+        msg.state,
+        update.ts_last,
+        ts_init,
+        emitter,
+        state,
+        order_state_cache,
+        &event,
+    );
+    emit_quote_order_update(
+        msg,
+        &event,
+        previous_filled_qty,
+        None,
+        ident,
+        instrument,
+        emitter,
+        state,
+        ts_init,
+    );
+    dispatch_parsed_order_event(
+        event,
+        client_order_id,
+        account_id,
+        VenueOrderId::new(msg.ord_id),
+        ident,
+        instrument,
+        msg.state,
+        emitter,
+        state,
+        order_state_cache,
+        ts_init,
+    );
+
+    dispatch_filled_order_status(
+        msg,
+        Some(client_order_id),
+        instrument,
+        emitter,
+        state,
+        ts_init,
+        needs_status,
+        chase_context,
+    );
+
+    if state.contains_terminal(&client_order_id)
+        && let Some(bindings) = lifecycle_bindings
+        && let Some(binding) = bindings.venue_by_client.get(&client_order_id).copied()
+    {
+        bindings.finish(client_order_id, binding);
+    }
+
+    update_fee_fill_caches_with_quantity(msg, filled_qty, fee_cache, filled_qty_cache);
+}
+
+fn record_regular_order_update(
+    state: &WsDispatchState,
+    client_order_id: ClientOrderId,
+    update: RegularOrderUpdate,
+    snapshot: Option<&OrderStateSnapshot>,
+    filled_qty: Option<Quantity>,
+    previous_filled_qty: Option<Quantity>,
+) -> ControlFlow<Option<Decimal>> {
+    let entry = state.regular_order_updates.entry(client_order_id);
+    let previous = match &entry {
+        Entry::Occupied(previous) if previous.get().ord_id == update.ord_id => Some(previous.get()),
+        _ => None,
+    };
+
+    if snapshot.is_some_and(|snapshot| snapshot.venue_order_id.inner() == update.ord_id)
+        && (previous.is_some_and(|previous| update.ts_last < previous.ts_last)
+            || filled_qty
+                .zip(previous_filled_qty)
+                .is_some_and(|(current, previous)| current < previous))
+    {
+        return ControlFlow::Break(previous.and_then(|previous| previous.wire_size));
+    }
+
+    if matches!(&entry, Entry::Occupied(_)) || state.order_identity(client_order_id).is_some() {
+        entry.insert(update);
+    }
+
+    ControlFlow::Continue(())
 }
 
 fn linked_algo_parent(msg: &OKXOrderMsg) -> Option<VenueOrderId> {
@@ -3111,45 +3281,15 @@ fn dispatch_parsed_order_event(
         }
         ParsedOrderEvent::Fill(fill_report) => {
             is_terminal = venue_status == OKXOrderStatus::Filled;
-
-            if state.check_and_insert_trade(fill_report.instrument_id, fill_report.trade_id) {
-                log::debug!(
-                    "Skipping duplicate fill for {client_order_id}: instrument_id={}, trade_id={}",
-                    fill_report.instrument_id,
-                    fill_report.trade_id
-                );
-            } else {
-                emit_venue_order_id_update_if_changed(
-                    client_order_id,
-                    account_id,
-                    venue_order_id,
-                    identity,
-                    fill_report.ts_event,
-                    emitter,
-                    state,
-                    order_state_cache,
-                    ts_init,
-                );
-                ensure_accepted_emitted(
-                    client_order_id,
-                    account_id,
-                    venue_order_id,
-                    identity,
-                    emitter,
-                    state,
-                    ts_init,
-                    ts_init,
-                );
-                state.insert_filled(client_order_id);
-                state.remove_triggered(&client_order_id);
-                let filled = fill_report_to_order_filled(
-                    &fill_report,
-                    emitter.trader_id(),
-                    identity,
-                    instrument.quote_currency(),
-                );
-                emitter.send_order_event(OrderEventAny::Filled(filled));
-            }
+            dispatch_tracked_order_fill(
+                &fill_report,
+                identity,
+                instrument.quote_currency(),
+                emitter,
+                state,
+                Some(order_state_cache),
+                ts_init,
+            );
         }
         ParsedOrderEvent::StatusOnly(report) => {
             is_terminal = matches!(
@@ -3172,6 +3312,56 @@ fn dispatch_parsed_order_event(
         // messages go through the untracked report path and need prior
         // cumulative state to avoid re-emitting the full fill quantity
     }
+}
+
+fn dispatch_tracked_order_fill(
+    report: &FillReport,
+    identity: &OrderIdentity,
+    quote_currency: Currency,
+    emitter: &ExecutionEventEmitter,
+    state: &WsDispatchState,
+    order_state_cache: Option<&AHashMap<ClientOrderId, OrderStateSnapshot>>,
+    ts_init: UnixNanos,
+) {
+    let client_order_id = identity.client_order_id;
+
+    if state.check_and_insert_trade(report.instrument_id, report.trade_id) {
+        log::debug!(
+            "Skipping duplicate fill for {client_order_id}: instrument_id={}, trade_id={}",
+            report.instrument_id,
+            report.trade_id
+        );
+        return;
+    }
+
+    if let Some(order_state_cache) = order_state_cache {
+        emit_venue_order_id_update_if_changed(
+            client_order_id,
+            report.account_id,
+            report.venue_order_id,
+            identity,
+            report.ts_event,
+            emitter,
+            state,
+            order_state_cache,
+            ts_init,
+        );
+    }
+
+    ensure_accepted_emitted(
+        client_order_id,
+        report.account_id,
+        report.venue_order_id,
+        identity,
+        emitter,
+        state,
+        ts_init,
+        ts_init,
+    );
+    state.insert_filled(client_order_id);
+    state.remove_triggered(&client_order_id);
+    let filled = fill_report_to_order_filled(report, emitter.trader_id(), identity, quote_currency);
+    emitter.send_order_event(OrderEventAny::Filled(filled));
 }
 
 /// Synthesizes and emits `OrderAccepted` if one has not yet been emitted for
@@ -3271,6 +3461,7 @@ fn emit_quote_order_update(
     msg: &OKXOrderMsg,
     event: &ParsedOrderEvent,
     previous_filled_qty: Option<Quantity>,
+    previous_quote_qty: Option<Decimal>,
     identity: &OrderIdentity,
     instrument: &InstrumentAny,
     emitter: &ExecutionEventEmitter,
@@ -3299,7 +3490,12 @@ fn emit_quote_order_update(
         return;
     }
 
-    let quantity = match parse_quote_order_quantity(msg, instrument, previous_filled_qty) {
+    let quantity = match parse_quote_order_quantity(
+        msg,
+        instrument,
+        previous_filled_qty,
+        previous_quote_qty,
+    ) {
         Ok(quantity) => quantity,
         Err(e) => {
             log::error!("Failed to convert quote quantity for {client_order_id}: {e}");
@@ -3586,15 +3782,17 @@ fn dispatch_spread_order_msg_as_report(
     }
 }
 
-/// Updates fee, fill, and order state caches from a raw OKX order message.
 fn update_order_state_cache(
     msg: &OKXOrderMsg,
     instrument: &InstrumentAny,
     client_order_id: ClientOrderId,
+    wire_size: Option<Decimal>,
     order_state_cache: &mut AHashMap<ClientOrderId, OrderStateSnapshot>,
 ) {
     let venue_order_id = VenueOrderId::new(msg.ord_id);
-    let quantity = parse_quantity(&msg.sz, instrument.size_precision()).unwrap_or_default();
+    let quantity = wire_size
+        .and_then(|size| Quantity::from_decimal_dp(size, instrument.size_precision()).ok())
+        .unwrap_or_default();
 
     let price = if is_market_price(&msg.px) {
         None
@@ -4103,6 +4301,122 @@ mod tests {
         }
 
         events
+    }
+
+    #[rstest]
+    #[case::non_terminal(false, false)]
+    #[case::terminal(true, false)]
+    #[case::without_snapshot(false, true)]
+    fn older_tracked_status_respects_snapshot(
+        #[case] terminal: bool,
+        #[case] reset_snapshot: bool,
+    ) {
+        let (instrument, mut payload) = imported_order_fixture(false);
+        let instrument_id = instrument.id();
+        let cid = ClientOrderId::from("O-IMPORTED");
+        let vid = VenueOrderId::from("7001");
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument_id)
+            .client_order_id(cid)
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("0.02"))
+            .price(Price::from("1.10"))
+            .build();
+        let state = WsDispatchState::default();
+        state.register_external_order(OrderContext::from(&order), vid);
+        let instruments = AtomicMap::new();
+        instruments.insert(instrument_id.symbol.inner(), instrument);
+        let (emitter, mut rx) = test_execution_emitter();
+        let mut fee_cache = FeeCache::new();
+        let mut fills = FilledQtyCache::new();
+        let mut snapshots = AHashMap::new();
+
+        let msg = &mut payload["data"][0];
+        msg["instId"] = serde_json::json!(instrument_id.symbol.as_str());
+        msg["ordId"] = serde_json::json!(vid.as_str());
+        msg["clOrdId"] = serde_json::json!("");
+        msg["ordType"] = serde_json::json!("limit");
+        msg["sz"] = serde_json::json!("0.02");
+        msg["px"] = serde_json::json!("1.10");
+        msg["accFillSz"] = serde_json::json!("0");
+        msg["fillSz"] = serde_json::json!("0");
+        msg["tradeId"] = serde_json::json!("");
+
+        let mut earlier = payload.clone();
+        earlier["data"][0]["state"] = serde_json::json!("partially_filled");
+
+        if terminal {
+            let row = &mut earlier["data"][0];
+            for (field, value) in [
+                ("state", "filled"),
+                ("accFillSz", "0.02"),
+                ("tradeId", "932"),
+                ("fillSz", "0.02"),
+                ("fillPx", "1.10"),
+                ("fee", "-0.01"),
+                ("feeCcy", "USDT"),
+                ("fillFee", "-0.01"),
+                ("fillFeeCcy", "USDT"),
+            ] {
+                row[field] = serde_json::json!(value);
+            }
+        }
+
+        payload["data"][0]["state"] = serde_json::json!("live");
+
+        for (mut payload, ts) in [(payload, "1798611859020"), (earlier, "1798611859010")] {
+            if reset_snapshot {
+                snapshots.clear();
+            }
+
+            payload["data"][0]["uTime"] = serde_json::json!(ts);
+            let orders = serde_json::from_value(payload["data"].clone()).unwrap();
+            dispatch_ws_message(
+                OKXWsMessage::Orders(orders),
+                &emitter,
+                &state,
+                emitter.account_id(),
+                AccountType::Margin,
+                &instruments,
+                &mut fee_cache,
+                &mut fills,
+                &mut snapshots,
+                get_atomic_clock_realtime(),
+            );
+        }
+
+        let events = drain_execution_events(&mut rx);
+        if terminal {
+            let [ExecutionEvent::Order(OrderEventAny::Filled(fill))] = events.as_slice() else {
+                panic!("expected exactly one terminal fill, was {events:?}");
+            };
+
+            assert_eq!(fill.trade_id, TradeId::from("932"));
+            assert!(state.contains_terminal(&cid));
+            assert!(!snapshots.contains_key(&cid));
+            assert!(!state.regular_order_updates.contains_key(&cid));
+        } else if reset_snapshot {
+            let [ExecutionEvent::Report(CommonExecutionReport::Order(report))] = events.as_slice()
+            else {
+                panic!("expected exactly one order report, was {events:?}");
+            };
+
+            let update = *state.regular_order_updates.get(&cid).unwrap();
+            assert_eq!(report.order_status, OrderStatus::PartiallyFilled);
+            assert_eq!(report.venue_order_id, vid);
+            assert_eq!(update.ord_id, vid.inner());
+            assert_eq!(
+                update.ts_last,
+                parse_millisecond_timestamp(1_798_611_859_010)
+            );
+            assert_eq!(update.wire_size, Some("0.02".parse().unwrap()));
+        } else {
+            assert!(events.is_empty());
+            assert_eq!(
+                state.regular_order_updates.get(&cid).unwrap().ts_last,
+                parse_millisecond_timestamp(1_798_611_859_020)
+            );
+        }
     }
 
     #[rstest]

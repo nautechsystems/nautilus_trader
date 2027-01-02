@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -68,6 +68,7 @@ use nautilus_model::{
 };
 use parking_lot::Mutex;
 use rust_decimal::Decimal;
+use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -89,8 +90,8 @@ use crate::{
     },
     websocket::{
         auth::DERIBIT_DATA_SESSION_NAME,
-        client::{DeribitWebSocketClient, TRANSPORT_ACTIVE_TIMEOUT_SECS},
-        enums::DeribitUpdateInterval,
+        client::{DeribitWebSocketClient, TRANSPORT_ACTIVE_TIMEOUT_SECS, grouped_book_channel},
+        enums::{DeribitUpdateInterval, DeribitWsChannel},
         messages::NautilusWsMessage,
     },
 };
@@ -109,6 +110,7 @@ pub struct DeribitDataClient {
     data_sender: EventSender<DataEvent>,
     instruments: Arc<AtomicMap<InstrumentId, InstrumentAny>>,
     instruments_lock: Arc<Mutex<()>>,
+    book_deltas_subs: Arc<Mutex<AHashMap<InstrumentId, Vec<BookDeltasSubscription>>>>,
     mark_price_subs: Arc<AtomicSet<InstrumentId>>,
     index_price_subs: Arc<AtomicSet<InstrumentId>>,
     option_greeks_subs: Arc<AtomicSet<InstrumentId>>,
@@ -201,6 +203,7 @@ impl DeribitDataClient {
             data_sender,
             instruments: Arc::new(AtomicMap::new()),
             instruments_lock: Arc::new(Mutex::new(())),
+            book_deltas_subs: Arc::new(Mutex::new(AHashMap::new())),
             mark_price_subs: Arc::new(AtomicSet::new()),
             index_price_subs: Arc::new(AtomicSet::new()),
             option_greeks_subs: Arc::new(AtomicSet::new()),
@@ -323,10 +326,16 @@ impl DeribitDataClient {
         Ok(())
     }
 
+    fn begin_command_shutdown(&self) {
+        let mut book_deltas_subs = self.book_deltas_subs.lock();
+        self.command_tasks.begin_shutdown();
+        book_deltas_subs.clear();
+    }
+
     async fn prepare_task_groups(&mut self) -> anyhow::Result<()> {
         if !self.session_tasks.is_open() || !self.command_tasks.is_open() {
             self.session_tasks.begin_shutdown();
-            self.command_tasks.begin_shutdown();
+            self.begin_command_shutdown();
             self.finish_tasks().await?;
             self.session_tasks
                 .start_generation()
@@ -342,7 +351,7 @@ impl DeribitDataClient {
 
     async fn teardown_partial_connect(&self) -> anyhow::Result<()> {
         self.session_tasks.begin_shutdown();
-        self.command_tasks.begin_shutdown();
+        self.begin_command_shutdown();
 
         if let Some(ws) = self.ws_client.as_ref() {
             ws.begin_shutdown();
@@ -389,6 +398,249 @@ impl DeribitDataClient {
         }
 
         None
+    }
+
+    fn subscribe_book_deltas_channel(
+        &self,
+        instrument_id: InstrumentId,
+        channel: String,
+        params: BookDeltasParams,
+        command_id: UUID4,
+    ) -> anyhow::Result<()> {
+        let ws_client = self
+            .ws_client
+            .as_ref()
+            .context("WebSocket client not initialized")?;
+
+        // Wait for cached instruments to reach the WebSocket handler before queuing
+        let _cache_guard = self.instruments_lock.lock();
+        let mut subscriptions = self.book_deltas_subs.lock();
+        if let Some(channels) = subscriptions.get_mut(&instrument_id) {
+            let owner = channels
+                .iter()
+                .position(|subscription| subscription.owners.contains_key(&params));
+
+            let index = owner.or_else(|| {
+                channels
+                    .iter()
+                    .position(|subscription| subscription.channel.as_ref() == channel)
+            });
+
+            if let Some(index) = index {
+                let subscription = &mut channels[index];
+                if subscription.channel.as_ref() != channel
+                    && !subscription.owners[&params]
+                        .acquisitions
+                        .contains(&command_id)
+                {
+                    anyhow::bail!(
+                        "Conflicting Deribit book delta channels for {instrument_id}: {} and {channel} have the same unsubscribe parameters",
+                        subscription.channel
+                    );
+                }
+
+                return self.retain_book_deltas_subscription(
+                    ws_client,
+                    instrument_id,
+                    subscription,
+                    params,
+                    command_id,
+                );
+            }
+        }
+
+        let channel: Arc<str> = channel.into();
+        let state = self.acquire_book_deltas_subscription(ws_client, instrument_id, &channel)?;
+        let mut owners = BookDeltasOwners::default();
+        owners.retain(command_id);
+
+        subscriptions
+            .entry(instrument_id)
+            .or_default()
+            .push(BookDeltasSubscription {
+                channel,
+                owners: IndexMap::from([(params, owners)]),
+                state,
+            });
+
+        Ok(())
+    }
+
+    fn retain_book_deltas_subscription(
+        &self,
+        ws_client: &DeribitWebSocketClient,
+        instrument_id: InstrumentId,
+        subscription: &mut BookDeltasSubscription,
+        params: BookDeltasParams,
+        command_id: UUID4,
+    ) -> anyhow::Result<()> {
+        let channel = &subscription.channel;
+
+        match subscription.state {
+            BookDeltasSubscriptionState::Failed => {
+                subscription.state =
+                    self.acquire_book_deltas_subscription(ws_client, instrument_id, channel)?;
+            }
+            BookDeltasSubscriptionState::Pending
+                if self.instruments.contains_key(&instrument_id) =>
+            {
+                ws_client.queue_subscribe_book_deltas(channel)?;
+                subscription.state = BookDeltasSubscriptionState::Acquired;
+            }
+            BookDeltasSubscriptionState::Acquired
+                if DeribitWsChannel::requires_auth(channel)
+                    && !ws_client.has_subscription_reference(channel) =>
+            {
+                // Failed reauthentication can drop the transport reference while owners remain
+                ws_client.queue_subscribe_book_deltas(channel)?;
+            }
+            _ => ws_client.check_channel_auth_requirement(channel)?,
+        }
+
+        subscription
+            .owners
+            .entry(params)
+            .or_default()
+            .retain(command_id);
+        Ok(())
+    }
+
+    fn acquire_book_deltas_subscription(
+        &self,
+        ws_client: &DeribitWebSocketClient,
+        instrument_id: InstrumentId,
+        channel: &Arc<str>,
+    ) -> anyhow::Result<BookDeltasSubscriptionState> {
+        ws_client.check_channel_auth_requirement(channel)?;
+
+        if self.prepare_subscribe(instrument_id)? {
+            self.spawn_book_deltas_subscription(ws_client.clone(), instrument_id, channel.clone())?;
+            return Ok(BookDeltasSubscriptionState::Pending);
+        }
+
+        anyhow::ensure!(
+            self.command_tasks.is_open(),
+            "Deribit data commands are shut down"
+        );
+        ws_client.queue_subscribe_book_deltas(channel)?;
+        Ok(BookDeltasSubscriptionState::Acquired)
+    }
+
+    fn spawn_book_deltas_subscription(
+        &self,
+        ws_client: DeribitWebSocketClient,
+        instrument_id: InstrumentId,
+        channel: Arc<str>,
+    ) -> anyhow::Result<()> {
+        let http_client = self.http_client.clone();
+        let instruments = Arc::clone(&self.instruments);
+        let instruments_lock = Arc::clone(&self.instruments_lock);
+        let cancellation = self.command_tasks.cancellation_token();
+        let sender = self.data_sender.clone();
+        let subscriptions = Arc::clone(&self.book_deltas_subs);
+
+        self.command_tasks.spawn(async move {
+            let loaded = Self::lazy_load_instrument(
+                &http_client,
+                &ws_client,
+                &instruments,
+                instrument_id,
+                &instruments_lock,
+                &cancellation,
+                &sender,
+            )
+            .await;
+
+            // A concurrent hydration can seed this instrument before the request fails
+            let _guard = loaded.is_err().then(|| instruments_lock.lock());
+            let mut subscriptions = subscriptions.lock();
+
+            let Some(channels) = subscriptions.get_mut(&instrument_id) else {
+                return;
+            };
+
+            // A release and reacquisition can select the same topic during lazy loading
+            let Some(subscription) = channels
+                .iter_mut()
+                .find(|subscription| Arc::ptr_eq(&subscription.channel, &channel))
+            else {
+                return;
+            };
+
+            if subscription.state != BookDeltasSubscriptionState::Pending {
+                return;
+            }
+
+            let result = match loaded {
+                Err(e) if !instruments.contains_key(&instrument_id) => Err(e),
+                _ => ws_client
+                    .queue_subscribe_book_deltas(&channel)
+                    .context("failed to enqueue book deltas"),
+            };
+
+            subscription.state = match result {
+                Ok(()) => BookDeltasSubscriptionState::Acquired,
+                Err(e) => {
+                    log::error!("Failed to subscribe to book deltas for {instrument_id}: {e}");
+                    BookDeltasSubscriptionState::Failed
+                }
+            };
+        })?;
+
+        Ok(())
+    }
+
+    fn unsubscribe_book_deltas_channel(
+        &self,
+        instrument_id: InstrumentId,
+        params: &BookDeltasParams,
+    ) -> anyhow::Result<()> {
+        let mut subscriptions = self.book_deltas_subs.lock();
+
+        let Some(channels) = subscriptions.get_mut(&instrument_id) else {
+            return Ok(());
+        };
+
+        let Some((channel_index, owner_index)) = channels
+            .iter()
+            .enumerate()
+            .find_map(|(i, subscription)| subscription.owners.get_index_of(params).map(|j| (i, j)))
+        else {
+            return Ok(());
+        };
+
+        let subscription = &mut channels[channel_index];
+        let (_, owners) = subscription
+            .owners
+            .get_index_mut(owner_index)
+            .expect("owner index found");
+
+        if owners.references > 1 {
+            // Releases are anonymous, so acquisition IDs live until the selector is released
+            owners.references -= 1;
+            return Ok(());
+        }
+
+        if subscription.owners.len() > 1 {
+            subscription.owners.swap_remove_index(owner_index);
+            return Ok(());
+        }
+
+        if subscription.state == BookDeltasSubscriptionState::Acquired {
+            let ws_client = self
+                .ws_client
+                .as_ref()
+                .context("WebSocket client not initialized")?;
+            ws_client.queue_unsubscribe(vec![subscription.channel.to_string()])?;
+        }
+
+        channels.swap_remove(channel_index);
+
+        if channels.is_empty() {
+            subscriptions.remove(&instrument_id);
+        }
+
+        Ok(())
     }
 
     /// Spawns a task to process WebSocket messages.
@@ -929,7 +1181,7 @@ impl DataClient for DeribitDataClient {
         log::info!("Stopping data client: {}", self.client_id);
         self.session_tasks.begin_shutdown();
         let _guard = self.instruments_lock.lock();
-        self.command_tasks.begin_shutdown();
+        self.begin_command_shutdown();
 
         if let Some(ws) = self.ws_client.as_ref() {
             ws.begin_shutdown();
@@ -942,7 +1194,7 @@ impl DataClient for DeribitDataClient {
     fn reset(&mut self) -> anyhow::Result<()> {
         log::info!("Resetting data client: {}", self.client_id);
         self.session_tasks.begin_shutdown();
-        self.command_tasks.begin_shutdown();
+        self.begin_command_shutdown();
 
         if let Some(ws) = self.ws_client.as_ref() {
             ws.begin_shutdown();
@@ -992,6 +1244,7 @@ impl DataClient for DeribitDataClient {
         }
 
         self.prepare_task_groups().await?;
+        self.book_deltas_subs.lock().clear();
         let cancellation_token = self.cancellation_token.clone();
         let ws_client = self.ws_client.clone();
 
@@ -1148,89 +1401,35 @@ impl DataClient for DeribitDataClient {
     }
 
     fn subscribe_book_deltas(&mut self, cmd: SubscribeBookDeltas) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            cmd.book_type == BookType::L2_MBP,
+            "Deribit only supports L2_MBP order book deltas"
+        );
+
+        let params = BookDeltasParams::parse(cmd.params.as_ref())?;
+        let depth = book_deltas_depth(&cmd, params.depth.as_ref())?;
+        let interval = params
+            .interval
+            .unwrap_or_else(|| self.get_interval(&None).unwrap_or_default());
+
         execute_instrument_subscriptions(&cmd.instrument_ids, |instrument_id| {
-            let cmd = cmd.with_instrument_ids(instrument_id);
-            if cmd.book_type != BookType::L2_MBP {
-                anyhow::bail!("Deribit only supports L2_MBP order book deltas");
-            }
+            let channel = if interval == DeribitUpdateInterval::Raw {
+                DeribitWsChannel::Book.format_channel(instrument_id.symbol.as_str(), Some(interval))
+            } else {
+                let group = params
+                    .group
+                    .as_ref()
+                    .and_then(Value::as_str)
+                    .unwrap_or(DERIBIT_BOOK_DEFAULT_GROUP);
+                grouped_book_channel(instrument_id, group, depth, Some(interval))
+            };
 
-            let needs_load = self.prepare_subscribe(instrument_id)?;
-
-            let ws = self
-                .ws_client
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("WebSocket client not initialized"))?
-                .clone();
-            let http_client = self.http_client.clone();
-            let instruments = Arc::clone(&self.instruments);
-            let instruments_lock = Arc::clone(&self.instruments_lock);
-            let cancellation = self.command_tasks.cancellation_token();
-            let sender = self.data_sender.clone();
-            let interval = self.get_interval(&cmd.params);
-
-            let depth = cmd
-                .depth
-                .map(|d| d.get() as u32)
-                .or_else(|| {
-                    cmd.params
-                        .as_ref()
-                        .and_then(|p| p.get_u64("depth"))
-                        .map(|n| n as u32)
-                })
-                .unwrap_or(DERIBIT_BOOK_DEFAULT_DEPTH);
-
-            if !DERIBIT_BOOK_VALID_DEPTHS.contains(&depth) {
-                anyhow::bail!(
-                    "invalid depth {depth}; supported depths: {DERIBIT_BOOK_VALID_DEPTHS:?}"
-                );
-            }
-
-            let group = cmd
-                .params
-                .as_ref()
-                .and_then(|p| p.get_str("group"))
-                .unwrap_or(DERIBIT_BOOK_DEFAULT_GROUP)
-                .to_string();
-
-            log::debug!(
-                "Subscribing to book deltas for {} (group: {}, depth: {}, interval: {}, book_type: {:?})",
+            self.subscribe_book_deltas_channel(
                 instrument_id,
-                group,
-                depth,
-                interval.map_or("100ms (default)".to_string(), |i| i.to_string()),
-                cmd.book_type
-            );
-
-            self.spawn_command(async move {
-                if needs_load
-                    && let Err(e) = Self::lazy_load_instrument(
-                        &http_client,
-                        &ws,
-                        &instruments,
-                        instrument_id,
-                        &instruments_lock,
-                        &cancellation,
-                        &sender,
-                    )
-                    .await
-                {
-                    log::error!("Lazy-load failed for {instrument_id} (book deltas): {e}");
-                    return;
-                }
-
-                let result = if interval == Some(DeribitUpdateInterval::Raw) {
-                    ws.subscribe_book(instrument_id, interval).await
-                } else {
-                    ws.subscribe_book_grouped(instrument_id, &group, depth, interval)
-                        .await
-                };
-
-                if let Err(e) = result {
-                    log::error!("Failed to subscribe to book deltas for {instrument_id}: {e}");
-                }
-            });
-
-            Ok(())
+                channel,
+                params.clone(),
+                cmd.command_id,
+            )
         })
     }
 
@@ -1758,56 +1957,9 @@ impl DataClient for DeribitDataClient {
     }
 
     fn unsubscribe_book_deltas(&mut self, cmd: &UnsubscribeBookDeltas) -> anyhow::Result<()> {
+        let params = BookDeltasParams::parse(cmd.params.as_ref())?;
         execute_instrument_subscriptions(&cmd.instrument_ids, |instrument_id| {
-            let cmd = &cmd.with_instrument_ids(instrument_id);
-            let ws = self
-                .ws_client
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("WebSocket client not initialized"))?
-                .clone();
-            let interval = self.get_interval(&cmd.params);
-
-            let depth = cmd
-                .params
-                .as_ref()
-                .and_then(|p| p.get_u64("depth"))
-                .map_or(DERIBIT_BOOK_DEFAULT_DEPTH, |n| n as u32);
-
-            if !DERIBIT_BOOK_VALID_DEPTHS.contains(&depth) {
-                anyhow::bail!(
-                    "invalid depth {depth}; supported depths: {DERIBIT_BOOK_VALID_DEPTHS:?}"
-                );
-            }
-
-            let group = cmd
-                .params
-                .as_ref()
-                .and_then(|p| p.get_str("group"))
-                .unwrap_or(DERIBIT_BOOK_DEFAULT_GROUP)
-                .to_string();
-
-            log::debug!(
-                "Unsubscribing from book deltas for {} (group: {}, depth: {}, interval: {})",
-                instrument_id,
-                group,
-                depth,
-                interval.map_or("100ms (default)".to_string(), |i| i.to_string())
-            );
-
-            self.spawn_command(async move {
-                let result = if interval == Some(DeribitUpdateInterval::Raw) {
-                    ws.unsubscribe_book(instrument_id, interval).await
-                } else {
-                    ws.unsubscribe_book_grouped(instrument_id, &group, depth, interval)
-                        .await
-                };
-
-                if let Err(e) = result {
-                    log::error!("Failed to unsubscribe from book deltas for {instrument_id}: {e}");
-                }
-            });
-
-            Ok(())
+            self.unsubscribe_book_deltas_channel(instrument_id, &params)
         })
     }
 
@@ -2768,6 +2920,87 @@ impl DeribitDataClient {
 
         subscription_ids
     }
+}
+
+#[derive(Debug)]
+struct BookDeltasSubscription {
+    channel: Arc<str>,
+    owners: IndexMap<BookDeltasParams, BookDeltasOwners>,
+    state: BookDeltasSubscriptionState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BookDeltasSubscriptionState {
+    Pending,
+    Acquired,
+    Failed,
+}
+
+#[derive(Debug, Default)]
+struct BookDeltasOwners {
+    acquisitions: AHashSet<UUID4>,
+    references: usize,
+}
+
+impl BookDeltasOwners {
+    fn retain(&mut self, command_id: UUID4) {
+        if self.acquisitions.insert(command_id) {
+            self.references += 1;
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct BookDeltasParams {
+    group: Option<Value>,
+    depth: Option<Value>,
+    interval: Option<DeribitUpdateInterval>,
+}
+
+impl BookDeltasParams {
+    fn parse(params: Option<&Params>) -> anyhow::Result<Self> {
+        let interval = params
+            .and_then(|params| params.get("interval"))
+            .map(|interval| {
+                let interval = interval
+                    .as_str()
+                    .context("book interval must be a string")?;
+                interval
+                    .parse()
+                    .with_context(|| format!("invalid Deribit book interval {interval:?}"))
+            })
+            .transpose()?;
+
+        // Keep the supplied selectors even when the channel uses defaults or ignores them
+        let group = params.and_then(|params| params.get("group")).cloned();
+        let depth = params.and_then(|params| params.get("depth")).cloned();
+
+        Ok(Self {
+            group,
+            depth,
+            interval,
+        })
+    }
+}
+
+fn book_deltas_depth(
+    cmd: &SubscribeBookDeltas,
+    params_depth: Option<&Value>,
+) -> anyhow::Result<u32> {
+    let depth = if let Some(depth) = cmd.depth {
+        u32::try_from(depth.get())
+    } else if let Some(depth) = params_depth.and_then(Value::as_u64) {
+        u32::try_from(depth)
+    } else {
+        Ok(DERIBIT_BOOK_DEFAULT_DEPTH)
+    }
+    .context("Deribit book depth exceeds the supported integer range")?;
+
+    anyhow::ensure!(
+        DERIBIT_BOOK_VALID_DEPTHS.contains(&depth),
+        "invalid depth {depth}, supported depths are {DERIBIT_BOOK_VALID_DEPTHS:?}"
+    );
+    Ok(depth)
 }
 
 // Caches and publishes refreshed instruments unless shutdown has begun, taking the lock orders

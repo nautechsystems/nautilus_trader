@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -227,10 +227,10 @@ impl PyDydxOrderSubmitter {
         client_metadata: Option<u32>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let submitter = self.inner.clone();
-        let instrument_id = InstrumentId::from(instrument_id);
+        let instrument_id = InstrumentId::from_str(instrument_id).map_err(to_pyvalue_err)?;
         let side = OrderSide::from_repr(side as usize)
             .ok_or_else(|| to_pyvalue_err("Invalid OrderSide"))?;
-        let quantity = Quantity::from(quantity);
+        let quantity = Quantity::from_str(quantity).map_err(to_pyvalue_err)?;
         let client_metadata = client_metadata.unwrap_or(DEFAULT_RUST_CLIENT_METADATA);
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
@@ -269,11 +269,11 @@ impl PyDydxOrderSubmitter {
         client_metadata: Option<u32>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let submitter = self.inner.clone();
-        let instrument_id = InstrumentId::from(instrument_id);
+        let instrument_id = InstrumentId::from_str(instrument_id).map_err(to_pyvalue_err)?;
         let side = OrderSide::from_repr(side as usize)
             .ok_or_else(|| to_pyvalue_err("Invalid OrderSide"))?;
-        let price = Price::from(price);
-        let quantity = Quantity::from(quantity);
+        let price = Price::from_str(price).map_err(to_pyvalue_err)?;
+        let quantity = Quantity::from_str(quantity).map_err(to_pyvalue_err)?;
         let time_in_force = TimeInForce::from_repr(time_in_force as usize)
             .ok_or_else(|| to_pyvalue_err("Invalid TimeInForce"))?;
         let client_metadata = client_metadata.unwrap_or(DEFAULT_RUST_CLIENT_METADATA);
@@ -315,11 +315,11 @@ impl PyDydxOrderSubmitter {
         client_metadata: Option<u32>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let submitter = self.inner.clone();
-        let instrument_id = InstrumentId::from(instrument_id);
+        let instrument_id = InstrumentId::from_str(instrument_id).map_err(to_pyvalue_err)?;
         let side = OrderSide::from_repr(side as usize)
             .ok_or_else(|| to_pyvalue_err("Invalid OrderSide"))?;
-        let trigger_price = Price::from(trigger_price);
-        let quantity = Quantity::from(quantity);
+        let trigger_price = Price::from_str(trigger_price).map_err(to_pyvalue_err)?;
+        let quantity = Quantity::from_str(quantity).map_err(to_pyvalue_err)?;
         let client_metadata = client_metadata.unwrap_or(DEFAULT_RUST_CLIENT_METADATA);
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
@@ -360,12 +360,12 @@ impl PyDydxOrderSubmitter {
         client_metadata: Option<u32>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let submitter = self.inner.clone();
-        let instrument_id = InstrumentId::from(instrument_id);
+        let instrument_id = InstrumentId::from_str(instrument_id).map_err(to_pyvalue_err)?;
         let side = OrderSide::from_repr(side as usize)
             .ok_or_else(|| to_pyvalue_err("Invalid OrderSide"))?;
-        let trigger_price = Price::from(trigger_price);
-        let limit_price = Price::from(limit_price);
-        let quantity = Quantity::from(quantity);
+        let trigger_price = Price::from_str(trigger_price).map_err(to_pyvalue_err)?;
+        let limit_price = Price::from_str(limit_price).map_err(to_pyvalue_err)?;
+        let quantity = Quantity::from_str(quantity).map_err(to_pyvalue_err)?;
         let time_in_force = TimeInForce::from_repr(time_in_force as usize)
             .ok_or_else(|| to_pyvalue_err("Invalid TimeInForce"))?;
         let client_metadata = client_metadata.unwrap_or(DEFAULT_RUST_CLIENT_METADATA);
@@ -408,11 +408,11 @@ impl PyDydxOrderSubmitter {
         client_metadata: Option<u32>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let submitter = self.inner.clone();
-        let instrument_id = InstrumentId::from(instrument_id);
+        let instrument_id = InstrumentId::from_str(instrument_id).map_err(to_pyvalue_err)?;
         let side = OrderSide::from_repr(side as usize)
             .ok_or_else(|| to_pyvalue_err("Invalid OrderSide"))?;
-        let trigger_price = Price::from(trigger_price);
-        let quantity = Quantity::from(quantity);
+        let trigger_price = Price::from_str(trigger_price).map_err(to_pyvalue_err)?;
+        let quantity = Quantity::from_str(quantity).map_err(to_pyvalue_err)?;
         let client_metadata = client_metadata.unwrap_or(DEFAULT_RUST_CLIENT_METADATA);
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
@@ -453,12 +453,12 @@ impl PyDydxOrderSubmitter {
         client_metadata: Option<u32>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let submitter = self.inner.clone();
-        let instrument_id = InstrumentId::from(instrument_id);
+        let instrument_id = InstrumentId::from_str(instrument_id).map_err(to_pyvalue_err)?;
         let side = OrderSide::from_repr(side as usize)
             .ok_or_else(|| to_pyvalue_err("Invalid OrderSide"))?;
-        let trigger_price = Price::from(trigger_price);
-        let limit_price = Price::from(limit_price);
-        let quantity = Quantity::from(quantity);
+        let trigger_price = Price::from_str(trigger_price).map_err(to_pyvalue_err)?;
+        let limit_price = Price::from_str(limit_price).map_err(to_pyvalue_err)?;
+        let quantity = Quantity::from_str(quantity).map_err(to_pyvalue_err)?;
         let time_in_force = TimeInForce::from_repr(time_in_force as usize)
             .ok_or_else(|| to_pyvalue_err("Invalid TimeInForce"))?;
         let client_metadata = client_metadata.unwrap_or(DEFAULT_RUST_CLIENT_METADATA);
@@ -498,7 +498,7 @@ impl PyDydxOrderSubmitter {
         expire_time_ns: Option<u64>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let submitter = self.inner.clone();
-        let instrument_id = InstrumentId::from(instrument_id);
+        let instrument_id = InstrumentId::from_str(instrument_id).map_err(to_pyvalue_err)?;
         let time_in_force = time_in_force
             .and_then(|tif| TimeInForce::from_repr(tif as usize))
             .unwrap_or(TimeInForce::Gtc);
@@ -529,16 +529,18 @@ impl PyDydxOrderSubmitter {
         orders: Vec<(String, u32, Option<i64>, Option<u64>)>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let submitter = self.inner.clone();
+
         let orders: Vec<(InstrumentId, u32, TimeInForce, Option<UnixNanos>)> = orders
             .into_iter()
             .map(|(id, client_id, tif, expire_ns)| {
+                let instrument_id = InstrumentId::from_str(&id).map_err(to_pyvalue_err)?;
                 let tif = tif
                     .and_then(|t| TimeInForce::from_repr(t as usize))
                     .unwrap_or(TimeInForce::Gtc);
                 let expire_ns = expire_ns.map(UnixNanos::from);
-                (InstrumentId::from(id), client_id, tif, expire_ns)
+                Ok((instrument_id, client_id, tif, expire_ns))
             })
-            .collect();
+            .collect::<PyResult<Vec<_>>>()?;
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let tx_hash = submitter
@@ -555,5 +557,251 @@ impl PyDydxOrderSubmitter {
             self.inner.wallet_address(),
             self.block_time_monitor.current_block_height()
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use pyo3::exceptions::PyValueError;
+    use rstest::rstest;
+    use tokio::net::TcpListener;
+
+    use super::*;
+    use crate::grpc::DydxGrpcClient;
+
+    #[rstest]
+    fn test_py_submitter_rejects_invalid_domain_strings() {
+        Python::initialize();
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+
+        let (grpc_client, _shutdown_tx, _server) = rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+
+            let server = tokio::spawn(async move {
+                if let Ok((_stream, _)) = listener.accept().await {
+                    let _ = shutdown_rx.await;
+                }
+            });
+
+            let client = DydxGrpcClient::new(format!("http://{addr}")).await.unwrap();
+            (client, shutdown_tx, server)
+        });
+
+        let submitter = PyDydxOrderSubmitter::py_new(
+            PyDydxGrpcClient {
+                inner: Arc::new(grpc_client),
+            },
+            DydxHttpClient::default(),
+            "0x0000000000000000000000000000000000000000000000000000000000000001",
+            "dydx1abc123".to_string(),
+            0,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let buy = OrderSide::Buy as i64;
+        let gtc = TimeInForce::Gtc as i64;
+
+        Python::attach(|py| {
+            let assert_value_err = |res: PyResult<Bound<'_, PyAny>>| {
+                let err = res.expect_err("expected ValueError");
+                assert!(err.is_instance_of::<PyValueError>(py), "was {err:?}");
+            };
+
+            assert_value_err(submitter.py_submit_market_order(py, "BAD", 1, buy, "1.0", None));
+            assert_value_err(submitter.py_submit_market_order(
+                py,
+                "BTC-USD-PERP.DYDX",
+                1,
+                buy,
+                "not-a-qty",
+                None,
+            ));
+
+            assert_value_err(submitter.py_submit_limit_order(
+                py, "BAD", 1, buy, "100.0", "1.0", gtc, false, false, None, None,
+            ));
+            assert_value_err(submitter.py_submit_limit_order(
+                py,
+                "BTC-USD-PERP.DYDX",
+                1,
+                buy,
+                "not-a-px",
+                "1.0",
+                gtc,
+                false,
+                false,
+                None,
+                None,
+            ));
+            assert_value_err(submitter.py_submit_limit_order(
+                py,
+                "BTC-USD-PERP.DYDX",
+                1,
+                buy,
+                "100.0",
+                "not-a-qty",
+                gtc,
+                false,
+                false,
+                None,
+                None,
+            ));
+
+            assert_value_err(
+                submitter.py_submit_stop_market_order(
+                    py, "BAD", 1, buy, "100.0", "1.0", false, None, None,
+                ),
+            );
+            assert_value_err(submitter.py_submit_stop_market_order(
+                py,
+                "BTC-USD-PERP.DYDX",
+                1,
+                buy,
+                "not-a-px",
+                "1.0",
+                false,
+                None,
+                None,
+            ));
+            assert_value_err(submitter.py_submit_stop_market_order(
+                py,
+                "BTC-USD-PERP.DYDX",
+                1,
+                buy,
+                "100.0",
+                "not-a-qty",
+                false,
+                None,
+                None,
+            ));
+
+            assert_value_err(submitter.py_submit_stop_limit_order(
+                py, "BAD", 1, buy, "100.0", "101.0", "1.0", gtc, false, false, None, None,
+            ));
+            assert_value_err(submitter.py_submit_stop_limit_order(
+                py,
+                "BTC-USD-PERP.DYDX",
+                1,
+                buy,
+                "bad-trig",
+                "101.0",
+                "1.0",
+                gtc,
+                false,
+                false,
+                None,
+                None,
+            ));
+            assert_value_err(submitter.py_submit_stop_limit_order(
+                py,
+                "BTC-USD-PERP.DYDX",
+                1,
+                buy,
+                "100.0",
+                "bad-lim",
+                "1.0",
+                gtc,
+                false,
+                false,
+                None,
+                None,
+            ));
+            assert_value_err(submitter.py_submit_stop_limit_order(
+                py,
+                "BTC-USD-PERP.DYDX",
+                1,
+                buy,
+                "100.0",
+                "101.0",
+                "bad-qty",
+                gtc,
+                false,
+                false,
+                None,
+                None,
+            ));
+
+            assert_value_err(submitter.py_submit_take_profit_market_order(
+                py, "BAD", 1, buy, "100.0", "1.0", false, None, None,
+            ));
+            assert_value_err(submitter.py_submit_take_profit_market_order(
+                py,
+                "BTC-USD-PERP.DYDX",
+                1,
+                buy,
+                "bad-trig",
+                "1.0",
+                false,
+                None,
+                None,
+            ));
+            assert_value_err(submitter.py_submit_take_profit_market_order(
+                py,
+                "BTC-USD-PERP.DYDX",
+                1,
+                buy,
+                "100.0",
+                "bad-qty",
+                false,
+                None,
+                None,
+            ));
+
+            assert_value_err(submitter.py_submit_take_profit_limit_order(
+                py, "BAD", 1, buy, "100.0", "101.0", "1.0", gtc, false, false, None, None,
+            ));
+            assert_value_err(submitter.py_submit_take_profit_limit_order(
+                py,
+                "BTC-USD-PERP.DYDX",
+                1,
+                buy,
+                "bad-trig",
+                "101.0",
+                "1.0",
+                gtc,
+                false,
+                false,
+                None,
+                None,
+            ));
+            assert_value_err(submitter.py_submit_take_profit_limit_order(
+                py,
+                "BTC-USD-PERP.DYDX",
+                1,
+                buy,
+                "100.0",
+                "bad-lim",
+                "1.0",
+                gtc,
+                false,
+                false,
+                None,
+                None,
+            ));
+            assert_value_err(submitter.py_submit_take_profit_limit_order(
+                py,
+                "BTC-USD-PERP.DYDX",
+                1,
+                buy,
+                "100.0",
+                "101.0",
+                "bad-qty",
+                gtc,
+                false,
+                false,
+                None,
+                None,
+            ));
+
+            assert_value_err(submitter.py_cancel_order(py, "BAD", 1, None, None));
+            assert_value_err(
+                submitter.py_cancel_orders_batch(py, vec![("BAD".to_string(), 1, None, None)]),
+            );
+        });
     }
 }

@@ -425,6 +425,9 @@ invariants, and no mandatory categories that the adapter does not use.
 | 9.4  | Operations          | Document recovery, troubleshooting, and any venue behavior an operator must understand.        |
 | 9.5  | Final verification  | Verify links, generated output, examples, and the focused documentation checks.                |
 
+For adapters with a public Python package, add an `automodule` page under `docs/api_reference/adapters/`
+and list it in that directory's `index.md` toctree. Include public constants with `autodata`.
+
 **Exit**: A user can configure, test, operate, and diagnose the adapter without reading its source.
 
 ## Rust adapter patterns
@@ -525,6 +528,14 @@ redaction or zeroization conventions.
 - Treat serialization as plaintext. `SecretString` uses the underlying string for wire-format
   compatibility, so never serialize a config, credential, or authentication model for diagnostics.
 - Do not use ordinary `SecretString` equality to verify attacker-controlled secrets. It is not constant-time.
+- Do not move secrets into `Box<str>` or `Box<[u8]>`. Shrinking spare capacity can reallocate the buffer
+  and leave an unzeroized copy in freed memory. Use `SecretString` or `Zeroizing<Vec<u8>>`. The
+  [Nautilus conventions hook](https://github.com/nautechsystems/nautilus_trader/blob/develop/.pre-commit-hooks/check_nautilus_conventions.sh)
+  rejects these types in adapters. If the value is not a secret, or its buffer cannot shrink, add
+  `// box-ok: <reason>` to the line, or alone on the line above.
+- Before you build or decode a secret, allocate a zeroizing buffer with enough capacity for the full
+  value. Growth can leave a partial copy in freed memory, and a decoder that returns its own buffer
+  can drop partial output when it fails.
 - Borrow plaintext through `expose_secret()` only at the signing, encoding, or transport boundary
   that needs it.
 - Consume with `into_inner()` only to transfer ownership. If the receiving API requires `String`, create the
@@ -811,6 +822,26 @@ Adapters use these patterns in different combinations. Keep the collection behin
 invariant instead of sharing it merely to avoid passing a message. Use `Ustr` for repeated protocol strings
 when interning reduces allocation or comparison cost. Keep unique request IDs and short-lived payload text in
 their natural types.
+
+#### Common state names
+
+Use these field names when adding or changing state with the corresponding role. Choose adapter-owned
+collections according to the rules above and use shared types where the [shared baseline](#shared-baseline)
+requires them. Qualify narrower roles, such as `pending_subscription_requests` for wire requests limited
+to subscription changes. Use `pending_commands` when tracking one outstanding operation per order.
+
+| Preferred name     | Tracks                                                                           | Key                               | Lifetime                                                                        |
+| ------------------ | -------------------------------------------------------------------------------- | --------------------------------- | ------------------------------------------------------------------------------- |
+| `book_sync`        | Snapshot acceptance, sequencing, and recovery in `BookSyncTracker`.              | Book, market, or venue stream ID. | While the book, market, or stream is tracked, including across reconnects.      |
+| `subscriptions`    | Topic intent, confirmation, and reference counts in `SubscriptionState`.         | Stable topic key.                 | While desired or pending unsubscribe. Reconnect clears pending unsubscriptions. |
+| `pending_requests` | Wire request metadata used to correlate a response.                              | Protocol request ID.              | Until the response is handled or the request is retired.                        |
+| `pending_commands` | An outstanding order operation that can span several wire requests or updates.   | `ClientOrderId`.                  | Until the operation resolves.                                                   |
+| `order_identities` | Stable routing fields for tracked orders (`OrderIdentity`).                      | `ClientOrderId`.                  | While the order can produce owned updates.                                      |
+| `order_contexts`   | Order identity and submitted fields used to build later events (`OrderContext`). | Order ID used for lookup.         | While the order can produce owned updates.                                      |
+
+See [Order book recovery](#order-book-recovery-ownership),
+[Subscription management](#subscription-management), and
+[Tracked and external execution updates](#tracked-and-external-execution-updates) for the lifecycle rules.
 
 ### Connection lifecycle (`connect`)
 
@@ -1231,9 +1262,9 @@ Venue rules determine how each adapter replaces a book and which snapshots it ac
   existing socket. See
   [Deribit sequence gap recovery](../integrations/deribit.md#sequence-gap-recovery) for timer
   defaults and live validation.
-- **Kraken**: replaces subscriptions with an unsubscribe/subscribe pair. Spot matches
-  acknowledgements by request ID and queues all book commands and replay in connection order.
-  A confirmed replay can satisfy an in-flight recovery. Futures matches by feed and product,
+- **Kraken**: replaces subscriptions with an unsubscribe/subscribe pair. Spot and live Futures match
+  acknowledgements by request ID and queue all book commands and replay in connection order.
+  A confirmed replay can satisfy an in-flight recovery. Demo Futures matches by feed and product,
   binds writes to the observed connection, and confirms each transition before proceeding. See
   [Kraken order book recovery](../integrations/kraken.md#order-book-recovery) for defaults and validation.
 

@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -54,14 +54,17 @@ use nautilus_common::{
 };
 use nautilus_core::{Params, UUID4, UnixNanos};
 use nautilus_data::engine::DataEngine;
-use nautilus_execution::models::fee::{FeeModelAny, MakerTakerFeeModel};
+use nautilus_execution::{
+    engine::stubs::StubExecutionClient,
+    models::fee::{FeeModelAny, MakerTakerFeeModel},
+};
 use nautilus_model::{
     data::{
         Data, DataBatch, NautilusDataType, NautilusRecordType, QuoteTick,
         stubs::quote_ethusdt_binance,
     },
     enums::{AccountType, BookType, OmsType},
-    identifiers::{InstrumentId, StrategyId},
+    identifiers::{AccountId, ClientId, InstrumentId, StrategyId, Venue},
     instruments::{CryptoPerpetual, Instrument, InstrumentAny, stubs::crypto_perpetual_ethusdt},
     types::{Money, Price},
 };
@@ -567,6 +570,7 @@ fn test_run_settles_historical_quotes_before_replay(
     let replies = Rc::new(RefCell::new(Vec::new()));
     let calls = Arc::new(Mutex::new(Vec::new()));
     let engine = node.get_engine_mut(&config_id).unwrap();
+    let stop_counter = register_stop_counter(engine);
     let catalog = ParquetDataCatalog::builder()
         .uri(&catalog_path)
         .build()
@@ -614,6 +618,7 @@ fn test_run_settles_historical_quotes_before_replay(
 
         assert_eq!(resume_error.to_string(), error.to_string());
         assert_eq!(engine.end().unwrap_err().to_string(), error.to_string());
+        assert_eq!(stop_counter.stop_count(), 1);
         assert_eq!(engine.iteration(), 0);
         assert_eq!(engine.kernel().clock.borrow().timestamp_ns(), start);
         assert_eq!(
@@ -811,6 +816,7 @@ fn test_final_catalog_timeout_leaves_output_for_reset(
         .unwrap();
     engine.add_venue(venue).unwrap();
     engine.add_instrument(&instrument).unwrap();
+    let stop_counter = register_stop_counter(&engine);
     let catalog = ParquetDataCatalog::builder()
         .uri(&catalog_path)
         .build()
@@ -846,6 +852,7 @@ fn test_final_catalog_timeout_leaves_output_for_reset(
     std::fs::create_dir(&destination).unwrap();
 
     assert!(engine.end().unwrap_err().is::<CatalogReadTimeout>());
+    assert_eq!(stop_counter.stop_count(), 1);
     let seal_error = engine.reset().unwrap_err().to_string();
     assert!(seal_error.contains("Failed to close streaming writer"));
 
@@ -860,6 +867,24 @@ fn test_final_catalog_timeout_leaves_output_for_reset(
         seal_error,
     );
     assert_eq!(engine.kernel().clock.borrow().timestamp_ns(), start);
+}
+
+fn register_stop_counter(engine: &BacktestEngine) -> StubExecutionClient {
+    let stop_counter = StubExecutionClient::new(
+        ClientId::from("STOP-COUNT"),
+        AccountId::from("STOP-COUNT-001"),
+        Venue::from("STOP-COUNT"),
+        OmsType::Netting,
+        None,
+    );
+
+    engine
+        .kernel()
+        .exec_engine
+        .borrow_mut()
+        .register_client(Box::new(stop_counter.clone()))
+        .unwrap();
+    stop_counter
 }
 
 struct DiagnosticsQuoteRequest(RequestQuotes);

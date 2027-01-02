@@ -10,7 +10,9 @@
 # %% [markdown]
 # ## Prerequisites
 #
-# - Python 3.13-3.15 and [NautilusTrader 2.x](../getting_started/installation.md#from-pypi).
+# - Python 3.13-3.15 and a [matching NautilusTrader build](../getting_started/installation.md#match-examples-to-your-build)
+#   that exports `EmaCross` from `nautilus_trader.trading`. For `2.0.0rc12`, use the
+#   [matching example](https://github.com/nautechsystems/nautilus_trader/blob/v2.0.0rc12/docs/how_to/loading_external_data.py).
 # - pandas (`pip install pandas`) if you load HistData CSV files.
 
 # %%
@@ -50,9 +52,9 @@ from nautilus_trader.trading import EmaCrossConfig
 # CSV filename, such as `EURUSD.csv`. To use a different pair, change the file pattern
 # and instrument together.
 #
-# HistData timestamps use UTC-05:00 year-round. Use a [source build](../getting_started/installation.md#from-source)
-# with the fixed-offset loader or a release that includes it. The 2.0.0rc11 wheel
-# treats raw HistData timestamps as UTC and replays ticks five hours early.
+# HistData timestamps use UTC-05:00 year-round. The fixed-offset loader ships in
+# 2.0.0rc12 and later builds. The 2.0.0rc11 wheel treats raw HistData timestamps
+# as UTC and replays ticks five hours early.
 #
 # With no CSV files in `HISTDATA`, the guide uses 20,000 sample AUD/USD quote ticks.
 # It reads them from `test_data/` in a checkout or downloads them when using a wheel.
@@ -120,7 +122,9 @@ quotes[:10]
 # ## Configure and run the backtest
 #
 # Set up venue and data configs, build the node, then register the built-in
-# `EmaCross` strategy. The same node and strategy pattern carries forward to
+# `EmaCross` strategy. It submits equal-sized orders in alternating directions.
+# With netting, an opposite full fill closes the position. Hedging would open
+# separate positions instead. The same node and strategy pattern carries forward to
 # live trading with `LiveNode`.
 
 # %%
@@ -129,7 +133,7 @@ instrument = catalog.instruments()[0]
 venue_configs = [
     BacktestVenueConfig(
         name="SIM",
-        oms_type=OmsType.HEDGING,
+        oms_type=OmsType.NETTING,
         account_type=AccountType.MARGIN,
         base_currency=Currency.from_str("USD"),
         starting_balances=["1000000 USD"],

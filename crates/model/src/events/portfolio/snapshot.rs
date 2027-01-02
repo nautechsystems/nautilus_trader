@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -69,6 +69,9 @@ pub struct PortfolioSnapshot {
     /// Calculated accounts have `calculate_account_state` enabled and update balances from fills.
     pub total_equity: Vec<Money>,
     /// The resolved total equity in the account base currency, when conversion is enabled.
+    ///
+    /// For a cash or wallet account without a base currency holding several currencies, the total
+    /// equity in the one currency it was funded with.
     #[serde(default)]
     pub base_currency_equity: Option<Money>,
     /// Whether this sample contains carried or unavailable valuation inputs.
@@ -80,7 +83,7 @@ pub struct PortfolioSnapshot {
     /// Source currencies converted with a carried exchange rate.
     #[serde(default)]
     pub stale_currencies: Vec<Currency>,
-    /// Open-position instruments excluded because no complete valid valuation was ever available.
+    /// Instruments excluded because no complete valid valuation was ever available.
     #[serde(default)]
     pub unpriced_instruments: Vec<InstrumentId>,
     /// The unique identifier for the event.

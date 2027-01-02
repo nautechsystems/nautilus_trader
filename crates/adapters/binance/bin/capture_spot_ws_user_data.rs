@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -30,13 +30,13 @@
 //!
 //! Listen-only capture (waits for external order activity):
 //! ```bash
-//! cargo run --bin binance-spot-ws-user-data-capture --package nautilus-binance -- \
+//! cargo run --bin binance-spot-ws-user-data-capture --features examples --package nautilus-binance -- \
 //!   --environment testnet
 //! ```
 //!
 //! Order-flow capture (places and cancels a limit order to trigger events):
 //! ```bash
-//! cargo run --bin binance-spot-ws-user-data-capture --package nautilus-binance -- \
+//! cargo run --bin binance-spot-ws-user-data-capture --features examples --package nautilus-binance -- \
 //!   --environment testnet --include-order-flow --symbol BTCUSDT \
 //!   --order-quantity 0.001 --order-price 10000
 //! ```
@@ -708,7 +708,7 @@ fn value_at(args: &[String], index: usize, flag: &str) -> anyhow::Result<String>
 
 fn print_usage() {
     println!(
-        "Usage: cargo run --bin binance-spot-ws-user-data-capture --package nautilus-binance -- [OPTIONS]\n\
+        "Usage: cargo run --bin binance-spot-ws-user-data-capture --features examples --package nautilus-binance -- [OPTIONS]\n\
          \n\
          Options:\n\
            --environment, --env <testnet|demo|live>  (default: testnet)\n\

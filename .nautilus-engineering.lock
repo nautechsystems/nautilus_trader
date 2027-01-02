@@ -1,6 +1,6 @@
 version = 1
 repository = "https://github.com/nautechsystems/nautilus_engineering"
-revision = "8d8e0a7f7064fe669a6ba7d4c8cbdd8cca06e7eb"
+revision = "8cf4a15e248a5ae005b08bf675dd4f1787494f58"
 manifest_sha256 = "51eb99636768605609e163b8d5a389b5fae262ae090ec7d4e5784ea137647292"
 marker_file = ".nautilus-engineering.syncing"
 profiles = ["sync"]
@@ -86,7 +86,7 @@ executable = true
 [[file]]
 artifact = "markdown-table-check"
 path = "scripts/check-markdown-tables.py"
-sha256 = "5e55e515f1b49b6c78ddcdc351418d29c7db830077b8a46f498a530aa86c3d03"
+sha256 = "5de4e5e07a546441e569a125c5bac64fc574ef415d1d0637b1b124ced253f179"
 executable = false
 
 [[file]]
@@ -116,7 +116,7 @@ executable = true
 [[file]]
 artifact = "python-formatter"
 path = "scripts/format-python.py"
-sha256 = "71f53add3e01ad33ade512f6b6d460b8144e6dd17bfb8de0030d45242bc68a00"
+sha256 = "a46fbae5d3501847de85d45d87ac8a0fb2c43dbe5e1dfeefb94607775faf0aed"
 executable = true
 
 [[file]]
@@ -134,7 +134,7 @@ executable = true
 [[file]]
 artifact = "pre-commit-manager"
 path = "scripts/manage-nautilus-engineering-pre-commit.py"
-sha256 = "c4d3baa9dfed37b7a3847296965b9e739d50c1c9d9d02f02ef7e3b6ad49ce18f"
+sha256 = "e00957ec8bdff4ad8d71340fa3c8f753f1f13f9aa0d8c49d98338a19ddddee3c"
 executable = true
 
 [[file]]
@@ -146,7 +146,7 @@ executable = true
 [[file]]
 artifact = "security-audit"
 path = "scripts/security-audit.py"
-sha256 = "8cf6e05ddd071e6b9c82dfd9caaa5ed1883ed667d268ccfed64c395e9aceaf88"
+sha256 = "5cac11c4a92fe1e2a985ec810149fa7091d2be9d63105a2b5b47b805b35e3b10"
 executable = false
 
 [[file]]

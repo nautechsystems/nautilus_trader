@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -46,15 +46,15 @@ use nautilus_common::{
             ensure_routable_instrument_ids, ensure_subscription_routes,
             ensure_valid_quote_bar_params, quote_routing,
         },
-        system::{QueueStateChanged, SocketStateChanged},
+        system::{ComponentStateChanged, QueueStateChanged, SocketStateChanged},
     },
-    msgbus::TypedHandler,
+    msgbus::{TypedHandler, switchboard::validate_custom_topic},
     python::{
         actor::{extract_bar_types, extract_instrument_ids},
         cache::PyCache,
         clock::PyClock,
         config_error_to_pyvalue_err,
-        delivery::{DataEvent, HookOwner, call_data_hook, queue},
+        delivery::{DataEvent, HookOwner, call_data_hook, component_state_hook, queue},
         entry::{
             direct_call_error, lifecycle_hook, lifecycle_hook_name, load_state, load_state_pydict,
             save_state, save_state_pydict,
@@ -63,6 +63,7 @@ use nautilus_common::{
         logging::{PyLogger, format_exception},
         order_factory::PyOrderFactory,
         response::{PyDataResponse, request_handler, request_join_actor_id, response_handler},
+        system::extract_component_id,
         wrappers::{get_python_message_bus, retain_python_wrapper},
     },
     reject_direct_hooks,
@@ -742,6 +743,13 @@ impl DataActor for PyStrategyInner {
         Some(lifecycle_hook(result, call))
     }
 
+    fn detached_component_state_hook(
+        &mut self,
+        event: &ComponentStateChanged,
+    ) -> Option<DetachedHook> {
+        Some(component_state_hook(self, event))
+    }
+
     fn save_state(entry: &ActorEntry<Self>) -> anyhow::Result<IndexMap<String, Vec<u8>>> {
         save_state(entry)
     }
@@ -787,6 +795,10 @@ impl DataActor for PyStrategyInner {
 
     fn on_signal(&mut self, signal: &Signal) -> anyhow::Result<()> {
         call_data_hook(self.python_instance(), signal)
+    }
+
+    fn on_component_state(&mut self, event: &ComponentStateChanged) -> anyhow::Result<()> {
+        call_data_hook(self.python_instance(), event)
     }
 
     fn on_queue_state(&mut self, event: &QueueStateChanged) -> anyhow::Result<()> {
@@ -1121,7 +1133,8 @@ impl PyStrategy {
     /// or if composing it into the strategy ID does not produce a valid `StrategyId`.
     pub fn new_checked(config: Option<StrategyConfig>) -> CorrectnessResult<Self> {
         let config = config.unwrap_or_default();
-        let core = StrategyCore::new_checked(config)?;
+        let mut core = StrategyCore::new_checked(config)?;
+        core.actor.set_component_type(Ustr::from("Strategy"));
         let clock = PyClock::new_test();
         let logger = PyLogger::new(core.actor.actor_id.as_str());
 
@@ -1158,7 +1171,11 @@ impl PyStrategy {
     ///
     /// Returns an error if `py_obj` cannot be weakly referenced.
     pub fn set_python_instance(&mut self, py_obj: &Bound<'_, PyAny>) -> PyResult<()> {
-        self.inner_mut()?.py_self = Some(Rc::new(PyWeakrefReference::new(py_obj)?.unbind()));
+        let type_name = py_obj.get_type().name()?.to_string();
+        let py_self = PyWeakrefReference::new(py_obj)?.unbind();
+        let mut inner = self.inner_mut()?;
+        inner.core.actor.set_component_type(Ustr::from(&type_name));
+        inner.py_self = Some(Rc::new(py_self));
         Ok(())
     }
 
@@ -1301,12 +1318,12 @@ impl PyStrategy {
         Ok(self.inner()?.core.actor.is_registered())
     }
 
-    /// Register the strategy with a trader.
+    /// Register the strategy with a trader without transitioning to `Ready`.
     ///
     /// # Errors
     ///
     /// Returns an error if registration fails.
-    pub fn register(
+    pub fn register_without_initialize(
         &mut self,
         trader_id: TraderId,
         clock: Rc<RefCell<dyn Clock>>,
@@ -1326,7 +1343,23 @@ impl PyStrategy {
         });
 
         inner.clock.inner_mut().register_default_handler(callback);
+        Ok(())
+    }
 
+    /// Register the strategy with a trader.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if registration fails.
+    pub fn register(
+        &mut self,
+        trader_id: TraderId,
+        clock: Rc<RefCell<dyn Clock>>,
+        cache: Rc<RefCell<Cache>>,
+        portfolio: Rc<RefCell<Portfolio>>,
+    ) -> anyhow::Result<()> {
+        self.register_without_initialize(trader_id, clock, cache, portfolio)?;
+        let mut inner = self.inner_mut()?;
         Component::initialize(&mut *inner)
     }
 
@@ -1594,6 +1627,7 @@ impl PyStrategy {
     #[pyo3(name = "publish_data")]
     fn py_publish_data(&self, data_type: &DataType, data: &CustomData) -> PyResult<()> {
         self.ensure_registered_for_data()?;
+        validate_custom_topic(data_type).map_err(to_pyvalue_err)?;
 
         // The publication runs with access released, so a synchronous subscriber can use this
         // component
@@ -1618,6 +1652,7 @@ impl PyStrategy {
         let value_str: String = value.bind(py).str()?.extract()?;
         let ts_event = UnixNanos::from(ts_event);
         let data = self.inner()?.core().signal_data(name, value_str, ts_event);
+        validate_custom_topic(&data.data_type).map_err(to_pyvalue_err)?;
 
         // The publication runs with access released, so a synchronous subscriber can use this
         // component
@@ -2101,6 +2136,10 @@ impl PyStrategy {
     fn py_on_signal(_slf: &Bound<'_, Self>, signal: &Signal) {}
 
     #[allow(unused_variables, clippy::needless_pass_by_value)]
+    #[pyo3(name = "on_component_state")]
+    fn py_on_component_state(_slf: &Bound<'_, Self>, event: ComponentStateChanged) {}
+
+    #[allow(unused_variables, clippy::needless_pass_by_value)]
     #[pyo3(name = "on_queue_state")]
     fn py_on_queue_state(_slf: &Bound<'_, Self>, event: QueueStateChanged) {}
 
@@ -2332,6 +2371,8 @@ impl PyStrategy {
         params: Option<Py<PyDict>>,
     ) -> PyResult<()> {
         self.ensure_registered()?;
+        validate_custom_topic(&data_type).map_err(to_pyvalue_err)?;
+
         let params_map = Python::attach(|py| -> PyResult<Option<Params>> {
             match params {
                 Some(dict) => from_pydict(py, &dict),
@@ -2348,6 +2389,22 @@ impl PyStrategy {
     fn py_subscribe_signal(&mut self, name: &str, priority: Option<u32>) -> PyResult<()> {
         self.ensure_registered()?;
         DataActor::subscribe_signal(&mut *self.inner_mut()?, name, priority);
+        Ok(())
+    }
+
+    #[pyo3(name = "subscribe_component_state")]
+    #[pyo3(signature = (component_id=None, priority=None))]
+    fn py_subscribe_component_state(
+        &mut self,
+        #[gen_stub(override_type(
+            type_repr = "model.ComponentId | model.ActorId | model.StrategyId | model.ExecAlgorithmId | None"
+        ))]
+        component_id: Option<&Bound<'_, PyAny>>,
+        priority: Option<u32>,
+    ) -> PyResult<()> {
+        self.ensure_registered()?;
+        let component_id = component_id.map(extract_component_id).transpose()?;
+        DataActor::subscribe_component_state(&mut *self.inner_mut()?, component_id, priority);
         Ok(())
     }
 
@@ -2937,6 +2994,8 @@ impl PyStrategy {
         params: Option<Py<PyDict>>,
     ) -> PyResult<()> {
         self.ensure_registered()?;
+        validate_custom_topic(&data_type).map_err(to_pyvalue_err)?;
+
         let params_map = Python::attach(|py| -> PyResult<Option<Params>> {
             match params {
                 Some(dict) => from_pydict(py, &dict),
@@ -2952,6 +3011,21 @@ impl PyStrategy {
     fn py_unsubscribe_signal(&mut self, name: &str) -> PyResult<()> {
         self.ensure_registered()?;
         DataActor::unsubscribe_signal(&mut *self.inner_mut()?, name);
+        Ok(())
+    }
+
+    #[pyo3(name = "unsubscribe_component_state")]
+    #[pyo3(signature = (component_id=None))]
+    fn py_unsubscribe_component_state(
+        &mut self,
+        #[gen_stub(override_type(
+            type_repr = "model.ComponentId | model.ActorId | model.StrategyId | model.ExecAlgorithmId | None"
+        ))]
+        component_id: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<()> {
+        self.ensure_registered()?;
+        let component_id = component_id.map(extract_component_id).transpose()?;
+        DataActor::unsubscribe_component_state(&mut *self.inner_mut()?, component_id);
         Ok(())
     }
 
@@ -4126,7 +4200,8 @@ mod tests {
             },
             execution::TradingCommand,
             system::{
-                QueueCondition, QueueState, QueueStateChanged, SocketState, SocketStateChanged,
+                ComponentStateChanged, QueueCondition, QueueState, QueueStateChanged, SocketState,
+                SocketStateChanged,
             },
         },
         msgbus::{
@@ -4207,6 +4282,7 @@ class TrackingStrategy:
         "on_time_event",
         "on_data",
         "on_signal",
+        "on_component_state",
         "on_queue_state",
         "on_socket_state",
         "on_instrument",
@@ -4455,6 +4531,19 @@ class IndicatorEventStrategy:
             "1.0".to_string(),
             UnixNanos::default(),
             UnixNanos::default(),
+        )
+    }
+
+    fn sample_component_state_changed() -> ComponentStateChanged {
+        ComponentStateChanged::new(
+            TraderId::from("TRADER-001"),
+            Ustr::from("Strategy-001"),
+            Ustr::from("Strategy"),
+            ComponentState::Running,
+            IndexMap::new(),
+            UUID4::from("00000000-0000-4000-8000-000000000001"),
+            UnixNanos::from(1_700_000_000_000_000_001),
+            UnixNanos::from(1_700_000_000_000_000_002),
         )
     }
 
@@ -6824,6 +6913,7 @@ class IndicatorEventStrategy:
     #[case("on_time_event")]
     #[case("on_data")]
     #[case("on_signal")]
+    #[case("on_component_state")]
     #[case("on_queue_state")]
     #[case("on_socket_state")]
     #[case("on_instrument")]
@@ -6864,6 +6954,13 @@ class IndicatorEventStrategy:
                 "on_signal" => {
                     let signal = sample_signal();
                     rust_strategy.inner_mut().unwrap().on_signal(&signal)
+                }
+                "on_component_state" => {
+                    let event = sample_component_state_changed();
+                    rust_strategy
+                        .inner_mut()
+                        .unwrap()
+                        .on_component_state(&event)
                 }
                 "on_queue_state" => {
                     let event = sample_queue_state_changed();
@@ -7459,6 +7556,7 @@ class IndicatorEventStrategy:
     #[case("on_time_event")]
     #[case("on_data")]
     #[case("on_signal")]
+    #[case("on_component_state")]
     #[case("on_queue_state")]
     #[case("on_socket_state")]
     #[case("on_instrument")]
@@ -7521,6 +7619,9 @@ class IndicatorEventStrategy:
                 "on_data" | "on_instrument" | "on_order_event" | "on_position_event"
                 | "on_historical_data" => Some(py.None()),
                 "on_signal" => Some(sample_signal().into_py_any(py).unwrap()),
+                "on_component_state" => {
+                    Some(sample_component_state_changed().into_py_any(py).unwrap())
+                }
                 "on_queue_state" => Some(sample_queue_state_changed().into_py_any(py).unwrap()),
                 "on_socket_state" => Some(sample_socket_state_changed().into_py_any(py).unwrap()),
                 "on_quote" => Some(sample_quote().into_py_any(py).unwrap()),

@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -43,13 +43,16 @@ use nautilus_core::{
 };
 use nautilus_model::{
     data::{Bar, BarType, FundingRateUpdate, InstrumentClose, TradeTick, bar::get_bar_interval_ns},
-    enums::{AggregationSource, BarAggregation, InstrumentCloseType, OptionKind},
+    enums::{
+        AggregationSource, BarAggregation, CurrencyType, InstrumentCloseType, LiquiditySide,
+        OptionKind,
+    },
     events::AccountState,
-    identifiers::{AccountId, ClientOrderId, InstrumentId, Symbol, VenueOrderId},
+    identifiers::{AccountId, ClientOrderId, InstrumentId, Symbol, TradeId, VenueOrderId},
     instruments::{CryptoOption, Instrument, InstrumentAny},
     orderbook::OrderBook,
     reports::{FillReport, OrderStatusReport, PositionStatusReport, mass_status::OptionDelivery},
-    types::Price,
+    types::{Currency, Price},
 };
 use nautilus_network::{
     http::{
@@ -60,7 +63,7 @@ use nautilus_network::{
 };
 use rust_decimal::Decimal;
 use serde::{Serialize, de::DeserializeOwned};
-use serde_json::json;
+use serde_json::{json, value::RawValue};
 use strum::IntoEnumIterator;
 use tokio_util::sync::CancellationToken;
 use ustr::Ustr;
@@ -70,9 +73,10 @@ use super::{
     models::{
         DeribitAccountSummariesResponse, DeribitBookSummaryRaw, DeribitCombo, DeribitCurrency,
         DeribitDeliveryInstrument, DeribitDeliveryPrices, DeribitExpirationsResponse,
-        DeribitFundingRateHistoryEntry, DeribitInstrument, DeribitJsonRpcRequest,
-        DeribitJsonRpcResponse, DeribitOptionType, DeribitPosition, DeribitProductType,
-        DeribitTicker, DeribitTransaction, DeribitTransactionLog, DeribitUserTradesResponse,
+        DeribitFillHistoryPage, DeribitFillHistoryRow, DeribitFundingRateHistoryEntry,
+        DeribitInstrument, DeribitJsonRpcRequest, DeribitJsonRpcResponse, DeribitOptionType,
+        DeribitPosition, DeribitProductType, DeribitTicker, DeribitTransaction,
+        DeribitTransactionLog, DeribitUserTradesResponse,
     },
     query::{
         DeribitExpirationKind, GetAccountSummariesParams, GetBookSummaryByCurrencyParams,
@@ -113,8 +117,11 @@ use crate::{
         },
     },
     websocket::{
-        messages::{DeribitOrderMsg, DeribitUserTradeMsg},
-        parse::{parse_position_status_report, parse_user_order_msg, parse_user_trade_msg},
+        messages::{DeribitOrderMsg, DeribitUserTradeHistory},
+        parse::{
+            ParsedUserTrade, parse_position_status_report, parse_user_order_msg,
+            parse_user_trade_fields,
+        },
     },
 };
 
@@ -124,6 +131,10 @@ use crate::{
 pub const DERIBIT_HISTORICAL_TRADES_MAX_COUNT: u32 = 1000;
 
 const ORDER_HISTORY_PAGE_SIZE: u32 = 100;
+const USER_TRADES_BY_INSTRUMENT_AND_TIME_METHOD: &str =
+    "private/get_user_trades_by_instrument_and_time";
+const USER_TRADES_BY_CURRENCY_AND_TIME_METHOD: &str =
+    "private/get_user_trades_by_currency_and_time";
 const INSTRUMENT_METHOD: &str = "public/get_instrument";
 const INSTRUMENT_REQUEST_CONCURRENCY: usize = 4;
 const ORDER_BOOK_METHOD: &str = "public/get_order_book";
@@ -840,12 +851,8 @@ impl DeribitRawHttpClient {
         &self,
         params: GetUserTradesByInstrumentAndTimeParams,
     ) -> Result<DeribitJsonRpcResponse<DeribitUserTradesResponse>, DeribitHttpError> {
-        self.send_request(
-            "private/get_user_trades_by_instrument_and_time",
-            params,
-            true,
-        )
-        .await
+        self.send_request(USER_TRADES_BY_INSTRUMENT_AND_TIME_METHOD, params, true)
+            .await
     }
 
     /// Gets user trades for a specific currency within a time range.
@@ -860,7 +867,7 @@ impl DeribitRawHttpClient {
         &self,
         params: GetUserTradesByCurrencyAndTimeParams,
     ) -> Result<DeribitJsonRpcResponse<DeribitUserTradesResponse>, DeribitHttpError> {
-        self.send_request("private/get_user_trades_by_currency_and_time", params, true)
+        self.send_request(USER_TRADES_BY_CURRENCY_AND_TIME_METHOD, params, true)
             .await
     }
 
@@ -1468,7 +1475,7 @@ impl DeribitHttpClient {
         let start_dt = start.unwrap_or(end_dt - jiff::SignedDuration::from_hours(1));
 
         if let (Some(s), Some(e)) = (start, end) {
-            anyhow::ensure!(s < e, "Invalid time range: start={s:?} end={e:?}");
+            anyhow::ensure!(s <= e, "Invalid time range: start={s:?} end={e:?}");
         }
 
         let start_ms = start_dt.as_millisecond();
@@ -1733,7 +1740,7 @@ impl DeribitHttpClient {
         let start_dt = start.unwrap_or(end_dt - jiff::SignedDuration::from_hours(1));
 
         if let (Some(s), Some(e)) = (start, end) {
-            anyhow::ensure!(s < e, "Invalid time range: start={s:?} end={e:?}");
+            anyhow::ensure!(s <= e, "Invalid time range: start={s:?} end={e:?}");
         }
 
         // Convert BarType to Deribit resolution
@@ -2286,10 +2293,8 @@ impl DeribitHttpClient {
     /// Fetches user trades from Deribit and converts them to Nautilus [`FillReport`].
     /// Automatically paginates through all results using time-cursor advancement.
     ///
-    /// Every instrument is in scope. A trade whose instrument is not cached is an unresolved
-    /// historical record and fails this request. A trade for a cached instrument that cannot be
-    /// parsed, including a commission outside the representable money range, also fails the
-    /// request. No fill reports are returned.
+    /// When no instrument is specified, every instrument is in scope. In-scope trades inside the
+    /// request window require a cached instrument.
     ///
     /// # Strategy
     /// - Uses `/private/get_user_trades_by_instrument_and_time` when instrument is provided
@@ -2299,8 +2304,11 @@ impl DeribitHttpClient {
     ///
     /// Returns an error if:
     /// - The request fails.
-    /// - A trade for a cached instrument cannot be parsed.
-    /// - An in-scope trade inside the request window cannot be resolved.
+    /// - Pagination cannot cover the request window.
+    /// - A trade that cannot be excluded by the filters has invalid required data or cannot be
+    ///   converted to a fill report, including its commission.
+    /// - An in-scope trade inside the request window has no cached instrument.
+    /// - Copies of the same trade for the same order contain conflicting fill data.
     pub async fn request_fill_reports(
         &self,
         account_id: AccountId,
@@ -2324,20 +2332,21 @@ impl DeribitHttpClient {
 
     /// Requests fill reports, optionally limited to one venue order.
     ///
-    /// When `venue_order_id` is set, trades for other orders are omitted before trade parsing.
-    /// A trade-parse failure for an omitted order does not fail the request. A response that
-    /// cannot be decoded still fails the request.
+    /// Applies the instrument and time filters first. For a request filtered by `venue_order_id`,
+    /// a trade with a valid order ID that differs from the requested ID is skipped before decoding
+    /// its fill data or resolving its instrument.
     ///
-    /// Records outside `scope` are omitted. An in-scope trade inside the request window whose
-    /// instrument is not cached is omitted and recorded on [`ReportRead::historical_misses`]. A
-    /// commission conversion failure for a cached trade still fails the request and is not recorded
-    /// as incomplete history. This method does not request the missing instrument from the venue.
+    /// Resolves instruments from the cache only. An in-scope trade with valid instrument-independent
+    /// data is recorded on [`ReportRead::historical_misses`] if its instrument is not cached.
     ///
     /// # Errors
     ///
     /// Returns an error if:
     /// - The request fails.
-    /// - A requested cached trade cannot be parsed.
+    /// - Pagination cannot cover the request window.
+    /// - A trade that cannot be excluded by the filters has invalid required data or cannot be
+    ///   converted to a fill report, including its commission.
+    /// - Copies of the same trade for the same order contain conflicting fill data.
     pub(crate) async fn request_fill_reports_scoped(
         &self,
         account_id: AccountId,
@@ -2350,40 +2359,90 @@ impl DeribitHttpClient {
         let ts_init = self.generate_ts_init();
         let now_ms = Timestamp::now().as_millisecond();
 
-        // Convert UnixNanos to milliseconds for Deribit API
         let start_ms = start.map_or(0, |ns| nanos_to_millis(ns.as_u64()) as i64);
         let end_ms = end.map_or(now_ms, |ns| nanos_to_millis(ns.as_u64()) as i64);
-        let mut reports = Vec::new();
-        let mut historical_misses = Vec::new();
 
-        let mut parse_and_add = |trade: &DeribitUserTradeMsg| -> anyhow::Result<()> {
-            self.accept_fill_report(
-                trade,
-                account_id,
-                instrument_id,
-                start,
-                end,
-                ts_init,
-                venue_order_id,
-                &scope,
-                &mut reports,
-                &mut historical_misses,
-            )
-        };
+        let first_in_window_ms = start.map_or(0, |ns| {
+            ns.as_u64().div_ceil(NANOSECONDS_IN_MILLISECOND) as i64
+        });
 
-        let mut paginator = TradePaginator::new(start_ms, end_ms);
+        let mut trades = IndexMap::new();
+
+        let mut parse_and_add =
+            |row: &DeribitFillHistoryRow<'_>, raw: &RawValue| -> anyhow::Result<()> {
+                let Some(fill) = self.parse_fill_history_trade(
+                    row,
+                    raw,
+                    instrument_id,
+                    start,
+                    end,
+                    venue_order_id,
+                    &scope,
+                )?
+                else {
+                    return Ok(());
+                };
+
+                let record_id = fill.instrument_id;
+                let key = (record_id, fill.trade.venue_order_id, fill.trade.trade_id);
+                match trades.entry(key) {
+                    Entry::Vacant(entry) => {
+                        entry.insert(fill);
+                    }
+                    Entry::Occupied(mut entry) => entry.get_mut().merge(fill)?,
+                }
+
+                Ok(())
+            };
 
         if let Some(instrument_id) = instrument_id {
-            self.collect_instrument_fill_reports(
-                instrument_id,
+            self.collect_fill_history(
+                USER_TRADES_BY_INSTRUMENT_AND_TIME_METHOD,
+                start_ms,
                 end_ms,
-                &mut paginator,
+                first_in_window_ms,
+                |cursor| GetUserTradesByInstrumentAndTimeParams {
+                    instrument_name: instrument_id.symbol.to_string(),
+                    start_timestamp: cursor,
+                    end_timestamp: end_ms,
+                    count: Some(DERIBIT_HISTORICAL_TRADES_MAX_COUNT),
+                    sorting: Some("asc".to_string()),
+                },
                 &mut parse_and_add,
             )
             .await?;
         } else {
-            self.collect_account_fill_reports(start_ms, end_ms, &mut paginator, &mut parse_and_add)
+            for currency in
+                DeribitCurrency::iter().filter(|currency| *currency != DeribitCurrency::ANY)
+            {
+                self.collect_fill_history(
+                    USER_TRADES_BY_CURRENCY_AND_TIME_METHOD,
+                    start_ms,
+                    end_ms,
+                    first_in_window_ms,
+                    |cursor| GetUserTradesByCurrencyAndTimeParams {
+                        currency,
+                        start_timestamp: cursor,
+                        end_timestamp: end_ms,
+                        kind: None,
+                        count: Some(DERIBIT_HISTORICAL_TRADES_MAX_COUNT),
+                        sorting: Some("asc".to_string()),
+                    },
+                    &mut parse_and_add,
+                )
                 .await?;
+            }
+        }
+
+        let mut reports = Vec::new();
+        let mut historical_misses = Vec::new();
+
+        for fill in trades.into_values() {
+            if let Some(id) = fill.cached_instrument_id {
+                reports.push(fill.trade.into_report(account_id, id, ts_init));
+            } else {
+                record_historical_miss(&mut historical_misses, fill.instrument_id);
+            }
         }
 
         log::debug!("Generated {} fill reports", reports.len());
@@ -2395,152 +2454,112 @@ impl DeribitHttpClient {
     }
 
     #[expect(clippy::too_many_arguments)]
-    fn accept_fill_report(
+    fn parse_fill_history_trade(
         &self,
-        trade: &DeribitUserTradeMsg,
-        account_id: AccountId,
+        row: &DeribitFillHistoryRow<'_>,
+        raw: &RawValue,
         instrument_id: Option<InstrumentId>,
         start: Option<UnixNanos>,
         end: Option<UnixNanos>,
-        ts_init: UnixNanos,
         venue_order_id: Option<&VenueOrderId>,
         scope: &ReconciliationScope,
-        reports: &mut Vec<FillReport>,
-        historical_misses: &mut Vec<InstrumentId>,
-    ) -> anyhow::Result<()> {
-        if venue_order_id.is_some_and(|order_id| trade.order_id != order_id.as_str()) {
-            return Ok(());
-        }
+    ) -> anyhow::Result<Option<FillHistoryTrade>> {
+        let record_id = row.instrument_id();
 
-        let record_id = instrument_id_from_name(trade.instrument_name);
+        if let Some(record_id) = record_id {
+            if instrument_id.is_some_and(|id| id != record_id) {
+                return Ok(None);
+            }
 
-        if instrument_id.is_some_and(|id| id != record_id) {
-            return Ok(());
-        }
-
-        if !scope.includes(record_id) {
-            log::debug!("Skipping report for out-of-scope instrument {record_id}");
-            return Ok(());
-        }
-
-        if !millis_in_window(trade.timestamp, start, end) {
-            return Ok(());
-        }
-
-        let Some(instrument) = self.get_instrument(&trade.instrument_name) else {
-            record_historical_miss(historical_misses, record_id);
-            return Ok(());
-        };
-
-        let report =
-            parse_user_trade_msg(trade, &instrument, account_id, ts_init).with_context(|| {
-                format!(
-                    "failed to parse trade {} for {}",
-                    trade.trade_id, trade.instrument_name
-                )
-            })?;
-
-        reports.push(report);
-        Ok(())
-    }
-
-    async fn collect_instrument_fill_reports(
-        &self,
-        instrument_id: InstrumentId,
-        end_ms: i64,
-        paginator: &mut TradePaginator,
-        parse_and_add: &mut impl FnMut(&DeribitUserTradeMsg) -> anyhow::Result<()>,
-    ) -> anyhow::Result<()> {
-        loop {
-            let params = GetUserTradesByInstrumentAndTimeParams {
-                instrument_name: instrument_id.symbol.to_string(),
-                start_timestamp: paginator.cursor,
-                end_timestamp: end_ms,
-                count: Some(DERIBIT_HISTORICAL_TRADES_MAX_COUNT),
-                sorting: Some("asc".to_string()),
-            };
-
-            let Some(data) = self
-                .inner
-                .get_user_trades_by_instrument_and_time(params)
-                .await?
-                .result
-            else {
-                break;
-            };
-
-            if !Self::consume_trade_page(&data, paginator, parse_and_add)? {
-                break;
+            if !scope.includes(record_id) {
+                log::debug!("Skipping report for out-of-scope instrument {record_id}");
+                return Ok(None);
             }
         }
 
-        Ok(())
+        if row
+            .timestamp
+            .is_some_and(|timestamp| !millis_in_window(timestamp, start, end))
+        {
+            return Ok(None);
+        }
+
+        let order_id = row.venue_order_id();
+
+        if let (Some(expected), Ok(actual)) = (venue_order_id, &order_id)
+            && expected != actual
+        {
+            return Ok(None);
+        }
+
+        let parse_context = || {
+            let trade_id = row.trade_id_text();
+            format!(
+                "failed to parse trade {} for {}",
+                trade_id.as_deref().unwrap_or("<unknown>"),
+                row.instrument_name
+                    .as_ref()
+                    .map_or("<unknown>", Ustr::as_str),
+            )
+        };
+
+        order_id
+            .context("invalid Deribit fill order_id")
+            .with_context(parse_context)?;
+        let record_id = record_id
+            .context("invalid Deribit fill instrument_name")
+            .with_context(parse_context)?;
+        let trade = DeribitUserTradeHistory::deserialize(raw).with_context(parse_context)?;
+
+        let instrument = self.get_instrument(&record_id.symbol.inner());
+        let fields = parse_user_trade_fields(&trade, instrument.as_ref(), |code| {
+            instrument
+                .is_none()
+                .then_some(code)
+                .and_then(parse_uncached_fill_fee_currency)
+        })
+        .with_context(parse_context)?;
+
+        Ok(Some(FillHistoryTrade {
+            instrument_id: record_id,
+            cached_instrument_id: instrument.as_ref().map(Instrument::id),
+            trade: fields,
+            amount: trade.amount,
+            price: trade.price,
+            fee: trade.fee,
+        }))
     }
 
-    async fn collect_account_fill_reports(
+    async fn collect_fill_history<P: Serialize>(
         &self,
+        method: &str,
         start_ms: i64,
         end_ms: i64,
-        paginator: &mut TradePaginator,
-        parse_and_add: &mut impl FnMut(&DeribitUserTradeMsg) -> anyhow::Result<()>,
+        first_in_window_ms: i64,
+        params: impl Fn(i64) -> P,
+        parse_and_add: &mut impl FnMut(&DeribitFillHistoryRow<'_>, &RawValue) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
-        for currency in DeribitCurrency::iter().filter(|currency| *currency != DeribitCurrency::ANY)
-        {
-            paginator.reset(start_ms);
-
-            loop {
-                let params = GetUserTradesByCurrencyAndTimeParams {
-                    currency,
-                    start_timestamp: paginator.cursor,
-                    end_timestamp: end_ms,
-                    kind: None,
-                    count: Some(DERIBIT_HISTORICAL_TRADES_MAX_COUNT),
-                    sorting: Some("asc".to_string()),
-                };
-
-                let Some(data) = self
-                    .inner
-                    .get_user_trades_by_currency_and_time(params)
-                    .await?
-                    .result
-                else {
-                    break;
-                };
-
-                if !Self::consume_trade_page(&data, paginator, parse_and_add)? {
-                    break;
-                }
-            }
-        }
-
-        Ok(())
-    }
-
-    fn consume_trade_page(
-        data: &DeribitUserTradesResponse,
-        paginator: &mut TradePaginator,
-        parse_and_add: &mut impl FnMut(&DeribitUserTradeMsg) -> anyhow::Result<()>,
-    ) -> anyhow::Result<bool> {
-        let ids: Vec<String> = data
-            .trades
-            .iter()
-            .map(|trade| trade.trade_id.clone())
-            .collect();
-        let timestamps: Vec<i64> = data
-            .trades
-            .iter()
-            .map(|trade| trade.timestamp as i64)
-            .collect();
-
-        let Some(new_indices) = paginator.advance(&ids, &timestamps, data.has_more) else {
-            return Ok(false);
+        let mut cursor = FillHistoryCursor {
+            timestamp: start_ms,
+            overlap: None,
         };
 
-        for index in new_indices {
-            parse_and_add(&data.trades[index])?;
-        }
+        loop {
+            let page = self
+                .inner
+                .send_request::<DeribitFillHistoryPage, _>(method, params(cursor.timestamp), true)
+                .await?
+                .result
+                .context("missing Deribit fill history result")?;
 
-        Ok(data.has_more && !paginator.is_exhausted())
+            let Some(next) =
+                cursor.consume_page(&page, start_ms, end_ms, first_in_window_ms, parse_and_add)?
+            else {
+                return Ok(());
+            };
+
+            cursor = next;
+        }
     }
 
     /// Requests ticker data for a single instrument.
@@ -2826,6 +2845,256 @@ impl DeribitHttpClient {
     }
 }
 
+type FillHistoryIdentity = (InstrumentId, VenueOrderId, TradeId);
+
+impl DeribitFillHistoryRow<'_> {
+    fn instrument_id(&self) -> Option<InstrumentId> {
+        self.instrument_name
+            .and_then(|name| Symbol::new_checked(name.as_str()).ok())
+            .map(|symbol| InstrumentId::new(symbol, *DERIBIT_VENUE))
+    }
+
+    fn venue_order_id(&self) -> anyhow::Result<VenueOrderId> {
+        self.order_id
+            .as_deref()
+            .context("missing or unreadable order_id")
+            .and_then(|id| VenueOrderId::new_checked(id).map_err(Into::into))
+    }
+
+    fn trade_id_text(&self) -> Option<String> {
+        self.trade_id
+            .and_then(|id| serde_json::from_str(id.get()).ok())
+    }
+
+    fn boundary_identity(&self) -> FillHistoryBoundaryIdentity {
+        FillHistoryBoundaryIdentity {
+            instrument_id: self.instrument_id(),
+            venue_order_id: self.venue_order_id().ok(),
+            trade_id: self
+                .trade_id_text()
+                .and_then(|id| TradeId::new_checked(id).ok()),
+        }
+    }
+}
+
+struct FillHistoryTrade {
+    instrument_id: InstrumentId,
+    cached_instrument_id: Option<InstrumentId>,
+    trade: ParsedUserTrade,
+    amount: Decimal,
+    price: Decimal,
+    fee: Decimal,
+}
+
+impl FillHistoryTrade {
+    fn merge(&mut self, other: Self) -> anyhow::Result<()> {
+        let trade = &mut self.trade;
+        let other_trade = other.trade;
+        anyhow::ensure!(
+            (self.amount, self.price, self.fee) == (other.amount, other.price, other.fee)
+                && trade.order_side == other_trade.order_side
+                && trade.commission.currency == other_trade.commission.currency
+                && trade.ts_event == other_trade.ts_event,
+            "conflicting Deribit trade {} for order {}",
+            trade.trade_id,
+            trade.venue_order_id,
+        );
+
+        if let Some(client_order_id) = other_trade.client_order_id {
+            anyhow::ensure!(
+                trade
+                    .client_order_id
+                    .is_none_or(|existing| existing == client_order_id),
+                "conflicting Deribit trade label for order {}",
+                trade.venue_order_id,
+            );
+            trade.client_order_id = Some(client_order_id);
+        }
+
+        if other_trade.liquidity_side != LiquiditySide::NoLiquiditySide {
+            anyhow::ensure!(
+                trade.liquidity_side == LiquiditySide::NoLiquiditySide
+                    || trade.liquidity_side == other_trade.liquidity_side,
+                "conflicting Deribit trade liquidity for order {}",
+                trade.venue_order_id,
+            );
+            trade.liquidity_side = other_trade.liquidity_side;
+        }
+
+        if self.cached_instrument_id.is_none() && other.cached_instrument_id.is_some() {
+            self.cached_instrument_id = other.cached_instrument_id;
+            trade.last_qty = other_trade.last_qty;
+            trade.last_px = other_trade.last_px;
+            trade.commission = other_trade.commission;
+        }
+
+        Ok(())
+    }
+}
+
+fn parse_uncached_fill_fee_currency(code: &str) -> Option<Currency> {
+    let currency = code.parse::<DeribitCurrency>().ok()?;
+    if currency == DeribitCurrency::ANY {
+        return None;
+    }
+
+    // Use the adapter's usual crypto precision for validation without registering the currency
+    let code = currency.as_str();
+    Currency::new_checked(code, 8, 0, code, CurrencyType::Crypto).ok()
+}
+
+struct FillHistoryCursor {
+    timestamp: i64,
+    overlap: Option<FillHistoryBoundary>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
+struct FillHistoryBoundaryIdentity {
+    instrument_id: Option<InstrumentId>,
+    venue_order_id: Option<VenueOrderId>,
+    trade_id: Option<TradeId>,
+}
+
+impl FillHistoryBoundaryIdentity {
+    fn complete(self) -> Option<FillHistoryIdentity> {
+        Some((self.instrument_id?, self.venue_order_id?, self.trade_id?))
+    }
+
+    fn matches(self, replay: Self) -> bool {
+        self.instrument_id
+            .is_none_or(|id| replay.instrument_id == Some(id))
+            && self
+                .venue_order_id
+                .is_none_or(|id| replay.venue_order_id == Some(id))
+            && self.trade_id.is_none_or(|id| replay.trade_id == Some(id))
+    }
+}
+
+#[derive(Default)]
+struct FillHistoryBoundary {
+    complete: AHashSet<FillHistoryIdentity>,
+    partial: AHashSet<FillHistoryBoundaryIdentity>,
+}
+
+impl FillHistoryBoundary {
+    fn from_rows(rows: &[DeribitFillHistoryRow<'_>]) -> Self {
+        let mut boundary = Self::default();
+
+        for identity in rows.iter().map(DeribitFillHistoryRow::boundary_identity) {
+            if let Some(complete) = identity.complete() {
+                boundary.complete.insert(complete);
+            } else if identity != FillHistoryBoundaryIdentity::default() {
+                boundary.partial.insert(identity);
+            }
+        }
+        boundary
+    }
+
+    fn observe(&mut self, row: &DeribitFillHistoryRow<'_>) {
+        let replay = row.boundary_identity();
+        if let Some(complete) = replay.complete() {
+            self.complete.remove(&complete);
+        }
+        self.partial.retain(|identity| !identity.matches(replay));
+    }
+
+    fn is_empty(&self) -> bool {
+        self.complete.is_empty() && self.partial.is_empty()
+    }
+}
+
+impl FillHistoryCursor {
+    fn consume_page(
+        mut self,
+        page: &DeribitFillHistoryPage,
+        start_ms: i64,
+        end_ms: i64,
+        first_in_window_ms: i64,
+        parse_and_add: &mut impl FnMut(&DeribitFillHistoryRow<'_>, &RawValue) -> anyhow::Result<()>,
+    ) -> anyhow::Result<Option<Self>> {
+        let validate_window = page.has_more || self.timestamp != start_ms;
+        let mut previous = self.timestamp;
+        let mut overlaps = false;
+        let mut last = None;
+        let mut trailing_rows = Vec::new();
+
+        for raw in &page.trades {
+            let row: DeribitFillHistoryRow<'_> =
+                serde_json::from_str(raw.get()).context("invalid Deribit fill history row")?;
+            parse_and_add(&row, raw)?;
+
+            if !validate_window {
+                continue;
+            }
+
+            last = row
+                .timestamp
+                .map(i64::try_from)
+                .transpose()
+                .context("invalid Deribit fill history timestamp")?;
+            let Some(timestamp) = last else {
+                continue;
+            };
+
+            anyhow::ensure!(
+                (previous..=end_ms).contains(&timestamp),
+                "Deribit fill history page has an out-of-order or out-of-window timestamp {timestamp}",
+            );
+
+            overlaps |= timestamp == self.timestamp;
+
+            if let Some(expected) = self
+                .overlap
+                .as_mut()
+                .filter(|_| timestamp == self.timestamp)
+            {
+                expected.observe(&row);
+            }
+
+            if timestamp != previous {
+                trailing_rows.clear();
+            }
+            trailing_rows.extend(page.has_more.then_some(row));
+            previous = timestamp;
+        }
+
+        if let Some(expected) = self.overlap {
+            anyhow::ensure!(
+                overlaps,
+                "Deribit fill history continuation lacks trades at {}",
+                self.timestamp,
+            );
+            anyhow::ensure!(
+                expected.is_empty(),
+                "Deribit fill history continuation lacks an observed fill at {}",
+                self.timestamp,
+            );
+        }
+
+        if !page.has_more {
+            return Ok(None);
+        }
+
+        let timestamp = last.context("Deribit fill history page has no continuation timestamp")?;
+        if timestamp > self.timestamp {
+            // The lower bound is inclusive, so the next page can contain more fills at this timestamp
+            return Ok(Some(Self {
+                timestamp,
+                overlap: Some(FillHistoryBoundary::from_rows(&trailing_rows)),
+            }));
+        }
+
+        if timestamp < first_in_window_ms {
+            return Ok((first_in_window_ms <= end_ms).then_some(Self {
+                timestamp: first_in_window_ms,
+                overlap: None,
+            }));
+        }
+
+        anyhow::bail!("Deribit fill history cannot advance past timestamp {timestamp}");
+    }
+}
+
 // Dedup and cursor state for timestamp-based trade pagination.
 // Deribit provides no offset cursor, so when multiple trades share
 // one millisecond we use trade-ID dedup to avoid reprocessing.
@@ -2885,11 +3154,6 @@ impl TradePaginator {
     fn is_exhausted(&self) -> bool {
         self.cursor > self.end
     }
-
-    fn reset(&mut self, start: i64) {
-        self.seen_ids.clear();
-        self.cursor = start;
-    }
 }
 
 fn signed_delivery_qty(row: &DeribitTransaction) -> anyhow::Result<Decimal> {
@@ -2936,7 +3200,10 @@ mod tests {
     use std::{future::poll_fn, pin::pin, sync::mpsc, task::Poll, time::Duration};
 
     use futures_util::poll;
-    use nautilus_model::instruments::stubs::crypto_option_btc_deribit;
+    use nautilus_model::{
+        instruments::stubs::crypto_option_btc_deribit,
+        types::{Money, Quantity},
+    };
     use nautilus_testkit::{clock::with_clock_hold, http::assert_http_redirect_rejected};
     use rstest::rstest;
 
@@ -3318,21 +3585,136 @@ mod tests {
     }
 
     #[rstest]
-    fn test_paginator_reset_clears_state() {
-        let mut p = TradePaginator::new(100, 200);
+    #[case::cache_added(false, false, None)]
+    #[case::cache_removed(true, false, None)]
+    #[case::different_fill_unresolved(false, true, None)]
+    #[case::fee_precision(
+        false,
+        false,
+        Some(Currency::new("EURR", 4, 0, "EURR", CurrencyType::Crypto))
+    )]
+    #[tokio::test]
+    async fn test_fill_history_reconciles_instrument_cache_changes_between_pages(
+        #[case] cached_first: bool,
+        #[case] different_fill_unresolved: bool,
+        #[case] late_currency: Option<Currency>,
+    ) {
+        let mut instrument = routed_spot_instrument();
 
-        let ids = vec!["t1".into()];
-        let ts = vec![150];
-        p.advance(&ids, &ts, true);
-        assert_eq!(p.seen_ids.len(), 1);
+        if let (InstrumentAny::CurrencyPair(spot), Some(currency)) =
+            (&mut instrument, late_currency)
+        {
+            assert!(Currency::try_from_str(currency.code.as_str()).is_none());
+            spot.id = InstrumentId::from("BTC_EURR.DERIBIT");
+            spot.raw_symbol = spot.id.symbol;
+            spot.quote_currency = currency;
+        }
 
-        p.reset(100);
-        assert_eq!(p.cursor, 100);
-        assert!(p.seen_ids.is_empty());
+        let instrument_id = instrument.id();
+        let currency = instrument.quote_currency();
+        let timestamp = 100;
+        let trade = json!({
+            "trade_id": "TRADE-REPLAY",
+            "order_id": "ORDER-REPLAY",
+            "instrument_name": instrument_id.symbol.as_str(),
+            "direction": "buy",
+            "price": "43210.12",
+            "amount": "0.00123456",
+            "fee": "0.01234567",
+            "fee_currency": currency.code.as_str(),
+            "timestamp": timestamp,
+            "trade_seq": 2,
+            "mark_price": "43210.10",
+            "index_price": "43210.20",
+            "tick_direction": 0,
+            "state": "filled",
+        });
+        let mut first = vec![trade.clone()];
+        if different_fill_unresolved {
+            let mut other = trade.clone();
+            other["trade_id"] = json!("TRADE-UNRESOLVED");
+            other["trade_seq"] = json!(1);
+            other["timestamp"] = json!(timestamp - 1);
+            first.insert(0, other);
+        }
 
-        // Same ID is now treated as new
-        let r = p.advance(&ids, &ts, false);
-        assert_eq!(r, Some(vec![0]));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = DeribitHttpClient::new_with_env(
+            Some("test-key".to_owned()),
+            Some("test-secret".to_owned()),
+            Some(format!("http://{addr}/api/v2")),
+            DeribitEnvironment::Testnet,
+            1,
+            0,
+            20,
+            20,
+            None,
+        )
+        .unwrap();
+
+        if cached_first {
+            client.cache_instruments(std::slice::from_ref(&instrument));
+        }
+
+        let route_client = client.clone();
+        let route =
+            axum::routing::post(move |axum::Json(request): axum::Json<serde_json::Value>| {
+                let cursor = request["params"]["start_timestamp"].as_i64().unwrap();
+                let result = if cursor == 0 {
+                    json!({"has_more": true, "trades": first})
+                } else {
+                    assert_eq!(cursor, timestamp);
+
+                    if cached_first {
+                        route_client.clear_cached_instruments();
+                    } else {
+                        if let Some(currency) = late_currency {
+                            Currency::register(currency, false).unwrap();
+                        }
+                        route_client.cache_instruments(std::slice::from_ref(&instrument));
+                    }
+                    json!({"has_more": false, "trades": [trade]})
+                };
+                async move {
+                    axum::Json(json!({"jsonrpc": "2.0", "id": request["id"], "result": result}))
+                }
+            });
+        let app = axum::Router::new().route("/api/v2", route);
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let read = client
+            .request_fill_reports_scoped(
+                AccountId::from("DERIBIT-001"),
+                Some(instrument_id),
+                None,
+                None,
+                None,
+                ReconciliationScope::unrestricted(),
+            )
+            .await;
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+        let read = read.unwrap();
+
+        assert_eq!(read.reports.len(), 1);
+        let report = &read.reports[0];
+        assert_eq!(report.trade_id, TradeId::from("TRADE-REPLAY"));
+        assert_eq!(report.venue_order_id, VenueOrderId::from("ORDER-REPLAY"));
+        assert_eq!(report.instrument_id, instrument_id);
+        assert_eq!(report.last_qty, Quantity::from("0.0012"));
+        assert_eq!(report.last_px, Price::from("43210.12"));
+        assert_eq!(
+            report.commission,
+            Money::from_decimal("0.01234567".parse().unwrap(), currency).unwrap(),
+        );
+        assert_eq!(report.commission.currency.precision, currency.precision);
+        assert_eq!(
+            read.historical_misses,
+            different_fill_unresolved
+                .then_some(instrument_id)
+                .into_iter()
+                .collect::<Vec<_>>()
+        );
     }
 
     fn probe_retry_config(

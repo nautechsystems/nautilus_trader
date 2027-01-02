@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -5013,11 +5013,13 @@ pub(crate) mod tests {
     }
 
     #[rstest]
-    #[case::invalid_price(0, true)]
-    #[case::invalid_size(1, false)]
+    #[case::invalid_price(0, "invalid", true)]
+    #[case::invalid_size(1, "invalid", false)]
+    #[case::zero_size(1, "0", true)]
     #[tokio::test]
     async fn test_rejected_orderbook_snapshot_keeps_recovery(
         #[case] field: usize,
+        #[case] value: &str,
         #[case] replacement_has_levels: bool,
     ) {
         let instrument = linear_instrument();
@@ -5048,7 +5050,7 @@ pub(crate) mod tests {
         };
 
         let mut invalid = orderbook_msg("snapshot", 200, true);
-        invalid.data.a[0][field] = "invalid".to_string();
+        invalid.data.a[0][field] = value.to_string();
 
         handle(&invalid);
         handle(&orderbook_msg("delta", 201, true));
@@ -5077,6 +5079,7 @@ pub(crate) mod tests {
         );
         assert_eq!(delta.deltas[0].action, BookAction::Update);
         assert_eq!(delta.deltas[0].order.order_id, 2);
+        assert_eq!(delta.deltas[1].action, BookAction::Delete);
         rx.try_recv().unwrap_err();
         tasks.begin_shutdown();
     }

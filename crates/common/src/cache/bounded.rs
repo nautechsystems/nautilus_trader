@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -26,7 +26,7 @@ use super::config::check_cache_data_capacity;
 /// Uses a `VecDeque` internally with runtime-configured capacity.
 /// When capacity is exceeded on `push_front`, the oldest entry (back) is automatically evicted.
 #[derive(Clone, Debug)]
-pub(super) struct BoundedVecDeque<T> {
+pub(crate) struct BoundedVecDeque<T> {
     inner: VecDeque<T>,
     capacity: usize,
 }
@@ -49,11 +49,19 @@ impl<T> BoundedVecDeque<T> {
 
     /// Pushes an item to the front. If at capacity, the oldest item (back) is evicted.
     pub(super) fn push_front(&mut self, item: T) {
-        if self.inner.len() >= self.capacity {
-            self.inner.pop_back();
-        }
+        let _ = self.push_front_evicting(item);
+    }
+
+    /// Pushes an item to the front, returning the evicted oldest item if at capacity.
+    pub(super) fn push_front_evicting(&mut self, item: T) -> Option<T> {
+        let evicted = if self.inner.len() >= self.capacity {
+            self.inner.pop_back()
+        } else {
+            None
+        };
 
         self.inner.push_front(item);
+        evicted
     }
 
     /// Replaces the front (newest) element in place without changing the length.

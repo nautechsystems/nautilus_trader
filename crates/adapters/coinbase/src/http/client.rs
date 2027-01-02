@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -35,7 +35,7 @@ use nautilus_core::{
     time::{AtomicTime, get_atomic_clock_realtime},
 };
 use nautilus_model::{
-    enums::{OrderSide, OrderType, TimeInForce},
+    enums::{OrderSide, OrderStatus, OrderType, TimeInForce},
     events::AccountState,
     identifiers::{AccountId, ClientOrderId, InstrumentId, Symbol, TradeId, VenueOrderId},
     instruments::{Instrument, InstrumentAny},
@@ -99,6 +99,8 @@ use crate::{
 pub static COINBASE_REST_QUOTA: LazyLock<Quota> = LazyLock::new(|| {
     Quota::per_second(NonZeroU32::new(30).expect("non-zero")).expect("valid constant")
 });
+
+const FILL_DISCOVERY_PAGE_SIZE: NonZeroU32 = NonZeroU32::new(500).expect("non-zero");
 
 /// Returns the default retry configuration for the Coinbase HTTP client.
 #[must_use]
@@ -726,8 +728,16 @@ impl CoinbaseRawHttpClient {
 
     /// Fetches every fill matching the query, following cursor pagination.
     pub async fn fetch_all_fills(&self, query: &FillListQuery) -> Result<Vec<Fill>> {
+        self.fetch_all_fills_with_page_size(query, None).await
+    }
+
+    async fn fetch_all_fills_with_page_size(
+        &self,
+        query: &FillListQuery,
+        unbounded_page_size: Option<NonZeroU32>,
+    ) -> Result<Vec<Fill>> {
         let mut fills = Vec::new();
-        self.collect_fill_pages(query, None, false, &mut fills)
+        self.collect_fill_pages(query, None, unbounded_page_size, false, &mut fills)
             .await
             .map_err(Error::from)?;
         Ok(fills)
@@ -737,6 +747,7 @@ impl CoinbaseRawHttpClient {
         &self,
         query: &FillListQuery,
         product_type: Option<CoinbaseProductType>,
+        unbounded_page_size: Option<NonZeroU32>,
         require_complete: bool,
         collected: &mut Vec<Fill>,
     ) -> std::result::Result<(), FillPageError> {
@@ -749,7 +760,10 @@ impl CoinbaseRawHttpClient {
         let end = query
             .end
             .map(|ts| ts.display_with_offset(Offset::UTC).to_string());
-        let limit = query.limit.map(|limit| limit.to_string());
+        let limit = query
+            .limit
+            .or(unbounded_page_size.map(NonZeroU32::get))
+            .map(|limit| limit.to_string());
 
         // List Fills rejects combined selectors, so use `order_ids` and filter the product locally
         let selector = match order_id {
@@ -1380,8 +1394,10 @@ impl CoinbaseHttpClient {
             client_order_id_filter: None,
         };
 
-        self.fetch_order_status_reports(account_id, &query, None)
-            .await
+        let (reports, _) = self
+            .fetch_order_status_reports(account_id, &query, None)
+            .await?;
+        Ok(reports)
     }
 
     pub(crate) async fn fetch_order_status_reports(
@@ -1389,7 +1405,7 @@ impl CoinbaseHttpClient {
         account_id: AccountId,
         query: &OrderListQuery,
         fills_since: Option<UnixNanos>,
-    ) -> anyhow::Result<Vec<OrderStatusReport>> {
+    ) -> anyhow::Result<(Vec<OrderStatusReport>, Vec<OrderStatusReport>)> {
         let orders = self
             .inner
             .fetch_all_orders(query)
@@ -1398,6 +1414,7 @@ impl CoinbaseHttpClient {
 
         let ts_init = self.ts_now();
         let mut reports = Vec::with_capacity(orders.len());
+        let mut older = Vec::new();
 
         for order in &orders {
             let instrument = match self.get_or_fetch_instrument(order.product_id).await {
@@ -1411,13 +1428,23 @@ impl CoinbaseHttpClient {
             match parse_order_status_report_with_times(order, &instrument, account_id, ts_init) {
                 Ok((report, ts_fill, _))
                     if report.filled_qty.is_positive()
-                        && fills_since.is_some_and(|start| ts_fill < start) => {}
+                        && fills_since.is_some_and(|start| ts_fill < start) =>
+                {
+                    if !report.order_status.is_closed()
+                        || matches!(
+                            report.order_status,
+                            OrderStatus::Canceled | OrderStatus::Expired
+                        )
+                    {
+                        older.push(report);
+                    }
+                }
                 Ok((report, _, _)) => reports.push(report),
                 Err(e) => log::warn!("Failed to parse order {}: {e}", order.order_id),
             }
         }
 
-        Ok(reports)
+        Ok((reports, older))
     }
 
     /// Requests fill reports, optionally filtered by instrument, venue order ID,
@@ -1532,7 +1559,10 @@ impl CoinbaseHttpClient {
             ..Default::default()
         };
 
-        let fills = self.inner.fetch_all_fills(&query).await?;
+        let fills = self
+            .inner
+            .fetch_all_fills_with_page_size(&query, Some(FILL_DISCOVERY_PAGE_SIZE))
+            .await?;
         let mut ids = Vec::with_capacity(fills.len());
 
         for fill in &fills {

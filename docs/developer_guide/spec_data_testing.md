@@ -324,8 +324,8 @@ Kalshi, Kraken, Lighter, Polymarket, Hyperliquid, Bybit, Betfair, AX Exchange, a
 When a venue publishes a book checksum or hash, validate the completed state it covers and treat a
 mismatch as a gap. This catches corruption that sequence checks miss, without an external oracle.
 
-- **Kraken**: Validates the CRC32 checksum on each Spot L2 `book` and L3 message when
-  `validate_l2_checksum` and `validate_l3_checksum` are enabled, both the default.
+- **Kraken**: `validate_l2_checksum` checks CRC32 checksums when present on Spot and live Futures L2
+  `book` messages. `validate_l3_checksum` controls Spot L3 checks independently. Both default to enabled.
 - **Polymarket**: Rejects non-empty snapshot hash mismatches when all inputs are available. Snapshots
   with missing inputs and incremental updates remain unverified. On the legacy feed, missing depth
   can remain undetected until a fresh snapshot. See
@@ -620,7 +620,8 @@ DataTesterConfig::builder()
 
 For adapters that support historical book deltas, enable `request_book_deltas` to request them on
 startup for each configured instrument. This request works independently of live subscriptions.
-With `log_data` enabled, the tester logs the count and up to five deltas per historical batch.
+With `log_data` enabled, the tester logs the count, up to five deltas, and how many more remain per
+historical batch.
 Only live subscription deltas update the tester's managed book.
 
 ---
@@ -1285,7 +1286,11 @@ Historical book delta, quote, trade, and bar requests default to a one-hour look
 requests default to seven days. Use timezone-aware datetimes for `request_start` and `request_end`.
 An unset start uses the default lookback before `request_end`, or before now when the end is unset.
 Both bounds must be at or before the actor's current time, and the start must be at or before the end.
-Set `request_limit` to include a record limit in the request.
+
+`DataTester` passes `request_limit` to the adapter for these historical requests.
+Instrument and book snapshot requests omit `request_start`, `request_end`, and `request_limit`.
+For snapshots, `book_depth` specifies the requested number of levels. Check whether the adapter
+honors the requested limit or depth.
 
 | Parameter                     | Type                 | Default  | Affected groups |
 | ----------------------------- | -------------------- | -------- | --------------- |
@@ -1320,10 +1325,9 @@ Set `request_limit` to include a record limit in the request.
 | `book_type`                   | `BookType`           | `L2_MBP` | 2               |
 | `book_depth`                  | `PositiveInt?`       | `None`   | 2               |
 | `book_interval_ms`            | `PositiveInt`        | `1000`   | 2               |
-| `book_levels_to_print`        | `PositiveInt`        | `10`     | 2               |
+| `book_levels_to_print`        | `NonNegativeInt`     | `10`     | 2               |
 | `manage_book`                 | `bool`               | `True`   | 2               |
 | `log_data`                    | `bool`               | `True`   | All             |
-| `stats_interval_secs`         | `int`                | `5`      | All             |
 | `log_events`                  | `bool`               | `True`   | All             |
 | `log_commands`                | `bool`               | `True`   | All             |
 

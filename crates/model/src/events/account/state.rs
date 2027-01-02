@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -27,6 +27,28 @@ use crate::{
 
 /// The `AccountState.info` key which marks a complete balance snapshot.
 pub const BALANCES_SNAPSHOT_COMPLETE_INFO_KEY: &str = "balances_snapshot_complete";
+
+/// The `AccountState.info` key which marks each balance total as the cash held in that currency.
+///
+/// Set it to `true` when the totals exclude the market value of holdings paid for with cash, such
+/// as stocks and options, and include the unsettled variation of open futures. Portfolio equity for
+/// a reported margin account then adds the value of those holdings from the open positions, and
+/// nothing for the futures.
+pub const BALANCES_ARE_CASH_INFO_KEY: &str = "balances_are_cash";
+
+/// The `AccountState.info` key which marks each balance total as the account's equity.
+///
+/// Set it to `true` when the totals already hold the value of every holding, the open profit or
+/// loss, and the accrued amounts, such as a net liquidation value. Portfolio equity and snapshots
+/// then return the totals and add nothing. It excludes [`BALANCES_ARE_CASH_INFO_KEY`].
+pub const BALANCES_ARE_EQUITY_INFO_KEY: &str = "balances_are_equity";
+
+/// The `AccountState.info` key for amounts accrued in each currency, such as interest and dividends.
+///
+/// The value maps a currency code to a decimal string. The amounts are in no balance and are not
+/// free to use. With [`BALANCES_ARE_CASH_INFO_KEY`] set, portfolio equity for a reported margin
+/// account adds them.
+pub const BALANCES_ACCRUED_INFO_KEY: &str = "balances_accrued";
 
 /// Represents an event which includes information on the state of the account.
 ///

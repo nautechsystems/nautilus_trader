@@ -1,5 +1,5 @@
 # -------------------------------------------------------------------------------------------------
-#  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+#  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 #  https://nautechsystems.io
 #
 #  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -26,6 +26,7 @@ from nautilus_trader.adapters.hyperliquid import HyperliquidDataClientFactory
 from nautilus_trader.adapters.hyperliquid import HyperliquidEnvironment
 from nautilus_trader.adapters.hyperliquid import HyperliquidExecutionClientConfig
 from nautilus_trader.adapters.hyperliquid import HyperliquidExecutionClientFactory
+from nautilus_trader.adapters.hyperliquid import HyperliquidHttpClient
 from nautilus_trader.adapters.hyperliquid import HyperliquidProductType
 from nautilus_trader.adapters.hyperliquid import hyperliquid_resolve_execution_account_address
 from nautilus_trader.common import Environment
@@ -213,3 +214,71 @@ def test_live_node_builder_rejects_empty_execution_product_scope() -> None:
 
     with pytest.raises(RuntimeError, match="Execution product_types must not be empty"):
         builder.build()
+
+
+HYPERLIQUID_ENV_VARS = (
+    "HYPERLIQUID_ACCOUNT_ADDRESS",
+    "HYPERLIQUID_PK",
+    "HYPERLIQUID_TESTNET",
+    "HYPERLIQUID_TESTNET_PK",
+    "HYPERLIQUID_TESTNET_VAULT",
+    "HYPERLIQUID_VAULT",
+)
+
+
+@pytest.fixture
+def hyperliquid_http_client(monkeypatch: pytest.MonkeyPatch) -> HyperliquidHttpClient:
+    """
+    Create a HyperliquidHttpClient isolated from ambient credentials.
+    """
+    for var in HYPERLIQUID_ENV_VARS:
+        monkeypatch.delenv(var, raising=False)
+    return HyperliquidHttpClient()
+
+
+def test_hyperliquid_http_client_rejects_invalid_account_id(
+    hyperliquid_http_client: HyperliquidHttpClient,
+) -> None:
+    """
+    Reject invalid account IDs in HyperliquidHttpClient.set_account_id.
+    """
+    with pytest.raises(ValueError, match="did not contain '-'"):
+        hyperliquid_http_client.set_account_id("invalid")
+
+
+@pytest.mark.parametrize(
+    "method",
+    [
+        "request_order_status_reports",
+        "request_fill_reports",
+        "request_position_status_reports",
+        "request_spot_position_status_reports",
+    ],
+)
+def test_hyperliquid_http_client_rejects_invalid_instrument_id(
+    hyperliquid_http_client: HyperliquidHttpClient,
+    method: str,
+) -> None:
+    """
+    Reject invalid instrument ID strings in HyperliquidHttpClient report requests.
+    """
+    with pytest.raises(ValueError, match=r"invalid `InstrumentId` value"):
+        getattr(hyperliquid_http_client, method)("invalid")
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"venue_order_id": ""},
+        {"client_order_id": ""},
+    ],
+)
+def test_hyperliquid_http_client_rejects_invalid_order_ids(
+    hyperliquid_http_client: HyperliquidHttpClient,
+    kwargs: dict[str, str],
+) -> None:
+    """
+    Reject invalid venue or client order IDs in order status reports.
+    """
+    with pytest.raises(ValueError, match=r"empty|whitespace|invalid"):
+        hyperliquid_http_client.request_order_status_report(**kwargs)

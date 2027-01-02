@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -38,7 +38,10 @@ use nautilus_common::{
     },
 };
 use nautilus_core::{UUID4, UnixNanos};
-use nautilus_execution::models::fee::{FeeModelAny, MakerTakerFeeModel};
+use nautilus_execution::{
+    matching_engine::config::{OrderMatchingEngineConfig, OrderPriorityResetPolicy},
+    models::fee::{FeeModelAny, MakerTakerFeeModel},
+};
 use nautilus_model::{
     accounts::{AccountAny, CashAccount, MarginAccount},
     data::QuoteTick,
@@ -47,12 +50,13 @@ use nautilus_model::{
     identifiers::{
         AccountId, ClientOrderId, InstrumentId, PositionId, StrategyId, TradeId, TraderId, Venue,
     },
-    instruments::{Instrument, InstrumentAny},
+    instruments::{CurrencyPair, Instrument, InstrumentAny, stubs::audusd_sim},
     orders::{Order, OrderAny, OrderTestBuilder, stubs::TestOrderEventStubs},
     position::Position,
     stubs::TestDefault,
     types::{AccountBalance, Currency, Money, Price, Quantity},
 };
+use rstest::rstest;
 use rust_decimal::Decimal;
 
 pub(super) fn get_exchange(
@@ -98,7 +102,6 @@ pub(super) fn get_exchange_with_oms(
         &exchange,
         cache,
         Rc::new(RefCell::new(clock)),
-        None,
         None,
     );
 
@@ -178,7 +181,6 @@ pub(super) fn build_exchange_with_options(
         cache,
         Rc::new(RefCell::new(VirtualClock::new())),
         None,
-        None,
     );
 
     exchange.borrow_mut().register_client(Rc::new(exec_client));
@@ -254,7 +256,6 @@ pub(super) fn get_exchange_with_config(
         &exchange,
         cache,
         Rc::new(RefCell::new(VirtualClock::new())),
-        None,
         None,
     );
 
@@ -343,4 +344,75 @@ pub(super) fn add_fx_quote(
 
     cache.borrow_mut().add_quote(quote).unwrap();
     exchange.borrow_mut().process_quote_tick(&quote).unwrap();
+}
+
+#[rstest]
+#[case::bit_0(0, OrderPriorityResetPolicy::PriceChange, 0, None)]
+#[case::bit_1(1, OrderPriorityResetPolicy::AnyModify, 7, Some(7))]
+#[case::bit_2(2, OrderPriorityResetPolicy::PriceChange, 0, None)]
+#[case::bit_3(3, OrderPriorityResetPolicy::AnyModify, 7, Some(7))]
+fn test_add_instrument_maps_venue_config_to_matching_engine(
+    audusd_sim: CurrencyPair,
+    #[case] bit: u8,
+    #[case] order_priority_reset_policy: OrderPriorityResetPolicy,
+    #[case] price_protection_points: u32,
+    #[case] expected_price_protection_points: Option<u32>,
+) {
+    // Numbering the flags makes each pair differ in at least one case
+    let flag = |number: u8| (number >> bit) & 1 == 1;
+    let config = SimulatedVenueConfig::builder()
+        .venue(Venue::new("SIM"))
+        .oms_type(OmsType::Netting)
+        .account_type(AccountType::Margin)
+        .book_type(BookType::L1_MBP)
+        .starting_balances(vec![Money::from("1000 USD")])
+        .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
+        .bar_execution(flag(1))
+        .bar_adaptive_high_low_ordering(flag(2))
+        .trade_execution(flag(3))
+        .liquidity_consumption(flag(4))
+        .reject_stop_orders(flag(5))
+        .support_gtd_orders(flag(6))
+        .support_contingent_orders(flag(7))
+        .use_position_ids(flag(8))
+        .use_random_ids(flag(9))
+        .use_reduce_only(flag(10))
+        .use_market_order_acks(flag(11))
+        .queue_position(flag(12))
+        .order_priority_reset_policy(order_priority_reset_policy)
+        .oto_full_trigger(flag(13))
+        .defer_option_settlement(flag(14))
+        .price_protection_points(price_protection_points)
+        .build()
+        .unwrap();
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
+    let mut exchange = SimulatedExchange::new(config, cache, clock).unwrap();
+    let instrument = InstrumentAny::CurrencyPair(audusd_sim);
+    exchange.add_instrument(instrument.clone()).unwrap();
+    let expected = OrderMatchingEngineConfig::builder()
+        .bar_execution(flag(1))
+        .bar_adaptive_high_low_ordering(flag(2))
+        .trade_execution(flag(3))
+        .liquidity_consumption(flag(4))
+        .reject_stop_orders(flag(5))
+        .support_gtd_orders(flag(6))
+        .support_contingent_orders(flag(7))
+        .use_position_ids(flag(8))
+        .use_random_ids(flag(9))
+        .use_reduce_only(flag(10))
+        .use_market_order_acks(flag(11))
+        .queue_position(flag(12))
+        .order_priority_reset_policy(order_priority_reset_policy)
+        .oto_full_trigger(flag(13))
+        .defer_option_settlement(flag(14))
+        .maybe_price_protection_points(expected_price_protection_points)
+        .build();
+
+    let matching_engine = exchange.get_matching_engine(&instrument.id()).unwrap();
+
+    assert_eq!(
+        serde_json::to_value(&matching_engine.config).unwrap(),
+        serde_json::to_value(&expected).unwrap()
+    );
 }

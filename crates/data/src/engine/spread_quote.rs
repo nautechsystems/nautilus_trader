@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -13,13 +13,18 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use nautilus_common::messages::data::SpreadQuoteParams;
+use nautilus_common::{greeks::GreeksCalculator, messages::data::SpreadQuoteParams};
+use nautilus_model::instruments::get_tick_scheme;
 
 use super::{
     BAR_AGGREGATOR_PRIORITY, DataCommand, DataEngine, Debug, GENERIC_SPREAD_ID_SEPARATOR,
     Instrument, InstrumentAny, InstrumentId, QuoteTick, Rc, RefCell, SpreadQuoteAggregator,
     SpreadQuoteHandler, SubscribeCommand, SubscribeQuotes, TypedHandler, UUID4, UnsubscribeQuotes,
     log_error_on_cache_insert, msgbus, parse_generic_spread_id_legs, switchboard,
+};
+use crate::aggregation::{
+    FixedTickSchemeRounder, GreeksVegaProvider, InstrumentPriceRounder, SpreadPriceRounder,
+    TickSchemePriceRounder,
 };
 
 impl DataEngine {
@@ -100,9 +105,14 @@ impl DataEngine {
             params.quote_build_delay,
             params.disable_vega_pricing,
             params.vega_pricing_timeout_seconds,
-            None,
+            Some(Box::new(GreeksVegaProvider {
+                calculator: GreeksCalculator::new(Rc::clone(&self.cache), Rc::clone(&self.clock)),
+                cache: Rc::clone(&self.cache),
+                leg_ids: legs.iter().map(|(leg_id, _)| *leg_id).collect(),
+            })),
             None,
         );
+        set_spread_grid(&mut aggregator, &instrument);
         aggregator.set_max_quote_age_ns(params.max_quote_age_ns);
         let aggregator = Rc::new(RefCell::new(aggregator));
 
@@ -151,6 +161,15 @@ impl DataEngine {
         }
 
         Ok(())
+    }
+
+    pub(super) fn update_spread_quote_instrument(&self, instrument: &InstrumentAny) {
+        let instrument_id = instrument.id();
+        let Some(state) = self.spread_quote_states.get(&instrument_id) else {
+            return;
+        };
+
+        set_spread_grid(&mut state.aggregator.borrow_mut(), instrument);
     }
 
     pub(super) fn unsubscribe_spread_quotes(&mut self, cmd: &UnsubscribeQuotes) {
@@ -211,6 +230,42 @@ fn spread_instrument_legs(instrument: &InstrumentAny) -> Option<Vec<(InstrumentI
     }
 
     parse_generic_spread_id_legs(&instrument_id).ok()
+}
+
+fn set_spread_grid(aggregator: &mut SpreadQuoteAggregator, instrument: &InstrumentAny) {
+    let rounder = spread_price_rounder(instrument)
+        .inspect_err(|e| {
+            log::error!("Cannot set spread quote grid for {}: {e}", instrument.id());
+        })
+        .ok();
+    aggregator.set_instrument_grid(
+        instrument.price_precision(),
+        instrument.size_precision(),
+        rounder,
+    );
+}
+
+fn spread_price_rounder(instrument: &InstrumentAny) -> anyhow::Result<Box<dyn SpreadPriceRounder>> {
+    let scheme = instrument
+        .tick_scheme()
+        .and_then(|name| get_tick_scheme(name.as_str()));
+
+    let grid: Box<dyn SpreadPriceRounder> = match scheme {
+        Some(scheme) => Box::new(TickSchemePriceRounder::new(
+            &scheme,
+            instrument.price_precision(),
+        )?),
+        None => Box::new(FixedTickSchemeRounder::new(
+            instrument.price_increment(),
+            instrument.price_precision(),
+        )?),
+    };
+
+    Ok(Box::new(InstrumentPriceRounder {
+        grid,
+        min_price: instrument.min_price(),
+        max_price: instrument.max_price(),
+    }))
 }
 
 #[derive(Debug)]

@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -173,16 +173,10 @@ impl KalshiDataClientConfig {
             self.transport_backend,
         )?;
 
-        if Instant::now()
-            .checked_add(Duration::from_secs(self.book_snapshot_timeout_secs))
-            .is_none()
-        {
-            return Err(ConfigError::invalid_value(
-                "book_snapshot_timeout_secs",
-                "exceeds the supported clock range",
-            ));
-        }
-
+        validate_clock_range(
+            "book_snapshot_timeout_secs",
+            self.book_snapshot_timeout_secs,
+        )?;
         validate_positive(
             "update_instruments_interval_mins",
             self.update_instruments_interval_mins,
@@ -418,17 +412,7 @@ fn validate_transport(
     }
 
     validate_positive("http_timeout_secs", http_timeout_secs)?;
-
-    if Instant::now()
-        .checked_add(Duration::from_secs(http_timeout_secs))
-        .is_none()
-    {
-        return Err(ConfigError::invalid_value(
-            "http_timeout_secs",
-            "exceeds the supported clock range",
-        ));
-    }
-
+    validate_clock_range("http_timeout_secs", http_timeout_secs)?;
     validate_positive("ws_timeout_secs", ws_timeout_secs)?;
 
     if ws_timeout_secs.checked_mul(1_000).is_none() {
@@ -516,6 +500,20 @@ fn validate_instrument_ids(ids: &[InstrumentId]) -> ConfigResult<()> {
 fn validate_positive(field: &str, value: u64) -> ConfigResult<()> {
     if value == 0 {
         return Err(ConfigError::invalid_value(field, "must be positive"));
+    }
+
+    Ok(())
+}
+
+fn validate_clock_range(field: &str, secs: u64) -> ConfigResult<()> {
+    if Instant::now()
+        .checked_add(Duration::from_secs(secs))
+        .is_none()
+    {
+        return Err(ConfigError::invalid_value(
+            field,
+            "exceeds the supported clock range",
+        ));
     }
 
     Ok(())

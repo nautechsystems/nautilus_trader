@@ -74,7 +74,7 @@ startup; restart it to select later windows.
 
 ### Emergency account cleanup
 
-`cargo run --bin lighter-flatten -p nautilus-lighter` submits immediate account-wide cancellation,
+`cargo run --bin lighter-flatten --features examples -p nautilus-lighter` submits immediate account-wide cancellation,
 then reads one position snapshot and submits reduce-only immediate-or-cancel (IOC) closes for its positions.
 
 :::warning

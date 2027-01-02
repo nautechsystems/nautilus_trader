@@ -19,7 +19,8 @@ The main Python components are:
   for direct requests.
 
 The Rust crate also exposes `KrakenSpotWebSocketClient` and `KrakenFuturesWebSocketClient` for
-lower-level WebSocket access.
+lower-level WebSocket access. `KrakenSpotWebSocketClient` speaks the v2 protocol of the Spot and
+Unified WebSockets, and `KrakenFuturesWebSocketClient` the v1 protocol of the Futures WebSocket.
 
 Configure the adapter through a live trading node, or use the lower-level clients
 for direct API access.
@@ -250,7 +251,7 @@ InstrumentId.from_str("PF_XBTUSD.KRAKEN")  # Perpetual linear multi-collateral B
 | `OrderBookDepth`    | -    | -       | Use `OrderBookDeltas` with depth `10`.   |
 | `Bar`               | ✓    | -       | Spot WS OHLC channel. See bar section.   |
 | `MarkPriceUpdate`   | -    | ✓       | From futures ticker feed.                |
-| `IndexPriceUpdate`  | -    | ✓       | From futures ticker feed.                |
+| `IndexPriceUpdate`  | -    | ✓       | Live REST tickers at 1 Hz, demo via v1.  |
 | `FundingRateUpdate` | -    | ✓       | Perpetuals only.                         |
 | `InstrumentStatus`  | -    | -       | Live clients do not emit status updates. |
 
@@ -263,15 +264,55 @@ InstrumentId.from_str("PF_XBTUSD.KRAKEN")  # Perpetual linear multi-collateral B
 | `OrderBook` (snapshot) | ✓    | ✓       | Via HTTP depth endpoint.               |
 | `FundingRateUpdate`    | -    | ✓       | Client-side start/end/limit filtering. |
 
+### Futures market data feeds
+
+Live Futures market data comes from Kraken's
+[Unified WebSocket](https://docs.kraken.com/exchange/api-reference/unified-websocket) at
+`wss://uws.kraken.com/v2/public`. The demo environment and Futures execution use the Futures WebSocket v1.
+
+On the live feed, the following limits apply.
+
+- **Book depth.** Quotes and deltas share one L2 stream per instrument at Kraken's maximum depth of 1,000
+  levels per side. The adapter ignores the requested `depth`. If quotes already hold the stream, a delta
+  subscription starts with a snapshot of the local book.
+- **Timestamps.** Kraken can timestamp the first updates earlier than the snapshot. The adapter applies
+  updates in arrival order and preserves Kraken's timestamps. The book can log `Out-of-order update`
+  warnings after a subscription, reconnect, or recovery.
+- **Book lag.** Updates to busy books can arrive several seconds late. A connection streaming every listed
+  book can fall further behind until Kraken closes it. Subscribe only to the books you need.
+- **Subscription rate.** Kraken has refused requests at about 25 per second. The adapter sends 15 per
+  second with bursts of up to five. Each contract needs one request for its book, one for trades, and one
+  for the ticker that carries mark prices and funding rates. Subscribing to all three streams for 200
+  contracts takes about 40 seconds, including on reconnect. If Kraken leaves a trade or ticker subscription
+  unanswered for 30 seconds, the adapter logs a warning and repeats the request.
+- **Index prices.** The ticker feed omits index prices. While any index subscription exists, the adapter
+  requests all Futures tickers over HTTP once a second. These requests count toward `max_requests_per_second`.
+  `IndexPriceUpdate.ts_event` uses the response's server time or, if missing or invalid, `ts_init`.
+
+#### Matching requested and live trades
+
+Live `TradeTick.trade_id` values use Kraken's numeric IDs. The public executions endpoint behind
+`request_trades()` returns UUIDs and millisecond timestamps. If the newest trade is at most 30 seconds
+old when the request starts, the adapter looks up the contract's trade history. Each lookup
+takes at least one extra HTTP request and counts toward `max_requests_per_second`.
+
+The adapter applies the live ID and timestamp to each match. Older or unmatched trades retain their UUIDs
+and millisecond timestamps, so they can duplicate live trades. The adapter logs a warning if the lookup fails
+or a full page of 100 trades shares a timestamp. Kraken cannot return additional trades at that instant.
+
 ### L2 book checksum validation
 
-Kraken's [Spot L2 `book` channel](https://docs.kraken.com/exchange/api-reference/spot-websocket-v2/book)
-sends a CRC32 checksum for the top ten levels on each side in snapshots and updates.
-The adapter validates it by default against a local shadow book, using `pair_decimals`
-for prices and `lot_decimals` for quantities from `AssetPairs`. Some pairs have a wire
-price scale one digit finer than their tick size. The instrument retains that finer
-scale in its metadata so checksum rendering does not truncate price digits.
-Kraken Futures `book` messages carry no checksum.
+Kraken's [Spot](https://docs.kraken.com/exchange/api-reference/spot-websocket-v2/book) and
+[Unified](https://docs.kraken.com/exchange/api-reference/unified-ws/book) L2 `book` channels
+send a CRC32 checksum for the top ten levels on each side in snapshots and updates.
+The adapter validates it by default against a local shadow book. A lost update to a deeper
+level goes unnoticed until that level enters the top ten.
+
+Spot checksums use `pair_decimals` for prices and `lot_decimals` for quantities from
+`AssetPairs`. Some pairs have a wire price scale one digit finer than their tick size. The
+instrument retains that finer scale in its metadata so checksum rendering does not truncate
+price digits. Futures checksums use the instrument's price and size precision.
+Demo Futures `book` messages carry no checksum.
 
 Repeated checksum mismatches keep the book in recovery. To disable L2 checksum validation:
 
@@ -283,9 +324,9 @@ config = KrakenDataClientConfig(
 
 ### Order book recovery
 
-- Spot replaces an L2 or L3 subscription at its original depth after a checksum mismatch.
-- Futures replaces the L2 subscription after a per-instrument sequence gap. All deltas in a
-  Futures snapshot share one venue sequence.
+- Spot and live Futures replace a subscription at its original depth after a checksum mismatch.
+- Demo Futures replaces the L2 subscription after a per-instrument sequence gap. All deltas in a
+  demo Futures snapshot share one venue sequence.
 
 Subscribers retain the last published book during recovery. An accepted snapshot starts with a
 `Clear` and replaces all levels, including when the snapshot is empty. Futures pauses derived quotes
@@ -294,19 +335,22 @@ last subscription cancels recovery and skips replacement writes still queued in 
 Writes already handed to the WebSocket can complete before the final unsubscribe.
 
 `book_snapshot_timeout_secs` defaults to `10`. If a snapshot misses its deadline, the adapter
-starts recovery or retries the current replacement. Set it to `0` to disable snapshot deadlines.
-Checksum failures and sequence gaps can still start recovery, while a silent subscription waits
-for a reconnect or subscription change.
-Spot L3 token refresh uses the HTTP request timeout. The snapshot deadline starts after the
-replacement subscription is sent.
-With a nonzero timeout, Futures waits up to the greater of 10 seconds and
-`book_snapshot_timeout_secs` for replacement confirmation. At zero, the shared retry budget
-still bounds that wait. The snapshot deadline starts after confirmation. A written subscribe that remains
-unacknowledged for 10 seconds can force a reconnect on the next recovery attempt. A retiring
-subscription also reconnects if its written transition remains unacknowledged after 10 seconds.
-A feed-less invalid-product alert leaves the affected product's transition pending until a
-feed-specific reply arrives or the socket reconnects for another reason.
-Other products keep streaming on the same socket.
+starts recovery or retries the current replacement. Set `book_snapshot_timeout_secs` to `0` to disable
+snapshot deadlines. Checksum failures and sequence gaps can still start recovery, while a silent subscription
+waits for a reconnect or subscription change.
+
+- **Live Futures.** The initial deadline excludes time in the write queue. It runs after the write finishes,
+  fails, or drops, even without an acknowledgement. A late snapshot can still complete recovery until the
+  next replacement starts. Raise the timeout if data keeps arriving late.
+- **Spot L3.** Token refresh uses the HTTP request timeout. The snapshot deadline starts after the adapter
+  sends the replacement subscription.
+- **Demo Futures.** With a nonzero timeout, the adapter waits up to the greater of 10 seconds and
+  `book_snapshot_timeout_secs` for replacement confirmation. At zero, the shared retry budget still bounds
+  that wait. The snapshot deadline starts after confirmation. A written subscribe that remains unacknowledged
+  for 10 seconds can force a reconnect on the next recovery attempt. A retiring subscription also reconnects
+  if its written transition remains unacknowledged after 10 seconds. A feed-less invalid-product alert leaves
+  the affected product's transition pending until a feed-specific reply arrives or the socket reconnects for
+  another reason. Other products keep streaming on the same socket.
 
 Recovery makes up to eight attempts within 180 seconds. After that, it retries at intervals that
 grow from one minute to fifteen minutes until a snapshot arrives or the subscription ends. See
@@ -316,7 +360,7 @@ grow from one minute to fifteen minutes until a snapshot arrives or the subscrip
 
 The public L2 stress harness checks emitted books against raw venue frames and an independent Kraken
 connection. Each snapshot episode needs at least one aligned comparison with the independent feed.
-The harness uses `wss://ws.kraken.com/v2` for Spot and `wss://futures.kraken.com/ws/v1` for Futures.
+The harness uses `wss://ws.kraken.com/v2` for Spot and `wss://uws.kraken.com/v2/public` for Futures.
 Run this command from the repository root. Use `--product futures` for Futures.
 
 ```bash
@@ -424,7 +468,23 @@ stores L3 data with the same schema as L2. L3 produces more events per instrumen
 | `STOP_LIMIT`           | ✓    | ✓       | Conditional limit order (stop-loss-limit).                            |
 | `LIMIT_IF_TOUCHED`     | ✓    | ✓       | Spot: `take-profit-limit`; Futures: `take_profit` with `limit_price`. |
 | `TRAILING_STOP_MARKET` | ✓    | -       | Trailing stop with `trailing_offset`.                                 |
-| `TRAILING_STOP_LIMIT`  | ✓    | -       | Trailing stop-limit with `limit_offset`.                              |
+| `TRAILING_STOP_LIMIT`  | ✓    | -       | Trailing stop-limit with `trailing_offset` and `limit_offset`.        |
+
+Spot trailing stops take a positive `trailing_offset` of type `PRICE` and trail from submission. The
+adapter denies one with an `activation_price` or an initial `trigger_price`, which Kraken has no field
+for.
+
+Nautilus measures `trailing_offset` and `limit_offset` from the market price, while Kraken measures
+the limit from the trigger, so the adapter sends the difference between the two. A `limit_offset`
+larger than `trailing_offset` puts the limit past the trigger, which leaves room to fill once the
+order triggers.
+
+The adapter denies a trailing stop-limit with an initial `price`, so leave it unset. Nautilus keeps
+that limit until the offset gives a better one, while Kraken takes the limit from the offsets alone,
+so the order could fill at a worse price than the one it states.
+
+The risk engine values a Spot trailing stop from the last trade it has cached, and denies the order
+without one. Subscribe to trades for the instrument before you submit it.
 
 ### Time in force
 
@@ -568,6 +628,17 @@ reconciliation created and whose Kraken type the adapter has not read is denied
 a moved trigger and leaves a restated one out. When the local order is missing,
 the adapter checks the recorded venue type and denies the trigger if the type is
 trailing or unknown. A modify left with nothing to change is denied.
+
+A modify that moves the limit price of a trailing stop-limit is denied too,
+because Kraken holds it at an offset from the trigger, and one that restates the
+limit goes out without it. This also applies once the order has triggered. To
+change the limit, cancel the order and submit a new one: a trailing stop before
+the trigger, or a limit order after it. A trailing stop-limit that
+reconciliation rebuilt has already triggered, so its limit is an absolute price
+and can be modified. That amend goes over REST even with `use_ws_trade=True`,
+because Kraken's WebSocket amend reads a new limit on this order type as an
+offset by default, and so does one of a rebuilt stop-limit whose Kraken type the
+adapter has not read.
 
 Kraken Futures reports each edit's outcome in `editStatus.status`. `edited` and `filled` confirm the
 edit, and the private feeds carry the update or the fills. These statuses refuse the edit and emit
@@ -1074,11 +1145,11 @@ client has accepted restates the order as a report until the read ends, stating 
 delivered, so the node applies it in stream order with the order's fill reports and infers no fill
 from it. After the read, an entry restates the order as an order update, sent only when a quantity,
 price or trigger price it states differs from what the client last sent the engine, and carrying
-only the terms the order's type takes. A trailing stop's entry restates its quantity alone. Such an
-update keeps a pending cancel, and a modify whose terms the entry does not state yet stays pending.
-A restatement or amendment during the read that changes the terms of an order with a cancel pending
-since before the restart reaches the engine only as an acceptance, which ends the pending cancel and
-leaves the order at its cached terms.
+only the terms the order's type takes. A trailing stop's entry or amendment restates its quantity
+alone. Such an update keeps a pending cancel, and a modify whose terms the entry does not state yet
+stays pending. A restatement or amendment during the read that changes the terms of an order with a
+cancel pending since before the restart reaches the engine only as an acceptance, which ends the
+pending cancel and leaves the order at its cached terms.
 
 A restored order's fill reported during the read also joins the startup mass status when the read's
 row of the order counts it, with a filled quantity that reaches the frame's `cum_qty`, and the trade
@@ -1638,10 +1709,9 @@ apply eligible explicit closing fills under the
 
 ## Funding rates
 
-The adapter receives funding rate data from the
-[Futures ticker](https://docs.kraken.com/exchange/api-reference/futures-websocket/ticker)
-WebSocket feed, which provides `relative_funding_rate` and
-`next_funding_rate_time` for perpetual futures.
+For perpetual futures, the adapter reads `relative_funding_rate` and `next_funding_rate_time` from the
+[Unified ticker](https://docs.kraken.com/exchange/api-reference/unified-ws/ticker) on live connections
+and the Futures v1 ticker on demo connections.
 
 The adapter leaves `FundingRateUpdate.interval` as `None` because the ticker feed does not include a funding
 interval field. This does not mean the contract has no defined funding period. Kraken's
@@ -1713,11 +1783,11 @@ increase the intervals or reduce `max_requests_per_second`.
 | `api_key`                    | `None`    | API key for Spot L3 data.                                        |
 | `api_secret`                 | `None`    | API secret for Spot L3 data.                                     |
 | `base_url`                   | `None`    | Override for the Kraken REST base URL.                           |
-| `ws_public_url`              | `None`    | Override for the public WebSocket URL.                           |
+| `ws_public_url`              | `None`    | Public WebSocket URL; live Futures needs a Unified endpoint.     |
 | `ws_private_url`             | `None`    | Override for the private WebSocket URL.                          |
 | `ws_l3_url`                  | `None`    | Override for the Spot L3 WebSocket URL.                          |
 | `validate_l3_checksum`       | `True`    | Validate Kraken Spot L3 checksums and resync on mismatch.        |
-| `validate_l2_checksum`       | `True`    | Validate Kraken Spot L2 `book` checksums and resync on mismatch. |
+| `validate_l2_checksum`       | `True`    | Validate Spot and live Futures L2 checksums; resync on mismatch. |
 | `book_snapshot_timeout_secs` | `10`      | Snapshot deadline in seconds. `0` disables snapshot deadlines.   |
 | `proxy_url`                  | `None`    | Optional proxy URL for HTTP and WebSocket transports.            |
 | `timeout_secs`               | `30`      | HTTP request timeout in seconds.                                 |

@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -125,18 +125,9 @@ impl KalshiHttpError {
     pub fn is_retryable(&self) -> bool {
         match self {
             Self::AfterSend(source) => source.is_retryable(),
-            Self::Status(500 | 502..=504) => true,
             Self::Transport(
                 HttpClientError::TransportError(_) | HttpClientError::TimeoutError(_),
             ) => true,
-            Self::Http {
-                status: 500 | 502..=504,
-                ..
-            }
-            | Self::Venue {
-                status: 500 | 502..=504,
-                ..
-            } => true,
             Self::Http {
                 status: 429,
                 evidence,
@@ -160,7 +151,25 @@ impl KalshiHttpError {
                 reason: RetryError::OperationTimeout { .. },
                 ..
             } => true,
-            _ => false,
+            _ => matches!(self.failure_status(), Some(500 | 502..=504)),
+        }
+    }
+
+    pub(crate) fn is_not_found(&self) -> bool {
+        self.failure_status() == Some(404)
+    }
+
+    pub(crate) fn is_rate_limited(&self) -> bool {
+        self.failure_status() == Some(429)
+    }
+
+    // `Decode` and `Response` carry the status of a successful response
+    fn failure_status(&self) -> Option<u16> {
+        match self {
+            Self::Status(status) | Self::Http { status, .. } | Self::Venue { status, .. } => {
+                Some(*status)
+            }
+            _ => None,
         }
     }
 

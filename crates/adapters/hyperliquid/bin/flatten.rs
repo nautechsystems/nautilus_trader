@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -25,8 +25,8 @@
 //!
 //! Run with:
 //! ```bash
-//! cargo run -p nautilus-hyperliquid --bin hyperliquid-flatten            # mainnet (default)
-//! cargo run -p nautilus-hyperliquid --bin hyperliquid-flatten -- testnet # testnet
+//! cargo run -p nautilus-hyperliquid --bin hyperliquid-flatten --features examples            # mainnet (default)
+//! cargo run -p nautilus-hyperliquid --bin hyperliquid-flatten --features examples -- testnet # testnet
 //! ```
 //!
 //! Environment variables:

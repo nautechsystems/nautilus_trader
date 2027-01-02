@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -24,7 +24,9 @@
 use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 use nautilus_common::{
-    actor::data_actor::ImportableActorConfig,
+    actor::data_actor::{ImportableActorConfig, initialize_registered_actor_event},
+    component::publish_component_state_changed,
+    messages::system::ComponentStateChanged,
     python::actor::{
         PyDataActor, PyDataActorInner, prepare_python_actor,
         register_python_exec_algorithm_endpoint,
@@ -79,6 +81,39 @@ impl Trader {
         Ok(actor_id)
     }
 
+    /// Adds an importable Python actor and transitions it to `Ready`, returning its event so the
+    /// caller can publish it after releasing borrows.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the actor cannot be imported, configured, registered, or tracked.
+    pub(crate) fn register_actor_from_importable_config_ready(
+        trader: &Rc<RefCell<Self>>,
+        config: &ImportableActorConfig,
+    ) -> anyhow::Result<(ActorId, Option<ComponentStateChanged>)> {
+        trader.borrow().validate_actor_or_strategy_registration()?;
+
+        let (python_actor, actor_id) = create_python_actor(config)?;
+
+        let event = {
+            let mut trader = trader.borrow_mut();
+            trader.validate_actor_or_strategy_registration()?;
+
+            if trader.actor_ids.contains(&actor_id) {
+                anyhow::bail!("Actor {actor_id} is already registered");
+            }
+
+            let event = trader.register_python_actor_ready(&python_actor, actor_id)?;
+            log::info!(
+                "Registered Python actor {actor_id} with trader {}",
+                trader.trader_id
+            );
+            event
+        };
+
+        Ok((actor_id, event))
+    }
+
     /// Adds a constructed Python actor instance to the trader under `actor_id`.
     ///
     /// The actor must already be configured; this runs the registration sequence every Python
@@ -93,26 +128,68 @@ impl Trader {
         actor: &Py<PyAny>,
         actor_id: ActorId,
     ) -> anyhow::Result<()> {
-        let component_id = ComponentId::from(actor_id);
-        self.ensure_component_id_available(component_id)?;
-
-        if let Err(e) = self.register_python_actor_components(actor, actor_id) {
-            // Leave no clock, registry entry, or wrapper behind from a failed attempt
-            self.release_component(component_id);
-            return Err(e);
+        let event = self.register_python_actor_ready(actor, actor_id)?;
+        if let Some(event) = event {
+            publish_component_state_changed(&event);
         }
 
         Ok(())
     }
 
-    fn register_python_actor_components(
-        &mut self,
+    /// Registers a constructed Python actor and publishes `READY` after releasing the trader
+    /// borrow.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if registration or initialization fails.
+    pub fn add_python_actor_with_callbacks(
+        trader: &Rc<RefCell<Self>>,
         actor: &Py<PyAny>,
         actor_id: ActorId,
     ) -> anyhow::Result<()> {
-        self.register_python_data_actor(actor, ComponentId::from(actor_id))?;
+        let event = trader
+            .borrow_mut()
+            .register_python_actor_ready(actor, actor_id)?;
 
-        self.add_actor_id_for_lifecycle::<PyDataActorInner>(actor_id)
+        if let Some(event) = event {
+            publish_component_state_changed(&event);
+        }
+
+        Ok(())
+    }
+
+    /// Registers a constructed Python actor and transitions it to `Ready`, returning its event so
+    /// the caller can publish it after releasing borrows.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if registration, tracking, or initialization fails.
+    pub fn register_python_actor_ready(
+        &mut self,
+        actor: &Py<PyAny>,
+        actor_id: ActorId,
+    ) -> anyhow::Result<Option<ComponentStateChanged>> {
+        let component_id = ComponentId::from(actor_id);
+        self.ensure_component_id_available(component_id)?;
+        self.register_python_data_actor(actor, component_id)?;
+
+        match self.initialize_and_track_python_actor(actor_id) {
+            Ok(event) => Ok(event),
+            Err(e) => {
+                // Leave no clock, registry entry, or wrapper behind from a failed attempt
+                self.release_component(component_id);
+                Err(e)
+            }
+        }
+    }
+
+    fn initialize_and_track_python_actor(
+        &mut self,
+        actor_id: ActorId,
+    ) -> anyhow::Result<Option<ComponentStateChanged>> {
+        let event = initialize_registered_actor_event::<PyDataActorInner>(&actor_id.inner())?;
+        self.add_actor_id_for_lifecycle::<PyDataActorInner>(actor_id)?;
+        Ok(event)
     }
 
     /// Adds an importable Python controller to the trader.
@@ -137,10 +214,7 @@ impl Trader {
         }
 
         crate::python::controller::bind_controller_trader(&python_controller, trader)?;
-
-        trader
-            .borrow_mut()
-            .add_python_actor_instance(&python_controller, actor_id)?;
+        Self::add_python_actor_with_callbacks(trader, &python_controller, actor_id)?;
 
         log::info!(
             "Registered Python controller {actor_id} with trader {}",
@@ -167,6 +241,34 @@ impl Trader {
         self.add_python_strategy_instance(&python_strategy)
     }
 
+    /// Adds an importable Python strategy and transitions it to `Ready`, returning its event so
+    /// the caller can publish it after releasing borrows.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the strategy cannot be imported, configured, registered, or tracked.
+    pub(crate) fn register_strategy_from_importable_config_ready(
+        trader: &Rc<RefCell<Self>>,
+        config: &ImportableStrategyConfig,
+    ) -> anyhow::Result<(StrategyId, Option<ComponentStateChanged>)> {
+        trader.borrow().validate_actor_or_strategy_registration()?;
+
+        let python_strategy = create_python_strategy(config)?;
+        Self::prepare_python_strategy_instance_with_callbacks(trader, &python_strategy)?;
+
+        let oms_type = Python::attach(|py| -> PyResult<_> {
+            python_strategy
+                .bind(py)
+                .getattr_opt("config")?
+                .as_ref()
+                .map_or(Ok(None), extract_strategy_oms_type)
+        })?;
+
+        trader
+            .borrow_mut()
+            .commit_python_strategy_ready(&python_strategy, oms_type)
+    }
+
     /// Adds a constructed Python strategy instance to the trader.
     ///
     /// This is the instance-based counterpart to [`Self::add_strategy_from_importable_config`]:
@@ -185,6 +287,86 @@ impl Trader {
         self.commit_python_strategy_instance(strategy)
     }
 
+    /// Registers a constructed Python strategy and publishes `READY` after releasing the trader
+    /// borrow.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if preparation, registration, or initialization fails.
+    pub fn add_python_strategy_with_callbacks(
+        trader: &Rc<RefCell<Self>>,
+        strategy: &Py<PyAny>,
+    ) -> anyhow::Result<StrategyId> {
+        Self::prepare_python_strategy_instance_with_callbacks(trader, strategy)?;
+
+        let oms_type = Python::attach(|py| -> PyResult<_> {
+            strategy
+                .bind(py)
+                .getattr_opt("config")?
+                .as_ref()
+                .map_or(Ok(None), extract_strategy_oms_type)
+        })?;
+
+        let (strategy_id, event) = trader
+            .borrow_mut()
+            .commit_python_strategy_ready(strategy, oms_type)?;
+
+        if let Some(event) = event {
+            publish_component_state_changed(&event);
+        }
+
+        Ok(strategy_id)
+    }
+
+    /// Prepares a constructed Python strategy without holding a trader borrow during Python
+    /// attribute access.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the strategy cannot be configured, or its ID or order ID tag is
+    /// already registered.
+    pub fn prepare_python_strategy_instance_with_callbacks(
+        trader: &Rc<RefCell<Self>>,
+        strategy: &Py<PyAny>,
+    ) -> anyhow::Result<StrategyId> {
+        let (existing_strategy_ids, existing_order_id_tags): (Vec<StrategyId>, Vec<String>) = {
+            let trader = trader.borrow();
+            trader.validate_actor_or_strategy_registration()?;
+
+            (
+                trader.strategy_ids.clone(),
+                trader
+                    .strategy_ids
+                    .iter()
+                    .map(|id| id.get_tag().to_string())
+                    .collect(),
+            )
+        };
+
+        let existing_tag_refs: Vec<&str> =
+            existing_order_id_tags.iter().map(String::as_str).collect();
+
+        let strategy_id =
+            prepare_python_strategy_fields(strategy, &existing_strategy_ids, &existing_tag_refs)?;
+
+        let trader = trader.borrow();
+        trader.validate_actor_or_strategy_registration()?;
+
+        if trader.strategy_ids.contains(&strategy_id) {
+            anyhow::bail!("Strategy {strategy_id} is already registered");
+        }
+
+        let current_tags: Vec<&str> = trader
+            .strategy_ids
+            .iter()
+            .map(StrategyId::get_tag)
+            .collect();
+        ensure_unique_order_id_tag(&current_tags, strategy_id.get_tag())?;
+        trader.ensure_component_id_available(ComponentId::from(strategy_id))?;
+
+        Ok(strategy_id)
+    }
+
     /// Prepares a constructed Python strategy instance for registration without committing it.
     ///
     /// # Errors
@@ -199,50 +381,8 @@ impl Trader {
 
         let existing_order_id_tags: Vec<&str> =
             self.strategy_ids.iter().map(StrategyId::get_tag).collect();
-
-        let strategy_id = Python::attach(|py| -> anyhow::Result<StrategyId> {
-            let bound = strategy.bind(py);
-
-            let config_instance = bound
-                .getattr("config")
-                .ok()
-                .filter(|config| !config.is_none());
-
-            let class_name = bound.get_type().name()?.to_string();
-
-            let mut py_strategy_ref = bound
-                .extract::<PyRefMut<PyStrategy>>()
-                .map_err(Into::<PyErr>::into)
-                .map_err(|e| anyhow::anyhow!("Failed to extract PyStrategy: {e}"))?;
-
-            if let Some(config_obj) = config_instance.as_ref() {
-                configure_py_strategy(&mut py_strategy_ref, config_obj)?;
-            }
-
-            // Mirrors the native path: a configured ID is kept, otherwise the runtime class name
-            // takes the configured order ID tag, or the next unused numeric tag
-            let runtime_order_id_tag = py_strategy_ref.order_id_tag()?;
-            let strategy_id = if let Some(strategy_id) = py_strategy_ref.configured_strategy_id()? {
-                strategy_id
-            } else {
-                let order_id_tag = normalize_order_id_tag(runtime_order_id_tag.as_deref())
-                    .map_or_else(
-                        || next_order_id_tag(&existing_order_id_tags),
-                        str::to_string,
-                    );
-                StrategyId::new_checked(format!("{class_name}-{order_id_tag}"))?
-            };
-
-            if self.strategy_ids.contains(&strategy_id) {
-                anyhow::bail!("Strategy {strategy_id} is already registered");
-            }
-            ensure_unique_order_id_tag(&existing_order_id_tags, strategy_id.get_tag())?;
-
-            py_strategy_ref.set_strategy_id(strategy_id)?;
-            py_strategy_ref.set_python_instance(bound)?;
-
-            Ok(py_strategy_ref.strategy_id()?)
-        })?;
+        let strategy_id =
+            prepare_python_strategy_fields(strategy, &self.strategy_ids, &existing_order_id_tags)?;
 
         // Rejected here as well as on commit so a caller which acts between the two phases, such
         // as registering external order claims, does not act on a doomed registration
@@ -282,6 +422,25 @@ impl Trader {
         strategy: &Py<PyAny>,
         oms_type: Option<OmsType>,
     ) -> anyhow::Result<StrategyId> {
+        let (strategy_id, event) = self.commit_python_strategy_ready(strategy, oms_type)?;
+        if let Some(event) = event {
+            publish_component_state_changed(&event);
+        }
+
+        Ok(strategy_id)
+    }
+
+    /// Commits a prepared Python strategy and transitions it to `Ready`, returning its event so
+    /// the caller can publish it after releasing borrows.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the strategy cannot be identified, registered, tracked, or initialized.
+    pub fn commit_python_strategy_ready(
+        &mut self,
+        strategy: &Py<PyAny>,
+        oms_type: Option<OmsType>,
+    ) -> anyhow::Result<(StrategyId, Option<ComponentStateChanged>)> {
         let strategy_id = Python::attach(|py| -> anyhow::Result<_> {
             Ok(strategy
                 .bind(py)
@@ -295,31 +454,35 @@ impl Trader {
         self.ensure_component_id_available(component_id)?;
 
         let oms_type = self.prepare_strategy_oms_type(strategy_id, oms_type)?;
-        if let Err(e) = self.register_python_strategy_components(strategy, strategy_id, oms_type) {
-            // Leave no clock, registry entry, or wrapper behind from a failed attempt
-            self.release_component(component_id);
-            return Err(e);
-        }
+        self.register_python_strategy_in_registries(strategy, component_id)?;
+
+        let event = match self.initialize_and_track_python_strategy(strategy_id, oms_type) {
+            Ok(event) => event,
+            Err(e) => {
+                // Leave no clock, registry entry, or wrapper behind from a failed attempt
+                self.release_component(component_id);
+                return Err(e);
+            }
+        };
 
         log::info!(
             "Registered Python strategy {strategy_id} with trader {}",
             self.trader_id
         );
-        Ok(strategy_id)
+        Ok((strategy_id, event))
     }
 
-    fn register_python_strategy_components(
+    fn register_python_strategy_in_registries(
         &mut self,
         strategy: &Py<PyAny>,
-        strategy_id: StrategyId,
-        oms_type: Option<OmsType>,
+        component_id: ComponentId,
     ) -> anyhow::Result<()> {
-        let clock = self.create_component_clock(ComponentId::from(strategy_id));
+        let clock = self.create_component_clock(component_id);
         let trader_id = self.trader_id;
         let cache = self.cache.clone();
         let portfolio = self.portfolio.clone();
 
-        Python::attach(|py| -> anyhow::Result<()> {
+        let register_result = Python::attach(|py| -> anyhow::Result<()> {
             let py_strategy = strategy.bind(py);
             let mut py_strategy_ref = py_strategy
                 .extract::<PyRefMut<PyStrategy>>()
@@ -327,7 +490,7 @@ impl Trader {
                 .map_err(|e| anyhow::anyhow!("Failed to extract PyStrategy: {e}"))?;
 
             py_strategy_ref
-                .register(trader_id, clock, cache, portfolio)
+                .register_without_initialize(trader_id, clock, cache, portfolio)
                 .map_err(|e| anyhow::anyhow!("Failed to register PyStrategy: {e}"))?;
 
             log::debug!(
@@ -336,18 +499,34 @@ impl Trader {
             );
 
             Ok(())
-        })?;
+        })
+        .and_then(|()| {
+            Python::attach(|py| -> anyhow::Result<()> {
+                let py_strategy = strategy.bind(py);
+                let py_strategy_ref = py_strategy
+                    .cast::<PyStrategy>()
+                    .map_err(|e| anyhow::anyhow!("Failed to downcast to PyStrategy: {e}"))?;
+                py_strategy_ref.borrow().register_in_global_registries()?;
+                Ok(())
+            })
+        });
 
-        Python::attach(|py| -> anyhow::Result<()> {
-            let py_strategy = strategy.bind(py);
-            let py_strategy_ref = py_strategy
-                .cast::<PyStrategy>()
-                .map_err(|e| anyhow::anyhow!("Failed to downcast to PyStrategy: {e}"))?;
-            py_strategy_ref.borrow().register_in_global_registries()?;
-            Ok(())
-        })?;
+        if let Err(e) = register_result {
+            self.release_component_clock(component_id);
+            return Err(e);
+        }
 
-        self.track_strategy::<PyStrategyInner>(strategy_id, oms_type)
+        Ok(())
+    }
+
+    fn initialize_and_track_python_strategy(
+        &mut self,
+        strategy_id: StrategyId,
+        oms_type: Option<OmsType>,
+    ) -> anyhow::Result<Option<ComponentStateChanged>> {
+        let event = initialize_registered_actor_event::<PyStrategyInner>(&strategy_id.inner())?;
+        self.track_strategy::<PyStrategyInner>(strategy_id, oms_type)?;
+        Ok(event)
     }
 
     /// Adds a constructed [`PyExecutionAlgorithm`] instance to the trader.
@@ -363,8 +542,47 @@ impl Trader {
     /// - The algorithm is already registered or has no live Python object attached.
     pub fn add_py_execution_algorithm_instance(
         &mut self,
-        mut algorithm: PyExecutionAlgorithm,
+        algorithm: PyExecutionAlgorithm,
     ) -> anyhow::Result<ExecAlgorithmId> {
+        let (exec_algorithm_id, event) = self.register_py_execution_algorithm_ready(algorithm)?;
+        if let Some(event) = event {
+            publish_component_state_changed(&event);
+        }
+
+        Ok(exec_algorithm_id)
+    }
+
+    /// Registers a constructed [`PyExecutionAlgorithm`] and publishes `READY` after releasing the
+    /// trader borrow.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if registration or initialization fails.
+    pub fn add_py_execution_algorithm_with_callbacks(
+        trader: &Rc<RefCell<Self>>,
+        algorithm: PyExecutionAlgorithm,
+    ) -> anyhow::Result<ExecAlgorithmId> {
+        let (exec_algorithm_id, event) = trader
+            .borrow_mut()
+            .register_py_execution_algorithm_ready(algorithm)?;
+
+        if let Some(event) = event {
+            publish_component_state_changed(&event);
+        }
+
+        Ok(exec_algorithm_id)
+    }
+
+    /// Registers a constructed [`PyExecutionAlgorithm`] and transitions it to `Ready`, returning
+    /// its event so the caller can publish it after releasing borrows.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if registration, tracking, or initialization fails.
+    pub fn register_py_execution_algorithm_ready(
+        &mut self,
+        mut algorithm: PyExecutionAlgorithm,
+    ) -> anyhow::Result<(ExecAlgorithmId, Option<ComponentStateChanged>)> {
         let exec_algorithm_id = algorithm.exec_algorithm_id()?;
 
         // Checked before the shared guard so a same-kind duplicate keeps its own message
@@ -374,39 +592,53 @@ impl Trader {
 
         let component_id = ComponentId::from(exec_algorithm_id);
         self.ensure_component_id_available(component_id)?;
+        self.validate_exec_algorithm_registration()?;
 
-        if let Err(e) =
-            self.register_py_execution_algorithm_components(&mut algorithm, exec_algorithm_id)
-        {
-            // Without this the guard sees the stranded clock and dead-ends this ID until disposal
-            self.release_component(component_id);
+        let clock = self.create_component_clock(component_id);
+
+        let register_result = algorithm
+            .register_without_initialize(
+                self.trader_id,
+                clock,
+                self.cache.clone(),
+                self.portfolio.clone(),
+            )
+            .and_then(|()| {
+                algorithm
+                    .register_in_global_registries()
+                    .map_err(anyhow::Error::from)
+            });
+
+        if let Err(e) = register_result {
+            self.release_component_clock(component_id);
             return Err(e);
         }
+
+        let event = match self.initialize_and_track_py_execution_algorithm(exec_algorithm_id) {
+            Ok(event) => event,
+            Err(e) => {
+                // Without this the guard sees the stranded clock and dead-ends this ID until disposal
+                self.release_component(component_id);
+                return Err(e);
+            }
+        };
 
         log::info!(
             "Registered Python execution algorithm {exec_algorithm_id} with trader {}",
             self.trader_id
         );
-        Ok(exec_algorithm_id)
+        Ok((exec_algorithm_id, event))
     }
 
-    fn register_py_execution_algorithm_components(
+    fn initialize_and_track_py_execution_algorithm(
         &mut self,
-        algorithm: &mut PyExecutionAlgorithm,
         exec_algorithm_id: ExecAlgorithmId,
-    ) -> anyhow::Result<()> {
-        self.validate_exec_algorithm_registration()?;
-
-        let clock = self.create_component_clock(ComponentId::from(exec_algorithm_id));
-        algorithm.register(
-            self.trader_id,
-            clock,
-            self.cache.clone(),
-            self.portfolio.clone(),
+    ) -> anyhow::Result<Option<ComponentStateChanged>> {
+        let event = initialize_registered_actor_event::<PyExecutionAlgorithmInner>(
+            &exec_algorithm_id.inner(),
         )?;
-        algorithm.register_in_global_registries()?;
-
-        self.add_exec_algorithm_id_with_wiring::<PyExecutionAlgorithmInner>(exec_algorithm_id)
+        self.add_exec_algorithm_id_with_wiring::<PyExecutionAlgorithmInner>(exec_algorithm_id)?;
+        Ok(event)
     }
 
     /// Adds a constructed Python actor instance to the trader as an execution algorithm.
@@ -423,6 +655,49 @@ impl Trader {
         exec_algorithm: &Py<PyAny>,
         actor_id: ActorId,
     ) -> anyhow::Result<ExecAlgorithmId> {
+        let (exec_algorithm_id, event) =
+            self.register_python_exec_algorithm_ready(exec_algorithm, actor_id)?;
+
+        if let Some(event) = event {
+            publish_component_state_changed(&event);
+        }
+
+        Ok(exec_algorithm_id)
+    }
+
+    /// Registers a `DataActor`-backed Python execution algorithm and publishes `READY` after
+    /// releasing the trader borrow.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if registration or initialization fails.
+    pub fn add_python_exec_algorithm_with_callbacks(
+        trader: &Rc<RefCell<Self>>,
+        exec_algorithm: &Py<PyAny>,
+        actor_id: ActorId,
+    ) -> anyhow::Result<ExecAlgorithmId> {
+        let (exec_algorithm_id, event) = trader
+            .borrow_mut()
+            .register_python_exec_algorithm_ready(exec_algorithm, actor_id)?;
+
+        if let Some(event) = event {
+            publish_component_state_changed(&event);
+        }
+
+        Ok(exec_algorithm_id)
+    }
+
+    /// Registers a `DataActor`-backed Python execution algorithm and transitions it to `Ready`,
+    /// returning its event so the caller can publish it after releasing borrows.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if registration, tracking, or initialization fails.
+    pub fn register_python_exec_algorithm_ready(
+        &mut self,
+        exec_algorithm: &Py<PyAny>,
+        actor_id: ActorId,
+    ) -> anyhow::Result<(ExecAlgorithmId, Option<ComponentStateChanged>)> {
         let exec_algorithm_id = ExecAlgorithmId::new(actor_id.inner());
 
         if self.exec_algorithm_ids.contains(&exec_algorithm_id) {
@@ -431,25 +706,26 @@ impl Trader {
 
         let component_id = ComponentId::from(exec_algorithm_id);
         self.ensure_component_id_available(component_id)?;
+        self.register_python_data_actor(exec_algorithm, component_id)?;
 
-        if let Err(e) =
-            self.register_python_exec_algorithm_components(exec_algorithm, exec_algorithm_id)
-        {
-            // Leave no clock, registry entry, or wrapper behind from a failed attempt
-            self.release_component(component_id);
-            return Err(e);
-        }
+        let event = match self.initialize_and_track_python_exec_algorithm(exec_algorithm_id) {
+            Ok(event) => event,
+            Err(e) => {
+                // Leave no clock, registry entry, or wrapper behind from a failed attempt
+                self.release_component(component_id);
+                return Err(e);
+            }
+        };
 
-        Ok(exec_algorithm_id)
+        Ok((exec_algorithm_id, event))
     }
 
-    fn register_python_exec_algorithm_components(
+    fn initialize_and_track_python_exec_algorithm(
         &mut self,
-        exec_algorithm: &Py<PyAny>,
         exec_algorithm_id: ExecAlgorithmId,
-    ) -> anyhow::Result<()> {
-        self.register_python_data_actor(exec_algorithm, ComponentId::from(exec_algorithm_id))?;
-
+    ) -> anyhow::Result<Option<ComponentStateChanged>> {
+        let event =
+            initialize_registered_actor_event::<PyDataActorInner>(&exec_algorithm_id.inner())?;
         self.add_exec_algorithm_id_for_lifecycle(exec_algorithm_id)?;
 
         // Registered once tracking has succeeded, so a rolled back attempt leaves no endpoint
@@ -458,7 +734,7 @@ impl Trader {
             nautilus_trading::algorithm::deny_inactive_actor_command,
         );
 
-        Ok(())
+        Ok(event)
     }
 
     /// Adds a SPLIT or TWAP execution algorithm which Python constructed.
@@ -473,22 +749,72 @@ impl Trader {
         &mut self,
         exec_algorithm: &Bound<'_, PyAny>,
     ) -> PyResult<bool> {
-        if let Ok(split) = exec_algorithm.cast::<PySplitAlgorithm>() {
-            split
-                .try_borrow_mut()?
-                .register(|algorithm| self.add_exec_algorithm(algorithm))?;
-        } else if let Ok(twap) = exec_algorithm.cast::<PyTwapAlgorithm>() {
-            twap.try_borrow_mut()?
-                .register(|algorithm| self.add_exec_algorithm(algorithm))?;
-        } else {
+        let Some((_, event)) = self.register_native_exec_algorithm_ready(exec_algorithm)? else {
             return Ok(false);
+        };
+
+        if let Some(event) = event {
+            publish_component_state_changed(&event);
         }
 
         Ok(true)
     }
 
+    /// Registers a SPLIT or TWAP execution algorithm constructed in Python and publishes `READY`
+    /// after releasing the trader borrow.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if registration or initialization fails.
+    pub fn add_native_exec_algorithm_with_callbacks(
+        trader: &Rc<RefCell<Self>>,
+        exec_algorithm: &Bound<'_, PyAny>,
+    ) -> PyResult<bool> {
+        let Some((_, event)) = trader
+            .borrow_mut()
+            .register_native_exec_algorithm_ready(exec_algorithm)?
+        else {
+            return Ok(false);
+        };
+
+        if let Some(event) = event {
+            publish_component_state_changed(&event);
+        }
+
+        Ok(true)
+    }
+
+    /// Registers a SPLIT or TWAP execution algorithm constructed in Python and transitions it to
+    /// `Ready`, returning its event so the caller can publish it after releasing borrows.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the instance is already registered or registration rejects it.
+    pub fn register_native_exec_algorithm_ready(
+        &mut self,
+        exec_algorithm: &Bound<'_, PyAny>,
+    ) -> PyResult<Option<(ExecAlgorithmId, Option<ComponentStateChanged>)>> {
+        let mut registered = None;
+
+        if let Ok(split) = exec_algorithm.cast::<PySplitAlgorithm>() {
+            split.try_borrow_mut()?.register(|algorithm| {
+                registered = Some(self.register_exec_algorithm_ready(algorithm)?);
+                Ok(())
+            })?;
+        } else if let Ok(twap) = exec_algorithm.cast::<PyTwapAlgorithm>() {
+            twap.try_borrow_mut()?.register(|algorithm| {
+                registered = Some(self.register_exec_algorithm_ready(algorithm)?);
+                Ok(())
+            })?;
+        } else {
+            return Ok(None);
+        }
+
+        Ok(registered)
+    }
+
     /// Gives `actor` its component clock and registers it in the global component, actor, and
-    /// wrapper registries.
+    /// wrapper registries without transitioning it to `Ready`.
     fn register_python_data_actor(
         &mut self,
         actor: &Py<PyAny>,
@@ -498,7 +824,7 @@ impl Trader {
         let trader_id = self.trader_id;
         let cache = self.cache.clone();
 
-        Python::attach(|py| -> anyhow::Result<()> {
+        let register_result = Python::attach(|py| -> anyhow::Result<()> {
             let py_actor = actor.bind(py);
             let mut py_data_actor_ref = py_actor
                 .extract::<PyRefMut<PyDataActor>>()
@@ -506,7 +832,7 @@ impl Trader {
                 .map_err(|e| anyhow::anyhow!("Failed to extract PyDataActor: {e}"))?;
 
             py_data_actor_ref
-                .register(trader_id, clock, cache)
+                .register_without_initialize(trader_id, clock, cache)
                 .map_err(|e| anyhow::anyhow!("Failed to register PyDataActor: {e}"))?;
 
             log::debug!(
@@ -516,17 +842,74 @@ impl Trader {
             );
 
             Ok(())
-        })?;
-
-        Python::attach(|py| -> anyhow::Result<()> {
-            let py_actor = actor.bind(py);
-            let py_data_actor_ref = py_actor
-                .cast::<PyDataActor>()
-                .map_err(|e| anyhow::anyhow!("Failed to downcast to PyDataActor: {e}"))?;
-            py_data_actor_ref.borrow().register_in_global_registries()?;
-            Ok(())
         })
+        .and_then(|()| {
+            Python::attach(|py| -> anyhow::Result<()> {
+                let py_actor = actor.bind(py);
+                let py_data_actor_ref = py_actor
+                    .cast::<PyDataActor>()
+                    .map_err(|e| anyhow::anyhow!("Failed to downcast to PyDataActor: {e}"))?;
+                py_data_actor_ref.borrow().register_in_global_registries()?;
+                Ok(())
+            })
+        });
+
+        if let Err(e) = register_result {
+            self.release_component_clock(component_id);
+            return Err(e);
+        }
+
+        Ok(())
     }
+}
+
+fn prepare_python_strategy_fields(
+    strategy: &Py<PyAny>,
+    existing_strategy_ids: &[StrategyId],
+    existing_order_id_tags: &[&str],
+) -> anyhow::Result<StrategyId> {
+    Python::attach(|py| -> anyhow::Result<StrategyId> {
+        let bound = strategy.bind(py);
+
+        let config_instance = bound
+            .getattr("config")
+            .ok()
+            .filter(|config| !config.is_none());
+
+        let class_name = bound.get_type().name()?.to_string();
+
+        let mut py_strategy_ref = bound
+            .extract::<PyRefMut<PyStrategy>>()
+            .map_err(Into::<PyErr>::into)
+            .map_err(|e| anyhow::anyhow!("Failed to extract PyStrategy: {e}"))?;
+
+        if let Some(config_obj) = config_instance.as_ref() {
+            configure_py_strategy(&mut py_strategy_ref, config_obj)?;
+        }
+
+        // Mirrors the native path: a configured ID is kept, otherwise the runtime class name
+        // takes the configured order ID tag, or the next unused numeric tag
+        let runtime_order_id_tag = py_strategy_ref.order_id_tag()?;
+
+        let strategy_id = if let Some(strategy_id) = py_strategy_ref.configured_strategy_id()? {
+            strategy_id
+        } else {
+            let order_id_tag = normalize_order_id_tag(runtime_order_id_tag.as_deref())
+                .map_or_else(|| next_order_id_tag(existing_order_id_tags), str::to_string);
+            StrategyId::new_checked(format!("{class_name}-{order_id_tag}"))?
+        };
+
+        if existing_strategy_ids.contains(&strategy_id) {
+            anyhow::bail!("Strategy {strategy_id} is already registered");
+        }
+
+        ensure_unique_order_id_tag(existing_order_id_tags, strategy_id.get_tag())?;
+
+        py_strategy_ref.set_strategy_id(strategy_id)?;
+        py_strategy_ref.set_python_instance(bound)?;
+
+        Ok(py_strategy_ref.strategy_id()?)
+    })
 }
 
 fn create_python_actor(config: &ImportableActorConfig) -> anyhow::Result<(Py<PyAny>, ActorId)> {

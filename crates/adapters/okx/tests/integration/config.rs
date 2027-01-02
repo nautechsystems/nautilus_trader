@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -32,6 +32,7 @@ use nautilus_okx::{
 use rstest::rstest;
 
 const ANY_DISCOVERY_ERROR: &str = "ANY cannot be used for instrument discovery. Choose SPOT, MARGIN, SWAP, FUTURES, OPTION, or EVENTS";
+const EVENTS_EXECUTION_ERROR: &str = "OKX EVENTS execution is disabled";
 
 #[rstest]
 #[case::empty(vec![], false)]
@@ -406,6 +407,7 @@ fn test_optional_selection_duplicates(#[case] field: &str) {
 #[case::futures(vec![OKXInstrumentType::Futures], None, true)]
 #[case::option(vec![OKXInstrumentType::Option], Some("BTC-USD"), true)]
 #[case::events(vec![OKXInstrumentType::Events], Some("BTC-ABOVE-DAILY"), true)]
+#[case::spot_events(vec![OKXInstrumentType::Spot, OKXInstrumentType::Events], None, true)]
 #[case::any(vec![OKXInstrumentType::Any], None, false)]
 #[case::mixed(vec![OKXInstrumentType::Swap, OKXInstrumentType::Any], None, false)]
 fn test_config_instrument_selections(
@@ -450,6 +452,15 @@ fn test_config_instrument_selections(
         assert_eq!(config.validate(), expected);
     }
 
+    let expected = if instrument_types.contains(&OKXInstrumentType::Events) {
+        Err(ConfigError::unsupported_value(
+            "instrument_types",
+            EVENTS_EXECUTION_ERROR,
+        ))
+    } else {
+        expected
+    };
+
     for config in [execution, execution_decoded] {
         assert_eq!(config.instrument_types, instrument_types);
         assert_eq!(config.instrument_families, instrument_families);
@@ -462,6 +473,8 @@ fn test_config_instrument_selections(
 #[case::mixed(vec![OKXInstrumentType::Swap, OKXInstrumentType::Any], Some(ConfigError::unsupported_value("instrument_types", ANY_DISCOVERY_ERROR)))]
 #[case::duplicate(vec![OKXInstrumentType::Swap, OKXInstrumentType::Swap], Some(ConfigError::duplicate("instrument_types", None)))]
 #[case::concrete(vec![OKXInstrumentType::Spot, OKXInstrumentType::Swap], None)]
+#[case::events(vec![OKXInstrumentType::Events], Some(ConfigError::unsupported_value("instrument_types", EVENTS_EXECUTION_ERROR)))]
+#[case::spot_events(vec![OKXInstrumentType::Spot, OKXInstrumentType::Events], Some(ConfigError::unsupported_value("instrument_types", EVENTS_EXECUTION_ERROR)))]
 fn test_client_validates_instrument_selection_before_network(
     #[case] instrument_types: Vec<OKXInstrumentType>,
     #[case] expected_error: Option<ConfigError>,
@@ -474,6 +487,12 @@ fn test_client_validates_instrument_selection_before_network(
     let client_id = ClientId::from("OKX");
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     replace_data_event_sender(tx);
+
+    let data_error = if instrument_types.contains(&OKXInstrumentType::Events) {
+        None
+    } else {
+        expected_error.as_ref()
+    };
 
     let data = OKXDataClientConfig {
         instrument_types: instrument_types.clone(),
@@ -514,8 +533,12 @@ fn test_client_validates_instrument_selection_before_network(
 
     let data_result = OKXDataClient::new(client_id, data).map(|_| ());
     let execution_result = OKXExecutionClient::new(core, execution).map(|_| ());
-    for result in [data_result, execution_result] {
-        if let Some(expected) = &expected_error {
+
+    for (result, expected) in [
+        (data_result, data_error),
+        (execution_result, expected_error.as_ref()),
+    ] {
+        if let Some(expected) = expected {
             let error = result.expect_err("invalid selection must prevent client construction");
             assert_eq!(error.downcast_ref::<ConfigError>(), Some(expected));
         } else {
@@ -637,7 +660,13 @@ fn test_config_rejects_mixed_event_family_namespace(#[case] derivative: OKXInstr
         "EVENTS series and derivative families require separate clients",
     ));
     assert_eq!(data.validate(), expected);
-    assert_eq!(execution.validate(), expected);
+    assert_eq!(
+        execution.validate(),
+        Err(ConfigError::unsupported_value(
+            "instrument_types",
+            EVENTS_EXECUTION_ERROR,
+        ))
+    );
 }
 
 #[rstest]

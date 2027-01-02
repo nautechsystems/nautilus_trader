@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -15,22 +15,27 @@
 
 //! Utility functions for resolving project and workspace directory paths.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Returns the workspace root directory path.
 ///
 /// This is the directory containing the top-level `Cargo.toml` with the
 /// `[workspace]` section, typically where `python/` and `docs/` are located.
 ///
+/// The path resolves only in processes that Cargo starts for a package inside the workspace, such as
+/// `cargo run` and `cargo test`. Projects that depend on this crate cannot use it to locate the
+/// NautilusTrader source.
+///
 /// # Panics
 ///
-/// Panics if the `CARGO_MANIFEST_DIR` environment variable is not set or
-/// the parent directories cannot be determined.
+/// Panics if the `CARGO_MANIFEST_DIR` environment variable is not set at run time or
+/// none of its ancestors contains `python/pyproject.toml`.
 #[must_use]
 pub fn get_workspace_root_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent() // crates/core -> crates/
-        .and_then(|p| p.parent()) // crates/ -> nautilus_trader/
+    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR must be set");
+    Path::new(&manifest_dir)
+        .ancestors()
+        .find(|dir| dir.join("python/pyproject.toml").is_file())
         .expect("Failed to get workspace root")
         .to_path_buf()
 }
@@ -48,14 +53,20 @@ pub fn get_project_root_path() -> PathBuf {
 }
 
 /// Returns the test data directory path.
+///
+/// When `TEST_DATA_ROOT_PATH` is set, this is the `test_data` directory under that path. A relative
+/// value resolves against the workspace root. An absolute value works in any process, including one
+/// started outside Cargo or from another project.
+///
+/// # Panics
+///
+/// Panics if the workspace root is needed and cannot be determined.
 #[must_use]
 pub fn get_test_data_path() -> PathBuf {
-    if let Ok(test_data_root_path) = std::env::var("TEST_DATA_ROOT_PATH") {
-        get_project_root_path()
-            .join(test_data_root_path)
-            .join("test_data")
-    } else {
-        get_project_root_path().join("test_data")
+    match std::env::var_os("TEST_DATA_ROOT_PATH").map(PathBuf::from) {
+        Some(root) if root.is_absolute() => root.join("test_data"),
+        Some(root) => get_project_root_path().join(root).join("test_data"),
+        None => get_project_root_path().join("test_data"),
     }
 }
 

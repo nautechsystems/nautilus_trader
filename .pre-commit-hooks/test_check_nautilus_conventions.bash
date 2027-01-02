@@ -14,6 +14,7 @@ main() {
   trap 'rm -rf "$CASE_ROOT"' EXIT
 
   mkdir -p "$CASE_ROOT/repo/crates/pyo3/src" "$CASE_ROOT/repo/examples" \
+    "$CASE_ROOT/repo/crates/adapters/sample/src" "$CASE_ROOT/repo/crates/model/src" \
     "$CASE_ROOT/repo/python" "$CASE_ROOT/bin"
   export TEST_REAL_COMM TEST_REAL_SORT
   export TEST_COMM_CALLS="$CASE_ROOT/comm_calls"
@@ -38,7 +39,37 @@ main() {
     "$REPO_ROOT/crates/pyo3/src/lib.rs" > "$CASE_ROOT/repo/crates/pyo3/src/lib.rs"
   expect_registration_failure 'Python submodule registration missing'
 
-  local mode partial_output failure_status status
+  local boxed
+  for boxed in 'secret: Box<str>,' 'secret: Zeroizing<Box<[u8]>>,' \
+    'let secret = Box::<str>::from(value);' 'let secret = value.into_boxed_str();' \
+    'let secret = value.into_boxed_slice();' 'secret: Box<str>, // box-ok:'; do
+    reset_fixture
+    printf '%s\n' "$boxed" > "$CASE_ROOT/repo/crates/adapters/sample/src/lib.rs"
+    expect_box_failure "$boxed"
+  done
+
+  reset_fixture
+  printf '%s\n' 'name: Box<str>, // box-ok: not a secret' 'secret: Box<str>,' \
+    > "$CASE_ROOT/repo/crates/adapters/sample/src/lib.rs"
+  expect_box_failure 'trailing marker on the line above' 2
+
+  reset_fixture
+  printf '%s\n' '// Returns a Box<str>' 'handler: Box<dyn Handler>,' \
+    'name: Box<str>, // box-ok: not a secret' '// box-ok: not a secret' \
+    'fn name() -> Box<str> {' > "$CASE_ROOT/repo/crates/adapters/sample/src/lib.rs"
+  printf '%s\n' 'name: Box<str>,' > "$CASE_ROOT/repo/crates/model/src/lib.rs"
+  run_hook
+  grep -Fq 'No boxed strings or byte slices found in adapters' "$CASE_ROOT/output"
+
+  reset_fixture
+  mv "$CASE_ROOT/repo/crates/adapters" "$CASE_ROOT/repo/crates/moved"
+  local status=0
+  run_hook || status=$?
+  mv "$CASE_ROOT/repo/crates/moved" "$CASE_ROOT/repo/crates/adapters"
+  [[ "$status" -eq 1 ]]
+  grep -Fq 'Could not search crates/adapters for boxed strings and byte slices' "$CASE_ROOT/output"
+
+  local mode partial_output failure_status
   for mode in -13 -23; do
     for partial_output in 0 1; do
       for failure_status in 1 17; do
@@ -74,7 +105,7 @@ main() {
     assert_no_module_result
   done
 
-  echo 'Nautilus module-comparison tests passed'
+  echo 'Nautilus convention tests passed'
 }
 
 write_fault_tools() {
@@ -112,6 +143,8 @@ EOF
 
 reset_fixture() {
   cp "$REPO_ROOT/crates/pyo3/src/lib.rs" "$CASE_ROOT/repo/crates/pyo3/src/lib.rs"
+  : > "$CASE_ROOT/repo/crates/adapters/sample/src/lib.rs"
+  : > "$CASE_ROOT/repo/crates/model/src/lib.rs"
   : > "$TEST_COMM_CALLS"
   printf '%s\n' 0 > "$TEST_SORT_CALLS"
 }
@@ -134,6 +167,18 @@ expect_registration_failure() {
     echo 'Nautilus hook reported unchanged registrations after a violation'
     exit 1
   fi
+}
+
+expect_box_failure() {
+  local source="$1" line_num="${2:-1}" status=0
+  run_hook || status=$?
+  if [[ "$status" -ne 1 ]]; then
+    cat "$CASE_ROOT/output"
+    echo "Boxed value returned $status instead of 1: $source"
+    exit 1
+  fi
+  grep -Eq "Boxed string or byte slice in .*lib\.rs:$line_num\$" "$CASE_ROOT/output"
+  grep -Fq 'Found 1 boxed string or byte slice violation(s)' "$CASE_ROOT/output"
 }
 
 assert_no_module_result() {

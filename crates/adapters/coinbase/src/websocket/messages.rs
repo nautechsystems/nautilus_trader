@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -321,6 +321,8 @@ pub struct WsOrderUpdate {
     pub reject_reason: String,
     #[serde(default)]
     pub total_value_after_fees: String,
+    #[serde(default)]
+    pub limit_price: Option<String>,
 }
 
 /// Heartbeat event.

@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -13,9 +13,10 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use std::{fmt::Debug, num::NonZeroUsize, time::Duration};
+use std::{fmt::Debug, num::NonZeroUsize};
 
-use ahash::{AHashMap, AHashSet};
+use ahash::AHashMap;
+use indexmap::IndexSet;
 use jiff::{SignedDuration, Timestamp};
 use nautilus_common::{
     actor::{DataActor, DataActorCore},
@@ -69,15 +70,17 @@ impl DataActor for DataTester {
         let request_start = self.resolve_request_start(request_anchor, DEFAULT_LOOKBACK);
 
         if self.config.request_instruments {
-            let venues: AHashSet<_> = instrument_ids.iter().map(|id| id.venue).collect();
+            let venues: IndexSet<_> = instrument_ids.iter().map(|id| id.venue).collect();
             for venue in venues {
-                let _ = self.request_instruments(
+                if let Err(e) = self.request_instruments(
                     Some(venue),
                     None,
                     None,
                     self.config.client_id,
                     self.config.request_params.clone(),
-                );
+                ) {
+                    log::error!("Failed to request instruments for {venue}: {e}");
+                }
             }
         }
 
@@ -108,20 +111,6 @@ impl DataActor for DataTester {
             {
                 log::error!("Failed to request bars for {bar_type}: {e}");
             }
-        }
-
-        // Set up stats timer
-        let stats_interval_secs = self.config.stats_interval_secs;
-        if stats_interval_secs > 0 {
-            self.clock().set_timer(
-                "STATS-TIMER",
-                Duration::from_secs(stats_interval_secs),
-                None,
-                None,
-                None,
-                Some(true),
-                Some(false),
-            )?;
         }
 
         Ok(())
@@ -290,15 +279,7 @@ impl DataActor for DataTester {
         }
 
         if self.config.log_data {
-            log_info!(
-                "Received {} historical book deltas",
-                deltas.len(),
-                color = LogColor::Cyan
-            );
-
-            for delta in deltas.iter().take(5) {
-                log_info!("  {delta:?}", color = LogColor::Cyan);
-            }
+            log_historical_records("book deltas", deltas);
         }
 
         Ok(())
@@ -596,13 +577,15 @@ impl DataTester {
         depth: Option<NonZeroUsize>,
         start: Timestamp,
     ) {
-        if self.config.request_book_snapshot {
-            let _ = self.request_book_snapshot(
+        if self.config.request_book_snapshot
+            && let Err(e) = self.request_book_snapshot(
                 instrument_id,
                 depth,
                 self.config.client_id,
                 self.config.request_params.clone(),
-            );
+            )
+        {
+            log::error!("Failed to request book snapshot for {instrument_id}: {e}");
         }
 
         if self.config.request_book_deltas

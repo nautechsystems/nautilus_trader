@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -624,7 +624,11 @@ impl AxHttpClient {
 
             let price = response
                 .limit_price
-                .map(|p| Price::from(p.to_string().as_str()));
+                .map(|p| {
+                    let precision = u8::try_from(p.scale()).map_err(to_pyvalue_err)?;
+                    Price::from_decimal_dp(p, precision).map_err(to_pyvalue_err)
+                })
+                .transpose()?;
 
             Python::attach(|py| price.into_py_any(py))
         })

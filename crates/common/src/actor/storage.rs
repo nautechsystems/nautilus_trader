@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -41,7 +41,7 @@ use ustr::Ustr;
 use crate::{
     messages::{
         data::{DataResponse, DataResponseEnvelope, InstrumentResponse},
-        system::{QueueStateChanged, SocketStateChanged},
+        system::{ComponentStateChanged, QueueStateChanged, SocketStateChanged},
     },
     signal::Signal,
     timer::TimeEvent,
@@ -68,6 +68,21 @@ impl Payload for InstrumentStatus {}
 impl Payload for MarkPriceUpdate {}
 
 impl Payload for OptionGreeks {}
+
+impl Payload for ComponentStateChanged {
+    fn heap_bytes(&self) -> usize {
+        self.config.iter().fold(
+            self.config
+                .capacity()
+                .saturating_mul(size_of::<(usize, String, String)>()),
+            |bytes, (key, value)| {
+                bytes
+                    .saturating_add(key.capacity())
+                    .saturating_add(value.capacity())
+            },
+        )
+    }
+}
 
 impl Payload for QueueStateChanged {}
 
@@ -338,7 +353,7 @@ mod tests {
     use nautilus_model::{
         data::stubs::{stub_custom_data, stub_depth},
         events::OrderInitialized,
-        identifiers::{ClientId, Venue},
+        identifiers::{ClientId, TraderId, Venue},
         instruments::stubs::audusd_sim,
         stubs::TestDefault,
     };
@@ -347,10 +362,49 @@ mod tests {
     use serde_json::Value;
 
     use super::*;
-    use crate::messages::data::{
-        BarsResponse, BookDeltasResponse, BookDepthResponse, CustomDataResponse,
-        FundingRatesResponse, InstrumentsResponse, QuotesResponse, TradesResponse,
+    use crate::{
+        enums::ComponentState,
+        messages::data::{
+            BarsResponse, BookDeltasResponse, BookDepthResponse, CustomDataResponse,
+            FundingRatesResponse, InstrumentsResponse, QuotesResponse, TradesResponse,
+        },
     };
+
+    #[rstest]
+    fn component_state_changed_payload_charges_config_capacity() {
+        let mut key = String::with_capacity(41);
+        key.push_str("timeout_secs");
+        let mut value = String::with_capacity(83);
+        value.push_str("30");
+        let contents = key.capacity() + value.capacity();
+        let config = IndexMap::from([(key, value)]);
+        let expected = config.capacity() * size_of::<(usize, String, String)>() + contents;
+
+        let event = ComponentStateChanged::new(
+            TraderId::from("TRADER-001"),
+            Ustr::from("Strategy-001"),
+            Ustr::from("Strategy"),
+            ComponentState::Running,
+            config,
+            UUID4::new(),
+            UnixNanos::from(1),
+            UnixNanos::from(1),
+        );
+
+        let empty = ComponentStateChanged::new(
+            event.trader_id,
+            event.component_id,
+            event.component_type,
+            event.state,
+            IndexMap::new(),
+            UUID4::new(),
+            UnixNanos::from(1),
+            UnixNanos::from(1),
+        );
+
+        assert_eq!(event.heap_bytes(), expected);
+        assert_eq!(empty.heap_bytes(), 0);
+    }
 
     #[rstest]
     fn signal_payload_charges_value_capacity() {

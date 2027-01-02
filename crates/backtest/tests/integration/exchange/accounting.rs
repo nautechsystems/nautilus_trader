@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -275,8 +275,8 @@ fn get_exchange_with_fee_model(
         cache.clone(),
         Rc::new(RefCell::new(exec_clock)),
         None,
-        None,
     );
+
     exchange
         .borrow_mut()
         .register_client(Rc::new(execution_client));

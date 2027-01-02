@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -21,15 +21,15 @@
 //! Usage:
 //! ```bash
 //! # Test against testnet (default)
-//! DYDX_TESTNET_PRIVATE_KEY="your hex private key" cargo run --bin dydx-http-private -p nautilus-dydx
+//! DYDX_TESTNET_PRIVATE_KEY="your hex private key" cargo run --bin dydx-http-private --features examples -p nautilus-dydx
 //!
 //! # Test against mainnet
 //! DYDX_PRIVATE_KEY="your hex private key" \
 //! DYDX_HTTP_URL=https://indexer.dydx.trade \
-//! cargo run --bin dydx-http-private -p nautilus-dydx -- --mainnet
+//! cargo run --bin dydx-http-private --features examples -p nautilus-dydx -- --mainnet
 //!
 //! # With custom subaccount and market filter
-//! DYDX_PRIVATE_KEY="your hex private key" cargo run --bin dydx-http-private -p nautilus-dydx -- \
+//! DYDX_PRIVATE_KEY="your hex private key" cargo run --bin dydx-http-private --features examples -p nautilus-dydx -- \
 //!   --subaccount 1 \
 //!   --market BTC-USD
 //! ```

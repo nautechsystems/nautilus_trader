@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -43,6 +43,7 @@ use crate::{
         BookIntegrityError, BookLevel, BookPrice, BookViewError, InvalidBookOperation, OrderBook,
         OwnBookError, OwnBookOrder,
         analysis::{book_check_integrity, get_levels_for_price},
+        ladder::BookLadder,
         own::{OwnBookLadder, OwnBookLevel, OwnOrderBook, should_handle_own_book_order},
     },
     orders::builder::OrderTestBuilder,
@@ -1290,6 +1291,125 @@ fn test_book_apply_depth_all_levels(stub_depth10: OrderBookDepth) {
             "Ask level {i} size mismatch"
         );
     }
+}
+
+#[rstest]
+#[case::moved_prices(&[("101.5", "3"), ("101.4", "4")], &[("102.0", "5"), ("102.1", "6")], &["3"])]
+#[case::equal_price_at_new_precision(&[("101.50", "3"), ("101.500", "4.25")], &[("102.0", "5")], &["4.25"])]
+#[cfg_attr(feature = "defi", case::equal_price_at_new_raw_scale(
+    &[("101.5000000000000000", "3"), ("101.50000000000000000", "4")], &[("102.0", "5")], &["3", "4"]
+))]
+#[case::empty_side(&[("101.5", "3")], &[], &["3"])]
+fn test_l2_book_apply_depth_refresh_matches_new_book(
+    stub_depth10: OrderBookDepth,
+    #[case] bids: &[(&str, &str)],
+    #[case] asks: &[(&str, &str)],
+    #[case] best_bid_sizes: &[&str],
+) {
+    // Debug output shows the price and size precision that equality ignores
+    let ladder_state = |ladder: &BookLadder| {
+        let cache: BTreeMap<_, _> = ladder.cache.iter().collect();
+        format!("{:?} {cache:?}", ladder.levels)
+    };
+
+    let rows = |side: OrderSide, rows: &[(&str, &str)]| -> Vec<BookOrder> {
+        rows.iter()
+            .map(|(price, size)| {
+                BookOrder::new(side, Price::from(*price), Quantity::from(*size), 0)
+            })
+            .collect()
+    };
+
+    let depth = OrderBookDepth::new(
+        stub_depth10.instrument_id,
+        rows(OrderSide::Buy, bids),
+        rows(OrderSide::Sell, asks),
+        vec![1; bids.len()],
+        vec![1; asks.len()],
+        0,
+        9,
+        17.into(),
+        18.into(),
+    );
+
+    let mut book = OrderBook::new(stub_depth10.instrument_id, BookType::L2_MBP);
+    book.apply_depth(&stub_depth10).unwrap();
+
+    let mut last = stub_depth10.clone();
+    last.sequence = 10;
+    last.ts_event = 19.into();
+
+    for (snapshot, update_count, best_bid_sizes) in
+        [(&depth, 2, best_bid_sizes), (&last, 3, &["100"])]
+    {
+        let mut new_book = OrderBook::new(stub_depth10.instrument_id, BookType::L2_MBP);
+        new_book.apply_depth(snapshot).unwrap();
+        book.apply_depth(snapshot).unwrap();
+
+        let best_bids = book.bids.top().unwrap().get_orders();
+        let sizes: Vec<_> = best_bids.iter().map(|order| order.size).collect();
+        let expected_sizes: Vec<_> = best_bid_sizes
+            .iter()
+            .map(|size| Quantity::from(*size))
+            .collect();
+        assert_eq!(sizes, expected_sizes);
+        assert_eq!(ladder_state(&book.bids), ladder_state(&new_book.bids));
+        assert_eq!(ladder_state(&book.asks), ladder_state(&new_book.asks));
+        assert_eq!(book.sequence, snapshot.sequence);
+        assert_eq!(book.ts_last, snapshot.ts_event);
+        assert_eq!(book.update_count, update_count);
+    }
+}
+
+#[rstest]
+fn test_l2_book_apply_depth_refresh_trims_order_maps(stub_depth10: OrderBookDepth) {
+    let mut new_book = OrderBook::new(stub_depth10.instrument_id, BookType::L2_MBP);
+    new_book.apply_depth(&stub_depth10).unwrap();
+
+    // Changing the public book type lets long L3 queues reach an L2 refresh
+    let mut book = new_book.clone();
+    book.book_type = BookType::L3_MBO;
+    let best = *book.bids.top().unwrap().first().unwrap();
+    for order_id in 1_000..1_064 {
+        let order = BookOrder::new(OrderSide::Buy, best.price, best.size, order_id);
+        book.add(order, 0, order_id, order_id.into());
+    }
+
+    book.book_type = BookType::L2_MBP;
+    book.apply_depth(&stub_depth10).unwrap();
+
+    let capacity = |book: &OrderBook| book.bids.top().unwrap().orders.capacity();
+    assert_eq!(capacity(&book), capacity(&new_book));
+}
+
+#[rstest]
+fn test_ladder_add_reusing_repeated_id_frees_old_levels() {
+    let order = |price: &str, order_id| {
+        BookOrder::new(
+            OrderSide::Buy,
+            Price::from(price),
+            Quantity::from("3"),
+            order_id,
+        )
+    };
+
+    let mut old_ladder = BookLadder::new(OrderSide::Buy, BookType::L2_MBP);
+    for (price, order_id) in [("100.1", 1), ("100.2", 2), ("100.3", 3)] {
+        old_ladder.add(order(price, order_id), 0);
+    }
+
+    let mut old_levels = old_ladder.take_levels(3);
+    let mut ladder = BookLadder::new(OrderSide::Buy, BookType::L2_MBP);
+
+    ladder.add_reusing(order("101.5", 4), 0, &mut old_levels);
+    assert_eq!(old_levels.len(), 2);
+
+    ladder.add_reusing(order("101.4", 4), 0, &mut old_levels);
+    ladder.add_reusing(order("101.3", 5), 0, &mut old_levels);
+    assert_eq!(old_levels.len(), 0);
+
+    let prices: Vec<_> = ladder.levels.keys().map(|price| price.value).collect();
+    assert_eq!(prices, [Price::from("101.4"), Price::from("101.3")]);
 }
 
 #[rstest]

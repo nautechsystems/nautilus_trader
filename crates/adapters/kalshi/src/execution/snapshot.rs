@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -18,6 +18,7 @@
 use std::{
     collections::{HashMap, HashSet},
     future::Future,
+    sync::Mutex,
 };
 
 use nautilus_core::{
@@ -25,12 +26,9 @@ use nautilus_core::{
     datetime::{NANOSECONDS_IN_SECOND, try_datetime_to_unix_nanos},
     time::get_atomic_clock_realtime,
 };
-use nautilus_model::{
-    identifiers::{InstrumentId, VenueOrderId},
-    instruments::BinaryOption,
-    orders::OrderAny,
-};
+use nautilus_model::{identifiers::InstrumentId, instruments::BinaryOption, orders::OrderAny};
 
+use super::{InstrumentDefinitions, context::PrivateState};
 use crate::{
     common::enums::{OrderStatusFilter, PositionSettlementStatus},
     http::{
@@ -43,6 +41,7 @@ use crate::{
             PositionsQuery,
         },
     },
+    providers::KalshiInstrumentProvider,
 };
 
 const RECOVERY_MAX_PAGES: u32 = 100;
@@ -105,14 +104,7 @@ pub(super) async fn collect_snapshot_at(
         ));
     }
 
-    let cutoff = http.get_historical_cutoff().await?;
-
-    if !matches!(cutoff.market_positions_last_updated_ts, Field::Value(_)) {
-        return Err(KalshiHttpError::Parse(
-            "missing position history coverage".into(),
-        ));
-    }
-
+    let cutoff = load_cutoff(http).await?;
     let orders = collect_orders(http, account, None, max_pages).await?;
 
     let retained_fills = collect_fills(
@@ -193,34 +185,39 @@ fn retain_orders(
     Ok(retained_orders)
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum RecoverySource<'a> {
+    Order(&'a Order),
+    Fill(&'a Fill),
+}
+
+type RecoveryObserver<'a> = Option<&'a (dyn Fn(RecoverySource<'_>) + Sync)>;
+
 pub(super) async fn collect_recovery_snapshot(
     http: &KalshiHttpClient,
     account: &AccountQuery,
     start: UnixNanos,
     tracked: &[InstrumentId],
     owned: &[OrderAny],
-    observe_recovery_fill: impl Fn(&Fill) -> Option<VenueOrderId>,
+    observe: RecoveryObserver<'_>,
+    state: &Mutex<PrivateState>,
 ) -> Result<KalshiExecutionSnapshot, KalshiHttpError> {
     use nautilus_model::orders::Order as _;
 
     let max_pages = RECOVERY_MAX_PAGES;
-    let cutoff = http.get_historical_cutoff().await?;
+    let cutoff = load_cutoff(http).await?;
 
-    if !matches!(cutoff.market_positions_last_updated_ts, Field::Value(_)) {
-        return Err(KalshiHttpError::Parse(
-            "missing position history coverage".into(),
-        ));
-    }
+    let mut orders =
+        collect_orders_window(http, account, None, Some(start), max_pages, observe).await?;
 
-    let mut orders = collect_orders_window(http, account, None, Some(start), max_pages).await?;
-
-    let resting = collect_resting_orders(http, account, None, max_pages).await?;
-
+    let resting = collect_resting_orders_observed(http, account, None, max_pages, observe).await?;
     for order in resting.into_values() {
         merge(&mut orders, order.order_id.clone(), order)?;
     }
 
-    let mut fills = collect_fills(
+    let now = get_atomic_clock_realtime().get_time_ns();
+
+    let mut fills = collect_fills_observed(
         http,
         &FillsQuery {
             exchange_index: account.exchange_index,
@@ -228,9 +225,10 @@ pub(super) async fn collect_recovery_snapshot(
             ..Default::default()
         },
         Some(start),
-        get_atomic_clock_realtime().get_time_ns(),
+        (now, now),
         &cutoff,
         max_pages,
+        observe,
     )
     .await?;
 
@@ -243,13 +241,17 @@ pub(super) async fn collect_recovery_snapshot(
                 context.instrument_id().symbol.as_str(),
                 max_pages,
                 &mut orders,
+                observe,
             )
             .await?;
         }
     }
 
     for fill in &fills {
-        observe_recovery_fill(fill);
+        state
+            .lock()
+            .expect("private state lock is not poisoned")
+            .observe_recovery_fill(fill);
         recover_order(
             http,
             account,
@@ -257,18 +259,28 @@ pub(super) async fn collect_recovery_snapshot(
             &fill.ticker,
             max_pages,
             &mut orders,
+            observe,
         )
         .await?;
     }
 
+    let bound_orders = owned.iter().filter_map(|context| {
+        let venue = context.venue_order_id()?;
+        Some((
+            context,
+            orders.get(venue.as_str())?,
+            start.min(context.ts_init()),
+        ))
+    });
+
     recover_order_fills(
         http,
         account,
-        &orders,
-        owned,
+        bound_orders,
         &cutoff,
         &mut fills,
-        observe_recovery_fill,
+        observe,
+        state,
     )
     .await?;
     let orders = retain_orders(orders, &fills, Some(start), owned)?;
@@ -304,6 +316,7 @@ async fn recover_order(
     ticker: &str,
     max_pages: u32,
     orders: &mut HashMap<String, Order>,
+    observe: RecoveryObserver<'_>,
 ) -> Result<(), KalshiHttpError> {
     if orders.contains_key(id) {
         return Ok(());
@@ -312,16 +325,24 @@ async fn recover_order(
     match http.get_order(id).await {
         Ok(response) => {
             validate_order_scope(&response.order, account, false)?;
+
+            if response.order.order_id != id {
+                return Err(KalshiHttpError::Parse(
+                    "order lookup identity mismatch".into(),
+                ));
+            }
+
+            if let Some(observe) = observe {
+                observe(RecoverySource::Order(&response.order));
+            }
+
             merge(orders, response.order.order_id.clone(), response.order)?;
         }
-        Err(
-            KalshiHttpError::Status(404)
-            | KalshiHttpError::Http { status: 404, .. }
-            | KalshiHttpError::Venue { status: 404, .. },
-        ) => {
-            for order in collect_orders(http, account, Some(ticker), max_pages)
-                .await?
-                .into_values()
+        Err(e) if e.is_not_found() => {
+            for order in
+                collect_orders_window(http, account, Some(ticker), None, max_pages, observe)
+                    .await?
+                    .into_values()
             {
                 merge(orders, order.order_id.clone(), order)?;
             }
@@ -332,14 +353,14 @@ async fn recover_order(
     Ok(())
 }
 
-async fn recover_order_fills(
+async fn recover_order_fills<'a>(
     http: &KalshiHttpClient,
     account: &AccountQuery,
-    orders: &HashMap<String, Order>,
-    owned: &[OrderAny],
+    bound_orders: impl Iterator<Item = (&'a OrderAny, &'a Order, UnixNanos)>,
     cutoff: &HistoricalCutoff,
     fills: &mut Vec<Fill>,
-    observe_recovery_fill: impl Fn(&Fill) -> Option<VenueOrderId>,
+    observe: RecoveryObserver<'_>,
+    state: &Mutex<PrivateState>,
 ) -> Result<(), KalshiHttpError> {
     use nautilus_model::orders::Order as _;
     let mut retained: HashMap<_, _> = fills
@@ -347,15 +368,7 @@ async fn recover_order_fills(
         .map(|fill| (fill.fill_id.clone(), fill))
         .collect();
 
-    for context in owned {
-        let Some(id) = context.venue_order_id() else {
-            continue;
-        };
-
-        let Some(order) = orders.get(id.as_str()) else {
-            continue;
-        };
-
+    for (context, order, covered_from) in bound_orders {
         if order.fill_count_fp.0 <= context.filled_qty().as_decimal() {
             continue;
         }
@@ -368,46 +381,39 @@ async fn recover_order_fills(
             ..Default::default()
         };
 
-        for fill in collect_fills(
-            http,
-            &query,
-            Some(context.ts_init()),
-            get_atomic_clock_realtime().get_time_ns(),
-            cutoff,
-            RECOVERY_MAX_PAGES,
-        )
-        .await?
-        {
-            if fill.order_id != order.order_id {
-                continue;
-            }
+        let created = timestamp(&order.created_time)?;
+        let mut end = get_atomic_clock_realtime().get_time_ns();
+        let mut start = created.max(context.ts_init());
+        let mut archive_end = end;
 
-            let expected = observe_recovery_fill(&fill);
-            // An order-scoped read can lag the account-wide attribution for the same fill
-            if let Some(existing) = retained.get_mut(&fill.fill_id)
-                && existing.order_id != fill.order_id
-                && existing.ticker == fill.ticker
-                && let Some(expected) = observe_recovery_fill(existing).or(expected)
-            {
-                let mut attributed = existing.clone();
-                attributed.order_id.clone_from(&fill.order_id);
-                attributed
-                    .subaccount_number
-                    .clone_from(&fill.subaccount_number);
+        loop {
+            let scoped = collect_fills_observed(
+                http,
+                &query,
+                Some(start),
+                (end, archive_end),
+                cutoff,
+                RECOVERY_MAX_PAGES,
+                observe,
+            )
+            .await?;
 
-                if attributed == fill {
-                    if fill.order_id == expected.as_str() {
-                        *existing = fill;
-                        continue;
-                    }
+            let mut state = state.lock().expect("private state lock is not poisoned");
 
-                    if existing.order_id == expected.as_str() {
-                        continue;
-                    }
+            for fill in scoped {
+                if fill.order_id == order.order_id {
+                    merge_order_fill(&mut retained, fill, &mut state)?;
                 }
             }
 
-            merge(&mut retained, fill.fill_id.clone(), fill)?;
+            if start == created || state.order_fills_covered(context, order, retained.values()) {
+                break;
+            }
+
+            // Only the live endpoint can correct attribution by order ID.
+            end = end.min(start);
+            archive_end = end.min(covered_from);
+            start = created;
         }
     }
 
@@ -416,13 +422,61 @@ async fn recover_order_fills(
     Ok(())
 }
 
+fn merge_order_fill(
+    retained: &mut HashMap<String, Fill>,
+    fill: Fill,
+    state: &mut PrivateState,
+) -> Result<(), KalshiHttpError> {
+    let expected = state.observe_recovery_fill(&fill);
+
+    // An order-scoped read can lag the account-wide attribution for the same fill
+    if let Some(existing) = retained.get_mut(&fill.fill_id)
+        && existing.order_id != fill.order_id
+        && existing.ticker == fill.ticker
+        && let Some(expected) = state.observe_recovery_fill(existing).or(expected)
+        && differs_only_in_attribution(existing, &fill)
+    {
+        if fill.order_id == expected.as_str() {
+            *existing = fill;
+            return Ok(());
+        }
+
+        if existing.order_id == expected.as_str() {
+            return Ok(());
+        }
+    }
+
+    merge(retained, fill.fill_id.clone(), fill)
+}
+
+fn differs_only_in_attribution(existing: &Fill, fill: &Fill) -> bool {
+    let mut attributed = existing.clone();
+    attributed.order_id.clone_from(&fill.order_id);
+    attributed
+        .subaccount_number
+        .clone_from(&fill.subaccount_number);
+    attributed == *fill
+}
+
+async fn load_cutoff(http: &KalshiHttpClient) -> Result<HistoricalCutoff, KalshiHttpError> {
+    let cutoff = http.get_historical_cutoff().await?;
+
+    if !matches!(cutoff.market_positions_last_updated_ts, Field::Value(_)) {
+        return Err(KalshiHttpError::Parse(
+            "missing position history coverage".into(),
+        ));
+    }
+
+    Ok(cutoff)
+}
+
 pub(super) async fn collect_orders(
     http: &KalshiHttpClient,
     account: &AccountQuery,
     ticker: Option<&str>,
     max_pages: u32,
 ) -> Result<HashMap<String, Order>, KalshiHttpError> {
-    collect_orders_window(http, account, ticker, None, max_pages).await
+    collect_orders_window(http, account, ticker, None, max_pages, None).await
 }
 
 pub(super) async fn collect_resting_orders(
@@ -430,6 +484,16 @@ pub(super) async fn collect_resting_orders(
     account: &AccountQuery,
     ticker: Option<&str>,
     max_pages: u32,
+) -> Result<HashMap<String, Order>, KalshiHttpError> {
+    collect_resting_orders_observed(http, account, ticker, max_pages, None).await
+}
+
+async fn collect_resting_orders_observed(
+    http: &KalshiHttpClient,
+    account: &AccountQuery,
+    ticker: Option<&str>,
+    max_pages: u32,
+    observe: RecoveryObserver<'_>,
 ) -> Result<HashMap<String, Order>, KalshiHttpError> {
     collect_orders_live(
         http,
@@ -441,6 +505,7 @@ pub(super) async fn collect_resting_orders(
             ..Default::default()
         },
         max_pages,
+        observe,
     )
     .await
 }
@@ -451,6 +516,7 @@ async fn collect_orders_window(
     ticker: Option<&str>,
     start: Option<UnixNanos>,
     max_pages: u32,
+    observe: RecoveryObserver<'_>,
 ) -> Result<HashMap<String, Order>, KalshiHttpError> {
     let min_ts =
         start.map(|start| (start.as_u64() / NANOSECONDS_IN_SECOND).saturating_sub(1) as i64);
@@ -465,6 +531,7 @@ async fn collect_orders_window(
             ..Default::default()
         },
         max_pages,
+        observe,
     )
     .await?;
 
@@ -485,6 +552,8 @@ async fn collect_orders_window(
                 })
                 .await?;
 
+            observe_orders(observe, &page.orders, account, true);
+
             let empty = page.orders.is_empty();
             Ok((page.orders, page.cursor, empty))
         },
@@ -504,8 +573,15 @@ async fn collect_orders_live(
     http: &KalshiHttpClient,
     query: &OrdersQuery,
     max_pages: u32,
+    observe: RecoveryObserver<'_>,
 ) -> Result<HashMap<String, Order>, KalshiHttpError> {
     let mut orders = HashMap::new();
+
+    let account = AccountQuery {
+        subaccount: query.subaccount,
+        exchange_index: query.exchange_index,
+    };
+
     collect_pages(
         max_pages,
         &mut orders,
@@ -519,6 +595,8 @@ async fn collect_orders_live(
                 })
                 .await?;
 
+            observe_orders(observe, &page.orders, &account, false);
+
             let empty = page.orders.is_empty();
             Ok((page.orders, page.cursor, empty))
         },
@@ -526,14 +604,7 @@ async fn collect_orders_live(
     .await?;
 
     for order in orders.values() {
-        validate_order_scope(
-            order,
-            &AccountQuery {
-                subaccount: query.subaccount,
-                exchange_index: query.exchange_index,
-            },
-            false,
-        )?;
+        validate_order_scope(order, &account, false)?;
     }
 
     Ok(orders)
@@ -547,6 +618,27 @@ pub(super) async fn collect_fills(
     cutoff: &HistoricalCutoff,
     max_pages: u32,
 ) -> Result<Vec<Fill>, KalshiHttpError> {
+    collect_fills_observed(
+        http,
+        query,
+        lookback_start,
+        (ts_init, ts_init),
+        cutoff,
+        max_pages,
+        None,
+    )
+    .await
+}
+
+async fn collect_fills_observed(
+    http: &KalshiHttpClient,
+    query: &FillsQuery,
+    lookback_start: Option<UnixNanos>,
+    (ts_init, archive_end): (UnixNanos, UnixNanos),
+    cutoff: &HistoricalCutoff,
+    max_pages: u32,
+    observe: RecoveryObserver<'_>,
+) -> Result<Vec<Fill>, KalshiHttpError> {
     let account = AccountQuery {
         subaccount: query.subaccount,
         exchange_index: query.exchange_index,
@@ -554,70 +646,84 @@ pub(super) async fn collect_fills(
 
     let exchange_index = query.exchange_index;
     let start = lookback_start.map(|value| (value.as_u64() / NANOSECONDS_IN_SECOND) as i64);
-    let end = (ts_init.as_u64() / NANOSECONDS_IN_SECOND + 1) as i64;
+    let end = (ts_init.as_seconds() + 1) as i64;
     let mut fills = HashMap::new();
-    let live_start = Some(
-        start
-            .unwrap_or(0)
-            .max(cutoff.trades_created_ts.as_second())
-            .saturating_sub(1)
-            .max(0),
-    );
-    collect_pages(
-        max_pages,
-        &mut fills,
-        |fill: &Fill| format!("{}:{}", fill.exchange_index, fill.fill_id),
-        |cursor| async move {
-            let page = http
-                .get_fills(&FillsQuery {
-                    ticker: query.ticker.clone(),
-                    order_id: query.order_id.clone(),
-                    cursor,
-                    limit: Some(1000),
-                    min_ts: live_start,
-                    max_ts: Some(end),
-                    subaccount: account.subaccount,
-                    exchange_index,
-                })
-                .await?;
 
-            let empty = page.fills.is_empty();
-            Ok((page.fills, page.cursor, empty))
-        },
-    )
-    .await?;
+    if end >= cutoff.trades_created_ts.as_second()
+        && lookback_start.is_none_or(|start| start <= ts_init)
+    {
+        let live_start = Some(
+            start
+                .unwrap_or(0)
+                .max(cutoff.trades_created_ts.as_second())
+                .saturating_sub(1)
+                .max(0),
+        );
+        collect_pages(
+            max_pages,
+            &mut fills,
+            |fill: &Fill| format!("{}:{}", fill.exchange_index, fill.fill_id),
+            |cursor| async move {
+                let page = http
+                    .get_fills(&FillsQuery {
+                        ticker: query.ticker.clone(),
+                        order_id: query.order_id.clone(),
+                        cursor,
+                        limit: Some(1000),
+                        min_ts: live_start,
+                        max_ts: Some(end),
+                        subaccount: account.subaccount,
+                        exchange_index,
+                    })
+                    .await?;
 
-    for fill in fills.values() {
-        validate_fill_scope(fill, &account, false)?;
+                observe_fills(observe, &page.fills, &account, false);
+
+                let empty = page.fills.is_empty();
+                Ok((page.fills, page.cursor, empty))
+            },
+        )
+        .await?;
+
+        for fill in fills.values() {
+            validate_fill(fill, &account, false)?;
+        }
     }
 
-    let mut archived_fills = HashMap::new();
-    collect_pages(
-        max_pages,
-        &mut archived_fills,
-        |fill: &Fill| format!("{}:{}", fill.exchange_index, fill.fill_id),
-        |cursor| async move {
-            let page = http
-                .get_historical_fills(&HistoryQuery {
-                    ticker: query.ticker.clone(),
-                    cursor,
-                    limit: Some(1000),
-                    min_ts: start.map(|start| start.saturating_sub(1).max(0)),
-                    max_ts: Some(end),
-                    subaccount: account.subaccount,
-                })
-                .await?;
+    if lookback_start.is_none_or(|start| start <= archive_end) {
+        let end = (archive_end.as_seconds() + 1) as i64;
+        let mut archived_fills = HashMap::new();
+        collect_pages(
+            max_pages,
+            &mut archived_fills,
+            |fill: &Fill| format!("{}:{}", fill.exchange_index, fill.fill_id),
+            |cursor| async move {
+                let page = http
+                    .get_historical_fills(&HistoryQuery {
+                        ticker: query.ticker.clone(),
+                        cursor,
+                        limit: Some(1000),
+                        min_ts: start.map(|start| start.saturating_sub(1).max(0)),
+                        max_ts: Some(end),
+                        subaccount: account.subaccount,
+                    })
+                    .await?;
 
-            let empty = page.fills.is_empty();
-            Ok((page.fills, page.cursor, empty))
-        },
-    )
-    .await?;
+                observe_fills(observe, &page.fills, &account, true);
 
-    for fill in archived_fills.into_values() {
-        if validate_fill_scope(&fill, &account, true)? {
-            let key = format!("{}:{}", fill.exchange_index, fill.fill_id);
-            merge(&mut fills, key, fill)?;
+                let empty = page.fills.is_empty();
+                Ok((page.fills, page.cursor, empty))
+            },
+        )
+        .await?;
+
+        for fill in archived_fills.into_values() {
+            if validate_fill(&fill, &account, true)?
+                && timestamp(&fill.created_time)? <= archive_end
+            {
+                let key = format!("{}:{}", fill.exchange_index, fill.fill_id);
+                merge(&mut fills, key, fill)?;
+            }
         }
     }
 
@@ -813,21 +919,46 @@ fn merge<T: PartialEq>(
     Ok(())
 }
 
+fn observe_fills(
+    observe: RecoveryObserver<'_>,
+    fills: &[Fill],
+    account: &AccountQuery,
+    historical: bool,
+) {
+    let Some(observe) = observe else {
+        return;
+    };
+
+    for fill in fills {
+        if matches!(validate_fill_scope(fill, account, historical), Ok(true)) {
+            observe(RecoverySource::Fill(fill));
+        }
+    }
+}
+
+fn observe_orders(
+    observe: RecoveryObserver<'_>,
+    orders: &[Order],
+    account: &AccountQuery,
+    historical: bool,
+) {
+    let Some(observe) = observe else {
+        return;
+    };
+
+    for order in orders {
+        if matches!(validate_order_scope(order, account, historical), Ok(true)) {
+            observe(RecoverySource::Order(order));
+        }
+    }
+}
+
 pub(super) fn validate_order_scope(
     order: &Order,
     account: &AccountQuery,
     archived: bool,
 ) -> Result<bool, KalshiHttpError> {
-    if matches!(order.subaccount_number, Field::Value(value) if i64::from(value) != i64::from(account.subaccount))
-    {
-        return Err(KalshiHttpError::Parse("order subaccount mismatch".into()));
-    }
-
-    if account.subaccount != 0 && !matches!(order.subaccount_number, Field::Value(_)) {
-        return Err(KalshiHttpError::Parse(
-            "missing order subaccount identity".into(),
-        ));
-    }
+    validate_subaccount("order", &order.subaccount_number, account)?;
 
     let Field::Value(shard) = order.exchange_index else {
         return Err(KalshiHttpError::Parse(
@@ -835,16 +966,10 @@ pub(super) fn validate_order_scope(
         ));
     };
 
-    if i64::from(shard) == i64::from(account.exchange_index) {
-        Ok(true)
-    } else if archived {
-        Ok(false)
-    } else {
-        Err(KalshiHttpError::Parse("live order shard mismatch".into()))
-    }
+    validate_shard("order", shard, account, archived)
 }
 
-fn validate_fill_scope(
+fn validate_fill(
     fill: &Fill,
     account: &AccountQuery,
     archived: bool,
@@ -853,23 +978,48 @@ fn validate_fill_scope(
         return Err(KalshiHttpError::Parse("missing fill identity".into()));
     }
 
-    if matches!(fill.subaccount_number, Field::Value(value) if i64::from(value) != i64::from(account.subaccount))
-    {
-        return Err(KalshiHttpError::Parse("fill subaccount mismatch".into()));
-    }
+    validate_fill_scope(fill, account, archived)
+}
 
-    if account.subaccount != 0 && !matches!(fill.subaccount_number, Field::Value(_)) {
-        return Err(KalshiHttpError::Parse(
-            "missing fill subaccount identity".into(),
-        ));
-    }
+fn validate_fill_scope(
+    fill: &Fill,
+    account: &AccountQuery,
+    archived: bool,
+) -> Result<bool, KalshiHttpError> {
+    validate_subaccount("fill", &fill.subaccount_number, account)?;
+    validate_shard("fill", fill.exchange_index, account, archived)
+}
 
-    if i64::from(fill.exchange_index) == i64::from(account.exchange_index) {
+fn validate_subaccount(
+    record: &str,
+    subaccount: &Field<i32>,
+    account: &AccountQuery,
+) -> Result<(), KalshiHttpError> {
+    match subaccount {
+        Field::Value(value) if i64::from(*value) != i64::from(account.subaccount) => Err(
+            KalshiHttpError::Parse(format!("{record} subaccount mismatch")),
+        ),
+        Field::Missing | Field::Null if account.subaccount != 0 => Err(KalshiHttpError::Parse(
+            format!("missing {record} subaccount identity"),
+        )),
+        _ => Ok(()),
+    }
+}
+
+fn validate_shard(
+    record: &str,
+    shard: i32,
+    account: &AccountQuery,
+    archived: bool,
+) -> Result<bool, KalshiHttpError> {
+    if i64::from(shard) == i64::from(account.exchange_index) {
         Ok(true)
     } else if archived {
         Ok(false)
     } else {
-        Err(KalshiHttpError::Parse("live fill shard mismatch".into()))
+        Err(KalshiHttpError::Parse(format!(
+            "live {record} shard mismatch"
+        )))
     }
 }
 
@@ -893,25 +1043,43 @@ pub(super) async fn load_definition(
     ticker: &str,
     ts_init: UnixNanos,
 ) -> anyhow::Result<BinaryOption> {
-    let market = crate::providers::KalshiInstrumentProvider::load_market(http, ticker).await?;
+    let market = KalshiInstrumentProvider::load_market(http, ticker).await?;
     anyhow::ensure!(
         market.ticker == ticker,
         "requested market identity mismatch"
     );
 
-    let event = http
-        .get_event(
-            &market.event_ticker,
-            &crate::http::query::EventQuery {
-                exclude_markets: Some(true),
-                ..Default::default()
-            },
-        )
+    let event = KalshiInstrumentProvider::load_event(http, &market.event_ticker)
         .await?
         .event;
 
     let series = http.get_series(&event.series_ticker).await?.series;
-    crate::providers::KalshiInstrumentProvider::parse(&market, &event, &series, ts_init)
+    KalshiInstrumentProvider::parse(&market, &event, &series, ts_init)
+}
+
+// Keeps an equal or newer definition published while the load was pending, even if the load failed
+pub(super) fn admit_definition(
+    definitions: &InstrumentDefinitions,
+    id: InstrumentId,
+    loaded: anyhow::Result<BinaryOption>,
+    publish: impl FnOnce(&BinaryOption) -> anyhow::Result<()>,
+) -> anyhow::Result<BinaryOption> {
+    let mut definitions = definitions
+        .write()
+        .expect("instrument definitions lock is not poisoned");
+
+    if let Some(current) = definitions.get(&id)
+        && loaded
+            .as_ref()
+            .map_or(true, |loaded| current.ts_init >= loaded.ts_init)
+    {
+        return Ok(current.clone());
+    }
+
+    let definition = loaded?;
+    publish(&definition)?;
+    definitions.insert(id, definition.clone());
+    Ok(definition)
 }
 
 pub(super) fn validate_definition(
@@ -936,6 +1104,33 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    #[tokio::test]
+    async fn recovery_skips_fill_queries_when_start_is_after_snapshot() {
+        use nautilus_core::DurationNanos;
+
+        use crate::config::KalshiDataClientConfig;
+
+        let fixtures: serde_json::Value =
+            serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+        let cutoff: HistoricalCutoff = serde_json::from_value(fixtures["cutoff"].clone()).unwrap();
+        let end = try_datetime_to_unix_nanos(cutoff.trades_created_ts).unwrap();
+        let start = end + DurationNanos::from_secs(3);
+        let http = KalshiHttpClient::new(&KalshiDataClientConfig::default()).unwrap();
+
+        let fills = collect_fills(
+            &http,
+            &FillsQuery::default(),
+            Some(start),
+            end,
+            &cutoff,
+            RECOVERY_MAX_PAGES,
+        )
+        .await
+        .unwrap();
+
+        assert!(fills.is_empty());
+    }
 
     #[rstest]
     #[case(Field::Value(7), None)]

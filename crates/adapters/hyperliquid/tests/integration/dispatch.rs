@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -175,6 +175,7 @@ fn assert_event_types(events: &[ExecutionEvent], expected: &[&str]) {
             ExecutionEvent::Order(OrderEventAny::Rejected(_)) => "Rejected",
             ExecutionEvent::Order(OrderEventAny::Triggered(_)) => "Triggered",
             ExecutionEvent::Order(_) => "OtherOrder",
+            ExecutionEvent::OrderAcknowledged(_) => "OrderAcknowledged",
             ExecutionEvent::OrderSubmittedBatch(_) => "OrderSubmittedBatch",
             ExecutionEvent::OrderAcceptedBatch(_) => "OrderAcceptedBatch",
             ExecutionEvent::OrderCanceledBatch(_) => "OrderCanceledBatch",

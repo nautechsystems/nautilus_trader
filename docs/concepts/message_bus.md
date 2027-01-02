@@ -58,8 +58,12 @@ While the `MessageBus` is a lower-level component that users typically interact 
 `DataActor`, `Strategy`, and `ExecutionAlgorithm` provide typed methods built on top of it:
 
 ```python
-def publish_data(self, data_type: DataType, data: CustomData) -> None:
-def publish_signal(self, name: str, value, ts_event: int = 0) -> None:
+from nautilus_trader.model import CustomData
+from nautilus_trader.model import DataType
+
+
+def publish_data(self, data_type: DataType, data: CustomData) -> None: ...
+def publish_signal(self, name: str, value, ts_event: int = 0) -> None: ...
 ```
 
 These methods publish custom data and signals without exposing the raw message bus to Python.
@@ -212,32 +216,39 @@ from nautilus_trader.model import DataType
 
 
 @dataclass
-class GreeksData:
+class GreeksUpdate:
     delta: float
     gamma: float
     ts_event: int
     ts_init: int
 
 
-data_type = DataType("GreeksData")
+data_type = DataType("GreeksUpdate")
 data = CustomData(
     data_type,
-    GreeksData(
+    GreeksUpdate(
         delta=0.75,
         gamma=0.1,
         ts_event=1_630_000_000_000_000_000,
         ts_init=1_630_000_000_000_000_000,
     ),
 )
-self.publish_data(data_type, data)
 
-self.subscribe_data(data_type)
+
+def on_start(self) -> None:
+    self.subscribe_data(data_type)
 
 
 def on_data(self, data: CustomData) -> None:
     if data.data_type == data_type:
         greeks = data.data
         self.log.info(f"Delta: {greeks.delta}, Gamma: {greeks.gamma}")
+```
+
+Once the subscriber is running, publish the update from another registered component.
+
+```python
+self.publish_data(data_type, data)
 ```
 
 See [Custom data](custom_data.md) for registration and persistence.
@@ -454,13 +465,19 @@ Offloading I/O to a separate task keeps the publishing thread unblocked.
 
 With MessagePack or JSON, Rust-native external egress forwards serializable typed publications:
 
-- Instruments, quotes, trades, bars, book deltas, and variable-depth snapshots.
-- Mark/index/funding updates and option greeks (`OptionGreeks`).
+- Instruments, order book delta batches, variable-depth snapshots, quotes, trades, and bars.
+- Mark prices, index prices, funding rates, and option Greeks (`OptionGreeks`).
 - Account state, portfolio snapshots, order events, position events, and custom data.
 - With the `defi` feature, DeFi blocks, pools, liquidity updates, fee collects, and flash events.
 
-Standalone full order book snapshots, `GreeksData` records, option chain slices, and DeFi pool swaps are not
-forwarded because those types do not implement Serde serialization.
+Direct publications of full order book snapshots, option chain slices, and DeFi pool swaps stay on
+the internal bus. The Rust types `OrderBook`, `OptionChainSlice`, and `PoolSwap` lack Serde's
+`Serialize` implementation.
+
+`GreeksData` implements `Serialize`, but direct publications also stay on the internal bus.
+To forward calculated Greeks,
+[wrap them in `CustomData`](greeks.md#recording-calculated-values). Venue-provided `OptionGreeks`
+has its own external payload type.
 
 When `external_streams` is non-empty, JSON or MessagePack egress also forwards subscription
 commands, trading commands, data requests and replies, and execution mass-status requests. It also forwards
@@ -479,19 +496,19 @@ Book replies preserve all orders, metadata, and each side's unfinished L1 batch 
 is independent of the `sbe` feature. Python processors receive that serialized shape with an added
 `payload_type` field. Unsupported encodings for native requests and replies return an error.
 
-With SBE, Rust-native external egress forwards only these built-in market data payloads with schema codecs:
+The `encoding_market_data` override supports SBE for these payloads:
 
+- Order book delta batches
+- Variable-depth snapshots
 - Quotes
 - Trades
 - Bars
-- Book deltas
-- Variable-depth snapshots
 - Mark price updates
 - Index price updates
 - Funding rate updates
-- Option greeks
+- Option Greeks
 
-Other payload types are dropped with a debug log when SBE is selected.
+Other supported payloads keep their [configured encoding](#encoding).
 
 ## Configuration
 
@@ -615,15 +632,13 @@ These options control Redis stream keys. They do not rewrite the `topic` passed 
 is `True`, Redis egress appends the topic to the stream key. When it is `False`, Redis stores all messages on
 the base stream key and keeps the topic as a message field.
 
-The following options are available for configuring message stream keys:
-
 #### Trader prefix
 
-If the key should begin with the `trader-` prefix.
+Set `use_trader_prefix=False` to omit the `trader-` prefix.
 
 #### Trader ID
 
-If the key should include the trader ID for the node.
+Set `use_trader_id=False` to omit the node's trader ID.
 
 #### Instance ID
 
@@ -633,17 +648,16 @@ identify traders across streams in a multi-node trading system.
 
 #### Streams prefix
 
-The `streams_prefix` string groups all streams for a single trader instance or organizes messages for multiple
-instances. Set the other prefixes to false. Then pass a string to the `streams_prefix` configuration option.
+`streams_prefix` defaults to `"stream"`. It can group streams for a single trader or multiple instances.
+To use this string alone as the base key, disable `use_trader_prefix`, `use_trader_id`, and `use_instance_id`.
 
 #### Stream per topic
 
-Set `stream_per_topic=True` to write a separate stream for each topic. This suits Redis backings, which do not
-support wildcard topics when listening to streams. Set it to `False` to write all messages to the same stream.
+By default, `stream_per_topic=True` writes each topic to `{base_key}:{topic}`. Redis consumers
+must list each exact key in `external_streams`. Wildcards do not match stream keys.
 
-:::info
-Redis does not support wildcard stream topics. For better compatibility with Redis, it is recommended to set this option to False.
-:::
+To consume all topics through one key, set `stream_per_topic=False` on the producer and list the
+base key on the consumer. See the [producer and consumer example](#example-configuration).
 
 ### Types filtering
 
@@ -695,11 +709,13 @@ flowchart TB
 ```
 
 :::info
-Set `LiveDataEngineConfig.external_clients` to the list of `client_id`s representing external streaming
-clients. The `DataEngine` filters out subscription commands for these clients because external streaming
-supplies their subscription data.
+List external data client IDs in `LiveDataEngineConfig.external_clients`. The `DataEngine` publishes
+subscription and unsubscription commands for these clients on `commands.data.{client_id}` instead
+of calling a local adapter. It skips historical requests for these clients. A
+[bar warmup request](actors.md#live-bars-during-bar-requests) to an external client returns an error.
 
-External-client subscriptions register the corresponding streaming payload type for inbound processing.
+Subscriptions register the corresponding streaming payload type for inbound processing when one
+exists. Instrument status, instrument close, and option chain subscriptions register no payload type.
 Managed delta and depth subscriptions also maintain local order books through `BookUpdater`.
 External book subscriptions use the same source-conflict checks as local subscriptions.
 The external stream must deliver a book snapshot before incremental deltas.
@@ -742,11 +758,10 @@ node.run().await?;
 
 #### Consumer node
 
-We configure the `MessageBus` of the consumer node to receive messages from the same `"binance"`
-stream. A `RedisMessageBusConfig` creates ingress from `external_streams`, and `LiveNode::run`
-publishes the received messages onto the node's internal message bus. We declare the client ID
-`"BINANCE_EXT"` as an external data client so the `DataEngine` forwards its data commands externally
-and processes inbound market data on matching topics for cache and managed book updates.
+The consumer reads the `"binance"` stream through `RedisMessageBusConfig` and `external_streams`.
+`LiveNode::run` republishes received messages on the internal bus. Registering `"BINANCE_EXT"`
+as an external data client lets the `DataEngine` forward subscription commands and process inbound
+market data on matching topics for cache and managed book updates.
 
 ```rust
 let data_engine = LiveDataEngineConfig {

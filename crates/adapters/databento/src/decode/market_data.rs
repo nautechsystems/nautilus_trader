@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -744,7 +744,7 @@ pub fn decode_ohlcv_msg(
         ts_event_raw
     };
 
-    let bar = Bar::new(
+    let bar = Bar::new_checked(
         bar_type,
         decode_price_field(msg.open, price_precision, instrument_id, "open")?,
         decode_price_field(msg.high, price_precision, instrument_id, "high")?,
@@ -753,7 +753,7 @@ pub fn decode_ohlcv_msg(
         decode_quantity(msg.volume),
         ts_event,
         ts_init,
-    );
+    )?;
 
     Ok(bar)
 }

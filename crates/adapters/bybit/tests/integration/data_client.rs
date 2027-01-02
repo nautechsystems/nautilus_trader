@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -3256,12 +3256,12 @@ async fn test_data_client_subscribe_book_deltas() {
 }
 
 #[rstest]
-#[case::default_25(None, 25)]
-#[case::explicit_100(Some(100), 100)]
+#[case::default_25(None, "orderbook.25.ETH-26JUN26-16000-P")]
+#[case::explicit_100(Some(100), "orderbook.100.ETH-26JUN26-16000-P")]
 #[tokio::test]
 async fn test_data_client_subscribe_option_book_deltas(
     #[case] depth: Option<usize>,
-    #[case] expected_depth: usize,
+    #[case] expected_topic: &'static str,
 ) {
     let (addr, state) = start_test_server().await.unwrap();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DataEvent>();
@@ -3280,7 +3280,18 @@ async fn test_data_client_subscribe_option_book_deltas(
 
     while rx.try_recv().is_ok() {}
 
+    let symbol = "ETH-26JUN26-16000-P";
     let instrument_id = InstrumentId::from("ETH-26JUN26-16000-P-OPTION.BYBIT");
+    let mut frame = load_test_data("ws_orderbook_snapshot.json");
+    frame["topic"] = expected_topic.into();
+    frame["data"]["s"] = symbol.into();
+    frame["data"]["b"] = json!([["410.2", "1"], ["410.1", "2"]]);
+    frame["data"]["a"] = json!([["410.3", "3"], ["410.4", "4"]]);
+    state
+        .subscription_frames
+        .lock()
+        .await
+        .insert(expected_topic, vec![frame]);
 
     let cmd = SubscribeBookDeltas::new(
         instrument_id,
@@ -3296,14 +3307,14 @@ async fn test_data_client_subscribe_option_book_deltas(
     );
     client.subscribe_book_deltas(cmd).unwrap();
 
-    let expected_topic = format!("orderbook.{expected_depth}.ETH-26JUN26-16000-P");
     wait_until_async(
         || async {
             state
                 .subscription_events
                 .lock()
                 .await
-                .contains(&(expected_topic.clone(), true))
+                .iter()
+                .any(|(topic, subscribed)| topic == expected_topic && *subscribed)
         },
         Duration::from_secs(5),
     )
@@ -3312,9 +3323,10 @@ async fn test_data_client_subscribe_option_book_deltas(
     let snapshot = next_book_deltas(&mut rx).await;
 
     let mut delta = load_test_data("ws_orderbook_delta.json");
-    delta["topic"] = expected_topic.clone().into();
-    delta["data"]["s"] = "ETH-26JUN26-16000-P".into();
-    delta["data"]["b"][0][1] = "2".into();
+    delta["topic"] = expected_topic.into();
+    delta["data"]["s"] = symbol.into();
+    delta["data"]["b"][0] = json!(["410.2", "5"]);
+    delta["data"]["a"][0] = json!(["410.3", "0"]);
     state.stream_updates.lock().await.push(delta);
     let update = next_book_deltas(&mut rx).await;
     let subscription_events = state.subscription_events.lock().await.clone();
@@ -3324,10 +3336,13 @@ async fn test_data_client_subscribe_option_book_deltas(
         .into_iter()
         .filter(|(topic, _)| topic.starts_with("orderbook."))
         .collect();
-    assert_eq!(book_events, [(expected_topic, true)]);
+    assert_eq!(book_events, [(expected_topic.to_string(), true)]);
     assert_eq!(snapshot.instrument_id, instrument_id);
     assert_eq!(snapshot.deltas.len(), 5);
     assert_eq!(snapshot.deltas[0].action, BookAction::Clear);
+    assert_eq!(snapshot.deltas[1].action, BookAction::Add);
+    assert_eq!(snapshot.deltas[1].order.size, Quantity::from("1"));
+    assert_eq!(snapshot.deltas[1].order.size.precision, 0);
     assert!(
         snapshot
             .deltas

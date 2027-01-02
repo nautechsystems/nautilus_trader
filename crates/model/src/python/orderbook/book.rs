@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -26,7 +26,7 @@ use crate::{
     enums::{BookType, OrderSide, OrderStatus},
     identifiers::InstrumentId,
     orderbook::{
-        BookLevel, OrderBook,
+        BookIntegrityError, BookLevel, OrderBook,
         analysis::book_check_integrity,
         own::{OwnOrderBook, validate_accepted_buffer},
     },
@@ -198,22 +198,46 @@ impl OrderBook {
     /// Adds an order to the book after preprocessing based on book type.
     #[pyo3(name = "add")]
     #[pyo3(signature = (order, flags, sequence, ts_event))]
-    fn py_add(&mut self, order: BookOrder, flags: u8, sequence: u64, ts_event: u64) {
+    fn py_add(
+        &mut self,
+        order: BookOrder,
+        flags: u8,
+        sequence: u64,
+        ts_event: u64,
+    ) -> PyResult<()> {
+        ensure_order_side(&order)?;
         self.add(order, flags, sequence, ts_event.into());
+        Ok(())
     }
 
     /// Updates an existing order in the book after preprocessing based on book type.
     #[pyo3(name = "update")]
     #[pyo3(signature = (order, flags, sequence, ts_event))]
-    fn py_update(&mut self, order: BookOrder, flags: u8, sequence: u64, ts_event: u64) {
+    fn py_update(
+        &mut self,
+        order: BookOrder,
+        flags: u8,
+        sequence: u64,
+        ts_event: u64,
+    ) -> PyResult<()> {
+        ensure_order_side(&order)?;
         self.update(order, flags, sequence, ts_event.into());
+        Ok(())
     }
 
     /// Deletes an order from the book after preprocessing based on book type.
     #[pyo3(name = "delete")]
     #[pyo3(signature = (order, flags, sequence, ts_event))]
-    fn py_delete(&mut self, order: BookOrder, flags: u8, sequence: u64, ts_event: u64) {
+    fn py_delete(
+        &mut self,
+        order: BookOrder,
+        flags: u8,
+        sequence: u64,
+        ts_event: u64,
+    ) -> PyResult<()> {
+        ensure_order_side(&order)?;
         self.delete(order, flags, sequence, ts_event.into());
+        Ok(())
     }
 
     /// Clears all orders from both sides of the book.
@@ -602,8 +626,9 @@ impl OrderBook {
 
     /// Simulates fills for an order, returning list of (price, quantity) tuples.
     #[pyo3(name = "simulate_fills")]
-    fn py_simulate_fills(&self, order: &BookOrder) -> Vec<(Price, Quantity)> {
-        self.simulate_fills(order)
+    fn py_simulate_fills(&self, order: &BookOrder) -> PyResult<Vec<(Price, Quantity)>> {
+        ensure_order_side(order)?;
+        Ok(self.simulate_fills(order))
     }
 
     /// Creates an `OrderBookDeltas` snapshot from the current order book state.
@@ -654,6 +679,14 @@ pub fn py_update_book_with_trade_tick(book: &mut OrderBook, trade: &TradeTick) -
     book.update_trade_tick(trade).map_err(to_pyvalue_err)
 }
 
+fn ensure_order_side(order: &BookOrder) -> PyResult<()> {
+    if order.side.is_none() {
+        return Err(to_pyvalue_err(BookIntegrityError::NoOrderSide));
+    }
+
+    Ok(())
+}
+
 fn check_top_float_precision(book: &OrderBook) -> PyResult<()> {
     if let (Some(bid), Some(ask)) = (book.best_bid_price(), book.best_ask_price()) {
         bid.check_float_precision()?;
@@ -695,5 +728,17 @@ mod tests {
         assert_eq!(book.best_bid_size(), Some(bid.size));
         assert_eq!(book.update_count, 1);
         assert_eq!(book.sequence, 1);
+    }
+
+    #[rstest]
+    fn test_python_book_rejects_unspecified_order_side() {
+        let mut book = OrderBook::new(InstrumentId::from("AAPL.XNAS"), BookType::L2_MBP);
+        let order = BookOrder::new(None, Price::from("100.00"), Quantity::from(1), 1);
+
+        assert!(book.py_add(order, 0, 1, 1).is_err());
+        assert!(book.py_update(order, 0, 2, 2).is_err());
+        assert!(book.py_delete(order, 0, 3, 3).is_err());
+        assert!(book.py_simulate_fills(&order).is_err());
+        assert_eq!(book.update_count, 0);
     }
 }

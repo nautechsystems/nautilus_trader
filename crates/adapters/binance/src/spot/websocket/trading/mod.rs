@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -32,7 +32,7 @@
 //!
 //! - Order placement, cancellation, and modification via WebSocket
 //! - SBE-encoded responses for consistency with HTTP client
-//! - Ed25519 and HMAC authentication (auto-detected)
+//! - Ed25519 or HMAC-SHA256 request signing (session logon requires Ed25519)
 //! - Request/response correlation by ID
 //! - Inline user data stream (`session.logon` + `userDataStream.subscribe`)
 

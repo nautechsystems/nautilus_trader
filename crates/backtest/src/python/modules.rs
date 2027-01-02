@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -15,10 +15,14 @@
 
 //! Python bindings and native extractor registry for simulation module types.
 
-use std::sync::LazyLock;
+use std::{
+    any::TypeId,
+    sync::{Arc, LazyLock},
+};
 
 use ahash::AHashMap;
 use jiff::civil::{Time, Weekday};
+use nautilus_common::python::factory::extractor_type_id;
 use nautilus_core::{
     datetime::get_timezone,
     python::{clone_py_object, to_pynotimplemented_err, to_pytype_err, to_pyvalue_err},
@@ -46,37 +50,47 @@ use crate::modules::{
     SimulationModuleResult, fx_rollover::InterestRateRecord,
 };
 
-/// Function pointer for extracting a linked native simulation module from Python.
-pub type SimulationModuleExtractor =
-    for<'py> fn(Python<'py>, &Bound<'py, PyAny>) -> PyResult<SimulationModuleHandle>;
+type SimulationModuleExtractor = Arc<
+    dyn for<'py> Fn(Python<'py>, &Bound<'py, PyAny>) -> PyResult<SimulationModuleHandle>
+        + Send
+        + Sync,
+>;
 
-static SIMULATION_MODULE_EXTRACTORS: LazyLock<Mutex<AHashMap<usize, SimulationModuleExtractor>>> =
-    LazyLock::new(|| Mutex::new(AHashMap::new()));
+static SIMULATION_MODULE_EXTRACTORS: LazyLock<
+    Mutex<AHashMap<usize, (TypeId, SimulationModuleExtractor)>>,
+> = LazyLock::new(|| Mutex::new(AHashMap::new()));
 
 /// Registers an extractor for a linked native simulation module Python class.
 ///
 /// Registering the same function for the same Python type more than once succeeds without change.
+/// Pass the function itself, see [`extractor_type_id`].
 ///
 /// # Errors
 ///
 /// Returns an error if a different extractor is already registered for `T`.
 pub fn register_simulation_module_extractor<T: PyClass>(
     py: Python<'_>,
-    extractor: SimulationModuleExtractor,
+    extractor: impl for<'py> Fn(Python<'py>, &Bound<'py, PyAny>) -> PyResult<SimulationModuleHandle>
+    + Send
+    + Sync
+    + 'static,
 ) -> anyhow::Result<()> {
+    let extractor_id = extractor_type_id(&extractor);
     let type_object = py.get_type::<T>();
     let type_id = type_object.as_ptr() as usize;
     let type_name = type_object.name()?;
     let mut extractors = SIMULATION_MODULE_EXTRACTORS.lock();
-    if let Some(registered) = extractors.get(&type_id) {
-        if std::ptr::fn_addr_eq(*registered, extractor) {
+    if let Some((registered_id, _)) = extractors.get(&type_id) {
+        if *registered_id == extractor_id {
             return Ok(());
         }
+
         anyhow::bail!(
             "A different simulation module extractor is already registered for '{type_name}'"
         );
     }
-    extractors.insert(type_id, extractor);
+
+    extractors.insert(type_id, (extractor_id, Arc::new(extractor)));
     Ok(())
 }
 
@@ -377,7 +391,10 @@ pub fn pyobject_to_simulation_module_handle(
 
     let type_object = obj.get_type();
     let type_id = type_object.as_ptr() as usize;
-    let extractor = SIMULATION_MODULE_EXTRACTORS.lock().get(&type_id).copied();
+    let extractor = SIMULATION_MODULE_EXTRACTORS
+        .lock()
+        .get(&type_id)
+        .map(|(_, extractor)| Arc::clone(extractor));
 
     if let Some(extractor) = extractor {
         return extractor(py, obj);

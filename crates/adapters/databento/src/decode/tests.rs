@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -1158,6 +1158,24 @@ fn test_decode_ohlcv_msg() {
         UnixNanos::from(msg.hd.ts_event) + BAR_CLOSE_ADJUSTMENT_1S
     ); // timestamp_on_close=true
     assert_eq!(bar.ts_init, 0); // ts_init was Some(0)
+}
+
+#[rstest]
+fn test_decode_ohlcv_msg_with_partial_undef_price_returns_error() {
+    let msg = dbn::OhlcvMsg {
+        hd: dbn::RecordHeader::new::<dbn::OhlcvMsg>(dbn::rtype::OHLCV_1S, 1, 1, 1_000_000_000),
+        open: 100 * 1_000_000_000,
+        high: dbn::UNDEF_PRICE,
+        low: 99 * 1_000_000_000,
+        close: 101 * 1_000_000_000,
+        volume: 10,
+    };
+
+    let instrument_id = InstrumentId::from("ESM4.GLBX");
+    let err = decode_ohlcv_msg(&msg, instrument_id, 2, Some(0.into()), true)
+        .expect_err("partially undefined OHLCV prices must return an error instead of panicking");
+
+    assert!(err.to_string().contains("same precision"));
 }
 
 #[rstest]

@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -902,6 +902,7 @@ mod tests {
             cancel_reason: String::new(),
             reject_reason: String::new(),
             total_value_after_fees: String::new(),
+            limit_price: None,
         };
         update.creation_time = String::new();
 
@@ -1023,6 +1024,7 @@ mod tests {
             cancel_reason: String::new(),
             reject_reason: String::new(),
             total_value_after_fees: String::new(),
+            limit_price: None,
         };
 
         let instrument = test_instrument();

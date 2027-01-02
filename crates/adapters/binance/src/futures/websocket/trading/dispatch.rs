@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -300,6 +300,7 @@ mod tests {
                 client_order_id: ClientOrderId::from("TEST"),
                 venue_order_id: Some(VenueOrderId::from("12345")),
                 operation: PendingOperation::Cancel,
+                cancel_identity: None,
             },
         );
 
@@ -359,6 +360,7 @@ mod tests {
                 client_order_id,
                 venue_order_id: None,
                 operation: PendingOperation::Place,
+                cancel_identity: None,
             },
         );
 
@@ -425,6 +427,7 @@ mod tests {
                 client_order_id,
                 venue_order_id: None,
                 operation: PendingOperation::Place,
+                cancel_identity: None,
             },
         );
 

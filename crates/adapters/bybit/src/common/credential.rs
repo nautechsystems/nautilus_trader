@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -20,7 +20,11 @@
 use std::fmt::Debug;
 
 use aws_lc_rs::hmac;
-use nautilus_core::{env::resolve_env_var_pair, hex, string::secret::REDACTED};
+use nautilus_core::{
+    env::resolve_env_var_pair,
+    hex,
+    string::secret::{REDACTED, SecretString},
+};
 use zeroize::ZeroizeOnDrop;
 
 use crate::common::enums::BybitEnvironment;
@@ -39,8 +43,8 @@ pub fn credential_env_vars(environment: BybitEnvironment) -> (&'static str, &'st
 /// API credentials required for signing Bybit REST requests.
 #[derive(Clone, ZeroizeOnDrop)]
 pub struct Credential {
-    api_key: Box<str>,
-    api_secret: Box<[u8]>,
+    api_key: SecretString,
+    api_secret: SecretString,
 }
 
 impl Debug for Credential {
@@ -72,23 +76,23 @@ impl Credential {
     #[must_use]
     pub fn new(api_key: impl Into<String>, api_secret: impl Into<String>) -> Self {
         Self {
-            api_key: api_key.into().into_boxed_str(),
-            api_secret: api_secret.into().into_bytes().into_boxed_slice(),
+            api_key: SecretString::from(api_key.into()),
+            api_secret: SecretString::from(api_secret.into()),
         }
     }
 
     /// Returns the API key associated with this credential.
     #[must_use]
     pub fn api_key(&self) -> &str {
-        &self.api_key
+        self.api_key.expose_secret()
     }
 
-    /// Returns the API secret when it is valid UTF-8.
+    /// Returns the API secret.
     ///
     /// Use only to decide whether a URL origin contains this secret. Do not log the result.
     #[must_use]
-    pub(crate) fn api_secret_str(&self) -> Option<&str> {
-        std::str::from_utf8(&self.api_secret).ok()
+    pub(crate) fn api_secret_str(&self) -> &str {
+        self.api_secret.expose_secret()
     }
 
     /// Returns a masked version of the API key for logging purposes.
@@ -97,7 +101,7 @@ impl Credential {
     /// For keys shorter than 8 characters, shows asterisks only.
     #[must_use]
     pub fn api_key_masked(&self) -> String {
-        nautilus_core::string::secret::mask_api_key(&self.api_key)
+        nautilus_core::string::secret::mask_api_key(self.api_key())
     }
 
     /// Produces the Bybit WebSocket authentication signature for the provided expiry timestamp.
@@ -106,7 +110,12 @@ impl Credential {
     #[must_use]
     pub fn sign_websocket_auth(&self, expires: i64) -> String {
         let message = format!("GET/realtime{expires}");
-        let key = hmac::Key::new(hmac::HMAC_SHA256, &self.api_secret);
+
+        let key = hmac::Key::new(
+            hmac::HMAC_SHA256,
+            self.api_secret.expose_secret().as_bytes(),
+        );
+
         let tag = hmac::sign(&key, message.as_bytes());
         hex::encode(tag.as_ref())
     }
@@ -126,18 +135,22 @@ impl Credential {
         let recv_window = recv_window_ms.to_string();
         let payload_len = payload.map_or(0_usize, str::len);
         let mut message = String::with_capacity(
-            timestamp.len() + self.api_key.len() + recv_window.len() + payload_len,
+            timestamp.len() + self.api_key().len() + recv_window.len() + payload_len,
         );
 
         message.push_str(timestamp);
-        message.push_str(&self.api_key);
+        message.push_str(self.api_key());
         message.push_str(&recv_window);
 
         if let Some(payload) = payload {
             message.push_str(payload);
         }
 
-        let key = hmac::Key::new(hmac::HMAC_SHA256, &self.api_secret);
+        let key = hmac::Key::new(
+            hmac::HMAC_SHA256,
+            self.api_secret.expose_secret().as_bytes(),
+        );
+
         let tag = hmac::sign(&key, message.as_bytes());
         hex::encode(tag.as_ref())
     }
@@ -200,6 +213,30 @@ mod tests {
         assert_eq!(
             signature,
             "bacffe7500499eb829bb58c45d36d1b3e5ac67c14eaeba91df5e99ccee013925"
+        );
+    }
+
+    #[rstest]
+    fn test_credential_retains_secret_allocations() {
+        let values = ["test-api-key", "test-api-secret"];
+
+        let secrets = values.map(|value| {
+            let mut secret = String::with_capacity(256);
+            secret.push_str(value);
+            secret
+        });
+
+        let allocations = secrets.each_ref().map(|s| (s.as_ptr(), s.capacity()));
+        let [api_key, api_secret] = secrets;
+
+        let mut credential = Credential::new(api_key, api_secret);
+        let retained = [&mut credential.api_key, &mut credential.api_secret]
+            .map(|secret| std::mem::take(secret).into_inner());
+
+        assert_eq!(retained, values);
+        assert_eq!(
+            retained.each_ref().map(|s| (s.as_ptr(), s.capacity())),
+            allocations
         );
     }
 

@@ -105,18 +105,21 @@ toml = { workspace = true }
 [[bin]]
 name = "coinbase-http-public"
 path = "bin/http_public.rs"
+required-features = ["examples"]
 doc = false
 test = false
 
 [[bin]]
 name = "coinbase-cancel-all-open"
 path = "bin/cancel_all_open.rs"
+required-features = ["examples"]
 doc = false
 test = false
 
 [[bin]]
 name = "coinbase-http-private"
 path = "bin/http_private.rs"
+required-features = ["examples"]
 doc = false
 test = false
 

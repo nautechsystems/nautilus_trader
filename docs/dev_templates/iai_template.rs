@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -15,17 +15,36 @@
 
 //! iai benchmark template.
 //!
-//! Copy this file into `crates/<my_crate>/benches/` and adjust names and
-//! imports.
+//! Copy this file into the target crate's `benches/` directory, for example
+//! `crates/core/benches/sum_bytes_iai.rs`. Replace `bench_sum_bytes` with a function that takes no
+//! arguments. Adjust the names and imports to match.
+//!
+//! In the crate's `Cargo.toml`, add `iai = { workspace = true }` under `[dev-dependencies]`
+//! if missing, then register the benchmark.
+//!
+//! ```toml
+//! [[bench]]
+//! name = "sum_bytes_iai"
+//! path = "benches/sum_bytes_iai.rs"
+//! harness = false
+//! ```
+//!
+//! Use a Linux host with Valgrind and `setarch` installed. The host must allow iai to run
+//! `setarch -R` to disable address space layout randomization for the benchmark process.
+//!
+//! Run the example from the workspace root with cache simulation enabled so Cachegrind
+//! reports the counters iai requires.
+//!
+//! ```bash
+//! VALGRIND_OPTS="${VALGRIND_OPTS:+$VALGRIND_OPTS }--cachegrind:cache-sim=yes" \
+//!     cargo bench -p nautilus-core --bench sum_bytes_iai
+//! ```
 
 use std::hint::black_box;
 
-// Replace `fast_add` with the real function you want to measure.
-
-fn fast_add() -> i32 {
-    let a = black_box(1);
-    let b = black_box(2);
-    a + b
+fn bench_sum_bytes() -> usize {
+    let input = black_box(&[1_u8; 256]);
+    input.iter().map(|&byte| usize::from(byte)).sum()
 }
 
-iai::main!(fast_add);
+iai::main!(bench_sum_bytes);

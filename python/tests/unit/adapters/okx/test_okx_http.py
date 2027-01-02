@@ -1,5 +1,5 @@
 # -------------------------------------------------------------------------------------------------
-#  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+#  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 #  https://nautechsystems.io
 #
 #  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -13,14 +13,19 @@
 #  limitations under the License.
 # -------------------------------------------------------------------------------------------------
 """
-Tests cash-spot algo quantity denomination.
+Tests the OKX HTTP client through its Python bindings.
 """
 
 import json
 from collections.abc import Iterator
+from decimal import Decimal
 from http.server import BaseHTTPRequestHandler
 from http.server import ThreadingHTTPServer
+from pathlib import Path
 from threading import Thread
+from urllib.parse import SplitResult
+from urllib.parse import parse_qs
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -88,6 +93,50 @@ def algo_requests() -> Iterator[tuple[OKXHttpClient, list[dict[str, object]]]]:
         server.shutdown()
         server.server_close()
         thread.join()
+
+
+@pytest.fixture
+def funding_requests() -> Iterator[tuple[OKXHttpClient, list[tuple[SplitResult, bool]]]]:
+    """
+    Serve the OKX funding history fixture and capture the request.
+    """
+    fixture = (
+        Path(__file__).resolve().parents[5]
+        / "crates/adapters/okx/test_data/http_get_funding_rate_history.json"
+    ).read_bytes()
+    requests = []
+
+    class FundingHistoryHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            has_auth = any(name.lower().startswith("ok-access-") for name in self.headers)
+            requests.append((urlsplit(self.path), has_auth))
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(fixture)))
+            self.end_headers()
+            self.wfile.write(fixture)
+
+        def log_message(self, _format: str, *_args: object) -> None:
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), FundingHistoryHandler) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        try:
+            yield (
+                OKXHttpClient(
+                    api_key="test_key",
+                    api_secret="test_secret",
+                    api_passphrase="test_passphrase",
+                    base_url=f"http://127.0.0.1:{server.server_port}",
+                    max_retries=0,
+                ),
+                requests,
+            )
+        finally:
+            server.shutdown()
+            thread.join()
 
 
 @pytest.mark.parametrize(
@@ -171,3 +220,49 @@ async def test_place_algo_order_rejects_spot_quote_sell(algo_requests) -> None:
         )
 
     assert requests == []
+
+
+@pytest.mark.asyncio
+async def test_request_funding_rates_returns_realized_history(funding_requests) -> None:
+    """
+    Exposes realized rates and settlement metadata in chronological order.
+    """
+    client, requests = funding_requests
+    instrument_id = InstrumentId.from_str("BTC-USDT-SWAP.OKX")
+    rates = await client.request_funding_rates(instrument_id, limit=10)
+
+    assert [(url.path, parse_qs(url.query), has_auth) for url, has_auth in requests] == [
+        (
+            "/api/v5/public/funding-rate-history",
+            {"instId": ["BTC-USDT-SWAP"], "limit": ["10"]},
+            False,
+        ),
+    ]
+    assert [
+        (
+            rate.instrument_id,
+            rate.rate,
+            rate.interval,
+            rate.next_funding_ns,
+            rate.ts_event,
+            rate.ts_init,
+        )
+        for rate in rates
+    ] == [
+        (
+            instrument_id,
+            Decimal("-0.00002"),
+            None,
+            None,
+            1_704_038_400_000_000_000,
+            1_704_038_400_000_000_000,
+        ),
+        (
+            instrument_id,
+            Decimal("0.00015"),
+            480,
+            None,
+            1_704_067_200_000_000_000,
+            1_704_067_200_000_000_000,
+        ),
+    ]

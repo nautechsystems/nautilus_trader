@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -648,6 +648,30 @@ pub(super) struct Shared {
     pub ready: AtomicBool,
     pub ready_notify: tokio::sync::Notify,
     pub events: tokio::sync::mpsc::UnboundedSender<KalshiWsEvent>,
+}
+
+impl Shared {
+    pub(super) fn is_desired(&self, topic: &str) -> bool {
+        self.state
+            .lock()
+            .expect("client state lock is not poisoned")
+            .desired
+            .contains_key(topic)
+    }
+
+    pub(super) fn confirm_desired(&self, topic: &str, args: &KalshiSubscription) {
+        let desired = self
+            .state
+            .lock()
+            .expect("client state lock is not poisoned")
+            .desired
+            .get(topic)
+            == Some(args);
+
+        if desired {
+            self.subscriptions.confirm_subscribe(topic);
+        }
+    }
 }
 
 #[derive(Default)]

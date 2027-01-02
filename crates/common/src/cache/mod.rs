@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -64,6 +64,8 @@ use std::{
 
 use ahash::{AHashMap, AHashSet};
 pub use api::CacheApi; // Re-export
+#[doc(hidden)]
+pub use api::CacheApiBackend; // Re-export
 use bounded::BoundedVecDeque;
 use bytes::Bytes;
 pub use config::CacheConfig; // Re-export
@@ -2484,14 +2486,27 @@ impl Cache {
     /// Each data type topic has its own history, limited by `CacheConfig::data_capacity`.
     /// This operation updates memory only.
     pub fn add_custom_data(&mut self, data: CustomData) {
+        let _ = self.add_custom_data_returning_evicted(data);
+    }
+
+    pub(crate) fn add_custom_data_returning_evicted(
+        &mut self,
+        data: CustomData,
+    ) -> Option<CustomData> {
         if let Some(history) = self.custom_data.get_mut(&data.data_type) {
-            history.push_front(data);
+            history.push_front_evicting(data)
         } else {
             let data_type = data.data_type.clone();
             let mut history = BoundedVecDeque::new(self.config.data_capacity);
             history.push_front(data);
             self.custom_data.insert(data_type, history);
+            None
         }
+    }
+
+    #[cfg(feature = "python")]
+    pub(crate) fn take_custom_data(&mut self) -> AHashMap<DataType, BoundedVecDeque<CustomData>> {
+        std::mem::take(&mut self.custom_data)
     }
 
     /// Adds the `greeks` data to the cache.

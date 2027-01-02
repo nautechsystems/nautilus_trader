@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -85,10 +85,10 @@ use crate::{
             HyperliquidProductType, HyperliquidSide,
         },
         parse::{
-            bar_type_to_interval, cache_alias_for_symbol, derive_trigger_limit_price,
-            determine_order_list_grouping, extract_inner_error, format_outcome_nautilus_symbol,
-            history_bounds_to_nanos, normalize_or_validate_wire_price,
-            order_to_hyperliquid_request_with_optional_decimals,
+            account_state_info, bar_type_to_interval, cache_alias_for_symbol,
+            derive_trigger_limit_price, determine_order_list_grouping, extract_inner_error,
+            format_outcome_nautilus_symbol, history_bounds_to_nanos,
+            normalize_or_validate_wire_price, order_to_hyperliquid_request_with_optional_decimals,
             outcome_token_from_nautilus_symbol, parse_combined_account_balances_and_margins,
             parse_outcome_nautilus_symbol, parse_outcome_symbol, parse_spot_account_balances,
             parse_trigger_order_type, parse_trigger_order_type_label,
@@ -4132,6 +4132,7 @@ impl HyperliquidHttpClient {
             parse_combined_account_balances_and_margins(&perp_state, &spot_state, abstraction)
                 .map_err(|e| Error::decode(e.to_string()))?;
 
+        let info = account_state_info(abstraction);
         Ok(AccountState::new(
             account_id,
             AccountType::Margin,
@@ -4142,7 +4143,8 @@ impl HyperliquidHttpClient {
             ts_init,
             ts_init,
             None,
-        ))
+        )
+        .with_info(info))
     }
 
     /// Request spot token balances for a user.

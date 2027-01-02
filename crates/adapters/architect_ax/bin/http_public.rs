@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -20,7 +20,7 @@
 //!
 //! Usage:
 //! ```bash
-//! cargo run --bin ax-http-public -p nautilus-architect-ax
+//! cargo run --bin ax-http-public --features examples -p nautilus-architect-ax
 //! ```
 
 use nautilus_architect_ax::{common::enums::AxEnvironment, http::client::AxRawHttpClient};

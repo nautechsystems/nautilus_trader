@@ -4,6 +4,10 @@ Nautilus provides two Rust APIs for backtesting: `BacktestEngine`
 (low-level) and `BacktestNode` (high-level with catalog streaming). This
 guide covers both.
 
+Both examples use `OmsType::Hedging` to match the runnable programs. `EmaCross` submits alternating
+buy and sell orders without specifying a position ID, so opposite fills open separate positions.
+Use `OmsType::Netting` if you want equal-sized opposite fills to close the position.
+
 For background on backtesting concepts, fill models, and matching engine
 behavior, see the [Backtesting](../concepts/backtesting/) concept guide.
 For project setup and feature flags, see the
@@ -75,12 +79,17 @@ Override any default by chaining setters, e.g. `.reject_stop_orders(false)` or
 
 ### 3. Add instruments and data
 
-Use the `generate_quotes` function from `engine_ema_cross.rs` below. It returns
-`Vec<Data>`. To use your own typed quotes, wrap each tick in `Data::Quote`.
+Copy both `quote` and `generate_quotes` from
+[`engine_ema_cross.rs` for 0.71.0](https://github.com/nautechsystems/nautilus_trader/blob/v2.0.0rc12/crates/backtest/examples/engine_ema_cross.rs).
+The generator calls `quote` to build each element of its `Vec<Data>`. To use your own typed
+quotes, wrap each tick in `Data::Quote`.
 
 ```rust
-use nautilus_model::instruments::{
-    Instrument, InstrumentAny, stubs::audusd_sim,
+use nautilus_model::{
+    data::{Data, QuoteTick},
+    identifiers::InstrumentId,
+    instruments::{Instrument, InstrumentAny, stubs::audusd_sim},
+    types::{Price, Quantity},
 };
 
 let instrument = InstrumentAny::CurrencyPair(audusd_sim());
@@ -94,7 +103,6 @@ engine.add_data(data, None, true, true)?;
 ### 4. Register a strategy and run
 
 ```rust
-use nautilus_model::types::Quantity;
 use nautilus_trading::examples::strategies::EmaCross;
 
 let strategy = EmaCross::new(
@@ -125,13 +133,17 @@ configurable chunk sizes. Requires the `streaming` feature on
 
 ### 1. Write data to a catalog
 
-Use the `generate_quotes` function from `node_ema_cross.rs` below. It returns
-`Vec<QuoteTick>` for the typed catalog writer.
+Copy the `generate_quotes` function from
+[`node_ema_cross.rs` for 0.71.0](https://github.com/nautechsystems/nautilus_trader/blob/v2.0.0rc12/crates/backtest/examples/node_ema_cross.rs).
+It returns `Vec<QuoteTick>` for the typed catalog writer.
 
 ```rust
 use anyhow::Context;
-use nautilus_model::instruments::{
-    Instrument, InstrumentAny, stubs::audusd_sim,
+use nautilus_model::{
+    data::QuoteTick,
+    identifiers::InstrumentId,
+    instruments::{Instrument, InstrumentAny, stubs::audusd_sim},
+    types::{Price, Quantity},
 };
 use nautilus_persistence::backend::parquet::catalog::ParquetDataCatalog;
 use tempfile::TempDir;
@@ -190,7 +202,6 @@ let run_config = BacktestRunConfig::builder()
 
 ```rust
 use nautilus_backtest::node::BacktestNode;
-use nautilus_model::types::Quantity;
 use nautilus_trading::examples::strategies::EmaCross;
 
 let mut node = BacktestNode::new(vec![run_config])?;

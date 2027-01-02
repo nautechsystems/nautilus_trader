@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -19,7 +19,7 @@ use std::{
     collections::HashMap,
     fmt::Debug,
     num::NonZeroUsize,
-    rc::Rc,
+    rc::{Rc, Weak},
     sync::Arc,
 };
 
@@ -48,28 +48,34 @@ use nautilus_model::{
 use serde::{Deserialize, Serialize};
 use ustr::Ustr;
 
+#[cfg(feature = "live")]
+use super::binding::DataActorSocketReconnectBinding;
 #[cfg(feature = "defi")]
 use super::binding::{
     DataActorBlockBinding, DataActorPoolBinding, DataActorPoolFeeCollectBinding,
     DataActorPoolFlashBinding, DataActorPoolLiquidityUpdateBinding, DataActorPoolSwapBinding,
 };
-#[cfg(feature = "python")]
-use super::registry::registration_identity;
 use super::{
     Actor,
+    access::{ActorAccessError, ActorGuard, BorrowAddressGuard, is_component_busy_sync},
     binding::{
         DataActorBarBinding, DataActorBinding, DataActorBookDeltaBinding,
-        DataActorBookDepthBinding, DataActorBookIntervalBinding, DataActorCustomDataBinding,
-        DataActorFundingRateBinding, DataActorIndexPriceBinding, DataActorInstrumentBinding,
-        DataActorInstrumentCloseBinding, DataActorInstrumentStatusBinding,
-        DataActorInstrumentsBinding, DataActorMarkPriceBinding, DataActorOptionChainBinding,
-        DataActorOptionGreeksBinding, DataActorQuoteBinding, DataActorQuoteUnsubscribeBinding,
+        DataActorBookDepthBinding, DataActorBookIntervalBinding, DataActorCacheBinding,
+        DataActorComponentStateBinding, DataActorConfigBinding, DataActorCustomDataBinding,
+        DataActorFundingRateBinding, DataActorIdentityBinding, DataActorIndexPriceBinding,
+        DataActorInstrumentBinding, DataActorInstrumentCloseBinding,
+        DataActorInstrumentStatusBinding, DataActorInstrumentsBinding, DataActorMarkPriceBinding,
+        DataActorOptionChainBinding, DataActorOptionGreeksBinding, DataActorPublishBinding,
+        DataActorQueueStateBinding, DataActorQuoteBinding, DataActorQuoteUnsubscribeBinding,
+        DataActorRequestBinding, DataActorRequestGroupBinding, DataActorSignalBinding,
+        DataActorSocketStateBinding, DataActorSyntheticBinding, DataActorSystemBinding,
         DataActorTradeBinding,
     },
     dispatch::queued,
     indicators::{Indicators, SharedActorIndicator},
     registry::{
-        ActorEntry, actor_exists, advance_lifecycle, reserve_actor, try_get_actor_unchecked,
+        ActorEntry, actor_exists, advance_lifecycle, get_actor, registration_identity,
+        registration_identity_for_address, reserve_actor, try_get_actor_unchecked,
     },
     storage::Payload,
     warmup_buffer::{BarReplay, BarWarmupBuffer},
@@ -83,7 +89,11 @@ use crate::{
     actor::requests::{RequestLifecycle, ResponseScope},
     cache::{Cache, CacheApi},
     clock::{Clock, ClockApi},
-    component::{Component, ComponentAccessError, DetachedHook, Lifecycle, Retired},
+    component::{
+        ActiveComponentGuard, Component, ComponentAccessError, DetachedHook, Lifecycle,
+        LifecycleStepGuard, Retired, ensure_component_state_bus_available, is_active_component,
+        publish_component_state_changed, short_type_name, with_component_borrow,
+    },
     enums::{ComponentState, ComponentTrigger},
     logging::{CMD, RECV, SEND},
     messages::{
@@ -107,7 +117,7 @@ use crate::{
             ensure_routable_bar_types, ensure_routable_instrument_ids, ensure_subscription_routes,
             ensure_valid_quote_bar_params, is_parent_subscription, quote_routing,
         },
-        system::{QueueStateChanged, ShutdownSystem, SocketStateChanged},
+        system::{ComponentStateChanged, QueueStateChanged, ShutdownSystem, SocketStateChanged},
     },
     msgbus::{
         self, MStr, Pattern, ShareableMessageHandler, Topic, TypedHandler, get_message_bus,
@@ -305,11 +315,13 @@ pub trait DataActorNative {
 /// Defines lifecycle callbacks, data handlers, and subscription/request
 /// methods for data actors.
 ///
-/// Default methods backed only by the native runtime carry explicit
-/// [`DataActorNative`] and [`Component`] bounds. Actors without a native core can
-/// implement custom bindings for identity, clock access, and subscribing to and
-/// unsubscribing from market and custom data streams. The streaming method
-/// documentation describes the native bindings.
+/// - **Native runtime methods**: Default methods backed only by the native runtime carry
+///   explicit [`DataActorNative`] and [`Component`] bounds.
+/// - **Core-free bindings**: Actors without a native core can implement custom bindings for
+///   identity, configuration, clock access, cache access, system control, publishing,
+///   synthetics, subscriptions, data requests, and request groups.
+/// - **Documentation**: Facade and [`DataActorCore`] method documentation describes the native
+///   bindings.
 pub trait DataActor {
     /// Returns the actor ID.
     ///
@@ -326,25 +338,25 @@ pub trait DataActor {
     /// Returns the trader ID this actor is registered to.
     fn trader_id(&self) -> Option<TraderId>
     where
-        Self: DataActorNative,
+        Self: DataActorIdentityBinding,
     {
-        self.core().trader_id()
+        self.binding_trader_id()
     }
 
     /// Returns whether the actor is registered with a trader.
     fn is_registered(&self) -> bool
     where
-        Self: DataActorNative,
+        Self: DataActorIdentityBinding,
     {
-        self.core().is_registered()
+        self.binding_is_registered()
     }
 
     /// Returns the actor configuration.
     fn config(&self) -> &DataActorConfig
     where
-        Self: DataActorNative,
+        Self: DataActorConfigBinding,
     {
-        &self.core().config
+        self.binding_config()
     }
 
     /// Actions to be performed when the actor state is saved.
@@ -476,6 +488,16 @@ pub trait DataActor {
     /// Returns an error if handling the signal fails.
     #[allow(unused_variables)]
     fn on_signal(&mut self, signal: &Signal) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    /// Actions to be performed when receiving a component state change.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if handling the component state change fails.
+    #[allow(unused_variables)]
+    fn on_component_state(&mut self, event: &ComponentStateChanged) -> anyhow::Result<()> {
         Ok(())
     }
 
@@ -818,11 +840,16 @@ pub trait DataActor {
     }
 
     /// Returns the user-facing cache API.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the native actor is unregistered or a callback-scoped binding is
+    /// used outside an active callback.
     fn cache(&self) -> CacheApi<'_>
     where
-        Self: DataActorNative,
+        Self: DataActorCacheBinding,
     {
-        self.core().cache_api()
+        self.binding_cache()
     }
 
     /// Sends a shutdown command to the system with an optional reason.
@@ -832,9 +859,9 @@ pub trait DataActor {
     /// Panics if the actor is not registered or has no trader ID.
     fn shutdown_system(&self, reason: Option<String>)
     where
-        Self: DataActorNative,
+        Self: DataActorSystemBinding,
     {
-        self.core().shutdown_system(reason);
+        self.binding_shutdown_system(reason);
     }
 
     /// Publishes `data` on the message bus under the topic derived from `data_type`.
@@ -847,9 +874,9 @@ pub trait DataActor {
     /// Panics if the actor is not registered with a trader.
     fn publish_data(&self, data_type: &DataType, data: &CustomData)
     where
-        Self: DataActorNative,
+        Self: DataActorPublishBinding,
     {
-        self.core().publish_data(data_type, data);
+        self.binding_publish_data(data_type, data);
     }
 
     /// Publishes a [`Signal`] constructed from `name` and `value`.
@@ -859,9 +886,9 @@ pub trait DataActor {
     /// Panics if the actor is not registered with a trader.
     fn publish_signal(&self, name: &str, value: String, ts_event: UnixNanos)
     where
-        Self: DataActorNative,
+        Self: DataActorPublishBinding,
     {
-        self.core().publish_signal(name, value, ts_event);
+        self.binding_publish_signal(name, value, ts_event);
     }
 
     // panics-doc-ok
@@ -879,9 +906,9 @@ pub trait DataActor {
     /// Panics if the actor is not registered with a trader.
     fn add_synthetic(&self, synthetic: SyntheticInstrument) -> anyhow::Result<()>
     where
-        Self: DataActorNative,
+        Self: DataActorSyntheticBinding,
     {
-        self.core().add_synthetic(synthetic)
+        self.binding_add_synthetic(synthetic)
     }
 
     // panics-doc-ok
@@ -899,9 +926,9 @@ pub trait DataActor {
     /// Panics if the actor is not registered with a trader.
     fn update_synthetic(&self, synthetic: SyntheticInstrument) -> anyhow::Result<()>
     where
-        Self: DataActorNative,
+        Self: DataActorSyntheticBinding,
     {
-        self.core().update_synthetic(synthetic)
+        self.binding_update_synthetic(synthetic)
     }
 
     /// Handles a received time event.
@@ -948,6 +975,23 @@ pub trait DataActor {
         }
 
         if let Err(e) = self.on_signal(signal) {
+            log_error(&e);
+        }
+    }
+
+    /// Handles a received component state change.
+    fn handle_component_state(&mut self, event: &ComponentStateChanged)
+    where
+        Self: Component,
+    {
+        log_received(&event);
+
+        if self.not_running() {
+            log_not_running(&event);
+            return;
+        }
+
+        if let Err(e) = self.on_component_state(event) {
             log_error(&e);
         }
     }
@@ -1474,6 +1518,21 @@ pub trait DataActor {
         None
     }
 
+    /// Returns the author hook for `event` when it must run while no access to this actor is held
+    /// under synchronous delivery.
+    ///
+    /// The provided implementation returns `None`: a native actor runs
+    /// [`handle_component_state`](Self::handle_component_state) while holding checked access.
+    /// A component whose hooks run Python overrides this to prepare the Python hook call and run
+    /// it after releasing actor access.
+    #[doc(hidden)]
+    fn detached_component_state_hook(
+        &mut self,
+        _event: &ComponentStateChanged,
+    ) -> Option<DetachedHook> {
+        None
+    }
+
     /// Calls [`on_save`](Self::on_save) for a synchronous entry.
     ///
     /// The provided implementation holds shared access to the actor while the hook runs. A
@@ -1669,20 +1728,27 @@ pub trait DataActor {
     /// [`unsubscribe_signal`](Self::unsubscribe_signal) first.
     fn subscribe_signal(&mut self, name: &str, priority: Option<u32>)
     where
-        Self: DataActorNative,
-        Self: 'static + Debug + Sized,
+        Self: DataActorSignalBinding,
     {
-        let actor_id = self.core().actor_id().inner();
+        self.binding_subscribe_signal(name, priority);
+    }
 
-        // Signals are published as `CustomData` wrapping a `Signal`; downcast
-        // the inner value so subscribers receive the typed `Signal` in `on_signal`.
-        let handler = ShareableMessageHandler::from_typed(move |data: &CustomData| {
-            if let Some(signal) = data.data.as_any().downcast_ref::<Signal>() {
-                deliver_actor(actor_id, signal, "signal", Self::handle_signal);
-            }
-        });
-
-        DataActorCore::subscribe_signal(self.core_mut(), handler, name, priority);
+    /// Subscribes to [`ComponentStateChanged`] events.
+    ///
+    /// `component_id=None` matches all components. Supplied IDs match literally, including dots
+    /// and wildcard characters.
+    ///
+    /// `priority` controls dispatch order when multiple actors subscribe to the event. Higher
+    /// values receive the event first. Re-subscribing does not update an existing priority; call
+    /// [`unsubscribe_component_state`](Self::unsubscribe_component_state) first.
+    fn subscribe_component_state(
+        &mut self,
+        component_id: Option<ComponentId>,
+        priority: Option<u32>,
+    ) where
+        Self: DataActorComponentStateBinding,
+    {
+        self.binding_subscribe_component_state(component_id, priority);
     }
 
     /// Subscribes to [`QueueStateChanged`] events.
@@ -1694,21 +1760,9 @@ pub trait DataActor {
     /// [`unsubscribe_queue_state`](Self::unsubscribe_queue_state) first.
     fn subscribe_queue_state(&mut self, channel: Option<SystemChannel>, priority: Option<u32>)
     where
-        Self: DataActorNative,
-        Self: 'static + Debug + Sized,
+        Self: DataActorQueueStateBinding,
     {
-        let actor_id = self.core().actor_id().inner();
-
-        let handler = ShareableMessageHandler::from_typed(move |event: &QueueStateChanged| {
-            deliver_actor(
-                actor_id,
-                event,
-                "queue state change",
-                Self::handle_queue_state,
-            );
-        });
-
-        DataActorCore::subscribe_queue_state(self.core_mut(), handler, channel, priority);
+        self.binding_subscribe_queue_state(channel, priority);
     }
 
     /// Subscribes to [`SocketStateChanged`] events.
@@ -1725,27 +1779,9 @@ pub trait DataActor {
         endpoint: Option<&str>,
         priority: Option<u32>,
     ) where
-        Self: DataActorNative,
-        Self: 'static + Debug + Sized,
+        Self: DataActorSocketStateBinding,
     {
-        let actor_id = self.core().actor_id().inner();
-
-        let handler = ShareableMessageHandler::from_typed(move |event: &SocketStateChanged| {
-            deliver_actor(
-                actor_id,
-                event,
-                "socket state change",
-                Self::handle_socket_state,
-            );
-        });
-
-        DataActorCore::subscribe_socket_state(
-            self.core_mut(),
-            handler,
-            client_id,
-            endpoint,
-            priority,
-        );
+        self.binding_subscribe_socket_state(client_id, endpoint, priority);
     }
 
     /// Subscribes to streaming [`QuoteTick`] data for one or more instruments.
@@ -2213,10 +2249,19 @@ pub trait DataActor {
     /// Unsubscribe from [`Signal`] data by `name`.
     fn unsubscribe_signal(&mut self, name: &str)
     where
-        Self: DataActorNative,
-        Self: 'static + Debug + Sized,
+        Self: DataActorSignalBinding,
     {
-        DataActorCore::unsubscribe_signal(self.core_mut(), name);
+        self.binding_unsubscribe_signal(name);
+    }
+
+    /// Unsubscribes from [`ComponentStateChanged`] events for the same subscription filters.
+    ///
+    /// Omitted filters identify the all-components subscription, not every filtered subscription.
+    fn unsubscribe_component_state(&mut self, component_id: Option<ComponentId>)
+    where
+        Self: DataActorComponentStateBinding,
+    {
+        self.binding_unsubscribe_component_state(component_id);
     }
 
     /// Unsubscribes from [`QueueStateChanged`] events for the same subscription filters.
@@ -2224,10 +2269,9 @@ pub trait DataActor {
     /// Omitted filters identify the all-values subscription, not every filtered subscription.
     fn unsubscribe_queue_state(&mut self, channel: Option<SystemChannel>)
     where
-        Self: DataActorNative,
-        Self: 'static + Debug + Sized,
+        Self: DataActorQueueStateBinding,
     {
-        DataActorCore::unsubscribe_queue_state(self.core_mut(), channel);
+        self.binding_unsubscribe_queue_state(channel);
     }
 
     /// Unsubscribes from [`SocketStateChanged`] events for the same subscription filters.
@@ -2235,10 +2279,9 @@ pub trait DataActor {
     /// Omitted filters identify the all-values subscription, not every filtered subscription.
     fn unsubscribe_socket_state(&mut self, client_id: Option<ClientId>, endpoint: Option<&str>)
     where
-        Self: DataActorNative,
-        Self: 'static + Debug + Sized,
+        Self: DataActorSocketStateBinding,
     {
-        DataActorCore::unsubscribe_socket_state(self.core_mut(), client_id, endpoint);
+        self.binding_unsubscribe_socket_state(client_id, endpoint);
     }
 
     /// Unsubscribe from streaming [`InstrumentAny`] data for the `venue`.
@@ -2613,21 +2656,9 @@ pub trait DataActor {
         params: Option<Params>,
     ) -> anyhow::Result<UUID4>
     where
-        Self: DataActorNative,
-        Self: 'static + Debug + Sized,
+        Self: DataActorRequestBinding,
     {
-        let handler = self.response_handler();
-
-        DataActorCore::request_data(
-            self.core_mut(),
-            data_type,
-            client_id,
-            start,
-            end,
-            limit,
-            params,
-            handler,
-        )
+        self.binding_request_data(data_type, client_id, start, end, limit, params)
     }
 
     /// Request historical [`InstrumentResponse`] data for the given `instrument_ids`.
@@ -2644,20 +2675,9 @@ pub trait DataActor {
         params: Option<Params>,
     ) -> anyhow::Result<UUID4>
     where
-        Self: DataActorNative,
-        Self: 'static + Debug + Sized,
+        Self: DataActorRequestBinding,
     {
-        let handler = self.response_handler();
-
-        DataActorCore::request_instrument(
-            self.core_mut(),
-            instrument_ids,
-            start,
-            end,
-            client_id,
-            params,
-            handler,
-        )
+        self.binding_request_instrument(instrument_ids, start, end, client_id, params)
     }
 
     /// Request historical [`InstrumentsResponse`] definitions for the optional `venue`.
@@ -2674,20 +2694,9 @@ pub trait DataActor {
         params: Option<Params>,
     ) -> anyhow::Result<UUID4>
     where
-        Self: DataActorNative,
-        Self: 'static + Debug + Sized,
+        Self: DataActorRequestBinding,
     {
-        let handler = self.response_handler();
-
-        DataActorCore::request_instruments(
-            self.core_mut(),
-            venue,
-            start,
-            end,
-            client_id,
-            params,
-            handler,
-        )
+        self.binding_request_instruments(venue, start, end, client_id, params)
     }
 
     /// Request an [`OrderBook`] snapshot for the given `instrument_ids`.
@@ -2703,19 +2712,9 @@ pub trait DataActor {
         params: Option<Params>,
     ) -> anyhow::Result<UUID4>
     where
-        Self: DataActorNative,
-        Self: 'static + Debug + Sized,
+        Self: DataActorRequestBinding,
     {
-        let handler = self.response_handler();
-
-        DataActorCore::request_book_snapshot(
-            self.core_mut(),
-            instrument_ids,
-            depth,
-            client_id,
-            params,
-            handler,
-        )
+        self.binding_request_book_snapshot(instrument_ids, depth, client_id, params)
     }
 
     /// Request historical [`OrderBookDelta`] data for the given `instrument_ids`.
@@ -2733,21 +2732,9 @@ pub trait DataActor {
         params: Option<Params>,
     ) -> anyhow::Result<UUID4>
     where
-        Self: DataActorNative,
-        Self: 'static + Debug + Sized,
+        Self: DataActorRequestBinding,
     {
-        let handler = self.response_handler();
-
-        DataActorCore::request_book_deltas(
-            self.core_mut(),
-            instrument_ids,
-            start,
-            end,
-            limit,
-            client_id,
-            params,
-            handler,
-        )
+        self.binding_request_book_deltas(instrument_ids, start, end, limit, client_id, params)
     }
 
     /// Request historical [`OrderBookDepth`] data for the given `instrument_ids`.
@@ -2767,22 +2754,9 @@ pub trait DataActor {
         params: Option<Params>,
     ) -> anyhow::Result<UUID4>
     where
-        Self: DataActorNative,
-        Self: 'static + Debug + Sized,
+        Self: DataActorRequestBinding,
     {
-        let handler = self.response_handler();
-
-        DataActorCore::request_book_depth(
-            self.core_mut(),
-            instrument_ids,
-            start,
-            end,
-            limit,
-            depth,
-            client_id,
-            params,
-            handler,
-        )
+        self.binding_request_book_depth(instrument_ids, start, end, limit, depth, client_id, params)
     }
 
     /// Request historical [`QuoteTick`] data for the given `instrument_ids`.
@@ -2800,21 +2774,9 @@ pub trait DataActor {
         params: Option<Params>,
     ) -> anyhow::Result<UUID4>
     where
-        Self: DataActorNative,
-        Self: 'static + Debug + Sized,
+        Self: DataActorRequestBinding,
     {
-        let handler = self.response_handler();
-
-        DataActorCore::request_quotes(
-            self.core_mut(),
-            instrument_ids,
-            start,
-            end,
-            limit,
-            client_id,
-            params,
-            handler,
-        )
+        self.binding_request_quotes(instrument_ids, start, end, limit, client_id, params)
     }
 
     /// Request historical [`TradeTick`] data for the given `instrument_ids`.
@@ -2832,21 +2794,9 @@ pub trait DataActor {
         params: Option<Params>,
     ) -> anyhow::Result<UUID4>
     where
-        Self: DataActorNative,
-        Self: 'static + Debug + Sized,
+        Self: DataActorRequestBinding,
     {
-        let handler = self.response_handler();
-
-        DataActorCore::request_trades(
-            self.core_mut(),
-            instrument_ids,
-            start,
-            end,
-            limit,
-            client_id,
-            params,
-            handler,
-        )
+        self.binding_request_trades(instrument_ids, start, end, limit, client_id, params)
     }
 
     /// Request historical [`Bar`] data for the given `bar_types`.
@@ -2867,21 +2817,9 @@ pub trait DataActor {
         params: Option<Params>,
     ) -> anyhow::Result<UUID4>
     where
-        Self: DataActorNative,
-        Self: 'static + Debug + Sized,
+        Self: DataActorRequestBinding,
     {
-        let handler = self.response_handler();
-
-        DataActorCore::request_bars(
-            self.core_mut(),
-            bar_types,
-            start,
-            end,
-            limit,
-            client_id,
-            params,
-            handler,
-        )
+        self.binding_request_bars(bar_types, start, end, limit, client_id, params)
     }
 
     /// Request historical [`FundingRateUpdate`] data for the given `instrument_ids`.
@@ -2899,66 +2837,53 @@ pub trait DataActor {
         params: Option<Params>,
     ) -> anyhow::Result<UUID4>
     where
-        Self: DataActorNative,
-        Self: 'static + Debug + Sized,
+        Self: DataActorRequestBinding,
     {
-        let handler = self.response_handler();
-
-        DataActorCore::request_funding_rates(
-            self.core_mut(),
-            instrument_ids,
-            start,
-            end,
-            limit,
-            client_id,
-            params,
-            handler,
-        )
+        self.binding_request_funding_rates(instrument_ids, start, end, limit, client_id, params)
     }
 
-    /// Registers a completion group for this actor's historical requests and returns its ID.
+    // panics-doc-ok
+    /// Registers a completion group for this actor's requests and returns its ID.
     ///
-    /// Each child keeps its own payload delivery. The group emits one payload-free terminal
-    /// envelope through [`Self::on_data_response`] after every child completes. Failure reports
-    /// the first failed child in the supplied order, without cancelling the other children.
-    /// Completed IDs remain available for grouping until request cleanup on successful reset or
-    /// disposal, fault, or [`Component::release_subscriptions`].
-    /// Groups can contain other groups and can share children.
-    ///
-    /// A group of completed requests can notify before this method returns. While held warmup
-    /// bars await a queued replay, it notifies after that replay instead. Groups created in
-    /// a response hook notify after that hook returns, in readiness order. Groups made ready by
-    /// the same child notify in registration order. Hook errors are logged and do not block groups.
-    /// Supply a previously stored `request_id` to correlate completion that occurs before return.
-    /// Passing `None` generates a new group ID.
-    /// Invalid input returns an error without registering a group.
+    /// On the native binding:
+    /// - **Completion**: Each child keeps its own payload delivery. The group emits one
+    ///   payload-free terminal envelope through [`Self::on_data_response`] after every child
+    ///   completes, reporting the first failed child in supplied order without cancelling other
+    ///   children. Completed IDs remain groupable until request cleanup on successful reset or
+    ///   disposal, fault, or [`Component::release_subscriptions`]. Groups can contain other
+    ///   groups and share children.
+    /// - **Timing**: A group of completed requests can notify before this method returns, or
+    ///   after held warmup bars finish a queued replay. Groups created in a response hook notify
+    ///   after that hook returns in readiness order; groups made ready by the same child notify
+    ///   in registration order. Hook errors are logged and do not block groups.
+    /// - **Request IDs**: Supply a previously stored `request_id` to correlate completion that
+    ///   occurs before return, or pass `None` to generate a new group ID.
     ///
     /// # Errors
     ///
     /// Returns an error if:
     /// - The child list is empty or contains duplicate or unknown IDs.
     /// - The group ID is already used by one of this actor's requests or groups.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the native actor is unregistered with a trader.
     fn request_group(
         &mut self,
         request_ids: Vec<UUID4>,
         request_id: Option<UUID4>,
     ) -> anyhow::Result<UUID4>
     where
-        Self: DataActorNative,
+        Self: DataActorRequestGroupBinding,
     {
-        self.core().check_registered();
-        let id = self
-            .core()
-            .register_request_group(request_ids, request_id, None)?;
-        self.drain_request_groups();
-        Ok(id)
+        self.binding_request_group(request_ids, request_id)
     }
 
     /// Requests reconnect of one socket endpoint owned by `client_id`.
     ///
-    /// This is a fire-and-observe command. A successful return means the live runner queued the
-    /// request. [`SocketStateChanged`] events for the same endpoint report whether the transport
-    /// enters reconnect mode and later recovers.
+    /// On the native binding, this is a fire-and-observe command: a successful return means the
+    /// live runner queued the request, and [`SocketStateChanged`] events for the same endpoint
+    /// report whether the transport enters reconnect mode and later recovers.
     ///
     /// # Errors
     ///
@@ -2967,9 +2892,9 @@ pub trait DataActor {
     #[cfg(feature = "live")]
     fn reconnect_socket(&self, client_id: ClientId, endpoint: &str) -> anyhow::Result<()>
     where
-        Self: DataActorNative,
+        Self: DataActorSocketReconnectBinding,
     {
-        DataActorCore::reconnect_socket(self.core(), client_id, endpoint)
+        self.binding_reconnect_socket(client_id, endpoint)
     }
 }
 
@@ -3028,21 +2953,13 @@ where
 
     fn transition_state(&mut self, trigger: ComponentTrigger) -> anyhow::Result<()> {
         let address = std::ptr::from_ref(self).cast::<()>();
-        let core = self.core_mut();
-        core.state = core.state.transition(&trigger)?;
-        advance_lifecycle(address);
-        core.bar_warmup.advance_lifecycle();
-
-        #[cfg(feature = "python")]
-        if core.state == ComponentState::Disposed {
-            core.message_bus.invalidate();
+        let event = apply_data_actor_state_transition(self, trigger)?;
+        if let Some(event) = event {
+            let _active = ActiveComponentGuard::enter(address);
+            let _borrowed = BorrowAddressGuard::enter(address);
+            publish_component_state_changed(&event);
         }
 
-        log::info!(
-            component = core.actor_id.inner().as_str();
-            "{}",
-            core.state.variant_name()
-        );
         Ok(())
     }
 
@@ -3052,16 +2969,7 @@ where
         clock: Rc<RefCell<dyn Clock>>,
         cache: Rc<RefCell<Cache>>,
     ) -> anyhow::Result<()> {
-        DataActorCore::register(self.core_mut(), trader_id, clock.clone(), cache)?;
-
-        // Register default time event handler for this actor
-        let actor_id = self.core().actor_id().inner();
-        let callback = TimeEventCallback::from(move |event: TimeEvent| {
-            deliver_actor(actor_id, &event, "time event", Self::handle_time_event);
-        });
-
-        clock.borrow_mut().register_default_handler(callback);
-
+        register_data_actor_without_initialize(self, trader_id, clock, cache)?;
         self.initialize()
     }
 
@@ -3107,6 +3015,92 @@ where
     }
 }
 
+/// Registers a [`DataActor`] core and default time event handler without transitioning to `Ready`.
+///
+/// # Errors
+///
+/// Returns an error if the actor core is already registered.
+pub fn register_data_actor_without_initialize<T>(
+    actor: &mut T,
+    trader_id: TraderId,
+    clock: Rc<RefCell<dyn Clock>>,
+    cache: Rc<RefCell<Cache>>,
+) -> anyhow::Result<()>
+where
+    T: DataActor + DataActorNative + Debug + 'static,
+{
+    DataActorCore::register(actor.core_mut(), trader_id, clock, cache)?;
+
+    let actor_id = actor.core().actor_id().inner();
+    let callback = TimeEventCallback::from(move |event: TimeEvent| {
+        deliver_actor(actor_id, &event, "time event", T::handle_time_event);
+    });
+
+    actor
+        .core()
+        .clock_rc()
+        .borrow_mut()
+        .register_default_handler(callback);
+    Ok(())
+}
+
+/// Transitions a registered [`DataActor`] from `PreInitialized` to `Ready` without publishing its
+/// `ComponentStateChanged` event yet, returning that event for publication after enclosing borrows
+/// drop.
+///
+/// # Errors
+///
+/// Returns an error if the actor is missing, busy, or cannot transition to `Ready`.
+pub fn initialize_registered_actor_event<T>(
+    actor_id: &Ustr,
+) -> anyhow::Result<Option<ComponentStateChanged>>
+where
+    T: DataActor + DataActorNative + Debug + 'static,
+{
+    let entry = ActorEntry::<T>::find(actor_id)
+        .ok_or_else(|| anyhow::anyhow!("Actor '{actor_id}' not found in global registry"))?;
+    entry
+        .step(|actor| apply_data_actor_state_transition(actor, ComponentTrigger::Initialize))
+        .map_err(|e| anyhow::anyhow!("Failed to initialize actor {actor_id}: {e}"))?
+}
+
+fn apply_data_actor_state_transition<T>(
+    actor: &mut T,
+    trigger: ComponentTrigger,
+) -> anyhow::Result<Option<ComponentStateChanged>>
+where
+    T: DataActor + DataActorNative + Debug + 'static,
+{
+    let address = std::ptr::from_ref(actor).cast::<()>();
+    let core = actor.core_mut();
+    let next_state = core.state.transition(&trigger)?;
+    let event = core.prepare_component_state_changed(next_state, short_type_name::<T>)?;
+
+    core.state = next_state;
+    advance_lifecycle(address);
+    core.bar_warmup.advance_lifecycle();
+
+    if core.state == ComponentState::Disposed {
+        core.subscription_handle = SubscriptionHandle::new();
+    } else {
+        core.subscription_handle
+            .bind_registration(&core.actor_id.inner(), address);
+    }
+
+    #[cfg(feature = "python")]
+    if core.state == ComponentState::Disposed {
+        core.message_bus.invalidate();
+    }
+
+    log::info!(
+        component = core.actor_id.inner().as_str();
+        "{}",
+        core.state.variant_name()
+    );
+
+    Ok(event)
+}
+
 /// Core functionality for all actors.
 #[derive(Clone)]
 pub struct DataActorCore {
@@ -3114,11 +3108,13 @@ pub struct DataActorCore {
     pub actor_id: ActorId,
     /// The actors configuration.
     pub config: DataActorConfig,
+    component_type: Option<Ustr>,
     trader_id: Option<TraderId>,
     clock: Option<Rc<RefCell<dyn Clock>>>, // Wired up on registration
     cache: Option<Rc<RefCell<Cache>>>,     // Wired up on registration
     state: ComponentState,
     stale_delivery: bool,
+    subscription_handle: SubscriptionHandle,
     topic_handlers: AHashMap<MStr<Pattern>, Subscription<ShareableMessageHandler>>,
     instrument_handlers: AHashMap<MStr<Pattern>, Subscription<TypedHandler<InstrumentAny>>>,
     deltas_handlers: AHashMap<MStr<Pattern>, Subscription<TypedHandler<OrderBookDeltas>>>,
@@ -3150,6 +3146,43 @@ pub struct DataActorCore {
     pool_flash_handlers: AHashMap<MStr<Topic>, Subscription<TypedHandler<PoolFlash>>>,
     #[cfg(feature = "python")]
     message_bus: Rc<PyMessageBusScope>,
+}
+
+#[derive(Debug)]
+struct SubscriptionOwner {
+    registration: RefCell<Option<Rc<()>>>,
+}
+
+#[derive(Debug)]
+struct SubscriptionHandle(Rc<SubscriptionOwner>);
+
+impl SubscriptionHandle {
+    fn new() -> Self {
+        Self(Rc::new(SubscriptionOwner {
+            registration: RefCell::new(None),
+        }))
+    }
+
+    fn bind_registration(&self, actor_id: &Ustr, address: *const ()) {
+        let mut registration = self.0.registration.borrow_mut();
+        if registration.is_none() {
+            *registration = registration_identity_for_address(actor_id, address);
+        }
+    }
+
+    fn downgrade(&self) -> Weak<SubscriptionOwner> {
+        Rc::downgrade(&self.0)
+    }
+
+    fn matches(&self, owner: &Rc<SubscriptionOwner>) -> bool {
+        Rc::ptr_eq(&self.0, owner)
+    }
+}
+
+impl Clone for SubscriptionHandle {
+    fn clone(&self) -> Self {
+        Self::new()
+    }
 }
 
 #[derive(Clone)]
@@ -4066,11 +4099,13 @@ impl DataActorCore {
         Self {
             actor_id,
             config,
+            component_type: None,
             trader_id: None, // None until registered
             clock: None,     // None until registered
             cache: None,     // None until registered
             state: ComponentState::default(),
             stale_delivery: false,
+            subscription_handle: SubscriptionHandle::new(),
             topic_handlers: AHashMap::new(),
             instrument_handlers: AHashMap::new(),
             deltas_handlers: AHashMap::new(),
@@ -4261,7 +4296,7 @@ impl DataActorCore {
             .borrow()
     }
 
-    fn cache_api(&self) -> CacheApi<'_> {
+    pub(super) fn cache_api(&self) -> CacheApi<'_> {
         let cache = self.cache.as_ref().unwrap_or_else(|| {
             panic!(
                 "DataActor {} must be registered before calling `cache()` - trader_id: {:?}",
@@ -4291,15 +4326,24 @@ impl DataActorCore {
             );
         }
 
-        // Validate clock by attempting to access it
+        // Validate state, clock, cache, and message bus before mutating registration state
+        let mut next_state = self.state;
+        next_state.transition(&ComponentTrigger::Initialize)?;
+
         {
-            let _timestamp = clock.borrow().timestamp_ns();
+            let _timestamp = clock
+                .try_borrow_mut()
+                .map_err(|_| anyhow::anyhow!("Clock is already borrowed"))?
+                .timestamp_ns();
         }
 
-        // Validate cache by attempting to access it
         {
-            let _cache_borrow = cache.borrow();
+            let _cache_borrow = cache
+                .try_borrow()
+                .map_err(|_| anyhow::anyhow!("Cache is already mutably borrowed"))?;
         }
+
+        ensure_component_state_bus_available()?;
 
         #[cfg(feature = "python")]
         self.message_bus.register();
@@ -4590,6 +4634,66 @@ impl DataActorCore {
         );
 
         msgbus::subscribe_any(pattern, handler, priority);
+    }
+
+    /// Sets the component type reported in [`ComponentStateChanged`] events.
+    #[doc(hidden)]
+    pub fn set_component_type(&mut self, component_type: Ustr) {
+        self.component_type = Some(component_type);
+    }
+
+    fn prepare_component_state_changed(
+        &self,
+        next_state: ComponentState,
+        default_type: impl FnOnce() -> Ustr,
+    ) -> anyhow::Result<Option<ComponentStateChanged>> {
+        if next_state == ComponentState::PreInitialized {
+            return Ok(None);
+        }
+
+        let Some(trader_id) = self.trader_id else {
+            return Ok(None);
+        };
+
+        let Some(clock) = self.clock.as_ref() else {
+            return Ok(None);
+        };
+
+        let ts_now = clock
+            .try_borrow()
+            .map_err(|_| anyhow::anyhow!("Clock is already mutably borrowed"))?
+            .timestamp_ns();
+        ensure_component_state_bus_available()?;
+
+        let component_type = self.component_type.unwrap_or_else(default_type);
+
+        Ok(Some(ComponentStateChanged::new(
+            trader_id,
+            self.actor_id.inner(),
+            component_type,
+            next_state,
+            IndexMap::new(),
+            UUID4::new(),
+            ts_now,
+            ts_now,
+        )))
+    }
+
+    /// Registers a component state change subscription from the trait.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the actor is not registered with a trader.
+    pub fn subscribe_component_state(
+        &mut self,
+        handler: ShareableMessageHandler,
+        component_id: Option<ComponentId>,
+        priority: Option<u32>,
+    ) {
+        self.check_registered();
+
+        let topic = MessagingSwitchboard::component_state_changed_pattern(component_id);
+        self.add_subscription_any(topic, handler, priority, None);
     }
 
     /// Registers a queue state change subscription from the trait.
@@ -5599,6 +5703,18 @@ impl DataActorCore {
                 self.actor_id,
             );
         }
+    }
+
+    /// Unsubscribes from component state changes.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the actor is not registered with a trader.
+    pub fn unsubscribe_component_state(&mut self, component_id: Option<ComponentId>) {
+        self.check_registered();
+
+        let topic = MessagingSwitchboard::component_state_changed_pattern(component_id);
+        let _ = self.remove_subscription_any(topic);
     }
 
     /// Unsubscribes from queue state changes.
@@ -6835,6 +6951,139 @@ impl DataActorNative for DataActorCore {
     }
 }
 
+/// Installs a native component state subscription bound to the concrete registered `actor`.
+///
+/// Delivers events to the current registration of `actor` via
+/// [`DataActor::handle_component_state`] on native delivery (or its detached or queued delivery
+/// hook when overridden), filtering out events after disposal or replacement.
+///
+/// # Panics
+///
+/// Panics if the actor's core is unregistered with a trader.
+#[doc(hidden)]
+pub fn subscribe_component_state_native<T>(
+    actor: &mut T,
+    component_id: Option<ComponentId>,
+    priority: Option<u32>,
+) where
+    T: DataActor + DataActorNative + Debug + 'static,
+{
+    let actor_id = actor.core().actor_id().inner();
+    let address = std::ptr::from_ref(actor).cast::<()>();
+    actor
+        .core()
+        .subscription_handle
+        .bind_registration(&actor_id, address);
+    let owner_weak = actor.core().subscription_handle.downgrade();
+    let handler = ShareableMessageHandler::from_typed(move |event: &ComponentStateChanged| {
+        let Some(owner) = owner_weak.upgrade() else {
+            return;
+        };
+
+        if let Some(expected) = owner.registration.borrow().as_ref()
+            && !registration_identity(&actor_id)
+                .is_some_and(|current| Rc::ptr_eq(&current, expected))
+        {
+            return;
+        }
+
+        if !queued() {
+            deliver_component_state_sync::<T>(actor_id, &owner, event);
+            return;
+        }
+
+        if owner.registration.borrow().is_none() {
+            let Some(actor_rc) = get_actor(&actor_id) else {
+                return;
+            };
+
+            let current_address = Rc::as_ptr(&actor_rc).cast::<()>();
+
+            match ActorGuard::<T>::acquire(actor_rc) {
+                Ok(actor) if actor.core().subscription_handle.matches(&owner) => {
+                    actor
+                        .core()
+                        .subscription_handle
+                        .bind_registration(&actor_id, current_address);
+                }
+                Ok(_) | Err(_) => return,
+            }
+        }
+
+        deliver_actor(
+            actor_id,
+            event,
+            "component state change",
+            T::handle_component_state,
+        );
+    });
+
+    DataActorCore::subscribe_component_state(actor.core_mut(), handler, component_id, priority);
+}
+
+fn deliver_component_state_sync<T>(
+    actor_id: Ustr,
+    expected_owner: &Rc<SubscriptionOwner>,
+    event: &ComponentStateChanged,
+) where
+    T: DataActor + DataActorNative + Debug + 'static,
+{
+    let Some(actor_rc) = get_actor(&actor_id) else {
+        log::error!("Actor {actor_id} not found for component state change handling");
+        return;
+    };
+
+    let address = Rc::as_ptr(&actor_rc).cast::<()>();
+    if is_active_component(address) {
+        return;
+    }
+
+    let detached = {
+        let _lifecycle_step = LifecycleStepGuard::enter();
+        with_component_borrow(actor_id, |acquired| {
+            if !acquired {
+                return None;
+            }
+
+            match ActorGuard::<T>::acquire(actor_rc) {
+                Ok(mut actor) => {
+                    if !actor.core().subscription_handle.matches(expected_owner) {
+                        return None;
+                    }
+
+                    actor
+                        .core()
+                        .subscription_handle
+                        .bind_registration(&actor_id, address);
+
+                    if let Some(hook) = actor.detached_component_state_hook(event) {
+                        return Some(hook);
+                    }
+
+                    T::handle_component_state(&mut actor, event);
+                    None
+                }
+                Err(ActorAccessError::Busy) => None,
+                Err(ActorAccessError::WrongType { .. } | ActorAccessError::Missing) => {
+                    if expected_owner.registration.borrow().is_some() {
+                        log::error!(
+                            "Actor {actor_id} not found for component state change handling"
+                        );
+                    }
+
+                    None
+                }
+            }
+        })
+    };
+
+    if let Some(hook) = detached
+        && let Err(e) = hook()
+    {
+        log_error(&e);
+    }
+}
+
 pub(super) fn deliver_actor<T, E>(actor_id: Ustr, event: &E, route: &str, handler: fn(&mut T, &E))
 where
     T: DataActor + DataActorNative + Debug + 'static,
@@ -6872,11 +7121,26 @@ where
     E: Payload,
 {
     if !queued() {
-        let Some(mut actor) = try_get_actor_unchecked::<T>(&actor_id) else {
+        let Some(actor_rc) = get_actor(&actor_id) else {
             return false;
         };
 
-        handler(&mut actor, event);
+        if is_component_busy_sync(Rc::as_ptr(&actor_rc).cast::<()>()) {
+            log::debug!("Skipping synchronous delivery to busy component {actor_id}");
+            return true;
+        }
+
+        let _lifecycle_step = LifecycleStepGuard::enter();
+
+        {
+            let Some(mut actor) = try_get_actor_unchecked::<T>(&actor_id) else {
+                return false;
+            };
+
+            let _active = ActiveComponentGuard::enter(std::ptr::from_ref(&*actor).cast::<()>());
+            handler(&mut actor, event);
+        }
+
         return true;
     }
 

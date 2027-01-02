@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -116,6 +116,24 @@ pub trait RedisConnectionConfig {
     fn factor(&self) -> u64;
 }
 
+/// Validates the Redis connection credentials in `config`.
+///
+/// # Errors
+///
+/// Returns an error if a non-empty username is provided with a missing or empty password.
+pub fn validate_redis_credentials(config: &impl RedisConnectionConfig) -> anyhow::Result<()> {
+    let username = config.username().unwrap_or_default();
+    let password = config.password().unwrap_or_default();
+    if !username.is_empty() && password.is_empty() {
+        anyhow::bail!(
+            "Redis config error: username supplied without password. \
+            Either supply a password or omit the username."
+        );
+    }
+
+    Ok(())
+}
+
 /// Parses a Redis connection URL from the given Redis config, returning the
 /// full URL and a redacted version with the password replaced by `***`.
 ///
@@ -128,11 +146,12 @@ pub trait RedisConnectionConfig {
 /// │ empty     │ empty     │ (omitted)                  │
 /// └───────────┴───────────┴────────────────────────────┘
 ///
-/// # Panics
+/// # Errors
 ///
-/// Panics if a username is provided without a corresponding password.
-#[must_use]
-pub fn get_redis_url(config: &impl RedisConnectionConfig) -> (String, String) {
+/// Returns an error if a non-empty username is provided with a missing or empty password.
+pub fn try_get_redis_url(config: &impl RedisConnectionConfig) -> anyhow::Result<(String, String)> {
+    validate_redis_credentials(config)?;
+
     let host = config.host().unwrap_or("127.0.0.1");
     let port = config.port().unwrap_or(6379);
     let username = config.username().unwrap_or_default();
@@ -148,13 +167,8 @@ pub fn get_redis_url(config: &impl RedisConnectionConfig) -> (String, String) {
         ),
         // :pass@
         (true, false) => (format!(":{password}@"), ":***@".to_string()),
-        // username but no password ⇒  configuration error
-        (false, true) => panic!(
-            "Redis config error: username supplied without password. \
-            Either supply a password or omit the username."
-        ),
-        // no credentials
-        (true, true) => (String::new(), String::new()),
+        // no credentials (username-without-password already rejected above)
+        (_, true) => (String::new(), String::new()),
     };
 
     let scheme = if ssl { "rediss" } else { "redis" };
@@ -162,7 +176,18 @@ pub fn get_redis_url(config: &impl RedisConnectionConfig) -> (String, String) {
     let url = format!("{scheme}://{auth}{host}:{port}");
     let redacted_url = format!("{scheme}://{auth_redacted}{host}:{port}");
 
-    (url, redacted_url)
+    Ok((url, redacted_url))
+}
+
+/// Parses a Redis connection URL from the given Redis config, returning the
+/// full URL and a redacted version with the password replaced by `***`.
+///
+/// # Panics
+///
+/// Panics if a non-empty username is provided with a missing or empty password.
+#[must_use]
+pub fn get_redis_url(config: &impl RedisConnectionConfig) -> (String, String) {
+    try_get_redis_url(config).unwrap_or_else(|e| panic!("{e}"))
 }
 
 /// Creates a new Redis connection manager based on the provided database `config` and connection name.
@@ -170,6 +195,7 @@ pub fn get_redis_url(config: &impl RedisConnectionConfig) -> (String, String) {
 /// # Errors
 ///
 /// Returns an error if:
+/// - Credentials are invalid (a non-empty username with a missing or empty password).
 /// - Constructing the Redis client fails.
 /// - Establishing or configuring the connection manager fails.
 ///
@@ -184,7 +210,7 @@ pub async fn create_redis_connection(
     config: &impl RedisConnectionConfig,
 ) -> anyhow::Result<redis::aio::ConnectionManager> {
     log::debug!("Creating {con_name} redis connection");
-    let (redis_url, redacted_url) = get_redis_url(config);
+    let (redis_url, redacted_url) = try_get_redis_url(config)?;
     log::debug!("Connecting to {redacted_url}");
 
     let connection_timeout = Duration::from_secs(u64::from(config.connection_timeout()));
@@ -351,6 +377,25 @@ mod tests {
         let (url, redacted_url) = get_redis_url(&config);
         assert_eq!(url, "redis://example.com:6380");
         assert_eq!(redacted_url, "redis://example.com:6380");
+    }
+
+    #[rstest]
+    #[case(None)]
+    #[case(Some(""))]
+    fn test_try_get_redis_url_username_without_password_errors(#[case] password: Option<&str>) {
+        let config_json = json!({
+            "host": "example.com",
+            "port": 6380,
+            "username": "user",
+            "password": password,
+        });
+        let config: RedisCacheConfig = serde_json::from_value(config_json).unwrap();
+
+        let err = try_get_redis_url(&config).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("username supplied without password")
+        );
     }
 
     #[rstest]

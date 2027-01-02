@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -97,6 +97,7 @@ use nautilus_model::{
         AccountState, OrderAccepted, OrderDeniedReason, OrderEventAny, OrderEventType, OrderFilled,
         OrderInitialized, OrderPendingCancel, OrderPendingUpdate, OrderSubmitted, OrderUpdated,
         PositionEvent,
+        account::state::BALANCES_ARE_EQUITY_INFO_KEY,
         order::spec::{OrderCanceledSpec, OrderFilledSpec},
     },
     identifiers::{
@@ -5936,23 +5937,9 @@ async fn test_query_account_propagates_spot_endpoint_failure() {
 async fn set_unified_account_state(state: &TestServerState) {
     // Unified account: negative default-dex `totalRawUsd`, collateral in spot USDC
     *state.user_abstraction_response.lock().await = Some(json!("unifiedAccount"));
-    *state.perp_clearinghouse_response.lock().await = Some(json!({
-        "marginSummary": {
-            "accountValue": "210.5",
-            "totalMarginUsed": "180.0",
-            "totalNtlPos": "900.0",
-            "totalRawUsd": "-689.5"
-        },
-        "crossMarginSummary": {
-            "accountValue": "210.5",
-            "totalMarginUsed": "180.0",
-            "totalNtlPos": "900.0",
-            "totalRawUsd": "-689.5"
-        },
-        "crossMaintenanceMarginUsed": "36.0",
-        "withdrawable": "30.5",
-        "assetPositions": []
-    }));
+    *state.perp_clearinghouse_response.lock().await = Some(load_json(
+        "http_clearinghouse_state_unified_open_positions.json",
+    ));
     *state.spot_clearinghouse_response.lock().await = Some(json!({
         "balances": [
             {"coin": "USDC", "token": 0, "total": "512.25", "hold": "420.0", "entryNtl": "0.0"}
@@ -5961,6 +5948,13 @@ async fn set_unified_account_state(state: &TestServerState) {
 }
 
 fn assert_unified_usdc(account_state: &AccountState) {
+    assert_eq!(
+        account_state
+            .info
+            .as_ref()
+            .and_then(|info| info.get_bool(BALANCES_ARE_EQUITY_INFO_KEY)),
+        Some(true),
+    );
     let usdc = account_state
         .balances
         .iter()
@@ -6098,8 +6092,17 @@ async fn test_account_state_stream_updates_without_query(
     client.start().unwrap();
     client.connect().await.unwrap();
 
-    let initial = rx.recv().await.unwrap();
-    assert!(matches!(initial, ExecutionEvent::Account(_)));
+    let ExecutionEvent::Account(initial) = rx.recv().await.unwrap() else {
+        panic!("expected initial account state");
+    };
+    let expected = (abstraction == "unifiedAccount").then_some(true);
+    assert_eq!(
+        initial
+            .info
+            .as_ref()
+            .and_then(|info| info.get_bool(BALANCES_ARE_EQUITY_INFO_KEY)),
+        expected,
+    );
 
     wait_until_async(
         || async { state.ws_subscriptions.lock().await.len() == 4 },
@@ -6172,6 +6175,7 @@ async fn test_account_state_stream_updates_without_query(
         assert_eq!(account.account_id, AccountId::from("HYPERLIQUID-001"));
         assert_eq!(account.account_type, AccountType::Margin);
         assert_eq!(account.base_currency, None);
+        assert_eq!(account.info, initial.info);
         assert!(account.is_reported);
         assert_eq!(usdc.total.as_decimal(), total);
         assert_eq!(usdc.locked.as_decimal(), locked);

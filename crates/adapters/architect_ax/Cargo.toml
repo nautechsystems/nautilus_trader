@@ -21,7 +21,11 @@ crate-type = ["rlib"]
 
 [features]
 default = []
-examples = ["nautilus-live/node", "nautilus-network/transport-sockudo"]
+examples = [
+  "dep:dotenvy",
+  "nautilus-live/node",
+  "nautilus-network/transport-sockudo",
+]
 python = [
   "dep:nautilus-system",
   "nautilus-common/python",
@@ -65,7 +69,6 @@ async-trait = { workspace = true }
 blake3 = { workspace = true }
 bon = { workspace = true }
 dashmap = { workspace = true }
-dotenvy = { workspace = true }
 futures-util = { workspace = true }
 http = { workspace = true }
 indexmap = { workspace = true }
@@ -84,6 +87,7 @@ tokio-util = { workspace = true }
 ustr = { workspace = true }
 zeroize = { workspace = true }
 
+dotenvy = { workspace = true, optional = true }
 pyo3 = { workspace = true, optional = true }
 pyo3-async-runtimes = { workspace = true, optional = true }
 pyo3-stub-gen = { workspace = true, optional = true }
@@ -114,31 +118,35 @@ name = "parsing"
 path = "benches/parsing.rs"
 harness = false
 
-# cargo run -p nautilus-architect-ax --bin ax-http-public
+# cargo run -p nautilus-architect-ax --bin ax-http-public --features examples
 [[bin]]
 name = "ax-http-public"
 path = "bin/http_public.rs"
+required-features = ["examples"]
 doc = false
 test = false
 
-# cargo run -p nautilus-architect-ax --bin ax-ws-data
+# cargo run -p nautilus-architect-ax --bin ax-ws-data --features examples
 [[bin]]
 name = "ax-ws-data"
 path = "bin/ws_data.rs"
+required-features = ["examples"]
 doc = false
 test = false
 
-# cargo run -p nautilus-architect-ax --bin ax-ws-orders
+# cargo run -p nautilus-architect-ax --bin ax-ws-orders --features examples
 [[bin]]
 name = "ax-ws-orders"
 path = "bin/ws_orders.rs"
+required-features = ["examples"]
 doc = false
 test = false
 
-# cargo run -p nautilus-architect-ax --bin ax-flatten
+# cargo run -p nautilus-architect-ax --bin ax-flatten --features examples
 [[bin]]
 name = "ax-flatten"
 path = "bin/flatten.rs"
+required-features = ["examples"]
 doc = false
 test = false
 

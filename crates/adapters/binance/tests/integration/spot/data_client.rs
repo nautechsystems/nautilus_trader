@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -2230,8 +2230,8 @@ async fn test_request_book_snapshot_rejects_invalid_depth(
 }
 
 #[rstest]
-#[case::recovery_tier(5000, 2)]
-#[case::higher_weight_tier(7500, 1)]
+#[case::recovery_tier(5000, 6)]
+#[case::higher_weight_tier(7500, 3)]
 #[tokio::test]
 async fn test_request_book_snapshot_paces_requests_by_weight(
     #[case] depth: usize,
@@ -2304,7 +2304,7 @@ async fn test_request_book_snapshot_waits_for_extended_cooldown() {
     let started = tokio::time::Instant::now();
 
     // Exceed the initial burst; the pacing tests cover a full rolling minute with paused time
-    let request_count = 3;
+    let request_count = 7;
 
     let initial_and_queue = async {
         let initial = throttle
@@ -2362,7 +2362,7 @@ async fn test_request_book_snapshot_waits_for_extended_cooldown() {
             .iter()
             .filter(|time| **time < started + Duration::from_secs(30))
             .count(),
-        2
+        6
     );
 }
 

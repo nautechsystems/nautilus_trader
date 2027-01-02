@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -18,7 +18,7 @@
 //! ## Connection details
 //!
 //! - Endpoint: `ws-fapi.binance.com/ws-fapi/v1` (USD-M only)
-//! - Authentication: HMAC-SHA256 signature per request
+//! - Authentication: Ed25519 or HMAC-SHA256 signature per request
 //! - JSON request/response pattern
 //! - Connection validity: 24 hours
 //! - Ping/pong: every 20 seconds

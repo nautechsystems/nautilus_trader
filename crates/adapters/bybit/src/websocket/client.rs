@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -353,10 +353,7 @@ impl BybitWebSocketClient {
         }
 
         let api_key = self.credential.as_ref().map(Credential::api_key);
-        let api_secret = self
-            .credential
-            .as_ref()
-            .and_then(Credential::api_secret_str);
+        let api_secret = self.credential.as_ref().map(Credential::api_secret_str);
         diagnostic_origin(self.url.expose(), api_key, api_secret)
     }
 
@@ -3523,6 +3520,23 @@ pub(crate) mod tests {
         assert!(debug.contains("url: \"<redacted>\""));
         assert!(!debug.contains("secret99"));
         assert_eq!(client.url.expose(), url);
+    }
+
+    #[rstest]
+    fn test_debug_redacts_origin_containing_api_secret() {
+        let client = BybitWebSocketClient::new_private(
+            BybitEnvironment::Testnet,
+            Some("test-key".to_string()),
+            Some("secret99".to_string()),
+            Some("wss://secret99.example.com/v5/private".to_string()),
+            30,
+            TransportBackend::default(),
+            None,
+        );
+        let debug = format!("{client:?}");
+
+        assert!(debug.contains("url: \"<redacted>\""));
+        assert!(!debug.contains("secret99"));
     }
 
     #[tokio::test]

@@ -132,18 +132,20 @@ harness = false
 name = "micros"
 harness = false
 
-# Run with `cargo run --bin derive-flatten -p nautilus-derive`.
+# Run with `cargo run --bin derive-flatten --features examples -p nautilus-derive`.
 [[bin]]
 name = "derive-flatten"
 path = "bin/flatten.rs"
+required-features = ["examples"]
 doc = false
 test = false
 
 # Phase 0 venue research probe. Submits and cancels a far-from-spread spot
-# limit order on testnet. Run with `cargo run -p nautilus-derive --bin derive-spot-research`.
+# limit order on testnet. Run with `cargo run -p nautilus-derive --bin derive-spot-research --features examples`.
 [[bin]]
 name = "derive-spot-research"
 path = "bin/spot_research.rs"
+required-features = ["examples"]
 doc = false
 test = false
 

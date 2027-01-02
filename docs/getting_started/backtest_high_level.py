@@ -14,9 +14,8 @@
 # %% [markdown]
 # ## Prerequisites
 # - Python 3.13-3.15
-# - [NautilusTrader](https://pypi.org/project/nautilus_trader/) 2.x installed
-#   (`pip install -U --pre nautilus_trader`). Include `--pre` while 2.x ships as
-#   `2.0.0rcN` so pip considers release candidates.
+# - A [matching NautilusTrader build](installation#match-examples-to-your-build) that
+#   exports `EmaCross` from `nautilus_trader.trading`. The `2.0.0rc12` wheel lacks this class.
 # - pandas (`pip install pandas`). The wheel declares no runtime dependencies.
 
 # %%
@@ -67,8 +66,8 @@ from nautilus_trader.trading import EmaCrossConfig
 # A full month can contain millions of ticks. The catalog write can take several minutes.
 #
 # [HistData](https://www.histdata.com/f-a-q/) uses UTC-05:00 year-round. For raw
-# HistData files, use a [source build](installation#from-source) with the fixed-offset
-# loader. The 2.0.0rc11 wheel treats these timestamps as UTC and replays ticks five hours early.
+# HistData files, use the fixed-offset loader included in 2.0.0rc12 and later builds.
+# The 2.0.0rc11 wheel treats these timestamps as UTC and replays ticks five hours early.
 
 # %%
 DATA_DIR = Path(os.environ.get("NAUTILUS_DATA_DIR", "~/Downloads/Data")).expanduser() / "HISTDATA"

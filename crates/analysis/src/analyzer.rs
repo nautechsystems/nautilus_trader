@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -611,13 +611,16 @@ impl PortfolioAnalyzer {
                 continue;
             }
 
-            if snapshot.total_equity.len() != 1 {
-                return Ok(None);
-            }
-
-            let equity = snapshot
-                .base_currency_equity
-                .unwrap_or(snapshot.total_equity[0]);
+            let equity = match (
+                snapshot.total_equity.as_slice(),
+                snapshot.base_currency_equity,
+            ) {
+                ([_], Some(equity)) => equity,
+                ([equity], None) => *equity,
+                // With a base currency, the headline leaves out equity in other currencies
+                (_, Some(equity)) if snapshot.base_currency.is_none() => equity,
+                _ => return Ok(None),
+            };
 
             if let Some(existing_currency) = currency {
                 if existing_currency != equity.currency {
@@ -1769,6 +1772,35 @@ mod tests {
             PortfolioAnalyzer::calculate_snapshot_returns(&[account_id], snapshots.iter()).unwrap();
 
         assert!(returns.is_none());
+    }
+
+    #[rstest]
+    fn test_calculate_snapshot_returns_uses_resolved_equity_without_base_currency() {
+        let account_id = AccountId::new("SIM-001");
+        let usd = Currency::USD();
+        let opening =
+            create_portfolio_snapshot(account_id, Decimal::from(100), usd, NANOSECONDS_IN_DAY);
+        let mut split =
+            create_portfolio_snapshot(account_id, Decimal::from(40), usd, 2 * NANOSECONDS_IN_DAY);
+        split.total_equity.push(Money::new(50.0, Currency::AUD()));
+        split.base_currency_equity = Some(Money::new(110.0, usd));
+        let snapshots = [opening, split].map(|mut snapshot| {
+            snapshot.base_currency = None;
+            snapshot
+        });
+
+        let returns =
+            PortfolioAnalyzer::calculate_snapshot_returns(&[account_id], snapshots.iter())
+                .unwrap()
+                .unwrap();
+
+        assert_eq!(returns.len(), 1);
+        assert!(approx_eq!(
+            f64,
+            returns[&UnixNanos::from(NANOSECONDS_IN_DAY)],
+            0.1,
+            epsilon = 1e-12
+        ));
     }
 
     #[rstest]

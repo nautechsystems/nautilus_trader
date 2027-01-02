@@ -27,7 +27,7 @@ Two capture binaries produce raw SBE fixture data.
 ### HTTP SBE capture
 
 ```bash
-cargo run --bin binance-spot-http-capture-fixtures --package nautilus-binance
+cargo run --bin binance-spot-http-capture-fixtures --features examples --package nautilus-binance
 ```
 
 Writes fixtures under `spot/http_sbe/{env}/{category}/`:
@@ -46,7 +46,7 @@ It only runs on `testnet` or `demo` with `--include-order-flow`,
 ### WebSocket user data SBE capture
 
 ```bash
-cargo run --bin binance-spot-ws-user-data-capture --package nautilus-binance -- \
+cargo run --bin binance-spot-ws-user-data-capture --features examples --package nautilus-binance -- \
   --environment testnet --include-order-flow \
   --order-quantity 0.001 --order-price 10000
 ```

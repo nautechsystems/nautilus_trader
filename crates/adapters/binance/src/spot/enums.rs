@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -15,7 +15,10 @@
 
 //! Binance Spot-specific enumerations.
 
-use nautilus_model::enums::{OrderType, TimeInForce};
+use nautilus_model::{
+    enums::{OrderType, TimeInForce},
+    events::OrderDeniedReason,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::common::enums::BinanceTimeInForce;
@@ -116,6 +119,17 @@ pub fn order_type_to_binance_spot(
     }
 }
 
+pub(super) fn validate_conditional_post_only(
+    order_type: OrderType,
+    post_only: bool,
+) -> Result<(), OrderDeniedReason> {
+    if post_only && matches!(order_type, OrderType::StopLimit | OrderType::LimitIfTouched) {
+        return Err(OrderDeniedReason::unsupported_post_only());
+    }
+
+    Ok(())
+}
+
 /// Converts a Nautilus time in force to Binance Spot time in force.
 ///
 /// Binance Spot only supports GTC, IOC, and FOK. When native GTD is disabled,
@@ -134,7 +148,7 @@ pub fn time_in_force_to_binance_spot(
         TimeInForce::Fok => Ok(BinanceTimeInForce::Fok),
         TimeInForce::Gtd if !use_gtd => {
             log::warn!(
-                "Binance Spot does not support GTD; submitting as GTC because use_gtd=false. Enable manage_gtd_expiry on the submitting strategy"
+                "Binance Spot does not support GTD; mapping GTD to GTC because use_gtd=false. Enable manage_gtd_expiry on the submitting strategy"
             );
             Ok(BinanceTimeInForce::Gtc)
         }

@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -17,7 +17,7 @@
 
 use std::fmt::Debug;
 
-use nautilus_core::string::secret::REDACTED;
+use nautilus_core::string::secret::{REDACTED, SecretString};
 use thiserror::Error;
 use zeroize::ZeroizeOnDrop;
 
@@ -53,9 +53,9 @@ pub enum CredentialError {
 /// Secrets are automatically zeroized on drop for security.
 #[derive(Clone, ZeroizeOnDrop)]
 pub struct BetfairCredential {
-    username: Box<str>,
-    password: Box<str>,
-    app_key: Box<str>,
+    username: SecretString,
+    password: SecretString,
+    app_key: SecretString,
     certs_dir: Option<String>,
 }
 
@@ -75,9 +75,9 @@ impl BetfairCredential {
     #[must_use]
     pub fn new(username: String, password: String, app_key: String) -> Self {
         Self {
-            username: username.into_boxed_str(),
-            password: password.into_boxed_str(),
-            app_key: app_key.into_boxed_str(),
+            username: username.into(),
+            password: password.into(),
+            app_key: app_key.into(),
             certs_dir: None,
         }
     }
@@ -134,19 +134,19 @@ impl BetfairCredential {
     /// Returns the account username.
     #[must_use]
     pub fn username(&self) -> &str {
-        &self.username
+        self.username.expose_secret()
     }
 
     /// Returns the account password.
     #[must_use]
     pub fn password(&self) -> &str {
-        &self.password
+        self.password.expose_secret()
     }
 
     /// Returns the application key.
     #[must_use]
     pub fn app_key(&self) -> &str {
-        &self.app_key
+        self.app_key.expose_secret()
     }
 }
 
@@ -168,6 +168,34 @@ mod tests {
         assert_eq!(cred.password(), "testpass");
         assert_eq!(cred.app_key(), "appkey123");
         assert_eq!(cred.certs_dir(), None);
+    }
+
+    #[rstest]
+    fn test_credential_retains_secret_allocations() {
+        let values = ["test-username", "test-password", "test-app-key"];
+
+        let secrets = values.map(|value| {
+            let mut secret = String::with_capacity(256);
+            secret.push_str(value);
+            secret
+        });
+
+        let allocations = secrets.each_ref().map(|s| (s.as_ptr(), s.capacity()));
+        let [username, password, app_key] = secrets;
+
+        let mut credential = BetfairCredential::new(username, password, app_key);
+        let retained = [
+            &mut credential.username,
+            &mut credential.password,
+            &mut credential.app_key,
+        ]
+        .map(|secret| std::mem::take(secret).into_inner());
+
+        assert_eq!(retained, values);
+        assert_eq!(
+            retained.each_ref().map(|s| (s.as_ptr(), s.capacity())),
+            allocations
+        );
     }
 
     #[rstest]

@@ -21,15 +21,29 @@ Use the high-level API when:
 
 ## Low-level API
 
-The low-level API centers on `BacktestEngine`. Create the engine with a
-`BacktestEngineConfig`, then add venues, instruments, components, and data before calling `run()`:
+Create a `BacktestEngine` and register the venue before adding its instruments. This example
+assumes an instrument quoted and margined in USD, a strategy, and data for that instrument.
+Fund the margin currency when it differs from the quote currency. Even a fee-free venue requires
+an explicit fee model.
 
 ```python
+from decimal import Decimal
+
 from nautilus_trader.backtest import BacktestEngine
 from nautilus_trader.config import BacktestEngineConfig
+from nautilus_trader.execution import MakerTakerFeeModel
+from nautilus_trader.model import AccountType
+from nautilus_trader.model import Money
+from nautilus_trader.model import OmsType
 
 engine = BacktestEngine(BacktestEngineConfig())
-engine.add_venue(...)
+engine.add_venue(
+    venue=instrument.id.venue,
+    oms_type=OmsType.HEDGING,
+    account_type=AccountType.MARGIN,
+    starting_balances=[Money.from_str("1_000_000 USD")],
+    fee_model=MakerTakerFeeModel(maker_rate=Decimal("0"), taker_rate=Decimal("0")),
+)
 engine.add_instrument(instrument)
 engine.add_strategy(strategy)
 engine.add_data(data)
@@ -314,20 +328,22 @@ Use `on_reset()` to clear state owned by your actor, strategy, or execution algo
 
 ### Use fresh nodes for independent runs
 
-`BacktestNode` accepts one `BacktestRunConfig`. To run independent configurations, create and
-dispose one node at a time:
+`BacktestNode` accepts a list containing one `BacktestRunConfig`. Create and dispose one node at
+a time. This example uses the venue, data, and strategy configurations from the
+[high-level API example](#high-level-api) to compare one-shot and chunked runs.
 
 ```python
 configs = [
-    BacktestRunConfig(...),
-    BacktestRunConfig(...),
-    BacktestRunConfig(...),
+    BacktestRunConfig(venues=[venue], data=[data], chunk_size=chunk_size)
+    for chunk_size in (None, 100_000)
 ]
 results = []
 
 for config in configs:
     node = BacktestNode([config])
     try:
+        node.build()
+        node.add_strategy_from_config(config.id, strategy_config)
         results.extend(node.run())
     finally:
         node.dispose()
@@ -338,17 +354,10 @@ controller.
 
 ### Reuse loaded data for parameter runs
 
-Use `reset()` when runs should share loaded data and venue setup:
+After the [low-level run](#low-level-api), call `reset()` to keep the loaded data and venue setup.
+Run the same strategy again, then replace it with a second instance.
 
 ```python
-engine = BacktestEngine(BacktestEngineConfig())
-engine.add_venue(...)
-engine.add_instrument(instrument)
-engine.add_data(data)
-
-engine.add_strategy(strategy1)
-engine.run()
-
 engine.reset()
 engine.run()
 

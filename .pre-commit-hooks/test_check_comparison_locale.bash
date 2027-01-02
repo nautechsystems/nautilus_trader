@@ -14,7 +14,8 @@ if ! command -v rg > /dev/null 2>&1; then
 fi
 
 mkdir -p "$CASE_ROOT/bin" "$CASE_ROOT/copyright" \
-  "$CASE_ROOT/conventions/crates/pyo3/src" "$CASE_ROOT/conventions/examples"
+  "$CASE_ROOT/conventions/crates/pyo3/src" "$CASE_ROOT/conventions/crates/adapters" \
+  "$CASE_ROOT/conventions/examples"
 git -C "$CASE_ROOT/copyright" init --quiet
 CURRENT_YEAR=$(date -u +%Y)
 printf '# Copyright (C) 2015-%s\n' "$CURRENT_YEAR" > "$CASE_ROOT/copyright/B.py"

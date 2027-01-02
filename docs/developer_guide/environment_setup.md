@@ -96,6 +96,10 @@ For frequent development, install a debug build of the package into `python/.ven
 make install-debug
 ```
 
+To build the Python API reference, run `make docs-python` after installing the extension.
+The target syncs the docs dependencies and writes HTML to `api_reference/html/`.
+Sphinx imports the installed bindings, so rerun `make build-debug` after changing them.
+
 ### 2. Install development tools
 
 NautilusTrader pins tool versions so contributors and CI use the same versions. From the
@@ -483,7 +487,7 @@ The Cranelift code generation backend can reduce local build time for developmen
 checks. It requires the nightly Rust toolchain and local changes to `Cargo.toml`:
 
 ```bash
-rustup toolchain install nightly --component rust-analyzer
+rustup toolchain install nightly --component rust-analyzer,rustc-codegen-cranelift
 ```
 
 Save the patch below, then apply it with `git apply <patch>`. Remove it with

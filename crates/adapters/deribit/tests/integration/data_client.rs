@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -20,6 +20,7 @@
 
 use std::{
     borrow::Cow,
+    cell::RefCell,
     collections::VecDeque,
     future::Future,
     net::SocketAddr,
@@ -27,6 +28,7 @@ use std::{
     path::PathBuf,
     pin::pin,
     process::Command,
+    rc::Rc,
     sync::{
         Arc, OnceLock, Weak,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -48,9 +50,12 @@ use axum::{
 use futures_util::future::OptionFuture;
 use log::{Level, LevelFilter, Log, Metadata, Record};
 use nautilus_common::{
-    actor::{DataActor, DataActorConfig, DataActorCore},
+    actor::{DataActor, DataActorConfig, DataActorCore, registry::get_actor_unchecked},
+    cache::CacheView,
     clients::DataClient,
+    clock::Clock,
     enums::Environment,
+    factories::{ClientConfig, DataClientFactory},
     live::{
         runner::{replace_data_event_sender, replace_system_event_sender, set_data_event_sender},
         set_runtime,
@@ -61,13 +66,15 @@ use nautilus_common::{
             InstrumentResponse, RequestBars, RequestBookSnapshot, RequestCustomData,
             RequestFundingRates, RequestInstrument, RequestInstruments,
             RequestOptionChainReferencePrice, RequestTrades, SubscribeBars, SubscribeBookDeltas,
-            SubscribeBookDepth, SubscribeFundingRates, SubscribeIndexPrices, SubscribeMarkPrices,
-            SubscribeOptionGreeks, SubscribeQuotes, SubscribeTrades, SubscriptionError,
+            SubscribeBookDepth, SubscribeCommand, SubscribeFundingRates, SubscribeIndexPrices,
+            SubscribeMarkPrices, SubscribeOptionGreeks, SubscribeQuotes, SubscribeTrades,
+            SubscriptionError, UnsubscribeBookDeltas, UnsubscribeBookDepth, UnsubscribeCommand,
             UnsubscribeTrades,
         },
         system::SocketState,
     },
     nautilus_actor,
+    runner::{SyncDataCommandSender, drain_data_cmd_queue, replace_data_cmd_sender},
     testing::wait_until_async,
 };
 use nautilus_core::{
@@ -81,7 +88,7 @@ use nautilus_live::{
 use nautilus_model::{
     data::{Bar, BarType, CustomData, Data, DataType, FundingRateUpdate, TradeTick},
     enums::{AggressorSide, BookType},
-    identifiers::{ClientId, InstrumentId, OptionSeriesId, TradeId, TraderId},
+    identifiers::{ActorId, ClientId, InstrumentId, OptionSeriesId, TradeId, TraderId},
     instruments::{Instrument, InstrumentAny},
     types::{Price, Quantity},
 };
@@ -94,7 +101,7 @@ use ustr::Ustr;
 
 use crate::{
     common::{
-        consts::{DERIBIT_CLIENT_ID, DERIBIT_VENUE},
+        consts::{DERIBIT, DERIBIT_CLIENT_ID, DERIBIT_VENUE},
         enums::DeribitEnvironment,
     },
     config::DeribitDataClientConfig,
@@ -102,7 +109,7 @@ use crate::{
     data_types::DeribitBookSummary,
     factories::DeribitDataClientFactory,
     http::{models::DeribitProductType, query::GetTradingViewChartDataParams},
-    websocket::error::DeribitWsError,
+    websocket::{client::DeribitWebSocketClient, error::DeribitWsError},
 };
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(15);
@@ -233,6 +240,7 @@ struct TestServerState {
     // exercising the lazy-load HTTP-failure path.
     fail_get_instrument: Arc<AtomicBool>,
     get_instrument_request_count: Arc<AtomicUsize>,
+    instrument_response_gate: Arc<tokio::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>>,
     chart_request: Arc<Mutex<Option<GetTradingViewChartDataParams>>>,
     chart_ticks: Arc<Mutex<Option<Vec<u64>>>>,
     trade_history_requests: Arc<Mutex<Vec<Value>>>,
@@ -406,6 +414,9 @@ async fn handle_jsonrpc_request(
             Json(response).into_response()
         }
         "public/get_instrument" => {
+            let gate = state.instrument_response_gate.lock().await.take();
+            let _ = OptionFuture::from(gate).await;
+
             if state.fail_get_instrument.load(Ordering::Relaxed) {
                 return Json(json!({
                     "jsonrpc": "2.0",
@@ -2867,6 +2878,976 @@ async fn test_data_client_subscribe_book(#[case] kind: SubscribeKind) {
     client.disconnect().await.unwrap();
 }
 
+#[derive(Debug)]
+struct BookSubscriber {
+    core: DataActorCore,
+}
+
+nautilus_actor!(BookSubscriber);
+
+impl DataActor for BookSubscriber {}
+
+#[derive(Debug)]
+struct PublicBookClientFactory;
+
+impl DataClientFactory for PublicBookClientFactory {
+    fn create(
+        &self,
+        name: &str,
+        config: &dyn ClientConfig,
+        _cache: CacheView,
+        _clock: Rc<RefCell<dyn Clock>>,
+    ) -> anyhow::Result<Box<dyn DataClient>> {
+        let config = config
+            .as_any()
+            .downcast_ref::<DeribitDataClientConfig>()
+            .unwrap()
+            .clone();
+        Ok(Box::new(public_book_data_client(
+            ClientId::from(name),
+            config,
+        )?))
+    }
+
+    fn name(&self) -> &str {
+        DERIBIT
+    }
+
+    fn config_type(&self) -> &'static str {
+        "DeribitDataClientConfig"
+    }
+}
+
+fn public_book_data_client(
+    client_id: ClientId,
+    mut config: DeribitDataClientConfig,
+) -> anyhow::Result<DeribitDataClient> {
+    let ws_client = DeribitWebSocketClient::new_unauthenticated(
+        config.base_url_ws.clone(),
+        config.heartbeat_interval_secs,
+        config.environment,
+    )?;
+    config.api_key = Some("fixture_key".into());
+    config.api_secret = Some("fixture_secret".into());
+    let mut client = DeribitDataClient::new(client_id, config)?;
+    client.ws_client = Some(ws_client);
+    Ok(client)
+}
+
+async fn wait_for_subscription(state: &TestServerState, topic: &str) {
+    wait_until_async(
+        || async {
+            state
+                .subscription_events
+                .lock()
+                .await
+                .iter()
+                .any(|(channel, acquired)| *acquired && channel == topic)
+        },
+        TEST_TIMEOUT,
+    )
+    .await;
+}
+
+async fn assert_book_subscriptions(state: &TestServerState, expected: &[(&str, bool)]) {
+    wait_until_async(
+        || async {
+            state
+                .subscription_events
+                .lock()
+                .await
+                .iter()
+                .filter(|(channel, _)| channel.starts_with("book."))
+                .count()
+                >= expected.len()
+        },
+        TEST_TIMEOUT,
+    )
+    .await;
+
+    let events = state.subscription_events.lock().await;
+
+    let books: Vec<_> = events
+        .iter()
+        .filter_map(|(channel, acquired)| {
+            channel
+                .starts_with("book.")
+                .then_some((channel.as_str(), *acquired))
+        })
+        .collect();
+
+    assert_eq!(books, expected);
+}
+
+#[rstest]
+#[case::explicit(false)]
+#[case::retirement(true)]
+#[tokio::test]
+async fn test_grouped_book_deltas_final_release(#[case] retire: bool) {
+    let (addr, state) = start_test_server().await.unwrap();
+    let mut node = LiveNode::builder(TraderId::from("TESTER-001"), Environment::Live)
+        .unwrap()
+        .with_delay_post_stop_secs(0)
+        .add_data_client(
+            None,
+            Box::new(PublicBookClientFactory),
+            Box::new(create_test_config(addr)),
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+
+    let first = ActorId::from("BookDeltas-001");
+    let second = ActorId::from("BookDeltas-002");
+    let depth = ActorId::from("BookDepth-001");
+    for actor_id in [first, second, depth] {
+        node.add_actor(BookSubscriber {
+            core: DataActorCore::new(DataActorConfig {
+                actor_id: Some(actor_id),
+                ..Default::default()
+            }),
+        })
+        .unwrap();
+    }
+
+    tokio::time::timeout(TEST_TIMEOUT, node.start())
+        .await
+        .unwrap()
+        .unwrap();
+    replace_data_cmd_sender(Arc::new(SyncDataCommandSender));
+
+    let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
+    let client_id = Some(*DERIBIT_CLIENT_ID);
+    let deltas_topic = "book.BTC-PERPETUAL.none.20.100ms";
+    let depth_topic = "book.BTC-PERPETUAL.none.10.100ms";
+
+    for actor_id in [first, second] {
+        get_actor_unchecked::<BookSubscriber>(&actor_id.inner()).subscribe_book_deltas(
+            instrument_id,
+            BookType::L2_MBP,
+            NonZeroUsize::new(20),
+            client_id,
+            false,
+            None,
+        );
+    }
+
+    drain_data_cmd_queue();
+    wait_for_subscription(&state, deltas_topic).await;
+
+    get_actor_unchecked::<BookSubscriber>(&depth.inner()).subscribe_book_depth(
+        instrument_id,
+        BookType::L2_MBP,
+        NonZeroUsize::new(10),
+        client_id,
+        false,
+        None,
+    );
+    drain_data_cmd_queue();
+    wait_for_subscription(&state, depth_topic).await;
+
+    node.kernel()
+        .trader()
+        .borrow_mut()
+        .remove_actor(&first)
+        .unwrap();
+    get_actor_unchecked::<BookSubscriber>(&depth.inner()).subscribe_quotes(
+        instrument_id,
+        client_id,
+        None,
+    );
+    drain_data_cmd_queue();
+    wait_for_subscription(&state, "quote.BTC-PERPETUAL").await;
+    let acquired = [(deltas_topic, true), (depth_topic, true)];
+    assert_book_subscriptions(&state, &acquired).await;
+    assert_eq!(
+        node.kernel().data_engine().subscribed_book_deltas(),
+        [instrument_id]
+    );
+
+    if retire {
+        node.kernel()
+            .trader()
+            .borrow_mut()
+            .remove_actor(&second)
+            .unwrap();
+    } else {
+        get_actor_unchecked::<BookSubscriber>(&second.inner()).unsubscribe_book_deltas(
+            instrument_id,
+            client_id,
+            None,
+        );
+    }
+
+    drain_data_cmd_queue();
+    let mut expected = acquired.to_vec();
+    expected.push((deltas_topic, false));
+    assert_book_subscriptions(&state, &expected).await;
+    assert!(
+        node.kernel()
+            .data_engine()
+            .subscribed_book_deltas()
+            .is_empty()
+    );
+    assert_eq!(
+        node.kernel().data_engine().subscribed_book_depth(),
+        [instrument_id]
+    );
+
+    let attempts = state.ws_upgrade_attempts.load(Ordering::Relaxed);
+    state.hold_ws_upgrades.store(true, Ordering::Relaxed);
+    state.disconnect_trigger.store(true, Ordering::Relaxed);
+    wait_until_async(
+        || async {
+            *state.connection_count.lock().await == 0
+                && state.ws_upgrade_attempts.load(Ordering::Relaxed) > attempts
+        },
+        TEST_TIMEOUT,
+    )
+    .await;
+
+    state.disconnect_trigger.store(false, Ordering::Relaxed);
+    state.hold_ws_upgrades.store(false, Ordering::Relaxed);
+    expected.push((depth_topic, true));
+    assert_book_subscriptions(&state, &expected).await;
+    get_actor_unchecked::<BookSubscriber>(&depth.inner()).subscribe_trades(
+        instrument_id,
+        client_id,
+        None,
+    );
+    drain_data_cmd_queue();
+    wait_for_subscription(&state, "trades.BTC-PERPETUAL.100ms").await;
+
+    assert_book_subscriptions(&state, &expected).await;
+    tokio::time::timeout(TEST_TIMEOUT, node.stop())
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+fn book_deltas_subscription(
+    instrument_id: InstrumentId,
+    depth: Option<usize>,
+    params: Option<Params>,
+) -> SubscribeBookDeltas {
+    SubscribeBookDeltas::new(
+        instrument_id,
+        BookType::L2_MBP,
+        Some(*DERIBIT_CLIENT_ID),
+        None,
+        UUID4::new(),
+        UnixNanos::default(),
+        depth.and_then(NonZeroUsize::new),
+        false,
+        None,
+        params,
+    )
+}
+
+fn book_deltas_release(cmd: SubscribeBookDeltas) -> UnsubscribeBookDeltas {
+    let UnsubscribeCommand::BookDeltas(release) = SubscribeCommand::BookDeltas(cmd)
+        .into_unsubscribe(UUID4::new(), UnixNanos::default(), None)
+    else {
+        unreachable!()
+    };
+
+    release
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_book_deltas_direct_references_and_depth_selectors() {
+    let (addr, state) = start_test_server().await.unwrap();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    set_data_event_sender(tx);
+    let mut client = public_book_data_client(*DERIBIT_CLIENT_ID, create_test_config(addr)).unwrap();
+    client.connect().await.unwrap();
+
+    let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
+    let depth_20 = "book.BTC-PERPETUAL.none.20.100ms";
+    let depth_10 = "book.BTC-PERPETUAL.none.10.100ms";
+    let typed = book_deltas_subscription(instrument_id, Some(20), None);
+    let repeated = book_deltas_subscription(instrument_id, Some(20), None);
+    let venue_params = |depth| Some(serde_json::from_value(json!({"depth": depth})).unwrap());
+    let same_channel = book_deltas_subscription(instrument_id, None, venue_params(20));
+    let different_channel = book_deltas_subscription(instrument_id, None, venue_params(10));
+    for cmd in [&typed, &typed, &repeated, &same_channel, &different_channel] {
+        client.subscribe_book_deltas(cmd.clone()).unwrap();
+    }
+
+    let mut expected = vec![(depth_20, true), (depth_10, true)];
+    assert_book_subscriptions(&state, &expected).await;
+
+    let ambiguous = book_deltas_subscription(instrument_id, Some(10), None);
+    let error = client.subscribe_book_deltas(ambiguous).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "Conflicting Deribit book delta channels for {instrument_id}: {depth_20} and {depth_10} have the same unsubscribe parameters"
+        )
+    );
+
+    for cmd in [typed, repeated] {
+        client
+            .unsubscribe_book_deltas(&book_deltas_release(cmd))
+            .unwrap();
+    }
+
+    dispatch_subscribe(&mut client, SubscribeKind::Quotes, instrument_id).unwrap();
+    wait_for_subscription(&state, "quote.BTC-PERPETUAL").await;
+    assert_book_subscriptions(&state, &expected).await;
+
+    client
+        .unsubscribe_book_deltas(&book_deltas_release(same_channel))
+        .unwrap();
+    expected.push((depth_20, false));
+    assert_book_subscriptions(&state, &expected).await;
+    client
+        .unsubscribe_book_deltas(&book_deltas_release(different_channel))
+        .unwrap();
+    expected.push((depth_10, false));
+    assert_book_subscriptions(&state, &expected).await;
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::typed_first(true)]
+#[case::explicit_first(false)]
+#[tokio::test]
+async fn test_book_deltas_duplicate_release_keeps_other_route(#[case] typed_first: bool) {
+    let (addr, state) = start_test_server().await.unwrap();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    set_data_event_sender(tx);
+    let mut client = public_book_data_client(*DERIBIT_CLIENT_ID, create_test_config(addr)).unwrap();
+    client.connect().await.unwrap();
+
+    let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
+    let typed = book_deltas_subscription(instrument_id, Some(20), None);
+    let explicit = book_deltas_subscription(
+        instrument_id,
+        None,
+        Some(serde_json::from_value(json!({"depth": 10})).unwrap()),
+    );
+    let depth_20 = "book.BTC-PERPETUAL.none.20.100ms";
+    let depth_10 = "book.BTC-PERPETUAL.none.10.100ms";
+    client.subscribe_book_deltas(typed.clone()).unwrap();
+    client.subscribe_book_deltas(explicit.clone()).unwrap();
+    let mut expected = vec![(depth_20, true), (depth_10, true)];
+    assert_book_subscriptions(&state, &expected).await;
+
+    let (first, first_topic, second, second_topic) = if typed_first {
+        (typed, depth_20, explicit, depth_10)
+    } else {
+        (explicit, depth_10, typed, depth_20)
+    };
+
+    let release = book_deltas_release(first);
+    client.unsubscribe_book_deltas(&release).unwrap();
+    expected.push((first_topic, false));
+    assert_book_subscriptions(&state, &expected).await;
+
+    client.unsubscribe_book_deltas(&release).unwrap();
+    dispatch_subscribe(&mut client, SubscribeKind::Quotes, instrument_id).unwrap();
+    wait_for_subscription(&state, "quote.BTC-PERPETUAL").await;
+    assert_book_subscriptions(&state, &expected).await;
+
+    client
+        .unsubscribe_book_deltas(&book_deltas_release(second))
+        .unwrap();
+    expected.push((second_topic, false));
+    assert_book_subscriptions(&state, &expected).await;
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_book_deltas_reacquire_raw_after_transport_reference_lost() {
+    let (addr, state) = start_test_server().await.unwrap();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    set_data_event_sender(tx);
+    let mut config = create_test_config(addr);
+    config.api_key = Some("test_key".into());
+    config.api_secret = Some("test_secret".into());
+    let mut client = DeribitDataClient::new(*DERIBIT_CLIENT_ID, config).unwrap();
+    client.connect().await.unwrap();
+
+    let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
+    let topic = "book.BTC-PERPETUAL.raw";
+    let first = book_deltas_subscription(instrument_id, None, None);
+    client.subscribe_book_deltas(first.clone()).unwrap();
+    wait_for_subscription(&state, topic).await;
+
+    // Reauthentication exhaustion also removes the raw transport reference
+    client
+        .ws_client
+        .as_ref()
+        .unwrap()
+        .unsubscribe(vec![topic.to_string()])
+        .await
+        .unwrap();
+    assert_book_subscriptions(&state, &[(topic, true), (topic, false)]).await;
+
+    let second = book_deltas_subscription(instrument_id, None, None);
+    client.subscribe_book_deltas(second.clone()).unwrap();
+    assert_book_subscriptions(&state, &[(topic, true), (topic, false), (topic, true)]).await;
+    client
+        .unsubscribe_book_deltas(&book_deltas_release(first))
+        .unwrap();
+    dispatch_subscribe(&mut client, SubscribeKind::Quotes, instrument_id).unwrap();
+    wait_for_subscription(&state, "quote.BTC-PERPETUAL").await;
+    assert_book_subscriptions(&state, &[(topic, true), (topic, false), (topic, true)]).await;
+    client
+        .unsubscribe_book_deltas(&book_deltas_release(second))
+        .unwrap();
+    assert_book_subscriptions(
+        &state,
+        &[(topic, true), (topic, false), (topic, true), (topic, false)],
+    )
+    .await;
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_book_deltas_reject_raw_before_loading_uncached_instrument() {
+    let (addr, state) = start_test_server().await.unwrap();
+    *state.instruments_response.lock().await = Some(instruments_body(&[]));
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    set_data_event_sender(tx);
+    let mut config = create_test_config(addr);
+    config.auto_load_missing_instruments = true;
+    let mut client = public_book_data_client(*DERIBIT_CLIENT_ID, config).unwrap();
+    client.connect().await.unwrap();
+
+    let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
+    let params = Some(serde_json::from_value(json!({"interval": "raw"})).unwrap());
+    let error = client
+        .subscribe_book_deltas(book_deltas_subscription(instrument_id, None, params))
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Authentication error: Raw streams require authentication. Call authenticate() first."
+    );
+    assert_eq!(
+        state.get_instrument_request_count.load(Ordering::Relaxed),
+        0
+    );
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::shared_reference(false)]
+#[case::fresh_session(true)]
+#[tokio::test]
+async fn test_book_deltas_release_preserves_shared_depth_topic(#[case] reconnect: bool) {
+    let (addr, state) = start_test_server().await.unwrap();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    set_data_event_sender(tx);
+    let mut client = public_book_data_client(*DERIBIT_CLIENT_ID, create_test_config(addr)).unwrap();
+    client.connect().await.unwrap();
+
+    let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
+    let topic = "book.BTC-PERPETUAL.none.10.100ms";
+    let cmd = book_deltas_subscription(instrument_id, Some(10), None);
+    client.subscribe_book_deltas(cmd.clone()).unwrap();
+    wait_for_subscription(&state, topic).await;
+
+    let mut expected = vec![(topic, true)];
+
+    if reconnect {
+        client.disconnect().await.unwrap();
+        client.connect().await.unwrap();
+        expected.push((topic, true));
+    }
+
+    dispatch_subscribe(&mut client, SubscribeKind::BookDepth, instrument_id).unwrap();
+    wait_until_async(|| async { client.command_tasks.is_empty() }, TEST_TIMEOUT).await;
+    assert_book_subscriptions(&state, &expected).await;
+
+    client
+        .unsubscribe_book_deltas(&book_deltas_release(cmd))
+        .unwrap();
+    dispatch_subscribe(&mut client, SubscribeKind::Quotes, instrument_id).unwrap();
+    wait_for_subscription(&state, "quote.BTC-PERPETUAL").await;
+
+    let independent = UnsubscribeBookDepth::new(
+        instrument_id,
+        Some(*DERIBIT_CLIENT_ID),
+        None,
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+    );
+
+    assert_book_subscriptions(&state, &expected).await;
+    client.unsubscribe_book_depth(&independent).unwrap();
+    expected.push((topic, false));
+    assert_book_subscriptions(&state, &expected).await;
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_book_deltas_retry_retains_channel_after_reauthentication() {
+    let (addr, state) = start_test_server().await.unwrap();
+    *state.instruments_response.lock().await = Some(instruments_body(&[]));
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    set_data_event_sender(tx);
+    let mut config = create_test_config(addr);
+    config.api_key = Some("test_key".into());
+    config.api_secret = Some("test_secret".into());
+    config.auto_load_missing_instruments = true;
+    config.max_retries = 0;
+    let mut client = DeribitDataClient::new(*DERIBIT_CLIENT_ID, config).unwrap();
+    client.connect().await.unwrap();
+    assert_eq!(state.auth_request_count.load(Ordering::Relaxed), 1);
+
+    let (release_auth, gate) = tokio::sync::oneshot::channel();
+    *state.auth_response_gate.lock().await = Some(gate);
+    let attempts = state.ws_upgrade_attempts.load(Ordering::SeqCst);
+    state.hold_ws_upgrades.store(true, Ordering::SeqCst);
+    state.disconnect_trigger.store(true, Ordering::SeqCst);
+    wait_until_async(
+        || async {
+            *state.connection_count.lock().await == 0
+                && state.ws_upgrade_attempts.load(Ordering::SeqCst) > attempts
+        },
+        TEST_TIMEOUT,
+    )
+    .await;
+
+    state.disconnect_trigger.store(false, Ordering::SeqCst);
+    state.hold_ws_upgrades.store(false, Ordering::SeqCst);
+    wait_until_async(
+        || async { state.auth_request_count.load(Ordering::Relaxed) == 2 },
+        TEST_TIMEOUT,
+    )
+    .await;
+    assert!(!client.ws_client.as_ref().unwrap().is_authenticated());
+
+    let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
+    let topic = "book.BTC-PERPETUAL.none.20.100ms";
+    let first = book_deltas_subscription(instrument_id, Some(20), None);
+    state.fail_get_instrument.store(true, Ordering::Relaxed);
+    client.subscribe_book_deltas(first.clone()).unwrap();
+    wait_until_async(|| async { client.command_tasks.is_empty() }, TEST_TIMEOUT).await;
+    assert_eq!(
+        state.get_instrument_request_count.load(Ordering::Relaxed),
+        1
+    );
+    assert_book_subscriptions(&state, &[]).await;
+
+    release_auth.send(()).unwrap();
+    client.connect().await.unwrap();
+    assert!(client.ws_client.as_ref().unwrap().is_authenticated());
+    state.fail_get_instrument.store(false, Ordering::Relaxed);
+    client.subscribe_book_deltas(first.clone()).unwrap();
+    assert_book_subscriptions(&state, &[(topic, true)]).await;
+    client
+        .unsubscribe_book_deltas(&book_deltas_release(first))
+        .unwrap();
+    assert_book_subscriptions(&state, &[(topic, true), (topic, false)]).await;
+    assert_eq!(
+        state.get_instrument_request_count.load(Ordering::Relaxed),
+        2
+    );
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::retry_same_acquisition(false)]
+#[case::distinct_acquisition(true)]
+#[tokio::test]
+async fn test_book_deltas_reacquire_after_lazy_load_failure(#[case] distinct: bool) {
+    let (addr, state) = start_test_server().await.unwrap();
+    *state.instruments_response.lock().await = Some(instruments_body(&[]));
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    set_data_event_sender(tx);
+    let mut config = create_test_config(addr);
+    config.auto_load_missing_instruments = true;
+    config.max_retries = 0;
+    let mut client = public_book_data_client(*DERIBIT_CLIENT_ID, config).unwrap();
+    client.connect().await.unwrap();
+
+    let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
+    let topic = "book.BTC-PERPETUAL.none.20.100ms";
+    let first = book_deltas_subscription(instrument_id, Some(20), None);
+    let (release_load, gate) = tokio::sync::oneshot::channel();
+    *state.instrument_response_gate.lock().await = Some(gate);
+    state.fail_get_instrument.store(true, Ordering::Relaxed);
+    client.subscribe_book_deltas(first.clone()).unwrap();
+    wait_until_async(
+        || async { state.instrument_response_gate.lock().await.is_none() },
+        TEST_TIMEOUT,
+    )
+    .await;
+    client.subscribe_book_deltas(first.clone()).unwrap();
+    release_load.send(()).unwrap();
+    wait_until_async(|| async { client.command_tasks.is_empty() }, TEST_TIMEOUT).await;
+    assert_eq!(
+        state.get_instrument_request_count.load(Ordering::Relaxed),
+        1
+    );
+    assert_book_subscriptions(&state, &[]).await;
+
+    let next = if distinct {
+        book_deltas_subscription(instrument_id, Some(20), None)
+    } else {
+        first.clone()
+    };
+
+    state.fail_get_instrument.store(false, Ordering::Relaxed);
+    client.subscribe_book_deltas(next.clone()).unwrap();
+    assert_book_subscriptions(&state, &[(topic, true)]).await;
+    assert_eq!(
+        state.get_instrument_request_count.load(Ordering::Relaxed),
+        2
+    );
+
+    if distinct {
+        client
+            .unsubscribe_book_deltas(&book_deltas_release(first))
+            .unwrap();
+        dispatch_subscribe(&mut client, SubscribeKind::Quotes, instrument_id).unwrap();
+        wait_for_subscription(&state, "quote.BTC-PERPETUAL").await;
+        assert_book_subscriptions(&state, &[(topic, true)]).await;
+    }
+
+    client
+        .unsubscribe_book_deltas(&book_deltas_release(next))
+        .unwrap();
+    assert_book_subscriptions(&state, &[(topic, true), (topic, false)]).await;
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_book_deltas_failed_acquisition_preserves_release_selector() {
+    let (addr, state) = start_test_server().await.unwrap();
+    *state.instruments_response.lock().await = Some(instruments_body(&[]));
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    set_data_event_sender(tx);
+    let mut config = create_test_config(addr);
+    config.auto_load_missing_instruments = true;
+    config.max_retries = 0;
+    let mut client = public_book_data_client(*DERIBIT_CLIENT_ID, config).unwrap();
+    client.connect().await.unwrap();
+
+    let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
+    let depth_10 = "book.BTC-PERPETUAL.none.10.100ms";
+    let depth_20 = "book.BTC-PERPETUAL.none.20.100ms";
+    let depth_1 = "book.BTC-PERPETUAL.none.1.100ms";
+    let first = book_deltas_subscription(instrument_id, Some(10), None);
+    let next = book_deltas_subscription(instrument_id, Some(20), None);
+    let explicit = book_deltas_subscription(
+        instrument_id,
+        None,
+        Some(serde_json::from_value(json!({"depth": 1})).unwrap()),
+    );
+    state.fail_get_instrument.store(true, Ordering::Relaxed);
+    client.subscribe_book_deltas(first.clone()).unwrap();
+    wait_until_async(|| async { client.command_tasks.is_empty() }, TEST_TIMEOUT).await;
+    assert_book_subscriptions(&state, &[]).await;
+    assert_eq!(
+        state.get_instrument_request_count.load(Ordering::Relaxed),
+        1
+    );
+
+    state.fail_get_instrument.store(false, Ordering::Relaxed);
+    let error = client.subscribe_book_deltas(next.clone()).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "Conflicting Deribit book delta channels for {instrument_id}: {depth_10} and {depth_20} have the same unsubscribe parameters"
+        )
+    );
+    client.subscribe_book_deltas(explicit.clone()).unwrap();
+    assert_book_subscriptions(&state, &[(depth_1, true)]).await;
+
+    let release = book_deltas_release(first);
+    assert_eq!(release.correlation_id, None);
+    client.unsubscribe_book_deltas(&release).unwrap();
+    client.subscribe_book_deltas(next.clone()).unwrap();
+    assert_book_subscriptions(&state, &[(depth_1, true), (depth_20, true)]).await;
+    client
+        .unsubscribe_book_deltas(&book_deltas_release(next))
+        .unwrap();
+    client
+        .unsubscribe_book_deltas(&book_deltas_release(explicit))
+        .unwrap();
+    assert_book_subscriptions(
+        &state,
+        &[
+            (depth_1, true),
+            (depth_20, true),
+            (depth_20, false),
+            (depth_1, false),
+        ],
+    )
+    .await;
+    assert_eq!(
+        state.get_instrument_request_count.load(Ordering::Relaxed),
+        2
+    );
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_book_deltas_lazy_load_uses_concurrently_cached_instrument() {
+    let (addr, state) = start_test_server().await.unwrap();
+    *state.instruments_response.lock().await = Some(instruments_body(&[]));
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    set_data_event_sender(tx);
+    let mut config = create_test_config(addr);
+    config.auto_load_missing_instruments = true;
+    config.max_retries = 0;
+    config.http_timeout_secs = 20;
+    let mut client = public_book_data_client(*DERIBIT_CLIENT_ID, config).unwrap();
+    client.connect().await.unwrap();
+
+    let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
+    let topic = "book.BTC-PERPETUAL.none.20.100ms";
+    let (release_load, gate) = tokio::sync::oneshot::channel();
+    *state.instrument_response_gate.lock().await = Some(gate);
+    let first = book_deltas_subscription(instrument_id, Some(20), None);
+    client.subscribe_book_deltas(first.clone()).unwrap();
+    wait_until_async(
+        || async { state.instrument_response_gate.lock().await.is_none() },
+        TEST_TIMEOUT,
+    )
+    .await;
+
+    dispatch_subscribe(&mut client, SubscribeKind::Quotes, instrument_id).unwrap();
+    wait_for_subscription(&state, "quote.BTC-PERPETUAL").await;
+    let second = book_deltas_subscription(instrument_id, Some(20), None);
+    client.subscribe_book_deltas(second.clone()).unwrap();
+    assert_book_subscriptions(&state, &[(topic, true)]).await;
+
+    state.fail_get_instrument.store(true, Ordering::Relaxed);
+    release_load.send(()).unwrap();
+    wait_until_async(|| async { client.command_tasks.is_empty() }, TEST_TIMEOUT).await;
+
+    assert_eq!(
+        state.get_instrument_request_count.load(Ordering::Relaxed),
+        2
+    );
+    assert_book_subscriptions(&state, &[(topic, true)]).await;
+    client
+        .unsubscribe_book_deltas(&book_deltas_release(first))
+        .unwrap();
+    dispatch_subscribe(&mut client, SubscribeKind::Trades, instrument_id).unwrap();
+    wait_for_subscription(&state, "trades.BTC-PERPETUAL.100ms").await;
+    assert_book_subscriptions(&state, &[(topic, true)]).await;
+    client
+        .unsubscribe_book_deltas(&book_deltas_release(second))
+        .unwrap();
+    assert_book_subscriptions(&state, &[(topic, true), (topic, false)]).await;
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_book_deltas_release_and_reacquire_during_lazy_load() {
+    let (addr, state) = start_test_server().await.unwrap();
+    *state.instruments_response.lock().await = Some(instruments_body(&[]));
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    set_data_event_sender(tx);
+    let mut config = create_test_config(addr);
+    config.auto_load_missing_instruments = true;
+    let mut client = public_book_data_client(*DERIBIT_CLIENT_ID, config).unwrap();
+    client.connect().await.unwrap();
+
+    let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
+    let topic = "book.BTC-PERPETUAL.none.20.100ms";
+    let (release_load, gate) = tokio::sync::oneshot::channel();
+    *state.instrument_response_gate.lock().await = Some(gate);
+    let first = book_deltas_subscription(instrument_id, Some(20), None);
+    client.subscribe_book_deltas(first.clone()).unwrap();
+    wait_until_async(
+        || async { state.instrument_response_gate.lock().await.is_none() },
+        TEST_TIMEOUT,
+    )
+    .await;
+
+    client
+        .unsubscribe_book_deltas(&book_deltas_release(first))
+        .unwrap();
+    let second = book_deltas_subscription(instrument_id, Some(20), None);
+    client.subscribe_book_deltas(second.clone()).unwrap();
+    assert_book_subscriptions(&state, &[(topic, true)]).await;
+    release_load.send(()).unwrap();
+    wait_until_async(|| async { client.command_tasks.is_empty() }, TEST_TIMEOUT).await;
+
+    client
+        .unsubscribe_book_deltas(&book_deltas_release(second))
+        .unwrap();
+    let third = book_deltas_subscription(instrument_id, Some(20), None);
+    client.subscribe_book_deltas(third.clone()).unwrap();
+    let mut expected = vec![(topic, true), (topic, false), (topic, true)];
+    assert_book_subscriptions(&state, &expected).await;
+
+    client
+        .unsubscribe_book_deltas(&book_deltas_release(third))
+        .unwrap();
+    expected.push((topic, false));
+    assert_book_subscriptions(&state, &expected).await;
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::raw(None, None, true, "book.BTC-PERPETUAL.raw")]
+#[case::raw_with_unused_group(None, Some(json!({"interval": "raw", "group": null})), true, "book.BTC-PERPETUAL.raw")]
+#[case::grouped(None, Some(json!({"group": "5", "interval": "agg2", "depth": 1})), false, "book.BTC-PERPETUAL.5.1.agg2")]
+#[case::grouped_with_fallback_group(None, Some(json!({"group": 5})), false, "book.BTC-PERPETUAL.none.10.100ms")]
+#[case::grouped_with_fallback_depth(None, Some(json!({"depth": -1})), false, "book.BTC-PERPETUAL.none.10.100ms")]
+#[tokio::test]
+async fn test_book_deltas_release_retains_selected_channel(
+    #[case] depth: Option<usize>,
+    #[case] params: Option<Value>,
+    #[case] authenticated: bool,
+    #[case] topic: &str,
+) {
+    let (addr, state) = start_test_server().await.unwrap();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    set_data_event_sender(tx);
+    let mut config = create_test_config(addr);
+    if authenticated {
+        config.api_key = Some("test_key".into());
+        config.api_secret = Some("test_secret".into());
+    }
+
+    let mut client = if authenticated {
+        DeribitDataClient::new(*DERIBIT_CLIENT_ID, config)
+    } else {
+        public_book_data_client(*DERIBIT_CLIENT_ID, config)
+    }
+    .unwrap();
+
+    client.connect().await.unwrap();
+
+    let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
+    let cmd = book_deltas_subscription(
+        instrument_id,
+        depth,
+        params.map(|v| serde_json::from_value(v).unwrap()),
+    );
+    client.subscribe_book_deltas(cmd.clone()).unwrap();
+    wait_for_subscription(&state, topic).await;
+    client
+        .unsubscribe_book_deltas(&book_deltas_release(cmd))
+        .unwrap();
+    assert_book_subscriptions(&state, &[(topic, true), (topic, false)]).await;
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_book_deltas_typed_depth_preserves_null_release_selector() {
+    let (addr, state) = start_test_server().await.unwrap();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    set_data_event_sender(tx);
+    let mut client = public_book_data_client(*DERIBIT_CLIENT_ID, create_test_config(addr)).unwrap();
+    client.connect().await.unwrap();
+
+    let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
+    let depth_10 = "book.BTC-PERPETUAL.none.10.100ms";
+    let depth_20 = "book.BTC-PERPETUAL.none.20.100ms";
+    let omitted = book_deltas_subscription(instrument_id, None, None);
+    let explicit = book_deltas_subscription(
+        instrument_id,
+        Some(20),
+        Some(serde_json::from_value(json!({"depth": null})).unwrap()),
+    );
+    client.subscribe_book_deltas(omitted.clone()).unwrap();
+    client.subscribe_book_deltas(explicit.clone()).unwrap();
+    let mut expected = vec![(depth_10, true), (depth_20, true)];
+    assert_book_subscriptions(&state, &expected).await;
+
+    client
+        .unsubscribe_book_deltas(&book_deltas_release(explicit))
+        .unwrap();
+    expected.push((depth_20, false));
+    assert_book_subscriptions(&state, &expected).await;
+    client
+        .unsubscribe_book_deltas(&book_deltas_release(omitted))
+        .unwrap();
+    expected.push((depth_10, false));
+    assert_book_subscriptions(&state, &expected).await;
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case::negative_depth(json!({"depth": -1}))]
+#[case::non_string_group(json!({"group": 5}))]
+#[tokio::test]
+async fn test_book_deltas_nonmatching_release_preserves_route(#[case] params: Value) {
+    let (addr, state) = start_test_server().await.unwrap();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    set_data_event_sender(tx);
+    let mut client = public_book_data_client(*DERIBIT_CLIENT_ID, create_test_config(addr)).unwrap();
+    client.connect().await.unwrap();
+
+    let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
+    let topic = "book.BTC-PERPETUAL.none.20.100ms";
+    let valid = book_deltas_subscription(instrument_id, Some(20), None);
+
+    let nonmatching = SubscribeBookDeltas {
+        params: Some(serde_json::from_value(params).unwrap()),
+        ..valid.clone()
+    };
+
+    client.subscribe_book_deltas(valid.clone()).unwrap();
+    assert_book_subscriptions(&state, &[(topic, true)]).await;
+
+    client
+        .unsubscribe_book_deltas(&book_deltas_release(nonmatching))
+        .unwrap();
+    dispatch_subscribe(&mut client, SubscribeKind::Quotes, instrument_id).unwrap();
+    wait_for_subscription(&state, "quote.BTC-PERPETUAL").await;
+    assert_book_subscriptions(&state, &[(topic, true)]).await;
+    client
+        .unsubscribe_book_deltas(&book_deltas_release(valid))
+        .unwrap();
+    assert_book_subscriptions(&state, &[(topic, true), (topic, false)]).await;
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[cfg_attr(target_pointer_width = "64", case::typed_overflow(Some((1_usize << 32) + 20), None, "Deribit book depth exceeds the supported integer range"))]
+#[case::parameter_overflow(None, Some(json!({"depth": (1_u64 << 32) + 10})), "Deribit book depth exceeds the supported integer range")]
+#[case::unsupported_depth(Some(2), None, "invalid depth 2, supported depths are [1, 10, 20]")]
+#[case::unknown_interval(None, Some(json!({"interval": "250ms"})), "invalid Deribit book interval \"250ms\"")]
+#[case::non_string_interval(None, Some(json!({"interval": 100})), "book interval must be a string")]
+#[case::unauthenticated_raw(None, Some(json!({"interval": "raw"})), "Authentication error: Raw streams require authentication. Call authenticate() first.")]
+#[tokio::test]
+async fn test_book_deltas_reject_invalid_channel_parameters(
+    #[case] depth: Option<usize>,
+    #[case] params: Option<Value>,
+    #[case] error: &str,
+) {
+    let (addr, state) = start_test_server().await.unwrap();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    set_data_event_sender(tx);
+    let mut client = public_book_data_client(*DERIBIT_CLIENT_ID, create_test_config(addr)).unwrap();
+    client.connect().await.unwrap();
+
+    let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
+    let cmd = book_deltas_subscription(
+        instrument_id,
+        depth,
+        params.map(|v| serde_json::from_value(v).unwrap()),
+    );
+    let result = client.subscribe_book_deltas(cmd);
+    let valid = book_deltas_subscription(instrument_id, Some(20), None);
+    client.subscribe_book_deltas(valid).unwrap();
+
+    assert_eq!(result.unwrap_err().to_string(), error);
+    assert_book_subscriptions(&state, &[("book.BTC-PERPETUAL.none.20.100ms", true)]).await;
+    client.disconnect().await.unwrap();
+}
+
 #[rstest]
 #[tokio::test]
 async fn test_data_client_reset_clears_state() {
@@ -4069,6 +5050,206 @@ async fn test_data_client_request_trades_pagination(
             .unwrap_err();
         assert_eq!(e.to_string(), reason);
     }
+}
+
+// A continuous future request that starts at the roll asks the old contract for equal bounds
+#[rstest]
+#[case::minute("1-MINUTE", "1", 1_766_483_640_000, 60_000)]
+#[case::hour("1-HOUR", "60", 1_766_484_000_000, 3_600_000)]
+#[case::day("1-DAY", "1D", 1_766_534_400_000, 86_400_000)]
+#[tokio::test]
+async fn test_data_client_request_bars_with_start_at_end(
+    #[case] spec: &str,
+    #[case] resolution: &str,
+    #[case] close: u64,
+    #[case] slot: u64,
+) {
+    let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
+    let (client, state, mut rx) = start_history_client(instrument_id).await;
+    let bar_type = BarType::from(format!("{instrument_id}-{spec}-LAST-EXTERNAL").as_str());
+    let bound = UnixNanos::from_millis(close).to_datetime_utc();
+    let request_id = UUID4::new();
+
+    // The reply also holds the candles closing before and after the bound
+    *state.chart_ticks.lock() = Some(vec![
+        close - 3 * slot,
+        close - 2 * slot,
+        close - slot,
+        close,
+        close + slot,
+    ]);
+
+    client
+        .request_bars(RequestBars::new(
+            bar_type,
+            Some(bound),
+            Some(bound),
+            None,
+            Some(*DERIBIT_CLIENT_ID),
+            request_id,
+            UnixNanos::default(),
+            None,
+        ))
+        .unwrap();
+    wait_until_async(
+        || async { client.command_tasks.all_finished() },
+        TEST_TIMEOUT,
+    )
+    .await;
+
+    let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+    let [DataEvent::Response(DataResponse::Bars(response))] = events.as_slice() else {
+        panic!("expected one bars response, was {events:?}");
+    };
+
+    assert_eq!(response.correlation_id, request_id);
+    let times: Vec<_> = response
+        .data
+        .iter()
+        .map(|bar| (bar.ts_event, bar.ts_init))
+        .collect();
+    assert_eq!(
+        times,
+        [(
+            UnixNanos::from_millis(close - slot),
+            UnixNanos::from_millis(close),
+        )]
+    );
+
+    let chart_request = state.chart_request.lock();
+    let chart_request = chart_request.as_ref().unwrap();
+    assert_eq!(chart_request.instrument_name, "BTC-PERPETUAL");
+    assert_eq!(chart_request.start_timestamp, (close - slot).cast_signed());
+    assert_eq!(chart_request.end_timestamp, close.cast_signed());
+    assert_eq!(chart_request.resolution, resolution);
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_data_client_request_trades_with_start_at_end() {
+    let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
+    let (client, state, mut rx) = start_history_client(instrument_id).await;
+    let fixture = load_json("http_get_last_trades_perpetual_with_combo_tags.json");
+    let rows = &fixture["result"]["trades"].as_array().unwrap()[..3];
+
+    // The reply also holds the trades before and after the bound
+    state
+        .trade_history_responses
+        .lock()
+        .push_back(TradeHistoryResponse::Ready(
+            json!({"jsonrpc": "2.0", "result": {"trades": rows, "has_more": false}}),
+        ));
+    let time = UnixNanos::from_millis(1_779_107_382_435);
+    let bound = time.to_datetime_utc();
+    let request_id = UUID4::new();
+
+    client
+        .request_trades(RequestTrades::new(
+            instrument_id,
+            Some(bound),
+            Some(bound),
+            None,
+            Some(*DERIBIT_CLIENT_ID),
+            request_id,
+            UnixNanos::default(),
+            None,
+        ))
+        .unwrap();
+    wait_until_async(
+        || async { client.command_tasks.all_finished() },
+        TEST_TIMEOUT,
+    )
+    .await;
+
+    let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+    let [DataEvent::Response(DataResponse::Trades(response))] = events.as_slice() else {
+        panic!("expected one trades response, was {events:?}");
+    };
+
+    assert_eq!(response.correlation_id, request_id);
+    assert_eq!(
+        &response.data[..],
+        &[TradeTick::new(
+            instrument_id,
+            Price::from("77304.5"),
+            Quantity::from("10"),
+            AggressorSide::Buy,
+            TradeId::new("COMBO-244343039"),
+            time,
+            time,
+        )]
+    );
+    assert_eq!(
+        state.trade_history_requests.lock().as_slice(),
+        [json!({
+            "instrument_name": "BTC-PERPETUAL",
+            "start_timestamp": 1_779_107_382_435_u64,
+            "end_timestamp": 1_779_107_382_435_u64,
+            "count": 1000,
+            "sorting": "asc",
+        })]
+    );
+}
+
+#[rstest]
+#[case::bars("bars", "BTC-PERPETUAL.DERIBIT-1-MINUTE-LAST-EXTERNAL")]
+#[case::trades("trades", "BTC-PERPETUAL.DERIBIT")]
+#[tokio::test]
+async fn test_data_client_request_history_with_start_after_end_fails(
+    #[case] kind: &str,
+    #[case] target: &str,
+) {
+    let instrument_id = InstrumentId::from("BTC-PERPETUAL.DERIBIT");
+    let (client, state, mut rx) = start_history_client(instrument_id).await;
+    let start = jiff::Timestamp::from_millisecond(1_766_483_640_001).unwrap();
+    let end = jiff::Timestamp::from_millisecond(1_766_483_640_000).unwrap();
+    let request_id = UUID4::new();
+
+    if kind == "bars" {
+        client.request_bars(RequestBars::new(
+            BarType::from(target),
+            Some(start),
+            Some(end),
+            None,
+            Some(*DERIBIT_CLIENT_ID),
+            request_id,
+            UnixNanos::default(),
+            None,
+        ))
+    } else {
+        client.request_trades(RequestTrades::new(
+            instrument_id,
+            Some(start),
+            Some(end),
+            None,
+            Some(*DERIBIT_CLIENT_ID),
+            request_id,
+            UnixNanos::default(),
+            None,
+        ))
+    }
+    .unwrap();
+    wait_until_async(
+        || async { client.command_tasks.all_finished() },
+        TEST_TIMEOUT,
+    )
+    .await;
+
+    let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+    let [DataEvent::RequestFailed(failure)] = events.as_slice() else {
+        panic!("expected one failed request, was {events:?}");
+    };
+
+    assert_eq!(failure.request_id, request_id);
+    assert_eq!(
+        failure.reason,
+        format!(
+            "failed to request Deribit {kind} for {target}: Invalid time range: start={start:?} end={end:?}"
+        )
+    );
+    assert!(failure.response.is_none());
+    assert!(state.chart_request.lock().is_none());
+    assert!(state.trade_history_requests.lock().is_empty());
 }
 
 const FUNDING_HISTORY: &str = include_str!("../../test_data/http_get_funding_rate_history.json");

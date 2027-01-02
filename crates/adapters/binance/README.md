@@ -12,7 +12,7 @@
 The `nautilus-binance` crate provides client bindings (HTTP & WebSocket) and data models
 for the official **Binance API**. Live data and execution clients are available for:
 
-- Spot markets, including Binance US (api.binance.com)
+- Global Spot (api.binance.com) and Binance US Spot (api.binance.us)
 - USD-M Futures (fapi.binance.com)
 - COIN-M Futures (dapi.binance.com)
 
@@ -36,9 +36,13 @@ credentials, and connection setup.
 
 ### Authentication
 
-This crate requires **Ed25519 API keys** for all authenticated endpoints (REST and WebSocket API).
-Ed25519 is recommended by Binance for its superior performance and security. HMAC and RSA keys
-are not supported.
+- **Public market data.** Spot JSON and Futures market data need no credentials.
+- **Global Spot.** SBE streams and execution require Ed25519. Global Spot execution uses the
+  WebSocket API for private events even when orders go over HTTP.
+- **Request signing.** The adapter supports Ed25519 and HMAC-SHA256 for signed REST requests and
+  USD-M WebSocket orders. Binance US and COIN-M use HTTP for orders. The adapter does not support RSA.
+
+See [Key types](../../../docs/integrations/binance.md#key-types) for the requirements by transport.
 
 Generate an Ed25519 keypair and register it with Binance:
 
@@ -98,4 +102,4 @@ Use of this software is subject to the [Disclaimer](https://nautilustrader.io/le
 
 <img src="https://github.com/nautechsystems/nautilus_trader/raw/develop/assets/nautilus-logo-white.png" alt="logo" width="300" height="auto"/>
 
-© 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+© 2015-2027 Nautech Systems Pty Ltd. All rights reserved.

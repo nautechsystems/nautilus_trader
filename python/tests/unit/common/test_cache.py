@@ -1,5 +1,5 @@
 # -------------------------------------------------------------------------------------------------
-#  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+#  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 #  https://nautechsystems.io
 #
 #  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -18,11 +18,16 @@ Test cache behavior.
 
 import pytest
 
+from nautilus_trader.backtest import BacktestEngine
 from nautilus_trader.common import Cache
 from nautilus_trader.common import CacheConfig
+from nautilus_trader.common import DataActor
 from nautilus_trader.common import FifoCache
+from nautilus_trader.config import BacktestEngineConfig
+from nautilus_trader.config import DataActorConfig
 from nautilus_trader.core import UUID4
 from nautilus_trader.model import AccountId
+from nautilus_trader.model import ActorId
 from nautilus_trader.model import AggregationSource
 from nautilus_trader.model import BarType
 from nautilus_trader.model import ClientOrderId
@@ -453,3 +458,67 @@ def test_custom_data_history_uses_data_capacity_and_insertion_order() -> None:
 
     assert cache.custom_data(data_type) is None
     assert cache.custom_data_history(data_type) == []
+
+
+def test_cache_custom_data_eviction_allows_finalizer_reentry() -> None:
+    """
+    Drop evicted custom data outside the cache borrow so finalizers do not panic.
+    """
+    cache = Cache(CacheConfig(data_capacity=1))
+    data_type = DataType("EvictedPayload")
+    finalizer_ran = False
+    finalizer_error: BaseException | None = None
+
+    class Payload:
+        ts_event = 1
+        ts_init = 1
+
+        def __del__(self) -> None:
+            nonlocal finalizer_ran, finalizer_error
+            try:
+                _ = cache.instruments()
+            except BaseException as e:
+                finalizer_error = e
+            else:
+                finalizer_ran = True
+
+    cache.add_custom_data(CustomData(data_type, Payload()))
+    cache.add_custom_data(CustomData(data_type, YieldCurve("USD", [0.0], [0.01], 2, 2)))
+
+    assert finalizer_error is None
+    assert finalizer_ran is True
+
+
+@pytest.mark.parametrize("method", ["reset", "dispose"])
+def test_engine_cache_clear_allows_custom_data_finalizer_reentry(method: str) -> None:
+    """
+    Drop custom data outside the cache borrow so finalizers do not panic.
+    """
+    engine = BacktestEngine(BacktestEngineConfig(bypass_logging=True, run_analysis=False))
+    cache = engine.cache
+    finalizer_ran = False
+    finalizer_error: BaseException | None = None
+    registered_actor_id = ActorId("FINALIZER-ACTOR-001")
+
+    class Payload:
+        ts_event = 1
+        ts_init = 1
+
+        def __del__(self) -> None:
+            nonlocal finalizer_ran, finalizer_error
+            try:
+                _ = cache.instruments()
+                engine.add_actor(DataActor(DataActorConfig(actor_id=registered_actor_id)))
+            except BaseException as e:
+                finalizer_error = e
+            else:
+                finalizer_ran = True
+
+    try:
+        cache.add_custom_data(CustomData(DataType("Payload"), Payload()))
+        getattr(cache, method)()
+
+        assert finalizer_error is None
+        assert finalizer_ran is True
+    finally:
+        engine.dispose()

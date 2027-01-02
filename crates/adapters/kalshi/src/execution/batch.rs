@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -118,22 +118,18 @@ impl SubmissionBatch {
 
 pub(super) struct CancellationBatch {
     pub(super) mutations: Vec<Mutation>,
-    pub(super) epoch: Option<(u64, u64)>,
 }
 
 impl CancellationBatch {
     pub(super) async fn run(mut self) {
-        if self.mutations.is_empty() {
-            return;
-        }
-
+        let epoch = self.mutations[0].epoch;
         let cancellation = self.mutations[0].cancellation.clone();
 
         while !self.mutations.is_empty() {
             let prepared = tokio::select! {
                 biased;
                 () = cancellation.cancelled() => Err(anyhow::anyhow!("Kalshi batch cancel stopped before dispatch")),
-                result = self.prepare() => result,
+                result = self.prepare(epoch) => result,
             };
 
             let size = match prepared {
@@ -152,15 +148,14 @@ impl CancellationBatch {
                 .partition(|child| child.order.venue_order_id().is_some());
             self.mutations = pending;
 
-            if !cancel_chunks(&prepared, size, self.epoch).await {
+            if !cancel_chunks(&prepared, size, epoch).await {
                 reject_cancellations(&self.mutations);
                 return;
             }
         }
     }
 
-    async fn prepare(&mut self) -> anyhow::Result<usize> {
-        let epoch = self.epoch;
+    async fn prepare(&mut self, epoch: (u64, u64)) -> anyhow::Result<usize> {
         let size = self.mutations[0].http.batch_size(Method::DELETE).await?;
 
         loop {
@@ -170,7 +165,7 @@ impl CancellationBatch {
             let (prepared, resolved) = {
                 let mut state = state.lock().expect("private state lock is not poisoned");
                 anyhow::ensure!(
-                    epoch.is_some() && first.ws_client.connection_epoch() == epoch,
+                    first.ws_client.connection_epoch() == Some(epoch),
                     "Kalshi batch cancellation generation changed"
                 );
                 let admissible = !state
@@ -231,12 +226,12 @@ impl CancellationBatch {
 
 async fn submit_orders(chunk: &[Submission], epoch: Option<(u64, u64)>) -> bool {
     let first = &chunk[0];
-
-    let current = epoch.is_some() && first.ws_client.connection_epoch() == epoch;
-    if !current || first.cancellation.is_cancelled() {
+    let Some(epoch) = epoch.filter(|epoch| {
+        first.ws_client.connection_epoch() == Some(*epoch) && !first.cancellation.is_cancelled()
+    }) else {
         reject_submissions(chunk, submit::NOT_SENT_REASON);
         return false;
-    }
+    };
 
     // Close reduce-only admission independently of the recovery state
     let admission = BatchAdmissionBlock::new(first);
@@ -306,7 +301,8 @@ fn resolve_submissions(
     admission: &BatchAdmissionBlock<'_>,
 ) -> bool {
     let first = &chunk[0];
-    if result.as_ref().is_err_and(submit::is_rate_limited) {
+
+    if result.as_ref().is_err_and(|e| e.is_rate_limited()) {
         reject_submissions(chunk, submit::RATE_LIMITED_REASON);
         return true;
     }
@@ -409,7 +405,7 @@ fn resolve_submission(child: &Submission, item: &BatchCreateOrder, unique: bool)
     }
 }
 
-async fn cancel_chunks(mutations: &[Mutation], size: usize, epoch: Option<(u64, u64)>) -> bool {
+async fn cancel_chunks(mutations: &[Mutation], size: usize, epoch: (u64, u64)) -> bool {
     for (index, chunk) in mutations.chunks(size).enumerate() {
         if !cancel_orders(chunk, epoch).await {
             reject_cancellations(&mutations[((index + 1) * size).min(mutations.len())..]);
@@ -426,7 +422,7 @@ fn reject_cancellations(mutations: &[Mutation]) {
     }
 }
 
-async fn cancel_orders(chunk: &[Mutation], epoch: Option<(u64, u64)>) -> bool {
+async fn cancel_orders(chunk: &[Mutation], epoch: (u64, u64)) -> bool {
     let first = &chunk[0];
     let admitted = tokio::select! {
         biased;
@@ -482,7 +478,7 @@ async fn cancel_orders(chunk: &[Mutation], epoch: Option<(u64, u64)>) -> bool {
 
 async fn prepare_cancellations(
     chunk: &[Mutation],
-    epoch: Option<(u64, u64)>,
+    epoch: (u64, u64),
 ) -> anyhow::Result<Vec<&Mutation>> {
     loop {
         if let Some(prepared) = admit_cancellations(chunk, epoch)? {
@@ -495,7 +491,7 @@ async fn prepare_cancellations(
 
 fn admit_cancellations(
     chunk: &[Mutation],
-    epoch: Option<(u64, u64)>,
+    epoch: (u64, u64),
 ) -> anyhow::Result<Option<Vec<&Mutation>>> {
     let first = &chunk[0];
     let mut state = first
@@ -503,9 +499,7 @@ fn admit_cancellations(
         .lock()
         .expect("private state lock is not poisoned");
     anyhow::ensure!(
-        !first.cancellation.is_cancelled()
-            && epoch.is_some()
-            && first.ws_client.connection_epoch() == epoch,
+        !first.cancellation.is_cancelled() && first.ws_client.connection_epoch() == Some(epoch),
         "Kalshi batch cancel generation changed"
     );
     let admissible = !state
@@ -689,7 +683,10 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
-    use crate::execution::submit::tests::{pending, pending_with_id};
+    use crate::execution::{
+        mutation::tests::pending_change,
+        submit::tests::{pending, pending_with_id},
+    };
 
     #[rstest]
     #[case::whole_request("whole")]
@@ -825,5 +822,39 @@ mod tests {
             assert_eq!(rejected[0].reason.as_str(), "rate limited (HTTP 429)");
             assert!(!rejected[0].due_post_only);
         }
+    }
+
+    #[rstest]
+    #[case::not_sent(KalshiHttpError::Canceled { dispatched: false }, true)]
+    #[case::after_send(
+        KalshiHttpError::AfterSend(Box::new(KalshiHttpError::Canceled { dispatched: false })),
+        false
+    )]
+    #[case::unknown(KalshiHttpError::Status(503), false)]
+    fn failed_batch_cancel_can_repeat_only_when_proven_unsent(
+        #[case] e: KalshiHttpError,
+        #[case] unsent: bool,
+    ) {
+        let (mutation, mut output) = pending_change();
+        let id = mutation.command.id();
+        mutation
+            .mark_dispatched(&mut mutation.state.lock().unwrap(), None)
+            .unwrap();
+
+        assert!(!resolve_cancellations(&[&mutation], Err(e)));
+
+        assert_eq!(output.try_recv().is_ok(), unsent);
+
+        let (dispatched, pending) = {
+            let state = mutation.state.lock().unwrap();
+
+            (
+                state.mutations_dispatched.contains(&id),
+                state.mutations.len(),
+            )
+        };
+
+        assert_eq!(dispatched, !unsent);
+        assert_eq!(pending, usize::from(!unsent));
     }
 }

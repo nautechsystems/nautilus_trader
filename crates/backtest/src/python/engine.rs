@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -21,7 +21,11 @@ use std::fmt::Debug;
 
 use ahash::AHashMap;
 #[cfg(feature = "examples")]
-use nautilus_common::{actor::DataActorNative, component::Component};
+use nautilus_common::{
+    actor::DataActorNative,
+    component::{Component, publish_component_state_changed},
+    messages::system::ComponentStateChanged,
+};
 use nautilus_common::{
     actor::data_actor::ImportableActorConfig,
     enums::ComponentState,
@@ -59,6 +63,7 @@ use nautilus_model::{
     types::{Currency, Money},
 };
 use nautilus_portfolio::python::PyPortfolio;
+use nautilus_system::trader::Trader;
 #[cfg(feature = "examples")]
 use nautilus_trading::python::examples::{NativeStrategyHost, add_example_strategy};
 use nautilus_trading::{
@@ -353,7 +358,7 @@ impl PyBacktestEngine {
     #[pyo3(name = "add_actor")]
     fn py_add_actor(&mut self, actor: &Bound<'_, PyAny>) -> PyResult<()> {
         log::debug!("`add_actor` with a constructed instance");
-        Self::add_python_actor(&mut self.0, &actor.clone().unbind())
+        Self::add_python_actor(&self.0, &actor.clone().unbind())
     }
 
     /// Adds an actor from an importable config.
@@ -373,7 +378,7 @@ impl PyBacktestEngine {
             "actor",
         )?;
 
-        Self::add_python_actor(&mut self.0, &actor)
+        Self::add_python_actor(&self.0, &actor)
     }
 
     /// Adds a constructed strategy instance.
@@ -383,7 +388,7 @@ impl PyBacktestEngine {
     #[pyo3(name = "add_strategy")]
     fn py_add_strategy(&mut self, strategy: &Bound<'_, PyAny>) -> PyResult<()> {
         log::debug!("`add_strategy` with a constructed instance");
-        Self::add_python_strategy(&mut self.0, &strategy.clone().unbind())
+        Self::add_python_strategy(&self.0, &strategy.clone().unbind())
     }
 
     /// Adds a strategy from an importable config.
@@ -403,7 +408,7 @@ impl PyBacktestEngine {
             "strategy",
         )?;
 
-        Self::add_python_strategy(&mut self.0, &strategy)
+        Self::add_python_strategy(&self.0, &strategy)
     }
 
     /// Adds a constructed execution algorithm instance.
@@ -413,7 +418,7 @@ impl PyBacktestEngine {
     #[pyo3(name = "add_exec_algorithm")]
     fn py_add_exec_algorithm(&mut self, exec_algorithm: &Bound<'_, PyAny>) -> PyResult<()> {
         log::debug!("`add_exec_algorithm` with a constructed instance");
-        Self::add_python_exec_algorithm(&mut self.0, &exec_algorithm.clone().unbind())
+        Self::add_python_exec_algorithm(&self.0, &exec_algorithm.clone().unbind())
     }
 
     /// Adds an execution algorithm from an importable config.
@@ -435,7 +440,7 @@ impl PyBacktestEngine {
             "exec algorithm",
         )?;
 
-        Self::add_python_exec_algorithm(&mut self.0, &exec_algorithm)
+        Self::add_python_exec_algorithm(&self.0, &exec_algorithm)
     }
 
     /// Runs the backtest engine.
@@ -551,7 +556,7 @@ impl PyBacktestEngine {
     #[pyo3(name = "add_actors")]
     fn py_add_actors(&mut self, actors: Vec<Py<PyAny>>) -> PyResult<()> {
         for actor in actors {
-            Self::add_python_actor(&mut self.0, &actor)?;
+            Self::add_python_actor(&self.0, &actor)?;
         }
         Ok(())
     }
@@ -560,7 +565,7 @@ impl PyBacktestEngine {
     #[pyo3(name = "add_strategies")]
     fn py_add_strategies(&mut self, strategies: Vec<Py<PyAny>>) -> PyResult<()> {
         for strategy in strategies {
-            Self::add_python_strategy(&mut self.0, &strategy)?;
+            Self::add_python_strategy(&self.0, &strategy)?;
         }
         Ok(())
     }
@@ -569,7 +574,7 @@ impl PyBacktestEngine {
     #[pyo3(name = "add_exec_algorithms")]
     fn py_add_exec_algorithms(&mut self, exec_algorithms: Vec<Py<PyAny>>) -> PyResult<()> {
         for exec_algorithm in exec_algorithms {
-            Self::add_python_exec_algorithm(&mut self.0, &exec_algorithm)?;
+            Self::add_python_exec_algorithm(&self.0, &exec_algorithm)?;
         }
         Ok(())
     }
@@ -830,19 +835,34 @@ impl PyBacktestEngine {
         reason = "Required for Python strategy component registration"
     )]
     pub(crate) fn add_python_strategy(
-        engine: &mut BacktestEngine,
+        engine: &BacktestEngine,
         strategy: &Py<PyAny>,
     ) -> PyResult<()> {
         #[cfg(feature = "examples")]
-        if Python::attach(|py| add_example_strategy(engine, strategy.bind(py)))? {
-            return Ok(());
+        {
+            let mut event = None;
+
+            let added = Python::attach(|py| {
+                let mut host = ReadyBacktestEngineStrategyHost {
+                    engine,
+                    event: None,
+                };
+
+                let matched = add_example_strategy(&mut host, strategy.bind(py))?;
+                event = host.event;
+                Ok::<_, PyErr>(matched)
+            })?;
+
+            if added {
+                if let Some(event) = event {
+                    publish_component_state_changed(&event);
+                }
+
+                return Ok(());
+            }
         }
 
-        engine
-            .kernel_mut()
-            .trader
-            .borrow_mut()
-            .add_python_strategy_instance(strategy)
+        Trader::add_python_strategy_with_callbacks(&engine.kernel().trader, strategy)
             .map(|_| ())
             .map_err(to_pyruntime_err)
     }
@@ -852,7 +872,7 @@ impl PyBacktestEngine {
     /// Shared by `add_actor` (caller-constructed instance) and `add_actor_from_config`
     /// (imported and constructed here). The actor ID and logging flags are sourced from
     /// the instance's retained `.config`, so both entry points use a single config object.
-    pub(crate) fn add_python_actor(engine: &mut BacktestEngine, actor: &Py<PyAny>) -> PyResult<()> {
+    pub(crate) fn add_python_actor(engine: &BacktestEngine, actor: &Py<PyAny>) -> PyResult<()> {
         let actor_id = Python::attach(|py| -> anyhow::Result<ActorId> {
             let bound = actor.bind(py);
 
@@ -874,11 +894,7 @@ impl PyBacktestEngine {
             )));
         }
 
-        engine
-            .kernel_mut()
-            .trader
-            .borrow_mut()
-            .add_python_actor_instance(actor, actor_id)
+        Trader::add_python_actor_with_callbacks(&engine.kernel().trader, actor, actor_id)
             .map_err(to_pyruntime_err)?;
 
         log::info!("Registered Python actor {actor_id}");
@@ -891,17 +907,16 @@ impl PyBacktestEngine {
     /// `add_exec_algorithm_from_config` (imported and constructed here). The execution
     /// algorithm ID and logging flags are sourced from the instance's retained `.config`.
     pub(crate) fn add_python_exec_algorithm(
-        engine: &mut BacktestEngine,
+        engine: &BacktestEngine,
         exec_algorithm: &Py<PyAny>,
     ) -> PyResult<()> {
         Self::ensure_can_add_exec_algorithm(engine)?;
 
         let is_native = Python::attach(|py| {
-            engine
-                .kernel_mut()
-                .trader
-                .borrow_mut()
-                .add_native_exec_algorithm_instance(exec_algorithm.bind(py))
+            Trader::add_native_exec_algorithm_with_callbacks(
+                &engine.kernel().trader,
+                exec_algorithm.bind(py),
+            )
         })?;
 
         if is_native {
@@ -933,12 +948,12 @@ impl PyBacktestEngine {
         })
         .map_err(to_pyruntime_err)?;
 
-        let exec_algorithm_id = engine
-            .kernel_mut()
-            .trader
-            .borrow_mut()
-            .add_python_exec_algorithm_instance(exec_algorithm, actor_id)
-            .map_err(to_pyruntime_err)?;
+        let exec_algorithm_id = Trader::add_python_exec_algorithm_with_callbacks(
+            &engine.kernel().trader,
+            exec_algorithm,
+            actor_id,
+        )
+        .map_err(to_pyruntime_err)?;
 
         log::info!("Registered Python exec algorithm {exec_algorithm_id}");
         Ok(())
@@ -987,7 +1002,7 @@ impl PyBacktestEngine {
     }
 
     fn try_add_py_execution_algorithm(
-        engine: &mut BacktestEngine,
+        engine: &BacktestEngine,
         exec_algorithm: &Py<PyAny>,
     ) -> PyResult<bool> {
         let py_exec_algorithm =
@@ -1016,12 +1031,11 @@ impl PyBacktestEngine {
             return Ok(false);
         };
 
-        let exec_algorithm_id = engine
-            .kernel_mut()
-            .trader
-            .borrow_mut()
-            .add_py_execution_algorithm_instance(py_exec_algorithm)
-            .map_err(to_pyruntime_err)?;
+        let exec_algorithm_id = Trader::add_py_execution_algorithm_with_callbacks(
+            &engine.kernel().trader,
+            py_exec_algorithm,
+        )
+        .map_err(to_pyruntime_err)?;
 
         log::info!("Registered Python exec algorithm {exec_algorithm_id}");
         Ok(true)
@@ -1046,6 +1060,29 @@ impl PyBacktestEngine {
                 "Cannot add execution algorithms in current state: {state}"
             ))),
         }
+    }
+}
+
+#[cfg(feature = "examples")]
+struct ReadyBacktestEngineStrategyHost<'a> {
+    engine: &'a BacktestEngine,
+    event: Option<ComponentStateChanged>,
+}
+
+#[cfg(feature = "examples")]
+impl NativeStrategyHost for ReadyBacktestEngineStrategyHost<'_> {
+    fn add_native_strategy<T>(&mut self, strategy: T) -> anyhow::Result<()>
+    where
+        T: Strategy + StrategyNative + DataActorNative + Component + Debug + 'static,
+    {
+        let (_, event) = self
+            .engine
+            .kernel()
+            .trader
+            .borrow_mut()
+            .register_strategy_ready(strategy)?;
+        self.event = event;
+        Ok(())
     }
 }
 

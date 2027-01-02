@@ -96,14 +96,14 @@ the signing targets unpack bytes directly and need no JSON seeds.
 
 | Target                        | What it stresses                                                       |
 | ----------------------------- | ---------------------------------------------------------------------- |
-| `fuzz_pornin_diff_decode`     | `Point::decode` vs Pornin's reference on every `Fp5`.                  |
-| `fuzz_pornin_diff_scalar_mul` | `Point::scalar_mul` vs Pornin's reference on every `(s, base)` pair.   |
-| `fuzz_pornin_diff_algebra`    | Field, scalar, and curve algebra vs Pornin's reference implementation. |
+| `fuzz-pornin-diff-decode`     | `Point::decode` vs Pornin's reference on every `Fp5`.                  |
+| `fuzz-pornin-diff-scalar-mul` | `Point::scalar_mul` vs Pornin's reference on every `(s, base)` pair.   |
+| `fuzz-pornin-diff-algebra`    | Field, scalar, and curve algebra vs Pornin's reference implementation. |
 
 Run or grind the retained standalone targets:
 
 ```bash
-cargo +nightly fuzz run fuzz_pornin_diff_decode \
+cargo +nightly fuzz run fuzz-pornin-diff-decode \
   --fuzz-dir crates/adapters/lighter/fuzz/pornin
 crates/adapters/lighter/fuzz/pornin/grind.sh
 crates/adapters/lighter/fuzz/pornin/grind.sh 600 scalar

@@ -1,0 +1,41 @@
+{
+  "retCode": 0,
+  "retMsg": "OK",
+  "result": {
+    "category": "spot",
+    "list": [
+      {
+        "symbolId": 15,
+        "symbol": "DOTUSDT",
+        "baseCoin": "DOT",
+        "quoteCoin": "USDT",
+        "innovation": "0",
+        "status": "Trading",
+        "marginTrading": "utaOnly",
+        "stTag": "1",
+        "lotSizeFilter": {
+          "basePrecision": "0.0001",
+          "quotePrecision": "0.000000001",
+          "minOrderQty": "0.0001",
+          "maxOrderQty": "100000",
+          "minOrderAmt": "0.000001",
+          "maxOrderAmt": "10000",
+          "maxLimitOrderQty": "100000",
+          "maxMarketOrderQty": "50000",
+          "postOnlyMaxLimitOrderSize": "500000"
+        },
+        "priceFilter": {
+          "tickSize": "0.00001"
+        },
+        "riskParameters": {
+          "priceLimitRatioX": "0.05",
+          "priceLimitRatioY": "0.15"
+        },
+        "symbolType": "",
+        "xstockMultiplier": "1"
+      }
+    ]
+  },
+  "retExtInfo": {},
+  "time": 1798713004066
+}

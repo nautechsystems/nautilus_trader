@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -223,7 +223,7 @@ mod tests {
 
     #[rstest]
     #[case::full_burst(3_000, 250, 7, 10)]
-    #[case::spot(1_200, 250, 5, 15)]
+    #[case::partial_burst(1_200, 250, 5, 15)]
     #[case::futures(1_200, 20, 70, 2)]
     #[tokio::test(start_paused = true)]
     async fn queued_reservations_do_not_refill_before_transmission(

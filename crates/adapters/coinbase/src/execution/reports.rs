@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -304,6 +304,7 @@ impl CoinbaseExecutionClient {
             .collect_fill_pages(
                 &query,
                 Some(self.report_product_type()),
+                None,
                 allow_partial_history,
                 &mut fills,
             )
@@ -526,6 +527,13 @@ impl CoinbaseExecutionClient {
             mass_status.set_report_window(start, complete);
         }
 
+        if self.fills_start.is_some() {
+            let mut lifecycle = self.lifecycle.lock();
+            for report in &order_reports {
+                lifecycle.record_open(report);
+            }
+        }
+
         mass_status.add_order_reports(order_reports);
         mass_status.add_fill_reports(fill_reports);
         mass_status.add_position_reports(position_reports);
@@ -684,7 +692,7 @@ impl CoinbaseExecutionClient {
             )
         })?;
 
-        let report =
+        let (report, ts_fill, ts_update) =
             parse_order_status_report_with_times(order, instrument, self.core.account_id, ts_init)
                 .with_context(|| {
                     format!(
@@ -693,7 +701,7 @@ impl CoinbaseExecutionClient {
                     )
                 })?;
 
-        Ok(Some(report))
+        Ok(Some((report, ts_fill, ts_update.ts_edit.is_some())))
     }
 
     fn position_report(

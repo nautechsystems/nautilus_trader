@@ -1767,6 +1767,13 @@ delta = "59.3.3 -> 60.2.0"
 importable = false
 notes = "Updates Arrow reexports and kernel wiring. Arrow 60 keeps IPC and the C data interface in the Arrow subcrates."
 
+[[audits.arrow]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "60.2.0 -> 60.3.0"
+importable = false
+notes = "The published library source and build scripts are unchanged. Reviewed the coordinated dependency and release metadata updates."
+
 [[audits.arrow-arith]]
 who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-deploy"
@@ -1809,6 +1816,13 @@ criteria = "safe-to-deploy"
 delta = "59.3.3 -> 60.2.0"
 importable = false
 notes = "Reviews numeric, bitwise, and decimal kernels. Results retain Arrow array validity and use the existing overflow and null handling."
+
+[[audits.arrow-arith]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "60.2.0 -> 60.3.0"
+importable = false
+notes = "Checked arithmetic collects results in reserved spare capacity and sets the length to the number of slots written. Decimal scaling uses precomputed divisors."
 
 [[audits.arrow-array]]
 who = "Nautech Systems <info@nautechsystems.io>"
@@ -1853,6 +1867,20 @@ delta = "59.3.3 -> 60.2.0"
 importable = false
 notes = "Reviews view and dictionary construction and FFI ownership. Schema, data, and stream exports preserve the release callback contract, and unchecked access uses typed Arrow storage."
 
+[[audits.arrow-array]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "60.2.0 -> 60.3.0"
+importable = false
+notes = "Reviewed direct builder output for fixed-width data, dictionaries, byte offsets and maps. Builders check widths and offset growth before constructing arrays from their buffers. The optional Jiff backend is off."
+
+[[audits.arrow-bit-utils]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+version = "60.3.0"
+importable = false
+notes = "Dependency-free bitmap iterators check the bit range against the input slice before reading chunks. Word reads handle unaligned input and use the extra byte only for shifted chunks. The aligned view contains only initialized bytes."
+
 [[audits.arrow-buffer]]
 who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-deploy"
@@ -1895,6 +1923,13 @@ criteria = "safe-to-deploy"
 delta = "59.3.3 -> 60.2.0"
 importable = false
 notes = "Reviews buffer allocation and alignment, bit iterators, offsets, and integer kernels. Bulk accesses use sizes from owned buffers and slice lengths."
+
+[[audits.arrow-buffer]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "60.2.0 -> 60.3.0"
+importable = false
+notes = "Reviewed the bitmap iterator move, integer divisors and mutable buffer allocations. Zero capacity uses an aligned static address and nonempty allocations retain the vector layout."
 
 [[audits.arrow-cast]]
 who = "Nautech Systems <info@nautechsystems.io>"
@@ -1939,12 +1974,26 @@ delta = "59.3.3 -> 60.2.0"
 importable = false
 notes = "Reviews the cast dispatch split and the dictionary and text conversions. Unchecked conversions depend on typed arrays, validated keys, or checked output lengths."
 
+[[audits.arrow-cast]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "60.2.0 -> 60.3.0"
+importable = false
+notes = "Reviewed decimal scaling, timestamp rounding and fixed-size list casts. The single-element list path combines parent and child validity while retaining the child buffers."
+
 [[audits.arrow-cmp]]
 who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-deploy"
 version = "60.2.0"
 importable = false
 notes = "Reviews the new comparison crate moved from Arrow ordering. Byte-view comparisons check each row index, and dictionary lookups use valid keys from typed Arrow arrays."
+
+[[audits.arrow-cmp]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "60.2.0 -> 60.3.0"
+importable = false
+notes = "The published library source and build scripts are unchanged. Reviewed the coordinated dependency and release metadata updates."
 
 [[audits.arrow-csv]]
 who = "Nautech Systems <info@nautechsystems.io>"
@@ -1989,6 +2038,13 @@ delta = "59.3.3 -> 60.2.0"
 importable = false
 notes = "Reviews CSV framing and parsing changes in the Arrow reader and writer. No new I/O capability outside caller-supplied streams."
 
+[[audits.arrow-csv]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "60.2.0 -> 60.3.0"
+importable = false
+notes = "Record buffers check size arithmetic before growing. The writer handles field boundaries in UTF-8 text through the existing output stream."
+
 [[audits.arrow-data]]
 who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-deploy"
@@ -2031,6 +2087,13 @@ criteria = "safe-to-deploy"
 delta = "59.3.3 -> 60.2.0"
 importable = false
 notes = "Reviews ArrayData construction and FFI transfers. The export retains buffer ownership and the unchecked paths rely on Arrow buffer layout and validity invariants."
+
+[[audits.arrow-data]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "60.2.0 -> 60.3.0"
+importable = false
+notes = "Reviewed sliced child size accounting, shared dictionaries, null propagation and fallible run-end and bitmap growth in array transforms."
 
 [[audits.arrow-ipc]]
 who = "Nautech Systems <info@nautechsystems.io>"
@@ -2075,6 +2138,13 @@ delta = "59.3.3 -> 60.2.0"
 importable = false
 notes = "Reviews IPC schema and batch decoding. Public reader paths retain array validation, and unchecked construction is gated by validation or by the explicit unsafe reader contract."
 
+[[audits.arrow-ipc]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "60.2.0 -> 60.3.0"
+importable = false
+notes = "Reviewed the buffer-backed stream reader, IPC layout and LZ4 options. The reader uses the existing stream decoder and reports incomplete input. FlatBuffers changes are reviewed separately."
+
 [[audits.arrow-json]]
 who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-deploy"
@@ -2117,6 +2187,13 @@ criteria = "safe-to-deploy"
 delta = "59.3.3 -> 60.2.0"
 importable = false
 notes = "Reviews the JSON tape and map decoding changes. The map conversion uses the row offsets and fields assembled by the decoder."
+
+[[audits.arrow-json]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "60.2.0 -> 60.3.0"
+importable = false
+notes = "Reader capacity calculations check products and sums before allocation. Reviewed string handling, fixed-size binary input and escaped temporal output."
 
 [[audits.arrow-ord]]
 who = "Nautech Systems <info@nautechsystems.io>"
@@ -2161,6 +2238,13 @@ delta = "59.3.3 -> 60.2.0"
 importable = false
 notes = "Reviews sort and rank kernels and the comparison split. Unchecked accesses use ranks and indices from the validated arrays."
 
+[[audits.arrow-ord]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "60.2.0 -> 60.3.0"
+importable = false
+notes = "Returns an empty Boolean array before computing run indices for empty comparison inputs."
+
 [[audits.arrow-row]]
 who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-deploy"
@@ -2203,6 +2287,13 @@ criteria = "safe-to-deploy"
 delta = "59.3.3 -> 60.2.0"
 importable = false
 notes = "Reviews row encoding and decoding changes. Buffer writes use computed row lengths, and variable-width decoding follows the encoded lengths and offsets."
+
+[[audits.arrow-row]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "60.2.0 -> 60.3.0"
+importable = false
+notes = "Dense and sparse union decoding uses matching child converters and encoded null rows. Raw row conversions forward the UTF-8 validation setting and dense null offsets use checked conversion."
 
 [[audits.arrow-schema]]
 who = "Nautech Systems <info@nautechsystems.io>"
@@ -2247,6 +2338,13 @@ delta = "59.3.3 -> 60.2.0"
 importable = false
 notes = "Reviews extension types and Arrow C schema ownership. Foreign memory depends on the unsafe import contract and exported metadata and children retain release ownership."
 
+[[audits.arrow-schema]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "60.2.0 -> 60.3.0"
+importable = false
+notes = "Reviewed tensor metadata validation, schema normalization and empty union import. The FFI parser recognizes empty union formats when there are no children."
+
 [[audits.arrow-select]]
 who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-deploy"
@@ -2290,6 +2388,13 @@ delta = "59.3.3 -> 60.2.0"
 importable = false
 notes = "Reviews take, filter, concat, and coalesce fast paths. Indices and validity masks are tracked with typed arrays, and output view offsets refer to retained or copied buffers."
 
+[[audits.arrow-select]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "60.2.0 -> 60.3.0"
+importable = false
+notes = "Reviewed indexed coalescing, bit gathers and shared dictionary interleaving. The coalescer checks row indices before indexed copies. Dictionary reuse requires matching value buffers and lengths."
+
 [[audits.arrow-string]]
 who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-deploy"
@@ -2332,6 +2437,13 @@ criteria = "safe-to-deploy"
 delta = "59.3.3 -> 60.2.0"
 importable = false
 notes = "Reviews substring and string-kernel changes. Byte offsets for strings preserve UTF-8 boundaries."
+
+[[audits.arrow-string]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "60.2.0 -> 60.3.0"
+importable = false
+notes = "LIKE matches ordered literal segments with the existing byte search library. Regular expression matching reuses compiled patterns in memory."
 
 [[audits.async-compression]]
 who = "Nautech Systems <info@nautechsystems.io>"
@@ -3522,6 +3634,13 @@ delta = "55.3.0 -> 56.0.0"
 importable = false
 notes = "Reviews SQL session, dataframe, and listing integration with Arrow 60. File reads and writes continue through configured stores and paths."
 
+[[audits.datafusion]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "56.0.0 -> 56.1.0"
+importable = false
+notes = "Reviewed registration snapshots when rebuilding sessions and propagation of the optional CSV header mapping flag. The flag defaults to false."
+
 [[audits.datafusion-catalog]]
 who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-deploy"
@@ -3552,6 +3671,13 @@ criteria = "safe-to-deploy"
 delta = "55.3.0 -> 56.0.0"
 importable = false
 notes = "Reviews catalog schema, metadata, and dynamic table resolution. Dynamic files resolve through caller-provided session and table paths."
+
+[[audits.datafusion-catalog]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "56.0.0 -> 56.1.0"
+importable = false
+notes = "The published library source and build scripts are unchanged. Reviewed the coordinated dependency and release metadata updates."
 
 [[audits.datafusion-catalog-listing]]
 who = "Nautech Systems <info@nautechsystems.io>"
@@ -3584,6 +3710,13 @@ delta = "55.3.0 -> 56.0.0"
 importable = false
 notes = "Reviews listing configuration, file statistics, and table planning. Reads and writes use the registered object store and the configured table root."
 
+[[audits.datafusion-catalog-listing]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "56.0.0 -> 56.1.0"
+importable = false
+notes = "The published library source and build scripts are unchanged. Reviewed the coordinated dependency and release metadata updates."
+
 [[audits.datafusion-common]]
 who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-deploy"
@@ -3614,6 +3747,13 @@ criteria = "safe-to-deploy"
 delta = "55.3.0 -> 56.0.0"
 importable = false
 notes = "Reviews dictionary hashing, session options, memory accounting, and rounding changes. Unchecked dictionary lookups use keys guaranteed by Arrow. The rounding guard restores the native mode after scoped use."
+
+[[audits.datafusion-common]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "56.0.0 -> 56.1.0"
+importable = false
+notes = "Adds configuration for header-based CSV mapping and exact reverse Parquet scans. Both remain opt-in. Writer options ignore the read-only scan setting."
 
 [[audits.datafusion-common-runtime]]
 who = "Nautech Systems <info@nautechsystems.io>"
@@ -3646,6 +3786,13 @@ delta = "55.3.0 -> 56.0.0"
 importable = false
 notes = "Reviews runtime utility changes and task join and tracing interfaces. No new ambient I/O."
 
+[[audits.datafusion-common-runtime]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "56.0.0 -> 56.1.0"
+importable = false
+notes = "The published library source and build scripts are unchanged. Reviewed the coordinated dependency and release metadata updates."
+
 [[audits.datafusion-datasource]]
 who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-deploy"
@@ -3676,6 +3823,13 @@ criteria = "safe-to-deploy"
 delta = "55.3.0 -> 56.0.0"
 importable = false
 notes = "Reviews schema validation and scan configuration, projection, and filter planning. I/O remains on the object store selected for each scan."
+
+[[audits.datafusion-datasource]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "56.0.0 -> 56.1.0"
+importable = false
+notes = "Reviewed file ordering, sort pushdown and memory pool propagation. Reversal rearranges the configured scan groups without adding file locations."
 
 [[audits.datafusion-datasource-arrow]]
 who = "Nautech Systems <info@nautechsystems.io>"
@@ -3708,6 +3862,13 @@ delta = "55.3.0 -> 56.0.0"
 importable = false
 notes = "Reviews Arrow file and stream format changes. Runtime reads use the caller-selected object store. Direct local fixture reads are test code."
 
+[[audits.datafusion-datasource-arrow]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "56.0.0 -> 56.1.0"
+importable = false
+notes = "The published library source and build scripts are unchanged. Reviewed the coordinated dependency and release metadata updates."
+
 [[audits.datafusion-datasource-csv]]
 who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-deploy"
@@ -3738,6 +3899,13 @@ criteria = "safe-to-deploy"
 delta = "55.3.0 -> 56.0.0"
 importable = false
 notes = "Reviews CSV format, schema inference, and source changes. Duplicate field names are rejected before schema merge."
+
+[[audits.datafusion-datasource-csv]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "56.0.0 -> 56.1.0"
+importable = false
+notes = "Optional column mapping reads a growing header prefix from the configured object store, capped at the file size, and remaps columns before decoding."
 
 [[audits.datafusion-datasource-json]]
 who = "Nautech Systems <info@nautechsystems.io>"
@@ -3770,6 +3938,13 @@ delta = "55.3.0 -> 56.0.0"
 importable = false
 notes = "Reviews JSON format, schema, and source changes. Decoding reads from the caller-selected data source."
 
+[[audits.datafusion-datasource-json]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "56.0.0 -> 56.1.0"
+importable = false
+notes = "The published library source and build scripts are unchanged. Reviewed the coordinated dependency and release metadata updates."
+
 [[audits.datafusion-datasource-parquet]]
 who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-deploy"
@@ -3800,6 +3975,13 @@ criteria = "safe-to-deploy"
 delta = "55.3.0 -> 56.0.0"
 importable = false
 notes = "Reviews Parquet schema coercion, page metadata, scan pruning, and projection. Metadata and data reads use the scan object store and Parquet reader interfaces."
+
+[[audits.datafusion-datasource-parquet]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "56.0.0 -> 56.1.0"
+importable = false
+notes = "Reviewed projections, row group selection, binary schema coercion and optional reverse decoding. Reads use the selected file and reverse buffering uses the execution memory pool."
 
 [[audits.datafusion-doc]]
 who = "Nautech Systems <info@nautechsystems.io>"
@@ -3832,6 +4014,13 @@ delta = "55.3.0 -> 56.0.0"
 importable = false
 notes = "Reviews changes to the UDF, aggregate, and window documentation metadata types. No runtime I/O."
 
+[[audits.datafusion-doc]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "56.0.0 -> 56.1.0"
+importable = false
+notes = "The published library source and build scripts are unchanged. Reviewed the coordinated dependency and release metadata updates."
+
 [[audits.datafusion-execution]]
 who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-deploy"
@@ -3862,6 +4051,13 @@ criteria = "safe-to-deploy"
 delta = "55.3.0 -> 56.0.0"
 importable = false
 notes = "Reviews async streams, memory accounting, and spill configuration. Disk operations remain under the selected spill manager and object storage remains caller-configured."
+
+[[audits.datafusion-execution]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "56.0.0 -> 56.1.0"
+importable = false
+notes = "The published library source and build scripts are unchanged. Reviewed the coordinated dependency and release metadata updates."
 
 [[audits.datafusion-expr]]
 who = "Nautech Systems <info@nautechsystems.io>"
@@ -3894,6 +4090,13 @@ delta = "55.3.0 -> 56.0.0"
 importable = false
 notes = "Reviews expression and logical-plan types, rewriting and type inference. These changes process in-memory expression trees."
 
+[[audits.datafusion-expr]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "56.0.0 -> 56.1.0"
+importable = false
+notes = "The published library source and build scripts are unchanged. Reviewed the coordinated dependency and release metadata updates."
+
 [[audits.datafusion-expr-common]]
 who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-deploy"
@@ -3924,6 +4127,13 @@ criteria = "safe-to-deploy"
 delta = "55.3.0 -> 56.0.0"
 importable = false
 notes = "Reviews signature and aggregate interfaces, placement, casts, and arithmetic on expression values. No new ambient I/O."
+
+[[audits.datafusion-expr-common]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "56.0.0 -> 56.1.0"
+importable = false
+notes = "The published library source and build scripts are unchanged. Reviewed the coordinated dependency and release metadata updates."
 
 [[audits.datafusion-functions]]
 who = "Nautech Systems <info@nautechsystems.io>"
@@ -3956,6 +4166,13 @@ delta = "55.3.0 -> 56.0.0"
 importable = false
 notes = "Reviews scalar function and buffer changes. Text kernels preserve UTF-8 from typed input and check output offset growth. The crypto expression feature is disabled."
 
+[[audits.datafusion-functions]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "56.0.0 -> 56.1.0"
+importable = false
+notes = "Reviewed date truncation and ordering calculations. Offset spans come from parsed time zones and are cached in memory."
+
 [[audits.datafusion-functions-aggregate]]
 who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-deploy"
@@ -3986,6 +4203,13 @@ criteria = "safe-to-deploy"
 delta = "55.3.0 -> 56.0.0"
 importable = false
 notes = "Reviews accumulators, including byte min/max. UTF-8 paths consume the corresponding validated Arrow string arrays and retain their bytes."
+
+[[audits.datafusion-functions-aggregate]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "56.0.0 -> 56.1.0"
+importable = false
+notes = "The unordered first-value accumulator stores group values and tracks which groups have received a qualifying row, respecting null handling."
 
 [[audits.datafusion-functions-aggregate-common]]
 who = "Nautech Systems <info@nautechsystems.io>"
@@ -4018,6 +4242,13 @@ delta = "55.3.0 -> 56.0.0"
 importable = false
 notes = "Reviews aggregate state and distinct value maps. Typed Arrow inputs determine the allocated buffers and offsets."
 
+[[audits.datafusion-functions-aggregate-common]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "56.0.0 -> 56.1.0"
+importable = false
+notes = "The published library source and build scripts are unchanged. Reviewed the coordinated dependency and release metadata updates."
+
 [[audits.datafusion-functions-nested]]
 who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-deploy"
@@ -4048,6 +4279,13 @@ criteria = "safe-to-deploy"
 delta = "55.3.0 -> 56.0.0"
 importable = false
 notes = "Reviews list kernels and offset rebasing. The compaction path selects valid input elements and computes offsets from counts bounded by the original array."
+
+[[audits.datafusion-functions-nested]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "56.0.0 -> 56.1.0"
+importable = false
+notes = "The published library source and build scripts are unchanged. Reviewed the coordinated dependency and release metadata updates."
 
 [[audits.datafusion-functions-table]]
 who = "Nautech Systems <info@nautechsystems.io>"
@@ -4080,6 +4318,13 @@ delta = "55.3.0 -> 56.0.0"
 importable = false
 notes = "Reviews generate_series, lazy table output, and plan representation. No new filesystem or network access."
 
+[[audits.datafusion-functions-table]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "56.0.0 -> 56.1.0"
+importable = false
+notes = "The published library source and build scripts are unchanged. Reviewed the coordinated dependency and release metadata updates."
+
 [[audits.datafusion-functions-window]]
 who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-deploy"
@@ -4110,6 +4355,13 @@ criteria = "safe-to-deploy"
 delta = "55.3.0 -> 56.0.0"
 importable = false
 notes = "Reviews rank, lead/lag, and window frame computations on in-memory Arrow arrays."
+
+[[audits.datafusion-functions-window]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "56.0.0 -> 56.1.0"
+importable = false
+notes = "The published library source and build scripts are unchanged. Reviewed the coordinated dependency and release metadata updates."
 
 [[audits.datafusion-functions-window-common]]
 who = "Nautech Systems <info@nautechsystems.io>"
@@ -4142,6 +4394,13 @@ delta = "55.3.0 -> 56.0.0"
 importable = false
 notes = "Reviews window frame and partition data types and module wiring. No new I/O or build steps."
 
+[[audits.datafusion-functions-window-common]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "56.0.0 -> 56.1.0"
+importable = false
+notes = "The published library source and build scripts are unchanged. Reviewed the coordinated dependency and release metadata updates."
+
 [[audits.datafusion-macros]]
 who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-deploy"
@@ -4172,6 +4431,13 @@ criteria = "safe-to-deploy"
 delta = "55.3.0 -> 56.0.0"
 importable = false
 notes = "Reviews the procedural macro delta for UDF documentation attributes. It parses and emits tokens without filesystem, subprocess, or network access."
+
+[[audits.datafusion-macros]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "56.0.0 -> 56.1.0"
+importable = false
+notes = "The published library source and build scripts are unchanged. Reviewed the coordinated dependency and release metadata updates."
 
 [[audits.datafusion-optimizer]]
 who = "Nautech Systems <info@nautechsystems.io>"
@@ -4204,6 +4470,13 @@ delta = "55.3.0 -> 56.0.0"
 importable = false
 notes = "Reviews expression coercion, subquery, aggregate, join, filter, and projection rewrites of in-memory logical plans."
 
+[[audits.datafusion-optimizer]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "56.0.0 -> 56.1.0"
+importable = false
+notes = "Reviewed join predicate retention and expression simplification. Schema reuse and join key tracking operate on the existing logical plan."
+
 [[audits.datafusion-physical-expr]]
 who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-deploy"
@@ -4234,6 +4507,13 @@ criteria = "safe-to-deploy"
 delta = "55.3.0 -> 56.0.0"
 importable = false
 notes = "Reviews expression evaluation and equivalence and ordering analysis. Arrow kernels operate on typed input arrays."
+
+[[audits.datafusion-physical-expr]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "56.0.0 -> 56.1.0"
+importable = false
+notes = "Reviewed row selection for short-circuit Boolean expressions, volatile expression handling and window metadata. Selection operates on the input batch."
 
 [[audits.datafusion-physical-expr-adapter]]
 who = "Nautech Systems <info@nautechsystems.io>"
@@ -4266,6 +4546,13 @@ delta = "55.3.0 -> 56.0.0"
 importable = false
 notes = "Reviews schema rewrite, cast, and physical expression adaptation. No new ambient I/O."
 
+[[audits.datafusion-physical-expr-adapter]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "56.0.0 -> 56.1.0"
+importable = false
+notes = "For matching schemas, the adapter checks column names at the supplied indices and resolves mismatches by name before rewriting."
+
 [[audits.datafusion-physical-expr-common]]
 who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-deploy"
@@ -4296,6 +4583,13 @@ criteria = "safe-to-deploy"
 delta = "55.3.0 -> 56.0.0"
 importable = false
 notes = "Reviews binary and view key maps, expression metadata, and metrics. Offset overflow is checked and views refer to retained buffers with validated lengths."
+
+[[audits.datafusion-physical-expr-common]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "56.0.0 -> 56.1.0"
+importable = false
+notes = "The published library source and build scripts are unchanged. Reviewed the coordinated dependency and release metadata updates."
 
 [[audits.datafusion-physical-optimizer]]
 who = "Nautech Systems <info@nautechsystems.io>"
@@ -4328,6 +4622,13 @@ delta = "55.3.0 -> 56.0.0"
 importable = false
 notes = "Reviews physical plan rewrites for aggregation, sorting, joins, and partitioning. No new ambient I/O."
 
+[[audits.datafusion-physical-optimizer]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "56.0.0 -> 56.1.0"
+importable = false
+notes = "Reviewed filter, limit and sort pushdown. Rewrites track fetch limits and partitioning through sorts, merges and unions."
+
 [[audits.datafusion-physical-plan]]
 who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-deploy"
@@ -4358,6 +4659,13 @@ criteria = "safe-to-deploy"
 delta = "55.3.0 -> 56.0.0"
 importable = false
 notes = "Reviews join, aggregation, sort, and spill changes. Cursor pointers borrow immutable Arc-owned rows. Spill view remapping retains backing buffers and the spill I/O stays on execution-owned files."
+
+[[audits.datafusion-physical-plan]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "56.0.0 -> 56.1.0"
+importable = false
+notes = "Reviewed sort filters, union ordering, window state and filter statistics. Hash join memory estimates account for the referenced portion of nested arrays."
 
 [[audits.datafusion-pruning]]
 who = "Nautech Systems <info@nautechsystems.io>"
@@ -4390,6 +4698,13 @@ delta = "55.3.0 -> 56.0.0"
 importable = false
 notes = "Reviews file pruning expressions, membership checks, and statistics handling. The kernels act on in-memory predicates and metadata."
 
+[[audits.datafusion-pruning]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "56.0.0 -> 56.1.0"
+importable = false
+notes = "The published library source and build scripts are unchanged. Reviewed the coordinated dependency and release metadata updates."
+
 [[audits.datafusion-session]]
 who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-deploy"
@@ -4421,6 +4736,13 @@ delta = "55.3.0 -> 56.0.0"
 importable = false
 notes = "Reviews catalog, planner, and session integration traits. Store and runtime resources remain configured by the session."
 
+[[audits.datafusion-session]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "56.0.0 -> 56.1.0"
+importable = false
+notes = "The published library source and build scripts are unchanged. Reviewed the coordinated dependency and release metadata updates."
+
 [[audits.datafusion-sql]]
 who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-deploy"
@@ -4451,6 +4773,13 @@ criteria = "safe-to-deploy"
 delta = "55.3.0 -> 56.0.0"
 importable = false
 notes = "Reviews SQL-to-plan changes for expressions, CTEs, and grouping. SQL planning resolves objects using the provided context."
+
+[[audits.datafusion-sql]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "56.0.0 -> 56.1.0"
+importable = false
+notes = "The published library source and build scripts are unchanged. Reviewed the coordinated dependency and release metadata updates."
 
 [[audits.dbn]]
 who = "Nautech Systems <info@nautechsystems.io>"
@@ -4831,6 +5160,13 @@ who = "Nautech Systems <info@nautechsystems.io>"
 criteria = "safe-to-deploy"
 delta = "0.5.7 -> 0.5.9"
 notes = "Reviewed published source. Checked capacity growth, wrapping zero-bit clearing, unequal-length difference counts, and wasm SIMD selection. Unchecked accesses retain bounds guards; no new ambient access."
+
+[[audits.flatbuffers]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "25.12.19 -> 26.12.11"
+importable = false
+notes = "Reviewed the builder without the std feature. Fallible writes propagate growth errors before writing, scalar alignment follows wire width and vector lookup reuses bounded indexing. The build script is unchanged."
 
 [[audits.flate2]]
 who = "Nautech Systems <info@nautechsystems.io>"
@@ -6002,6 +6338,13 @@ criteria = "safe-to-deploy"
 delta = "59.3.3 -> 60.2.0"
 importable = false
 notes = "Reviews file page and row-group metadata, reader projection, dictionary buffering, and writer encoders. The dictionary hash scratch allocation is sized, zero-initialized, and aligned before typed access. The encryption feature is disabled."
+
+[[audits.parquet]]
+who = "Nautech Systems <info@nautechsystems.io>"
+criteria = "safe-to-deploy"
+delta = "60.2.0 -> 60.3.0"
+importable = false
+notes = "Reviewed page decoding, projected string validation, metadata reads and dictionary writes. Byte ranges, decoded lengths and compact protocol integers use checked conversions or bounds checks. Encryption is disabled."
 
 [[audits.peg]]
 who = "Nautech Systems <info@nautechsystems.io>"

@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -24,7 +24,9 @@ pub use nautilus_core::serialization::{
     deserialize_empty_string_as_none, deserialize_empty_ustr_as_none,
     deserialize_optional_string_to_u64, deserialize_string_to_u64,
 };
-use nautilus_core::{Params, UUID4, datetime::NANOSECONDS_IN_MILLISECOND, nanos::UnixNanos};
+use nautilus_core::{
+    Params, UUID4, datetime::NANOSECONDS_IN_MILLISECOND, nanos::UnixNanos, serialization::decimal,
+};
 use nautilus_model::{
     data::{
         Bar, BarSpecification, BarType, Data, FundingRateUpdate, IndexPriceUpdate, MarkPriceUpdate,
@@ -69,7 +71,7 @@ use crate::{
         enums::{
             OKXExecType, OKXInstrumentCategory, OKXInstrumentStatus, OKXInstrumentType,
             OKXOrderCategory, OKXOrderStatus, OKXOrderType, OKXPositionSide, OKXSide,
-            OKXSpreadState, OKXSpreadType, OKXTargetCurrency, OKXVipLevel,
+            OKXSpreadState, OKXSpreadTradeState, OKXSpreadType, OKXTargetCurrency, OKXVipLevel,
         },
         models::OKXInstrument,
     },
@@ -616,19 +618,18 @@ pub fn parse_funding_rate_msg(
     ))
 }
 
-/// Parses a [`OKXFundingRateHistory`] into a [`FundingRateUpdate`].
+/// Parses the realized rate from an [`OKXFundingRateHistory`] into a [`FundingRateUpdate`].
 ///
 /// # Errors
 ///
-/// Returns an error if the `funding_rate` field fails
-/// to parse into a Decimal value or `interval_millis` fails to parse into a positive, in bounds interval.
+/// Returns an error if `realized_rate` is not a decimal or the interval in minutes exceeds `u16`.
 pub fn parse_funding_rate(
     raw: &OKXFundingRateHistory,
     instrument_id: InstrumentId,
     interval_millis: Option<u64>,
 ) -> anyhow::Result<FundingRateUpdate> {
     let funding_rate =
-        Decimal::from_str(&raw.funding_rate).context("invalid funding_rate value")?;
+        Decimal::from_str(&raw.realized_rate).context("invalid realized_rate value")?;
     let ts_event = UnixNanos::from(raw.funding_time * NANOSECONDS_IN_MILLISECOND);
     let interval = interval_millis
         .map(|ms| u16::try_from(ms / 60_000).context("interval milliseconds out of bounds"))
@@ -1254,7 +1255,11 @@ pub fn parse_spread_order_status_report(
     size_precision: u8,
     ts_init: UnixNanos,
 ) -> anyhow::Result<OrderStatusReport> {
-    let order_type = determine_order_type(order.ord_type, &order.px)?;
+    let order_type = match order.ord_type {
+        OKXOrderType::Ioc if !order.px.is_empty() => OrderType::Limit,
+        _ => determine_order_type(order.ord_type, &order.px)?,
+    };
+
     let quantity = parse_quantity(&order.sz, size_precision)?;
     let filled_qty = parse_quantity(&order.acc_fill_sz, size_precision)?;
     let order_side = OrderSide::from(order.side);
@@ -1328,7 +1333,7 @@ pub fn parse_spread_order_status_report(
 ///
 /// # Errors
 ///
-/// Returns an error if the trade quantity, price, or fee cannot be parsed.
+/// Returns an error if the trade was rejected or its quantity, price, or commission is invalid.
 pub fn parse_spread_fill_report(
     detail: &OKXSpreadTrade,
     account_id: AccountId,
@@ -1337,6 +1342,11 @@ pub fn parse_spread_fill_report(
     size_precision: u8,
     ts_init: UnixNanos,
 ) -> anyhow::Result<FillReport> {
+    anyhow::ensure!(
+        detail.state != OKXSpreadTradeState::Rejected,
+        "cannot report a rejected spread trade as a fill"
+    );
+
     let client_order_id = if detail.cl_ord_id.is_empty() {
         None
     } else {
@@ -1349,15 +1359,8 @@ pub fn parse_spread_fill_report(
     let last_px = parse_price(&detail.fill_px, price_precision)?;
     let last_qty = parse_quantity(&detail.fill_sz, size_precision)?;
 
-    let fee_dec = required_fee_amount(detail.fee.as_deref()).with_context(|| {
-        format!("missing or invalid fee for spread fill report instrument_id={instrument_id}")
-    })?;
-
-    let fee_currency = parse_fee_currency(&detail.fee_ccy, fee_dec, || {
-        format!("spread fill report for instrument_id={instrument_id}")
-    });
-
-    let commission = Money::from_decimal(-fee_dec, fee_currency)?;
+    let commission = parse_spread_commission(detail)
+        .with_context(|| format!("invalid spread fill commission for {instrument_id}"))?;
     let liquidity_side: LiquiditySide = detail.exec_type.into();
     let ts_event = parse_millisecond_timestamp(detail.ts);
 
@@ -1377,6 +1380,79 @@ pub fn parse_spread_fill_report(
         ts_init,
         None,
     ))
+}
+
+fn parse_spread_commission(detail: &OKXSpreadTrade) -> anyhow::Result<Money> {
+    let (fee, fee_ccy) = match detail.legs.as_deref() {
+        None => (
+            parse_spread_fee_amount(detail.fee.as_deref())?,
+            detail.fee_ccy.trim(),
+        ),
+        Some([first, second]) => {
+            let (left, right) = detail
+                .sprd_id
+                .as_str()
+                .split_once('_')
+                .context("missing leg instruments in spread ID")?;
+            let actual = (first.inst_id.as_str(), second.inst_id.as_str());
+            anyhow::ensure!(
+                left != right && (actual == (left, right) || actual == (right, left)),
+                "spread trade legs do not match the spread instruments"
+            );
+
+            let fee_ccy = first.fee_ccy.trim();
+            let second_ccy = second.fee_ccy.trim();
+            anyhow::ensure!(
+                !fee_ccy.is_empty() && !second_ccy.is_empty(),
+                "missing spread leg fee currency"
+            );
+            anyhow::ensure!(fee_ccy == second_ccy, "mixed spread leg fee currencies");
+
+            let first_fee = parse_spread_fee_amount(first.fee.as_deref())?;
+            let second_fee = parse_spread_fee_amount(second.fee.as_deref())?;
+            (sum_spread_fees(first_fee, second_fee)?, fee_ccy)
+        }
+        Some(_) => anyhow::bail!("expected two spread trade legs"),
+    };
+
+    anyhow::ensure!(
+        !fee_ccy.is_empty() || fee.is_zero(),
+        "missing spread fee currency"
+    );
+    anyhow::ensure!(
+        !fee_ccy.chars().any(|c| c.is_whitespace() || c.is_control()),
+        "invalid spread fee currency {fee_ccy:?}"
+    );
+    let currency = parse_fee_currency(fee_ccy, fee, || "spread fill commission".to_string());
+
+    Money::from_decimal_exact(-fee, currency).map_err(Into::into)
+}
+
+fn parse_spread_fee_amount(value: Option<&str>) -> anyhow::Result<Decimal> {
+    let value = value
+        .map(str::trim)
+        .filter(|fee| !fee.is_empty())
+        .context("missing fee")?;
+
+    decimal::parse(value).context("invalid spread fee")
+}
+
+fn sum_spread_fees(first: Decimal, second: Decimal) -> anyhow::Result<Decimal> {
+    let sum = first
+        .checked_add(second)
+        .context("spread fee sum overflow")?;
+    let scale = sum.scale();
+    if scale < first.scale().max(second.scale()) {
+        // checked_add can round when it reduces scale. Check that the discarded parts add to a whole unit at the result scale.
+        let remainder =
+            (first - first.trunc_with_scale(scale)) + (second - second.trunc_with_scale(scale));
+        anyhow::ensure!(
+            remainder == remainder.trunc_with_scale(scale),
+            "spread fee sum lost precision"
+        );
+    }
+
+    Ok(sum)
 }
 
 /// Parses vector messages from OKX WebSocket data.
@@ -3062,7 +3138,7 @@ mod tests {
         instruments::Instrument,
         types::fixed::{FIXED_PRECISION, FIXED_PRECISION_STANDARD},
     };
-    use rstest::rstest;
+    use rstest::{fixture, rstest};
     use rust_decimal_macros::dec;
 
     use super::*;
@@ -4873,24 +4949,116 @@ mod tests {
         assert!(message.contains("missing fee"), "was {message}");
     }
 
+    #[fixture]
+    fn spread_trade() -> OKXSpreadTrade {
+        let response: OKXResponse<OKXSpreadTrade> =
+            serde_json::from_str(&load_test_json("http_get_spread_trades.json")).unwrap();
+        response.data.into_iter().next().unwrap()
+    }
+
     #[rstest]
-    fn test_parse_spread_fill_report_rejects_missing_fee() {
-        let detail = OKXSpreadTrade {
-            sprd_id: Ustr::from("ETH-USD-SWAP_ETH-USD-231229"),
-            trade_id: Ustr::from("9001"),
-            ord_id: Ustr::from("12345"),
-            cl_ord_id: Ustr::from("O-spread-entry"),
-            fill_px: "1.20".to_string(),
-            fill_sz: "5".to_string(),
-            side: OKXSide::Buy,
-            exec_type: OKXExecType::Taker,
-            fee_ccy: "USDT".to_string(),
-            fee: None,
-            ts: 1_700_000_001_000,
-        };
+    #[case::captured("-0.00000152", "-0.00000152", dec!(0.00000304), None)]
+    #[case::net_rebate("-0.00000152", "0.000003", dec!(-0.00000148), Some("-0.01"))]
+    #[case::cancel_before_conversion("-0.000000000000000001", "0.000000000000000001", dec!(0), None)]
+    fn test_parse_spread_fill_report_uses_net_leg_commission(
+        mut spread_trade: OKXSpreadTrade,
+        #[case] first_fee: &str,
+        #[case] second_fee: &str,
+        #[case] expected_commission: Decimal,
+        #[case] top_level_fee: Option<&str>,
+    ) {
+        let legs = spread_trade.legs.as_mut().unwrap();
+        legs[0].fee = Some(first_fee.to_string());
+        legs[1].fee = Some(second_fee.to_string());
+        spread_trade.fee = top_level_fee.map(str::to_string);
+        spread_trade.fee_ccy = "ETH".to_string();
+
+        let account_id = AccountId::new("OKX-001");
+        let instrument_id = InstrumentId::from("ETH-USD-SWAP_ETH-USD-231229.OKX");
+        let ts_init = UnixNanos::from(1_700_000_002_000_000_000);
+        let fill =
+            parse_spread_fill_report(&spread_trade, account_id, instrument_id, 2, 0, ts_init)
+                .unwrap();
+
+        let expected = FillReport::new(
+            account_id,
+            instrument_id,
+            VenueOrderId::from("12345"),
+            TradeId::new("9001"),
+            OrderSide::Buy,
+            Quantity::from("5"),
+            Price::from("1.20"),
+            Money::from_decimal_exact(expected_commission, Currency::ETH()).unwrap(),
+            LiquiditySide::Taker,
+            Some(ClientOrderId::from("O-spread-entry")),
+            None,
+            UnixNanos::from(1_700_000_001_000_000_000),
+            ts_init,
+            Some(fill.report_id),
+        );
+
+        assert_eq!(fill, expected);
+    }
+
+    #[rstest]
+    #[case::fee(" -3.04e-6 ", " ETH ", dec!(0.00000304), "ETH")]
+    #[case::padded("-0.01000000000000000000000000000", "ETH", dec!(0.01), "ETH")]
+    #[case::padded_scientific("-3.040000000000000000000000000e-6", "ETH", dec!(0.00000304), "ETH")]
+    #[case::explicit_zero("0", "", dec!(0), "USDT")]
+    #[case::new_fee_currency("-0.1", "SPREADFEETEST", dec!(0.1), "SPREADFEETEST")]
+    fn test_parse_spread_fill_report_uses_legacy_commission(
+        #[case] fee: &str,
+        #[case] fee_ccy: &str,
+        #[case] expected_commission: Decimal,
+        #[case] currency: &str,
+    ) {
+        let mut response: serde_json::Value =
+            serde_json::from_str(&load_test_json("http_get_spread_trades.json")).unwrap();
+        let mut payload = response["data"][0].take();
+        payload.as_object_mut().unwrap().remove("state");
+        payload.as_object_mut().unwrap().remove("legs");
+        payload["fee"] = serde_json::json!(fee);
+        payload["feeCcy"] = serde_json::json!(fee_ccy);
+        let detail: OKXSpreadTrade = serde_json::from_value(payload).unwrap();
+        let commission = parse_spread_commission(&detail).unwrap();
+
+        assert_eq!(detail.state, OKXSpreadTradeState::Unknown);
+        assert!(detail.legs.is_none());
+        assert_eq!(
+            commission,
+            Money::from_decimal_exact(expected_commission, currency.parse().unwrap()).unwrap()
+        );
+    }
+
+    #[rstest]
+    #[case::missing_amount(None, "ETH", "missing fee")]
+    #[case::invalid_amount(Some("invalid"), "ETH", "invalid spread fee")]
+    #[case::decimal_underflow(
+        Some("-0.01000000000000000000000000001"),
+        "ETH",
+        "invalid spread fee"
+    )]
+    #[case::missing_currency(Some("-0.00000152"), "", "missing spread leg fee currency")]
+    #[case::mixed_currency(Some("-0.00000152"), "USDT", "mixed spread leg fee currencies")]
+    #[case::unrepresentable(
+        Some("0.000001520000000001"),
+        "ETH",
+        "amount exceeds native money precision"
+    )]
+    fn test_parse_spread_fill_report_rejects_invalid_leg_fees(
+        mut spread_trade: OKXSpreadTrade,
+        #[case] fee: Option<&str>,
+        #[case] fee_ccy: &str,
+        #[case] expected: &str,
+    ) {
+        let leg = &mut spread_trade.legs.as_mut().unwrap()[1];
+        leg.fee = fee.map(str::to_string);
+        leg.fee_ccy = fee_ccy.to_string();
+        spread_trade.fee = Some("-0.01".to_string());
+        spread_trade.fee_ccy = "ETH".to_string();
 
         let error = parse_spread_fill_report(
-            &detail,
+            &spread_trade,
             AccountId::new("OKX-001"),
             InstrumentId::from("ETH-USD-SWAP_ETH-USD-231229.OKX"),
             2,
@@ -4900,7 +5068,134 @@ mod tests {
         .unwrap_err();
 
         let message = format!("{error:#}");
-        assert!(message.contains("missing fee"), "was {message}");
+        assert!(message.contains(expected), "was {message}");
+    }
+
+    #[rstest]
+    #[case::empty_legs(0, false, "expected two spread trade legs")]
+    #[case::missing_leg(1, false, "expected two spread trade legs")]
+    #[case::repeated_leg(2, true, "spread trade legs do not match")]
+    fn test_parse_spread_commission_requires_both_leg_instruments(
+        #[case] leg_count: usize,
+        #[case] duplicate: bool,
+        #[case] expected: &str,
+    ) {
+        let mut response: serde_json::Value =
+            serde_json::from_str(&load_test_json("http_get_spread_trades.json")).unwrap();
+        let mut payload = response["data"][0].take();
+        payload["fee"] = serde_json::json!("-0.01");
+        payload["feeCcy"] = serde_json::json!("ETH");
+        let legs = payload["legs"].as_array_mut().unwrap();
+        legs.truncate(leg_count);
+
+        if duplicate {
+            legs[1] = legs[0].clone();
+        }
+
+        let spread_trade: OKXSpreadTrade = serde_json::from_value(payload).unwrap();
+
+        assert!(
+            parse_spread_commission(&spread_trade)
+                .unwrap_err()
+                .to_string()
+                .contains(expected)
+        );
+    }
+
+    #[rstest]
+    #[case::missing_currency("", "missing spread fee currency")]
+    #[case::invalid_currency("BAD CODE", "invalid spread fee currency \"BAD CODE\"")]
+    fn test_parse_spread_commission_rejects_invalid_legacy_fee_currency(
+        mut spread_trade: OKXSpreadTrade,
+        #[case] currency: &str,
+        #[case] expected: &str,
+    ) {
+        spread_trade.legs = None;
+        spread_trade.fee = Some("-0.01".to_string());
+        spread_trade.fee_ccy = currency.to_string();
+
+        assert_eq!(
+            parse_spread_commission(&spread_trade)
+                .unwrap_err()
+                .to_string(),
+            expected
+        );
+    }
+
+    #[rstest]
+    #[case::rejected("rejected", OKXSpreadTradeState::Rejected)]
+    #[case::future_state("future_state", OKXSpreadTradeState::Unknown)]
+    fn test_parse_spread_fill_report_uses_trade_state(
+        #[case] state: &str,
+        #[case] expected_state: OKXSpreadTradeState,
+    ) {
+        let mut response: serde_json::Value =
+            serde_json::from_str(&load_test_json("http_get_spread_trades.json")).unwrap();
+        response["data"][0]["state"] = serde_json::json!(state);
+        let detail: OKXSpreadTrade = serde_json::from_value(response["data"][0].take()).unwrap();
+        let result = parse_spread_fill_report(
+            &detail,
+            AccountId::new("OKX-001"),
+            InstrumentId::from("ETH-USD-SWAP_ETH-USD-231229.OKX"),
+            2,
+            0,
+            UnixNanos::default(),
+        );
+
+        assert_eq!(detail.state, expected_state);
+
+        if expected_state == OKXSpreadTradeState::Rejected {
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "cannot report a rejected spread trade as a fill"
+            );
+        } else {
+            assert_eq!(
+                result.unwrap().commission,
+                Money::from_decimal_exact(dec!(0.00000304), Currency::ETH()).unwrap()
+            );
+        }
+    }
+
+    #[rstest]
+    #[case::rounded(dec!(10), dec!(0.0000000000000000000000000001), "spread fee sum lost precision")]
+    #[case::overflow(Decimal::MAX, Decimal::ONE, "spread fee sum overflow")]
+    fn test_sum_spread_fees_rejects_unrepresentable_decimal(
+        #[case] first: Decimal,
+        #[case] second: Decimal,
+        #[case] expected: &str,
+    ) {
+        let error = sum_spread_fees(first, second).unwrap_err();
+        assert_eq!(error.to_string(), expected);
+    }
+
+    #[rstest]
+    #[case("-1")]
+    #[case("-2")]
+    #[case("0")]
+    fn test_parse_spread_ioc_order_preserves_limit_price(#[case] price: &str) {
+        let raw = serde_json::json!({
+            "sprdId": "ETH-USD-SWAP_ETH-USD-231229", "ordId": "12345", "clOrdId": "O-IOC",
+            "px": price, "sz": "10", "accFillSz": "0", "ordType": "ioc", "side": "buy",
+            "state": "canceled", "cTime": "1700000000000", "uTime": "1700000001000"
+        });
+        let order: OKXSpreadOrder = serde_json::from_value(raw).unwrap();
+        let report = parse_spread_order_status_report(
+            &order,
+            AccountId::from("OKX-001"),
+            InstrumentId::from("ETH-USD-SWAP_ETH-USD-231229.OKX"),
+            2,
+            0,
+            UnixNanos::from(1_700_000_002_000_000_000),
+        )
+        .unwrap();
+
+        assert_eq!(report.order_type, OrderType::Limit);
+        assert_eq!(report.time_in_force, TimeInForce::Ioc);
+        assert_eq!(
+            report.price,
+            Some(Price::from_decimal_dp(price.parse().unwrap(), 2).unwrap())
+        );
     }
 
     #[rstest]

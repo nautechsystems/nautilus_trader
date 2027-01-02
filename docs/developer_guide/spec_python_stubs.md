@@ -81,11 +81,12 @@ The generator executable inherits the NautilusTrader workspace version.
 ## Acceptance checks
 
 1. **Generate from a clean baseline.** In a disposable checkout, remove the generator-owned stubs
-   and `.py-stubs.stamp` from the configured `TARGET_DIR` before each clean run of `make py-stubs`.
-   A checked-in stub left in place could hide a skipped module.
+   under `python/nautilus_trader/` and the `.py-stubs.stamp` file in `TARGET_DIR` before each clean
+   run of `make py-stubs`. A checked-in stub left in place could hide a skipped module.
 1. **Compare the output.** Check every generated path and its formatted contents against the
-   checked-in baseline for the same wheel features. Run the generator again and require identical
-   output. Regenerate in place with the generator-owned stubs still present. Run
+   checked-in baseline for the same wheel features. Repeat the clean run and require identical
+   output. To test regeneration in place, remove only the stamp and run `make py-stubs` again.
+   Otherwise Make can skip generation when the inputs have not changed. Run
    `make check-generated-drift` after each generation to check the stubs and wrapper docstrings.
 1. **Check public exports.** Run `test_public_module_names.py` to discover public binding classes
    and functions from the built runtime. Each public import belongs in its package stub, and each

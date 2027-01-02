@@ -151,7 +151,7 @@ gprofng display text -functions /tmp/nautilus-backtest-bar-ema.er
 ```
 
 The executable name contains a Cargo-generated artifact hash. After rebuilding, substitute the new
-`engine-*` path and use a new output directory.
+`engine-*` path, set `TEST_DATA_ROOT_PATH` to the absolute repository root, and use a new output directory.
 
 The profile captured 13.502 seconds of CPU samples. Criterion's profile mode observes benchmark
 setup and post-run fingerprint checks even though `iter_custom` excludes them from the reported
@@ -208,6 +208,8 @@ artifact identity. A profile share selects a target; it never establishes an ela
 | 2026-12-23 | In-place replay heap update             |    95% CIs, <5% slowdown | No clear preloaded typed replay gain   | Rejected               |
 | 2026-12-23 | Matching engine cleanup                 |    95% CIs, <5% slowdown | 5.97% less preloaded passive time      | Retained               |
 | 2026-12-28 | Simulated L1 queue updates              |    95% CIs, <5% slowdown | 2.92% less typed passive run time      | Retained               |
+| 2027-01-02 | L2 depth level reuse                    |    95% CIs, <5% slowdown | 45.47% less 10-level refresh time      | Retained               |
+| 2027-01-02 | First-order replacement without hashing |    95% CIs, <5% slowdown | 15.17% less Deribit L2 replay time     | Retained               |
 
 ### 2026-08-29: L1 replacement
 
@@ -1038,7 +1040,7 @@ averaged 99.75% idle. No host sample recorded a build process.
 
 To repeat the comparison, use the [matrix build command](#reproduce-the-matrix) and save the executable
 from `target/bench-lto/deps/engine-*` for each revision. Run both executables in three pairs,
-baseline first in pairs one and three. Set `ENGINE` to the saved executable path and
+baseline first in pairs one and three. From the repository root, set `ENGINE` to the saved executable path and
 export `CRITERION_HOME` with a separate directory for each session. Read `median.point_estimate` from
 each session's `new/estimates.json` and take the median of the three sessions for each executable.
 
@@ -1046,7 +1048,8 @@ each session's `new/estimates.json` and take the median of the three sessions fo
 cases='canonical/(run_preloaded|load_build_run)/|data_routes/(depth|l2_deltas)/1000$'
 cases+='|position_history/accumulating_market_orders/4000$'
 cases+='|run/(market_data_replay(_4_streams_2_instruments)?|passive_limit_orders|alternating_market_orders)/20000$'
-RAYON_NUM_THREADS=1 taskset -c 40 setarch "$(uname -m)" -R "$ENGINE" --bench "$cases" \
+TEST_DATA_ROOT_PATH="$PWD" RAYON_NUM_THREADS=1 \
+    taskset -c 40 setarch "$(uname -m)" -R "$ENGINE" --bench "$cases" \
     --warm-up-time 1 --measurement-time 2 --sample-size 15 --noplot
 ```
 
@@ -1444,6 +1447,116 @@ with a third baseline copy.
 | Standard candidate       | `4703295d343eba10fdb3a54f4732e9b11170655c239b2f64d9c78d5377f328a6` | `abcaf568df1e81f27ba162d249425d20be7e850a` |
 | High-precision baseline  | `8e22275a2c8c62aadbb12dfdd1277daf3db0a8fb7146928dbce3dc6e3926cd97` | `34418d1bcf2a3004981fb57f26f7498676934c72` |
 | High-precision candidate | `35bb3d37bdeed49cc62d60874aef6c818686dda37cefbc80bf3c7e41d944dac8` | `60202ecf0007dd549a2eff5fb49f637adbc71cb3` |
+
+### 2027-01-02: L2 depth level reuse
+
+Applying a 10-level `OrderBookDepth` snapshot to an L2 book that already holds 10 levels per side takes
+43% to 48% less time. Standard precision falls from 1.62 us to 0.88 us.
+
+The [December 16 trials](#2026-12-16-rejected-replay-optimizations) also reused order maps but slowed
+delta processing. This form moves old `BookLevel` values into the new ladders and cuts a 10-level refresh
+from 42 heap allocations to 2.
+
+- **Deltas**: Snapshots that reuse levels insert them through a separate function. `BookLadder::add`, `OrderBook::add`,
+  `OrderBook::delete`, `apply_deltas`, and `apply_delta_inner` compile to the same instructions as the baseline in
+  all three builds.
+- **Limits**: Reuse applies to L2 books when each side of the snapshot has at most 10 entries, including padding, and
+  no more entries than that side of the book has levels.
+- **Memory**: Before the new ladders allocate, the book clears each order map that it can reuse and trims it to the
+  capacity that a new map allocates for its first order. It frees the old bid tree and any unused bid levels before
+  the new ask ladder allocates. A row that repeats an order ID goes through `BookLadder::add`, which can allocate, so
+  the book first frees the remaining old levels of that side.
+- **Measured heap**: Across 2,592 snapshot transitions per build, retained heap matches the baseline. Peak heap grows by
+  at most 1,336 bytes in standard precision and 1,952 bytes in both high-precision builds. With `defi`, 40,000 random
+  snapshots that mix price precisions and repeat raw prices stay within the same limits.
+
+A rejected form shared one generic insertion function between snapshots and deltas. It slowed mixed deltas with
+`defi` by 1.45% [+0.70%, +2.21%], although Callgrind counted 0.09% fewer instructions for them.
+
+Changes in elapsed time, with 95% t intervals across link layouts (`-` marks unmeasured cells):
+
+| Workload                     |                 Standard |           High precision | High precision and `defi` |
+| ---------------------------- | -----------------------: | -----------------------: | ------------------------: |
+| 10-level refresh             | -45.47% [-45.96, -44.98] | -47.53% [-47.79, -47.26] |  -43.21% [-44.43, -41.96] |
+| 10-level refresh with deltas | -34.45% [-35.89, -32.98] | -35.50% [-36.21, -34.79] |  -32.65% [-33.34, -31.95] |
+| First snapshot               |    -0.20% [-1.13, +0.75] |    +0.99% [-0.54, +2.55] |     -0.02% [-1.42, +1.40] |
+| 64-level refresh             |    +0.10% [-0.35, +0.55] |    -1.71% [-2.16, -1.26] |     -1.02% [-2.95, +0.95] |
+| L1 refresh                   |    -0.00% [-1.80, +1.83] |    -0.14% [-1.27, +1.01] |     +1.57% [+0.78, +2.37] |
+| L2 deltas, growing book      |    +0.03% [-0.38, +0.44] |    -0.28% [-0.99, +0.44] |     +0.02% [-0.27, +0.31] |
+| L2 deltas, mixed actions     |    +0.09% [-0.35, +0.52] |    +0.16% [-0.38, +0.70] |     +0.47% [-0.08, +1.02] |
+| Read 128 levels              |    +1.05% [-0.62, +2.75] |    +0.85% [-0.51, +2.24] |     -0.62% [-1.93, +0.70] |
+| `DataEngine` JSON snapshots  |                        - |                        - |  -12.73% [-13.18, -12.28] |
+| `DataEngine` JSON deltas     |                        - |                        - |     -0.75% [-2.60, +1.14] |
+
+The A/A intervals include zero for every result in the table. The row for `DataEngine` JSON deltas shows a repeat,
+because the A/A interval of the first run excluded zero (-0.33% [-0.55%, -0.11%]). That run gave -0.67%
+[-1.46%, +0.12%].
+
+**Accepted slowdown**: L1 refreshes are slower with `defi`, by 1.57% [+0.78%, +2.37%] in the table and by 0.97%
+[+0.29%, +1.66%] in a repeat. That is 3 to 4 ns per snapshot, against about 780 ns saved per 10-level L2 refresh.
+Standard and high precision show no confirmed slowdown. Callgrind counts 0.4% to 0.9% more instructions for an L1
+refresh across the three builds.
+
+Few callers take this path. The matching engine converts a depth snapshot to a quote for an L1 book, which leaves
+managed `L1_MBP` depth subscriptions, direct Rust and Python calls, and the C function `orderbook_apply_depth`.
+This list comes from reading the call sites, not from usage data.
+
+- **Build**: Rust 1.101.0 builds the baseline `cbefa655c1d4982a6ec69b9a1127022ec00ba305` and the same revision with
+  this change as `bench-lto`. L1 refreshes, mixed deltas, and 128-level reads use 12 link layouts, and the other
+  rows use six. LLD shuffles `.text*` for all but one layout.
+- **Host**: A shared Ryzen 9 7950X runs Linux 6.8.0-163-generic with `powersave` and ASLR enabled.
+  Each process runs on CPU 30.
+- **Timing**: Each layout uses six blocks of [fresh executable copies](../../../docs/developer_guide/benchmarking.md#compare-fresh-executable-copies),
+  summarized by the geometric mean of the block ratios. The `DataEngine` rows are the `engine/json` cases of
+  `DataEngine external ingress/OrderBookDepth` and `DataEngine external ingress/OrderBookDeltas` in
+  `crates/data/benches/engine.rs`. The other rows use a standalone program, kept outside the repository, that
+  replays fixed updates through the public `OrderBook` methods.
+- **Verification**: Book state matches the baseline after each of 120,000 random updates in each build.
+
+### 2027-01-02: First-order replacement without hashing
+
+Replaying Deribit L2 deltas, 94% of them updates, takes 15% to 17% less time. Standard precision falls from 62 ns to
+53 ns per delta.
+
+For a nonzero size, `BookLevel::update` overwrites the first order in place when its ID matches, instead of hashing the
+ID to find it. L2 levels normally hold one order, so this covers most L2 size updates.
+
+Changes in elapsed time, with 95% t intervals across link layouts:
+
+| Workload                          |                 Standard |           High precision | High precision and `defi` |
+| --------------------------------- | -----------------------: | -----------------------: | ------------------------: |
+| L2 deltas, Deribit replay         | -15.17% [-15.83, -14.50] | -17.07% [-17.68, -16.44] |  -15.04% [-16.18, -13.89] |
+| L2 deltas, mixed actions          |    -2.60% [-3.53, -1.65] |    -3.69% [-4.59, -2.78] |     -3.29% [-3.90, -2.69] |
+| L3 deltas, NASDAQ replay          |    -0.15% [-0.88, +0.57] |    -0.66% [-1.60, +0.29] |     -0.39% [-1.26, +0.48] |
+| L3 cancel and add, 10-order queue |    +0.02% [-0.47, +0.51] |    +0.24% [-0.78, +1.27] |     -0.36% [-1.30, +0.59] |
+| L1 quote                          |    -0.02% [-0.64, +0.60] |    -1.28% [-3.73, +1.23] |     -0.72% [-4.60, +3.32] |
+| L1 trade                          |    -0.95% [-3.22, +1.37] |    -0.33% [-5.05, +4.63] |     -1.51% [-4.11, +1.16] |
+| L1 refresh                        |    +0.17% [-1.89, +2.28] |    -0.45% [-3.25, +2.43] |     +0.51% [-1.09, +2.15] |
+| 10-level refresh                  |    -1.00% [-2.04, +0.05] |    +0.53% [-0.57, +1.64] |     -0.07% [-1.17, +1.03] |
+
+The mixed-actions row shows a repeat with 24 blocks per build and a third baseline copy, because identical copies
+varied by more than the gain in single blocks. The first run gave -2.59%, -4.08%, and -2.32%. Ranges cover single blocks:
+
+| Comparison of identical baseline copies |              Standard |        High precision | High precision and `defi` |
+| --------------------------------------- | --------------------: | --------------------: | ------------------------: |
+| Deribit replay, A/A change              | -0.01% [-0.43, +0.42] | +0.11% [-0.15, +0.38] |     +0.06% [-0.50, +0.62] |
+| Deribit replay, A/A range               |      -1.07% to +2.29% |      -0.41% to +1.21% |          -2.80% to +1.13% |
+| Mixed actions, A/A change               | +0.06% [-0.68, +0.81] | -0.32% [-1.53, +0.91] |     +0.21% [-0.91, +1.34] |
+| Mixed actions, A/A range                |      -2.98% to +3.10% |      -4.59% to +4.14% |          -2.52% to +5.62% |
+| Mixed actions, third copy change        | -0.11% [-0.54, +0.33] | -0.01% [-0.98, +0.97] |     +0.70% [-0.40, +1.81] |
+| Mixed actions, third copy range         |      -2.39% to +2.36% |      -5.39% to +6.15% |          -3.64% to +9.37% |
+
+- **Timing checks**: The A/A intervals include zero for every workload. The widest is [-13.07%, +6.84%], for L1 trades
+  with `defi`. The highest upper bound for the change is 4.63%, for L1 trades in high precision.
+- **Profiling**: On the first 400,000 Deribit deltas in standard precision, Callgrind counts 21% fewer instructions per
+  delta, and DHAT counts the same number of heap allocations as the baseline.
+- **Inputs**: The replays apply the first 2,000,000 deltas of `tardis_BTC-PERPETUAL.DERIBIT_2020-04-01_deltas.parquet`
+  and all 1,779,561 deltas of `itch_AAPL.XNAS_2019-01-30_deltas.parquet` from `test_data/large`.
+- **Method**: A standalone program, kept outside the repository, replays the inputs through the public `OrderBook`
+  methods. The build profile and host match the [L2 depth level reuse](#2027-01-02-l2-depth-level-reuse) entry, and the
+  baseline includes that change. Each result uses six link layouts and averages the log ratios across
+  them. Each layout has three blocks of fresh executable copies, or four in the repeat.
+- **Verification**: Book state matches the baseline every 997 deltas on both replays in each build.
 
 ## v1.231.0 and v2 comparison
 

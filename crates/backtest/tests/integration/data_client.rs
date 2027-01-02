@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -83,11 +83,7 @@ fn make_btc_option(strike: &str, kind: OptionKind) -> InstrumentAny {
 fn test_bar_list_hooks_accept_every_full_type() {
     let venue = Venue::from("SIM");
 
-    let mut client = BacktestDataClient::new(
-        ClientId::from("SIM"),
-        venue,
-        Rc::new(RefCell::new(Cache::default())),
-    );
+    let mut client = BacktestDataClient::new(ClientId::from("SIM"), venue);
 
     let command = SubscribeBars::new(
         [
@@ -143,8 +139,7 @@ fn test_request_instruments_returns_unsupported_error() {
 
     let client_id = ClientId::new("BACKTEST");
     let venue = Venue::new("BACKTEST");
-    let cache = Rc::new(RefCell::new(Cache::default()));
-    let client = BacktestDataClient::new(client_id, venue, cache);
+    let client = BacktestDataClient::new(client_id, venue);
 
     let request = RequestInstruments::new(
         None,
@@ -168,8 +163,7 @@ fn test_request_instruments_returns_unsupported_error() {
 fn test_option_chain_reference_price_is_unsupported() {
     let client_id = ClientId::new("BACKTEST");
     let venue = Venue::new("BACKTEST");
-    let cache = Rc::new(RefCell::new(Cache::default()));
-    let client = BacktestDataClient::new(client_id, venue, cache);
+    let client = BacktestDataClient::new(client_id, venue);
     let series_id = OptionSeriesId::new_derived(
         venue,
         Ustr::from("BTC"),
@@ -209,7 +203,8 @@ fn test_atm_relative_subscription_unblocks_via_backtest_client() {
 
     let client_id = ClientId::new("DERIBIT");
     let venue = Venue::new("DERIBIT");
-    let backtest_client = BacktestDataClient::new(client_id, venue, cache.clone());
+    let backtest_client = BacktestDataClient::new(client_id, venue);
+
     let adapter = DataClientAdapter::new(
         client_id,
         Some(venue),

@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -105,12 +105,22 @@ pub fn plan_redb_retention(
 
 /// Lists sealed redb run files with their latest snapshot-anchor status.
 ///
-/// `Running` manifests are excluded so a later destructive phase cannot reclaim a live or
-/// crash-recovery-domain run by accident.
+/// Opens and records only verified regular run files contained within `<base_dir>/<instance_id>/`,
+/// excluding `Running` manifests so a later destructive phase cannot reclaim an active or
+/// unrecovered run. Listing via [`RedbBackend::list_runs`] skips symlinks, non-regular or
+/// uncontained files, invalid filename stems, unreadable files, and manifests whose
+/// `(instance_id, run_id)` disagrees with the directory and `.redb` stem. A corrupted snapshot
+/// anchor is recorded as [`SnapshotAnchorStatus::Invalid`] rather than failing the listing.
 ///
 /// # Errors
 ///
-/// Returns an error if manifest listing or sealed-run anchor inspection fails.
+/// Returns an error if:
+/// - `instance_id` is not a single safe path segment.
+/// - `<base_dir>/<instance_id>` is a symlink, is not a directory, or resolves outside `base_dir`.
+/// - Directory iteration fails or a run file uses an unsupported store format in
+///   [`RedbBackend::list_runs`].
+/// - Reopening a listed sealed run via [`RedbBackend::open_sealed`] fails.
+/// - Reading the durable watermark or snapshot anchor fails with a non-corruption error.
 pub fn list_redb_sealed_runs(
     base_dir: &Path,
     instance_id: &str,
@@ -123,10 +133,9 @@ pub fn list_redb_sealed_runs(
             continue;
         }
 
-        let path = base_dir
-            .join(instance_id)
-            .join(format!("{}.redb", manifest.run_id));
         let reader = RedbBackend::open_sealed(base_dir, instance_id, manifest.run_id.as_str())?;
+        let verified_manifest = reader.manifest()?;
+        let path = reader.current_path()?.to_path_buf();
         let durable_high_watermark = reader.high_watermark()?;
         let snapshot_anchor = match reader.latest_snapshot_anchor() {
             Ok(anchor) => snapshot_anchor_status(durable_high_watermark, anchor),
@@ -134,7 +143,9 @@ pub fn list_redb_sealed_runs(
             Err(e) => return Err(e),
         };
 
-        runs.push(RetentionRun::new(manifest, path, snapshot_anchor));
+        let run = RetentionRun::new(verified_manifest, path, snapshot_anchor);
+
+        runs.push(run);
     }
 
     Ok(runs)

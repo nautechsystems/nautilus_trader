@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -17,7 +17,7 @@
 
 use std::{
     cmp::Ordering,
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, btree_map::IntoValues, hash_map::Entry},
     fmt::{Debug, Display},
 };
 
@@ -269,6 +269,46 @@ impl BookLadder {
         {
             self.replace_l1(order);
         }
+    }
+
+    pub(crate) fn take_levels(&mut self, reuse_count: usize) -> IntoValues<BookPrice, BookLevel> {
+        // Trim to what a new map allocates for its first order, so reuse retains no extra heap.
+        // A trim can allocate, so finish before new levels overlap the old ones in memory.
+        for level in self.levels.values_mut().take(reuse_count) {
+            level.orders.clear();
+            level.orders.shrink_to(3);
+        }
+
+        std::mem::take(&mut self.levels).into_values()
+    }
+
+    // Adds an order as `add` does, but takes any new level from the emptied `old_levels` first
+    pub(crate) fn add_reusing(
+        &mut self,
+        order: BookOrder,
+        flags: u8,
+        old_levels: &mut IntoValues<BookPrice, BookLevel>,
+    ) {
+        let Entry::Vacant(entry) = self.cache.entry(order.order_id) else {
+            // `add` handles a repeated ID, but it can allocate, so free the old levels first
+            drop(std::mem::take(old_levels));
+            self.add(order, flags);
+            return;
+        };
+
+        let book_price = order.to_book_price();
+        entry.insert(book_price);
+
+        self.levels
+            .entry(book_price)
+            .or_insert_with(|| {
+                let mut level = old_levels
+                    .next()
+                    .unwrap_or_else(|| BookLevel::new(book_price));
+                level.price = book_price;
+                level
+            })
+            .add(order);
     }
 
     /// Adds an order to the ladder at its price level.

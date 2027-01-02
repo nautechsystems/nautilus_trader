@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -254,7 +254,15 @@ impl BookLevel {
                 "Order size must be positive: {}",
                 order.size
             );
-            self.orders.insert(order.order_id, order);
+
+            // Replacing the first order needs no hash, which covers most `L2_MBP` updates
+            if let Some((id, first)) = self.orders.first_mut()
+                && *id == order.order_id
+            {
+                *first = order;
+            } else {
+                self.orders.insert(order.order_id, order);
+            }
         }
     }
 
@@ -550,11 +558,15 @@ mod tests {
             BookOrder::new(OrderSide::Buy, Price::from("1.00"), Quantity::from(25), 2);
         level.update(updated_order2);
 
+        // Order equality ignores size
+        let sizes =
+            |level: &BookLevel| -> Vec<_> { level.iter().map(|o| (o.order_id, o.size)).collect() };
+        let [size1, size2, size3] = [10, 25, 30].map(Quantity::from);
+        assert_eq!(sizes(&level), vec![(1, size1), (2, size2), (3, size3)]);
+
         // Remove order1; order2 (updated) should now be first
         level.delete(&order1);
-
-        let orders = level.get_orders();
-        assert_eq!(orders, vec![updated_order2, order3]);
+        assert_eq!(sizes(&level), vec![(2, size2), (3, size3)]);
     }
 
     #[rstest]

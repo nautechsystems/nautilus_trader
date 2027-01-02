@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -34,6 +34,7 @@ use anyhow::Context;
 use arc_swap::ArcSwapOption;
 use dashmap::{DashMap, DashSet, mapref::entry::Entry};
 use indexmap::IndexMap;
+use nautilus_common::messages::execution::ModifyOrder;
 use nautilus_core::{UUID4, UnixNanos, time::AtomicTime};
 use nautilus_live::ExecutionEventEmitter;
 use nautilus_model::{
@@ -46,7 +47,7 @@ use nautilus_model::{
         AccountId, ClientOrderId, InstrumentId, PositionId, StrategyId, TradeId, VenueOrderId,
     },
     instruments::{Instrument, InstrumentAny},
-    orders::{Order, OrderAny, TRIGGERABLE_ORDER_TYPES},
+    orders::{Order, OrderAny, STOP_ORDER_TYPES, TRIGGERABLE_ORDER_TYPES},
     reports::{FillReport, OrderStatusReport},
     types::{Money, Price, Quantity},
 };
@@ -56,6 +57,7 @@ use ustr::Ustr;
 use super::{
     messages::{
         BybitWsAccountExecution, BybitWsAccountExecutionFast, BybitWsAccountOrder, BybitWsMessage,
+        BybitWsOrderResponse,
     },
     parse::{
         parse_millis_i64, parse_ws_account_state, parse_ws_fill_report_fast,
@@ -85,6 +87,7 @@ const BYBIT_OP_ORDER_CANCEL: &str = "order.cancel";
 const BYBIT_OP_ORDER_CREATE_BATCH: &str = "order.create-batch";
 const BYBIT_OP_ORDER_AMEND_BATCH: &str = "order.amend-batch";
 const BYBIT_OP_ORDER_CANCEL_BATCH: &str = "order.cancel-batch";
+const BYBIT_WS_UNSUPPORTED_OPERATION_OR_CATEGORY: i64 = 10_404;
 
 /// Order identity context stored at submission time, used by the WS dispatch
 /// task to produce proper order events without Cache access.
@@ -114,6 +117,117 @@ pub type PendingRequestData = (
     Option<(InstrumentId, Vec<StrategyId>)>,
 );
 
+#[derive(Debug, Default)]
+pub(crate) struct PendingAmendRequests {
+    requests: AHashMap<Arc<str>, PendingAmendRequest>,
+    requests_by_order: AHashMap<ClientOrderId, AHashSet<Arc<str>>>,
+}
+
+impl PendingAmendRequests {
+    pub(crate) fn insert(&mut self, request_id: &str, request: PendingAmendRequest) {
+        let request_id: Arc<str> = Arc::from(request_id);
+
+        for order in &request.orders {
+            self.requests_by_order
+                .entry(order.client_order_id)
+                .or_default()
+                .insert(Arc::clone(&request_id));
+        }
+
+        self.requests.insert(request_id, request);
+    }
+
+    pub(crate) fn remove(&mut self, request_id: &str) -> Option<PendingAmendRequest> {
+        let request = self.requests.remove(request_id)?;
+        for order in &request.orders {
+            if let std::collections::hash_map::Entry::Occupied(mut entry) =
+                self.requests_by_order.entry(order.client_order_id)
+            {
+                entry.get_mut().remove(request_id);
+
+                if entry.get().is_empty() {
+                    entry.remove();
+                }
+            }
+        }
+
+        Some(request)
+    }
+
+    pub(crate) fn remove_batch(&mut self, request_ids: &[String]) {
+        for request_id in request_ids {
+            self.remove(request_id);
+        }
+    }
+
+    fn update_orders(
+        &mut self,
+        client_order_id: ClientOrderId,
+        mut update: impl FnMut(&mut PendingAmendOrder),
+    ) {
+        let Some(request_ids) = self.requests_by_order.get(&client_order_id) else {
+            return;
+        };
+
+        for request_id in request_ids {
+            let request = self
+                .requests
+                .get_mut(request_id)
+                .expect("indexed amend request");
+
+            for order in &mut request.orders {
+                if order.client_order_id == client_order_id {
+                    update(order);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct PendingAmendRequest {
+    pub(crate) orders: Vec<PendingAmendOrder>,
+    pub(crate) batch: bool,
+    pub(crate) option_price_claimed: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PendingAmendOrder {
+    pub(crate) client_order_id: ClientOrderId,
+    pub(crate) venue_order_id: Option<VenueOrderId>,
+    instrument_id: InstrumentId,
+    pub(crate) strategy_id: StrategyId,
+    pub(crate) command_id: UUID4,
+    owner_strategy_id: Option<StrategyId>,
+    bound_venue_order_id: Option<VenueOrderId>,
+    refusal_retired: bool,
+}
+
+impl PendingAmendOrder {
+    pub(crate) fn new(
+        command: &ModifyOrder,
+        owner_strategy_id: Option<StrategyId>,
+        bound_venue_order_id: Option<VenueOrderId>,
+    ) -> Self {
+        Self {
+            client_order_id: command.client_order_id,
+            venue_order_id: command.venue_order_id,
+            instrument_id: command.instrument_id,
+            strategy_id: command.strategy_id,
+            command_id: command.command_id,
+            owner_strategy_id,
+            bound_venue_order_id,
+            refusal_retired: false,
+        }
+    }
+
+    fn expected_venue_order_id(&self, observed: Option<VenueOrderId>) -> Option<VenueOrderId> {
+        self.bound_venue_order_id
+            .or(observed)
+            .or(self.venue_order_id)
+    }
+}
+
 /// Detects amendments to quantity, price, or trigger price when the order status stays the same.
 ///
 /// The submission seed has no venue timestamp. Each supplied field advances its own Bybit
@@ -130,7 +244,7 @@ pub struct OrderStateSnapshot {
 }
 
 impl OrderStateSnapshot {
-    fn new(
+    pub(crate) fn new(
         quantity: Quantity,
         price: Option<Price>,
         trigger_price: Option<Price>,
@@ -143,6 +257,56 @@ impl OrderStateSnapshot {
             ts_price: price.and(ts_venue),
             ts_trigger_price: trigger_price.and(ts_venue),
             ts_venue,
+        }
+    }
+
+    pub(crate) fn quantity_matches_report_status(&self, report: &OrderStatusReport) -> bool {
+        match report.order_status {
+            OrderStatus::Filled => self.quantity == report.filled_qty,
+            OrderStatus::PartiallyFilled => self.quantity > report.filled_qty,
+            _ => self.quantity >= report.filled_qty,
+        }
+    }
+
+    pub(crate) fn matches_terms(&self, other: &Self) -> bool {
+        self.quantity == other.quantity
+            && self.price == other.price
+            && self.trigger_price == other.trigger_price
+    }
+
+    pub(crate) fn merge_timestamps(&mut self, other: &Self) {
+        self.ts_venue = self.ts_venue.max(other.ts_venue);
+        self.ts_price = self.ts_price.max(other.ts_price);
+        self.ts_trigger_price = self.ts_trigger_price.max(other.ts_trigger_price);
+    }
+
+    pub(crate) fn discard_older_report_terms(&self, report: &mut OrderStatusReport) {
+        let mut snapshot = Self::new(
+            report.quantity,
+            report.price,
+            report.trigger_price,
+            Some(report.ts_last),
+        );
+        snapshot.discard_older_terms(self);
+
+        if snapshot.quantity_matches_report_status(report) {
+            report.quantity = snapshot.quantity;
+        }
+        report.price = snapshot.price;
+        report.trigger_price = snapshot.trigger_price;
+    }
+
+    fn discard_older_terms(&mut self, previous: &Self) {
+        if self.ts_venue < previous.ts_venue {
+            self.quantity = previous.quantity;
+        }
+
+        if self.ts_venue < previous.ts_price {
+            self.price = None;
+        }
+
+        if self.ts_venue < previous.ts_trigger_price {
+            self.trigger_price = None;
         }
     }
 }
@@ -223,6 +387,7 @@ pub struct WsDispatchState {
     pub venue_order_ids: DashMap<VenueOrderId, ClientOrderId>,
     pub fee_rates: DashMap<InstrumentId, MakerTakerFeeRates>,
     pub pending_requests: DashMap<String, PendingRequestData>,
+    pub(crate) pending_amend_requests: parking_lot::Mutex<PendingAmendRequests>,
     pub order_snapshots: DashMap<ClientOrderId, OrderStateSnapshot>,
     pub emitted_accepted: DashSet<ClientOrderId>,
     pub triggered_orders: DashSet<ClientOrderId>,
@@ -251,6 +416,7 @@ impl Default for WsDispatchState {
             venue_order_ids: DashMap::new(),
             fee_rates: DashMap::new(),
             pending_requests: DashMap::new(),
+            pending_amend_requests: parking_lot::Mutex::default(),
             order_snapshots: DashMap::new(),
             emitted_accepted: DashSet::default(),
             triggered_orders: DashSet::default(),
@@ -282,12 +448,55 @@ impl WsDispatchState {
         self.order_lifecycle.lock()
     }
 
+    pub(crate) fn retire_amend_refusals(&self, client_order_id: ClientOrderId) {
+        self.pending_amend_requests
+            .lock()
+            .update_orders(client_order_id, |order| order.refusal_retired = true);
+    }
+
     pub(crate) fn order_was_terminal(&self, client_order_id: ClientOrderId) -> bool {
         self.terminal_order_ids.contains(&client_order_id)
     }
 
+    pub(crate) fn order_binding(
+        &self,
+        client_order_id: ClientOrderId,
+        venue_order_id: VenueOrderId,
+    ) -> (Option<VenueOrderId>, Option<ClientOrderId>) {
+        (
+            self.order_venue_ids.get(&client_order_id).map(|id| *id),
+            self.venue_order_ids.get(&venue_order_id).map(|id| *id),
+        )
+    }
+
+    pub(crate) fn validate_report_binding(
+        &self,
+        report: &OrderStatusReport,
+    ) -> anyhow::Result<bool> {
+        let Some(client_order_id) = report.client_order_id else {
+            return Ok(false);
+        };
+
+        self.validate_order_binding(client_order_id, report.venue_order_id)
+    }
+
+    fn validate_order_binding(
+        &self,
+        client_order_id: ClientOrderId,
+        venue_order_id: VenueOrderId,
+    ) -> anyhow::Result<bool> {
+        let (venue_id, client_id) = self.order_binding(client_order_id, venue_order_id);
+        anyhow::ensure!(
+            venue_id.is_none_or(|id| id == venue_order_id)
+                && client_id.is_none_or(|id| id == client_order_id),
+            "Bybit Spot order {venue_order_id} no longer matches its tracked identity",
+        );
+        Ok(venue_id.is_some() && client_id.is_some())
+    }
+
     pub(crate) fn cleanup_rejected_order(&self, client_order_id: ClientOrderId) {
         let _guard = self.lock_order_lifecycle();
+        self.retire_amend_refusals(client_order_id);
         cleanup_terminal(client_order_id, self);
     }
 
@@ -311,24 +520,77 @@ impl WsDispatchState {
             });
     }
 
-    pub(crate) fn seed_report_snapshot(
+    pub(crate) fn seed_reconciled_order_snapshot(
         &self,
-        client_order_id: ClientOrderId,
+        order: &OrderAny,
         report: &OrderStatusReport,
+        cached_amendment: Option<&OrderStateSnapshot>,
     ) {
         self.order_snapshots
-            .entry(client_order_id)
+            .entry(order.client_order_id())
             .or_insert_with(|| {
-                OrderStateSnapshot::new(
+                let reported = OrderStateSnapshot::new(
                     report.quantity,
                     report.price,
                     report.trigger_price,
                     Some(report.ts_last),
-                )
+                );
+                let Some(amendment) = cached_amendment else {
+                    return reported;
+                };
+
+                let mut snapshot = amendment.clone();
+                if snapshot.matches_terms(&reported) {
+                    snapshot.merge_timestamps(&reported);
+                }
+                snapshot
             });
     }
 
-    pub(crate) fn observe_reconciled_spot_stop(&self, event: &OrderEventAny) {
+    pub(crate) fn discard_older_report_terms(
+        &self,
+        report: &mut OrderStatusReport,
+    ) -> anyhow::Result<bool> {
+        let _guard = self.lock_order_lifecycle();
+        let bound = self.validate_report_binding(report)?;
+        if bound
+            && let Some(client_order_id) = report.client_order_id
+            && let Some(previous) = self.order_snapshots.get(&client_order_id)
+            && previous.ts_venue.is_some()
+        {
+            if report.order_status.is_closed() {
+                return Ok(true);
+            }
+
+            previous.discard_older_report_terms(report);
+            return Ok(true);
+        }
+
+        Ok(false)
+    }
+
+    pub(crate) fn order_snapshot(
+        &self,
+        client_order_id: ClientOrderId,
+        venue_order_id: VenueOrderId,
+    ) -> anyhow::Result<Option<OrderStateSnapshot>> {
+        let _guard = self.lock_order_lifecycle();
+
+        if !self.validate_order_binding(client_order_id, venue_order_id)? {
+            return Ok(None);
+        }
+
+        Ok(self
+            .order_snapshots
+            .get(&client_order_id)
+            .map(|snapshot| snapshot.value().clone()))
+    }
+
+    pub(crate) fn observe_reconciled_spot_stop(
+        &self,
+        event: &OrderEventAny,
+        bound_venue: Option<VenueOrderId>,
+    ) {
         let cid = event.client_order_id();
         let _guard = self.lock_order_lifecycle();
 
@@ -338,18 +600,28 @@ impl WsDispatchState {
 
         if identity.instrument_id != event.instrument_id()
             || identity.strategy_id != event.strategy_id()
-            || !TRIGGERABLE_ORDER_TYPES.contains(&identity.order_type)
         {
             return;
         }
 
+        if let (OrderEventAny::Accepted(_), Some(venue_order_id)) = (event, bound_venue) {
+            record_venue_order_id_if_consistent(cid, venue_order_id, self);
+        }
+
+        let triggerable = TRIGGERABLE_ORDER_TYPES.contains(&identity.order_type);
         match event {
-            OrderEventAny::Accepted(_) => self.insert_accepted(cid),
-            OrderEventAny::Triggered(_) | OrderEventAny::Filled(_) => {
+            OrderEventAny::Accepted(_) if triggerable => self.insert_accepted(cid),
+            OrderEventAny::Triggered(_) | OrderEventAny::Filled(_) if triggerable => {
                 self.insert_accepted(cid);
                 self.insert_triggered(cid);
             }
-            OrderEventAny::Updated(updated) => {
+            OrderEventAny::Updated(updated)
+                if triggerable
+                    || (STOP_ORDER_TYPES.contains(&identity.order_type)
+                        && updated.venue_order_id.is_some_and(|venue_id| {
+                            self.order_binding(cid, venue_id) == (Some(venue_id), Some(cid))
+                        })) =>
+            {
                 let mut snapshot = OrderStateSnapshot::new(
                     updated.quantity,
                     updated.price,
@@ -357,7 +629,7 @@ impl WsDispatchState {
                     Some(updated.ts_event),
                 );
 
-                record_order_snapshot(&mut snapshot, cid, false, self);
+                record_order_snapshot(&mut snapshot, cid, !triggerable, self);
             }
             _ => {}
         }
@@ -579,7 +851,7 @@ pub fn dispatch_ws_message(
         BybitWsMessage::OrderResponse(resp) => {
             let _guard = state.lock_order_lifecycle();
             let ts_init = clock.get_time_ns();
-            dispatch_order_response(resp, emitter, state, ts_init);
+            dispatch_trade_response(resp, emitter, state, ts_init);
         }
         BybitWsMessage::Error(e) => {
             log::warn!("WebSocket error: code={} message={}", e.code, e.message);
@@ -1037,6 +1309,8 @@ fn dispatch_order_canceled_or_rejected(
             emitter,
         );
     }
+
+    state.retire_amend_refusals(client_order_id);
 
     if rejected {
         let reason = if order.reject_reason.is_empty() {
@@ -1890,6 +2164,44 @@ fn parse_order_filled(
     ))
 }
 
+fn dispatch_trade_response(
+    resp: &BybitWsOrderResponse,
+    emitter: &ExecutionEventEmitter,
+    state: &WsDispatchState,
+    ts_init: UnixNanos,
+) {
+    if let Some(request_id) = resp.req_id.as_deref().filter(|id| !id.is_empty()) {
+        let mut requests = state.pending_amend_requests.lock();
+        if let Some(request) = requests.requests.get(request_id) {
+            let expected = if request.batch {
+                BYBIT_OP_ORDER_AMEND_BATCH
+            } else {
+                BYBIT_OP_ORDER_AMEND
+            };
+
+            if resp.op.as_str() != expected {
+                log::warn!("Amend response operation does not match request {request_id}");
+                return;
+            }
+
+            let request = requests.remove(request_id).expect("matched amend request");
+            drop(requests);
+            dispatch_amend_response(resp, &request, state, emitter, ts_init);
+            return;
+        }
+
+        if matches!(
+            resp.op.as_str(),
+            BYBIT_OP_ORDER_AMEND | BYBIT_OP_ORDER_AMEND_BATCH
+        ) && !state.pending_requests.contains_key(request_id)
+        {
+            return;
+        }
+    }
+
+    dispatch_order_response(resp, emitter, state, ts_init);
+}
+
 /// Handles a Bybit WS order command response.
 fn dispatch_order_response(
     resp: &super::messages::BybitWsOrderResponse,
@@ -2101,6 +2413,401 @@ fn dispatch_order_response(
     );
 }
 
+fn dispatch_amend_response(
+    resp: &BybitWsOrderResponse,
+    request: &PendingAmendRequest,
+    state: &WsDispatchState,
+    emitter: &ExecutionEventEmitter,
+    ts_init: UnixNanos,
+) {
+    if is_bybit_ambiguous_order_error_code(resp.ret_code) {
+        log::warn!(
+            "Ambiguous amend response: op={}, ret_code={}, ret_msg={}; awaiting reconciliation",
+            resp.op,
+            resp.ret_code,
+            resp.ret_msg,
+        );
+        return;
+    }
+
+    if request.batch {
+        dispatch_batch_amend_response(resp, request, state, emitter, ts_init);
+    } else if resp.ret_code != 0 {
+        let order = &request.orders[0];
+        emit_amend_rejection(
+            order,
+            validate_amend_response_identity(order, Some(&resp.data), &[], &AHashMap::new(), state),
+            &resp.ret_msg,
+            state,
+            emitter,
+            ts_init,
+        );
+    }
+}
+
+fn dispatch_batch_amend_response(
+    resp: &BybitWsOrderResponse,
+    request: &PendingAmendRequest,
+    state: &WsDispatchState,
+    emitter: &ExecutionEventEmitter,
+    ts_init: UnixNanos,
+) {
+    let (data, statuses) = match amend_batch_rows(resp, request.orders.len()) {
+        Ok(rows) => rows,
+        Err(e) => {
+            log::warn!("Uncorrelated amend batch response {:?}: {e}", resp.req_id);
+            return;
+        }
+    };
+
+    if statuses.is_empty() && resp.ret_code == 0 {
+        return;
+    }
+
+    let venue_owners = amend_batch_venue_owners(&request.orders);
+
+    let positions_match = data.iter().zip(&request.orders).all(|(row, order)| {
+        let observed = state
+            .order_venue_ids
+            .get(&order.client_order_id)
+            .map(|id| *id);
+        validate_amend_response_row(order, Some(row), order.expected_venue_order_id(observed))
+            .is_ok_and(|received| {
+                received.is_none_or(|id| {
+                    amend_venue_order_id_matches(id, order.client_order_id, &venue_owners, state)
+                })
+            })
+    });
+
+    let emit_rejection = |index, reason: &str| {
+        let row = data.get(index);
+
+        let Some(order) =
+            select_amend_response_order(&request.orders, row, index, positions_match, state)
+        else {
+            return;
+        };
+
+        let venue_order_id = validate_amend_response_identity(
+            order,
+            row,
+            data,
+            &venue_owners,
+            state,
+        )
+        .and_then(|venue_order_id| {
+            if !positions_match {
+                validate_misaligned_amend_reply(order, index, venue_order_id, data, statuses)?;
+            }
+
+            Ok(venue_order_id)
+        });
+
+        emit_amend_rejection(order, venue_order_id, reason, state, emitter, ts_init);
+    };
+
+    if statuses.is_empty() {
+        for index in 0..request.orders.len() {
+            emit_rejection(index, &resp.ret_msg);
+        }
+
+        return;
+    }
+
+    for (index, error) in resp.batch_errors() {
+        if error.code == 0 {
+            continue;
+        }
+
+        if is_bybit_ambiguous_order_error_code(error.code) {
+            log::warn!(
+                "Ambiguous batch amend item at index {index}: code={}, msg={}; awaiting reconciliation",
+                error.code,
+                error.msg,
+            );
+            continue;
+        }
+
+        emit_rejection(index, &error.msg);
+    }
+}
+
+fn select_amend_response_order<'a>(
+    orders: &'a [PendingAmendOrder],
+    row: Option<&serde_json::Value>,
+    index: usize,
+    positions_match: bool,
+    state: &WsDispatchState,
+) -> Option<&'a PendingAmendOrder> {
+    if positions_match {
+        return orders.get(index);
+    }
+
+    let row = row?;
+
+    let mut matches = orders.iter().filter(|order| {
+        let bound = order.bound_venue_order_id.or_else(|| {
+            state
+                .order_venue_ids
+                .get(&order.client_order_id)
+                .map(|id| *id)
+        });
+
+        amend_response_identifies(row, order.client_order_id, bound, true)
+    });
+
+    let order = matches.next()?;
+    matches.next().is_none().then_some(order)
+}
+
+fn validate_misaligned_amend_reply(
+    order: &PendingAmendOrder,
+    index: usize,
+    venue_order_id: Option<VenueOrderId>,
+    data: &[serde_json::Value],
+    statuses: &[serde_json::Value],
+) -> anyhow::Result<()> {
+    let row_has_link = data[index]
+        .get("orderLinkId")
+        .and_then(serde_json::Value::as_str)
+        == Some(order.client_order_id.as_str());
+
+    anyhow::ensure!(
+        !data.iter().enumerate().any(|(other, row)| {
+            let reports_success = statuses
+                .get(other)
+                .and_then(|status| status.get("code"))
+                .and_then(serde_json::Value::as_i64)
+                == Some(0);
+            other != index
+                && amend_response_identifies(
+                    row,
+                    order.client_order_id,
+                    venue_order_id,
+                    !row_has_link || reports_success,
+                )
+        }),
+        "amend reply rows do not uniquely identify the request leg",
+    );
+    Ok(())
+}
+
+fn amend_response_identifies(
+    row: &serde_json::Value,
+    client_order_id: ClientOrderId,
+    venue_order_id: Option<VenueOrderId>,
+    accept_venue_only: bool,
+) -> bool {
+    let link = row.get("orderLinkId").and_then(serde_json::Value::as_str);
+    let venue = row.get("orderId").and_then(serde_json::Value::as_str);
+
+    match link.filter(|link| !link.is_empty()) {
+        Some(link) => link == client_order_id.as_str(),
+        None => accept_venue_only && venue_order_id.is_some_and(|id| venue == Some(id.as_str())),
+    }
+}
+
+fn amend_batch_venue_owners(
+    orders: &[PendingAmendOrder],
+) -> AHashMap<VenueOrderId, Option<ClientOrderId>> {
+    let mut venue_owners = AHashMap::new();
+
+    for order in orders {
+        if let Some(venue_order_id) = order.bound_venue_order_id {
+            venue_owners
+                .entry(venue_order_id)
+                .and_modify(|owner| {
+                    if *owner != Some(order.client_order_id) {
+                        *owner = None;
+                    }
+                })
+                .or_insert(Some(order.client_order_id));
+        }
+    }
+
+    venue_owners
+}
+
+fn amend_batch_rows(
+    resp: &BybitWsOrderResponse,
+    count: usize,
+) -> anyhow::Result<(&[serde_json::Value], &[serde_json::Value])> {
+    let data = &resp.data;
+    anyhow::ensure!(data.is_null() || data.is_object() || data.is_array());
+    anyhow::ensure!(data.get("orderLinkId").is_none() && data.get("orderId").is_none());
+    anyhow::ensure!(
+        resp.ret_ext_info
+            .as_ref()
+            .is_none_or(serde_json::Value::is_object)
+    );
+
+    let data = data.get("list").or_else(|| data.is_array().then_some(data));
+    let statuses = resp.ret_ext_info.as_ref().and_then(|ext| ext.get("list"));
+
+    let rows = |value| -> anyhow::Result<&[_]> {
+        let Some(value): Option<&serde_json::Value> = value else {
+            return Ok(&[]);
+        };
+
+        let rows = value.as_array().context("expected amend batch rows")?;
+        anyhow::ensure!(rows.is_empty() || rows.len() == count);
+        Ok(rows)
+    };
+
+    let statuses = rows(statuses)?;
+    anyhow::ensure!(
+        !statuses.is_empty()
+            || matches!(
+                resp.ret_code,
+                0 | BYBIT_WS_UNSUPPORTED_OPERATION_OR_CATEGORY
+            ),
+        "amend batch code {} lacks per-order outcomes: {}",
+        resp.ret_code,
+        resp.ret_msg,
+    );
+    Ok((rows(data)?, statuses))
+}
+
+fn emit_amend_rejection(
+    order: &PendingAmendOrder,
+    venue_order_id: anyhow::Result<Option<VenueOrderId>>,
+    reason: &str,
+    state: &WsDispatchState,
+    emitter: &ExecutionEventEmitter,
+    ts_init: UnixNanos,
+) {
+    if order.refusal_retired {
+        return;
+    }
+
+    let Some(strategy_id) = order.owner_strategy_id.or_else(|| {
+        state
+            .order_identities
+            .get(&order.client_order_id)
+            .filter(|identity| identity.instrument_id == order.instrument_id)
+            .map(|identity| identity.strategy_id)
+    }) else {
+        return;
+    };
+
+    let venue_order_id = match venue_order_id {
+        Ok(venue_order_id) => venue_order_id,
+        Err(e) => {
+            log::warn!(
+                "Uncorrelated amend response for {}: {e}",
+                order.client_order_id
+            );
+            return;
+        }
+    };
+
+    emitter.emit_order_modify_rejected_event(
+        strategy_id,
+        order.instrument_id,
+        order.client_order_id,
+        venue_order_id,
+        reason,
+        ts_init,
+        Some(order.command_id),
+    );
+}
+
+fn validate_amend_response_identity(
+    order: &PendingAmendOrder,
+    data: Option<&serde_json::Value>,
+    response_rows: &[serde_json::Value],
+    venue_owners: &AHashMap<VenueOrderId, Option<ClientOrderId>>,
+    state: &WsDispatchState,
+) -> anyhow::Result<Option<VenueOrderId>> {
+    let observed = state
+        .order_venue_ids
+        .get(&order.client_order_id)
+        .map(|id| *id);
+    let expected = order.expected_venue_order_id(observed);
+    let received = validate_amend_response_row(order, data, expected)?;
+
+    anyhow::ensure!(
+        [observed, order.venue_order_id]
+            .into_iter()
+            .flatten()
+            .all(|id| Some(id) == expected),
+        "venue order ID differs from the request",
+    );
+
+    if let Some(id) = received.filter(|_| expected.is_none()) {
+        anyhow::ensure!(
+            response_rows
+                .iter()
+                .filter(|row| row.get("orderId").and_then(serde_json::Value::as_str)
+                    == Some(id.as_str()))
+                .nth(1)
+                .is_none(),
+            "venue order ID appears in multiple amend reply rows",
+        );
+    }
+
+    anyhow::ensure!(
+        expected.or(received).is_none_or(|id| {
+            amend_venue_order_id_matches(id, order.client_order_id, venue_owners, state)
+        }),
+        "venue order ID is bound to another order",
+    );
+
+    // A response-only venue ID could remap the event if its client order was purged.
+    Ok(expected)
+}
+
+fn amend_venue_order_id_matches(
+    venue_order_id: VenueOrderId,
+    client_order_id: ClientOrderId,
+    venue_owners: &AHashMap<VenueOrderId, Option<ClientOrderId>>,
+    state: &WsDispatchState,
+) -> bool {
+    state
+        .venue_order_ids
+        .get(&venue_order_id)
+        .is_none_or(|cid| *cid == client_order_id)
+        && venue_owners
+            .get(&venue_order_id)
+            .is_none_or(|owner| *owner == Some(client_order_id))
+}
+
+fn validate_amend_response_row(
+    order: &PendingAmendOrder,
+    data: Option<&serde_json::Value>,
+    expected: Option<VenueOrderId>,
+) -> anyhow::Result<Option<VenueOrderId>> {
+    anyhow::ensure!(data.is_none_or(|value| value.is_null() || value.is_object()));
+
+    let link = data.and_then(|value| value.get("orderLinkId"));
+    let link_matches =
+        link.and_then(serde_json::Value::as_str) == Some(order.client_order_id.as_str());
+
+    if let Some(link) = link {
+        anyhow::ensure!(
+            matches!(link.as_str(), Some("")) || link_matches,
+            "client order ID differs from the request",
+        );
+    }
+
+    let received = data
+        .and_then(|value| value.get("orderId"))
+        .map(|value| value.as_str().context("venue order ID must be a string"))
+        .transpose()?
+        .filter(|id| !id.is_empty())
+        .map(VenueOrderId::new_checked)
+        .transpose()?;
+
+    if let Some(id) = received {
+        anyhow::ensure!(
+            expected.map_or(link_matches, |expected| expected == id),
+            "venue order ID differs from the request",
+        );
+    }
+
+    Ok(received)
+}
+
 fn dispatch_order_not_sent(
     request_id: &str,
     reason: &str,
@@ -2108,6 +2815,12 @@ fn dispatch_order_not_sent(
     state: &WsDispatchState,
     ts_init: UnixNanos,
 ) {
+    let request = state.pending_amend_requests.lock().remove(request_id);
+    if let Some(request) = request {
+        dispatch_amend_not_sent(request, reason, emitter, state, ts_init);
+        return;
+    }
+
     let Some((_, (client_order_ids, venue_order_ids, operation, command_ids, option_amend_owners))) =
         state.pending_requests.remove(request_id)
     else {
@@ -2166,6 +2879,37 @@ fn dispatch_order_not_sent(
     }
 }
 
+fn dispatch_amend_not_sent(
+    request: PendingAmendRequest,
+    reason: &str,
+    emitter: &ExecutionEventEmitter,
+    state: &WsDispatchState,
+    ts_init: UnixNanos,
+) {
+    for order in request.orders {
+        let owner = if request.option_price_claimed {
+            Some((order.strategy_id, order.instrument_id))
+        } else {
+            state
+                .order_identities
+                .get(&order.client_order_id)
+                .map(|identity| (identity.strategy_id, identity.instrument_id))
+        };
+
+        if let Some((strategy_id, instrument_id)) = owner {
+            emitter.emit_order_modify_denied_event(
+                strategy_id,
+                instrument_id,
+                order.client_order_id,
+                order.venue_order_id,
+                reason,
+                ts_init,
+                Some(order.command_id),
+            );
+        }
+    }
+}
+
 /// Emits the appropriate rejection event based on the pending operation type.
 #[expect(clippy::too_many_arguments)]
 fn emit_rejection_for_op(
@@ -2183,6 +2927,7 @@ fn emit_rejection_for_op(
 
     match pending_op {
         PendingOperation::Place => {
+            state.retire_amend_refusals(client_order_id);
             cleanup_terminal(client_order_id, state);
             emitter.emit_order_rejected_event(
                 strategy_id,
@@ -2371,25 +3116,13 @@ fn record_order_snapshot(
         return false;
     }
 
-    if snapshot.ts_venue < previous.ts_venue {
-        snapshot.quantity = previous.quantity;
-    }
-
-    if snapshot.ts_venue < previous.ts_price {
-        snapshot.price = None;
-    }
-
-    if snapshot.ts_venue < previous.ts_trigger_price {
-        snapshot.trigger_price = None;
-    }
+    snapshot.discard_older_terms(&previous);
 
     let changed = is_snapshot_updated(snapshot, &previous);
     previous.quantity = snapshot.quantity;
     previous.price = snapshot.price.or(previous.price);
     previous.trigger_price = snapshot.trigger_price.or(previous.trigger_price);
-    previous.ts_price = previous.ts_price.max(snapshot.ts_price);
-    previous.ts_trigger_price = previous.ts_trigger_price.max(snapshot.ts_trigger_price);
-    previous.ts_venue = previous.ts_venue.max(snapshot.ts_venue);
+    previous.merge_timestamps(snapshot);
     changed
 }
 
@@ -2399,11 +3132,37 @@ pub(crate) fn record_venue_order_id(
     state: &WsDispatchState,
 ) {
     state
+        .pending_amend_requests
+        .lock()
+        .update_orders(client_order_id, |order| {
+            if state
+                .venue_order_ids
+                .get(&venue_order_id)
+                .is_none_or(|id| *id == client_order_id)
+            {
+                order.bound_venue_order_id.get_or_insert(venue_order_id);
+            }
+        });
+
+    state
         .order_venue_ids
         .insert(client_order_id, venue_order_id);
     state
         .venue_order_ids
         .insert(venue_order_id, client_order_id);
+}
+
+pub(crate) fn record_venue_order_id_if_consistent(
+    client_order_id: ClientOrderId,
+    venue_order_id: VenueOrderId,
+    state: &WsDispatchState,
+) {
+    let (current_venue, current_client) = state.order_binding(client_order_id, venue_order_id);
+    if current_venue.is_none_or(|id| id == venue_order_id)
+        && current_client.is_none_or(|id| id == client_order_id)
+    {
+        record_venue_order_id(client_order_id, venue_order_id, state);
+    }
 }
 
 #[expect(
@@ -5138,7 +5897,7 @@ mod tests {
     #[rstest]
     #[case::priced(Some("30000.5"), Some("29000.5"))]
     #[case::unpriced(None, None)]
-    fn test_seed_report_snapshot_uses_report_values_and_time(
+    fn test_seed_reconciled_order_snapshot_uses_report_values_and_time(
         #[case] price: Option<&str>,
         #[case] trigger_price: Option<&str>,
     ) {
@@ -5166,7 +5925,14 @@ mod tests {
         report.price = price.map(Price::from);
         report.trigger_price = trigger_price.map(Price::from);
 
-        state.seed_report_snapshot(client_order_id, &report);
+        let order = OrderTestBuilder::new(OrderType::StopLimit)
+            .client_order_id(client_order_id)
+            .instrument_id(report.instrument_id)
+            .quantity(Quantity::from("0.030"))
+            .price(Price::from("31000.9"))
+            .trigger_price(Price::from("32000.1"))
+            .build();
+        state.seed_reconciled_order_snapshot(&order, &report, None);
 
         let snapshot = state.order_snapshots.get(&client_order_id).unwrap();
         assert_eq!(snapshot.quantity, Quantity::from("0.020"));
@@ -6431,16 +7197,43 @@ mod tests {
             None
         };
 
-        ctx.state.pending_requests.insert(
-            "req-local".to_string(),
-            (
-                vec![first, second],
-                vec![Some(venue_order_id), None],
-                operation,
-                vec![Some(first_cause), Some(second_cause)],
-                option_amend_owners,
-            ),
-        );
+        let order_ids = [first, second];
+        let venues = [Some(venue_order_id), None];
+        let command_ids = [first_cause, second_cause];
+
+        if matches!(operation, PendingOperation::Amend) {
+            ctx.state.pending_amend_requests.lock().insert(
+                "req-local",
+                PendingAmendRequest {
+                    orders: (0..2)
+                        .map(|index| PendingAmendOrder {
+                            client_order_id: order_ids[index],
+                            venue_order_id: venues[index],
+                            instrument_id,
+                            strategy_id: strategies[index],
+                            command_id: command_ids[index],
+                            owner_strategy_id: None,
+                            bound_venue_order_id: None,
+                            refusal_retired: false,
+                        })
+                        .collect(),
+                    batch: true,
+                    option_price_claimed: option_amend_owners.is_some(),
+                },
+            );
+        } else {
+            ctx.state.pending_requests.insert(
+                "req-local".to_string(),
+                (
+                    order_ids.to_vec(),
+                    venues.to_vec(),
+                    operation,
+                    command_ids.into_iter().map(Some).collect(),
+                    option_amend_owners,
+                ),
+            );
+        }
+
         dispatch_order_not_sent(
             "req-local",
             "Command was not written",
@@ -6577,6 +7370,504 @@ mod tests {
             ctx.rx.try_recv().is_err(),
             "Expected no extra events for single modify rejection"
         );
+    }
+
+    #[rstest]
+    #[case::absent(None, true)]
+    #[case::empty(Some(""), true)]
+    #[case::unknown(Some("req-amend-consumed"), false)]
+    fn test_dispatch_amend_without_request_correlation(
+        #[case] request_id: Option<&str>,
+        #[case] legacy: bool,
+    ) {
+        let mut ctx = DispatchTestContext::new();
+        let client_order_id = ClientOrderId::from("O-LEGACY-AMEND");
+        let venue_order_id = VenueOrderId::from("V-LEGACY-AMEND");
+        let identity = default_identity();
+        ctx.state
+            .order_identities
+            .insert(client_order_id, identity.clone());
+        let mut response = order_response(
+            BYBIT_OP_ORDER_AMEND,
+            110_001,
+            "Order does not exist",
+            "req-amend-consumed",
+            serde_json::json!({"orderLinkId": client_order_id.as_str(), "orderId": venue_order_id.as_str()}),
+            None,
+        );
+        response.req_id = request_id.map(str::to_owned);
+        dispatch_trade_response(&response, &ctx.emitter, &ctx.state, UnixNanos::from(17));
+
+        if legacy {
+            let ExecutionEvent::Order(OrderEventAny::ModifyRejected(event)) =
+                ctx.rx.try_recv().unwrap()
+            else {
+                panic!("expected the legacy amendment refusal");
+            };
+
+            assert_eq!(event.client_order_id, client_order_id);
+            assert_eq!(event.venue_order_id, Some(venue_order_id));
+            assert_eq!(event.strategy_id, identity.strategy_id);
+            assert_eq!(event.instrument_id, identity.instrument_id);
+            assert_eq!(event.reason.as_str(), "Order does not exist");
+            assert_eq!(event.causation_id, None);
+        }
+
+        assert!(ctx.rx.try_recv().is_err());
+    }
+
+    #[rstest]
+    #[case::tracking_restored(true, "venue-modify-1")]
+    #[case::untracked(false, "venue-modify-1")]
+    #[case::conflicting_venue_binding(true, "venue-modify-other")]
+    #[allow(clippy::unreadable_literal, reason = "Bybit error codes")]
+    fn test_dispatch_single_modify_rejection_uses_order_ownership(
+        #[case] tracked: bool,
+        #[case] observed_venue_id: &str,
+    ) {
+        let mut ctx = DispatchTestContext::new();
+        let cause = UUID4::new();
+        let cid = ClientOrderId::from("modify-reject-1");
+        let venue_order_id = VenueOrderId::from("venue-modify-1");
+        let identity = default_identity();
+        ctx.state.pending_amend_requests.lock().insert(
+            "req-modify",
+            PendingAmendRequest {
+                orders: vec![PendingAmendOrder {
+                    client_order_id: cid,
+                    venue_order_id: Some(venue_order_id),
+                    instrument_id: identity.instrument_id,
+                    strategy_id: identity.strategy_id,
+                    command_id: cause,
+                    owner_strategy_id: None,
+                    bound_venue_order_id: None,
+                    refusal_retired: false,
+                }],
+                batch: false,
+                option_price_claimed: false,
+            },
+        );
+
+        if tracked {
+            ctx.state.order_identities.insert(cid, identity);
+            record_venue_order_id(cid, VenueOrderId::from(observed_venue_id), &ctx.state);
+        }
+
+        let response = order_response(
+            BYBIT_OP_ORDER_AMEND,
+            110_003,
+            "Order price exceeds allowable range.",
+            "req-modify",
+            serde_json::json!({
+                "orderId": venue_order_id.to_string(),
+                "orderLinkId": cid.to_string(),
+            }),
+            None,
+        );
+
+        dispatch_trade_response(&response, &ctx.emitter, &ctx.state, UnixNanos::from(1_u64));
+
+        if tracked && observed_venue_id == venue_order_id.as_str() {
+            let event = ctx.rx.try_recv().expect("expected ModifyRejected event");
+            assert!(
+                matches!(event, ExecutionEvent::Order(OrderEventAny::ModifyRejected(ref rejected)) if rejected.client_order_id == cid && rejected.causation_id == Some(cause)),
+                "Expected ModifyRejected for {cid}, found {event:?}"
+            );
+        }
+
+        dispatch_trade_response(&response, &ctx.emitter, &ctx.state, UnixNanos::from(1_u64));
+        assert!(
+            ctx.rx.try_recv().is_err(),
+            "Expected no additional event on replay"
+        );
+    }
+
+    #[rstest]
+    #[case::single_identity_empty_list(serde_json::json!({"list": [], "orderLinkId": "O-ACTIVE", "orderId": "V-ACTIVE"}), None)]
+    #[case::malformed_status_container(serde_json::json!({"list": []}), Some(serde_json::json!([{"code": 110_001, "msg": "Order does not exist"}])))]
+    #[case::anonymous_failure_conflicts_with_success(
+        serde_json::json!({"list":[{}, {"orderLinkId": "O-FILLED", "orderId": "V-FILLED"}]}),
+        Some(serde_json::json!({"list":[{"code": 110_001, "msg": "Order does not exist"}, {"code": 0, "msg": "OK"}]})),
+    )]
+    #[case::identified_failure_conflicts_with_success(
+        serde_json::json!({"list":[{"orderLinkId": "O-FILLED"}, {"orderId": "V-FILLED"}]}),
+        Some(serde_json::json!({"list":[{"code": 110_001, "msg": "Order does not exist"}, {"code": 0, "msg": "OK"}]})),
+    )]
+    #[case::unidentified_lookup_error(serde_json::json!({}), None)]
+    fn test_malformed_amend_batch_reply_does_not_refuse_any_leg(
+        #[case] data: serde_json::Value,
+        #[case] statuses: Option<serde_json::Value>,
+    ) {
+        let mut ctx = DispatchTestContext::new();
+        let identity = default_identity();
+        let filled = ClientOrderId::from("O-FILLED");
+        let active = ClientOrderId::from("O-ACTIVE");
+        let active_venue = VenueOrderId::from("V-ACTIVE");
+        ctx.state.order_identities.insert(active, identity.clone());
+        record_venue_order_id(active, active_venue, &ctx.state);
+
+        let orders = [
+            (filled, VenueOrderId::from("V-FILLED")),
+            (active, active_venue),
+        ]
+        .into_iter()
+        .map(|(client_order_id, venue_order_id)| PendingAmendOrder {
+            client_order_id,
+            venue_order_id: Some(venue_order_id),
+            instrument_id: identity.instrument_id,
+            strategy_id: identity.strategy_id,
+            command_id: UUID4::new(),
+            owner_strategy_id: Some(identity.strategy_id),
+            bound_venue_order_id: Some(venue_order_id),
+            refusal_retired: false,
+        })
+        .collect();
+
+        ctx.state.pending_amend_requests.lock().insert(
+            "req-malformed",
+            PendingAmendRequest {
+                orders,
+                batch: true,
+                option_price_claimed: false,
+            },
+        );
+
+        let response = order_response(
+            BYBIT_OP_ORDER_AMEND_BATCH,
+            110_001,
+            "Order does not exist",
+            "req-malformed",
+            data,
+            statuses,
+        );
+        dispatch_trade_response(&response, &ctx.emitter, &ctx.state, UnixNanos::from(17));
+        assert!(ctx.rx.try_recv().is_err());
+    }
+
+    #[rstest]
+    #[case::matching_link(Some("O-FIRST-VENUE"), "V-FIRST", false, true)]
+    #[case::missing_link(None, "V-FIRST", false, false)]
+    #[case::mismatched_link(Some("O-OTHER"), "V-FIRST", false, false)]
+    #[case::invalid_venue(Some("O-FIRST-VENUE"), " ", false, false)]
+    #[case::conflicting_venue(Some("O-FIRST-VENUE"), "V-FIRST", true, false)]
+    fn test_dispatch_single_modify_rejection_with_first_venue_id(
+        #[case] echoed_link: Option<&str>,
+        #[case] echoed_venue: &str,
+        #[case] conflicting_binding: bool,
+        #[case] refused: bool,
+    ) {
+        let mut ctx = DispatchTestContext::new();
+        let identity = default_identity();
+        let client_order_id = ClientOrderId::from("O-FIRST-VENUE");
+        let command_id = UUID4::new();
+
+        if conflicting_binding {
+            record_venue_order_id(
+                ClientOrderId::from("O-OTHER"),
+                VenueOrderId::from(echoed_venue),
+                &ctx.state,
+            );
+        }
+
+        ctx.state.pending_amend_requests.lock().insert(
+            "req-first-venue",
+            PendingAmendRequest {
+                orders: vec![PendingAmendOrder {
+                    client_order_id,
+                    venue_order_id: None,
+                    instrument_id: identity.instrument_id,
+                    strategy_id: identity.strategy_id,
+                    command_id,
+                    owner_strategy_id: Some(identity.strategy_id),
+                    bound_venue_order_id: None,
+                    refusal_retired: false,
+                }],
+                batch: false,
+                option_price_claimed: false,
+            },
+        );
+
+        let mut data = serde_json::json!({"orderId": echoed_venue});
+        if let Some(link) = echoed_link {
+            data["orderLinkId"] = serde_json::json!(link);
+        }
+
+        let response = order_response(
+            BYBIT_OP_ORDER_AMEND,
+            110_001,
+            "Order does not exist",
+            "req-first-venue",
+            data,
+            None,
+        );
+        dispatch_trade_response(&response, &ctx.emitter, &ctx.state, UnixNanos::from(17));
+
+        if refused {
+            let ExecutionEvent::Order(OrderEventAny::ModifyRejected(event)) =
+                ctx.rx.try_recv().unwrap()
+            else {
+                panic!("expected the amendment refusal");
+            };
+
+            assert_eq!(event.client_order_id, client_order_id);
+            assert_eq!(event.venue_order_id, None);
+            assert_eq!(event.instrument_id, identity.instrument_id);
+            assert_eq!(event.strategy_id, identity.strategy_id);
+            assert_eq!(event.causation_id, Some(command_id));
+            assert_eq!(event.reason.as_str(), "Order does not exist");
+        }
+
+        assert!(ctx.rx.try_recv().is_err());
+    }
+
+    #[rstest]
+    #[case::sibling_binding(false, false, true, true, false)]
+    #[case::retired_sibling(true, false, true, true, false)]
+    #[case::duplicated_response_only_venue(false, true, true, true, false)]
+    #[case::anonymous_per_item(false, false, false, true, false)]
+    #[case::whole_batch(false, false, false, false, false)]
+    #[case::misaligned_venue_only_success(false, false, false, true, true)]
+    fn test_dispatch_batch_amend_rejection_isolates_siblings(
+        #[case] retire: bool,
+        #[case] unbound: bool,
+        #[case] identified: bool,
+        #[case] per_item: bool,
+        #[case] venue_success: bool,
+    ) {
+        let mut ctx = DispatchTestContext::new();
+        let identity = default_identity();
+        let active = ClientOrderId::from("O-ACTIVE");
+        let sibling = ClientOrderId::from("O-SIBLING");
+        let venue_order_id = VenueOrderId::from("V-SIBLING");
+
+        let active_venue_order_id = if retire {
+            VenueOrderId::from("V-ACTIVE")
+        } else {
+            venue_order_id
+        };
+
+        let sibling_command_id = UUID4::new();
+        let orders = vec![
+            PendingAmendOrder {
+                client_order_id: active,
+                venue_order_id: (!unbound).then_some(active_venue_order_id),
+                instrument_id: identity.instrument_id,
+                strategy_id: identity.strategy_id,
+                command_id: UUID4::new(),
+                owner_strategy_id: Some(identity.strategy_id),
+                bound_venue_order_id: None,
+                refusal_retired: false,
+            },
+            PendingAmendOrder {
+                client_order_id: sibling,
+                venue_order_id: None,
+                instrument_id: identity.instrument_id,
+                strategy_id: identity.strategy_id,
+                command_id: sibling_command_id,
+                owner_strategy_id: Some(identity.strategy_id),
+                bound_venue_order_id: (!unbound).then_some(venue_order_id),
+                refusal_retired: false,
+            },
+        ];
+        ctx.state.pending_amend_requests.lock().insert(
+            "req-batch-siblings",
+            PendingAmendRequest {
+                orders,
+                batch: true,
+                option_price_claimed: false,
+            },
+        );
+
+        if retire {
+            ctx.state.retire_amend_refusals(active);
+        }
+
+        let data = if identified {
+            serde_json::json!({"list": [
+                {"orderLinkId": active.as_str(), "orderId": active_venue_order_id.as_str()},
+                {"orderLinkId": sibling.as_str(), "orderId": venue_order_id.as_str()},
+            ]})
+        } else if venue_success {
+            serde_json::json!({"list": [{"orderId": venue_order_id.as_str()}, {}]})
+        } else if per_item {
+            serde_json::json!({"list": [{}, {"orderId": "", "orderLinkId": ""}]})
+        } else {
+            serde_json::json!({})
+        };
+
+        let expected_reason = if per_item {
+            "Order does not exist"
+        } else {
+            "Category is not supported"
+        };
+
+        let response = order_response(
+            BYBIT_OP_ORDER_AMEND_BATCH,
+            if per_item { 0 } else { 10_404 },
+            expected_reason,
+            "req-batch-siblings",
+            data,
+            per_item.then(|| {
+                serde_json::json!({"list": [
+                    {"code": if venue_success { 0 } else { 110_001 }, "msg": "first leg"},
+                    {"code": 110_001, "msg": "Order does not exist"},
+                ]})
+            }),
+        );
+
+        dispatch_trade_response(&response, &ctx.emitter, &ctx.state, UnixNanos::from(17));
+
+        if unbound || venue_success {
+            assert!(ctx.rx.try_recv().is_err());
+            return;
+        }
+
+        let ExecutionEvent::Order(OrderEventAny::ModifyRejected(event)) =
+            ctx.rx.try_recv().unwrap()
+        else {
+            panic!("expected the sibling amendment refusal");
+        };
+
+        assert_eq!(event.client_order_id, sibling);
+        assert_eq!(event.venue_order_id, Some(venue_order_id));
+        assert_eq!(event.causation_id, Some(sibling_command_id));
+        assert_eq!(event.reason.as_str(), expected_reason);
+        assert!(ctx.rx.try_recv().is_err());
+    }
+
+    #[rstest]
+    #[case::whole_failure(None, None, true, true, true, None)]
+    #[case::mixed_with_envelope_failure(Some(0), Some("V-AMEND-0"), true, false, true, None)]
+    #[case::malformed_identifier(Some(110_001), Some(" "), true, false, true, None)]
+    #[case::conflicting_identifier(Some(110_001), Some("V-AMEND-1"), true, false, true, None)]
+    #[case::sibling_venue_binding(Some(110_001), Some("V-AMEND-1"), false, false, true, None)]
+    #[case::malformed_status(None, Some("V-AMEND-0"), true, false, true, None)]
+    #[case::short_statuses(Some(110_001), Some("V-AMEND-0"), true, false, false, None)]
+    #[case::reordered_client_link(Some(110_001), Some("V-AMEND-0"), true, true, false, Some(true))]
+    #[case::reordered_venue_id(Some(110_001), Some("V-AMEND-0"), true, true, false, Some(false))]
+    fn test_dispatch_batch_amend_rejection_keeps_items_correlated(
+        #[case] first_code: Option<i64>,
+        #[case] first_response_id: Option<&str>,
+        #[case] first_venue_known: bool,
+        #[case] first_refused: bool,
+        #[case] second_refused: bool,
+        #[case] reordered_has_link: Option<bool>,
+    ) {
+        use serde_json::json;
+
+        let mut ctx = DispatchTestContext::new();
+        let instrument_id = default_identity().instrument_id;
+        let mut orders = Vec::new();
+        let mut expected = Vec::new();
+
+        for index in 0..2 {
+            let client_order_id = ClientOrderId::from(format!("O-AMEND-{index}"));
+            let venue_order_id = VenueOrderId::from(format!("V-AMEND-{index}"));
+            let strategy_id = StrategyId::from(format!("AMEND-00{index}"));
+            let command_id = UUID4::new();
+            ctx.state.order_identities.insert(
+                client_order_id,
+                OrderIdentity {
+                    strategy_id,
+                    ..default_identity()
+                },
+            );
+
+            let venue_known = index == 1 || first_venue_known;
+            if venue_known {
+                record_venue_order_id(client_order_id, venue_order_id, &ctx.state);
+            }
+
+            orders.push(PendingAmendOrder {
+                client_order_id,
+                venue_order_id: venue_known.then_some(venue_order_id),
+                instrument_id,
+                strategy_id,
+                command_id,
+                owner_strategy_id: None,
+                bound_venue_order_id: None,
+                refusal_retired: false,
+            });
+
+            if [first_refused, second_refused][index] {
+                expected.push((client_order_id, venue_order_id, strategy_id, command_id));
+            }
+        }
+
+        ctx.state.pending_amend_requests.lock().insert(
+            "req-batch-amend",
+            PendingAmendRequest {
+                orders,
+                batch: true,
+                option_price_claimed: false,
+            },
+        );
+
+        let reason = if first_response_id.is_none() {
+            "Category is not supported"
+        } else {
+            "Order does not exist"
+        };
+
+        let mut response = order_response(
+            BYBIT_OP_ORDER_AMEND,
+            10_404,
+            "Category is not supported",
+            "req-batch-amend",
+            json!({}),
+            None,
+        );
+        dispatch_trade_response(&response, &ctx.emitter, &ctx.state, UnixNanos::from(17));
+        assert!(ctx.rx.try_recv().is_err());
+
+        response.op = Ustr::from(BYBIT_OP_ORDER_AMEND_BATCH);
+
+        if let Some(first_response_id) = first_response_id {
+            response.data = json!({"list": [
+                {"orderId": first_response_id, "orderLinkId": if first_venue_known { "O-AMEND-0" } else { "" }},
+                {"orderId": "V-AMEND-1", "orderLinkId": "O-AMEND-1"},
+            ]});
+            response.ret_ext_info = Some(json!({"list": [
+                {"code": first_code, "msg": "First item"},
+                {"code": 110_001, "msg": reason},
+            ]}));
+
+            if let Some(has_link) = reordered_has_link {
+                response.data["list"][0]["orderLinkId"] =
+                    json!(if has_link { "O-AMEND-0" } else { "" });
+                response.data["list"].as_array_mut().unwrap().swap(0, 1);
+                let statuses = response.ret_ext_info.as_mut().unwrap()["list"]
+                    .as_array_mut()
+                    .unwrap();
+                statuses[0]["msg"] = json!(reason);
+                statuses[1] = json!({"code": 0, "msg": "OK"});
+                statuses.swap(0, 1);
+            } else if !second_refused {
+                response.ret_ext_info.as_mut().unwrap()["list"]
+                    .as_array_mut()
+                    .unwrap()
+                    .pop();
+            }
+        }
+
+        dispatch_trade_response(&response, &ctx.emitter, &ctx.state, UnixNanos::from(17));
+
+        for (client_order_id, venue_order_id, strategy_id, command_id) in expected {
+            let ExecutionEvent::Order(OrderEventAny::ModifyRejected(event)) =
+                ctx.rx.try_recv().unwrap()
+            else {
+                panic!("expected ModifyRejected for {client_order_id}");
+            };
+
+            assert_eq!(event.instrument_id, instrument_id);
+            assert_eq!(event.strategy_id, strategy_id);
+            assert_eq!(event.client_order_id, client_order_id);
+            assert_eq!(event.venue_order_id, Some(venue_order_id));
+            assert_eq!(event.causation_id, Some(command_id));
+            assert_eq!(event.reason.as_str(), reason);
+        }
+
+        assert!(ctx.rx.try_recv().is_err());
     }
 
     #[rstest]

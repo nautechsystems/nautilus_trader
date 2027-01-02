@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -34,7 +34,10 @@ use nautilus_core::{
     params::Params,
     time::AtomicTime,
 };
-use nautilus_model::instruments::{BinaryOption, InstrumentAny};
+use nautilus_model::{
+    identifiers::InstrumentId,
+    instruments::{BinaryOption, InstrumentAny},
+};
 
 use crate::{
     common::{
@@ -45,27 +48,18 @@ use crate::{
     http::{
         client::KalshiHttpClient,
         error::KalshiHttpError,
-        models::{Event, Field, Market, Series},
+        models::{Event, EventResponse, Field, Market, Series, SeriesResponse},
         parse::{parse_instrument, supported_market},
         query::{EventQuery, HistoricalMarketsQuery, MarketsQuery},
     },
 };
 
-const STATUS_FILTERS: &[(MarketStatusFilter, &[MarketStatus])] = &[
-    (MarketStatusFilter::Unopened, &[MarketStatus::Initialized]),
-    (MarketStatusFilter::Open, &[MarketStatus::Active]),
-    (MarketStatusFilter::Paused, &[MarketStatus::Inactive]),
-    (
-        MarketStatusFilter::Closed,
-        &[
-            MarketStatus::Closed,
-            MarketStatus::Determined,
-            MarketStatus::Disputed,
-            MarketStatus::Amended,
-        ],
-    ),
-    (MarketStatusFilter::Settled, &[MarketStatus::Finalized]),
-];
+const MAX_TICKERS_PER_REQUEST: usize = 100;
+// Leave room for the path and cursor in an 8 KB request line
+const MAX_TICKERS_BYTES: usize = 7 * 1024;
+const MAX_LIST_PAGES: u32 = 100;
+
+pub(crate) const DEFAULT_MAX_PAGES: u32 = 100;
 
 /// Loads current or archived definitions without serving explicit requests from a private cache.
 ///
@@ -210,18 +204,9 @@ impl KalshiInstrumentProvider {
 
         for market in pages.records {
             if !events.contains_key(&market.event_ticker) {
-                let event = self
-                    .http
-                    .get_event(
-                        &market.event_ticker,
-                        &EventQuery {
-                            exclude_markets: Some(true),
-                            ..Default::default()
-                        },
-                    )
+                let event = Self::load_event(&self.http, &market.event_ticker)
                     .await?
                     .event;
-
                 anyhow::ensure!(
                     event.event_ticker == market.event_ticker,
                     "requested event identity mismatch"
@@ -277,18 +262,9 @@ impl KalshiInstrumentProvider {
             "requested market identity mismatch"
         );
 
-        let event = self
-            .http
-            .get_event(
-                &market.event_ticker,
-                &EventQuery {
-                    exclude_markets: Some(true),
-                    ..Default::default()
-                },
-            )
+        let event = Self::load_event(&self.http, &market.event_ticker)
             .await?
             .event;
-
         let series = self.http.get_series(&event.series_ticker).await?.series;
         anyhow::ensure!(
             selection.matches(&market, &event),
@@ -304,6 +280,111 @@ impl KalshiInstrumentProvider {
         Ok(instrument)
     }
 
+    /// Loads definitions in the order of `ids`, reading each distinct event and series once.
+    ///
+    /// Returns them with a reason for each market that could not be loaded.
+    pub(crate) async fn load_markets(
+        &self,
+        ids: &[InstrumentId],
+    ) -> anyhow::Result<(Vec<BinaryOption>, Vec<String>)> {
+        let mut listed = self.list_markets(ids).await?;
+        let mut events = HashMap::new();
+        let mut series = HashMap::new();
+        let mut instruments = Vec::with_capacity(ids.len());
+        let mut failures = Vec::new();
+
+        for id in ids {
+            let ticker = id.symbol.as_str();
+            let market = listed.remove(ticker);
+
+            match self
+                .load_definition(ticker, market, &mut events, &mut series)
+                .await
+            {
+                Ok(instrument) => instruments.push(instrument),
+                Err(e) => {
+                    failures.push(format!("{id} ({e})"));
+
+                    if stops_loading(&e) {
+                        anyhow::bail!("stopped loading Kalshi markets: {}", failures.join(", "));
+                    }
+                }
+            }
+        }
+
+        Ok((instruments, failures))
+    }
+
+    async fn list_markets(
+        &self,
+        mut ids: &[InstrumentId],
+    ) -> anyhow::Result<HashMap<String, Market>> {
+        let mut markets = HashMap::with_capacity(ids.len());
+
+        while !ids.is_empty() {
+            let tickers = ticker_batch(ids);
+            ids = &ids[tickers.len()..];
+
+            let query = MarketsQuery {
+                tickers: Some(tickers.join(",")),
+                ..Default::default()
+            };
+
+            let pages = match self.http.get_all_markets(query, MAX_LIST_PAGES).await {
+                Ok(pages) => pages,
+                // One undecodable record rejects its whole page, so direct reads find it
+                Err(e @ KalshiHttpError::Decode { .. }) => {
+                    log::warn!(
+                        "Kalshi market list is unreadable, reading {} markets directly: {e}",
+                        tickers.len(),
+                    );
+                    continue;
+                }
+                Err(e) => anyhow::bail!("failed to list Kalshi markets: {e}"),
+            };
+
+            anyhow::ensure!(
+                pages.complete,
+                "failed to list Kalshi markets: page budget exhausted"
+            );
+            markets.extend(pages.records.into_iter().map(|m| (m.ticker.clone(), m)));
+        }
+
+        Ok(markets)
+    }
+
+    async fn load_definition(
+        &self,
+        ticker: &str,
+        listed: Option<Market>,
+        events: &mut HashMap<String, Result<EventResponse, String>>,
+        series: &mut HashMap<String, Result<SeriesResponse, String>>,
+    ) -> anyhow::Result<BinaryOption> {
+        let market = match listed {
+            Some(market) => market,
+            None => Self::load_market(&self.http, ticker)
+                .await
+                .map_err(|e| read_failure(e, "market"))?,
+        };
+
+        anyhow::ensure!(
+            market.ticker == ticker,
+            "requested market identity mismatch"
+        );
+
+        let read = Self::load_event(&self.http, &market.event_ticker);
+        let event = &read_once(events, "event", &market.event_ticker, read)
+            .await?
+            .event;
+
+        let read = self.http.get_series(&event.series_ticker);
+        let series = &read_once(series, "series", &event.series_ticker, read)
+            .await?
+            .series;
+
+        Self::parse(&market, event, series, self.clock.get_time_ns())
+    }
+
     pub(crate) async fn load_market(
         http: &KalshiHttpClient,
         ticker: &str,
@@ -313,9 +394,9 @@ impl KalshiInstrumentProvider {
         loop {
             match http.get_market(ticker).await {
                 Ok(response) => return Ok(response.market),
-                Err(e) if not_found(&e) => match http.get_historical_market(ticker).await {
+                Err(e) if e.is_not_found() => match http.get_historical_market(ticker).await {
                     Ok(response) => return Ok(response.market),
-                    Err(e) if not_found(&e) && attempt < 3 => {
+                    Err(e) if e.is_not_found() && attempt < 3 => {
                         nautilus_common::live::dst::time::sleep(std::time::Duration::from_millis(
                             100 << attempt,
                         ))
@@ -327,6 +408,19 @@ impl KalshiInstrumentProvider {
                 Err(e) => return Err(e.into()),
             }
         }
+    }
+
+    // Selected markets are read on their own, so event reads leave out nested markets
+    pub(crate) async fn load_event(
+        http: &KalshiHttpClient,
+        ticker: &str,
+    ) -> Result<EventResponse, KalshiHttpError> {
+        let query = EventQuery {
+            exclude_markets: Some(true),
+            ..Default::default()
+        };
+
+        http.get_event(ticker, &query).await
     }
 
     pub(crate) fn parse(
@@ -341,32 +435,27 @@ impl KalshiInstrumentProvider {
         );
         let mut instrument = parse_instrument(market, event, ts_init)?;
         // Keep exact fee metadata out of serde_json's floating-point number path
-        let serialized = serde_json::to_string(series)?;
-        let fields: HashMap<String, Box<serde_json::value::RawValue>> =
-            serde_json::from_str(&serialized)?;
-
-        let metadata = fields
-            .into_iter()
-            .map(|(key, value)| {
-                let value = if key == "fee_multiplier" {
-                    serde_json::Value::String(series.fee_multiplier.0.to_string())
-                } else {
-                    serde_json::from_str(value.get())?
-                };
-
-                Ok((key, value))
-            })
-            .collect::<Result<serde_json::Map<_, _>, serde_json::Error>>()?;
+        let mut metadata = serde_json::to_value(series)?;
+        metadata["fee_multiplier"] = series.fee_multiplier.0.to_string().into();
 
         let mut info = instrument
             .info
             .as_deref()
             .cloned()
             .context("missing instrument metadata")?;
-        info.insert("series".into(), metadata.into());
+        info.insert("series".into(), metadata);
         instrument.info = Some(Params::new(info));
         Ok(instrument)
     }
+}
+
+pub(crate) fn parse_max_pages(value: &serde_json::Value) -> anyhow::Result<u32> {
+    let value = value
+        .as_u64()
+        .context("max_pages must be a positive integer")?;
+    let max_pages = u32::try_from(value)?;
+    anyhow::ensure!(max_pages > 0, "max_pages must be positive");
+    Ok(max_pages)
 }
 
 pub(crate) fn request_bounds(
@@ -400,13 +489,74 @@ pub(crate) fn validate_selection(
     Ok(())
 }
 
-fn not_found(error: &KalshiHttpError) -> bool {
-    matches!(
-        error,
-        KalshiHttpError::Http { status: 404, .. }
-            | KalshiHttpError::Venue { status: 404, .. }
-            | KalshiHttpError::Status(404)
-    )
+fn ticker_batch(ids: &[InstrumentId]) -> Vec<&str> {
+    let mut tickers = Vec::new();
+    let mut bytes = 0;
+
+    for id in ids.iter().take(MAX_TICKERS_PER_REQUEST) {
+        let ticker = id.symbol.as_str();
+
+        // Validated tickers need no escaping. Each comma becomes %2C.
+        if !tickers.is_empty() {
+            bytes += 3;
+
+            if bytes + ticker.len() > MAX_TICKERS_BYTES {
+                break;
+            }
+        }
+
+        bytes += ticker.len();
+        tickers.push(ticker);
+    }
+
+    tickers
+}
+
+async fn read_once<'a, T>(
+    cache: &'a mut HashMap<String, Result<T, String>>,
+    kind: &str,
+    ticker: &str,
+    read: impl Future<Output = Result<T, KalshiHttpError>>,
+) -> anyhow::Result<&'a T> {
+    if !cache.contains_key(ticker) {
+        let result = match read.await {
+            Ok(record) => Ok(record),
+            Err(e) => {
+                let e = read_failure(e.into(), &format!("{kind} {ticker}"));
+                if stops_loading(&e) {
+                    return Err(e);
+                }
+
+                Err(e.to_string())
+            }
+        };
+
+        cache.insert(ticker.to_owned(), result);
+    }
+
+    cache[ticker]
+        .as_ref()
+        .map_err(|reason| anyhow::anyhow!("{reason}"))
+}
+
+fn read_failure(error: anyhow::Error, resource: &str) -> anyhow::Error {
+    let message = match error.downcast_ref::<KalshiHttpError>() {
+        Some(e) if e.is_not_found() => format!("{resource} not found"),
+        _ => format!("{resource} read failed: {error}"),
+    };
+
+    error.context(message)
+}
+
+// A failure not specific to the requested record would repeat for every remaining market
+fn stops_loading(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<KalshiHttpError>().is_some_and(|e| {
+        !e.is_not_found()
+            && !matches!(
+                e,
+                KalshiHttpError::Decode { .. } | KalshiHttpError::Validation(_)
+            )
+    })
 }
 
 struct Selection {
@@ -462,11 +612,9 @@ impl Selection {
             .unwrap_or(false);
         let max_pages = value
             .get("max_pages")
-            .map(|v| v.as_u64().context("max_pages must be a positive integer"))
+            .map(parse_max_pages)
             .transpose()?
-            .unwrap_or(100);
-        let max_pages = u32::try_from(max_pages)?;
-        anyhow::ensure!(max_pages > 0, "max_pages must be positive");
+            .unwrap_or(DEFAULT_MAX_PAGES);
 
         let exchange_index = value
             .get("exchange_index")
@@ -537,12 +685,27 @@ impl Selection {
                     .max_settled_ts
                     .map_or(Bound::Unbounded, Bound::Excluded),
             )
-            && self.query.status.as_ref().is_none_or(|filter| {
-                STATUS_FILTERS
-                    .iter()
-                    .find(|(name, _)| name == filter)
-                    .is_some_and(|(_, statuses)| statuses.contains(&market.status))
-            })
+            && self
+                .query
+                .status
+                .as_ref()
+                .is_none_or(|filter| status_matches(filter, &market.status))
+    }
+}
+
+fn status_matches(filter: &MarketStatusFilter, status: &MarketStatus) -> bool {
+    match filter {
+        MarketStatusFilter::Unopened => matches!(status, MarketStatus::Initialized),
+        MarketStatusFilter::Open => matches!(status, MarketStatus::Active),
+        MarketStatusFilter::Paused => matches!(status, MarketStatus::Inactive),
+        MarketStatusFilter::Closed => matches!(
+            status,
+            MarketStatus::Closed
+                | MarketStatus::Determined
+                | MarketStatus::Disputed
+                | MarketStatus::Amended
+        ),
+        MarketStatusFilter::Settled => matches!(status, MarketStatus::Finalized),
     }
 }
 
@@ -686,6 +849,54 @@ mod tests {
         });
 
         assert_eq!(results, [true, true, false, false]);
+    }
+
+    #[rstest]
+    #[case::not_found(KalshiHttpError::Status(404), false)]
+    #[case::validation(KalshiHttpError::Validation("empty or relative path component"), false)]
+    #[case::unavailable(KalshiHttpError::Status(503), true)]
+    #[case::quota(KalshiHttpError::Quota("test"), true)]
+    #[case::canceled(KalshiHttpError::Canceled { dispatched: false }, true)]
+    fn only_record_failures_let_loading_continue(
+        #[case] error: KalshiHttpError,
+        #[case] stops: bool,
+    ) {
+        assert_eq!(stops_loading(&error.into()), stops);
+    }
+
+    #[rstest]
+    #[case::found(200, Ok(7), false)]
+    #[case::not_found(404, Err("event EVENT-A not found"), false)]
+    #[case::unavailable(503, Err("event EVENT-A read failed: HTTP 503"), true)]
+    #[tokio::test]
+    async fn read_once_remembers_only_record_outcomes(
+        #[case] status: u16,
+        #[case] expected: Result<u8, &str>,
+        #[case] stops: bool,
+    ) {
+        let mut cache = HashMap::new();
+        let mut reads = 0;
+
+        for _ in 0..2 {
+            let read = async {
+                reads += 1;
+
+                match status {
+                    200 => Ok(7),
+                    _ => Err(KalshiHttpError::Status(status)),
+                }
+            };
+
+            let outcome = read_once(&mut cache, "event", "EVENT-A", read).await;
+
+            assert_eq!(outcome.as_ref().is_err_and(stops_loading), stops);
+            assert_eq!(
+                outcome.copied().map_err(|e| e.to_string()),
+                expected.map_err(str::to_owned),
+            );
+        }
+
+        assert_eq!(reads, 1 + usize::from(stops));
     }
 
     fn definition() -> (Market, Event) {

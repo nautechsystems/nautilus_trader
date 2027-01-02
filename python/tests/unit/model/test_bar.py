@@ -1,5 +1,5 @@
 # -------------------------------------------------------------------------------------------------
-#  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+#  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 #  https://nautechsystems.io
 #
 #  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -1135,3 +1135,20 @@ def test_bar_setstate_accepts_state_outside_ohlc_invariants(audusd_1_min_bid: ob
     assert restored.__getstate__() == tuple(state)
     assert restored.high == Price.from_str("1.00000")
     assert restored.low == Price.from_str("1.00010")
+
+
+def test_bar_rejects_mixed_price_precisions(audusd_1_min_bid: object) -> None:
+    """
+    Reject bars whose OHLC prices do not share the same precision.
+    """
+    with pytest.raises(ValueError, match="same precision"):
+        Bar(
+            bar_type=audusd_1_min_bid,
+            open=Price.from_str("1.00001"),
+            high=Price.from_str("1.0001"),
+            low=Price.from_str("1.00000"),
+            close=Price.from_str("1.00002"),
+            volume=Quantity.from_int(100_000),
+            ts_event=1,
+            ts_init=2,
+        )

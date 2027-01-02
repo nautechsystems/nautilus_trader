@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -133,9 +133,10 @@ impl DatabentoHistoricalClient {
     /// client resolves precision per record from this cache. Instruments
     /// returned by `Self.get_range_instruments` are inserted automatically.
     #[pyo3(name = "set_price_precision")]
-    fn py_set_price_precision(&self, symbol: &str, price_precision: u8) {
-        self.inner
-            .set_price_precision(Symbol::from(symbol), price_precision);
+    fn py_set_price_precision(&self, symbol: &str, price_precision: u8) -> PyResult<()> {
+        let symbol = Symbol::new_checked(symbol).map_err(to_pyvalue_err)?;
+        self.inner.set_price_precision(symbol, price_precision);
+        Ok(())
     }
 
     /// Gets the date range for a specific dataset.

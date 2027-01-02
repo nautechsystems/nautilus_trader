@@ -624,6 +624,7 @@ Use this as a checklist when adding a new type.
 | ------------------- | ------ | ------------ | ------------- | -------------- | ------------ |
 | `InstrumentAny`     | ✓      | ✓            | ✓             | ✓              | ✓            |
 | `OrderBookDeltas`   | ✓      | ✓            | ✓             | ✓              | ✓            |
+| `OrderBookDepth`    | ✓      | ✓            | ✓             | ✓              | ✓            |
 | `OrderBook`         | ✓      | ✓            | ✓             | ✓              | ✓            |
 | `QuoteTick`         | ✓      | ✓            | ✓             | ✓              | ✓            |
 | `TradeTick`         | ✓      | ✓            | ✓             | ✓              | ✓            |

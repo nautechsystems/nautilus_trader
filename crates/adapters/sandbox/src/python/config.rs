@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -16,6 +16,7 @@
 //! Python bindings for sandbox configuration.
 
 use nautilus_common::python::config_error_to_pyvalue_err;
+use nautilus_core::python::to_pyvalue_err;
 use nautilus_execution::{
     matching_engine::config::OrderPriorityResetPolicy,
     models::{fee::FeeModelAny, fill::FillModelAny, latency::LatencyModelAny},
@@ -103,8 +104,13 @@ impl SandboxExecutionClientConfig {
         order_priority_reset_policy: OrderPriorityResetPolicy,
     ) -> PyResult<Self> {
         // Generate the default account ID from the venue
-        let account_id =
-            account_id.unwrap_or_else(|| AccountId::from(format!("{venue}-SANDBOX-001").as_str()));
+        let account_id = match account_id {
+            Some(id) => id,
+            None => {
+                AccountId::new_checked(format!("{venue}-SANDBOX-001")).map_err(to_pyvalue_err)?
+            }
+        };
+
         let fill_model: Option<FillModelAny> = fill_model
             .map(|obj| Python::attach(|py| pyobject_to_fill_model_any(obj.bind(py))))
             .transpose()?;

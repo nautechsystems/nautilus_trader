@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -32,6 +32,8 @@ use crate::common::{
         get_ws_base_url_public,
     },
 };
+
+pub(crate) const EVENTS_EXECUTION_DISABLED: &str = "OKX EVENTS execution is disabled";
 
 /// Configuration for the OKX data client.
 #[derive(Clone, Debug, Serialize, Deserialize, bon::Builder)]
@@ -255,14 +257,13 @@ pub struct OKXExecutionClientConfig {
     pub api_secret: Option<SecretString>,
     /// Optional API passphrase for authenticated endpoints.
     pub api_passphrase: Option<SecretString>,
-    /// Instrument types the execution client should support.
+    /// Instrument types to trade. EVENTS are available through the data client.
     #[builder(default = vec![OKXInstrumentType::Spot])]
     pub instrument_types: Vec<OKXInstrumentType>,
     /// Contract type filter applied to instrument discovery.
     pub contract_types: Option<Vec<OKXContractType>>,
     /// Instrument families to load (e.g., "BTC-USD", "ETH-USD").
-    /// Required for OPTION; optional for FUTURES/SWAP. For EVENTS, values are series IDs.
-    /// Filtered EVENTS and derivatives require separate clients. Ignored for SPOT/MARGIN.
+    /// Required for OPTION, optional for FUTURES/SWAP, and ignored for SPOT/MARGIN.
     pub instrument_families: Option<Vec<String>>,
     /// The API environment (live or demo).
     #[builder(default)]
@@ -392,11 +393,19 @@ impl OKXExecutionClientConfig {
     ///
     /// # Errors
     ///
-    /// Returns an error if `instrument_types` contains [`OKXInstrumentType::Any`]. Validation also
-    /// rejects duplicated, blank, or conflicting selections, missing required settings, invalid
-    /// retry delays or order request TTL, and MMP cancellation. For spot position reports, the quote
-    /// currency must be nonempty and contain only uppercase ASCII letters or digits.
+    /// Returns an error if `instrument_types` contains [`OKXInstrumentType::Any`] or
+    /// [`OKXInstrumentType::Events`]. Validation also rejects duplicated, blank, or conflicting
+    /// selections, missing required settings, invalid retry delays or order request TTL, and MMP
+    /// cancellation. For spot position reports, the quote currency must be nonempty and contain
+    /// only uppercase ASCII letters or digits.
     pub fn validate(&self) -> ConfigResult<()> {
+        if self.instrument_types.contains(&OKXInstrumentType::Events) {
+            return Err(ConfigError::unsupported_value(
+                "instrument_types",
+                EVENTS_EXECUTION_DISABLED,
+            ));
+        }
+
         validate_instrument_selections(
             &self.instrument_types,
             self.contract_types.as_deref(),

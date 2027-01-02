@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -74,9 +74,9 @@ use crate::{
         credential::Secrets,
         enums::{HyperliquidAccountAbstraction, HyperliquidFillDirection, HyperliquidProductType},
         parse::{
-            derive_market_order_price, derive_trigger_limit_price, extract_error_message,
-            extract_inner_error, extract_inner_errors, normalize_or_validate_wire_price,
-            order_to_hyperliquid_request_with_optional_decimals,
+            account_state_info, derive_market_order_price, derive_trigger_limit_price,
+            extract_error_message, extract_inner_error, extract_inner_errors,
+            normalize_or_validate_wire_price, order_to_hyperliquid_request_with_optional_decimals,
             parse_combined_account_balances_and_margins, validate_derived_price,
             validate_market_order_time_in_force, validate_order_instructions,
         },
@@ -4500,7 +4500,8 @@ fn emit_account_state(
     let (balances, margins) =
         parse_combined_account_balances_and_margins(perp_state, spot_state, abstraction)
             .context("failed to parse combined account balances and margins")?;
-    emitter.emit_account_state(balances, margins, true, ts_event, None);
+    let info = account_state_info(abstraction);
+    emitter.emit_account_state(balances, margins, true, ts_event, info);
     Ok(())
 }
 

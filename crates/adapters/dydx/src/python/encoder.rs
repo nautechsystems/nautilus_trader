@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -17,7 +17,7 @@
 
 use std::sync::Arc;
 
-use nautilus_core::python::to_pyruntime_err;
+use nautilus_core::python::{to_pyruntime_err, to_pyvalue_err};
 use nautilus_model::identifiers::ClientOrderId;
 use pyo3::prelude::*;
 
@@ -65,7 +65,7 @@ impl PyDydxClientOrderIdEncoder {
     /// Returns an error if the encoder's sequential counter overflows.
     #[pyo3(name = "encode")]
     fn py_encode(&self, client_order_id: &str) -> PyResult<(u32, u32)> {
-        let id = ClientOrderId::from(client_order_id);
+        let id = ClientOrderId::new_checked(client_order_id).map_err(to_pyvalue_err)?;
         let encoded = self.inner.encode(id).map_err(to_pyruntime_err)?;
         Ok((encoded.client_id, encoded.client_metadata))
     }
@@ -91,11 +91,12 @@ impl PyDydxClientOrderIdEncoder {
     /// Returns `None` if the ID is not in the cache and is not a deterministic format
     /// (numeric or O-format).
     #[pyo3(name = "get")]
-    fn py_get(&self, client_order_id: &str) -> Option<(u32, u32)> {
-        let id = ClientOrderId::from(client_order_id);
-        self.inner
+    fn py_get(&self, client_order_id: &str) -> PyResult<Option<(u32, u32)>> {
+        let id = ClientOrderId::new_checked(client_order_id).map_err(to_pyvalue_err)?;
+        Ok(self
+            .inner
             .get(&id)
-            .map(|encoded| (encoded.client_id, encoded.client_metadata))
+            .map(|encoded| (encoded.client_id, encoded.client_metadata)))
     }
 
     /// Remove the mapping for a given encoded pair.

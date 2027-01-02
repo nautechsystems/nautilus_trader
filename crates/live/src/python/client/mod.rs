@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -1013,6 +1013,9 @@ impl ClientOutput {
             ExecutionEvent::Order(event) => {
                 event.trader_id() == trader_id
                     && event.account_id().is_none_or(|id| id == account_id)
+            }
+            ExecutionEvent::OrderAcknowledged(event) => {
+                event.trader_id == trader_id && event.account_id == account_id
             }
             ExecutionEvent::OrderSubmittedBatch(batch) => batch
                 .events

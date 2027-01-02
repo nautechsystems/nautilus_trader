@@ -341,10 +341,10 @@ Serialization emits plaintext values. Do not log serialized configurations.
 - **Selected-market fallback**: The data client adds selected tickers only when none of `tickers`,
   `event_ticker`, `series_ticker`, `min_updated_ts`, or `max_updated_ts` is present. `status` or
   `exchange_index` alone does not override that fallback.
-- **Live queries**: The provider sets `mve_filter=exclude` on every live bulk query and sends the
-  remaining selectors unchanged. Kalshi does not permit `tickers` and update-time filters in one
-  query; local filtering applies only to records Kalshi returns. This filter also excludes on-demand
-  `KXRFQ*` markets from bulk discovery, while direct ticker requests can still load them.
+- **Live queries**: The provider sets `mve_filter=exclude` on every live bulk instrument request and
+  sends the remaining selectors unchanged. Kalshi does not permit `tickers` and update-time filters
+  in one query; local filtering applies only to records Kalshi returns. This filter also excludes
+  on-demand `KXRFQ*` markets from bulk discovery, while direct ticker requests can still load them.
 - **Unsupported markets**: Bulk results omit unsupported economics; a direct request rejects them.
   Multivariate-only requests are rejected.
 
@@ -361,8 +361,8 @@ A nonempty starting `cursor` is rejected.
   trigger an archive lookup.
 - **Explicit historical requests**: Set `historical=true` to select the archive directly. These
   requests do not retry 404.
-- **Bulk requests**: Query live and archived sources separately. The provider does not merge across
-  the historical cutoff.
+- **Bulk instrument requests**: Query live and archived sources separately. The provider does not
+  merge across the historical cutoff.
 
 ### Time bounds
 
@@ -380,7 +380,20 @@ A nonempty starting `cursor` is rejected.
 ### Metadata refreshes
 
 At startup, `connect()` waits synchronously for fresh instrument definitions and any selected-market
-refreshes triggered before `Ready` before streaming begins.
+refreshes triggered before `Ready` before streaming begins. It loads the selected markets before
+opening the WebSocket and again after lifecycle confirmation. Each pass lists markets by ticker in
+batches, with no other filter, and reads each distinct event and series once. A market missing from
+the list, or in a batch whose response cannot be decoded, is loaded as a
+[direct live request](#pagination-and-archived-definitions), including the archive lookup.
+
+If a pass cannot load every selected market, `connect()` fails and the data client logs each market
+it found unloadable with a reason. That pass publishes none of its definitions. A failed list
+request, or another failure not specific to one record (such as HTTP 403 or exhausted retries),
+stops the pass early, so the log can omit markets that were not yet checked.
+
+Kalshi list responses can lag direct reads. The second pass can therefore miss a change made just
+before lifecycle confirmation, and a reconnect soon after a market change can fail for that market
+until the list catches up.
 
 After startup, lifecycle recovery runs in the background so WebSocket quotes, trades, and
 synchronized order book updates continue flowing without blocking on REST. Published market status
@@ -621,7 +634,8 @@ archive fallback after a live-definition 404.
   applies only to trades.
 - **Shard filtering**: Historical orders, fills, positions, and live settlements have no shard-query
   filter. Low-level callers must filter returned records by `exchange_index` before reconciliation.
-  A single-order response must also match the client's account and shard.
+  A single-order response must also match the client's account and shard. Recovery also requires
+  the requested venue order ID.
 - **Atomicity**: Cursor pages and separate source reads do not form an atomic snapshot. Repeat a
   request at the handoff when point-in-time completeness is required.
 - **Position handoff**: For complete position history, page through live positions with
@@ -629,6 +643,8 @@ archive fallback after a live-definition 404.
   and ticker. A settled position can remain live after its last update predates the cutoff.
 - **Settlement records**: `/portfolio/settlements` contains only settled positions still in the live
   data set. Archived positions do not expose the same settlement-record fields.
+- **Conflicting settlement records**: `get_all_settlements` keeps one copy of equal records for a
+  shard and ticker. Records that differ fail the request and any recovery that needs it.
 
 ### Bars
 
@@ -826,7 +842,23 @@ the account net but cannot reserve a strategy position against an external fill.
   until it resolves, the client stops, or the client explicitly reconnects. Stop and explicit
   reconnect fence queued work from the old transport generation; do not assume that cancellation
   survives reconnection.
-- **Command params**: Batch cancel and cancel-all reject nonempty command parameters.
+- **Per-order denial**: In batch cancel and cancel-all, an owned order whose cancellation fails
+  initial validation or preparation receives `OrderCancelDenied`. The other cancellations continue
+  to dispatch. Without an active connection, every owned order is denied and no request is sent.
+- **Closed and duplicate orders**: Batch cancel denies an order that is already closed. It resolves
+  each entry separately, so a second entry for an order whose cancellation is in flight is denied.
+- **Command params**: Batch cancel and cancel-all deny every owned order when the command has
+  nonempty parameters.
+
+Repeating a command never sends the same order or cancellation twice:
+
+- **Repeated batch cancel**: Each child command ID identifies one cancellation. A repeat skips
+  pending and dispatched cancellations, and processes the others again.
+- **Repeated cancel-all**: The `causation_id`, or the command ID when it is unset, identifies the
+  command. A repeat sends nothing, and returns an error while an order that it denied is still open.
+  To cancel that order, send a new command, which takes a new snapshot.
+- **Repeated order list**: A repeat of the command ID sends nothing, and returns an error if every
+  child was denied or rejected.
 
 #### Modification and cancellation
 
@@ -841,7 +873,7 @@ the account net but cannot reserve a strategy position against an external fill.
 - **Price changes and quantity increases**: Use `amend` with the requested total, including fills.
   Expiry and client identity are preserved.
 - **Unsupported changes**: Trigger-price and expiration-only changes are unsupported. Modification
-  and cancellation reject nonempty command parameters.
+  and cancellation deny nonempty command parameters.
 - **Market close**: After `close_time`, Kalshi rejects all order operations, including cancellation,
   with HTTP 409 `market_inactive` and cancels resting orders shortly after close. The adapter
   reports the rejection as `OrderRejected`, `OrderModifyRejected`, or `OrderCancelRejected`.
@@ -883,16 +915,20 @@ managing an uncertain modification or cancellation again.
   or `OrderCancelDenied` with reason `VALIDATION_FAILED: <detail>` and the command ID in
   `causation_id`.
 - **Ownership failures**: Commands whose ownership cannot be established fail without an order
-  event.
+  event. When only some orders in a batch cancel are not owned, the client processes the owned
+  orders and returns an error that lists the others.
 - **Shutdown**: Shutdown denies orders still in admission.
 - **Connection changes**: A connection change before transmission stops the queued write. A
   session change also stops a single reduce-only submission; a reduce-only list child is checked
   only at admission. Submissions receive `OrderRejected`, and modifications or cancellations
   receive matching denials. Retry proven-unsent commands after the client
-  reconnects, or after readiness returns for a reduce-only session change.
+  reconnects, or after readiness returns for a reduce-only session change. To retry cancel-all, send
+  a new command.
 - **Uncertain outcomes**: Timeouts, cancellation after transmission, malformed success responses,
   and other uncertain outcomes retain order identity, command context, and funds for recovery. They
-  do not create a rejection. Reconcile venue evidence before retrying.
+  do not create a rejection. A missing REST order or a `404` response alone never establishes
+  rejection. Reconcile venue evidence before retrying. For single post-only limit orders, see
+  [Post-only crosses](#post-only-crosses).
 - **Unresolved commands**: An unresolved outcome has no automatic expiry or operator override.
   Expiry alone never releases an ambiguous hold. The outcome can block writes after an explicit
   reconnect and keep `is_connected()` false, preventing a `LiveNode` restart.
@@ -1034,7 +1070,21 @@ explains the rounding mechanics; it does not establish `fee_cost` semantics.
   missing subaccount fields in scoped REST requests and private notices. Nonzero subaccounts
   require explicit matching identity: REST records without it fail collection, and private notices
   without it are ignored.
-- **Failed passes**: Missing identities, fees, pagination, or conflicting evidence fail the pass.
+- **Failed passes**: Missing required identities or fees, incomplete pagination, and
+  conflicting records within a collection can fail recovery.
+
+  When recovery or a report query compares a received execution with a matching recorded fill,
+  differences in quantity, price, commission, liquidity side, or event time produce an error
+  diagnostic. The diagnostic is suppressed while the fill ID remains in the bounded mismatch cache.
+  Independent validation can prevent a comparison.
+
+  Private accounting uses the recorded terms of a matching effective execution already present on
+  the private order. Report queries preserve the venue's received terms. A query can fail fill
+  coverage. For a current order row, private recovery stops when the recorded filled quantity
+  exceeds the venue cumulative quantity and retries while readiness remains unavailable. The pass
+  can still complete after logging a repeated-fill mismatch if `order_is_stale` skips a stale row
+  before the cumulative-quantity check.
+
   A pass also fails when report generation, such as a reconciliation query, admits new order or
   fill reports after the pass starts its REST reads. This keeps the pass from settling a market or
   advancing its history window without those reports. The next pass retries. During cold startup,
@@ -1043,11 +1093,6 @@ explains the rounding mechanics; it does not establish `fee_cost` semantics.
 - **Incomplete passes**: Each pass applies the order, fill, and position evidence that REST reports,
   even when some notices still await coverage. Readiness returns only after a pass covers every
   notice. Conflicting order terms remain pending across retries until REST covers them.
-- **Post-only crosses**: When Create Order confirms a post-only cross, the adapter emits one
-  `OrderRejected` with `due_post_only=true` and releases the order's hold. The rejection covers a
-  matching `PostOnlyCrossCancel` notice even if it arrived first and REST omits the order. The
-  notice alone cannot reject the create. All other order, fill, and position evidence still
-  requires normal coverage.
 - **Continuous order flow**: When a pass covers every notice received before it started its REST
   reads, it clears those notices and advances its history window. Later notices that still lack
   coverage wait for the next pass. The window stays bounded while a strategy submits and cancels
@@ -1062,6 +1107,34 @@ explains the rounding mechanics; it does not establish `fee_cost` semantics.
   cancellation is held, each pass fails and retries until REST shows those fills.
 - **Position-only fills**: A fill that only a position notice reports does not hold a cancellation.
   `OrderCanceled` can then come before that fill, which applies to the canceled order.
+
+#### Post-only crosses
+
+When Create Order confirms a post-only cross, the adapter emits one `OrderRejected` with
+`due_post_only=true` and releases the reservation unless venue evidence already establishes the
+order. The rejection covers a matching `PostOnlyCrossCancel` notice even if the notice arrives
+first and REST omits the order.
+
+For a single post-only limit order with an unknown submission outcome, recovery can emit the
+same rejection and release the reservation only when all of the following conditions hold.
+
+- **Create Order**: The request must no longer be pending. A retained HTTP `2xx` reply blocks
+  notice-based rejection even if the body is malformed. Order IDs in the reply can also rule
+  out rejection of other submissions. A `duplicate_client_order_id` response requires ordinary
+  reconciliation.
+- **Private notice**: The `PostOnlyCrossCancel` notice must identify both the client and venue
+  order IDs, match the account scope and submitted terms, and show a canceled order with
+  nothing filled or remaining.
+- **Recovery checks**: The pass must start its REST reads after the notice and stay on one
+  connection. Recovery must cover all other notices and pass the usual consistency checks.
+  The adapter reconciles any REST order matching either ID normally, even a canceled order
+  with no fills. A linked fill, conflicting identity, or unapplied report also blocks rejection.
+  Order or fill evidence from an earlier failed pass can still block rejection.
+
+A rejection can reach the strategy before recovery finishes. If publication then stops, the
+adapter keeps the reservation released but does not restore readiness. If both the Create Order
+reply and the private notice are lost, the order can remain `Submitted` indefinitely with its
+reservation held.
 
 #### Recovered orders
 
@@ -1091,6 +1164,7 @@ explains the rounding mechanics; it does not establish `fee_cost` semantics.
 - **Connection**: `connect()` waits for the current account session and recovered protocol
   generation. Node startup reconciliation must also finish before order flow. A failed data or execution
   connection aborts node startup; the startup error names the failed client without provider error text.
+  The data client logs the markets a startup pass could not load.
 - During **cold startup**, recovery compares the balance for the configured subaccount and shard
   with the latest startup fill in completed REST recovery snapshots. A balance timestamp in an
   earlier second triggers a retry within `ws_timeout_secs`. Recovery accepts a same-second
@@ -1158,8 +1232,10 @@ explains the rounding mechanics; it does not establish `fee_cost` semantics.
   or all retained fills for that market already recorded on their cached orders.
 - **Report completeness**: Bulk reports and mass status warn about omissions. Mass status sets
   `reports_complete=false` while preserving independent cash holds.
-- **Deduplication**: Stable fill IDs deduplicate REST, stream, query, and explicit reconnect evidence.
-  Position snapshots do not create fills.
+- **Deduplication**: Stable fill IDs prevent duplicate application across REST, stream, query, and
+  explicit reconnect evidence. Fill report queries can still return already-applied fills.
+  Returning a fill report does not confirm that the engine has applied it. Position snapshots do not
+  create fills.
 - **Flat reports**: An explicit flat report is required when a tracked market becomes flat; a
   missing paginated record does not prove flatness.
 - **Opening average**: `PositionStatusReport` leaves `avg_px_open` and its precision unset.

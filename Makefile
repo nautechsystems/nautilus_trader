@@ -570,6 +570,8 @@ pre-flight:  #-- Run pre-flight checks (format, tests, build, generated drift, a
 
 # Adapter environment variables are stripped so tests cannot depend on locally
 # configured venue credentials (see scripts/strip-adapter-env.bash).
+# check-all-targets omits --target so that Cargo shares its build scripts, proc macros,
+# and their dependencies with cargo-test-extras.
 .PHONY: pre-flight-steps
 pre-flight-steps:
 	@$(timer_start) \
@@ -577,8 +579,8 @@ pre-flight-steps:
 		&& $(MAKE) --no-print-directory format \
 		&& $(MAKE) --no-print-directory check-jiff-features \
 		&& $(MAKE) --no-print-directory test-scripts-quiet \
-		&& $(MAKE) --no-print-directory check-all-targets \
-			CARGO_BUILD_TARGET=host-tuple EXTRA_FEATURES="hypersync,nautilus-common/sbe" \
+		&& ( unset CARGO_BUILD_TARGET; $(MAKE) --no-print-directory check-all-targets \
+			EXTRA_FEATURES="hypersync,nautilus-common/sbe" ) \
 		&& $(MAKE) --no-print-directory ruff \
 		&& { [ "$(HOST_OS)" = Darwin ] || $(MAKE) --no-print-directory check-all-targets-macos; } \
 		&& $(MAKE) --no-print-directory check-code-sim \
@@ -617,7 +619,7 @@ clippy-fix-nightly: check-cargo-cooldown  #-- Run clippy linter with the pinned 
 .PHONY: clippy-strict-audit
 clippy-strict-audit: check-cargo-cooldown  #-- Report candidate strict Clippy lints without failing on findings
 	python3 -B scripts/clippy-strict-audit.py \
-		--features "$(CARGO_FEATURES)" \
+		--features "$(CARGO_FEATURES),examples" \
 		--profile "$(CARGO_CI_PROFILE)"
 
 .PHONY: clippy-pedantic-crate-%
@@ -1016,6 +1018,7 @@ test-scripts:  #-- Run repository script tests
 	$(call run_script_test,bash scripts/ci/test-package-cli-artifact.bash)
 	$(call run_script_test,bash scripts/ci/test-plan.bash)
 	$(call run_script_test,bash scripts/ci/test-publish-cargo-crates-check.bash)
+	$(call run_script_test,bash scripts/ci/test-publish-cli-r2-upload.bash)
 	$(call run_script_test,bash scripts/ci/test-publish-cli-r2-upload-installer.bash)
 	$(call run_script_test,bash scripts/ci/test-publish-wheels.bash)
 	$(call run_script_test,bash scripts/ci/test-release-github-assets.bash)

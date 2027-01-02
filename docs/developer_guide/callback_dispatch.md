@@ -54,9 +54,10 @@ flowchart TD
 Only canonical handlers queue, and only while the thread selects queued delivery. Raw Python
 callables and synchronous entries never queue.
 
-- **Checked access**: Under queued delivery, synchronous entries and the Python facade methods that
-  reach component state take checked access to the component. A call that finds its component busy
-  does not run. [Synchronous entries](#synchronous-entries) gives the outcome for each entry.
+- **Checked access**: Under queued delivery and during synchronous component-state publication,
+  synchronous entries and the Python facade methods that reach component state take checked access
+  to the component. A call that finds its component busy does not run.
+  [Synchronous entries](#synchronous-entries) gives the outcome for each entry.
 - **Queue-capable routes**: Dispatch calls the installed handler directly. Only the handlers listed
   under [private dispatch primitives](#private-dispatch-primitives) queue. A callback passed to the
   clock with a timer is not among them.
@@ -385,7 +386,7 @@ and releases, and the sequences that its tests must assert.
 | Backtest event settlement       | `drain_command_queues` after engine work and each timer handler                         | Enclosing engine and venue borrows end before settlement                             | Callback-generated commands settle before the next timer or time advance                                    |
 | Backtest normal stop            | Settles due work, stops trader, settles stop-generated commands, then stops engines     | Trader and engine borrows end before callback delivery                               | Exact stop-generated command and callback sequence                                                          |
 | Backtest failure and teardown   | Abort cleanup and guarded callback clearing                                             | Owned synchronous work releases before captures are cleared                          | Fatal-abort discard and rejection while external roots remain                                               |
-| Live startup                    | Settles before each mass status and after each step, then the first running-loop drain  | Connection and mass-status futures retain borrows until completion or cancellation   | Instruments precede execution connection. Native and Python callbacks run after enclosing borrows end       |
+| Live startup                    | Settles before each mass status, after each step, after trader start, then running-loop | Connection and mass-status futures retain borrows until completion or cancellation   | Instruments precede execution connection. Native and Python callbacks run after enclosing borrows end       |
 | Live event settlement           | Bounded running-loop passes with yield and stop checks                                  | Synchronous event-handler borrows end before the next drain                          | Exact callback sequence, batch continuation, stop eligibility, and no added yield for channel-only work     |
 | Live report requests            | Serializes report families. Commands use shared client access. Instrument updates defer | Shared client borrows span loop iterations and end before deferred instruments flush | Hold a report pending while exercising the real callback route. Prove access safety and subsequent progress |
 | Live normal stop                | Residual deadline and final buffered dispatch. Standalone runner retains channels       | Report futures drop before deferred-instrument flush and client disconnection        | Pending-report completion, timeout, and shutdown cancellation preserve ordering                             |
@@ -429,11 +430,13 @@ and terminate the process on a native panic.
 Preserve startup ordering: instrument events reach the cache before execution clients connect and
 before subscription commands are handled.
 
-After successful live startup, `run_with_mode` reaches its first running-loop drain after trader
-start, plug-in start, and startup system dispatch, before selecting another channel message. Use
-that boundary unless an identified producer and ordering requirement establish a need for
-an earlier drain. [Startup reconciliation](#startup-reconciliation) has that need: one mass status
-can publish more events than the [storage limits](#storage-limits) admit.
+After successful live startup, `run_with_mode` drains queued startup callbacks right after trader
+and controller start so observer failures or trader state transitions abort startup before entering
+`RUNNING`, and then runs the first running-loop drain after plug-in start and startup system
+dispatch, before selecting another channel message. Avoid adding other early drains unless an
+identified producer and ordering requirement establish a need for one.
+[Startup reconciliation](#startup-reconciliation) also drains early: one mass status can publish
+more events than the [storage limits](#storage-limits) admit.
 
 Connection futures hold mutable engine borrows across their awaits. The mass-status request during
 startup reconciliation holds a shared execution-client borrow across its await. Their completion alone
@@ -443,7 +446,7 @@ own ownership proof.
 No callback turn runs during client connection. Callbacks admitted there stay queued and count toward
 the [storage limits](#storage-limits). Startup reconciliation settles them before it reconciles a mass
 status. If reconciliation is disabled or no client returns a mass status, they stay queued until the
-first running-loop drain. [Live running loops](#live-running-loops) states where each other startup
+post-trader-start drain. [Live running loops](#live-running-loops) states where each other startup
 exit settles them.
 
 #### Startup reconciliation
@@ -498,8 +501,10 @@ On callback failure, the node stops startup before the trader starts:
 - **End of startup reconciliation**: The node checks the fatal latch before the trader starts. The
   check also runs when reconciliation is disabled or no client returns a mass status, so a failure
   latched during connection stops startup.
-- **After the check**: A failure that state loading or a start hook latches does not stop the trader
-  start. During a run, the first running-loop drain reports it and the node shuts down.
+- **After the check**: `start_trader_and_controllers` drains queued callbacks after trader and
+  controller start and verifies that the trader remains `RUNNING`. A failure latched by a start hook
+  or startup observer, or a callback that moves the trader out of `RUNNING`, aborts live startup and
+  stops active children before the node enters `RUNNING`.
 
 `run` and `run_with_mode` return the failure after the node aborts startup and disconnects the
 clients. Standalone `start` makes the same check. Its synchronous delivery queues no callback, so the
@@ -1260,10 +1265,11 @@ Native `try_cache_ref()` and `try_clock_mut()` return these errors. Their `cache
 
 The portable Rust facades also report access conflicts:
 
-- [CacheApi](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/common/src/cache/api.rs) infallible read methods panic with `ReadConflict` and
-  operation `cache read`. `get()` returns the conflict through `anyhow::Result` with operation `get`. Fallible
-  `try_*` lookups return it through the lookup error's `Access` variant, with the method name as the
-  operation, such as `try_position`.
+- [CacheApi](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/common/src/cache/api.rs), with native backing, panics with the `ReadConflict`
+  message and operation `cache read` on infallible read methods. `get()` returns the conflict through
+  `anyhow::Result` with operation `get`. Fallible `try_*` lookups return it through the lookup error's
+  `Access` variant, with the method name as the operation, such as `try_position`. Caches with a custom
+  backend delegate to it instead of running these native borrow checks.
 - [ClockApi](https://github.com/nautechsystems/nautilus_trader/blob/develop/crates/common/src/clock/api.rs), with native backing, panics with `ReadConflict` on
   conflicting reads. Timer and alert setters return `WriteConflict` through `anyhow::Result`. `cancel_timer()`
   and `cancel_timers()` panic on that conflict. Clock diagnostics name the attempted method. Handler-backed

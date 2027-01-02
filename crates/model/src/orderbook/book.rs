@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -32,7 +32,10 @@ use super::{
     level::BookLevel, own::OwnOrderBook,
 };
 use crate::{
-    data::{BookOrder, OrderBookDelta, OrderBookDeltas, OrderBookDepth, QuoteTick, TradeTick},
+    data::{
+        BookOrder, DEPTH10_LEN, OrderBookDelta, OrderBookDeltas, OrderBookDepth, QuoteTick,
+        TradeTick,
+    },
     enums::{BookAction, BookType, OrderSide, OrderStatus, RecordFlag},
     identifiers::InstrumentId,
     orderbook::{
@@ -667,6 +670,36 @@ impl OrderBook {
         &mut self,
         depth: &OrderBookDepth,
     ) -> Result<(), BookIntegrityError> {
+        // Old and new levels overlap in memory during reuse, so limit it to small snapshots
+        if self.book_type == BookType::L2_MBP
+            && depth.bids.len() <= self.bids.len().min(DEPTH10_LEN)
+            && depth.asks.len() <= self.asks.len().min(DEPTH10_LEN)
+        {
+            let mut old_bids = self.bids.take_levels(depth.bids.len());
+            let mut old_asks = self.asks.take_levels(depth.asks.len());
+            self.replace_levels(
+                depth,
+                move |bids, order| bids.add_reusing(order, depth.flags, &mut old_bids),
+                move |asks, order| asks.add_reusing(order, depth.flags, &mut old_asks),
+            );
+        } else {
+            let add = |ladder: &mut BookLadder, order| ladder.add_depth_order(order, depth.flags);
+            self.replace_levels(depth, add, add);
+        }
+
+        // Depth increments once per snapshot, so there is no per-level flood to suppress and
+        // the existing single warning is already the one-per-rebuild signal
+        self.increment(depth.sequence, depth.ts_event, 0);
+
+        Ok(())
+    }
+
+    fn replace_levels(
+        &mut self,
+        depth: &OrderBookDepth,
+        mut add_bid: impl FnMut(&mut BookLadder, BookOrder),
+        mut add_ask: impl FnMut(&mut BookLadder, BookOrder),
+    ) {
         self.bids.clear();
         self.asks.clear();
 
@@ -692,8 +725,11 @@ impl OrderBook {
             }
 
             let order = pre_process_order(self.book_type, order, depth.flags);
-            self.bids.add_depth_order(order, depth.flags);
+            add_bid(&mut self.bids, order);
         }
+
+        // Free any old bid levels before the ask levels allocate
+        drop(add_bid);
 
         for &order in &depth.asks {
             // Skip padding entries
@@ -717,14 +753,8 @@ impl OrderBook {
             }
 
             let order = pre_process_order(self.book_type, order, depth.flags);
-            self.asks.add_depth_order(order, depth.flags);
+            add_ask(&mut self.asks, order);
         }
-
-        // Depth increments once per snapshot, so there is no per-level flood to suppress and
-        // the existing single warning is already the one-per-rebuild signal
-        self.increment(depth.sequence, depth.ts_event, 0);
-
-        Ok(())
     }
 
     fn resolve_no_side_order(&self, mut order: BookOrder) -> Result<BookOrder, BookIntegrityError> {

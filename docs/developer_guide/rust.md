@@ -38,6 +38,10 @@ outputs instead of editing generated files directly.
 allowances, and disallowed APIs; it does not set lint levels. `.cargo/config.toml` and the repository
 Clippy commands deny warnings so enabled checks fail the command.
 
+[Cargo lints](https://doc.rust-lang.org/cargo/reference/lints.html) reject unused `[workspace.dependencies]`
+entries, uninherited `[workspace.package]` fields, and binary names that are not kebab-case. They run
+with any Cargo build, check, or Clippy command, not in the Cargo conventions hook.
+
 Crates adopt pedantic checks through `#![warn(clippy::pedantic)]` in each migrated target root.
 A library opt-in does not opt in its binaries, examples, or integration tests. Keep pedantic disabled
 in targets that have not migrated. Use narrow, reasoned source allowances for local exceptions,
@@ -70,6 +74,9 @@ Pre-commit and repository Clippy commands check for drift. Run
 allowance flags from the same generator.
 `make clippy-strict-audit` uses `--force-warn` to report candidate lints even at deliberately allowed
 sites; findings do not fail that audit.
+
+Cargo links every `[[bin]]` of a package before it runs that package's integration tests. Give an
+adapter binary that no test runs `required-features = ["examples"]`, so test builds skip it.
 
 ### All-targets checks in pre-flight
 

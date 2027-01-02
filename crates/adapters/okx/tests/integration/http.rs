@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -79,11 +79,11 @@ use nautilus_okx::{
         query::{
             ActivateFeatureParams, GetAlgoOrdersParamsBuilder, GetDeltaHedgeCurrenciesParams,
             GetDeltaHedgeCurrenciesParamsBuilder, GetEventContractMarketsParamsBuilder,
-            GetEventContractSeriesParamsBuilder, GetInstrumentsParamsBuilder,
-            GetOptionSummaryParamsBuilder, GetOrderHistoryParams, GetOrderListParams,
-            GetOrderParamsBuilder, GetPositionTiersParamsBuilder, GetPositionsParamsBuilder,
-            GetPriceLimitParamsBuilder, GetRpiOrderBookParams, GetSpreadsParamsBuilder,
-            GetTradeFeeParamsBuilder, GetTransactionDetailsParamsBuilder,
+            GetEventContractSeriesParamsBuilder, GetFundingRateHistoryParamsBuilder,
+            GetInstrumentsParamsBuilder, GetOptionSummaryParamsBuilder, GetOrderHistoryParams,
+            GetOrderListParams, GetOrderParamsBuilder, GetPositionTiersParamsBuilder,
+            GetPositionsParamsBuilder, GetPriceLimitParamsBuilder, GetRpiOrderBookParams,
+            GetSpreadsParamsBuilder, GetTradeFeeParamsBuilder, GetTransactionDetailsParamsBuilder,
             SetPositionModeParamsBuilder,
         },
     },
@@ -91,6 +91,7 @@ use nautilus_okx::{
 use nautilus_testkit::http::assert_http_redirect_rejected;
 use rstest::rstest;
 use rust_decimal::Decimal;
+use rust_decimal_macros::dec;
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -2277,6 +2278,16 @@ async fn test_http_request_order_status_reports_paginates_pending_spreads() {
 #[tokio::test]
 async fn test_http_request_fill_reports_routes_spread_request(#[case] spread_endpoint: bool) {
     let state = Arc::new(TestServerState::default());
+    let mut response = load_test_data("http_get_spread_trades.json");
+    for (trade_id, ts) in [("9000", "1699999999999"), ("9002", "1700000002001")] {
+        let mut outside = response["data"][0].clone();
+        outside["tradeId"] = json!(trade_id);
+        outside["ts"] = json!(ts);
+        outside["legs"][0]["fee"] = json!("");
+        response["data"].as_array_mut().unwrap().push(outside);
+    }
+
+    *state.spread_trades_response.lock().await = Some(response);
     let addr = start_test_server(state.clone()).await;
     let base_url = format!("http://{addr}");
 
@@ -10151,25 +10162,41 @@ async fn test_request_funding_rates() {
         client.cache_instrument(instrument);
     }
 
-    let rates = client
-        .request_funding_rates(
-            InstrumentId::from("BTC-USDT-SWAP.OKX"),
-            None,
-            None,
-            Some(10),
+    let raw = client
+        .raw_client()
+        .get_funding_rate_history(
+            GetFundingRateHistoryParamsBuilder::default()
+                .inst_id("BTC-USDT-SWAP")
+                .limit(10_u32)
+                .build()
+                .unwrap(),
         )
         .await
         .unwrap();
+    let instrument_id = InstrumentId::from("BTC-USDT-SWAP.OKX");
+    let rates = client
+        .request_funding_rates(instrument_id, None, None, Some(10))
+        .await
+        .unwrap();
 
+    assert_eq!(raw.len(), 2);
+    assert_eq!(raw[0].funding_rate, "0.0001515032");
+    assert_eq!(raw[0].realized_rate, "0.00015");
+    assert_eq!(raw[1].funding_rate, "-0.0000236017");
+    assert_eq!(raw[1].realized_rate, "-0.00002");
     assert_eq!(rates.len(), 2);
-    assert_eq!(
-        rates[0].instrument_id,
-        InstrumentId::from("BTC-USDT-SWAP.OKX")
-    );
-    assert_eq!(
-        rates[1].instrument_id,
-        InstrumentId::from("BTC-USDT-SWAP.OKX")
-    );
+
+    for (rate, (value, interval, time)) in rates.iter().zip([
+        (dec!(-0.00002), None, 1_704_038_400_000_000_000_u64),
+        (dec!(0.00015), Some(480), 1_704_067_200_000_000_000_u64),
+    ]) {
+        assert_eq!(rate.instrument_id, instrument_id);
+        assert_eq!(rate.rate, value);
+        assert_eq!(rate.interval, interval);
+        assert_eq!(rate.next_funding_ns, None);
+        assert_eq!(rate.ts_event, UnixNanos::from(time));
+        assert_eq!(rate.ts_init, UnixNanos::from(time));
+    }
 }
 
 #[rstest]

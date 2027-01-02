@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -26,7 +26,7 @@
 //! ```bash
 //! AX_API_KEY=your_key \
 //!   AX_API_SECRET=your_secret \
-//!   cargo run --bin ax-ws-data -p nautilus-architect-ax
+//!   cargo run --bin ax-ws-data --features examples -p nautilus-architect-ax
 //! ```
 
 use std::time::Duration;

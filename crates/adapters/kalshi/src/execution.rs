@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -31,7 +31,7 @@ use std::{
     num::NonZeroU64,
     rc::Rc,
     sync::{
-        Arc, Mutex, RwLock,
+        Arc, Mutex, PoisonError, RwLock,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -64,7 +64,8 @@ use nautilus_model::{
     enums::{AccountType, LiquiditySide, OmsType, OrderStatus},
     events::{OrderDeniedReason, OrderInitialized},
     identifiers::{
-        AccountId, ClientId, ClientOrderId, InstrumentId, PositionId, Venue, VenueOrderId,
+        AccountId, ClientId, ClientOrderId, InstrumentId, PositionId, StrategyId, Venue,
+        VenueOrderId,
     },
     instruments::{BinaryOption, Instrument, InstrumentAny},
     orders::{Order, OrderAny},
@@ -73,6 +74,7 @@ use nautilus_model::{
 };
 use nautilus_network::dst::time::Instant;
 use rust_decimal::Decimal;
+use tokio_util::sync::CancellationToken;
 
 pub use self::{
     context::{OrderPlan, PrivateState},
@@ -81,13 +83,13 @@ pub use self::{
     submit::request,
 };
 use self::{
-    context::{RecoveryContextError, StartupCash},
+    context::{RecoveryContextError, StartupCash, account_session},
     mutation::{ADMISSION_TIMEOUT, Command, Mutation, PendingMutation},
     settlement::Registration,
     snapshot::{
-        collect_fills, collect_orders, collect_positions_current, collect_recovery_snapshot,
-        collect_resting_orders, collect_snapshot_at, load_definition, timestamp,
-        validate_definition, validate_order_scope,
+        admit_definition, collect_fills, collect_orders, collect_positions_current,
+        collect_recovery_snapshot, collect_resting_orders, collect_snapshot_at, load_definition,
+        timestamp, validate_definition, validate_order_scope,
     },
     stream::{PrivateStream, PrivateStreamCommand},
 };
@@ -99,7 +101,6 @@ use crate::{
     config::{KalshiDataClientConfig, KalshiExecutionClientConfig},
     http::{
         client::KalshiHttpClient,
-        error::KalshiHttpError,
         models::{
             Field, Fill, MarketPosition, Order as VenueOrder, OrderStatus as VenueOrderStatus,
         },
@@ -260,40 +261,21 @@ impl KalshiExecutionClient {
             Ok(instrument)
         });
 
-        let mut definitions = self
-            .definitions
-            .write()
-            .expect("instrument definitions lock is not poisoned");
+        admit_definition(&self.definitions, id, instrument, |instrument| {
+            if unloaded && let Some(sender) = try_get_data_event_sender() {
+                let data = InstrumentAny::BinaryOption(instrument.clone()).into();
+                sender
+                    .send(DataEvent::Data(data))
+                    .map_err(|_| anyhow::anyhow!("instrument receiver closed"))?;
+            }
 
-        if let Some(current) = definitions.get(&id)
-            && instrument
-                .as_ref()
-                .map_or(true, |loaded| current.ts_init >= loaded.ts_init)
-        {
-            return Ok(current.clone());
-        }
-
-        let instrument = instrument?;
-        if unloaded && let Some(sender) = try_get_data_event_sender() {
-            let data = InstrumentAny::BinaryOption(instrument.clone()).into();
-            sender
-                .send(DataEvent::Data(data))
-                .map_err(|_| anyhow::anyhow!("instrument receiver closed"))?;
-        }
-
-        definitions.insert(id, instrument.clone());
-        Ok(instrument)
+            Ok(())
+        })
     }
 
     fn client_order_id(&self, value: &VenueOrder) -> anyhow::Result<Option<ClientOrderId>> {
         let venue_order_id = VenueOrderId::new_checked(&value.order_id)?;
-
-        let wire_id = if value.client_order_id.is_empty() {
-            None
-        } else {
-            Some(ClientOrderId::new_checked(&value.client_order_id)?)
-        };
-
+        let wire_id = reports::client_order_id(&value.client_order_id)?;
         let mapped_id = self.core.cache().client_order_id(&venue_order_id).copied();
         anyhow::ensure!(
             wire_id
@@ -593,6 +575,12 @@ impl KalshiExecutionClient {
 
     fn restore_cache(&self) -> anyhow::Result<()> {
         let cache = self.core.cache();
+        let mut private = self
+            .private
+            .lock()
+            .expect("private state lock is not poisoned");
+        self.ready.store(false, Ordering::Release);
+
         if let Some(account) = cache.account_owned(&self.core.account_id) {
             anyhow::ensure!(
                 matches!(account, AccountAny::Cash(ref account) if !account.base.calculate_account_state && !account.allow_borrowing),
@@ -600,11 +588,7 @@ impl KalshiExecutionClient {
             );
         }
 
-        let mut private = self
-            .private
-            .lock()
-            .expect("private state lock is not poisoned");
-        private.invalidate();
+        private.invalidate_coverage();
 
         let orders: Vec<_> = cache
             .orders(Some(&KALSHI_VENUE), None, None, None, None)
@@ -617,10 +601,7 @@ impl KalshiExecutionClient {
             })
             .collect();
 
-        if orders
-            .iter()
-            .any(|order| private.requires_rebase(&order.cloned()))
-        {
+        if orders.iter().any(|order| private.requires_rebase(order)) {
             private.rebase();
         }
 
@@ -710,28 +691,81 @@ impl KalshiExecutionClient {
         }
     }
 
+    fn observe_startup_account(&self, ws_client: &KalshiWebSocketClient) -> anyhow::Result<bool> {
+        let Some(AccountAny::Cash(account)) = self.get_account() else {
+            return Ok(false);
+        };
+
+        anyhow::ensure!(
+            !account.base.calculate_account_state && !account.allow_borrowing,
+            "Kalshi bootstrap account policy mismatch"
+        );
+        let mut state = self
+            .private
+            .lock()
+            .expect("private state lock is not poisoned");
+        let epoch = ws_client.connection_epoch();
+
+        let observed = epoch.is_some()
+            && state.epoch == epoch
+            && account.base.base_last_event().is_some_and(|event| {
+                state
+                    .startup_cash
+                    .as_ref()
+                    .is_none_or(|cash| cash.covers(event.ts_event.as_seconds()))
+                    && account_session(&event) == Some(state.session.as_str())
+            });
+
+        if observed {
+            state.startup_cash = None;
+            self.core.set_started();
+            self.core.set_session_established();
+        }
+
+        Ok(observed)
+    }
+
+    fn recovery_guard(&self, token: CancellationToken) -> TaskGroupGuard<impl FnOnce() + use<>> {
+        let private = Arc::clone(&self.private);
+        let ready = Arc::clone(&self.ready);
+
+        TaskGroupGuard::new(&[&self.session_tasks, &self.command_tasks], move || {
+            private
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .retire_recovery(Some(&token), &ready);
+        })
+    }
+
     fn stop_session(&mut self) {
         self.core.set_stopped();
         self.core.clear_session_established();
         self.ready.store(false, Ordering::Release);
 
-        {
-            let mut state = self
-                .private
-                .lock()
-                .expect("private state lock is not poisoned");
-            state.startup_cash = None;
-            state.invalidate();
-        }
+        self.session_tasks.begin_shutdown();
+        self.private
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retire_recovery(None, &self.ready);
 
         if let Some(mut timer) = self.settlement_timer.take() {
             timer.cancel();
         }
 
-        self.session_tasks.begin_shutdown();
         self.command_tasks.begin_shutdown();
         self.refresh.take();
         self.ws_client = None;
+    }
+}
+
+impl Drop for KalshiExecutionClient {
+    fn drop(&mut self) {
+        self.session_tasks.abort();
+        self.command_tasks.abort();
+        self.private
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retire_recovery(None, &self.ready);
     }
 }
 
@@ -784,13 +818,7 @@ impl ExecutionClient for KalshiExecutionClient {
             .cache()
             .account(&self.core.account_id)
             .and_then(|account| account.last_event())
-            .and_then(|event| event.info)
-            .and_then(|info| {
-                info.get("kalshi_session")
-                    .and_then(serde_json::Value::as_str)
-                    .map(String::from)
-            })
-            .is_some_and(|value| value == session)
+            .is_some_and(|event| account_session(&event) == Some(session.as_str()))
     }
 
     fn client_id(&self) -> ClientId {
@@ -926,10 +954,12 @@ impl ExecutionClient for KalshiExecutionClient {
 
         let (requests, pending) = tokio::sync::mpsc::unbounded_channel();
         let (startup, initialized) = tokio::sync::oneshot::channel();
-        let ready = Arc::clone(&self.ready);
-        let guard = TaskGroupGuard::new(&[&self.session_tasks, &self.command_tasks], move || {
-            ready.store(false, Ordering::Release);
-        });
+        let token = self.session_tasks.cancellation_token();
+        let guard = self.recovery_guard(token.clone());
+        self.private
+            .lock()
+            .expect("private state lock is not poisoned")
+            .activate_recovery(token.clone(), Some(StartupCash::new(started_at)))?;
 
         let stream = PrivateStream {
             config: self.config.clone(),
@@ -949,18 +979,8 @@ impl ExecutionClient for KalshiExecutionClient {
             ws_client: ws_client.clone(),
         };
 
-        let cash = StartupCash::new(started_at);
-        self.private
-            .lock()
-            .expect("private state lock is not poisoned")
-            .startup_cash = Some(cash);
-
-        self.session_tasks.spawn(stream.run(
-            receiver,
-            pending,
-            self.session_tasks.cancellation_token(),
-            startup,
-        ))?;
+        self.session_tasks
+            .spawn(stream.run(receiver, pending, token, startup))?;
         self.refresh = Some(requests);
         self.ws_client = Some(ws_client.clone());
         let result = async {
@@ -975,39 +995,7 @@ impl ExecutionClient for KalshiExecutionClient {
             nautilus_common::live::dst::time::timeout(
                 Duration::from_secs(self.config.ws_timeout_secs),
                 async {
-                    loop {
-                        if let Some(AccountAny::Cash(account)) = self.get_account() {
-                            anyhow::ensure!(
-                                !account.base.calculate_account_state && !account.allow_borrowing,
-                                "Kalshi bootstrap account policy mismatch"
-                            );
-                            let mut state = self
-                                .private
-                                .lock()
-                                .expect("private state lock is not poisoned");
-                            let epoch = ws_client.connection_epoch();
-                            if epoch.is_some()
-                                && state.epoch == epoch
-                                && account.base.base_last_event().is_some_and(|event| {
-                                    state
-                                        .startup_cash
-                                        .as_ref()
-                                        .is_none_or(|cash| cash.covers(event.ts_event.as_seconds()))
-                                        && event
-                                            .info
-                                            .as_ref()
-                                            .and_then(|info| info.get("kalshi_session"))
-                                            .and_then(serde_json::Value::as_str)
-                                            == Some(state.session.as_str())
-                                })
-                            {
-                                state.startup_cash = None;
-                                self.core.set_started();
-                                self.core.set_session_established();
-                                break;
-                            }
-                        }
-
+                    while !self.observe_startup_account(&ws_client)? {
                         nautilus_common::live::dst::time::sleep(Duration::from_millis(10)).await;
                     }
 
@@ -1072,14 +1060,25 @@ impl ExecutionClient for KalshiExecutionClient {
             "Kalshi order-list identity mismatch"
         );
 
-        if !self
-            .private
-            .lock()
-            .expect("private state lock is not poisoned")
-            .batches
-            .insert(cmd.command_id)
         {
-            return Ok(());
+            let state = self
+                .private
+                .lock()
+                .expect("private state lock is not poisoned");
+
+            if state.batches.contains_key(&cmd.command_id) {
+                let failed = cmd.order_list.client_order_ids.iter().all(|id| {
+                    state.orders.get(id).is_some_and(|context| {
+                        matches!(
+                            context.order.status(),
+                            OrderStatus::Denied | OrderStatus::Rejected
+                        )
+                    })
+                });
+
+                anyhow::ensure!(!failed, "Kalshi order list already failed");
+                return Ok(());
+            }
         }
 
         let mut children = Vec::new();
@@ -1110,6 +1109,11 @@ impl ExecutionClient for KalshiExecutionClient {
             children.push((order, child));
         }
 
+        self.private
+            .lock()
+            .expect("private state lock is not poisoned")
+            .batches
+            .insert(cmd.command_id, Vec::new());
         let mut submissions = Vec::new();
 
         let prepared = (|| -> anyhow::Result<()> {
@@ -1175,19 +1179,31 @@ impl ExecutionClient for KalshiExecutionClient {
         let command_id = cmd.causation_id.unwrap_or(cmd.command_id);
         anyhow::ensure!(
             cmd.trader_id == self.core.trader_id
-                && cmd.client_id.is_none_or(|id| id == self.core.client_id)
-                && cmd.params.as_ref().is_none_or(|params| params.is_empty()),
-            "Kalshi cancel-all identity or parameters mismatch"
+                && cmd.client_id.is_none_or(|id| id == self.core.client_id),
+            "Kalshi cancel-all identity mismatch"
         );
         let cache = self.core.cache();
-        let state = self
+        let mut state = self
             .private
             .lock()
             .expect("private state lock is not poisoned");
 
-        if state.batches.contains(&command_id) {
+        // A repeat never takes a new snapshot, so it cannot cancel later orders
+        if let Some(denied) = state.batches.get(&command_id) {
+            anyhow::ensure!(
+                denied.iter().all(|id| {
+                    state
+                        .orders
+                        .get(id)
+                        .is_some_and(|context| context.order.is_closed())
+                        || cache.order(id).is_none_or(|order| order.is_closed())
+                }),
+                "Kalshi cancel-all was denied for an open order; send a new command"
+            );
             return Ok(());
         }
+
+        state.batches.insert(command_id, Vec::new());
 
         let mut cancels = Vec::new();
 
@@ -1202,7 +1218,8 @@ impl ExecutionClient for KalshiExecutionClient {
             let cached = cached.cloned();
             let order = Self::claimed_order(&state, &cached);
 
-            if order.is_closed()
+            if cached.is_closed()
+                || order.is_closed()
                 || order.is_emulated()
                 || order.exec_algorithm_id().is_some()
                 || cache.client_id(&id) != Some(&self.core.client_id)
@@ -1215,7 +1232,11 @@ impl ExecutionClient for KalshiExecutionClient {
                 || cmd
                     .order_side
                     .is_some_and(|side| side != order.order_side())
-                || !state.orders.contains_key(&id) && !state.submissions.contains(&id)
+                || matches!(
+                    order.status(),
+                    OrderStatus::Initialized | OrderStatus::Released
+                ) && !state.orders.contains_key(&id)
+                    && !state.submissions.contains(&id)
             {
                 continue;
             }
@@ -1226,7 +1247,7 @@ impl ExecutionClient for KalshiExecutionClient {
                 cmd.strategy_id,
                 order.instrument_id(),
                 id,
-                order.venue_order_id(),
+                cached.venue_order_id(),
                 UUID4::new(),
                 cmd.ts_init,
                 cmd.params.clone(),
@@ -1240,23 +1261,28 @@ impl ExecutionClient for KalshiExecutionClient {
         drop(state);
         drop(cache);
         cancels.sort_by_key(|child| child.client_order_id);
-        self.cancel_batch(cancels, command_id, Some(command_id))
+        self.cancel_batch(
+            cancels,
+            cmd.strategy_id,
+            cmd.instrument_id,
+            Some(command_id),
+        )
     }
 
-    fn batch_cancel_orders(&self, cmd: BatchCancelOrders) -> anyhow::Result<()> {
+    fn batch_cancel_orders(&self, mut cmd: BatchCancelOrders) -> anyhow::Result<()> {
         anyhow::ensure!(
             cmd.trader_id == self.core.trader_id
-                && cmd.client_id.is_none_or(|id| id == self.core.client_id)
-                && cmd.params.as_ref().is_none_or(|params| params.is_empty())
-                && cmd
-                    .cancels
-                    .iter()
-                    .all(|child| child.trader_id == cmd.trader_id
-                        && child.strategy_id == cmd.strategy_id
-                        && child.instrument_id == cmd.instrument_id),
-            "Kalshi batch cancellation identity or parameters mismatch"
+                && cmd.client_id.is_none_or(|id| id == self.core.client_id),
+            "Kalshi batch cancellation identity mismatch"
         );
-        self.cancel_batch(cmd.cancels, cmd.command_id, None)
+
+        if cmd.params.as_ref().is_some_and(|params| !params.is_empty()) {
+            for child in &mut cmd.cancels {
+                child.params.clone_from(&cmd.params);
+            }
+        }
+
+        self.cancel_batch(cmd.cancels, cmd.strategy_id, cmd.instrument_id, None)
     }
 
     fn query_account(&self, cmd: QueryAccount) -> anyhow::Result<()> {
@@ -1300,7 +1326,6 @@ impl ExecutionClient for KalshiExecutionClient {
             .is_empty();
 
         if !pending {
-            self.ready.store(false, Ordering::Release);
             self.restore_cache()?;
         }
 
@@ -1372,11 +1397,7 @@ impl ExecutionClient for KalshiExecutionClient {
                     validate_order_scope(&response.order, &account, false)?;
                     Some(response.order)
                 }
-                Err(
-                    KalshiHttpError::Status(404)
-                    | KalshiHttpError::Http { status: 404, .. }
-                    | KalshiHttpError::Venue { status: 404, .. },
-                ) => None,
+                Err(e) if e.is_not_found() => None,
                 Err(e) => return Err(e.into()),
             }
         } else {
@@ -1656,12 +1677,22 @@ impl ExecutionClient for KalshiExecutionClient {
             fills.push(report);
         }
 
-        validate_fill_coverage(
+        if let Err(e) = validate_fill_coverage(
             snapshot.orders.iter(),
             &fills,
             start,
             Some(snapshot.ts_init),
-        )?;
+        ) {
+            let mut private = self
+                .private
+                .lock()
+                .expect("private state lock is not poisoned");
+
+            // The coverage error takes precedence over notice conflicts
+            let _ =
+                private.observe_fill_reports(&self.core.cache(), &fills, Some(&omitted_history));
+            return Err(e);
+        }
 
         let mut positions = Vec::new();
 
@@ -1995,35 +2026,25 @@ impl KalshiExecutionClient {
             state.session.clone()
         };
 
-        let request = match submit::request(
+        // Reduce-only admission's session check fences this cache snapshot across preparation
+        let prepared = submit::request(
             &order,
             cmd.params.as_ref(),
             self.config.exchange_index,
             self.config.subaccount,
-        ) {
-            Ok(request) => request,
-            Err(reason) => {
-                self.private
-                    .lock()
-                    .expect("private state lock is not poisoned")
-                    .deny_submission(
-                        &mut order,
-                        &reason.to_string(),
-                        &self.emitter,
-                        Some(cmd.command_id),
-                    )?;
-                return Ok(None);
-            }
-        };
+        )
+        .and_then(|request| {
+            let position_qty = position_qty(
+                &self.core.cache(),
+                &order,
+                cmd.position_id,
+                self.core.account_id,
+            )?;
+            Ok((request, position_qty))
+        });
 
-        // Reduce-only admission's session check fences this cache snapshot across preparation
-        let position_qty = match position_qty(
-            &self.core.cache(),
-            &order,
-            cmd.position_id,
-            self.core.account_id,
-        ) {
-            Ok(qty) => qty,
+        let (request, position_qty) = match prepared {
+            Ok(prepared) => prepared,
             Err(reason) => {
                 self.private
                     .lock()
@@ -2092,99 +2113,63 @@ impl KalshiExecutionClient {
     fn cancel_batch(
         &self,
         cancels: Vec<CancelOrder>,
-        command_id: UUID4,
+        strategy_id: StrategyId,
+        instrument_id: InstrumentId,
         outcome_causation_id: Option<UUID4>,
     ) -> anyhow::Result<()> {
-        if self
-            .private
-            .lock()
-            .expect("private state lock is not poisoned")
-            .batches
-            .contains(&command_id)
-        {
-            return Ok(());
-        }
-
-        let mut selected = Vec::new();
-        let mut identities = HashSet::new();
+        let mut unowned = Vec::new();
+        let mut mutations = Vec::new();
 
         for cmd in cancels {
-            anyhow::ensure!(
-                identities.insert(cmd.client_order_id),
-                "duplicate Kalshi cancellation identity"
-            );
-            let cached = self.core.get_order(&cmd.client_order_id)?;
-            anyhow::ensure!(
+            let id = cmd.client_order_id;
+
+            let cached = self.core.get_order(&id).ok().filter(|cached| {
                 cmd.trader_id == self.core.trader_id
                     && cmd.trader_id == cached.trader_id()
+                    && cmd.strategy_id == strategy_id
                     && cmd.strategy_id == cached.strategy_id()
+                    && cmd.instrument_id == instrument_id
                     && cmd.instrument_id == cached.instrument_id()
                     && cmd.client_id.is_none_or(|id| id == self.core.client_id)
                     && cached
                         .account_id()
                         .is_none_or(|id| id == self.core.account_id)
-                    && self.core.cache().client_id(&cmd.client_order_id)
-                        == Some(&self.core.client_id)
-                    && cmd.params.as_ref().is_none_or(|params| params.is_empty())
-                    && cmd
-                        .venue_order_id
-                        .zip(cached.venue_order_id())
-                        .is_none_or(|(requested, actual)| requested == actual)
-                    && !cached.is_emulated()
-                    && cached.exec_algorithm_id().is_none(),
-                "Kalshi batch cancellation command or cached identity mismatch"
-            );
-            selected.push((Command::Cancel(cmd, outcome_causation_id), cached));
-        }
+                    && self.core.cache().client_id(&id) == Some(&self.core.client_id)
+            });
 
-        self.private
-            .lock()
-            .expect("private state lock is not poisoned")
-            .batches
-            .insert(command_id);
-        let mut mutations = Vec::new();
+            let Some(cached) = cached else {
+                unowned.push(id.to_string());
+                continue;
+            };
 
-        for (command, cached) in selected {
-            {
-                let state = self
-                    .private
-                    .lock()
-                    .expect("private state lock is not poisoned");
+            let command = Command::Cancel(cmd, outcome_causation_id);
 
-                if state.mutations_dispatched.contains(&command.id()) {
-                    continue;
-                }
-
-                if let Some(pending) = state.mutations.get(&command.client_order_id()) {
-                    if pending.command_id == command.id() {
-                        continue;
-                    }
-
-                    let event = command.outcome(
-                        &cached,
-                        "VALIDATION_FAILED: Kalshi order change is already in flight",
-                        true,
-                        &self.emitter,
-                    );
-                    self.emitter.try_send_order_event(event)?;
-                    continue;
-                }
+            if cached.is_emulated() || cached.exec_algorithm_id().is_some() {
+                self.deny_change(
+                    &command,
+                    &cached,
+                    "Kalshi batch cancellation requires a directly routed order",
+                )?;
+                continue;
             }
 
-            mutations.push(self.prepare_change(&command, &cached)?);
+            if let Some(mutation) = self.claim_change(&command, &cached)? {
+                mutations.push(mutation);
+            }
         }
 
         if !mutations.is_empty() {
-            let epoch = Some(mutations[0].epoch);
-
-            if let Err(e) = self
-                .command_tasks
-                .spawn(batch::CancellationBatch { mutations, epoch }.run())
-            {
+            let batch = batch::CancellationBatch { mutations };
+            if let Err(e) = self.command_tasks.spawn(batch.run()) {
                 log::warn!("Kalshi batch cancellation task was not registered: {e}");
             }
         }
 
+        anyhow::ensure!(
+            unowned.is_empty(),
+            "Kalshi cancellation ownership cannot be established for {}",
+            unowned.join(", ")
+        );
         Ok(())
     }
 
@@ -2192,20 +2177,18 @@ impl KalshiExecutionClient {
         let id = command.client_order_id();
         let cached = self.core.get_order(&id)?;
 
-        let (trader_id, client_id, strategy_id, instrument_id, venue_order_id) = match &command {
+        let (trader_id, client_id, strategy_id, instrument_id) = match &command {
             Command::Modify(cmd) => (
                 cmd.trader_id,
                 cmd.client_id,
                 cmd.strategy_id,
                 cmd.instrument_id,
-                cmd.venue_order_id,
             ),
             Command::Cancel(cmd, _) => (
                 cmd.trader_id,
                 cmd.client_id,
                 cmd.strategy_id,
                 cmd.instrument_id,
-                cmd.venue_order_id,
             ),
         };
 
@@ -2220,45 +2203,8 @@ impl KalshiExecutionClient {
             "Kalshi change command or cached identity mismatch"
         );
 
-        let pending = {
-            let state = self
-                .private
-                .lock()
-                .expect("private state lock is not poisoned");
-
-            if state.mutations_dispatched.contains(&command.id()) {
-                return Ok(());
-            }
-
-            state.mutations.get(&id).map(|pending| pending.command_id)
-        };
-
-        if pending == Some(command.id()) {
+        let Some(mutation) = self.claim_change(command, &cached)? else {
             return Ok(());
-        }
-
-        let prepared = if pending.is_some() {
-            Err(anyhow::anyhow!("Kalshi order change is already in flight"))
-        } else if venue_order_id.is_some_and(|id| Some(id) != cached.venue_order_id()) {
-            Err(anyhow::anyhow!("Kalshi change venue identity mismatch"))
-        } else if cached.is_closed() {
-            Err(anyhow::anyhow!("Kalshi order is already closed"))
-        } else {
-            self.prepare_change(command, &cached)
-        };
-
-        let mutation = match prepared {
-            Ok(mutation) => mutation,
-            Err(e) => {
-                let event = command.outcome(
-                    &cached,
-                    &format!("VALIDATION_FAILED: {e}"),
-                    true,
-                    &self.emitter,
-                );
-                self.emitter.try_send_order_event(event)?;
-                return Ok(());
-            }
         };
 
         if let Err(e) = self.command_tasks.spawn(mutation.run()) {
@@ -2268,10 +2214,87 @@ impl KalshiExecutionClient {
         Ok(())
     }
 
+    // Returns `None` when the change is denied, already pending, or already dispatched
+    fn claim_change(
+        &self,
+        command: &Command,
+        cached: &OrderAny,
+    ) -> anyhow::Result<Option<Mutation>> {
+        let pending = {
+            let state = self
+                .private
+                .lock()
+                .expect("private state lock is not poisoned");
+
+            if state.mutations_dispatched.contains(&command.id()) {
+                return Ok(None);
+            }
+
+            state
+                .mutations
+                .get(&command.client_order_id())
+                .map(|pending| pending.command_id)
+        };
+
+        if pending == Some(command.id()) {
+            return Ok(None);
+        }
+
+        let venue_order_id = match command {
+            Command::Modify(cmd) => cmd.venue_order_id,
+            Command::Cancel(cmd, _) => cmd.venue_order_id,
+        };
+
+        let prepared = if pending.is_some() {
+            Err(anyhow::anyhow!("Kalshi order change is already in flight"))
+        } else if venue_order_id.is_some_and(|id| Some(id) != cached.venue_order_id()) {
+            Err(anyhow::anyhow!("Kalshi change venue identity mismatch"))
+        } else if cached.is_closed() {
+            Err(anyhow::anyhow!("Kalshi order is already closed"))
+        } else {
+            self.prepare_change(command, cached)
+        };
+
+        match prepared {
+            Ok(mutation) => Ok(Some(mutation)),
+            Err(e) => {
+                self.deny_change(command, cached, &e.to_string())?;
+                Ok(None)
+            }
+        }
+    }
+
+    fn deny_change(
+        &self,
+        command: &Command,
+        cached: &OrderAny,
+        reason: &str,
+    ) -> anyhow::Result<()> {
+        self.private
+            .lock()
+            .expect("private state lock is not poisoned")
+            .record_denial(command);
+
+        let event = command.outcome(
+            cached,
+            &format!("VALIDATION_FAILED: {reason}"),
+            true,
+            &self.emitter,
+        );
+        self.emitter.try_send_order_event(event)
+    }
+
     fn prepare_change(&self, command: &Command, cached: &OrderAny) -> anyhow::Result<Mutation> {
         let deadline = Instant::now() + ADMISSION_TIMEOUT;
         self.observe_settlement();
         let id = command.client_order_id();
+
+        if let Command::Cancel(cmd, _) = command {
+            anyhow::ensure!(
+                cmd.params.as_ref().is_none_or(|params| params.is_empty()),
+                "unsupported Kalshi cancel parameters"
+            );
+        }
 
         let definition = match self
             .core
@@ -2307,16 +2330,11 @@ impl KalshiExecutionClient {
                 .lock()
                 .expect("private state lock is not poisoned");
 
-            let order = if !state.orders.contains_key(&id) && state.submissions.contains(&id) {
-                cached.clone()
-            } else {
-                anyhow::ensure!(
-                    state.orders.contains_key(&id),
-                    "Kalshi change requires recovered order context"
-                );
-                Self::claimed_order(&state, cached)
-            };
-
+            anyhow::ensure!(
+                state.orders.contains_key(&id) || state.submissions.contains(&id),
+                "Kalshi change requires recovered order context"
+            );
+            let order = Self::claimed_order(&state, cached);
             anyhow::ensure!(
                 order.strategy_id() == cached.strategy_id()
                     && order.instrument_id() == cached.instrument_id()
@@ -2354,6 +2372,7 @@ impl KalshiExecutionClient {
             deadline,
             refresh,
             cancellation: self.command_tasks.cancellation_token(),
+            resolved: AtomicBool::new(false),
         };
 
         Ok(mutation)

@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -215,6 +215,7 @@ impl DydxCredential {
     }
 }
 
+// box-ok: allocated at exact length
 pub(crate) fn decode_private_key(private_key_hex: &str) -> anyhow::Result<Zeroizing<Box<[u8]>>> {
     let (pairs, tail) = private_key_hex
         .trim_start_matches("0x")
@@ -225,7 +226,7 @@ pub(crate) fn decode_private_key(private_key_hex: &str) -> anyhow::Result<Zeroiz
         return Err(hex::DecodeError::OddLength).context("Invalid hex private key");
     }
 
-    let mut bytes = Zeroizing::new(vec![0; pairs.len()].into_boxed_slice());
+    let mut bytes = Zeroizing::new(vec![0; pairs.len()].into_boxed_slice()); // box-ok: allocated at exact length
     for (slot, pair) in bytes.iter_mut().zip(pairs) {
         let [byte] = hex::decode_array(pair).context("Invalid hex private key")?;
         *slot = byte;

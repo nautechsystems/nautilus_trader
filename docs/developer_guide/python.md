@@ -27,20 +27,21 @@ We welcome all feedback on where the codebase departs from PEP-8 for no apparent
 All function and method signatures *must* include type annotations:
 
 ```python
-def __init__(self, config: EMACrossConfig) -> None:
-def on_bar(self, bar: Bar) -> None:
-def on_save(self) -> dict[str, bytes]:
-def on_load(self, state: dict[str, bytes]) -> None:
+def __init__(self, config: EMACrossConfig) -> None: ...
+def on_bar(self, bar: Bar) -> None: ...
+def on_save(self) -> dict[str, bytes]: ...
+def on_load(self, state: dict[str, bytes]) -> None: ...
 ```
 
 **Union syntax**: Use PEP 604 union syntax for optional types:
 
 ```python
 # Preferred
-def get_instrument(self, id: InstrumentId) -> Instrument | None:
+def quote(self, instrument_id: InstrumentId, index: int = 0) -> QuoteTick | None: ...
+
 
 # Avoid
-def get_instrument(self, id: InstrumentId) -> Optional[Instrument]:
+def quote(self, instrument_id: InstrumentId, index: int = 0) -> Optional[QuoteTick]: ...
 ```
 
 **Generic types**: Use Python 3.12 type parameter syntax for reusable functions and classes:
@@ -94,15 +95,18 @@ on what the call site communicates, not whether the value can change:
 Python live nodes keep one runtime invariant: Tokio worker threads do not run
 Python code during live trading.
 
-`LiveNode::py_run` releases the GIL while the Rust async runtime runs. Worker-side
-work that must trigger Python uses existing live runner event channels instead
-of calling `Python::attach` on the worker. Timer callbacks use the time-event
-channel. The runner drains that channel during startup buffering and the main
+With native clients only, `LiveNode.run()` releases the GIL while the Rust runtime runs.
+With custom Python clients, `run()` drives an asyncio loop on the calling thread.
+`run_async()` uses the host's running loop.
+
+Workers route Python callbacks through live runner event channels. Timer callbacks use the
+time-event channel. The runner drains that channel during startup buffering and the main
 select loop, then executes callbacks on the live event loop thread.
 
-This path handles unavoidable user Python callbacks. Do not move adapter, provider, data, or execution logic
-into Python to use it. Python adapter modules configure Rust adapters and register factories. Rust owns
-adapter operations.
+Keep adapter, provider, data, and execution logic for built-in Rust adapters in Rust.
+Python modules configure those adapters and register factories.
+[Custom Python clients](python_adapters.md#choose-a-launch-mode) run their hooks on the node's
+Python event loop.
 
 If worker-side Rust work needs a Python callback, route it through a specific live runner event type.
 
@@ -113,7 +117,7 @@ When adding Python-aware live code:
 - Do not call `Python::attach` from Tokio worker tasks in Python live trading.
 - Do not add adapter business logic in Python to fit callback routing.
 
-### Test naming
+## Test naming
 
 Use descriptive names that explain the scenario. Keep tests as annotated pytest free functions:
 
@@ -127,14 +131,14 @@ def test_catalog_loaded_greeks_reach_on_option_greeks() -> None: ...
 def test_streaming_feather_writer_rejects_unregistered_custom_data() -> None: ...
 ```
 
-### Ruff
+## Ruff
 
 [Ruff](https://astral.sh/ruff) is used to lint the codebase. Its rules are configured in
 `python/pyproject.toml`, with ignore justifications typically commented.
 The built-in `E301` through `E306` rules enforce blank lines around definitions and decorators.
 Ruff also controls import spacing, indentation, and wrapping.
 
-### Statement spacing
+## Statement spacing
 
 `make format` runs Ruff, then `scripts/format-python.py` to apply statement spacing. The pre-commit
 hook applies the same rules to its selected Python files.

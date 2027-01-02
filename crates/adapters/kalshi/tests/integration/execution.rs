@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -18,9 +18,13 @@ use std::{cell::RefCell, rc::Rc, time::Duration};
 use nautilus_common::{
     cache::Cache,
     clients::ExecutionClient,
-    messages::execution::{
-        GenerateFillReports, GenerateOrderStatusReport, GenerateOrderStatusReports,
-        GeneratePositionStatusReports, QueryOrder,
+    live::runner::replace_data_event_sender,
+    messages::{
+        DataEvent,
+        execution::{
+            GenerateFillReports, GenerateOrderStatusReport, GenerateOrderStatusReports,
+            GeneratePositionStatusReports, QueryOrder,
+        },
     },
 };
 use nautilus_core::{UUID4, UnixNanos, params::Params, time::get_atomic_clock_realtime};
@@ -37,6 +41,7 @@ use nautilus_kalshi::{
 };
 use nautilus_live::ExecutionClientCore;
 use nautilus_model::{
+    data::Data,
     enums::{AccountType, LiquiditySide, OmsType, OrderSide, OrderStatus, OrderType, TimeInForce},
     events::{OrderAccepted, OrderCanceled, OrderEventAny},
     identifiers::{
@@ -1791,6 +1796,8 @@ async fn unloaded_report_definitions_resolve_or_fail_closed(#[case] mode: &'stat
             assert!(request.starts_with("GET /custom/v3/series/"));
         });
 
+        let (sender, mut output) = tokio::sync::mpsc::unbounded_channel();
+        replace_data_event_sender(sender);
         let (client, instrument, _) = report_client(address, false, false);
 
         let command = GenerateFillReports::new(
@@ -1806,7 +1813,13 @@ async fn unloaded_report_definitions_resolve_or_fail_closed(#[case] mode: &'stat
         );
 
         let result = client.generate_fill_reports(command).await;
+
         if matches!(mode, "live" | "archive") {
+            let DataEvent::Data(data @ Data::Instrument(_)) = output.try_recv().unwrap() else {
+                panic!("expected instrument definition");
+            };
+
+            assert_eq!(data.instrument_id(), instrument.id);
             let reports = result.unwrap();
             assert_eq!(reports.len(), 1);
             assert_eq!(reports[0].instrument_id, instrument.id);
@@ -1818,6 +1831,7 @@ async fn unloaded_report_definitions_resolve_or_fail_closed(#[case] mode: &'stat
             assert!(result.is_err());
         }
 
+        assert!(output.try_recv().is_err());
         peer.await.unwrap();
     })
     .await

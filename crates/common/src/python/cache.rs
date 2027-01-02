@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -104,13 +104,34 @@ impl PyCache {
     }
 
     #[pyo3(name = "reset")]
-    fn py_reset(&mut self) {
-        self.0.borrow_mut().reset();
+    fn py_reset(slf: PyRefMut<'_, Self>) {
+        let cache = Rc::clone(&slf.0);
+        drop(slf);
+
+        // Drop custom data outside both borrows so Python finalizers can re-enter this cache handle
+        let custom_data = {
+            let mut cache = cache.borrow_mut();
+            let custom_data = cache.take_custom_data();
+            cache.reset();
+            custom_data
+        };
+
+        drop(custom_data);
     }
 
     #[pyo3(name = "dispose")]
-    fn py_dispose(&mut self) {
-        self.0.borrow_mut().dispose();
+    fn py_dispose(slf: PyRefMut<'_, Self>) {
+        let cache = Rc::clone(&slf.0);
+        drop(slf);
+
+        let custom_data = {
+            let mut cache = cache.borrow_mut();
+            let custom_data = cache.take_custom_data();
+            cache.dispose();
+            custom_data
+        };
+
+        drop(custom_data);
     }
 
     #[pyo3(name = "purge_closed_orders", signature = (ts_now, buffer_secs=0, purge_from_database=false))]
@@ -262,8 +283,12 @@ impl PyCache {
     /// Each data type topic has its own history, limited by `CacheConfig::data_capacity`.
     /// This operation updates memory only.
     #[pyo3(name = "add_custom_data")]
-    fn py_add_custom_data(&mut self, data: CustomData) {
-        self.0.borrow_mut().add_custom_data(data);
+    fn py_add_custom_data(slf: PyRefMut<'_, Self>, data: CustomData) {
+        let cache = Rc::clone(&slf.0);
+        drop(slf);
+
+        let evicted = cache.borrow_mut().add_custom_data_returning_evicted(data);
+        drop(evicted);
     }
 
     #[pyo3(name = "add_yield_curve")]
@@ -1740,6 +1765,28 @@ mod tests {
         let err = Cache::py_new(Some(config)).expect_err("invalid capacity must be rejected");
 
         Python::attach(|py| assert!(err.is_instance_of::<PyValueError>(py)));
+    }
+
+    #[rstest]
+    #[case(0.0)]
+    #[case(-1.0)]
+    #[case(1e-310)]
+    #[case(f64::NAN)]
+    #[case(f64::INFINITY)]
+    #[case(f64::NEG_INFINITY)]
+    fn test_py_set_mark_xrate_rejects_invalid_values(#[case] xrate: f64) {
+        Python::initialize();
+
+        let mut cache = Cache::default();
+        let usd = Currency::USD();
+        let eur = Currency::EUR();
+
+        let err = cache
+            .py_set_mark_xrate(usd, eur, xrate)
+            .expect_err("invalid xrate must be rejected");
+
+        Python::attach(|py| assert!(err.is_instance_of::<PyValueError>(py)));
+        assert_eq!(cache.get_mark_xrate(usd, eur), None);
     }
 }
 
@@ -3475,8 +3522,20 @@ impl Cache {
 
     /// Sets the mark exchange rate for the given currency pair and automatically sets the inverse rate.
     #[pyo3(name = "set_mark_xrate")]
-    fn py_set_mark_xrate(&mut self, from_currency: Currency, to_currency: Currency, xrate: f64) {
+    fn py_set_mark_xrate(
+        &mut self,
+        from_currency: Currency,
+        to_currency: Currency,
+        xrate: f64,
+    ) -> PyResult<()> {
+        if !xrate.is_finite() || xrate <= 0.0 || !(1.0 / xrate).is_finite() {
+            return Err(to_pyvalue_err(format!(
+                "Invalid `xrate`: must be finite, positive, and have a finite inverse, was {xrate}"
+            )));
+        }
+
         self.set_mark_xrate(from_currency, to_currency, xrate);
+        Ok(())
     }
 
     /// Clears the mark exchange rate for the given currency pair direction.

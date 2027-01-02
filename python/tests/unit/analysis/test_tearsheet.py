@@ -1,5 +1,5 @@
 # -------------------------------------------------------------------------------------------------
-#  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+#  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 #  https://nautechsystems.io
 #
 #  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -51,6 +51,7 @@ from nautilus_trader.analysis import tearsheet
 from nautilus_trader.analysis import themes
 from nautilus_trader.model import AccountId
 from nautilus_trader.model import Currency
+from nautilus_trader.model import CurrencyType
 from nautilus_trader.model import Money
 from nautilus_trader.model import Venue
 
@@ -1474,6 +1475,7 @@ def test_snapshot_equity_series_samples_midnight_in_requested_currency(
         target_currency="USD",
         account_id="SIM-001",
         one_day_ns=pd.Timedelta(days=1).value,
+        use_base_equity=False,
     )
 
     assert equity.index.tolist() == [pd.Timestamp(expected, tz="UTC")]
@@ -1614,6 +1616,7 @@ def test_resolve_snapshot_equity_rejects_implicit_multi_currency_total() -> None
         Collect dummy snapshot tests.
         """
 
+        base_currency = Currency.from_str("USD")
         base_currency_equity = Money(100.0, Currency.from_str("USD"))
 
         total_equity: ClassVar[list[object]] = [
@@ -1622,6 +1625,156 @@ def test_resolve_snapshot_equity_rejects_implicit_multi_currency_total() -> None
         ]
 
     assert tearsheet._resolve_snapshot_equity(DummySnapshot(), None) is None
+
+
+@pytest.mark.parametrize("target_currency", [None, "TST18"])
+def test_resolve_snapshot_equity_rejects_unsupported_float_precision(
+    target_currency: str | None,
+) -> None:
+    """
+    Fall back to account reports when the funding token exceeds float precision.
+    """
+    token = Currency("TST18", 18, 0, "Test token", CurrencyType.CRYPTO)
+    balance = Money.from_raw(10**18, token)
+
+    snapshot = SimpleNamespace(
+        base_currency=None,
+        base_currency_equity=balance,
+        total_equity=[balance, Money.zero(Currency.from_str("USDT"))],
+    )
+
+    assert tearsheet._resolve_snapshot_equity(snapshot, target_currency) is None
+
+
+@pytest.mark.parametrize("target_currency", [None, "USDT"])
+def test_resolve_snapshot_equity_uses_whole_account_without_base_currency(
+    target_currency: str | None,
+) -> None:
+    """
+    Use the resolved account value, not the cash left after buying an asset.
+    """
+    snapshot = SimpleNamespace(
+        base_currency=None,
+        base_currency_equity=Money(1_000.0, Currency.from_str("USDT")),
+        total_equity=[
+            Money(600.0, Currency.from_str("USDT")),
+            Money(0.01, Currency.from_str("BTC")),
+        ],
+    )
+
+    assert tearsheet._resolve_snapshot_equity(snapshot, target_currency) == (1_000.0, "USDT")
+
+
+@pytest.mark.parametrize(
+    ("last_base_equity", "expected"),
+    [
+        pytest.param(1_100.0, [1_000.0, 1_000.0, 1_100.0], id="resolved"),
+        pytest.param(None, [1_000.0, 600.0, 500.0], id="unresolved"),
+    ],
+)
+def test_collect_snapshot_equity_does_not_mix_account_value_and_cash(
+    last_base_equity: float | None,
+    expected: list[float],
+) -> None:
+    """
+    Use one measure of equity for the whole series in a requested currency.
+    """
+    usdt = Currency.from_str("USDT")
+    btc = Money(0.01, Currency.from_str("BTC"))
+    snapshots = [
+        SimpleNamespace(
+            base_currency=None,
+            base_currency_equity=None if base_equity is None else Money(base_equity, usdt),
+            total_equity=total_equity,
+            ts_event=pd.Timestamp(f"2024-01-0{day} 12:00", tz="UTC").value,
+        )
+        for day, base_equity, total_equity in [
+            (1, None, [Money(1_000.0, usdt)]),
+            (2, 1_000.0, [Money(600.0, usdt), btc]),
+            (3, last_base_equity, [Money(500.0, usdt), btc]),
+        ]
+    ]
+
+    result = tearsheet._collect_snapshot_equity(
+        venues=[Venue("BINANCE")],
+        cache=SimpleNamespace(account_for_venue=lambda _: SimpleNamespace(id="BINANCE-001")),
+        portfolio=SimpleNamespace(snapshots=lambda _: snapshots),
+        target_currency="USDT",
+        one_day_ns=pd.Timedelta(days=1).value,
+    )
+
+    assert result is not None
+    equity, currencies = result
+    assert equity["BINANCE-001"].tolist() == expected
+    assert currencies == {"USDT"}
+
+
+@pytest.mark.parametrize(
+    ("other_base", "other_equity", "expected"),
+    [
+        pytest.param(None, Money(1_200.0, Currency.from_str("USDT")), 0.15, id="resolved"),
+        pytest.param(None, None, -0.5, id="unresolved"),
+        pytest.param(None, Money(0.03, Currency.from_str("BTC")), -0.5, id="other-currency"),
+        pytest.param(
+            Currency.from_str("USDT"),
+            Money(400.0, Currency.from_str("USDT")),
+            -0.5,
+            id="declared-base",
+        ),
+    ],
+)
+def test_snapshot_returns_use_consistent_equity_across_accounts(
+    other_base: Currency | None,
+    other_equity: Money | None,
+    expected: float,
+) -> None:
+    """
+    Use one equity measure across all accounts and snapshots.
+    """
+    usdt = Currency.from_str("USDT")
+    btc = Money(0.01, Currency.from_str("BTC"))
+
+    def snapshots(
+        native: float,
+        base: Currency | None,
+        headline: Money | None,
+    ) -> list[SimpleNamespace]:
+        return [
+            SimpleNamespace(
+                base_currency=base,
+                base_currency_equity=None,
+                total_equity=[Money(1_000.0, usdt)],
+                ts_event=pd.Timestamp("2024-01-01 12:00", tz="UTC").value,
+            ),
+            SimpleNamespace(
+                base_currency=base,
+                base_currency_equity=headline,
+                total_equity=[Money(native, usdt), btc],
+                ts_event=pd.Timestamp("2024-01-02 12:00", tz="UTC").value,
+            ),
+        ]
+
+    accounts = {
+        "SIM_A": snapshots(600.0, None, Money(1_100.0, usdt)),
+        "SIM_B": snapshots(400.0, other_base, other_equity),
+    }
+
+    engine = SimpleNamespace(
+        list_venues=lambda: list(accounts),
+        cache=SimpleNamespace(account_for_venue=lambda venue: SimpleNamespace(id=venue)),
+        portfolio=SimpleNamespace(snapshots=lambda account_id: accounts[account_id]),
+    )
+
+    returns = tearsheet._calculate_snapshot_returns(engine=engine, currency=usdt)
+    assert returns is not None
+    assert returns.tolist() == pytest.approx([expected])
+
+    implicit = tearsheet._calculate_snapshot_returns(engine=engine)
+    if expected > 0:
+        assert implicit is not None
+        assert implicit.tolist() == pytest.approx([expected])
+    else:
+        assert implicit is None
 
 
 def test_calculate_account_returns_rejects_single_venue_mixed_currency() -> None:

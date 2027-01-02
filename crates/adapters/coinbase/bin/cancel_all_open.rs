@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -18,7 +18,7 @@
 //! Run with:
 //!
 //! ```bash
-//! cargo run -p nautilus-coinbase --bin coinbase-cancel-all-open
+//! cargo run -p nautilus-coinbase --bin coinbase-cancel-all-open --features examples
 //! ```
 //!
 //! Reads `COINBASE_API_KEY` and `COINBASE_API_SECRET` from the environment.

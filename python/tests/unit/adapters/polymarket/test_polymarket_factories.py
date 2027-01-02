@@ -1,5 +1,5 @@
 # -------------------------------------------------------------------------------------------------
-#  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+#  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 #  https://nautechsystems.io
 #
 #  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -378,3 +378,11 @@ async def test_v2_trading_approvals_reject_invalid_limits(limit: Decimal) -> Non
 
     with pytest.raises(ValueError, match="pUSD amount must be"):
         await client.approve_v2_trading(limit)
+
+
+def test_polymarket_exec_config_rejects_invalid_account_id() -> None:
+    """
+    Reject invalid account IDs in PolymarketExecutionClientConfig.
+    """
+    with pytest.raises(ValueError, match="did not contain '-'"):
+        PolymarketExecutionClientConfig(account_id="invalid")

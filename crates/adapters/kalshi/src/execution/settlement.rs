@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -15,7 +15,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, Mutex, OnceLock, Weak},
+    sync::{Arc, Mutex, MutexGuard, OnceLock, Weak},
 };
 
 use nautilus_common::{cache::Cache, live::sender::EventSender, messages::DataEvent};
@@ -28,6 +28,8 @@ use nautilus_model::{
     types::Quantity,
 };
 use rust_decimal::Decimal;
+
+use super::context::account_session;
 
 static SCOPES: OnceLock<Mutex<Vec<Scope>>> = OnceLock::new();
 
@@ -84,7 +86,7 @@ pub(super) struct SettlementBarrier {
     observed: bool,
     blocked: bool,
     tracked: HashSet<InstrumentId>,
-    receipts: HashMap<ClientOrderId, Receipt>,
+    receipts: HashMap<(ClientOrderId, Option<VenueOrderId>), Receipt>,
     reports: HashMap<TradeId, (InstrumentId, VenueOrderId)>,
     seals: HashMap<InstrumentId, Seal>,
 }
@@ -108,6 +110,23 @@ struct Seal {
     released: bool,
 }
 
+impl Seal {
+    fn new(value: Decimal, timestamp: UnixNanos) -> Self {
+        Self {
+            value,
+            timestamp,
+            exposure: None,
+            prepared: false,
+            received: false,
+            released: false,
+        }
+    }
+
+    fn matches(&self, value: Decimal, timestamp: UnixNanos) -> bool {
+        self.value == value && self.timestamp == timestamp
+    }
+}
+
 impl SettlementBarrier {
     pub(super) fn invalidate(&mut self, session: &str) {
         self.session = session.to_owned();
@@ -126,7 +145,7 @@ impl SettlementBarrier {
     pub(super) fn receipt(&mut self, order: &OrderAny) {
         self.track(order.instrument_id());
         self.receipts.insert(
-            order.client_order_id(),
+            (order.client_order_id(), order.venue_order_id()),
             Receipt {
                 start: order.ts_init(),
                 instrument_id: order.instrument_id(),
@@ -135,6 +154,15 @@ impl SettlementBarrier {
                 terminal: order.is_closed(),
             },
         );
+    }
+
+    pub(super) fn cross_conflicts(&self, client: ClientOrderId, venue: VenueOrderId) -> bool {
+        self.is_blocked()
+            || self
+                .receipts
+                .keys()
+                .any(|&(id, order)| id == client || order == Some(venue))
+            || self.reports.values().any(|(_, id)| *id == venue)
     }
 
     pub(super) fn recovery_start(&self, start: UnixNanos, prior: UnixNanos) -> UnixNanos {
@@ -160,6 +188,20 @@ impl SettlementBarrier {
         self.observed = false;
     }
 
+    // The caller's lock covers both steps, so no close can publish between them
+    pub(super) fn block_if_sealed(
+        &mut self,
+        id: InstrumentId,
+        unapplied: impl FnOnce() -> bool,
+    ) -> bool {
+        let blocked = self.sealed(id) && unapplied();
+        if blocked {
+            self.block();
+        }
+
+        blocked
+    }
+
     pub(super) fn is_blocked(&self) -> bool {
         self.blocked
     }
@@ -181,7 +223,7 @@ impl SettlementBarrier {
         if self
             .seals
             .get(&id)
-            .is_some_and(|seal| seal.value != value || seal.timestamp != timestamp)
+            .is_some_and(|seal| !seal.matches(value, timestamp))
         {
             self.block();
             anyhow::bail!("settlement signature changed");
@@ -199,14 +241,10 @@ impl SettlementBarrier {
     ) -> anyhow::Result<()> {
         self.check_signature(id, value, timestamp)?;
 
-        let seal = self.seals.entry(id).or_insert(Seal {
-            value,
-            timestamp,
-            exposure: None,
-            prepared: false,
-            received: false,
-            released: false,
-        });
+        let seal = self
+            .seals
+            .entry(id)
+            .or_insert_with(|| Seal::new(value, timestamp));
 
         if seal.exposure.is_none() {
             seal.exposure = Some(exposure);
@@ -233,14 +271,9 @@ impl SettlementBarrier {
         self.observed = cache
             .account(&account)
             .and_then(|account| account.last_event())
-            .and_then(|event| event.info)
-            .is_some_and(|info| {
-                info.get("kalshi_session")
-                    .and_then(serde_json::Value::as_str)
-                    == Some(self.session.as_str())
-            });
+            .is_some_and(|event| account_session(&event) == Some(self.session.as_str()));
 
-        self.receipts.retain(|id, receipt| {
+        self.receipts.retain(|(id, _), receipt| {
             !cache.order_ref(id).is_some_and(|order| {
                 order.instrument_id() == receipt.instrument_id
                     && order.filled_qty() >= receipt.filled
@@ -267,30 +300,22 @@ impl SettlementBarrier {
                 .iter()
                 .map(|position| position.signed_decimal_qty())
                 .sum();
-            seal.received = !self
+            let settled = !self
                 .receipts
                 .values()
                 .any(|receipt| receipt.instrument_id == *id)
                 && !self
                     .reports
                     .values()
-                    .any(|(instrument, _)| instrument == id)
-                && seal.exposure == Some(net);
+                    .any(|(instrument, _)| instrument == id);
+            seal.received = settled && seal.exposure == Some(net);
+
             if let Some(close) = cache.instrument_close(id) {
-                if close.close_price.as_decimal() != seal.value || close.ts_event != seal.timestamp
-                {
+                if !seal.matches(close.close_price.as_decimal(), close.ts_event) {
                     self.blocked = true;
                 }
 
-                seal.received = net.is_zero()
-                    && !self
-                        .receipts
-                        .values()
-                        .any(|receipt| receipt.instrument_id == *id);
-                seal.received &= !self
-                    .reports
-                    .values()
-                    .any(|(instrument, _)| instrument == id);
+                seal.received = settled && net.is_zero();
                 seal.released = true;
             }
         }
@@ -305,32 +330,40 @@ impl SettlementBarrier {
     pub(super) fn admit_order(&mut self, report: &OrderStatusReport) {
         self.track(report.instrument_id);
         if let Some(id) = report.client_order_id {
-            let receipt = self.receipts.entry(id).or_insert(Receipt {
-                start: report.ts_accepted,
-                instrument_id: report.instrument_id,
-                trades: HashSet::new(),
-                filled: report.filled_qty,
-                terminal: false,
-            });
+            let receipt = self
+                .receipts
+                .entry((id, Some(report.venue_order_id)))
+                .or_insert(Receipt {
+                    start: report.ts_accepted,
+                    instrument_id: report.instrument_id,
+                    trades: HashSet::new(),
+                    filled: report.filled_qty,
+                    terminal: false,
+                });
 
             receipt.filled = receipt.filled.max(report.filled_qty);
         }
     }
 
-    fn request(&mut self, close: InstrumentClose) -> anyhow::Result<bool> {
-        let seal = self.seals.entry(close.instrument_id).or_insert(Seal {
-            value: close.close_price.as_decimal(),
-            timestamp: close.ts_event,
-            exposure: None,
-            prepared: false,
-            received: false,
-            released: false,
-        });
+    fn validate_close(&self, close: InstrumentClose) -> anyhow::Result<()> {
+        if let Some(seal) = self.seals.get(&close.instrument_id) {
+            anyhow::ensure!(
+                seal.matches(close.close_price.as_decimal(), close.ts_event),
+                "final close contradicts execution settlement"
+            );
+        }
 
-        anyhow::ensure!(
-            seal.value == close.close_price.as_decimal() && seal.timestamp == close.ts_event,
-            "final close contradicts execution settlement"
-        );
+        Ok(())
+    }
+
+    fn request(&mut self, close: InstrumentClose) -> anyhow::Result<bool> {
+        self.validate_close(close)?;
+
+        let seal = self
+            .seals
+            .entry(close.instrument_id)
+            .or_insert_with(|| Seal::new(close.close_price.as_decimal(), close.ts_event));
+
         Ok(!self.blocked
             && self.observed
             && (!self.tracked.contains(&close.instrument_id)
@@ -342,50 +375,78 @@ pub(crate) fn publish_close(
     sender: &EventSender<DataEvent>,
     close: InstrumentClose,
 ) -> anyhow::Result<bool> {
+    with_close_publisher(sender, |publisher| publisher.publish(close))
+}
+
+pub(crate) fn with_close_publisher<T>(
+    sender: &EventSender<DataEvent>,
+    publish: impl FnOnce(&mut ClosePublisher<'_>) -> T,
+) -> T {
     // Keep registration and epoch changes outside the publication boundary.
     let scopes = SCOPES
         .get_or_init(Default::default)
         .lock()
         .expect("settlement registry lock");
-    let matching: Vec<_> = scopes
+    let barriers: Vec<_> = scopes
         .iter()
         .filter(|scope| scope.sender.same_channel(sender))
-        .collect();
-    let barriers: Option<Vec<_>> = matching
-        .iter()
         .map(|scope| scope.barrier.upgrade())
         .collect();
 
-    let Some(barriers) = barriers else {
-        return Ok(false);
-    };
-
-    let mut guards: Vec<_> = barriers
+    let guards = barriers
         .iter()
-        .map(|barrier| barrier.lock().expect("settlement barrier lock"))
+        .map(|barrier| {
+            barrier
+                .as_ref()
+                .map(|barrier| barrier.lock().expect("settlement barrier lock"))
+        })
         .collect();
-    let mut allowed = true;
-    for state in &mut guards {
-        allowed &= state.request(close)?;
+
+    publish(&mut ClosePublisher { sender, guards })
+}
+
+pub(crate) struct ClosePublisher<'a> {
+    sender: &'a EventSender<DataEvent>,
+    guards: Vec<Option<MutexGuard<'a, SettlementBarrier>>>,
+}
+
+impl ClosePublisher<'_> {
+    pub(crate) fn validate(&self, close: InstrumentClose) -> anyhow::Result<()> {
+        for state in self.guards.iter().flatten() {
+            state.validate_close(close)?;
+        }
+
+        Ok(())
     }
 
-    if !allowed {
-        return Ok(false);
+    pub(crate) fn publish(&mut self, close: InstrumentClose) -> anyhow::Result<bool> {
+        if self.guards.iter().any(Option::is_none) {
+            return Ok(false);
+        }
+
+        let mut allowed = true;
+        for state in self.guards.iter_mut().flatten() {
+            allowed &= state.request(close)?;
+        }
+
+        if !allowed {
+            return Ok(false);
+        }
+
+        self.sender
+            .send(DataEvent::Data(Data::InstrumentClose(close)))
+            .map_err(|_| anyhow::anyhow!("close event receiver closed"))?;
+
+        for state in self.guards.iter_mut().flatten() {
+            state
+                .seals
+                .get_mut(&close.instrument_id)
+                .expect("requested close")
+                .released = true;
+        }
+
+        Ok(true)
     }
-
-    sender
-        .send(DataEvent::Data(Data::InstrumentClose(close)))
-        .map_err(|_| anyhow::anyhow!("close event receiver closed"))?;
-
-    for state in &mut guards {
-        state
-            .seals
-            .get_mut(&close.instrument_id)
-            .expect("requested close")
-            .released = true;
-    }
-
-    Ok(true)
 }
 
 #[cfg(test)]
@@ -427,8 +488,58 @@ mod tests {
         assert!(!publish_close(&sender, close()).unwrap());
         drop(second);
         assert!(!publish_close(&sender, close()).unwrap());
+        let mut conflict = close();
+        conflict.ts_event = UnixNanos::from(124);
+        let error =
+            with_close_publisher(&sender, |publisher| publisher.validate(conflict)).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "final close contradicts execution settlement"
+        );
         drop(first_registration);
         assert!(output.try_recv().is_err());
+    }
+
+    #[rstest]
+    #[case::unapplied(true)]
+    #[case::applied(false)]
+    fn a_close_waits_for_the_evidence_check_on_a_sealed_instrument(#[case] unapplied: bool) {
+        use std::{sync::TryLockError, thread};
+
+        let (sender, mut output) = tokio::sync::mpsc::unbounded_channel();
+        let sender: EventSender<_> = sender.into();
+        let barrier = Arc::new(Mutex::new(SettlementBarrier::default()));
+        let _registration = Registration::new(sender.clone(), &barrier);
+        let close = close();
+
+        {
+            let mut barrier = barrier.lock().unwrap();
+            barrier
+                .prepare(
+                    close.instrument_id,
+                    close.close_price.as_decimal(),
+                    close.ts_event,
+                    Decimal::ZERO,
+                )
+                .unwrap();
+            barrier.observed = true;
+        }
+
+        let mut publisher = None;
+        let blocked = barrier
+            .lock()
+            .unwrap()
+            .block_if_sealed(close.instrument_id, || {
+                publisher = Some(thread::spawn(move || publish_close(&sender, close)));
+                assert!(matches!(barrier.try_lock(), Err(TryLockError::WouldBlock)));
+                unapplied
+            });
+
+        assert_eq!(blocked, unapplied);
+        let published = publisher.unwrap().join().unwrap().unwrap();
+        assert_eq!(published, !unapplied);
+        assert_eq!(output.try_recv().is_ok(), !unapplied);
+        assert_eq!(barrier.lock().unwrap().is_blocked(), unapplied);
     }
 
     #[rstest]
@@ -491,7 +602,7 @@ mod tests {
         assert_eq!(barrier.requested(), Vec::new());
         assert!(barrier.sealed(close.instrument_id));
         barrier.receipts.insert(
-            "pending".into(),
+            ("pending".into(), None),
             Receipt {
                 start: UnixNanos::from(1),
                 instrument_id: close.instrument_id,

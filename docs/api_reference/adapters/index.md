@@ -23,6 +23,7 @@
    derive.md
    dydx.md
    finfeed.md
+   gridnews.md
    hyperliquid.md
    interactive_brokers.md
    kalshi.md

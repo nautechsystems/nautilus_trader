@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -588,18 +588,21 @@ impl BybitWsOrderResponse {
     /// These failures are reported in retExtInfo.list as an array of {code, msg} objects.
     #[must_use]
     pub fn extract_batch_errors(&self) -> Vec<BybitBatchOrderError> {
+        self.batch_errors().map(|(_, error)| error).collect()
+    }
+
+    pub(crate) fn batch_errors(&self) -> impl Iterator<Item = (usize, BybitBatchOrderError)> + '_ {
         self.ret_ext_info
             .as_ref()
             .and_then(|ext| ext.get("list"))
             .and_then(|list| list.as_array())
-            .map_or_default(|arr| {
-                arr.iter()
-                    .filter_map(|item| {
-                        let code = item.get("code")?.as_i64()?;
-                        let msg = item.get("msg")?.as_str()?.to_string();
-                        Some(BybitBatchOrderError { code, msg })
-                    })
-                    .collect()
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .filter_map(|(index, item)| {
+                let code = item.get("code")?.as_i64()?;
+                let msg = item.get("msg")?.as_str()?.to_string();
+                Some((index, BybitBatchOrderError { code, msg }))
             })
     }
 }

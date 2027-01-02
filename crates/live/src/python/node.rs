@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -38,9 +38,11 @@ use nautilus_common::{actor::DataActorNative, component::Component};
 use nautilus_common::{
     actor::data_actor::ImportableActorConfig,
     cache::CacheConfig,
+    component::publish_component_state_changed,
     enums::Environment,
     live::get_runtime,
     logging::logger::LoggerConfig,
+    messages::system::ComponentStateChanged,
     msgbus::MessageBusConfig,
     python::{
         actor::{PyDataActor, prepare_python_actor},
@@ -57,7 +59,9 @@ use nautilus_model::{
     identifiers::{ActorId, ExecAlgorithmId, InstrumentId, StrategyId, TraderId},
 };
 use nautilus_portfolio::{config::PortfolioConfig, python::PyPortfolio};
-use nautilus_system::{get_global_pyo3_registry, python::registration::extract_strategy_oms_type};
+use nautilus_system::{
+    get_global_pyo3_registry, python::registration::extract_strategy_oms_type, trader::Trader,
+};
 #[cfg(feature = "examples")]
 use nautilus_testkit::python::testers::{PyDataTester, PyExecTester};
 use nautilus_trading::{
@@ -1245,10 +1249,21 @@ impl PyLiveNode {
 
         #[cfg(feature = "examples")]
         if let Ok(tester) = actor.cast::<PyDataTester>() {
-            let mut node = self.node_mut()?;
-            return tester
-                .try_borrow_mut()?
-                .register(|tester| node.add_actor(tester));
+            let mut event = None;
+
+            {
+                let node = self.node_mut()?;
+                tester.try_borrow_mut()?.register(|tester| {
+                    event = node.register_actor_ready(tester)?;
+                    Ok(())
+                })?;
+            }
+
+            if let Some(event) = event {
+                publish_component_state_changed(&event);
+            }
+
+            return Ok(());
         }
 
         let actor = actor.clone().unbind();
@@ -1342,28 +1357,46 @@ impl PyLiveNode {
 
         #[cfg(feature = "examples")]
         {
-            let mut node = self.node_mut()?;
+            let mut added = false;
+            let mut event = None;
 
-            if let Ok(tester) = strategy.cast::<PyExecTester>() {
-                return tester
-                    .try_borrow_mut()?
-                    .register(|tester| node.add_strategy(tester));
+            {
+                let mut node = self.node_mut()?;
+
+                if let Ok(tester) = strategy.cast::<PyExecTester>() {
+                    tester.try_borrow_mut()?.register(|tester| {
+                        event = node.register_strategy_ready(tester)?;
+                        Ok(())
+                    })?;
+
+                    added = true;
+                } else {
+                    let mut host = ReadyLiveNodeStrategyHost {
+                        node: &mut node,
+                        event: None,
+                    };
+
+                    if add_example_strategy(&mut host, strategy)? {
+                        event = host.event;
+                        added = true;
+                    }
+                }
             }
 
-            if add_example_strategy(&mut *node, strategy)? {
+            if added {
+                if let Some(event) = event {
+                    publish_component_state_changed(&event);
+                }
+
                 return Ok(());
             }
         }
 
         let strategy = strategy.clone().unbind();
-
-        let strategy_id = self
-            .node_mut()?
-            .kernel_mut()
-            .trader
-            .borrow_mut()
-            .prepare_python_strategy_instance(&strategy)
-            .map_err(to_pyruntime_err)?;
+        let trader = self.node()?.kernel().trader().clone();
+        let strategy_id =
+            Trader::prepare_python_strategy_instance_with_callbacks(&trader, &strategy)
+                .map_err(to_pyruntime_err)?;
 
         let (external_order_instrument_ids, oms_type) = Python::attach(|py| -> anyhow::Result<_> {
             let bound = strategy.bind(py);
@@ -1401,25 +1434,29 @@ impl PyLiveNode {
                 .map_err(to_pyruntime_err)?;
         }
 
-        let commit_result = self
-            .node_mut()?
-            .kernel_mut()
-            .trader
+        let commit_result = trader
             .borrow_mut()
-            .commit_python_strategy_instance_with_oms_type(&strategy, oms_type);
+            .commit_python_strategy_ready(&strategy, oms_type);
 
-        if let Err(commit_error) = commit_result {
-            if let Some(instrument_ids) = external_order_instrument_ids.as_deref()
-                && let Err(rollback_error) = self
-                    .node_mut()?
-                    .rollback_external_order_claims(strategy_id, instrument_ids)
-            {
-                return Err(to_pyruntime_err(format!(
-                    "Failed to add strategy {strategy_id}: {commit_error}; failed to roll back external order claims: {rollback_error}"
-                )));
+        let (_, event) = match commit_result {
+            Ok(registered) => registered,
+            Err(commit_error) => {
+                if let Some(instrument_ids) = external_order_instrument_ids.as_deref()
+                    && let Err(rollback_error) = self
+                        .node_mut()?
+                        .rollback_external_order_claims(strategy_id, instrument_ids)
+                {
+                    return Err(to_pyruntime_err(format!(
+                        "Failed to add strategy {strategy_id}: {commit_error}; failed to roll back external order claims: {rollback_error}"
+                    )));
+                }
+
+                return Err(to_pyruntime_err(commit_error));
             }
+        };
 
-            return Err(to_pyruntime_err(commit_error));
+        if let Some(event) = event {
+            publish_component_state_changed(&event);
         }
 
         log::info!("Registered Python strategy {strategy_id}");
@@ -1433,7 +1470,13 @@ impl PyLiveNode {
         py: Python,
         config: ImportableStrategyConfig,
     ) -> PyResult<()> {
-        let strategy = self.node_mut()?.import_python_strategy(&config)?;
+        if self.node()?.state() != NodeState::Idle {
+            return Err(to_pyruntime_err(
+                "Cannot add strategy while node is running, add strategies before running the node",
+            ));
+        }
+
+        let strategy = import_python_strategy(&config)?;
         self.py_add_strategy(strategy.bind(py))
     }
 
@@ -1457,14 +1500,8 @@ impl PyLiveNode {
 
         log::debug!("`add_exec_algorithm` with a constructed instance");
 
-        let is_native = self
-            .node_mut()?
-            .kernel_mut()
-            .trader
-            .borrow_mut()
-            .add_native_exec_algorithm_instance(exec_algorithm)?;
-
-        if is_native {
+        let trader = self.node()?.kernel().trader().clone();
+        if Trader::add_native_exec_algorithm_with_callbacks(&trader, exec_algorithm)? {
             return Ok(());
         }
 
@@ -1494,13 +1531,9 @@ impl PyLiveNode {
         })
         .map_err(to_pyruntime_err)?;
 
-        let exec_algorithm_id = self
-            .node_mut()?
-            .kernel_mut()
-            .trader
-            .borrow_mut()
-            .add_py_execution_algorithm_instance(py_exec_algorithm)
-            .map_err(to_pyruntime_err)?;
+        let exec_algorithm_id =
+            Trader::add_py_execution_algorithm_with_callbacks(&trader, py_exec_algorithm)
+                .map_err(to_pyruntime_err)?;
 
         log::info!("Registered Python exec algorithm {exec_algorithm_id}");
         Ok(())
@@ -1513,8 +1546,51 @@ impl PyLiveNode {
         _py: Python,
         config: ImportableExecutionAlgorithmConfig,
     ) -> PyResult<()> {
-        self.node_mut()?
-            .add_python_exec_algorithm_from_config(&config)
+        if self.node()?.is_running() {
+            return Err(to_pyruntime_err(
+                "Cannot add exec algorithm while node is running",
+            ));
+        }
+
+        log::debug!("`add_exec_algorithm_from_config` with: {config:?}");
+
+        let (python_exec_algorithm, config_instance) = create_python_exec_algorithm(&config)?;
+
+        let is_actor_backed = Python::attach(|py| {
+            python_exec_algorithm
+                .bind(py)
+                .is_instance_of::<PyDataActor>()
+        });
+
+        let (node_state, trader) = {
+            let node = self.node()?;
+            if node.is_running() {
+                return Err(to_pyruntime_err(
+                    "Cannot add exec algorithm while node is running",
+                ));
+            }
+
+            (node.state(), node.kernel().trader().clone())
+        };
+
+        if !is_actor_backed && node_state != NodeState::Idle {
+            return Err(to_pyruntime_err(
+                "Cannot add exec algorithm while node is running, add exec algorithms before running the node",
+            ));
+        }
+
+        let (exec_algorithm_id, event) = register_prepared_python_exec_algorithm_ready(
+            &trader,
+            &python_exec_algorithm,
+            config_instance.as_ref(),
+        )?;
+
+        if let Some(event) = event {
+            publish_component_state_changed(&event);
+        }
+
+        log::info!("Registered Python exec algorithm {exec_algorithm_id}");
+        Ok(())
     }
 
     /// Loads and registers one plug-in instance.
@@ -1582,19 +1658,22 @@ impl LiveNode {
         &mut self,
         config: &ImportableStrategyConfig,
     ) -> PyResult<()> {
-        let python_strategy = self.import_python_strategy(config)?;
-        let strategy_id = self
-            .kernel_mut()
-            .trader
-            .borrow_mut()
-            .prepare_python_strategy_instance(&python_strategy)
-            .map_err(to_pyruntime_err)?;
+        if self.state() != NodeState::Idle {
+            return Err(to_pyruntime_err(
+                "Cannot add strategy while node is running, add strategies before running the node",
+            ));
+        }
 
-        Python::attach(|py| -> anyhow::Result<()> {
+        let python_strategy = import_python_strategy(config)?;
+        let trader = self.kernel().trader().clone();
+        let strategy_id =
+            Trader::prepare_python_strategy_instance_with_callbacks(&trader, &python_strategy)
+                .map_err(to_pyruntime_err)?;
+
+        let (external_order_instrument_ids, oms_type) = Python::attach(|py| -> anyhow::Result<_> {
             let bound = python_strategy.bind(py);
             let config_obj = bound
-                .getattr("config")
-                .ok()
+                .getattr_opt("config")?
                 .filter(|config| !config.is_none());
 
             let mut py_strategy_ref = bound
@@ -1608,23 +1687,17 @@ impl LiveNode {
                 py_strategy_ref.set_external_order_instrument_ids(Some(claims))?;
             }
 
-            Ok(())
+            let claims = py_strategy_ref.external_order_instrument_ids()?;
+            drop(py_strategy_ref);
+            let oms_type = config_obj
+                .as_ref()
+                .map_or(Ok(None), extract_strategy_oms_type)?;
+
+            Ok((claims, oms_type))
         })
         .map_err(to_pyruntime_err)?;
 
         // Phase 2: Claim external orders before committing, matching the instance path
-        let external_order_instrument_ids =
-            Python::attach(|py| -> anyhow::Result<Option<Vec<_>>> {
-                let py_strategy = python_strategy.bind(py);
-                let py_strategy_ref = py_strategy
-                    .extract::<PyRef<PyStrategy>>()
-                    .map_err(Into::<PyErr>::into)
-                    .map_err(|e| anyhow::anyhow!("Failed to extract PyStrategy: {e}"))?;
-
-                Ok(py_strategy_ref.external_order_instrument_ids()?)
-            })
-            .map_err(to_pyruntime_err)?;
-
         let external_order_instrument_ids =
             external_order_instrument_ids.filter(|claims| !claims.is_empty());
 
@@ -1634,68 +1707,32 @@ impl LiveNode {
         }
 
         // Phase 3: Register the strategy through the trader's single Python registration path
-        let commit_result = self
-            .kernel_mut()
-            .trader
+        let commit_result = trader
             .borrow_mut()
-            .commit_python_strategy_instance(&python_strategy);
+            .commit_python_strategy_ready(&python_strategy, oms_type);
 
-        if let Err(commit_error) = commit_result {
-            if let Some(instrument_ids) = external_order_instrument_ids.as_deref()
-                && let Err(rollback_error) =
-                    self.rollback_external_order_claims(strategy_id, instrument_ids)
-            {
-                return Err(to_pyruntime_err(format!(
-                    "Failed to add strategy {strategy_id}: {commit_error}; failed to roll back external order claims: {rollback_error}"
-                )));
+        let (_, event) = match commit_result {
+            Ok(registered) => registered,
+            Err(commit_error) => {
+                if let Some(instrument_ids) = external_order_instrument_ids.as_deref()
+                    && let Err(rollback_error) =
+                        self.rollback_external_order_claims(strategy_id, instrument_ids)
+                {
+                    return Err(to_pyruntime_err(format!(
+                        "Failed to add strategy {strategy_id}: {commit_error}; failed to roll back external order claims: {rollback_error}"
+                    )));
+                }
+
+                return Err(to_pyruntime_err(commit_error));
             }
+        };
 
-            return Err(to_pyruntime_err(commit_error));
+        if let Some(event) = event {
+            publish_component_state_changed(&event);
         }
 
         log::info!("Registered Python strategy {strategy_id}");
         Ok(())
-    }
-
-    fn import_python_strategy(&self, config: &ImportableStrategyConfig) -> PyResult<Py<PyAny>> {
-        if self.state() != NodeState::Idle {
-            return Err(to_pyruntime_err(
-                "Cannot add strategy while node is running, add strategies before running the node",
-            ));
-        }
-
-        log::debug!("`add_strategy_from_config` with: {config:?}");
-
-        let parts: Vec<&str> = config.strategy_path.split(':').collect();
-        if parts.len() != 2 {
-            return Err(to_pyvalue_err(
-                "strategy_path must be in format 'module.path:ClassName'",
-            ));
-        }
-
-        let (module_name, class_name) = (parts[0], parts[1]);
-        log::info!("Importing strategy from module: {module_name} class: {class_name}");
-
-        Python::attach(|py| -> anyhow::Result<_> {
-            let strategy_module = py
-                .import(module_name)
-                .map_err(|e| anyhow::anyhow!("Failed to import module {module_name}: {e}"))?;
-            let strategy_class = strategy_module
-                .getattr(class_name)
-                .map_err(|e| anyhow::anyhow!("Failed to get class {class_name}: {e}"))?;
-
-            let config_instance = create_config_instance(py, &config.config_path, &config.config)?;
-            let python_strategy = if let Some(config_obj) = config_instance {
-                strategy_class.call1((config_obj,))?
-            } else {
-                strategy_class.call0()?
-            };
-
-            log::debug!("Created Python strategy instance: {python_strategy:?}");
-
-            Ok(python_strategy.unbind())
-        })
-        .map_err(to_pyruntime_err)
     }
 
     // panics-doc-ok
@@ -1741,66 +1778,102 @@ impl LiveNode {
             ));
         }
 
-        let is_native = Python::attach(|py| {
-            self.kernel_mut()
-                .trader
-                .borrow_mut()
-                .add_native_exec_algorithm_instance(python_exec_algorithm.bind(py))
-        })?;
+        let (exec_algorithm_id, event) = register_prepared_python_exec_algorithm_ready(
+            self.kernel().trader(),
+            &python_exec_algorithm,
+            config_instance.as_ref(),
+        )?;
 
-        if is_native {
-            return Ok(());
+        if let Some(event) = event {
+            publish_component_state_changed(&event);
         }
-
-        let (py_execution_algorithm, actor_id) = Python::attach(|py| {
-            prepare_python_exec_algorithm(
-                python_exec_algorithm.bind(py),
-                config_instance.as_ref().map(|config| config.bind(py)),
-            )
-        })
-        .map_err(to_pyruntime_err)?;
-
-        let exec_algorithm_id = if let Some(py_execution_algorithm) = py_execution_algorithm {
-            self.kernel_mut()
-                .trader
-                .borrow_mut()
-                .add_py_execution_algorithm_instance(py_execution_algorithm)
-                .map_err(to_pyruntime_err)?
-        } else {
-            // Phase 2: Register the DataActor-backed algorithm through the trader's single Python
-            // registration path
-            self.kernel_mut()
-                .trader
-                .borrow_mut()
-                .add_python_exec_algorithm_instance(&python_exec_algorithm, actor_id)
-                .map_err(to_pyruntime_err)?
-        };
 
         log::info!("Registered Python exec algorithm {exec_algorithm_id}");
         Ok(())
     }
 }
 
+fn import_python_strategy(config: &ImportableStrategyConfig) -> PyResult<Py<PyAny>> {
+    log::debug!("`add_strategy_from_config` with: {config:?}");
+
+    let parts: Vec<&str> = config.strategy_path.split(':').collect();
+    if parts.len() != 2 {
+        return Err(to_pyvalue_err(
+            "strategy_path must be in format 'module.path:ClassName'",
+        ));
+    }
+
+    let (module_name, class_name) = (parts[0], parts[1]);
+    log::info!("Importing strategy from module: {module_name} class: {class_name}");
+
+    Python::attach(|py| -> anyhow::Result<_> {
+        let strategy_module = py
+            .import(module_name)
+            .map_err(|e| anyhow::anyhow!("Failed to import module {module_name}: {e}"))?;
+        let strategy_class = strategy_module
+            .getattr(class_name)
+            .map_err(|e| anyhow::anyhow!("Failed to get class {class_name}: {e}"))?;
+
+        let config_instance = create_config_instance(py, &config.config_path, &config.config)?;
+        let python_strategy = if let Some(config_obj) = config_instance {
+            strategy_class.call1((config_obj,))?
+        } else {
+            strategy_class.call0()?
+        };
+
+        log::debug!("Created Python strategy instance: {python_strategy:?}");
+
+        Ok(python_strategy.unbind())
+    })
+    .map_err(to_pyruntime_err)
+}
+
+fn register_prepared_python_exec_algorithm_ready(
+    trader: &Rc<RefCell<Trader>>,
+    python_exec_algorithm: &Py<PyAny>,
+    config_instance: Option<&Py<PyAny>>,
+) -> PyResult<(ExecAlgorithmId, Option<ComponentStateChanged>)> {
+    if let Some(registered) = Python::attach(|py| {
+        trader
+            .borrow_mut()
+            .register_native_exec_algorithm_ready(python_exec_algorithm.bind(py))
+    })? {
+        return Ok(registered);
+    }
+
+    let (py_execution_algorithm, actor_id) = Python::attach(|py| {
+        prepare_python_exec_algorithm(
+            python_exec_algorithm.bind(py),
+            config_instance.map(|config| config.bind(py)),
+        )
+    })
+    .map_err(to_pyruntime_err)?;
+
+    if let Some(py_execution_algorithm) = py_execution_algorithm {
+        trader
+            .borrow_mut()
+            .register_py_execution_algorithm_ready(py_execution_algorithm)
+            .map_err(to_pyruntime_err)
+    } else {
+        // Register the DataActor-backed algorithm through the trader's single Python
+        // registration path
+        trader
+            .borrow_mut()
+            .register_python_exec_algorithm_ready(python_exec_algorithm, actor_id)
+            .map_err(to_pyruntime_err)
+    }
+}
+
 impl PyLiveNode {
     fn register_python_actor(&self, actor: &Py<PyAny>, actor_id: ActorId) -> PyResult<()> {
-        if self
-            .node()?
-            .kernel()
-            .trader
-            .borrow()
-            .actor_ids()
-            .contains(&actor_id)
-        {
+        let trader = self.node()?.kernel().trader().clone();
+        if trader.borrow().actor_ids().contains(&actor_id) {
             return Err(to_pyruntime_err(format!(
                 "Actor '{actor_id}' is already registered"
             )));
         }
 
-        self.node_mut()?
-            .kernel_mut()
-            .trader
-            .borrow_mut()
-            .add_python_actor_instance(actor, actor_id)
+        Trader::add_python_actor_with_callbacks(&trader, actor, actor_id)
             .map_err(to_pyruntime_err)?;
 
         log::info!("Registered Python actor {actor_id}");
@@ -2177,6 +2250,23 @@ fn extract_external_order_instrument_ids_config_attr(
         .collect::<anyhow::Result<Vec<_>>>()?;
 
     Ok(Some(claims))
+}
+
+#[cfg(feature = "examples")]
+struct ReadyLiveNodeStrategyHost<'a> {
+    node: &'a mut LiveNode,
+    event: Option<ComponentStateChanged>,
+}
+
+#[cfg(feature = "examples")]
+impl NativeStrategyHost for ReadyLiveNodeStrategyHost<'_> {
+    fn add_native_strategy<T>(&mut self, strategy: T) -> anyhow::Result<()>
+    where
+        T: Strategy + StrategyNative + DataActorNative + Component + Debug + 'static,
+    {
+        self.event = self.node.register_strategy_ready(strategy)?;
+        Ok(())
+    }
 }
 
 #[cfg(feature = "examples")]

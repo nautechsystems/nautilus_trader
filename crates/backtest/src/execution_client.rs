@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -64,7 +64,6 @@ pub struct BacktestExecutionClient {
     /// and drained by the engine after the execute borrow is released.
     queued_events: Rc<RefCell<DispatchQueue<OrderEventAny>>>,
     routing: bool,
-    _frozen_account: bool,
 }
 
 impl Debug for BacktestExecutionClient {
@@ -86,10 +85,8 @@ impl BacktestExecutionClient {
         cache: Rc<RefCell<Cache>>,
         clock: Rc<RefCell<dyn Clock>>,
         routing: Option<bool>,
-        frozen_account: Option<bool>,
     ) -> Self {
         let routing = routing.unwrap_or(false);
-        let frozen_account = frozen_account.unwrap_or(false);
         let exchange_id = exchange.borrow().id;
         let account_type = exchange.borrow().account_type;
         let base_currency = exchange.borrow().base_currency;
@@ -115,7 +112,6 @@ impl BacktestExecutionClient {
             clock,
             queued_events: Rc::new(RefCell::new(DispatchQueue::new())),
             routing,
-            _frozen_account: frozen_account,
         }
     }
 
@@ -129,16 +125,6 @@ impl BacktestExecutionClient {
         } else {
             log::error!("{method}: SimulatedExchange has been dropped");
         }
-    }
-
-    /// Drain buffered order events, sending each to the exec engine.
-    pub fn drain_queued_events(&self) {
-        DispatchQueue::drain(&self.queued_events, |events| {
-            let endpoint = MessagingSwitchboard::exec_engine_process();
-            for event in events {
-                msgbus::send_order_event(endpoint, event);
-            }
-        });
     }
 
     // The engine delivers callbacks in `send` after each event; an error drops the unsent events
@@ -306,11 +292,7 @@ impl ExecutionClient for BacktestExecutionClient {
 mod tests {
     use std::{cell::RefCell, rc::Rc};
 
-    use nautilus_common::{
-        cache::Cache,
-        clock::VirtualClock,
-        msgbus::{self, MessagingSwitchboard, typed_handler::TypedIntoHandler},
-    };
+    use nautilus_common::{cache::Cache, clock::VirtualClock};
     use nautilus_core::{DurationNanos, UUID4};
     use nautilus_execution::models::{
         fee::{FeeModelAny, MakerTakerFeeModel},
@@ -358,7 +340,6 @@ mod tests {
             cache,
             clock,
             None,
-            None,
         );
 
         (client, exchange)
@@ -380,7 +361,7 @@ mod tests {
     }
 
     #[rstest]
-    fn test_drain_queued_events_defers_events_enqueued_during_dispatch() {
+    fn test_try_drain_queued_events_defers_events_enqueued_during_dispatch() {
         let (client, _exchange) = setup_client_with_latency();
 
         let event = |id| {
@@ -397,26 +378,30 @@ mod tests {
         enqueue(first.clone());
         enqueue(second.clone());
 
-        let received = Rc::new(RefCell::new(Vec::new()));
-        let observed = Rc::clone(&received);
+        let mut received = Vec::new();
         let trigger = first.clone();
         let follow_up = deferred.clone();
-        msgbus::register_order_event_endpoint(
-            MessagingSwitchboard::exec_engine_process(),
-            TypedIntoHandler::from(move |event| {
+        client
+            .try_drain_queued_events(|event| {
                 if event == trigger {
                     enqueue(follow_up.clone());
                 }
 
-                observed.borrow_mut().push(event);
-            }),
-        );
+                received.push(event);
+                Ok::<(), ()>(())
+            })
+            .unwrap();
 
-        client.drain_queued_events();
-        let first_batch = received.borrow().clone();
-        client.drain_queued_events();
+        let first_batch = received.clone();
+
+        client
+            .try_drain_queued_events(|event| {
+                received.push(event);
+                Ok::<(), ()>(())
+            })
+            .unwrap();
 
         assert_eq!(first_batch, [first.clone(), second.clone()]);
-        assert_eq!(*received.borrow(), [first, second, deferred]);
+        assert_eq!(received, [first, second, deferred]);
     }
 }

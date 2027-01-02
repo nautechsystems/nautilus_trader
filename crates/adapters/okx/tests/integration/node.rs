@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -1320,6 +1320,652 @@ async fn reconciliation_recovers_missing_private_fills(
     );
 }
 
+#[rstest]
+#[case::older_size("10", "0.052", false)]
+#[case::older_price("20", "0.050", false)]
+#[case::older_after_reconnect("10", "0.050", true)]
+#[tokio::test]
+async fn older_limit_update_keeps_confirmed_amendment(
+    #[case] older_size: &str,
+    #[case] older_price: &str,
+    #[case] reconnect: bool,
+) {
+    let mut sequence = vec![
+        limit_update(LIVE_ORDER, "10", "0.050", 0, ("0", "")),
+        limit_update(FIRST_TRADE, "10", "0.050", 1, ("-0.03", "-0.03")),
+        limit_update(AFTER_FIRST_TRADE, "20", "0.052", 20, ("-0.03", "")),
+    ];
+
+    if reconnect {
+        sequence.push(Value::Null);
+    }
+
+    sequence.extend([
+        limit_update(
+            AFTER_FIRST_TRADE,
+            older_size,
+            older_price,
+            12,
+            ("-0.03", ""),
+        ),
+        limit_update(
+            ("partially_filled", "2", "7", "0.046", "10", "0.0457"),
+            "20",
+            "0.052",
+            30,
+            ("-0.10", "-0.07"),
+        ),
+        limit_update(
+            ("filled", "3", "10", "0.048", "20", "0.04685"),
+            "20",
+            "0.052",
+            40,
+            ("-0.20", "-0.10"),
+        ),
+    ]);
+    let (_, events, cache) = run_orders(vec![regular_limit_buy()], sequence).await;
+
+    assert_eq!(
+        events,
+        [
+            "accepted",
+            "filled 1 3.00 @ 0.04500 fee 0.03000000 USDC",
+            "updated 20.00 base @ 0.05200",
+            "filled 2 7.00 @ 0.04600 fee 0.07000000 USDC",
+            "filled 3 10.00 @ 0.04800 fee 0.10000000 USDC",
+        ],
+    );
+    let cache = cache.borrow();
+    assert_eq!(
+        cache
+            .order(&ClientOrderId::from(CLIENT_ORDER_ID))
+            .unwrap()
+            .price(),
+        Some(Price::from("0.05200"))
+    );
+    assert_order(
+        &cache,
+        QUOTE_ORDER_IDS,
+        (OrderStatus::Filled, "20", "20"),
+        Some((PositionSide::Long, "20")),
+    );
+}
+
+#[tokio::test]
+async fn replay_with_lower_fill_keeps_cumulative_commission() {
+    let sequence = vec![
+        limit_update(LIVE_ORDER, "10", "0.050", 0, ("0", "")),
+        limit_update(FIRST_TRADE, "10", "0.050", 1, ("-0.03", "-0.03")),
+        limit_update(AFTER_FIRST_TRADE, "20", "0.050", 20, ("-0.03", "")),
+        limit_update(
+            ("partially_filled", "2", "7", "0.046", "10", "0.0457"),
+            "20",
+            "0.050",
+            30,
+            ("-0.10", "-0.07"),
+        ),
+        limit_update(FIRST_TRADE, "10", "0.050", 60, ("-0.03", "-0.03")),
+        limit_update(
+            ("partially_filled", "", "0", "", "10", "0.0457"),
+            "20",
+            "0.052",
+            35,
+            ("-0.10", ""),
+        ),
+        limit_update(
+            ("filled", "3", "10", "0.048", "20", "0.04685"),
+            "20",
+            "0.052",
+            40,
+            ("-0.20", ""),
+        ),
+    ];
+    let (_, events, cache) = run_orders(vec![regular_limit_buy()], sequence).await;
+
+    assert_eq!(
+        events,
+        [
+            "accepted",
+            "filled 1 3.00 @ 0.04500 fee 0.03000000 USDC",
+            "updated 20.00 base @ 0.05000",
+            "filled 2 7.00 @ 0.04600 fee 0.07000000 USDC",
+            "updated 20.00 base @ 0.05200",
+            "filled 3 10.00 @ 0.04800 fee 0.10000000 USDC",
+        ],
+    );
+    assert_order(
+        &cache.borrow(),
+        QUOTE_ORDER_IDS,
+        (OrderStatus::Filled, "20", "20"),
+        Some((PositionSide::Long, "20")),
+    );
+}
+
+#[rstest]
+#[case::below_total(false)]
+#[case::above_total(true)]
+#[tokio::test]
+async fn late_limit_fill_preserves_terms_and_close_deltas(
+    #[case] above_total: bool,
+    #[values(false, true)] without_fill_size: bool,
+) {
+    let first = limit_update(FIRST_TRADE, "10", "0.050", 10, ("-0.03", "-0.03"));
+    let second = limit_update(
+        ("partially_filled", "2", "6", "0.046", "9", "0.04567"),
+        "10",
+        "0.050",
+        11,
+        ("-0.09", "-0.06"),
+    );
+
+    let (seen, late, before, before_fee) = if above_total {
+        (first, second, "3", "-0.03")
+    } else {
+        (second, first, "9", "-0.09")
+    };
+
+    let (final_size, final_fee) = if without_fill_size {
+        ("", "-0.16")
+    } else {
+        ("11", "")
+    };
+
+    let mut invalid_fee = late.clone();
+    invalid_fee["data"][0]["fillFee"] = json!("20000000000000");
+
+    let sequence = vec![
+        limit_update(LIVE_ORDER, "10", "0.050", 0, ("0", "")),
+        seen,
+        limit_update(
+            ("partially_filled", "", "0", "", before, "0.04567"),
+            "20",
+            "0.052",
+            30,
+            (before_fee, ""),
+        ),
+        invalid_fee,
+        limit_update(
+            ("partially_filled", "", "0", "", before, "0.04567"),
+            "20",
+            "0.053",
+            32,
+            (before_fee, ""),
+        ),
+        late.clone(),
+        late,
+        limit_update(
+            ("partially_filled", "", "0", "", "9", "0.04567"),
+            "10",
+            "0.050",
+            21,
+            ("-0.09", ""),
+        ),
+        limit_update(
+            ("filled", "3", final_size, "0.048", "20", "0.04695"),
+            "20",
+            "0.053",
+            40,
+            ("-0.25", final_fee),
+        ),
+    ];
+    let (_, events, cache) = run_orders(vec![regular_limit_buy()], sequence).await;
+
+    let trades = [
+        "filled 1 3.00 @ 0.04500 fee 0.03000000 USDC",
+        "filled 2 6.00 @ 0.04600 fee 0.06000000 USDC",
+    ];
+
+    let (seen, late) = if above_total {
+        (trades[0], trades[1])
+    } else {
+        (trades[1], trades[0])
+    };
+
+    assert_eq!(
+        events,
+        [
+            "accepted",
+            seen,
+            "updated 20.00 base @ 0.05200",
+            "updated 20.00 base @ 0.05300",
+            late,
+            "filled 3 11.00 @ 0.04800 fee 0.16000000 USDC"
+        ],
+    );
+    assert_order(
+        &cache.borrow(),
+        QUOTE_ORDER_IDS,
+        (OrderStatus::Filled, "20", "20"),
+        Some((PositionSide::Long, "20")),
+    );
+}
+
+#[rstest]
+#[case::equal_time("partially_filled", false, OrderStatus::Accepted)]
+#[case::other_venue_id("live", true, OrderStatus::Accepted)]
+#[case::canceled("canceled", false, OrderStatus::Canceled)]
+#[case::mmp_canceled("mmp_canceled", false, OrderStatus::Canceled)]
+#[case::filled("filled", false, OrderStatus::Filled)]
+#[tokio::test]
+async fn regular_order_updates_outside_replay_rule_apply(
+    #[case] status: &'static str,
+    #[case] different_venue: bool,
+    #[case] expected_status: OrderStatus,
+) {
+    let other_venue_id = "4231531267000594002";
+
+    let ts = if status == "partially_filled" { 20 } else { 12 };
+
+    let mut changed = if expected_status == OrderStatus::Filled {
+        limit_update(
+            (status, "1", "20", "0.048", "20", "0.048"),
+            "20",
+            "0.052",
+            ts,
+            ("-0.20", "-0.20"),
+        )
+    } else {
+        limit_update((status, "", "0", "", "0", ""), "15", "0.049", ts, ("0", ""))
+    };
+
+    if different_venue {
+        changed["data"][0]["ordId"] = json!(other_venue_id);
+    }
+
+    let sequence = vec![
+        limit_update(LIVE_ORDER, "10", "0.05", 0, ("0", "")),
+        limit_update(LIVE_ORDER, "20", "0.052", 20, ("0", "")),
+        changed,
+    ];
+    let (_, events, cache) = run_orders(vec![regular_limit_buy()], sequence).await;
+
+    let (ending, size, filled, position) = match expected_status {
+        OrderStatus::Filled => (
+            "filled 1 20.00 @ 0.04800 fee 0.20000000 USDC",
+            "20",
+            "20",
+            Some((PositionSide::Long, "20")),
+        ),
+        OrderStatus::Canceled => ("canceled", "20", "0", None),
+        _ => ("updated 15.00 base @ 0.04900", "15", "0", None),
+    };
+
+    let venue_id = if different_venue {
+        other_venue_id
+    } else {
+        QUOTE_ORDER_IDS.1
+    };
+
+    assert_eq!(events, ["accepted", "updated 20.00 base @ 0.05200", ending]);
+    assert_order(
+        &cache.borrow(),
+        (CLIENT_ORDER_ID, venue_id),
+        (expected_status, size, filled),
+        position,
+    );
+}
+
+#[rstest]
+#[case::resend_then_late(&[1, 3, 1, 2, 4], [1, 3, 2, 4])]
+#[case::two_late(&[1, 4, 2, 3], [1, 4, 2, 3])]
+#[case::two_late_reversed(&[1, 4, 3, 2], [1, 4, 3, 2])]
+#[tokio::test]
+async fn regular_market_order_applies_all_late_trades(
+    #[case] order: &[usize],
+    #[case] expected: [usize; 4],
+    #[values(false, true)] quote_sized: bool,
+) {
+    let size = if quote_sized { "2" } else { "70" };
+    let market = market_replay_updates(quote_sized, size);
+    let sequence = std::iter::once(market[0].clone())
+        .chain(order.iter().map(|&trade| market[trade].clone()))
+        .chain(std::iter::once(market[5].clone()))
+        .collect();
+    let submitted = quote_order_builder(OrderType::Market, OrderSide::Sell)
+        .quantity(Quantity::from(size))
+        .quote_quantity(quote_sized)
+        .build();
+    let (_, events, cache) = run_orders(vec![submitted], sequence).await;
+
+    assert_market_replay(&events, &cache.borrow(), expected);
+}
+
+#[rstest]
+#[case::missing(false)]
+#[case::repaired(true)]
+#[tokio::test]
+async fn regular_market_order_recovers_missing_late_commission(#[case] repaired: bool) {
+    let market = market_replay_updates(false, "70");
+    let mut missing = market[3].clone();
+    missing["data"][0]["fillFee"] = json!("");
+    let mut sequence = vec![
+        market[0].clone(),
+        market[1].clone(),
+        market[4].clone(),
+        market[2].clone(),
+        missing,
+    ];
+
+    if repaired {
+        sequence.extend([market[3].clone(), market[3].clone(), market[5].clone()]);
+    }
+
+    let submitted = quote_order_builder(OrderType::Market, OrderSide::Sell)
+        .quantity(Quantity::from("70"))
+        .quote_quantity(false)
+        .build();
+    let (_, events, cache) = run_orders(vec![submitted], sequence).await;
+
+    let cache = cache.borrow();
+    if repaired {
+        assert_market_replay(&events, &cache, [1, 4, 2, 3]);
+    } else {
+        assert_eq!(
+            events,
+            [
+                "accepted",
+                "filled 1 10.00 @ 0.05100 fee 0.01000000 USDC",
+                "filled 4 25.00 @ 0.01900 fee 0.04000000 USDC",
+                "filled 2 10.00 @ 0.04900 fee 0.02000000 USDC",
+            ]
+        );
+        assert_order(
+            &cache,
+            QUOTE_ORDER_IDS,
+            (OrderStatus::PartiallyFilled, "70", "45"),
+            Some((PositionSide::Short, "45")),
+        );
+    }
+}
+
+#[rstest]
+#[case::charge(false, "filled 2 10.00 @ 0.04900 fee 0.02000000 USDC")]
+#[case::rebate(true, "filled 2 10.00 @ 0.04900 fee -0.01000000 USDC")]
+#[tokio::test]
+async fn regular_market_order_applies_late_first_fill_without_fee(
+    #[case] later_rebate: bool,
+    #[case] later_fill: &str,
+) {
+    let mut market = market_replay_updates(false, "70");
+    market[1]["data"][0]["fillFee"] = json!("");
+    market[1]["data"][0]["fillFeeCcy"] = json!("");
+
+    if later_rebate {
+        market[2]["data"][0]["fillFee"] = json!("0.01");
+        market[2]["data"][0]["fee"] = json!("0");
+        market[3]["data"][0]["fee"] = json!("-0.03");
+        market[4]["data"][0]["fee"] = json!("-0.07");
+        market[5]["data"][0]["fee"] = json!("-0.07");
+    }
+
+    let sequence = [0, 2, 1, 3, 4, 5]
+        .into_iter()
+        .map(|index| market[index].clone())
+        .collect();
+    let submitted = quote_order_builder(OrderType::Market, OrderSide::Sell)
+        .quantity(Quantity::from("70"))
+        .quote_quantity(false)
+        .build();
+    let (_, events, cache) = run_orders(vec![submitted], sequence).await;
+
+    assert_eq!(
+        events,
+        [
+            "accepted",
+            later_fill,
+            "filled 1 10.00 @ 0.05100 fee 0.01000000 USDC",
+            "filled 3 25.00 @ 0.02100 fee 0.03000000 USDC",
+            "filled 4 25.00 @ 0.01900 fee 0.04000000 USDC",
+        ]
+    );
+    assert_order(
+        &cache.borrow(),
+        QUOTE_ORDER_IDS,
+        (OrderStatus::Filled, "70", "70"),
+        Some((PositionSide::Short, "70")),
+    );
+}
+
+#[rstest]
+#[case::first_fill_after_live(false)]
+#[case::late_fill_after_resize_without_target(true)]
+#[tokio::test]
+async fn older_quote_fill_restates_quantity_before_the_trade(#[case] resize: bool) {
+    let market = market_replay_updates(true, "2");
+    let sequence = if resize {
+        let mut amendment = market[0].clone();
+        let row = &mut amendment["data"][0];
+        row["uTime"] = json!("1798611859016");
+        row["sz"] = json!("3.003");
+        row["accFillSz"] = json!("45");
+        row["fee"] = json!("-0.06");
+        row.as_object_mut().unwrap().remove("tgtCcy");
+
+        let mut sequence = vec![
+            market[0].clone(),
+            market[1].clone(),
+            market[3].clone(),
+            amendment,
+            market[2].clone(),
+            market[4].clone(),
+            market[5].clone(),
+        ];
+
+        for frame in &mut sequence[5..] {
+            frame["data"][0]["sz"] = json!("3.003");
+        }
+
+        sequence
+    } else {
+        let mut sequence = market;
+        sequence[0]["data"][0]["uTime"] = json!("1798611859014");
+        sequence
+    };
+
+    let (_, events, cache) = run_orders(vec![quote_order(OrderSide::Sell, "2.00")], sequence).await;
+
+    let expected = if resize { [1, 3, 2, 4] } else { [1, 2, 3, 4] };
+    assert_market_replay(&events, &cache.borrow(), expected);
+
+    let expected_before_late_fill = if resize {
+        "updated 60.06 base"
+    } else {
+        "updated 39.22 base"
+    };
+
+    let first_late_fill = if resize { "filled 2 " } else { "filled 1 " };
+    let index = events
+        .iter()
+        .position(|event| event.starts_with(first_late_fill))
+        .unwrap();
+    assert_eq!(events[index - 1], expected_before_late_fill);
+}
+
+type OrderPush = (
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+);
+
+const LIVE_ORDER: OrderPush = ("live", "", "0", "", "0", "");
+const FIRST_TRADE: OrderPush = ("partially_filled", "1", "3", "0.045", "3", "0.045");
+const AFTER_FIRST_TRADE: OrderPush = ("partially_filled", "", "0", "", "3", "0.045");
+
+fn limit_update(
+    fields: OrderPush,
+    size: &str,
+    price: &str,
+    offset_ms: u64,
+    (fee, fill_fee): (&str, &str),
+) -> Value {
+    let time = (1_798_611_859_010 + offset_ms).to_string();
+    updates(
+        &[fields],
+        &[
+            ("ordType", "limit"),
+            ("px", price),
+            ("sz", size),
+            ("tgtCcy", "base_ccy"),
+            ("feeCcy", "USDC"),
+            ("fee", fee),
+            ("fillFee", fill_fee),
+            ("uTime", &time),
+        ],
+    )
+    .remove(0)
+}
+
+fn regular_limit_buy() -> OrderAny {
+    quote_order_builder(OrderType::Limit, OrderSide::Buy)
+        .quote_quantity(false)
+        .quantity(Quantity::from("10.00"))
+        .price(Price::from("0.05000"))
+        .build()
+}
+
+fn market_replay_updates(quote_sized: bool, size: &str) -> Vec<Value> {
+    const MARKET_PUSHES: [OrderPush; 6] = [
+        LIVE_ORDER,
+        ("partially_filled", "1", "10", "0.051", "10", "0.051"),
+        ("partially_filled", "2", "10", "0.049", "20", "0.050"),
+        ("partially_filled", "3", "25", "0.021", "45", "0.0338889"),
+        ("partially_filled", "4", "25", "0.019", "70", "0.02857143"),
+        ("filled", "", "0", "", "70", "0.02857143"),
+    ];
+    const FEES: [(&str, &str); 6] = [
+        ("0", ""),
+        ("-0.01", "-0.01"),
+        ("-0.03", "-0.02"),
+        ("-0.06", "-0.03"),
+        ("-0.10", "-0.04"),
+        ("-0.10", ""),
+    ];
+
+    let unit = if quote_sized { "quote_ccy" } else { "base_ccy" };
+    MARKET_PUSHES
+        .iter()
+        .zip(FEES)
+        .enumerate()
+        .map(|(index, (push, (fee, fill_fee)))| {
+            let ts = (1_798_611_859_011 + index as u64).to_string();
+            updates(
+                &[*push],
+                &[
+                    ("side", "sell"),
+                    ("sz", size),
+                    ("tgtCcy", unit),
+                    ("feeCcy", "USDC"),
+                    ("fee", fee),
+                    ("fillFee", fill_fee),
+                    ("uTime", &ts),
+                ],
+            )
+            .remove(0)
+        })
+        .collect()
+}
+
+fn assert_market_replay(events: &[String], cache: &Cache, trade_order: [usize; 4]) {
+    let trades = [
+        "filled 1 10.00 @ 0.05100 fee 0.01000000 USDC",
+        "filled 2 10.00 @ 0.04900 fee 0.02000000 USDC",
+        "filled 3 25.00 @ 0.02100 fee 0.03000000 USDC",
+        "filled 4 25.00 @ 0.01900 fee 0.04000000 USDC",
+    ];
+
+    let expected = trade_order.map(|trade| trades[trade - 1]);
+    let fills: Vec<_> = events
+        .iter()
+        .filter(|event| event.starts_with("filled "))
+        .collect();
+    assert_eq!(
+        events.iter().filter(|event| *event == "accepted").count(),
+        1
+    );
+    assert_eq!(fills, expected);
+    assert_order(
+        cache,
+        QUOTE_ORDER_IDS,
+        (OrderStatus::Filled, "70", "70"),
+        Some((PositionSide::Short, "70")),
+    );
+}
+
+#[tokio::test]
+async fn startup_restored_order_keeps_confirmed_amendment_after_replay() {
+    let (addr, venue) = start_venue(None).await;
+    let now = get_atomic_clock_realtime().get_time_ms();
+    let mut live = venue_update(false, now);
+    live["data"][0]["uTime"] = json!(now.to_string());
+    *venue.order_response.lock().await =
+        Some(json!({"code": "0", "msg": "", "data": live["data"]}));
+
+    let mut node = build_okx_node(
+        addr,
+        LiveExecutionEngineConfig {
+            reconciliation_startup_delay_secs: 0.0,
+            ..Default::default()
+        },
+        |_| {},
+    )
+    .unwrap();
+
+    let cache = Rc::clone(&node.kernel().cache);
+    let handle = node.handle();
+    let cid = ClientOrderId::from(CLIENT_ORDER_ID);
+    let total = Quantity::from("0.00200000");
+
+    let mut resized = live.clone();
+    resized["data"][0]["uTime"] = json!((now + 2).to_string());
+    resized["data"][0]["sz"] = json!("0.00200000");
+    resized["data"][0]["px"] = json!("51000.0");
+    let mut fill = venue_update(true, now);
+    fill["data"][0]["uTime"] = json!((now + 3).to_string());
+    fill["data"][0]["sz"] = json!("0.00200000");
+    fill["data"][0]["px"] = json!("51000.0");
+    fill["data"][0]["accFillSz"] = json!("0.00200000");
+    fill["data"][0]["fillSz"] = json!("0.00200000");
+
+    let driver = async {
+        wait_until_async(|| async { handle.state().is_running() }, DEADLINE).await;
+        let status = cache.borrow().order(&cid).unwrap().status();
+        assert_eq!(status, OrderStatus::Accepted);
+
+        for frame in [live.clone(), resized, live, fill] {
+            venue.updates.send(frame).unwrap();
+        }
+
+        wait_until_async(
+            || async { cache.borrow().order(&cid).unwrap().filled_qty() == total },
+            DEADLINE,
+        )
+        .await;
+        handle.stop();
+    };
+
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::join!(node.run(), driver)
+    })
+    .await
+    .unwrap();
+
+    result.unwrap();
+
+    let cache = cache.borrow();
+    let order = cache.order(&cid).unwrap();
+    assert_eq!(order.status(), OrderStatus::Filled);
+    assert_eq!(order.quantity(), total);
+    assert_eq!(order.price(), Some(Price::from("51000.0")));
+    assert_eq!(order.trade_ids(), [&TradeId::from("1518905531")]);
+    assert_eq!(
+        order.commissions().get(&Currency::USD()),
+        Some(&Money::from("0.05 USD"))
+    );
+}
+
 #[tokio::test]
 async fn reconciliation_preserves_amendment_during_fill_collection() {
     let (addr, venue) = start_venue(None).await;
@@ -2247,6 +2893,44 @@ async fn base_sized_trigger_order_fills_keep_quantity(
     );
 }
 
+#[tokio::test]
+async fn earlier_conditional_child_update_applies_size() {
+    let mut sequence = updates(
+        &[
+            LIVE_ORDER,
+            LIVE_ORDER,
+            ("filled", "1", "30", "0.0467", "30", "0.0467"),
+        ],
+        &[
+            ("sz", "30"),
+            ("tgtCcy", "base_ccy"),
+            ("clOrdId", ""),
+            ("algoId", ALGO_ORDER_ID),
+            ("algoClOrdId", CLIENT_ORDER_ID),
+        ],
+    );
+    sequence[0]["data"][0]["sz"] = json!("42.82");
+    sequence[0]["data"][0]["uTime"] = json!("1798611859013");
+    let order = base_order(OrderType::StopMarket, OrderSide::Buy);
+    let (_, events, cache) = run_orders(vec![order], sequence).await;
+
+    assert_eq!(
+        events,
+        [
+            "accepted",
+            "updated 42.82 base",
+            "updated 30.00 base",
+            "filled 1 30.00 @ 0.04670 fee 0.00000000 DOGE"
+        ]
+    );
+    assert_order(
+        &cache.borrow(),
+        QUOTE_ORDER_IDS,
+        (OrderStatus::Filled, "30", "30"),
+        Some((PositionSide::Long, "30")),
+    );
+}
+
 #[rstest]
 #[tokio::test]
 async fn quote_sized_order_list_fills_apply_in_base_units() {
@@ -2532,7 +3216,6 @@ fn describe_event(event: &OrderEventAny) -> Option<String> {
     match event {
         OrderEventAny::Accepted(_) => Some("accepted".to_string()),
         OrderEventAny::Updated(event) => {
-            assert_eq!(event.price, None);
             assert!(!event.reconciliation);
 
             let unit = if event.is_quote_quantity {
@@ -2541,7 +3224,10 @@ fn describe_event(event: &OrderEventAny) -> Option<String> {
                 "base"
             };
 
-            Some(format!("updated {} {unit}", event.quantity))
+            let price = event
+                .price
+                .map_or_else(String::new, |price| format!(" @ {price}"));
+            Some(format!("updated {} {unit}{price}", event.quantity))
         }
         OrderEventAny::Filled(event) => Some(format!(
             "filled {} {} @ {} fee {}",

@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -34,6 +34,7 @@ use pyo3::{IntoPyObjectExt, prelude::*, pyclass::CompareOp, types::PyDict};
 use crate::{
     data::order::{BookOrder, OrderId},
     enums::OrderSide,
+    orderbook::BookIntegrityError,
     python::{common::PY_MODULE_MODEL, types::fixed::FloatArithmetic},
     types::{Price, Quantity},
 };
@@ -110,6 +111,10 @@ impl BookOrder {
     /// Returns the signed order size as `f64`, positive for buys, negative for sells.
     #[pyo3(name = "signed_size")]
     fn py_signed_size(&self) -> PyResult<f64> {
+        if self.side.is_none() {
+            return Err(to_pyvalue_err(BookIntegrityError::NoOrderSide));
+        }
+
         self.size.check_float_precision()?;
         Ok(self.signed_size())
     }

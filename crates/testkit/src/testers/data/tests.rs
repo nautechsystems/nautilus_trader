@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -19,7 +19,7 @@ use jiff::Timestamp;
 use nautilus_common::{
     actor::DataActor,
     cache::Cache,
-    clock::VirtualClock,
+    clock::{Clock, VirtualClock},
     messages::data::{
         BookDeltasResponse, DataCommand, DataResponse, DataResponseEnvelope, RequestCommand,
         SubscribeCommand,
@@ -34,7 +34,7 @@ use nautilus_model::{
         MarkPriceUpdate, OrderBookDelta, OrderBookDeltas, QuoteTick, TradeTick,
     },
     enums::{BookType, InstrumentCloseType, MarketStatusAction},
-    identifiers::{ClientId, InstrumentId, Symbol, TraderId},
+    identifiers::{ClientId, InstrumentId, Symbol, TraderId, Venue},
     instruments::{CurrencyPair, InstrumentAny},
     types::{Currency, Price, Quantity},
 };
@@ -68,7 +68,6 @@ fn test_config_creation() {
     assert!(config.subscribe_quotes);
     assert!(!config.subscribe_trades);
     assert!(config.log_data);
-    assert_eq!(config.stats_interval_secs, 5);
 }
 
 #[rstest]
@@ -151,7 +150,6 @@ fn test_on_start_historical_request_bounds(
         .maybe_request_end(end)
         .maybe_request_limit(limit)
         .request_params(request_params.clone())
-        .stats_interval_secs(0)
         .build()
         .unwrap();
     let mut actor = DataTester::new(config);
@@ -260,6 +258,72 @@ fn test_on_start_historical_request_bounds(
 }
 
 #[rstest]
+fn test_on_start_requests_instruments_once_per_venue_in_configured_order() {
+    let venues = ["OKX", "BYBIT", "KRAKEN", "BINANCE", "DERIBIT", "COINBASE"].map(Venue::from);
+    let instrument_ids: Vec<_> = ["BTC-USD", "ETH-USD"]
+        .into_iter()
+        .flat_map(|symbol| venues.map(|venue| InstrumentId::new(Symbol::from(symbol), venue)))
+        .collect();
+    let client_id = ClientId::new("MULTI");
+    let request_params = Params::new([("source".to_string(), serde_json::json!("archive"))].into());
+    let config = DataTesterConfig::builder()
+        .client_id(client_id)
+        .instrument_ids(instrument_ids)
+        .request_instruments(true)
+        .request_params(request_params.clone())
+        .build()
+        .unwrap();
+    let mut actor = DataTester::new(config);
+    actor
+        .core
+        .register(
+            TraderId::from("TESTER-001"),
+            Rc::new(RefCell::new(VirtualClock::new())),
+            Rc::new(RefCell::new(Cache::default())),
+        )
+        .unwrap();
+    let (handler, saver) = get_typed_into_message_saving_handler::<DataCommand>(None);
+    msgbus::register_data_command_endpoint(
+        MessagingSwitchboard::data_engine_queue_execute(),
+        handler,
+    );
+
+    actor.on_start().unwrap();
+
+    let requests: Vec<_> = saver
+        .get_messages()
+        .into_iter()
+        .map(|command| match command {
+            DataCommand::Request(RequestCommand::Instruments(request)) => {
+                (request.venue, request.client_id, request.params)
+            }
+            other => panic!("Unexpected data command: {other:?}"),
+        })
+        .collect();
+
+    let expected = venues.map(|venue| (Some(venue), Some(client_id), Some(request_params.clone())));
+    assert_eq!(requests, expected);
+}
+
+#[rstest]
+fn test_on_start_sets_no_timers(config: DataTesterConfig) {
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
+    let mut actor = DataTester::new(config);
+    actor
+        .core
+        .register(
+            TraderId::from("TESTER-001"),
+            clock.clone(),
+            Rc::new(RefCell::new(Cache::default())),
+        )
+        .unwrap();
+
+    actor.on_start().unwrap();
+
+    assert_eq!(clock.borrow().timer_count(), 0);
+}
+
+#[rstest]
 fn test_start_and_stop_cover_configured_subscriptions_in_order() {
     let instrument_ids = vec![
         InstrumentId::from("BTC-USDT.TEST"),
@@ -289,7 +353,6 @@ fn test_start_and_stop_cover_configured_subscriptions_in_order() {
         .book_type(BookType::L3_MBO)
         .book_depth(7)
         .book_interval_ms(250)
-        .stats_interval_secs(0)
         .build()
         .unwrap();
     let mut actor = DataTester::new(config);
@@ -420,7 +483,6 @@ fn test_book_depth_is_managed_only_as_sole_book_source(
         .subscribe_book_depth(true)
         .subscribe_book_deltas(deltas)
         .subscribe_book_at_interval(at_interval)
-        .stats_interval_secs(0)
         .build()
         .unwrap();
     let mut actor = DataTester::new(config);
@@ -666,7 +728,6 @@ fn test_historical_book_deltas_log_without_updating_managed_book(
         .instrument_ids(vec![instrument_id])
         .subscribe_book_deltas(true)
         .request_book_deltas(request)
-        .stats_interval_secs(0)
         .build()
         .unwrap();
     let mut actor = DataTester::new(config);
@@ -748,12 +809,23 @@ fn test_historical_book_deltas_log_without_updating_managed_book(
 fn test_historical_records_log_preview_and_remainder(
     config: DataTesterConfig,
     #[case] count: u64,
-    #[values("trades", "quotes", "funding rates", "bars")] kind: &str,
+    #[values("book deltas", "trades", "quotes", "funding rates", "bars")] kind: &str,
 ) {
     let mut actor = DataTester::new(config);
     let timestamps = (0..count).map(|i| UnixNanos::from(1_770_000_000_000_000_000 + i));
 
     let (logs, previews) = match kind {
+        "book deltas" => {
+            let instrument_id = InstrumentId::from("BTC-USDT.TEST");
+            let deltas: Vec<_> = timestamps
+                .map(|ts_init| OrderBookDelta::clear(instrument_id, 0, ts_init, ts_init))
+                .collect();
+
+            (
+                capture_info_logs(|| actor.on_historical_book_deltas(&deltas).unwrap()),
+                preview_lines(&deltas),
+            )
+        }
         "trades" => {
             let trades: Vec<_> = timestamps
                 .map(|ts_init| TradeTick {
@@ -986,15 +1058,6 @@ fn test_config_with_book_management(mut config: DataTesterConfig) {
     assert!(actor.config.manage_book);
     assert_eq!(actor.config.book_levels_to_print, 5);
     assert!(actor.books.is_empty());
-}
-
-#[rstest]
-fn test_config_with_custom_stats_interval(mut config: DataTesterConfig) {
-    config.stats_interval_secs = 10;
-
-    let actor = DataTester::new(config);
-
-    assert_eq!(actor.config.stats_interval_secs, 10);
 }
 
 #[rstest]

@@ -32,13 +32,19 @@ tokio = { version = "1", features = ["full"] }
 The `LiveNode` uses a builder pattern. Add data and execution client
 factories for your venue, configure logging, and build.
 
+:::warning[The strategy submits orders]
+This example selects OKX demo trading on both clients. Set [demo credentials](#environment-variables)
+before starting the node. The adapter defaults to live trading if you omit the environment.
+Confirm the account and environment before running this node.
+:::
+
 ```rust
 use log::LevelFilter;
 use nautilus_common::{enums::Environment, logging::logger::LoggerConfig};
 use nautilus_live::node::LiveNode;
 use nautilus_model::identifiers::{AccountId, TraderId};
 use nautilus_okx::{
-    common::enums::OKXInstrumentType,
+    common::enums::{OKXEnvironment, OKXInstrumentType},
     config::{OKXDataClientConfig, OKXExecutionClientConfig},
     factories::{OKXDataClientFactory, OKXExecutionClientFactory},
 };
@@ -47,11 +53,13 @@ let trader_id = TraderId::from("TESTER-001");
 let account_id = AccountId::from("OKX-001");
 
 let data_config = OKXDataClientConfig::builder()
+    .environment(OKXEnvironment::Demo)
     .instrument_types(vec![OKXInstrumentType::Swap])
     .build();
 
 let exec_config = OKXExecutionClientConfig::builder()
     .account_id(account_id)
+    .environment(OKXEnvironment::Demo)
     .instrument_types(vec![OKXInstrumentType::Swap])
     .build();
 
@@ -77,12 +85,11 @@ let mut node = LiveNode::builder(trader_id, Environment::Live)?
     .build()?;
 ```
 
-:::warning[The strategy submits orders]
-Confirm the account and environment before running this node. OKX defaults to live trading.
-For a practice run, select the demo environment and use demo credentials.
-:::
-
 ## Add strategies and run
+
+Leave `expire_time_secs` unset. Setting it selects GTD, which the OKX adapter rejects.
+The grid uses GTC limit orders that can remain open until filled or canceled. On stop, the
+strategy requests cancellation and position closure. Check the account after shutdown.
 
 ```rust
 use nautilus_model::{identifiers::InstrumentId, types::Quantity};
@@ -97,7 +104,6 @@ let mut config = GridMarketMakerConfig::builder()
     .grid_step_bps(100)
     .skew_factor(0.5)
     .requote_threshold_bps(10)
-    .expire_time_secs(8)
     .on_cancel_resubmit(true)
     .build();
 
@@ -107,7 +113,13 @@ config.base.use_hyphens_in_client_order_ids = false;
 let strategy = GridMarketMaker::new(config);
 
 node.add_strategy(strategy)?;
-node.run().await?;
+let result = node.run().await;
+let cleanup = node.try_dispose();
+if let (Err(_), Err(e)) = (&result, &cleanup) {
+    eprintln!("LiveNode disposal also failed: {e:#}");
+}
+result?;
+cleanup?;
 ```
 
 The node runs until interrupted (Ctrl+C) or shut down programmatically.
@@ -123,9 +135,9 @@ export OKX_API_SECRET="your_api_secret"
 export OKX_API_PASSPHRASE="your_passphrase"
 ```
 
-For demo trading, import `OKXEnvironment` from `nautilus_okx::common::enums`, set
-`.environment(OKXEnvironment::Demo)` on both client config builders, and use demo API credentials
-from OKX. The node still uses `Environment::Live`.
+Use OKX demo credentials with `OKXEnvironment::Demo`. For live trading, select
+`OKXEnvironment::Live` on both client config builders and use live credentials.
+The node uses `Environment::Live` in both cases.
 
 Each adapter documents its required variables in the
 [integration guide](../integrations/) for that venue.
@@ -142,7 +154,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // ... node setup ...
 
-    node.run().await?;
+    let result = node.run().await;
+    let cleanup = node.try_dispose();
+    if let (Err(_), Err(e)) = (&result, &cleanup) {
+        eprintln!("LiveNode disposal also failed: {e:#}");
+    }
+    result?;
+    cleanup?;
     Ok(())
 }
 ```
@@ -154,18 +172,23 @@ testers:
 
 | Adapter             | Example directory                               |
 | ------------------- | ----------------------------------------------- |
+| Aperiodic           | `crates/adapters/aperiodic/examples/`           |
 | Architect AX        | `crates/adapters/architect_ax/examples/`        |
 | Betfair             | `crates/adapters/betfair/examples/`             |
 | Binance             | `crates/adapters/binance/examples/`             |
 | Blockchain          | `crates/adapters/blockchain/examples/`          |
 | Bybit               | `crates/adapters/bybit/examples/`               |
+| CoinAPI             | `crates/adapters/coinapi/examples/`             |
 | Coinbase            | `crates/adapters/coinbase/examples/`            |
 | Databento           | `crates/adapters/databento/examples/`           |
 | Deribit             | `crates/adapters/deribit/examples/`             |
 | Derive              | `crates/adapters/derive/examples/`              |
 | dYdX                | `crates/adapters/dydx/examples/`                |
+| FinFeed             | `crates/adapters/finfeed/examples/`             |
+| GridNews            | `crates/adapters/gridnews/examples/`            |
 | Hyperliquid         | `crates/adapters/hyperliquid/examples/`         |
 | Interactive Brokers | `crates/adapters/interactive_brokers/examples/` |
+| Kalshi              | `crates/adapters/kalshi/examples/`              |
 | Kraken              | `crates/adapters/kraken/examples/`              |
 | Lighter             | `crates/adapters/lighter/examples/`             |
 | OKX                 | `crates/adapters/okx/examples/`                 |

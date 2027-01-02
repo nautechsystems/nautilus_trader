@@ -64,7 +64,10 @@ Keep node configuration and strategies outside the adapter package.
 ### Register clients with the node
 
 For **direct registration**, use `LiveNodeBuilder.add_data_client(name, factory, config)` or
-`add_exec_client(...)`. An explicit fourth `routing` argument overrides `config.routing`.
+`add_exec_client(...)`. Both native and custom Python clients accept a `RoutingConfig` as the fourth
+argument. For custom Python clients, it overrides `config.routing` in full, including the default
+flag and venue list. If you omit `routing`, custom Python clients use `config.routing` and native
+clients use the builder's default routing.
 
 For **configuration-based registration**:
 
@@ -73,14 +76,15 @@ For **configuration-based registration**:
    `LiveNodeBuilder.from_config(name, config, ...)`.
 
 Factory lookup checks the complete client name, then its prefix before the first hyphen. A supplied
-factory takes precedence over an importable config's factory descriptor. Venue and default routing
-use each config's `RoutingConfig` through the same builder path as direct registration.
+factory takes precedence over an importable config's factory descriptor. The builder applies the
+same routing rules as direct registration with the fourth argument omitted.
 
 Both registration paths preserve these rules:
 
 - **Native and custom clients can share a node.** Registration distinguishes native factories from Python
   factories. Custom configs do not pass through a native config downcast.
-- **Duplicate names fail.** Each registered client needs a distinct name.
+- **Names must be unique within each client type.** A data client and an execution client can share
+  a name. Registering a second data client or a second execution client with that name fails.
 - **Failed builds preserve Python client registrations.** The node disposes clients from the failed
   attempt, then a retry creates fresh client instances.
 
@@ -144,8 +148,8 @@ sessions, locks, and network clients inside that async hook.
 Both modes preserve the Rust node's startup, reconciliation, maintenance, and shutdown path.
 Native-only `run()` retains its native execution path.
 
-Calling blocking `run()` from an active event loop raises before consuming the node. Use
-`run_async()` inside an existing loop.
+With custom Python clients, calling `run()` from an active event loop raises before consuming
+the node. Use `run_async()` inside an existing loop.
 
 :::warning[Database cache backing]
 Redis/PostgreSQL cache backing is unsupported with custom Python clients in either launch mode.

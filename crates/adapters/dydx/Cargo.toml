@@ -114,30 +114,35 @@ harness = false
 [[bin]]
 name = "dydx-http-public"
 path = "bin/http_public.rs"
+required-features = ["examples"]
 doc = false
 test = false
 
 [[bin]]
 name = "dydx-http-private"
 path = "bin/http_private.rs"
+required-features = ["examples"]
 doc = false
 test = false
 
 [[bin]]
 name = "dydx-ws-data"
 path = "bin/ws_data.rs"
+required-features = ["examples"]
 doc = false
 test = false
 
 [[bin]]
 name = "dydx-grpc-exec"
 path = "bin/grpc_exec.rs"
+required-features = ["examples"]
 doc = false
 test = false
 
 [[bin]]
 name = "dydx-ws-exec"
 path = "bin/ws_exec.rs"
+required-features = ["examples"]
 doc = false
 test = false
 

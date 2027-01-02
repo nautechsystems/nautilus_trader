@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -1376,13 +1376,19 @@ pub fn update_fee_fill_caches(
     fee_cache: &mut FeeCache,
     filled_qty_cache: &mut FilledQtyCache,
 ) {
+    let quantity = parse_cumulative_fill_quantity(msg, instrument.size_precision());
+    update_fee_fill_caches_with_quantity(msg, quantity, fee_cache, filled_qty_cache);
+}
+
+pub(super) fn update_fee_fill_caches_with_quantity(
+    msg: &OKXOrderMsg,
+    quantity: Option<Quantity>,
+    fee_cache: &mut FeeCache,
+    filled_qty_cache: &mut FilledQtyCache,
+) {
     let is_terminal = is_terminal_order_state(msg.state);
     if let Some(previous) = filled_qty_cache.get(&msg.ord_id).copied()
-        && msg
-            .acc_fill_sz
-            .as_deref()
-            .and_then(|quantity| parse_quantity(quantity, instrument.size_precision()).ok())
-            .is_none_or(|quantity| quantity.is_zero())
+        && quantity.is_none_or(|quantity| quantity.is_zero())
     {
         if is_terminal {
             if let Some(fee) = fee_cache.get(&msg.ord_id).copied() {
@@ -1395,27 +1401,50 @@ pub fn update_fee_fill_caches(
         return;
     }
 
-    if let Some(ref fee_str) = msg.fee
-        && !fee_str.is_empty()
-    {
-        let fee_dec = Decimal::from_str(fee_str).unwrap_or_default();
-
-        let fee_ccy = parse_fee_currency(msg.fee_ccy.as_str(), fee_dec, || {
-            format!("update_fee_fill_caches ord_id={}", msg.ord_id)
-        });
-
-        if let Ok(total_fee) = crate::common::parse::parse_fee(Some(fee_str.as_str()), fee_ccy) {
-            fee_cache.record(msg.ord_id, total_fee, is_terminal);
-        }
+    if let Some(total_fee) = parse_cumulative_order_fee(msg) {
+        fee_cache.record(msg.ord_id, total_fee, is_terminal);
     }
 
-    if let Some(ref acc_fill_sz) = msg.acc_fill_sz
-        && !acc_fill_sz.is_empty()
-        && acc_fill_sz != "0"
-        && let Ok(qty) = parse_quantity(acc_fill_sz, instrument.size_precision())
+    if let Some(quantity) = quantity
+        && msg.acc_fill_sz.as_deref() != Some("0")
     {
-        filled_qty_cache.record(msg.ord_id, qty, is_terminal);
+        filled_qty_cache.record(msg.ord_id, quantity, is_terminal);
     }
+}
+
+pub(super) fn update_fee_fill_caches_if_increased(
+    msg: &OKXOrderMsg,
+    quantity: Option<Quantity>,
+    previous_filled_qty: Option<Quantity>,
+    fee_cache: &mut FeeCache,
+    filled_qty_cache: &mut FilledQtyCache,
+) {
+    if let Some(quantity) = quantity.filter(|quantity| {
+        quantity.is_positive() && previous_filled_qty.is_none_or(|q| *quantity > q)
+    }) && let Some(fee) = parse_cumulative_order_fee(msg)
+    {
+        fee_cache.record(msg.ord_id, fee, false);
+        filled_qty_cache.record(msg.ord_id, quantity, false);
+    }
+}
+
+pub(super) fn parse_cumulative_fill_quantity(msg: &OKXOrderMsg, precision: u8) -> Option<Quantity> {
+    match msg.acc_fill_sz.as_deref() {
+        Some("0") => Some(Quantity::zero(precision)),
+        Some(value) if !value.is_empty() => parse_quantity(value, precision).ok(),
+        _ => None,
+    }
+}
+
+fn parse_cumulative_order_fee(msg: &OKXOrderMsg) -> Option<Money> {
+    let fee = msg.fee.as_deref().filter(|fee| !fee.is_empty())?;
+    let amount = Decimal::from_str(fee).unwrap_or_default();
+
+    let currency = parse_fee_currency(msg.fee_ccy.as_str(), amount, || {
+        format!("update_fee_fill_caches ord_id={}", msg.ord_id)
+    });
+
+    parse_fee(Some(fee), currency).ok()
 }
 
 /// Checks if `acc_fill_sz` has increased compared to the previous filled quantity.
@@ -2121,6 +2150,7 @@ pub(crate) fn parse_quote_order_quantity(
     msg: &OKXOrderMsg,
     instrument: &InstrumentAny,
     previous_filled_qty: Option<Quantity>,
+    previous_quote_qty: Option<Decimal>,
 ) -> anyhow::Result<Quantity> {
     let size_precision = instrument.size_precision();
     let filled_qty = parse_quantity(msg.acc_fill_sz.as_deref().unwrap_or(""), size_precision)?;
@@ -2141,7 +2171,8 @@ pub(crate) fn parse_quote_order_quantity(
         return Ok(minimum);
     };
 
-    let quantity = Decimal::from_str(&msg.sz)?
+    let quote_qty = previous_quote_qty.map_or_else(|| Decimal::from_str(&msg.sz), Ok)?;
+    let quantity = quote_qty
         .checked_div(price)
         .context("quote quantity conversion overflowed")?;
     let estimate = Quantity::from_decimal_dp(quantity, size_precision)?;
@@ -2399,7 +2430,7 @@ fn parse_fill_commission(
 
     if !msg.fill_sz.is_empty()
         && msg.fill_sz != "0"
-        && let Some(fee) = msg.fill_fee.as_deref().filter(|fee| !fee.trim().is_empty())
+        && let Some(fee) = per_fill_fee(msg)
     {
         let amount = Decimal::from_str(fee)?;
         let currency = msg
@@ -2455,6 +2486,10 @@ fn parse_fill_commission(
     }
 
     Ok(incremental)
+}
+
+pub(super) fn per_fill_fee(msg: &OKXOrderMsg) -> Option<&str> {
+    msg.fill_fee.as_deref().filter(|fee| !fee.trim().is_empty())
 }
 
 /// Parses an option summary payload into [`OptionGreeks`].
@@ -3788,6 +3823,7 @@ mod tests {
                 &order,
                 &InstrumentAny::CurrencyPair(instrument),
                 previous_filled_qty.map(Quantity::from),
+                None,
             )
             .unwrap()
         });

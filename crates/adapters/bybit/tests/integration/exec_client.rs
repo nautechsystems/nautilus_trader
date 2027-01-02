@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -20,14 +20,19 @@
 
 use std::{
     cell::RefCell,
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     net::SocketAddr,
     rc::Rc,
     sync::{Arc, LazyLock, atomic::Ordering},
     time::Duration,
 };
 
-use axum::http::StatusCode;
+use axum::{
+    Json, Router,
+    extract::Query,
+    http::{HeaderMap, StatusCode},
+    routing::get,
+};
 use nautilus_common::{
     cache::Cache,
     clients::ExecutionClient,
@@ -433,6 +438,276 @@ async fn test_reconciliation_instrument_miss_log_level(
 }
 
 #[rstest]
+#[case::spot(BybitProductType::Spot, "spot", "BTCUSDT", Currency::BTC())]
+#[case::linear(BybitProductType::Linear, "linear", "BTCUSDT", Currency::USDT())]
+#[case::inverse(BybitProductType::Inverse, "inverse", "BTCUSD", Currency::BTC())]
+#[case::option(
+    BybitProductType::Option,
+    "option",
+    "ETH-26JUN26-16000-P",
+    Currency::USDC()
+)]
+#[tokio::test]
+async fn test_exec_client_fill_history_scope(
+    #[case] product_type: BybitProductType,
+    #[case] category: &str,
+    #[case] symbol: &str,
+    #[case] currency: Currency,
+    #[values(false, true)] targeted: bool,
+    #[values(false, true)] instrument_scoped: bool,
+) {
+    let mut first_page = load_test_data("http_get_executions.json");
+    let mut second_page = first_page.clone();
+    let mut first = first_page["result"]["list"][0].take();
+    let mut second = second_page["result"]["list"][1].take();
+    let order_id = "8c065341-7b52-4ca9-ac2c-37e31ac55c94";
+    first["symbol"] = json!(symbol);
+    first["execQty"] = json!("1");
+    first["feeCurrency"] = json!(currency.code.as_str());
+    second["symbol"] = json!(symbol);
+    second["execQty"] = json!("2");
+    second["feeCurrency"] = json!(currency.code.as_str());
+
+    if targeted {
+        second["orderId"] = first["orderId"].clone();
+        second["orderLinkId"] = first["orderLinkId"].clone();
+        second["side"] = first["side"].clone();
+    }
+
+    let mut other_symbol = first.clone();
+    other_symbol["symbol"] = json!("UNLOADED");
+    other_symbol["execFee"] = json!("invalid fee");
+    let mut before_start = first.clone();
+    before_start["execTime"] = json!("1672282722428");
+    before_start["execFee"] = json!("invalid fee");
+    let mut after_end = second.clone();
+    after_end["execTime"] = json!("1672282822530");
+    after_end["execFee"] = json!("invalid fee");
+    let mut funding = first.clone();
+    funding["execType"] = json!("Funding");
+    funding["orderId"] = json!("funding-order");
+    funding["execFee"] = json!("invalid fee");
+    first_page["result"]["category"] = json!(category);
+    first_page["result"]["nextPageCursor"] = json!("fills-next");
+    first_page["result"]["list"] = json!([first, other_symbol, before_start, funding]);
+    second_page["result"]["category"] = json!(category);
+    second_page["result"]["nextPageCursor"] = json!("");
+    second_page["result"]["list"] = json!([second, after_end]);
+
+    let (client, instrument_id, mut requests) =
+        start_fill_history_server(product_type, category, symbol, [first_page, second_page]).await;
+    let start = UnixNanos::from(1_672_282_722_429_000_000);
+    let end = UnixNanos::from(1_672_282_822_529_000_000);
+    let venue_order_id = VenueOrderId::from(order_id);
+
+    let command = GenerateFillReports::new(
+        UUID4::new(),
+        UnixNanos::default(),
+        instrument_scoped.then_some(instrument_id),
+        targeted.then_some(venue_order_id),
+        Some(start),
+        Some(end),
+        None,
+        None,
+        None,
+    );
+
+    let task = client.generate_fill_reports_task(&command).unwrap();
+    task.collection.await;
+    let reports = (task.finish)().unwrap();
+
+    let mut query = BTreeMap::from([
+        ("category".to_string(), category.to_string()),
+        ("startTime".to_string(), "1672282722429".to_string()),
+        ("endTime".to_string(), "1672282822529".to_string()),
+        ("limit".to_string(), "100".to_string()),
+    ]);
+
+    if targeted {
+        query.insert("orderId".to_string(), order_id.to_string());
+    }
+
+    if instrument_scoped {
+        query.insert("symbol".to_string(), symbol.to_string());
+    } else if !targeted && product_type == BybitProductType::Option {
+        query.insert("baseCoin".to_string(), "ETH".to_string());
+    }
+
+    assert_eq!(requests.try_recv().unwrap(), query);
+    query.insert("cursor".to_string(), "fills-next".to_string());
+    assert_eq!(requests.try_recv().unwrap(), query);
+    assert!(requests.try_recv().is_err());
+
+    let [first, second] = reports.as_slice() else {
+        panic!("Expected two in-scope fills across both execution history pages");
+    };
+
+    let account_id = AccountId::from("BYBIT-001");
+
+    let expected_first = FillReport::new(
+        account_id,
+        instrument_id,
+        venue_order_id,
+        TradeId::from("e0cbe81d-0f18-5866-9415-cf319b5dab3b"),
+        OrderSide::Buy,
+        Quantity::from("1"),
+        Price::from("50000"),
+        Money::from_decimal(dec!(0.015), currency).unwrap(),
+        LiquiditySide::Maker,
+        Some(ClientOrderId::from("test-order-001")),
+        None,
+        start,
+        first.ts_init,
+        Some(first.report_id),
+    );
+
+    let (second_order_id, second_client_id, second_side) = if targeted {
+        (venue_order_id, "test-order-001", OrderSide::Buy)
+    } else {
+        (
+            VenueOrderId::from("7b954230-6a41-3ba8-bc20-26d20ab44b83"),
+            "test-order-002",
+            OrderSide::Sell,
+        )
+    };
+
+    let expected_second = FillReport::new(
+        account_id,
+        instrument_id,
+        second_order_id,
+        TradeId::from("f1dce92e-1g29-6977-a526-dg420c6ecb4c"),
+        second_side,
+        Quantity::from("2"),
+        Price::from("3000"),
+        Money::from_decimal(dec!(0.90), currency).unwrap(),
+        LiquiditySide::Taker,
+        Some(ClientOrderId::from(second_client_id)),
+        None,
+        end,
+        second.ts_init,
+        Some(second.report_id),
+    );
+
+    assert_eq!(reports, [expected_first, expected_second]);
+}
+
+#[rstest]
+#[case::empty(false)]
+#[case::wrong_order(true)]
+#[tokio::test]
+async fn test_exec_client_targeted_fill_history_unmatched(#[case] wrong_order: bool) {
+    let mut page = load_test_data("http_get_executions.json");
+    if wrong_order {
+        page["result"]["list"][1]["symbol"] = json!("BTCUSDT");
+    } else {
+        page["result"]["list"] = json!([]);
+    }
+
+    page["result"]["nextPageCursor"] = json!("");
+    let (client, instrument_id, mut requests) =
+        start_fill_history_server(BybitProductType::Linear, "linear", "BTCUSDT", [page]).await;
+
+    let command = GenerateFillReports::new(
+        UUID4::new(),
+        UnixNanos::default(),
+        Some(instrument_id),
+        Some(VenueOrderId::from("8c065341-7b52-4ca9-ac2c-37e31ac55c94")),
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+
+    let result = client.generate_fill_reports(command).await;
+
+    if wrong_order {
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "execution does not match requested order",
+        );
+    } else {
+        assert_eq!(result.unwrap(), []);
+    }
+
+    assert_eq!(
+        requests.try_recv().unwrap(),
+        BTreeMap::from([
+            ("category".to_string(), "linear".to_string()),
+            ("symbol".to_string(), "BTCUSDT".to_string()),
+            (
+                "orderId".to_string(),
+                "8c065341-7b52-4ca9-ac2c-37e31ac55c94".to_string(),
+            ),
+            ("limit".to_string(), "100".to_string()),
+        ]),
+    );
+    assert!(requests.try_recv().is_err());
+}
+
+async fn start_fill_history_server(
+    product_type: BybitProductType,
+    category: &str,
+    symbol: &str,
+    pages: impl IntoIterator<Item = Value>,
+) -> (
+    BybitExecutionClient,
+    InstrumentId,
+    tokio::sync::mpsc::UnboundedReceiver<BTreeMap<String, String>>,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let pages = Arc::new(tokio::sync::Mutex::new(VecDeque::from_iter(pages)));
+    let instruments = load_test_data(&format!("http_get_instruments_{category}.json"));
+    let router = Router::new()
+        .route(
+            "/v5/market/instruments-info",
+            get(move || async move { Json(instruments) }),
+        )
+        .route(
+            "/v5/execution/list",
+            get(move |Query(query), headers: HeaderMap| async move {
+                assert_eq!(headers["x-bapi-api-key"], "test_api_key");
+                tx.send(query).unwrap();
+                Json(
+                    pages
+                        .lock()
+                        .await
+                        .pop_front()
+                        .expect("Unexpected extra execution page"),
+                )
+            }),
+        );
+
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    let config = create_test_exec_config(addr);
+    let metadata =
+        BybitHttpClient::new(config.base_url_http.clone(), 5, 0, 10, 10, 5000, None).unwrap();
+    let instrument = metadata
+        .request_instruments(product_type, Some(symbol.to_string()), None)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|instrument| instrument.raw_symbol().as_str() == symbol)
+        .unwrap();
+    let instrument_id = instrument.id();
+
+    let config = BybitExecutionClientConfig {
+        product_types: vec![product_type],
+        load_ids: Some(vec![instrument_id]),
+        max_retries: 0,
+        ..config
+    };
+
+    let (mut client, _, _) = create_test_execution_client_with_config(config);
+    client.on_instrument(instrument);
+
+    (client, instrument_id, rx)
+}
+
+#[rstest]
 #[case::targeted(false)]
 #[case::mass_status(true)]
 #[tokio::test]
@@ -443,7 +718,14 @@ async fn test_exec_client_commission_failure_and_recovery(#[case] mass_status: b
     client.connect().await.unwrap();
     let mut response = load_test_data("http_get_executions.json");
     response["result"]["nextPageCursor"] = json!("");
-    response["result"]["list"][1]["execFee"] = json!("9999999999999999999999999999");
+
+    if !mass_status {
+        let execution = response["result"]["list"][1].take();
+        response["result"]["list"] = json!([execution]);
+    }
+
+    let target_index = usize::from(mass_status);
+    response["result"]["list"][target_index]["execFee"] = json!("9999999999999999999999999999");
     *state.execution_response.lock().await = Some(response.clone());
     let instrument_id = InstrumentId::from("ETHUSDT-LINEAR.BYBIT");
     let venue_order_id = VenueOrderId::from("7b954230-6a41-3ba8-bc20-26d20ab44b83");
@@ -478,7 +760,7 @@ async fn test_exec_client_commission_failure_and_recovery(#[case] mass_status: b
         assert_eq!(format!("{owned_error:#}"), format!("{e:#}"));
     }
 
-    response["result"]["list"][1]["execFee"] = json!("0.01234567");
+    response["result"]["list"][target_index]["execFee"] = json!("0.01234567");
     *state.execution_response.lock().await = Some(response);
 
     let reports = if mass_status {
@@ -4048,7 +4330,7 @@ async fn test_exec_client_batch_modify_venue_rejection_uses_amend_correlation() 
         );
     }
 
-    state.trade_batch_ret_code.store(110001, Ordering::Relaxed);
+    state.trade_batch_ret_code.store(10404, Ordering::Relaxed);
 
     let modifies = orders
         .into_iter()
@@ -4118,7 +4400,7 @@ async fn test_exec_client_batch_modify_venue_rejection_uses_amend_correlation() 
                 modify.client_order_id,
                 modify.strategy_id,
                 modify.venue_order_id,
-                "Too many visits.".to_string(),
+                "Category is not supported".to_string(),
                 Some(modify.command_id),
             )
         })

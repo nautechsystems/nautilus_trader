@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -1583,7 +1583,56 @@ fn test_config_bracket_defaults(config: ExecTesterConfig) {
     for config in [config, ExecTesterConfig::default(), legacy] {
         assert_eq!(config.bracket_contingency_type, ContingencyType::Ouo);
         assert_eq!(config.bracket_tp_order_type, OrderType::Limit);
+        assert!(config.bracket_exit_reduce_only);
     }
+}
+
+#[rstest]
+#[case::reduce_only(true)]
+#[case::not_reduce_only(false)]
+fn test_submit_bracket_order_exit_reduce_only(
+    mut config: ExecTesterConfig,
+    instrument: InstrumentAny,
+    #[case] exit_reduce_only: bool,
+) {
+    config.enable_brackets = true;
+    config.bracket_exit_reduce_only = exit_reduce_only;
+    let instrument_id = instrument.id();
+    let cache = create_cache_with_instrument(&instrument);
+    let mut tester = ExecTester::new(config);
+    register_exec_tester(&mut tester, cache.clone());
+    tester.instrument = Some(instrument);
+
+    tester
+        .submit_bracket_order(OrderSide::Buy, Price::from("3035.00"))
+        .expect("bracket submission");
+
+    let cache = cache.borrow();
+    let orders = cache.orders(None, Some(&instrument_id), None, None, None);
+    let mut reduce_only: Vec<(OrderType, OrderSide, bool)> = orders
+        .iter()
+        .map(|order| {
+            (
+                order.order_type(),
+                order.order_side(),
+                order.is_reduce_only(),
+            )
+        })
+        .collect();
+    reduce_only.sort_by_key(|(order_type, order_side, _)| {
+        (
+            *order_side != OrderSide::Buy,
+            *order_type != OrderType::Limit,
+        )
+    });
+    assert_eq!(
+        reduce_only,
+        vec![
+            (OrderType::Limit, OrderSide::Buy, false),
+            (OrderType::Limit, OrderSide::Sell, exit_reduce_only),
+            (OrderType::StopMarket, OrderSide::Sell, exit_reduce_only),
+        ]
+    );
 }
 
 #[rstest]
@@ -3525,6 +3574,43 @@ fn test_modify_rejected_moves_price_one_tick_toward_market(
 }
 
 #[rstest]
+#[case::both_accepted(&[OrderSide::Sell, OrderSide::Buy], OrderSide::Buy)]
+#[case::sell_accepted(&[OrderSide::Sell], OrderSide::Sell)]
+fn test_modify_rejected_checks_accepted_buy_before_sell(
+    mut config: ExecTesterConfig,
+    instrument: InstrumentAny,
+    #[case] accepted_sides: &[OrderSide],
+    #[case] expected_side: OrderSide,
+) {
+    config.test_modify_rejected = true;
+    config.tob_offset_ticks = 5;
+    let cache = create_cache_with_instrument(&instrument);
+    let mut tester = ExecTester::new(config);
+    register_exec_tester(&mut tester, cache.clone());
+    tester.price_offset = Some(tester.get_price_offset(&instrument));
+    tester.instrument = Some(instrument);
+    let best_bid = Price::from("3000.0");
+    let best_ask = Price::from("3001.0");
+    tester.maintain_orders(best_bid, best_ask);
+
+    for (i, side) in accepted_sides.iter().enumerate() {
+        let order_id = tracked_limit_order(&tester, *side).client_order_id();
+        ack_order_in_cache(&cache, order_id, &format!("V-{i}"));
+    }
+
+    let expected_id = tracked_limit_order(&tester, expected_side).client_order_id();
+    let saver = capture_risk_commands();
+
+    tester.maintain_orders(best_bid, best_ask);
+
+    let modified_ids: Vec<_> = modify_orders(&saver)
+        .iter()
+        .map(|command| command.client_order_id)
+        .collect();
+    assert_eq!(modified_ids, vec![expected_id]);
+}
+
+#[rstest]
 #[case::buy_stop_market(OrderSide::Buy, OrderType::StopMarket, "3003.0", None)]
 #[case::sell_stop_market(OrderSide::Sell, OrderType::StopMarket, "3000.0", None)]
 #[case::buy_stop_limit(OrderSide::Buy, OrderType::StopLimit, "3003.0", Some("3003.5"))]
@@ -3611,6 +3697,49 @@ fn test_maintain_batch_limit_pair_limit_aggressive_crosses_spread(
     assert!(
         sell_price <= best_bid,
         "expected {sell_price} <= {best_bid}"
+    );
+}
+
+#[rstest]
+#[case::below_quantity("0.008", "0.008")]
+#[case::above_quantity("0.020", "0.010")]
+fn test_maintain_batch_limit_pair_caps_display_qty(
+    mut config: ExecTesterConfig,
+    instrument: InstrumentAny,
+    #[case] display_qty: &str,
+    #[case] expected_display_qty: &str,
+) {
+    config.batch_submit_limit_pair = true;
+    config.order_qty = Quantity::from("0.010");
+    config.order_display_qty = Some(Quantity::from(display_qty));
+    let cache = create_cache_with_instrument(&instrument);
+    let mut tester = ExecTester::new(config);
+    register_exec_tester(&mut tester, cache);
+    tester.price_offset = Some(tester.get_price_offset(&instrument));
+    tester.instrument = Some(instrument);
+    let saver = capture_risk_commands();
+
+    tester.maintain_orders(Price::from("3000.0"), Price::from("3001.0"));
+
+    let commands = saver.get_messages();
+
+    let [TradingCommand::SubmitOrderList(command)] = commands.as_slice() else {
+        panic!("Expected one order list, received {commands:?}");
+    };
+
+    let orders: Vec<_> = command
+        .order_inits
+        .iter()
+        .map(|init| (init.order_side, init.quantity, init.display_qty))
+        .collect();
+    let quantity = Quantity::from("0.010");
+    let display_qty = Some(Quantity::from(expected_display_qty));
+    assert_eq!(
+        orders,
+        vec![
+            (OrderSide::Buy, quantity, display_qty),
+            (OrderSide::Sell, quantity, display_qty),
+        ]
     );
 }
 

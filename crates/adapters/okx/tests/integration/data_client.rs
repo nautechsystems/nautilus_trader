@@ -1,5 +1,5 @@
 // -------------------------------------------------------------------------------------------------
-//  Copyright (C) 2015-2026 Nautech Systems Pty Ltd. All rights reserved.
+//  Copyright (C) 2015-2027 Nautech Systems Pty Ltd. All rights reserved.
 //  https://nautechsystems.io
 //
 //  Licensed under the GNU Lesser General Public License Version 3.0 (the "License");
@@ -1585,6 +1585,198 @@ async fn trade_history_distinguishes_malformed_rows_from_empty_ranges(
     }
 }
 
+// A continuous future request that starts at the roll asks the old contract for equal bounds
+#[rstest]
+#[case::second("1-SECOND", "1s", 1_747_094_100_000, 1_000, "1747094098999")]
+#[case::minute("1-MINUTE", "1m", 1_747_094_100_000, 60_000, "1747094039999")]
+// OKX daily candles open at 16:00 UTC
+#[case::day("1-DAY", "1D", 1_747_065_600_000, 86_400_000, "1746921599999")]
+#[tokio::test]
+async fn test_request_bars_with_start_at_end_returns_the_bar_closing_then(
+    #[case] spec: &str,
+    #[case] bar: &str,
+    #[case] close: i64,
+    #[case] slot: i64,
+    #[case] before: &str,
+) {
+    let (client, mut history) = HistoryRequest::start("/api/v5/market/history-candles").await;
+    let bar_type = BarType::from(format!("BTC-USD.OKX-{spec}-LAST-EXTERNAL").as_str());
+    let id = history.request_id;
+    let bound = jiff::Timestamp::from_millisecond(close).unwrap();
+    client
+        .request_bars(RequestBars::new(
+            bar_type,
+            Some(bound),
+            Some(bound),
+            None,
+            Some(history.client_id),
+            id,
+            history.started,
+            None,
+        ))
+        .unwrap();
+
+    let first = history.page().await;
+    let expected_query = [
+        ("instId", "BTC-USD".to_string()),
+        ("bar", bar.to_string()),
+        ("limit", "100".to_string()),
+        ("after", close.to_string()),
+        ("before", before.to_string()),
+    ]
+    .map(|(key, value)| (key.to_string(), value));
+    assert_eq!(first.query, HashMap::from(expected_query));
+
+    // The page also holds the candles closing one bar before and after the bound
+    let mut page = load_test_data("http_get_candlesticks_full.json");
+    let row = page["data"][0].clone();
+    let rows = [close, close - slot, close - 2 * slot].map(|open| {
+        let mut row = row.clone();
+        row[0] = json!(open.to_string());
+        row
+    });
+    page["data"] = json!(rows);
+    first.reply.send(Json(page).into_response()).unwrap();
+
+    let DataEvent::ResponseEnvelope(envelope) = history.finish(Some(client)).await else {
+        panic!("expected a completed response");
+    };
+
+    assert_eq!(*envelope.correlation_id(), id);
+    assert!(envelope.completed());
+    assert_eq!(envelope.failure_reason(), None);
+
+    let Some(DataResponse::Bars(response)) = envelope.response() else {
+        panic!("expected bars");
+    };
+
+    let times: Vec<_> = response
+        .data
+        .iter()
+        .map(|bar| (bar.ts_event, bar.ts_init))
+        .collect();
+    assert_eq!(
+        times,
+        [(
+            UnixNanos::from_millis((close - slot) as u64),
+            UnixNanos::from_millis(close as u64),
+        )]
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_request_trades_with_start_at_end_returns_the_trades_at_that_time() {
+    let (client, mut history) = HistoryRequest::start("/api/v5/market/history-trades").await;
+    let instrument_id = InstrumentId::from("BTC-USD.OKX");
+    let id = history.request_id;
+    let bound = jiff::Timestamp::from_millisecond(1_747_087_161_666).unwrap();
+    client
+        .request_trades(RequestTrades::new(
+            instrument_id,
+            Some(bound),
+            Some(bound),
+            None,
+            Some(history.client_id),
+            id,
+            history.started,
+            None,
+        ))
+        .unwrap();
+
+    let first = history.page().await;
+    let expected_query = [("instId", "BTC-USD"), ("limit", "100"), ("type", "1")]
+        .map(|(key, value)| (key.to_string(), value.to_string()));
+    assert_eq!(first.query, HashMap::from(expected_query));
+
+    // One trade a millisecond after the bound, one at it, and one a millisecond before
+    let mut page = trade_history();
+    page["data"][0]["ts"] = json!("1747087161667");
+    let mut early = page["data"][1].clone();
+    early["ts"] = json!("1747087161665");
+    early["tradeId"] = json!("734864331");
+    page["data"].as_array_mut().unwrap().push(early);
+    first.reply.send(Json(page).into_response()).unwrap();
+
+    let DataEvent::ResponseEnvelope(envelope) = history.finish(Some(client)).await else {
+        panic!("expected a completed response");
+    };
+
+    assert_eq!(*envelope.correlation_id(), id);
+    assert!(envelope.completed());
+    assert_eq!(envelope.failure_reason(), None);
+
+    let Some(DataResponse::Trades(response)) = envelope.response() else {
+        panic!("expected trades");
+    };
+
+    let timestamp = UnixNanos::from_millis(1_747_087_161_666);
+    assert_eq!(
+        &response.data[..],
+        &[TradeTick::new(
+            instrument_id,
+            Price::from("102537.9"),
+            Quantity::from("0.00001250"),
+            AggressorSide::Buy,
+            TradeId::new("734864332"),
+            timestamp,
+            timestamp,
+        )]
+    );
+}
+
+#[rstest]
+#[case::bars("/api/v5/market/history-candles", "bars")]
+#[case::trades("/api/v5/market/history-trades", "trades")]
+#[tokio::test]
+async fn test_request_history_with_start_after_end_fails(
+    #[case] path: &'static str,
+    #[case] kind: &str,
+) {
+    let (client, history) = HistoryRequest::start(path).await;
+    let id = history.request_id;
+    let start = jiff::Timestamp::from_millisecond(1_747_094_100_001).unwrap();
+    let end = jiff::Timestamp::from_millisecond(1_747_094_100_000).unwrap();
+
+    if kind == "bars" {
+        client.request_bars(RequestBars::new(
+            BarType::from("BTC-USD.OKX-1-MINUTE-LAST-EXTERNAL"),
+            Some(start),
+            Some(end),
+            None,
+            Some(history.client_id),
+            id,
+            history.started,
+            None,
+        ))
+    } else {
+        client.request_trades(RequestTrades::new(
+            InstrumentId::from("BTC-USD.OKX"),
+            Some(start),
+            Some(end),
+            None,
+            Some(history.client_id),
+            id,
+            history.started,
+            None,
+        ))
+    }
+    .unwrap();
+
+    let DataEvent::RequestFailed(failure) = history.finish(Some(client)).await else {
+        panic!("expected a failed request");
+    };
+
+    assert_eq!(failure.request_id, id);
+    assert_eq!(
+        failure.reason,
+        format!(
+            "failed to request {kind} from OKX: Invalid time range: start={start:?} end={end:?}"
+        )
+    );
+    assert!(failure.response.is_none());
+}
+
 #[rstest]
 #[case::reordered(false, 1_747_093_680_000)]
 #[case::duplicate(true, 1_747_093_920_000)]
@@ -1819,8 +2011,8 @@ async fn bar_history_keeps_rows_after_page_one(
 }
 
 #[rstest]
-#[case::malformed_rate("rate", "invalid funding_rate value", Some(480))]
-#[case::limited("limit", "invalid funding_rate value", Some(480))]
+#[case::malformed_rate("rate", "invalid realized_rate value", Some(480))]
+#[case::limited("limit", "invalid realized_rate value", Some(480))]
 #[case::interval_overflow("interval", "interval milliseconds out of bounds", Some(480))]
 #[case::blank_time("blank", "invalid funding timestamp", None)]
 #[case::wide_time("wide", "invalid funding timestamp", None)]
@@ -1867,9 +2059,9 @@ async fn funding_history_keeps_usable_settlements(
     page["data"].as_array_mut().unwrap().push(oldest);
 
     match fault {
-        "rate" => page["data"][1]["fundingRate"] = json!("bad"),
+        "rate" => page["data"][1]["realizedRate"] = json!("bad"),
         "limit" => {
-            page["data"][1]["fundingRate"] = json!("bad");
+            page["data"][1]["realizedRate"] = json!("bad");
             let mut outside = page["data"][0].clone();
             outside["fundingTime"] = json!("1704067200001");
             page["data"].as_array_mut().unwrap().insert(0, outside);
@@ -1895,11 +2087,11 @@ async fn funding_history_keeps_usable_settlements(
     };
 
     let mut expected = vec![
-        (1_704_009_600_000_000_000_u64, dec!(-0.0000236017), None),
-        (1_704_067_200_000_000_000_u64, dec!(0.0001515032), interval),
+        (1_704_009_600_000_000_000_u64, dec!(-0.00002), None),
+        (1_704_067_200_000_000_000_u64, dec!(0.00015), interval),
     ];
 
-    let middle = (1_704_038_400_000_000_000_u64, dec!(-0.0000236017), None);
+    let middle = (1_704_038_400_000_000_000_u64, dec!(-0.00002), None);
     match fault {
         "null_msg" => expected.insert(1, (middle.0, middle.1, Some(480))),
         "order" => expected.insert(1, middle),
