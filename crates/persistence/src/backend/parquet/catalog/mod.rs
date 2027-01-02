@@ -99,7 +99,7 @@ use crate::{
         io::{
             append_path_to_file_uri, decode_object_store_segment, is_remote_uri_scheme,
             read_parquet_from_object_store, read_parquet_schema_from_object_store, remote_full_uri,
-            remote_store_root_url, write_batches_to_object_store,
+            remote_store_root_url,
         },
         paths::{extract_bar_type_instrument_id, query_intersects_filename},
     },

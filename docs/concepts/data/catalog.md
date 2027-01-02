@@ -190,7 +190,9 @@ To upgrade a catalog that still uses a legacy layout, convert it with
 
 :::warning[Overlapping writes]
 By default, overlapping writes raise an `OSError` to maintain data integrity.
-Set `skip_disjoint_check=True` only when the overlap is intentional.
+Set `skip_disjoint_check=True` only when the overlap is intentional. It allows overlap with other
+files, but a write whose file already exists with different rows still raises. Repeating the same
+rows succeeds and changes nothing.
 :::
 
 ## Reading data

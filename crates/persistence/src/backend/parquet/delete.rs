@@ -17,14 +17,15 @@
 
 use std::{collections::BTreeMap, sync::Arc};
 
-use ahash::AHashSet;
+use ahash::{AHashMap, AHashSet};
 use arrow::{
-    array::{ArrayRef, StringArray},
-    compute::cast,
-    datatypes::DataType as ArrowDataType,
+    array::{Array, ArrayRef, AsArray, StringArray},
+    compute::{cast, concat, kernels::length::length, sum_checked},
+    datatypes::{DataType as ArrowDataType, Schema, SchemaRef, UInt64Type},
     record_batch::RecordBatch,
     row::{RowConverter, SortField},
 };
+use datafusion::common::utils::memory::RecordBatchMemoryCounter;
 use nautilus_core::{UnixNanos, string::conversions::to_snake_case};
 use nautilus_model::data::{
     Bar, CustomData, Data, DataType, FundingRateUpdate, HasTsInit, IndexPriceUpdate,
@@ -32,20 +33,28 @@ use nautilus_model::data::{
     OrderBookDepth, QuoteTick, TradeTick, close::InstrumentClose,
 };
 use nautilus_serialization::arrow::{
-    DecodeTypedFromRecordBatch, EncodeToRecordBatch, KEY_BAR_TYPE, KEY_INSTRUMENT_ID,
-    KEY_PRICE_PRECISION, KEY_SIZE_PRECISION, KEY_TYPE_NAME, is_json_string_field,
+    DecodeTypedFromRecordBatch, EncodeToRecordBatch, KEY_BAR_TYPE, KEY_IDENTIFIER,
+    KEY_INSTRUMENT_ID, KEY_PRICE_PRECISION, KEY_SIZE_PRECISION, KEY_TYPE_NAME,
+    is_json_string_field,
 };
+use object_store::path::Path as ObjectPath;
+use serde_json::value::RawValue;
 
 use crate::{
     backend::parquet::{
         catalog::ParquetDataCatalog,
-        io::read_parquet_from_object_store,
+        io::{read_parquet_arrow_metadata, read_parquet_sized_within_limits, stored_record_schema},
         paths::{make_object_store_path, parse_filename_timestamps, timestamps_to_filename},
     },
     catalog::types::{
         HasCatalogDataType, data_type_from_data_path_prefix, parquet_data_path_prefix,
     },
+    common::storage::{CatalogReadError, MAX_CATALOG_ARRAY_BYTES, MAX_CATALOG_DATA_BYTES},
 };
+
+// The margin over the size of the rows of a repeated write, for their file: a decoded array can
+// hold twice its length in capacity, and an encoded file is about a quarter larger than its arrays
+const RETRY_SIZE_MARGIN: usize = 4;
 
 /// Kind of deletion operation to execute.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -541,8 +550,157 @@ impl ParquetDataCatalog {
     ) -> anyhow::Result<bool> {
         let object_path = self.to_object_path_parsed(target)?;
 
+        match self.read_file_of_identity(
+            &object_path,
+            rows,
+            MAX_CATALOG_DATA_BYTES,
+            MAX_CATALOG_ARRAY_BYTES,
+            |batch| Ok(batch.get_array_memory_size()),
+        )? {
+            Some(existing) => batches_hold_rows(&existing, rows, false),
+            None => Ok(false),
+        }
+    }
+
+    // Returns whether the file holds `rows` and no others, in any order, as after a repeated write
+    pub(crate) fn file_matches_rows(
+        &self,
+        object_path: &ObjectPath,
+        rows: &[RecordBatch],
+        record_schema: Option<&SchemaRef>,
+        max_data_bytes: u64,
+        max_array_bytes: usize,
+    ) -> anyhow::Result<bool> {
+        let count =
+            |batches: &[RecordBatch]| -> usize { batches.iter().map(RecordBatch::num_rows).sum() };
+        let row_count = count(rows);
+
+        // Only the footer is read from a file with another number of rows
+        let metadata = self.execute_async(|| async {
+            read_parquet_arrow_metadata(self.object_store.as_ref(), object_path).await
+        })?;
+
+        let Some(metadata) = metadata else {
+            return Ok(false);
+        };
+
+        if i64::try_from(row_count) != Ok(metadata.metadata().file_metadata().num_rows()) {
+            return Ok(false);
+        }
+
+        let Some(first) = rows.first() else {
+            return Ok(false);
+        };
+        let incoming = record_schema
+            .cloned()
+            .unwrap_or_else(|| Arc::new(stored_record_schema(first.schema_ref())));
+        let columns_match = |schema: &Schema| {
+            let stored = stored_record_schema(schema);
+            let mut fields: AHashMap<_, _> = stored
+                .fields()
+                .iter()
+                .map(|field| (field.name().as_str(), field))
+                .collect();
+            // Matching by name requires a unique field on both sides. Only typed writes
+            // strip the identifier that older files can still carry.
+            fields.len() == stored.fields().len()
+                && incoming.fields().iter().all(|field| {
+                    fields.remove(field.name().as_str()).is_some_and(|other| {
+                        other.data_type().equals_datatype(field.data_type())
+                            && (record_schema.is_none()
+                                || is_json_string_field(other) == is_json_string_field(field))
+                    })
+                })
+                && fields
+                    .keys()
+                    .all(|name| record_schema.is_none() && *name == KEY_IDENTIFIER)
+        };
+
+        if !columns_match(metadata.schema())
+            || rows
+                .iter()
+                .any(|batch| batch.num_rows() != 0 && !columns_match(batch.schema_ref()))
+        {
+            return Ok(false);
+        }
+
+        // The same rows can need more than the catalog limits, so the read takes the larger of the
+        // two. The file may also store an identifier with each row, no longer than its path
+        let mut rows_bytes = row_count * (object_path.as_ref().len() + size_of::<i32>());
+
+        for column in rows.iter().flat_map(RecordBatch::columns) {
+            let size = column.to_data().get_slice_memory_size()?;
+            rows_bytes += plain_array_size(column, size)?;
+        }
+        let retry_bytes = rows_bytes.saturating_mul(RETRY_SIZE_MARGIN);
+        let max_array_bytes = max_array_bytes.max(retry_bytes);
+
+        // Recent writers report the uncompressed variable-length payload before the first decode.
+        let mut remaining = max_array_bytes;
+
+        for group in metadata.metadata().row_groups() {
+            for column in group.columns() {
+                if let Some(bytes) = column.unencoded_byte_array_data_bytes() {
+                    let Some(left) = remaining.checked_sub(usize::try_from(bytes)?) else {
+                        return Ok(false);
+                    };
+                    remaining = left;
+                }
+            }
+        }
+        drop(metadata);
+
+        let existing = match self.read_file_of_identity(
+            object_path,
+            rows,
+            max_data_bytes.max(retry_bytes as u64),
+            max_array_bytes,
+            retry_batch_size(),
+        ) {
+            // A file past these limits holds other rows
+            Err(e)
+                if matches!(
+                    e.downcast_ref(),
+                    Some(CatalogReadError::Size { .. } | CatalogReadError::DecodedSize { .. })
+                ) =>
+            {
+                return Ok(false);
+            }
+            read => read?,
+        };
+        let Some(existing) = existing else {
+            return Ok(false);
+        };
+        // String views compare as `Utf8`, which is how a record write stores them
+        let existing = stored_record_batches(&existing)?;
+        let rows = &stored_record_batches(rows)?;
+
+        Ok(count(&existing) == row_count
+            && existing
+                .first()
+                .is_some_and(|batch| columns_match(batch.schema_ref()))
+            && (columns_match_in_order(&existing, rows)
+                || batches_hold_rows(&existing, rows, true)?))
+    }
+
+    // Reads the rows of the file, or `None` when its identity metadata differs from that of `rows`
+    fn read_file_of_identity(
+        &self,
+        object_path: &ObjectPath,
+        rows: &[RecordBatch],
+        max_data_bytes: u64,
+        max_array_bytes: usize,
+        batch_size: impl FnMut(&RecordBatch) -> anyhow::Result<usize> + Send,
+    ) -> anyhow::Result<Option<Vec<RecordBatch>>> {
         let (existing, schema) = self.execute_async(|| async {
-            read_parquet_from_object_store(self.object_store.clone(), &object_path).await
+            read_parquet_sized_within_limits(
+                self.object_store.clone(),
+                object_path,
+                max_data_bytes,
+                max_array_bytes,
+                batch_size,
+            )
+            .await
         })?;
 
         for batch in rows {
@@ -554,12 +712,12 @@ impl ParquetDataCatalog {
                 KEY_TYPE_NAME,
             ] {
                 if schema.metadata().get(key) != batch.schema().metadata().get(key) {
-                    return Ok(false);
+                    return Ok(None);
                 }
             }
         }
 
-        batches_hold_rows(&existing, rows)
+        Ok(Some(existing))
     }
 
     fn files_for_delete(
@@ -743,11 +901,115 @@ fn split_target(operation: &DeleteOperation) -> SplitTarget {
     (target, operation.file_start_ns, operation.file_end_ns)
 }
 
+// ArrowWriter takes its schema from the first batch but only writes nonempty batches.
+fn stored_record_batches(batches: &[RecordBatch]) -> anyhow::Result<Vec<RecordBatch>> {
+    batches
+        .iter()
+        .filter(|batch| batch.num_rows() != 0)
+        .map(|batch| {
+            let schema = Arc::new(stored_record_schema(batch.schema_ref()));
+            let columns = batch
+                .columns()
+                .iter()
+                .zip(schema.fields())
+                .map(|(column, field)| cast(column, field.data_type()))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(RecordBatch::try_new(schema, columns)?)
+        })
+        .collect()
+}
+
+// Count repeated values without allocating their payload before the read limit is checked.
+fn plain_array_size(array: &ArrayRef, stored_size: usize) -> anyhow::Result<usize> {
+    let validity = if array.is_nullable() {
+        array.len().div_ceil(8)
+    } else {
+        0
+    };
+    let (bytes, offset_width) = match array.data_type() {
+        ArrowDataType::Utf8View => (array.as_string_view().total_bytes_len(), size_of::<i32>()),
+        ArrowDataType::BinaryView => (array.as_binary_view().total_bytes_len(), size_of::<i32>()),
+        ArrowDataType::Dictionary(_, values) => {
+            let width = match values.as_ref() {
+                ArrowDataType::Utf8
+                | ArrowDataType::Binary
+                | ArrowDataType::Utf8View
+                | ArrowDataType::BinaryView => size_of::<i32>(),
+                ArrowDataType::LargeUtf8 | ArrowDataType::LargeBinary => size_of::<i64>(),
+                ArrowDataType::FixedSizeBinary(width) => {
+                    return Ok(validity + array.len() * usize::try_from(*width)?);
+                }
+                ArrowDataType::Boolean => return Ok(validity + array.len().div_ceil(8)),
+                _ => {
+                    return Ok(values
+                        .primitive_width()
+                        .map_or(stored_size, |width| validity + array.len() * width));
+                }
+            };
+            let lengths = length(array.as_ref())?;
+            let lengths = cast(&lengths, &ArrowDataType::UInt64)?;
+            let bytes = sum_checked(lengths.as_primitive::<UInt64Type>())?.unwrap_or_default();
+            (usize::try_from(bytes)?, width)
+        }
+        _ => return Ok(stored_size),
+    };
+
+    Ok(validity + bytes + (array.len() + 1) * offset_width)
+}
+
+fn retry_batch_size() -> impl FnMut(&RecordBatch) -> anyhow::Result<usize> {
+    let mut retained = RecordBatchMemoryCounter::new();
+    move |batch| {
+        let bytes = retained.count_batch_with_array_overhead(batch);
+        Ok(bytes.max(plain_batch_size(batch)?))
+    }
+}
+
+fn plain_batch_size(batch: &RecordBatch) -> anyhow::Result<usize> {
+    batch
+        .columns()
+        .iter()
+        .map(|column| plain_array_size(column, column.get_array_memory_size()))
+        .sum()
+}
+
+// Returns whether the columns both sides share by name hold equal values in the same order, which
+// spares the memory of the row comparison. A column that cannot be joined counts as unequal.
+fn columns_match_in_order(existing: &[RecordBatch], rows: &[RecordBatch]) -> bool {
+    let join = |batches: &[RecordBatch], name: &str| {
+        let columns = batches
+            .iter()
+            .map(|batch| batch.column_by_name(name).map(AsRef::as_ref))
+            .collect::<Option<Vec<&dyn Array>>>()?;
+        concat(&columns).ok()
+    };
+
+    rows.first()
+        .zip(existing.first())
+        .is_some_and(|(first, stored)| {
+            first
+                .schema()
+                .fields()
+                .iter()
+                .filter(|field| stored.column_by_name(field.name()).is_some())
+                .all(|field| {
+                    join(existing, field.name())
+                        .zip(join(rows, field.name()))
+                        .is_some_and(|(stored, new)| stored.to_data() == new.to_data())
+                })
+        })
+}
+
 // Returns whether every row of `rows` occurs in `existing`, comparing the columns both share by
 // name, so a column only one side carries, such as a stored identifier column, is ignored.
 // JSON columns compare by value, since an equal map can serialize its keys in any order: custom
 // JSON-backed fields and the plain UTF-8 `data_type` column that holds custom data metadata.
-fn batches_hold_rows(existing: &[RecordBatch], rows: &[RecordBatch]) -> anyhow::Result<bool> {
+// With `count_repeats`, a row must also occur in `existing` as often as it does in `rows`.
+fn batches_hold_rows(
+    existing: &[RecordBatch],
+    rows: &[RecordBatch],
+    count_repeats: bool,
+) -> anyhow::Result<bool> {
     let Some(first) = rows.first() else {
         return Ok(true);
     };
@@ -798,18 +1060,19 @@ fn batches_hold_rows(existing: &[RecordBatch], rows: &[RecordBatch]) -> anyhow::
             .collect::<anyhow::Result<Vec<_>>>()
     };
 
-    let mut existing_rows = AHashSet::new();
+    let mut existing_rows = AHashMap::<Vec<u8>, usize>::new();
 
     for batch in existing {
         for row in &converter.convert_columns(&columns(batch)?)? {
-            existing_rows.insert(row.as_ref().to_vec());
+            *existing_rows.entry(row.as_ref().to_vec()).or_default() += 1;
         }
     }
 
     for batch in rows {
         for row in &converter.convert_columns(&columns(batch)?)? {
-            if !existing_rows.contains(row.as_ref()) {
-                return Ok(false);
+            match existing_rows.get_mut(row.as_ref()) {
+                Some(count) if *count > 0 => *count -= usize::from(count_repeats),
+                _ => return Ok(false),
             }
         }
     }
@@ -829,37 +1092,118 @@ fn canonical_json_column(column: &ArrayRef, is_data_type: bool) -> anyhow::Resul
         .map(|value| {
             value
                 .map(|value| {
-                    let value: serde_json::Value = if is_data_type {
-                        let data_type = DataType::from_persistence_json(value)?;
-                        let json = data_type.to_persistence_json()?;
-                        serde_json::from_str(&json)?
-                    } else {
-                        serde_json::from_str(value)?
-                    };
+                    if is_data_type {
+                        return canonical_data_type(value);
+                    }
 
-                    Ok::<_, anyhow::Error>(canonical_json_value(value).to_string())
+                    // Rejects what `Value` cannot hold, including nesting past its recursion limit
+                    serde_json::from_str::<serde_json::Value>(value)?;
+                    Ok(canonical_json_value(serde_json::from_str(value)?)?)
                 })
                 .transpose()
         })
-        .collect::<Result<StringArray, _>>()?;
+        .collect::<anyhow::Result<StringArray>>()?;
     Ok(Arc::new(canonical))
 }
 
-fn canonical_json_value(value: serde_json::Value) -> serde_json::Value {
-    match value {
-        serde_json::Value::Object(map) => {
-            let mut entries: Vec<_> = map.into_iter().collect();
-            entries.sort_by(|a, b| a.0.cmp(&b.0));
-            serde_json::Value::Object(
-                entries
-                    .into_iter()
-                    .map(|(key, value)| (key, canonical_json_value(value)))
-                    .collect(),
-            )
+fn canonical_data_type(value: &str) -> anyhow::Result<String> {
+    let data_type = DataType::from_persistence_json(value)?;
+    let json = data_type.to_persistence_json()?;
+    let mut fields: BTreeMap<String, &RawValue> = serde_json::from_str(&json)?;
+    let written: BTreeMap<String, &RawValue> = serde_json::from_str(value)?;
+
+    // `DataType` rounds large numbers in the metadata, so keep the metadata as written
+    if data_type.metadata().is_some()
+        && let Some(metadata) = written.get("metadata")
+    {
+        fields.insert("metadata".to_string(), metadata);
+    }
+
+    let json = serde_json::to_string(&fields)?;
+    Ok(canonical_json_value(serde_json::from_str(&json)?)?)
+}
+
+// Numbers keep their text, which `serde_json::Value` would round
+fn canonical_json_value(value: &RawValue) -> serde_json::Result<String> {
+    let text = value.get();
+    Ok(match text.as_bytes().first() {
+        Some(b'{') => {
+            let entries = serde_json::from_str::<BTreeMap<String, &RawValue>>(text)?
+                .into_iter()
+                .map(|(key, value)| {
+                    let key = serde_json::to_string(&key)?;
+                    Ok(format!("{key}:{}", canonical_json_value(value)?))
+                })
+                .collect::<serde_json::Result<Vec<_>>>()?;
+            format!("{{{}}}", entries.join(","))
         }
-        serde_json::Value::Array(values) => {
-            serde_json::Value::Array(values.into_iter().map(canonical_json_value).collect())
+        Some(b'[') => {
+            let values = serde_json::from_str::<Vec<&RawValue>>(text)?
+                .into_iter()
+                .map(canonical_json_value)
+                .collect::<serde_json::Result<Vec<_>>>()?;
+            format!("[{}]", values.join(","))
         }
-        value => value,
+        // Writes a string one way, however its characters were escaped
+        Some(b'"') => serde_json::to_string(&serde_json::from_str::<String>(text)?)?,
+        _ => text.to_string(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow::{
+        array::{ArrayRef, DictionaryArray, LargeStringArray, StringArray, UInt8Array},
+        datatypes::UInt8Type,
+        record_batch::RecordBatch,
+    };
+    use rstest::rstest;
+
+    use super::{plain_batch_size, retry_batch_size};
+
+    #[rstest]
+    fn retry_counts_shared_dictionary_storage_once() {
+        let keys = UInt8Array::from(vec![0, 0]);
+        let values = StringArray::from(vec!["x".to_string(), "y".repeat(65_536)]);
+        let dictionary = DictionaryArray::<UInt8Type>::new(keys, Arc::new(values));
+        let column: ArrayRef = Arc::new(dictionary);
+        let batch = RecordBatch::try_from_iter([("value", column)]).unwrap();
+        let mut size = retry_batch_size();
+
+        let first_slice = batch.slice(0, 1);
+        let second_slice = batch.slice(1, 1);
+        let first = size(&first_slice).unwrap();
+        let second = size(&second_slice).unwrap();
+
+        assert!(first >= 65_536);
+        assert!(second < 65_536);
+    }
+
+    #[rstest]
+    fn retry_counts_dictionary_bytes_beyond_utf8_offset_range() {
+        let keys = UInt8Array::from(vec![0; 1_024]);
+        let values = StringArray::from(vec!["x".repeat(2 * 1_024 * 1_024)]);
+        let dictionary = DictionaryArray::<UInt8Type>::new(keys, Arc::new(values));
+        let column: ArrayRef = Arc::new(dictionary);
+        let batch = RecordBatch::try_from_iter([("value", column)]).unwrap();
+
+        let size = plain_batch_size(&batch).unwrap();
+
+        assert_eq!(size, (1_usize << 31) + 1_025 * size_of::<i32>());
+    }
+
+    #[rstest]
+    fn retry_counts_only_referenced_dictionary_values_and_validity() {
+        let keys = UInt8Array::from(vec![Some(1), None, Some(1), Some(2)]);
+        let values = LargeStringArray::from(vec!["unused", "abc", "de"]);
+        let dictionary = DictionaryArray::<UInt8Type>::new(keys, Arc::new(values));
+        let column: ArrayRef = Arc::new(dictionary);
+        let batch = RecordBatch::try_from_iter([("value", column)]).unwrap();
+
+        let size = plain_batch_size(&batch).unwrap();
+
+        assert_eq!(size, 1 + 8 + 5 * size_of::<i64>());
     }
 }
