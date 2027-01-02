@@ -15,7 +15,9 @@
 
 //! HTTP client implementation with rate limiting and timeout support.
 
-use std::{borrow::Cow, collections::HashMap, str::FromStr, sync::Arc, time::Duration};
+use std::{
+    borrow::Cow, collections::HashMap, net::IpAddr, str::FromStr, sync::Arc, time::Duration,
+};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use bytes::Bytes;
@@ -93,7 +95,8 @@ pub enum HttpRedirectPolicy {
 /// The client uses Hyper for normal I/O and supports default and per-key quotas. Multiple
 /// clients can share the same rate limiter when their requests consume one quota budget.
 /// With `simulation` and `cfg(madsim)`, plaintext HTTP/1.1 uses simulated byte streams;
-/// HTTPS, client certificates, explicit proxies, and redirect following are unsupported.
+/// HTTPS, client certificates, explicit proxies, local bind addresses, and redirect following
+/// are unsupported.
 ///
 /// Request URLs in transport errors and response-stream diagnostics are limited to their origin
 /// (scheme, host, and port). Userinfo, paths, queries, and fragments are excluded. Set
@@ -121,6 +124,7 @@ impl HttpClient {
     /// - Shared rate limiters are combined with quota configuration.
     /// - The timeout exceeds the monotonic clock range.
     /// - The proxy URL is malformed.
+    /// - `local_address` is set under the simulation feature.
     /// - `NAUTILUS_HTTP2_ADAPTIVE_WINDOW` is set to a value other than `true` or `false`.
     /// - The certificate directory does not contain a matching client certificate and private key.
     /// - Building the underlying HTTP transport fails.
@@ -136,6 +140,15 @@ impl HttpClient {
         default_quota: Option<Quota>,
         timeout_secs: Option<u64>,
         proxy_url: Option<String>,
+        /// Optional local IP address that outgoing TCP connections bind to.
+        ///
+        /// Binding to an IPv4 address such as `0.0.0.0` restricts connections to IPv4 peers
+        /// and pins the egress address on dual-stack hosts, for example to match a venue's IP
+        /// allowlist. Binding to an IPv6 address restricts connections to IPv6 peers. When a
+        /// proxy is used, the bind also applies to the connection to the proxy. When `None`
+        /// (the default), the OS selects the source address and address family. Under
+        /// simulation a local bind address is unsupported and building returns an error.
+        local_address: Option<IpAddr>,
         rate_limiters: Option<Vec<Arc<RateLimiter<Ustr, MonotonicClock>>>>,
         #[builder(default)] redirect_policy: HttpRedirectPolicy,
         /// Whether to honor ambient proxy configuration when `proxy_url` is not set.
@@ -185,6 +198,7 @@ impl HttpClient {
             header_keys,
             timeout_secs,
             proxy_url.as_deref(),
+            local_address,
             rate_limiters,
             redirect_policy,
             use_system_proxy,
@@ -204,6 +218,7 @@ impl HttpClient {
         header_keys: Vec<String>,
         timeout_secs: Option<u64>,
         proxy_url: Option<&str>,
+        local_address: Option<IpAddr>,
         rate_limiters: Vec<Arc<RateLimiter<Ustr, MonotonicClock>>>,
         redirect_policy: HttpRedirectPolicy,
         use_system_proxy: bool,
@@ -231,7 +246,8 @@ impl HttpClient {
         }
 
         #[cfg(all(feature = "simulation", madsim))]
-        let simulation = super::simulation::Client::new(redirect_policy, proxy_url, certs_dir)?;
+        let simulation =
+            super::simulation::Client::new(redirect_policy, proxy_url, certs_dir, local_address)?;
 
         #[cfg(not(all(feature = "simulation", madsim)))]
         let client = super::transport::Client::new(
@@ -246,6 +262,7 @@ impl HttpClient {
                 stream_window: Some(DEFAULT_HTTP2_STREAM_WINDOW_BYTES),
                 connection_window: Some(DEFAULT_HTTP2_CONNECTION_WINDOW_BYTES),
                 adaptive_window: http2_adaptive_window()?,
+                local_address,
             },
         )?;
 

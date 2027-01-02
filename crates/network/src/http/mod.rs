@@ -44,6 +44,15 @@
 //! precedence over ambient lookup. Passing `use_system_proxy(false)` disables ambient lookup, so
 //! requests route directly only when `proxy_url` is unset.
 //!
+//! # Local bind address
+//!
+//! Setting `local_address` binds every outgoing connection to that local IP address. A
+//! single-family address also restricts resolved peers to the same family, so binding to
+//! `0.0.0.0` pins egress to IPv4 on a dual-stack host, for example to match a venue's IPv4-only
+//! IP allowlist. When a proxy is configured, the bind also applies to the connection to the
+//! proxy. `None` (the default) leaves source address and address-family selection to the OS.
+//! Under simulation a local bind address is unsupported and building returns an error.
+//!
 //! HTTP status errors remain [`HttpResponse`] values for adapter-specific handling. The transport
 //! retries requests canceled before transmission on reused connections, and allows two retries for
 //! remote HTTP/2 `GOAWAY(NO_ERROR)` or `REFUSED_STREAM` errors. Other transport failures and HTTP
