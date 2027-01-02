@@ -120,6 +120,7 @@ struct DataTestServerConfig {
     depth_diff_delay: Duration,
     depth_snapshot_last_update_ids: Vec<i64>,
     depth_snapshot_levels: usize,
+    depth_snapshot_price_exponent: i8,
     depth_requests: Arc<AtomicUsize>,
     depth_queries: Arc<Mutex<Vec<HashMap<String, String>>>>,
     depth_request_times: Arc<Mutex<Vec<tokio::time::Instant>>>,
@@ -143,6 +144,7 @@ impl Default for DataTestServerConfig {
             depth_diff_delay: Duration::from_millis(50),
             depth_snapshot_last_update_ids: vec![100],
             depth_snapshot_levels: 1,
+            depth_snapshot_price_exponent: -2,
             depth_requests: Arc::new(AtomicUsize::new(0)),
             depth_queries: Arc::default(),
             depth_request_times: Arc::default(),
@@ -187,12 +189,17 @@ fn build_ping_response() -> Vec<u8> {
     create_sbe_header(0, PING_TEMPLATE_ID).to_vec()
 }
 
-fn build_depth_response(last_update_id: i64, bids: &[(i64, i64)], asks: &[(i64, i64)]) -> Vec<u8> {
+fn build_depth_response(
+    last_update_id: i64,
+    price_exponent: i8,
+    bids: &[(i64, i64)],
+    asks: &[(i64, i64)],
+) -> Vec<u8> {
     let header = create_sbe_header(10, DEPTH_TEMPLATE_ID);
     let mut buf = Vec::new();
     buf.extend_from_slice(&header);
     buf.extend_from_slice(&last_update_id.to_le_bytes());
-    buf.push((-2_i8) as u8);
+    buf.push(price_exponent as u8);
     buf.push((-5_i8) as u8);
 
     buf.extend_from_slice(&create_group_header(16, bids.len() as u32));
@@ -785,7 +792,13 @@ async fn handle_depth(
     let asks: Vec<_> = offsets
         .map(|offset| (4_200_100 + offset, 200_000 + offset))
         .collect();
-    sbe_response(build_depth_response(last_update_id, &bids, &asks)).into_response()
+    sbe_response(build_depth_response(
+        last_update_id,
+        config.depth_snapshot_price_exponent,
+        &bids,
+        &asks,
+    ))
+    .into_response()
 }
 
 async fn handle_agg_trades(
@@ -2368,6 +2381,54 @@ async fn test_request_book_snapshot_waits_for_extended_cooldown() {
 
 #[rstest]
 #[tokio::test]
+async fn test_subscribe_book_deltas_snapshot_keeps_prices_finer_than_tick_separate() {
+    let addr = start_data_test_server_with_config(DataTestServerConfig {
+        depth_snapshot_levels: 3,
+        depth_snapshot_price_exponent: -3,
+        ..Default::default()
+    })
+    .await;
+    let (mut client, mut rx) =
+        create_test_data_client(format!("http://{addr}"), format!("ws://{addr}/ws"));
+    client.connect().await.unwrap();
+
+    client
+        .subscribe_book_deltas(SubscribeBookDeltas::new(
+            InstrumentId::from("BTCUSDT.BINANCE"),
+            BookType::L2_MBP,
+            Some(*BINANCE_CLIENT_ID),
+            None,
+            nautilus_core::UUID4::new(),
+            UnixNanos::default(),
+            None,
+            false,
+            None,
+            None,
+        ))
+        .unwrap();
+
+    let Some(Data::BookDeltas(snapshot)) = recv_data(&mut rx, Duration::from_secs(5)).await else {
+        panic!("expected REST depth snapshot data");
+    };
+    let prices: Vec<_> = snapshot.deltas[1..]
+        .iter()
+        .map(|delta| delta.order.price.as_decimal())
+        .collect();
+    assert_eq!(
+        prices,
+        [
+            dec!(4200.000),
+            dec!(4199.999),
+            dec!(4199.998),
+            dec!(4200.100),
+            dec!(4200.101),
+            dec!(4200.102),
+        ]
+    );
+}
+
+#[rstest]
+#[tokio::test]
 async fn test_subscribe_book_deltas_full_depth_replays_buffered_diff_after_snapshot() {
     let addr = start_data_test_server().await;
     let base_url_http = format!("http://{addr}");
@@ -3541,7 +3602,8 @@ async fn test_instrument_request_publication(
 
     assert_eq!(correlation_id, request_id);
     assert_eq!(returned.id(), id);
-    assert_eq!(returned.price_precision(), 2);
+    assert_eq!(returned.price_precision(), 8);
+    assert_eq!(returned.min_price_increment_precision(), 2);
     assert_eq!(returned.price_increment().as_decimal(), dec!(0.01));
     assert_eq!(returned.size_increment().as_decimal(), dec!(0.00001));
     assert_eq!(returned.min_quantity().unwrap().as_decimal(), dec!(0.00001));

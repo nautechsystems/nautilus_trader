@@ -172,6 +172,19 @@ BINANCE_FUTURES_INSTRUMENT_ID=BTCUSDT_270326.BINANCE \
   cargo run -p nautilus-binance --example binance-futures-data-tester --features examples
 ```
 
+## Spot price precision
+
+Binance sends Spot prices at the quote asset precision, which can be finer than the tick size. When
+Binance increases a tick size, orders already in the book keep their finer prices. Spot instruments
+therefore use the quote asset precision for `price_precision` and the tick size for
+`price_increment`. For example, BTCUSDT has a `price_precision` of 8 and a `price_increment` of
+`0.01000000`. Instruments with a whole-number tick size, such as BTCJPY, keep a `price_precision`
+of 0, so their finer prices are still rounded to the tick.
+
+Order books, quotes, trades, and bars can therefore contain prices between two ticks. `make_price`
+rounds to the decimals of the tick size. The execution client denies new orders and modifications
+when a price or trigger price is not a multiple of `price_increment`.
+
 ## Spot notional constraints
 
 Spot instruments loaded through SBE or JSON populate the dedicated `min_notional` and

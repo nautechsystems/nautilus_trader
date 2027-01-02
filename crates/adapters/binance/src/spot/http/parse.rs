@@ -2820,7 +2820,11 @@ pub(in crate::spot) mod tests {
             let instrument = instrument.unwrap();
             assert_eq!(action, MarketStatusAction::Trading);
             assert_eq!(instrument.id().to_string(), format!("{name}.BINANCE"));
-            assert_eq!(instrument.price_precision(), price_exp.unsigned_abs());
+            assert_eq!(instrument.price_precision(), 8);
+            assert_eq!(
+                instrument.min_price_increment_precision(),
+                price_exp.unsigned_abs()
+            );
             assert_eq!(instrument.size_precision(), qty_exp.unsigned_abs());
         }
     }

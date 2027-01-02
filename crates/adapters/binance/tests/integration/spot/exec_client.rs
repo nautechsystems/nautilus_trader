@@ -105,7 +105,7 @@ use nautilus_model::{
     instruments::{
         Instrument,
         any::InstrumentAny,
-        stubs::{crypto_perpetual_ethusdt, currency_pair_btcusdt},
+        stubs::{crypto_perpetual_ethusdt, currency_pair_btcusdt, currency_pair_ethusdt},
     },
     orders::{
         LimitOrder, Order, OrderAny, OrderList, OrderTestBuilder, StopLimitOrder,
@@ -1848,7 +1848,16 @@ async fn handle_oco_order_list_submit(
             .is_some_and(|value| value.contains("spot-oco-tp"))
         && params
             .get("belowClientOrderId")
-            .is_some_and(|value| value.contains("spot-oco-sl"));
+            .is_some_and(|value| value.contains("spot-oco-sl"))
+        && params
+            .get("abovePrice")
+            .is_some_and(|value| value == "60000.00")
+        && params
+            .get("belowPrice")
+            .is_some_and(|value| value == "49000.00")
+        && params
+            .get("belowStopPrice")
+            .is_some_and(|value| value == "50000.00");
 
     if !valid_oco {
         let response = venue_reject_response(-1102, "invalid OCO test request");
@@ -5357,6 +5366,170 @@ async fn test_submit_quote_quantity_denied_before_request(
 }
 
 #[rstest]
+#[case::price("49000.005", "50000.00", "49000.005")]
+#[case::trigger_price("49000.00", "50000.005", "50000.005")]
+#[tokio::test]
+async fn test_submit_off_tick_price_denied_before_request(
+    #[case] price: &str,
+    #[case] trigger_price: &str,
+    #[case] denied_price: &str,
+    #[values(false, true)] as_list: bool,
+) {
+    let (client, mut rx, cache, request_count) =
+        connected_client_with_command_responses(CommandResponses::default()).await;
+
+    while rx.try_recv().is_ok() {}
+    let mut orders = add_spot_oco_orders_to_cache(&cache);
+    orders[1] = OrderTestBuilder::new(OrderType::StopLimit)
+        .trader_id(test_trader_id())
+        .strategy_id(test_strategy_id())
+        .instrument_id(test_instrument_id())
+        .client_order_id(orders[1].client_order_id())
+        .side(orders[1].order_side())
+        .quantity(orders[1].quantity())
+        .price(Price::from(price))
+        .trigger_price(Price::from(trigger_price))
+        .contingency_type(ContingencyType::Oco)
+        .order_list_id(orders[1].order_list_id().unwrap())
+        .linked_order_ids(vec![orders[0].client_order_id()])
+        .build();
+    cache
+        .borrow_mut()
+        .add_order(orders[1].clone(), None, None, true)
+        .unwrap();
+
+    if as_list {
+        client
+            .submit_order_list(submit_order_list_command(&orders))
+            .unwrap();
+    } else {
+        client
+            .submit_order(submit_order_command(&orders[1]))
+            .unwrap();
+    }
+
+    let expected_orders = if as_list { &orders[..] } else { &orders[1..] };
+    for order in expected_orders {
+        let ExecutionEvent::Order(OrderEventAny::Denied(denied)) = rx.try_recv().unwrap() else {
+            panic!("Expected order denial");
+        };
+
+        assert_eq!(denied.client_order_id, order.client_order_id());
+        assert_eq!(
+            denied.reason.as_str(),
+            format!(
+                "VALIDATION_FAILED: `price` is not aligned to price increment 0.01000000, was {denied_price}"
+            )
+        );
+    }
+
+    assert_eq!(
+        rx.try_recv().unwrap_err(),
+        tokio::sync::mpsc::error::TryRecvError::Empty
+    );
+    assert_eq!(request_count.load(Ordering::Relaxed), 0);
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_submit_checks_tick_when_client_has_not_loaded_instrument() {
+    let (client, mut rx, cache, request_count) =
+        connected_client_with_command_responses(CommandResponses::default()).await;
+    let mut pair = currency_pair_ethusdt();
+    pair.price_precision = 8;
+    pair.price_increment = Price::from("0.01000000");
+    let order = OrderTestBuilder::new(OrderType::Limit)
+        .trader_id(test_trader_id())
+        .strategy_id(test_strategy_id())
+        .instrument_id(pair.id)
+        .quantity(Quantity::from("0.001"))
+        .price(Price::from("2000.005"))
+        .build();
+    cache.borrow_mut().add_instrument(pair.into()).unwrap();
+    cache
+        .borrow_mut()
+        .add_order(order.clone(), None, None, false)
+        .unwrap();
+
+    client.submit_order(submit_order_command(&order)).unwrap();
+
+    let event = recv_until(&mut rx, |event| matches!(event, ExecutionEvent::Order(_))).await;
+    let ExecutionEvent::Order(OrderEventAny::Denied(denied)) = event else {
+        panic!("Expected order denial, was {event:?}");
+    };
+    assert_eq!(denied.client_order_id, order.client_order_id());
+    assert_eq!(request_count.load(Ordering::Relaxed), 0);
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_order_prices_sent_at_tick_scale(
+    #[values(false, true)] use_ws: bool,
+    #[values(false, true)] modify: bool,
+) {
+    let client_order_id = ClientOrderId::new("tick-scale-001");
+    let fixture = ReplacementFixture {
+        wire_id: client_order_id.to_string(),
+        successor_wire_id: None,
+        renamed_cancel: None,
+        list_sibling: None,
+        filled: 0,
+        requests: Arc::new(parking_lot::Mutex::new(Vec::new())),
+        release_cancel: None,
+        successor_closed_at: None,
+        first_history_order_id: 0,
+        snapshot_trade_time: None,
+        trade_quantities: HashMap::new(),
+    };
+    let mut ws_state = WsSetupState::new(WsSetupBehavior::CompleteSetup);
+    ws_state.replacement = use_ws.then(|| fixture.clone());
+    let ws_addr = start_ws_setup_server(ws_state).await;
+    let http = create_exec_test_router_with_command_responses(CommandResponseState {
+        responses: CommandResponses::default(),
+        request_count: Arc::new(AtomicUsize::new(0)),
+        replacement: (!use_ws).then(|| fixture.clone()),
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, http).await.unwrap() });
+    let (mut client, _rx, cache) = create_test_execution_client_with_transport(
+        format!("http://{http_addr}"),
+        use_ws,
+        Some(format!("ws://{ws_addr}/ws-api/v3")),
+    );
+    add_test_account_to_cache(&cache, AccountId::from("BINANCE-001"));
+    client.start().unwrap();
+    client.connect().await.unwrap();
+    add_stop_limit_order_to_cache(&cache, client_order_id, "49000.00000000", "50000.50000000");
+
+    if modify {
+        let mut command = modify_order_command(client_order_id);
+        command.price = None;
+        client.modify_order(command).unwrap();
+    } else {
+        let order = cache.borrow().order_owned(&client_order_id).unwrap();
+        client.submit_order(submit_order_command(&order)).unwrap();
+    }
+
+    wait_until_async(
+        || async {
+            fixture
+                .requests
+                .lock()
+                .iter()
+                .any(|request| request.path == "place")
+        },
+        Duration::from_secs(5),
+    )
+    .await;
+    let requests = fixture.requests.lock();
+    let placed = requests.last().unwrap();
+    assert_eq!(placed.path, "place");
+    assert_eq!(placed.query["price"], "49000.00");
+    assert_eq!(placed.query["stopPrice"], "50000.50");
+}
+
+#[rstest]
 #[tokio::test]
 async fn test_submit_order_list_denies_all_orders_when_reduce_only_is_present() {
     let (client, mut rx, cache, request_count) =
@@ -5945,7 +6118,7 @@ async fn test_modify_order_places_confirmed_remainder(
         .instrument_id(test_instrument_id())
         .quantity(Quantity::from("0.00100"))
         .display_qty(Quantity::from("0.00045"))
-        .price(Price::from("50000.00"))
+        .price(Price::from("50000.005"))
         .build();
     let accepted = TestOrderEventStubs::accepted(&order, account_id, venue_order_id);
     cache
@@ -8915,6 +9088,46 @@ async fn test_local_modify_failure_emits_modify_denied() {
 }
 
 #[rstest]
+#[case::new_price("50000.00", "50000.00", Some("51000.005"), "51000.005")]
+#[case::resting_price("50000.005", "50000.00", None, "50000.005")]
+#[case::resting_trigger_price("50000.00", "50000.005", None, "50000.005")]
+#[tokio::test]
+async fn test_modify_off_tick_price_denied_before_cancel(
+    #[case] resting_price: &str,
+    #[case] resting_trigger_price: &str,
+    #[case] price: Option<&str>,
+    #[case] denied_price: &str,
+) {
+    let (client, mut rx, cache, request_count) =
+        connected_client_with_command_responses(CommandResponses::default()).await;
+    let client_order_id = ClientOrderId::new("modify-off-tick-001");
+    add_stop_limit_order_to_cache(
+        &cache,
+        client_order_id,
+        resting_price,
+        resting_trigger_price,
+    );
+    let mut command = modify_order_command(client_order_id);
+    command.price = price.map(Price::from);
+
+    client.modify_order(command).unwrap();
+
+    let event = recv_until(&mut rx, |event| matches!(event, ExecutionEvent::Order(_))).await;
+    let ExecutionEvent::Order(OrderEventAny::ModifyDenied(denied)) = event else {
+        panic!("Expected ModifyDenied event, was {event:?}");
+    };
+    assert_eq!(denied.client_order_id, client_order_id);
+    assert!(
+        denied.reason.contains(&format!(
+            "not aligned to price increment 0.01000000, was {denied_price}"
+        )),
+        "unexpected reason: {}",
+        denied.reason
+    );
+    assert_eq!(request_count.load(Ordering::Relaxed), 0);
+}
+
+#[rstest]
 #[tokio::test]
 async fn test_batch_cancel_failure_preserves_owning_strategies() {
     let (client, mut rx, _cache, request_count) =
@@ -9510,6 +9723,27 @@ fn add_limit_order_to_cache(
     add_limit_order_for_instrument_to_cache(cache, test_instrument_id(), client_order_id, false)
 }
 
+fn add_stop_limit_order_to_cache(
+    cache: &Rc<RefCell<Cache>>,
+    client_order_id: ClientOrderId,
+    price: &str,
+    trigger_price: &str,
+) {
+    let order = OrderTestBuilder::new(OrderType::StopLimit)
+        .trader_id(test_trader_id())
+        .strategy_id(test_strategy_id())
+        .instrument_id(test_instrument_id())
+        .client_order_id(client_order_id)
+        .quantity(Quantity::from("0.001"))
+        .price(Price::from(price))
+        .trigger_price(Price::from(trigger_price))
+        .build();
+    cache
+        .borrow_mut()
+        .add_order(order, None, None, false)
+        .unwrap();
+}
+
 fn add_limit_order_for_instrument_to_cache(
     cache: &Rc<RefCell<Cache>>,
     instrument_id: InstrumentId,
@@ -9631,7 +9865,7 @@ fn add_spot_oco_orders_to_cache(cache: &Rc<RefCell<Cache>>) -> Vec<OrderAny> {
         take_profit_id,
         OrderSide::Sell,
         Quantity::from("0.001"),
-        Price::from("60000.00"),
+        Price::from("60000.00000000"),
         TimeInForce::Gtc,
         None,
         true,
@@ -9659,8 +9893,8 @@ fn add_spot_oco_orders_to_cache(cache: &Rc<RefCell<Cache>>) -> Vec<OrderAny> {
         stop_loss_id,
         OrderSide::Sell,
         Quantity::from("0.001"),
-        Price::from("49000.00"),
-        Price::from("50000.00"),
+        Price::from("49000.00000000"),
+        Price::from("50000.00000000"),
         TriggerType::Default,
         TimeInForce::Gtc,
         None,

@@ -447,6 +447,7 @@ pub fn parse_ticker(
 
 #[cfg(test)]
 mod tests {
+    use nautilus_model::{enums::BookType, orderbook::OrderBook};
     use rstest::rstest;
     use rust_decimal_macros::dec;
     use ustr::Ustr;
@@ -484,7 +485,7 @@ mod tests {
                     price_exponent: -8,
                     min_price: 1,
                     max_price: 100_000_000_000_000,
-                    tick_size: 1,
+                    tick_size: 1_000_000,
                 }),
                 lot_size_filter: Some(BinanceLotSizeFilterSbe {
                     qty_exponent: -8,
@@ -695,6 +696,88 @@ mod tests {
         assert_eq!(deltas.deltas[3].order.side, OrderSide::Sell.into());
         assert_eq!(deltas.deltas[3].order.size.as_decimal(), Decimal::ZERO);
         assert_eq!(deltas.deltas[3].flags, RecordFlag::F_LAST as u8);
+    }
+
+    #[rstest]
+    fn test_parse_depth_keeps_prices_finer_than_tick_separate() {
+        let instrument = sample_instrument();
+        let mut book = OrderBook::new(instrument.id(), BookType::L2_MBP);
+        let level = |price: &str, size: &str| [price.to_string(), size.to_string()];
+        let diff = |update_id, bids, asks| BinanceSpotDepthDiffMsg {
+            event_type: "depthUpdate".to_string(),
+            event_time: 1_700_000_000_000,
+            symbol: Ustr::from("ETHUSDT"),
+            first_update_id: update_id,
+            final_update_id: update_id,
+            bids,
+            asks,
+        };
+        let snapshot = BinanceSpotPartialDepthMsg {
+            symbol: Ustr::from("ETHUSDT"),
+            last_update_id: 1,
+            bids: vec![
+                level("100.00000000", "5.00000000"),
+                level("99.99700000", "0.10000000"),
+            ],
+            asks: vec![
+                level("100.01000000", "3.00000000"),
+                level("100.01300000", "0.20000000"),
+            ],
+        };
+        let update = diff(
+            2,
+            vec![level("99.99700000", "0.40000000")],
+            vec![level("100.01300000", "0.50000000")],
+        );
+        let cancel = diff(
+            3,
+            vec![level("99.99700000", "0.00000000")],
+            vec![level("100.01300000", "0.00000000")],
+        );
+
+        book.apply_deltas(&parse_depth_snapshot(
+            &snapshot,
+            &instrument,
+            UnixNanos::from(1),
+        ))
+        .unwrap();
+        let after_snapshot = (book.bids_as_map(None), book.asks_as_map(None));
+        book.apply_deltas(
+            &parse_depth_diff(&update, &instrument, UnixNanos::from(2))
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        let after_update = (book.bids_as_map(None), book.asks_as_map(None));
+        book.apply_deltas(
+            &parse_depth_diff(&cancel, &instrument, UnixNanos::from(3))
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        let after_cancel = (book.bids_as_map(None), book.asks_as_map(None));
+
+        assert_eq!(
+            after_snapshot,
+            (
+                [(dec!(100), dec!(5)), (dec!(99.997), dec!(0.1))].into(),
+                [(dec!(100.01), dec!(3)), (dec!(100.013), dec!(0.2))].into(),
+            )
+        );
+        assert_eq!(
+            after_update,
+            (
+                [(dec!(100), dec!(5)), (dec!(99.997), dec!(0.4))].into(),
+                [(dec!(100.01), dec!(3)), (dec!(100.013), dec!(0.5))].into(),
+            )
+        );
+        assert_eq!(
+            after_cancel,
+            (
+                [(dec!(100), dec!(5))].into(),
+                [(dec!(100.01), dec!(3))].into(),
+            )
+        );
     }
 
     #[rstest]

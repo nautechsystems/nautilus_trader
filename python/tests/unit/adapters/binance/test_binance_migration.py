@@ -316,7 +316,8 @@ def test_load_binance_spot_us_instruments_uses_public_json_without_credentials()
     instrument = instruments[0]
     assert str(instrument.id) == "ETHBTC.BINANCE"
     assert str(instrument.raw_symbol) == "ETHBTC"
-    assert instrument.price_precision == 6
+    assert instrument.price_precision == 8
+    assert str(instrument.price_increment) == "0.00000100"
     assert instrument.size_precision == 3
 
 
