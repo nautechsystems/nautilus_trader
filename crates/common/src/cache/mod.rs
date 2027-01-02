@@ -64,6 +64,8 @@ use std::{
 
 use ahash::{AHashMap, AHashSet};
 pub use api::CacheApi; // Re-export
+#[doc(hidden)]
+pub use api::CacheApiBackend; // Re-export
 use bounded::BoundedVecDeque;
 use bytes::Bytes;
 pub use config::CacheConfig; // Re-export

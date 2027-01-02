@@ -5,7 +5,7 @@ Released on TBD (UTC).
 ### Enhancements
 
 - Added `DataActor` streaming, signal, and system-event subscriptions and unsubscriptions without a native core
-- Added `DataActor` identity, config, control, publish, synthetic, and request calls without a native core
+- Added `DataActor` identity, config, cache, control, publish, synthetic, and request calls without a native core
 - Added support for `Strategy` order, position, query, portfolio, and market exit calls without a native core
 - Added `ExecutionAlgorithm::submit_params` and spawn, order, and subscription calls without a native core
 - Added Python `SplitAlgorithm` and `TwapAlgorithm` for `add_exec_algorithm` on engines and nodes

@@ -318,7 +318,7 @@ pub trait DataActorNative {
 /// - **Native runtime methods**: Default methods backed only by the native runtime carry
 ///   explicit [`DataActorNative`] and [`Component`] bounds.
 /// - **Core-free bindings**: Actors without a native core can implement custom bindings for
-///   identity, configuration, clock access, delegated cache access, system control, publishing,
+///   identity, configuration, clock access, cache access, system control, publishing,
 ///   synthetics, subscriptions, data requests, and request groups.
 /// - **Documentation**: Facade and [`DataActorCore`] method documentation describes the native
 ///   bindings.

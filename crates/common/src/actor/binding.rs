@@ -49,6 +49,8 @@ pub use super::data_actor::subscribe_component_state_native;
 use super::{
     DataActor, DataActorConfig, DataActorCore, DataActorNative, data_actor::deliver_actor,
 };
+#[doc(hidden)]
+pub use crate::cache::CacheApiBackend;
 #[cfg(feature = "defi")]
 use crate::defi::switchboard::{
     get_defi_blocks_topic, get_defi_collect_topic, get_defi_flash_topic, get_defi_liquidity_topic,
@@ -141,8 +143,9 @@ where
 
 /// Backend binding for [`DataActor::cache`].
 ///
-/// External core-free bindings can delegate to a native actor's [`DataActor::cache`]; standalone
-/// construction without a native actor requires a public [`CacheApi`] backend constructor.
+/// External core-free bindings can construct a standalone [`CacheApi`] via
+/// [`CacheApi::from_backend`] with a [`CacheApiBackend`] implementation, or delegate to a native
+/// actor's [`DataActor::cache`].
 #[doc(hidden)]
 #[diagnostic::on_unimplemented(
     message = "this DataActor method requires a DataActorCacheBinding implementation"
