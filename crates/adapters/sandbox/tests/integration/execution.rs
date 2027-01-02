@@ -95,7 +95,7 @@ use nautilus_model::{
         BettingInstrument, CryptoPerpetual, CurrencyPair, Instrument, InstrumentAny,
         stubs::{
             betting, binary_option, crypto_perpetual_ethusdt, currency_pair_btcusdt,
-            futures_contract_es,
+            futures_contract_es, futures_spread_es,
         },
     },
     orders::{Order, OrderAny, OrderList, OrderTestBuilder, stubs::TestOrderEventStubs},
@@ -2453,6 +2453,98 @@ fn test_client_start_restores_cache_open_orders_into_matching_engine(
             .collect::<Vec<_>>()
     );
     assert_eq!(cached_status(&context.cache, &order), OrderStatus::Canceled);
+}
+
+/// The engine refuses a restored spread order and cancels it, and with it the linked order which
+/// the engine of another instrument has restored before. The next command must not find that one.
+#[rstest]
+#[case::modify(true, OrderEventType::ModifyRejected)]
+#[case::cancel(false, OrderEventType::CancelRejected)]
+fn test_client_start_does_not_keep_restored_order_ended_by_linked_order(
+    trader_id: TraderId,
+    account_id: AccountId,
+    #[case] modify: bool,
+    #[case] answer: OrderEventType,
+) {
+    *msgbus::get_message_bus().borrow_mut() = MessageBus::default();
+
+    let future = InstrumentAny::FuturesContract(futures_contract_es(None, None));
+    let spread = InstrumentAny::FuturesSpread(futures_spread_es());
+    let mut context =
+        create_test_context_with(trader_id, account_id, future.id().venue, |config| {
+            config.liquidity_consumption = true;
+        });
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ExecutionEvent>();
+    nautilus_common::live::runner::replace_exec_event_sender(tx);
+
+    let exit_id = ClientOrderId::from("O-EXIT");
+    let spread_id = ClientOrderId::from("O-SPREAD");
+    let build = |instrument: &InstrumentAny, id, linked, ts: u64| {
+        OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .side(OrderSide::Buy)
+            .price(Price::from("100.00"))
+            .quantity(Quantity::from(1))
+            .client_order_id(id)
+            .contingency_type(ContingencyType::Oco)
+            .linked_order_ids(vec![linked])
+            .ts_init(UnixNanos::from(ts))
+            .build()
+    };
+
+    // Restored in the order of `ts_init`
+    let exit = build(&future, exit_id, spread_id, 1);
+    let refused = build(&spread, spread_id, exit_id, 2);
+
+    for (instrument, order, venue_order_id) in [(&future, &exit, "V-1"), (&spread, &refused, "V-2")]
+    {
+        let mut cache = context.cache.borrow_mut();
+        cache.add_instrument(instrument.clone()).unwrap();
+        cache
+            .add_order(order.clone(), None, Some(context.client.client_id()), false)
+            .unwrap();
+        cache
+            .update_order(&TestOrderEventStubs::submitted(order, account_id))
+            .unwrap();
+        cache
+            .update_order(&TestOrderEventStubs::accepted(
+                order,
+                account_id,
+                VenueOrderId::from(venue_order_id),
+            ))
+            .unwrap();
+    }
+
+    context.client.start().unwrap();
+
+    // The cache does not show the cancels yet
+    let client_id = context.client.client_id();
+    let ts = UnixNanos::from(3);
+
+    if modify {
+        context
+            .client
+            .modify_order(modify_command(client_id, trader_id, &exit, ts))
+            .unwrap();
+    } else {
+        context
+            .client
+            .cancel_order(cancel_command(client_id, trader_id, &exit, ts))
+            .unwrap();
+    }
+
+    let events: Vec<_> = drain_order_events(&mut rx)
+        .iter()
+        .map(|event| (event.client_order_id(), event.event_type()))
+        .collect();
+    assert_eq!(
+        events,
+        [
+            (spread_id, OrderEventType::Canceled),
+            (exit_id, OrderEventType::Canceled),
+            (exit_id, answer),
+        ]
+    );
 }
 
 #[rstest]
@@ -9873,6 +9965,287 @@ fn test_inbound_latency_contingent_fill_respects_receipt(
         assert_eq!(events, vec![("accepted", child_id)]);
         assert_eq!(cached_status(&harness.cache, &child), OrderStatus::Accepted);
     }
+}
+
+/// The venue receives both orders of a list in one turn, so the cache shows none of the events when
+/// the fill of the first cancels or resizes the second ahead of its receipt.
+#[rstest]
+#[case::oco_in_part(
+    ContingencyType::Oco,
+    [("0.500", OrderStatus::PartiallyFilled), ("0.000", OrderStatus::Canceled)],
+    &[OrderEventType::Canceled]
+)]
+#[case::oco_in_full(
+    ContingencyType::Oco,
+    [("1.000", OrderStatus::Filled), ("0.000", OrderStatus::Canceled)],
+    &[OrderEventType::Canceled]
+)]
+#[case::ouo_in_part(
+    ContingencyType::Ouo,
+    [("0.500", OrderStatus::Canceled), ("0.500", OrderStatus::Filled)],
+    &[OrderEventType::Updated, OrderEventType::Accepted, OrderEventType::Filled]
+)]
+fn test_inbound_latency_order_is_received_as_first_fill_of_its_list_left_it(
+    trader_id: TraderId,
+    crypto_perpetual_ethusdt: CryptoPerpetual,
+    mut margin_account_state: AccountState,
+    #[case] contingency: ContingencyType,
+    #[case] expected: [(&str, OrderStatus); 2],
+    #[case] second_events: &[OrderEventType],
+    #[values(false, true)] cross_instrument: bool,
+) {
+    let [(first_filled, first_status), (second_filled, second_status)] = expected;
+    let mut other = crypto_perpetual_ethusdt.clone();
+    other.id = InstrumentId::from("BTCUSDT-PERP.BINANCE");
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt);
+    let other = InstrumentAny::CryptoPerpetual(other);
+    let mut harness = setup_engine_harness(
+        trader_id,
+        &instrument,
+        Some(static_latency_model(1_000_000_000, 0, 0)),
+    );
+    margin_account_state.account_id =
+        AccountId::from(format!("{}-001", instrument.id().venue).as_str());
+    {
+        let mut cache = harness.cache.borrow_mut();
+        cache.add_instrument(other.clone()).unwrap();
+        cache
+            .add_account(AccountAny::Margin(MarginAccount::new(
+                margin_account_state,
+                true,
+            )))
+            .unwrap();
+    }
+
+    let ts = harness.test_clock.borrow().timestamp_ns();
+
+    // The other instrument quotes more than the size of either order
+    for (asset, size) in [(&instrument, first_filled), (&other, "5.000")] {
+        let quote = QuoteTick::new(
+            asset.id(),
+            Price::from("99.00"),
+            Price::from("99.50"),
+            Quantity::from(size),
+            Quantity::from(size),
+            ts,
+            ts,
+        );
+        msgbus::publish_quote(
+            format!("data.quotes.{}.{}", asset.id().venue, asset.id()).into(),
+            &quote,
+        );
+    }
+
+    let first_id = ClientOrderId::from("O-FIRST");
+    let second_id = ClientOrderId::from("O-SECOND");
+    let second_instrument = if cross_instrument {
+        &other
+    } else {
+        &instrument
+    };
+    let orders = [
+        (first_id, &instrument, second_id),
+        (second_id, second_instrument, first_id),
+    ]
+    .map(|(client_order_id, instrument, linked_id)| {
+        OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id())
+            .side(OrderSide::Buy)
+            .price(Price::from("100.00"))
+            .quantity(Quantity::from("1.000"))
+            .client_order_id(client_order_id)
+            .contingency_type(contingency)
+            .linked_order_ids(vec![linked_id])
+            .ts_init(ts)
+            .build()
+    });
+
+    for order in &orders {
+        cache_order(&harness, order);
+    }
+
+    msgbus::send_trading_command(
+        MessagingSwitchboard::exec_engine_execute(),
+        TradingCommand::SubmitOrderList(create_submit_order_list(
+            trader_id,
+            harness.client_id,
+            instrument.id(),
+            &orders,
+        )),
+    );
+    let _ = harness.settle();
+    assert_eq!(
+        cached_status(&harness.cache, &orders[1]),
+        OrderStatus::Submitted
+    );
+
+    advance_and_fire(&harness.test_clock, UnixNanos::from(*ts + 1_000_000_000));
+    let events: Vec<_> = harness
+        .settle()
+        .iter()
+        .filter(|event| event.client_order_id() == second_id)
+        .map(OrderEventAny::event_type)
+        .collect();
+
+    assert_eq!(events, second_events);
+    let cache = harness.cache.borrow();
+    let first = cache.order(&first_id).unwrap();
+    let second = cache.order(&second_id).unwrap();
+    assert_eq!(first.filled_qty(), Quantity::from(first_filled));
+    assert_eq!(first.status(), first_status);
+    assert_eq!(second.filled_qty(), Quantity::from(second_filled));
+    assert_eq!(second.status(), second_status);
+}
+
+/// The fill of a linked order cancels the exit on the other instrument, whose engine is told once
+/// the whole list is received. A later order of the list reaches that engine in between: it reduces
+/// the position which the exit closes, behind cached market data which would fill a resting exit.
+#[rstest]
+#[case::received_in_the_list(false, &[OrderEventType::Accepted, OrderEventType::Canceled])]
+#[case::resting_at_replayed_quote(true, &[OrderEventType::Canceled])]
+fn test_inbound_latency_exit_ended_by_linked_fill_is_not_acted_on(
+    trader_id: TraderId,
+    crypto_perpetual_ethusdt: CryptoPerpetual,
+    mut margin_account_state: AccountState,
+    #[case] resting: bool,
+    #[case] exit_events: &[OrderEventType],
+) {
+    let mut other = crypto_perpetual_ethusdt.clone();
+    other.id = InstrumentId::from("BTCUSDT-PERP.BINANCE");
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt);
+    let other = InstrumentAny::CryptoPerpetual(other);
+    let latency = 1_000_000_000;
+    let mut harness = setup_engine_harness(
+        trader_id,
+        &instrument,
+        Some(static_latency_model(latency, 0, 0)),
+    );
+    margin_account_state.account_id =
+        AccountId::from(format!("{}-001", instrument.id().venue).as_str());
+    {
+        let mut cache = harness.cache.borrow_mut();
+        cache.add_instrument(other.clone()).unwrap();
+        cache
+            .add_account(AccountAny::Margin(MarginAccount::new(
+                margin_account_state,
+                true,
+            )))
+            .unwrap();
+    }
+
+    let mut ts = *harness.test_clock.borrow().timestamp_ns();
+    let quote = |instrument: &InstrumentAny, bid: &str, ask: &str, ts: u64| {
+        QuoteTick::new(
+            instrument.id(),
+            Price::from(bid),
+            Price::from(ask),
+            Quantity::from("5.000"),
+            Quantity::from("5.000"),
+            ts.into(),
+            ts.into(),
+        )
+    };
+
+    for asset in [&instrument, &other] {
+        msgbus::publish_quote(
+            format!("data.quotes.{}.{}", asset.id().venue, asset.id()).into(),
+            &quote(asset, "99.00", "99.50", ts),
+        );
+    }
+
+    let exit_id = ClientOrderId::from("O-EXIT");
+    let linked_id = ClientOrderId::from("O-LINKED");
+    let reducing_id = ClientOrderId::from("O-REDUCING");
+    let entry = OrderTestBuilder::new(OrderType::Market)
+        .instrument_id(other.id())
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("2.000"))
+        .client_order_id(ClientOrderId::from("O-ENTRY"))
+        .build();
+    let exit = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(other.id())
+        .side(OrderSide::Sell)
+        .price(Price::from("110.00"))
+        .quantity(Quantity::from("2.000"))
+        .client_order_id(exit_id)
+        .reduce_only(true)
+        .contingency_type(ContingencyType::Oco)
+        .linked_order_ids(vec![linked_id])
+        .build();
+    let linked = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(instrument.id())
+        .side(OrderSide::Buy)
+        .price(Price::from("100.00"))
+        .quantity(Quantity::from("1.000"))
+        .client_order_id(linked_id)
+        .contingency_type(ContingencyType::Oco)
+        .linked_order_ids(vec![exit_id])
+        .build();
+    let reducing = OrderTestBuilder::new(OrderType::Market)
+        .instrument_id(other.id())
+        .side(OrderSide::Sell)
+        .quantity(Quantity::from("1.000"))
+        .client_order_id(reducing_id)
+        .build();
+
+    for order in [&entry, &exit, &linked, &reducing] {
+        cache_order(&harness, order);
+    }
+
+    let (submitted_alone, list) = if resting {
+        (vec![entry.clone(), exit], vec![linked, reducing])
+    } else {
+        (vec![entry.clone()], vec![exit, linked, reducing])
+    };
+
+    for order in &submitted_alone {
+        submit_cached_through_engine(&harness, trader_id, order);
+        let _ = harness.settle();
+        ts += latency;
+        advance_and_fire(&harness.test_clock, ts.into());
+        let _ = harness.settle();
+    }
+
+    assert_eq!(cached_status(&harness.cache, &entry), OrderStatus::Filled);
+
+    msgbus::send_trading_command(
+        MessagingSwitchboard::exec_engine_execute(),
+        TradingCommand::SubmitOrderList(create_submit_order_list(
+            trader_id,
+            harness.client_id,
+            list[0].instrument_id(),
+            &list,
+        )),
+    );
+    let _ = harness.settle();
+    ts += latency;
+
+    if resting {
+        // The cache shows a quote before the client receives it
+        let crossing = quote(&other, "111.00", "111.50", ts);
+        harness.cache.borrow_mut().add_quote(crossing).unwrap();
+    }
+
+    advance_and_fire(&harness.test_clock, ts.into());
+    let events = harness.settle();
+    let events_of = |id: ClientOrderId| -> Vec<_> {
+        events
+            .iter()
+            .filter(|event| event.client_order_id() == id)
+            .map(OrderEventAny::event_type)
+            .collect()
+    };
+
+    assert_eq!(
+        events_of(linked_id),
+        [OrderEventType::Accepted, OrderEventType::Filled]
+    );
+    assert_eq!(events_of(reducing_id), [OrderEventType::Filled]);
+    assert_eq!(events_of(exit_id), exit_events);
+    let cache = harness.cache.borrow();
+    let exit = cache.order(&exit_id).unwrap();
+    assert_eq!(exit.status(), OrderStatus::Canceled);
+    assert_eq!(exit.quantity(), Quantity::from("2.000"));
 }
 
 #[rstest]

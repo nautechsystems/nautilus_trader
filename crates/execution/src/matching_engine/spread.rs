@@ -133,6 +133,7 @@ impl OrderMatchingEngine {
             position,
             protection_price,
             from_synthetic,
+            resting: self.core.order_exists(order.client_order_id()),
             initial_market_to_limit: Self::is_initial_market_to_limit(order),
             initial_total_filled: total_filled,
             total_filled,
@@ -142,6 +143,10 @@ impl OrderMatchingEngine {
         };
 
         for &(fill_px, fill_qty) in fills {
+            if self.is_canceled_by_fill(order, context.resting) {
+                return Ok(());
+            }
+
             match self.apply_spread_order_fill(&mut context, fill_px, fill_qty, fills.len() == 1)? {
                 FillAction::Next => {}
                 FillAction::Finish => break,
@@ -375,7 +380,7 @@ impl OrderMatchingEngine {
     }
 
     fn prepare_fill_quantity(
-        &self,
+        &mut self,
         context: &FillContext<'_>,
         fill_qty: Quantity,
         single_fill: bool,
@@ -395,7 +400,7 @@ impl OrderMatchingEngine {
         }
 
         if fill_qty.is_zero() {
-            if single_fill && context.order.status() == OrderStatus::Submitted {
+            if single_fill && self.awaits_acceptance(context.order) {
                 self.generate_order_rejected(
                     context.order,
                     format!("No market for {}", context.order.instrument_id()).into(),
@@ -464,7 +469,9 @@ impl OrderMatchingEngine {
 
     fn complete_order_fills(&mut self, context: &FillContext<'_>) -> anyhow::Result<()> {
         let filled_in_loop = context.total_filled > context.initial_total_filled;
-        if context.initial_market_to_limit && filled_in_loop {
+        if (context.initial_market_to_limit && filled_in_loop)
+            || self.is_canceled_by_fill(context.order, context.resting)
+        {
             return Ok(());
         }
 
@@ -1913,6 +1920,7 @@ struct FillContext<'a> {
     position: Option<&'a Position>,
     protection_price: Option<Price>,
     from_synthetic: bool,
+    resting: bool,
     initial_market_to_limit: bool,
     initial_total_filled: Quantity,
     total_filled: Quantity,

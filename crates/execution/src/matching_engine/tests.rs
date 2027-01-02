@@ -1515,6 +1515,91 @@ fn test_position_sync_includes_newly_activated_oto_child(#[values(false, true)] 
     assert_eq!(child.leaves_qty(), Quantity::from("2.000"));
 }
 
+// An unapplied amendment decides which position a linked order reduces, as it does once applied
+#[rstest]
+fn test_reduce_only_linked_order_matches_position_by_amended_quantity() {
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let mut engine = OrderMatchingEngine::new(
+        instrument.clone(),
+        1,
+        FillModelHandle::default(),
+        FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into(),
+        BookType::L2_MBP,
+        OmsType::Hedging,
+        AccountType::Margin,
+        Rc::new(RefCell::new(VirtualClock::new())),
+        cache.clone(),
+        OrderMatchingEngineConfig::default(),
+    );
+    engine.set_event_handler(Rc::new(|_| {}));
+    let position_id = PositionId::from("LINKED-POSITION");
+    let (_, fill) = pending_position_fill(
+        &instrument,
+        position_id,
+        "LINKED-OPEN",
+        OrderSide::Buy,
+        "1.000",
+    );
+    let account_id = fill.account_id;
+    cache
+        .borrow_mut()
+        .add_position(&Position::new(&instrument, fill), OmsType::Hedging)
+        .unwrap();
+    let linked_id = ClientOrderId::from("LINKED-EXIT");
+    let mut linked = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(instrument.id())
+        .client_order_id(linked_id)
+        .side(OrderSide::Sell)
+        .quantity(Quantity::from("1.000"))
+        .price(Price::from("2000.00"))
+        .reduce_only(true)
+        .submit(true)
+        .build();
+    let closing = OrderTestBuilder::new(OrderType::Market)
+        .instrument_id(instrument.id())
+        .client_order_id(ClientOrderId::from("LINKED-CLOSE"))
+        .side(OrderSide::Sell)
+        .quantity(Quantity::from("1.000"))
+        .linked_order_ids(vec![linked_id])
+        .build();
+    process_cached_order(&mut engine, &mut linked, account_id);
+    assert_eq!(
+        engine.reduce_only_linked_order_ids(&closing, Some(position_id)),
+        vec![linked_id]
+    );
+
+    engine.process_modify(
+        &ModifyOrder::new(
+            linked.trader_id(),
+            None,
+            linked.strategy_id(),
+            instrument.id(),
+            linked_id,
+            None,
+            Some(Quantity::from("1.500")),
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+            None,
+        ),
+        account_id,
+    );
+
+    assert_eq!(
+        cache.borrow().order(&linked_id).unwrap().quantity(),
+        Quantity::from("1.000")
+    );
+    assert!(
+        engine
+            .reduce_only_linked_order_ids(&closing, Some(position_id))
+            .is_empty()
+    );
+}
+
 fn apply_order_and_position_event(
     cache: &RefCell<Cache>,
     position_id: PositionId,
@@ -2648,7 +2733,7 @@ fn test_deferred_canceled_oto_child_lifecycle(#[case] cache_missing: bool, #[cas
         assert_eq!(
             engine
                 .orders
-                .closed_oto_order_ids
+                .closed_order_ids
                 .borrow()
                 .iter()
                 .copied()
@@ -2679,7 +2764,7 @@ fn test_deferred_canceled_oto_child_lifecycle(#[case] cache_missing: bool, #[cas
         engine.iterate(UnixNanos::from(4), AggressorSide::NoAggressor);
     }
 
-    assert!(engine.orders.closed_oto_order_ids.borrow().is_empty());
+    assert!(engine.orders.closed_order_ids.borrow().is_empty());
 }
 
 #[rstest]
@@ -7744,13 +7829,7 @@ fn test_parent_modify_does_not_resize_canceled_oto_child() {
         engine.cache.borrow().order(&child_id).unwrap().status(),
         OrderStatus::Canceled
     );
-    assert!(
-        !engine
-            .orders
-            .closed_oto_order_ids
-            .borrow()
-            .contains(&child_id)
-    );
+    assert!(!engine.orders.closed_order_ids.borrow().contains(&child_id));
     events.borrow_mut().clear();
     engine.process_modify(
         &ModifyOrder::new(
@@ -8759,6 +8838,18 @@ fn test_restore_open_order_respects_oto_terminal(#[case] terminal: Option<OrderE
 
     let expected: Vec<_> = terminal.into_iter().map(|kind| (child_id, kind)).collect();
     assert_eq!(terminals, expected);
+
+    // The set forgets an order once the cache shows its end
+    if !expected.is_empty() {
+        let accepted =
+            TestOrderEventStubs::accepted(&child, account_id, VenueOrderId::from("V-CHILD"));
+        let mut cache = engine.cache.borrow_mut();
+        cache.update_order(&accepted).unwrap();
+        cache.update_order(&events.borrow()[0]).unwrap();
+    }
+
+    engine.purge_applied_order_state();
+    assert!(engine.orders.closed_order_ids.borrow().is_empty());
 }
 
 #[rstest]

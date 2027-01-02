@@ -34,6 +34,7 @@ use std::{
     mem,
     ops::{Add, ControlFlow, Sub},
     rc::Rc,
+    slice,
 };
 
 use indexmap::{IndexMap, IndexSet};
@@ -320,7 +321,8 @@ impl OrderMatchingEngine {
     /// Attaches pending order state shared with this venue's other instrument engines.
     ///
     /// Call this before processing orders.
-    /// Cross-instrument OTO orders require the shared record and protocol in [`MatchingOrders`].
+    /// Linked orders on several instruments require the shared record and protocol in
+    /// [`MatchingOrders`].
     pub fn set_matching_orders(&mut self, orders: MatchingOrders) {
         self.orders = orders;
     }
@@ -1298,20 +1300,15 @@ impl OrderMatchingEngine {
             .iter_orders()
             .filter(|order| {
                 !self.resting_order_matches_current_instrument(order)
-                    || !self.cached_order_matches_current_instrument(order.client_order_id)
+                    || !self.order_matches_current_instrument(order.client_order_id)
             })
             .map(|order| order.client_order_id)
             .collect();
 
         for client_order_id in client_order_ids {
-            let order = self
-                .cache
-                .borrow()
-                .order(&client_order_id)
-                .map(|o| o.clone());
-
-            if let Some(order) = order
-                && (order.is_inflight() || order.is_open())
+            // The cache can still show an order in the book as local
+            if let Some(order) = self.order_snapshot(client_order_id)
+                && !order.is_closed()
             {
                 log::warn!(
                     "Canceling order {client_order_id} after instrument update: \
@@ -1329,13 +1326,10 @@ impl OrderMatchingEngine {
         }
     }
 
-    fn cached_order_matches_current_instrument(&self, client_order_id: ClientOrderId) -> bool {
-        self.cache
-            .borrow()
-            .order(&client_order_id)
-            .is_none_or(|order| {
-                Self::quantity_matches_precision(order.quantity(), self.instrument.size_precision())
-            })
+    fn order_matches_current_instrument(&self, client_order_id: ClientOrderId) -> bool {
+        self.order_snapshot(client_order_id).is_none_or(|order| {
+            Self::quantity_matches_precision(order.quantity(), self.instrument.size_precision())
+        })
     }
 
     fn resting_order_matches_current_instrument(&self, order: &RestingOrder) -> bool {
@@ -2063,6 +2057,7 @@ impl OrderMatchingEngine {
     /// Settlement waits until generated fills appear in cached positions. Callers retry
     /// after deferred order and position updates have been applied.
     pub fn process_instrument_expiration(&mut self, timestamp_ns: UnixNanos) {
+        self.remove_orders_ended_elsewhere();
         self.check_instrument_expiration(timestamp_ns, false, &[]);
     }
 
@@ -2108,7 +2103,7 @@ impl OrderMatchingEngine {
 
         for client_order_id in expiration_order_ids {
             if let Some(order) = self.order_snapshot(client_order_id)
-                && !self.contingent_order_is_closed(&order)
+                && !self.order_has_ended(&order)
             {
                 self.cancel_order_excluding(&order, None, excluded);
             }
@@ -2274,15 +2269,12 @@ impl OrderMatchingEngine {
             return;
         }
 
+        self.remove_orders_ended_elsewhere();
+
         if cancel_open_orders {
             let open_orders: Vec<RestingOrder> = self.get_open_orders();
             for order_info in &open_orders {
-                let order = {
-                    let cache = self.cache.borrow();
-                    cache.order_owned(&order_info.client_order_id)
-                };
-
-                if let Some(order) = order {
+                if let Some(order) = self.order_snapshot(order_info.client_order_id) {
                     self.cancel_order(&order, None);
                 }
             }
@@ -2437,7 +2429,9 @@ impl OrderMatchingEngine {
     ///
     /// Validates the order against instrument precision, expiration, and contingency
     /// rules before accepting or rejecting it. The order must already be in the cache;
-    /// an order that is not is logged as an error and ignored.
+    /// an order that is not is logged as an error and ignored. An order which has ended,
+    /// such as one canceled by the fill of a linked order, is ignored. Any other is received
+    /// as cached, with the updates and fills of this venue which the cache does not show yet.
     ///
     /// # Panics
     ///
@@ -2473,7 +2467,7 @@ impl OrderMatchingEngine {
             } => {
                 if self
                     .orders
-                    .closed_oto_order_ids
+                    .closed_order_ids
                     .borrow()
                     .contains(client_order_id)
                     || self
@@ -2494,9 +2488,7 @@ impl OrderMatchingEngine {
                     return;
                 }
 
-                if self.contingent_order_is_closed(&order)
-                    || self.inflight_orders.contains(*client_order_id)
-                {
+                if self.order_has_ended(&order) || self.inflight_orders.contains(*client_order_id) {
                     return;
                 }
 
@@ -2517,7 +2509,10 @@ impl OrderMatchingEngine {
                     return;
                 };
 
-                if self.contingent_order_is_closed(&order) {
+                if self.order_has_ended(&order) {
+                    // The engine of another instrument can end an order which rests in this book
+                    self.delete_core_order(*client_order_id);
+                    self.remove_queue_position(*client_order_id);
                     return;
                 }
 
@@ -2568,6 +2563,8 @@ impl OrderMatchingEngine {
         account_id: AccountId,
         released: bool,
     ) {
+        self.remove_orders_ended_elsewhere();
+
         // Idempotent: OTO children may be re-routed via `fill_order`
         if self.core.order_exists(order.client_order_id()) {
             return;
@@ -2592,6 +2589,17 @@ impl OrderMatchingEngine {
             );
         });
 
+        // The fill of an earlier order in its list can end or resize this one before it is received
+        let Some(snapshot) = self.order_snapshot(order.client_order_id()) else {
+            return;
+        };
+
+        if self.order_has_ended(&snapshot) {
+            return;
+        }
+
+        *order = snapshot;
+
         if self.config.support_contingent_orders
             && order.parent_order_id().is_some()
             && !self.prepare_oto_submission(order, account_id)
@@ -2609,16 +2617,6 @@ impl OrderMatchingEngine {
 
     fn prepare_oto_submission(&mut self, order: &mut OrderAny, account_id: AccountId) -> bool {
         let id = order.client_order_id();
-
-        let Some(snapshot) = self.order_snapshot(id) else {
-            return false;
-        };
-
-        if self.contingent_order_is_closed(&snapshot) {
-            return false;
-        }
-
-        *order = snapshot;
         self.account_ids.insert(order.trader_id(), account_id);
         self.orders.pending_oto_order_ids.borrow_mut().insert(id);
 
@@ -3064,7 +3062,7 @@ impl OrderMatchingEngine {
         None
     }
 
-    fn convert_quote_to_base_quantity(&self, order: &mut OrderAny) -> bool {
+    fn convert_quote_to_base_quantity(&mut self, order: &mut OrderAny) -> bool {
         // Pick a reference price to convert the quote notional into a base quantity.
         // Priced orders use their own price (worst-case execution); marketable orders
         // use the best opposing book level.
@@ -3145,14 +3143,21 @@ impl OrderMatchingEngine {
     /// `Accepted`, `PartiallyFilled`, or `Triggered`) must be preserved.
     /// Preserves the recorded liquidity side. Subsequent fills stop at the remaining quantity.
     ///
-    /// Skips closed orders, orders with no remaining leaves, and OTO children whose
-    /// rejection, cancellation, or expiry is not yet applied to the cache.
+    /// Restores the cached order where there is one, with the updates and fills of this engine
+    /// which the cache does not show yet, and `order` as given otherwise.
+    ///
+    /// Skips closed orders, orders filled in full, and orders whose rejection, cancellation,
+    /// expiry, or last fill is not yet applied to the cache.
     pub fn restore_open_order(&mut self, order: &OrderAny, account_id: AccountId) {
         if self.core.order_exists(order.client_order_id()) {
             return;
         }
 
-        if self.contingent_order_is_closed(order) {
+        // Events which are not applied yet leave `order` behind this engine
+        let snapshot = self.order_snapshot(order.client_order_id());
+        let order = snapshot.as_ref().unwrap_or(order);
+
+        if self.order_has_ended(order) {
             return;
         }
 
@@ -3321,6 +3326,7 @@ impl OrderMatchingEngine {
                 .filter(|order| {
                     order.account_id() == Some(account_id)
                         && (order.is_inflight() || order.is_open())
+                        && !self.order_has_ended(order)
                         && !self.inflight_orders.contains(order.client_order_id())
                 });
 
@@ -3425,6 +3431,9 @@ impl OrderMatchingEngine {
                     order_side,
                 ))
                 .map(|order| order.client_order_id())
+                // The cache can still show an order held by this engine as local
+                .chain(self.core.iter_orders().map(|order| order.client_order_id))
+                .chain(self.orders.pending_oto_order_ids.borrow().iter().copied())
                 .filter(|client_order_id| !excluded.contains(client_order_id))
                 .collect()
         };
@@ -3433,22 +3442,67 @@ impl OrderMatchingEngine {
         client_order_ids.dedup();
 
         for client_order_id in client_order_ids {
-            let order = match self
-                .cache
-                .borrow()
-                .order(&client_order_id)
-                .map(|o| o.clone())
-            {
-                Some(order) => order,
-                None => continue,
+            let Some(mut order) = self.order_snapshot(client_order_id) else {
+                continue;
             };
 
-            if !order.is_inflight() && !order.is_open() {
+            // The parked orders are those of every instrument of the venue
+            if order.instrument_id() != instrument_id
+                || order_side.is_some_and(|side| side != order.order_side())
+            {
+                continue;
+            }
+
+            if let Err(e) = self.apply_deferred_submission(&mut order, false) {
+                log::error!("Cannot cancel order {client_order_id}: {e}");
+                continue;
+            }
+
+            // A triggered order which the cache still shows as local has no account yet
+            let order_account_id = order
+                .account_id()
+                .or_else(|| self.account_ids.get(&order.trader_id()).copied());
+
+            if order_account_id != Some(account_id) {
+                continue;
+            }
+
+            if order.is_closed() {
                 self.purge_stale_core_entry(client_order_id);
                 continue;
             }
 
             self.cancel_order_excluding(&order, None, excluded);
+        }
+    }
+
+    // The engine of another instrument can end an order which rests in this book. The command it
+    // queues is delivered only once a whole order list is received, or every engine has settled or
+    // liquidated. What a venue calls before that (receipt, matching, settlement, liquidation) takes
+    // the order out first, so that it finds only working orders in the book
+    fn remove_orders_ended_elsewhere(&mut self) {
+        let client_order_ids: Vec<ClientOrderId> = self
+            .orders
+            .commands
+            .borrow()
+            .iter()
+            .filter_map(|command| match command {
+                OtoCommand::Cancel {
+                    client_order_id, ..
+                } if self.core.order_exists(*client_order_id) => Some(*client_order_id),
+                _ => None,
+            })
+            .collect();
+
+        for client_order_id in client_order_ids {
+            // A queued command also cancels an OTO child, which works until it is delivered
+            if self
+                .order_snapshot(client_order_id)
+                .is_some_and(|order| self.order_has_ended(&order))
+            {
+                self.delete_core_order(client_order_id);
+                self.remove_queue_position(client_order_id);
+            }
         }
     }
 
@@ -3665,10 +3719,10 @@ impl OrderMatchingEngine {
             });
     }
 
-    fn purge_applied_oto_terminals(&self) {
+    fn purge_applied_terminals(&self) {
         let cache = self.cache.borrow();
         self.orders
-            .closed_oto_order_ids
+            .closed_order_ids
             .borrow_mut()
             .retain(|id| cache.order(id).is_some_and(|order| !order.is_closed()));
     }
@@ -3831,8 +3885,10 @@ impl OrderMatchingEngine {
             return;
         }
 
+        // A fill which closes the position resizes a reduce-only order to what it filled
         if let Some(mut updated_order) = self.order_snapshot(client_order_id)
             && updated_order.price().is_some()
+            && !self.order_has_ended(&updated_order)
         {
             self.accept_order(&mut updated_order);
 
@@ -4046,6 +4102,8 @@ impl OrderMatchingEngine {
         aggressor_side: AggressorSide,
         match_mode: OrderMatchMode,
     ) {
+        self.remove_orders_ended_elsewhere();
+
         // Any new work required on idle iterations must run before this return
         // or keep the full path active through `has_nothing_to_match`
         if self.has_nothing_to_match(timestamp_ns) {
@@ -4116,7 +4174,7 @@ impl OrderMatchingEngine {
         self.purge_applied_triggers();
         self.purge_applied_fills();
         self.purge_applied_rejections();
-        self.purge_applied_oto_terminals();
+        self.purge_applied_terminals();
     }
 
     fn process_match_actions(
@@ -4177,6 +4235,11 @@ impl OrderMatchingEngine {
         let support_gtd_orders = self.config.support_gtd_orders;
 
         for client_order_id in order_ids {
+            // An order earlier in this loop can have removed this one from the book
+            if !self.core.order_exists(client_order_id) {
+                continue;
+            }
+
             let (action, keep_tracking) = {
                 let cache = self.cache.borrow();
 
@@ -4815,11 +4878,7 @@ impl OrderMatchingEngine {
     }
 
     fn reject_market_fill(&mut self, order: &OrderAny, error: &anyhow::Error) {
-        if matches!(
-            order.status(),
-            OrderStatus::Initialized | OrderStatus::Submitted
-        ) && !self.core.order_exists(order.client_order_id())
-        {
+        if self.awaits_acceptance(order) {
             self.generate_order_rejected(order, error.to_string().into());
         } else {
             log::warn!(
@@ -4828,6 +4887,16 @@ impl OrderMatchingEngine {
             );
             self.cancel_order(order, None);
         }
+    }
+
+    // Whether `order` is yet to be accepted, so that finding no market rejects it and does not
+    // cancel it. One in the book is accepted, even while a cache which applies events later shows
+    // it submitted
+    fn awaits_acceptance(&self, order: &OrderAny) -> bool {
+        matches!(
+            order.status(),
+            OrderStatus::Initialized | OrderStatus::Submitted
+        ) && !self.core.order_exists(order.client_order_id())
     }
 
     fn market_protection_price(&self, order: &OrderAny) -> Option<Price> {
@@ -5425,17 +5494,10 @@ impl OrderMatchingEngine {
             reduce_only_filled = Some(total_filled);
         }
 
-        // A fill's contingency can cancel the resting order, which must then stop filling
-        let client_order_id = order.client_order_id();
-        let resting = self.core.order_exists(client_order_id);
-        let canceled = |engine: &Self| {
-            resting
-                && !engine.core.order_exists(client_order_id)
-                && engine.engine_filled_qty(order) < order.quantity()
-        };
+        let resting = self.core.order_exists(order.client_order_id());
 
         for (applied, &(fill_px, fill_qty)) in fills.iter().enumerate() {
-            if canceled(self) {
+            if self.is_canceled_by_fill(order, resting) {
                 return Ok(Some(applied));
             }
 
@@ -5502,7 +5564,7 @@ impl OrderMatchingEngine {
             }
 
             if fill_qty.is_zero() {
-                if fills.len() == 1 && order.status() == OrderStatus::Submitted {
+                if fills.len() == 1 && self.awaits_acceptance(order) {
                     self.generate_order_rejected(
                         order,
                         format!("No market for {}", order.instrument_id()).into(),
@@ -5565,7 +5627,7 @@ impl OrderMatchingEngine {
         }
 
         let filled_in_loop = total_filled > initial_total_filled;
-        if (initial_market_to_limit && filled_in_loop) || canceled(self) {
+        if (initial_market_to_limit && filled_in_loop) || self.is_canceled_by_fill(order, resting) {
             return Ok(None);
         }
 
@@ -5661,6 +5723,14 @@ impl OrderMatchingEngine {
         Ok(None)
     }
 
+    // Whether a contingency of a fill canceled `order`, which was `resting` before its fills and
+    // must then stop filling
+    fn is_canceled_by_fill(&self, order: &OrderAny, resting: bool) -> bool {
+        resting
+            && !self.core.order_exists(order.client_order_id())
+            && self.engine_filled_qty(order) < order.quantity()
+    }
+
     fn cancel_or_reject_unfillable_order(
         &mut self,
         order: &OrderAny,
@@ -5680,16 +5750,13 @@ impl OrderMatchingEngine {
             return false;
         }
 
-        match (order.status(), order.time_in_force()) {
-            (OrderStatus::Initialized | OrderStatus::Submitted, time_in_force)
-                if time_in_force != TimeInForce::Ioc =>
-            {
-                self.generate_order_rejected(
-                    order,
-                    format!("No market for {}", order.instrument_id()).into(),
-                );
-            }
-            _ => self.cancel_order(order, None),
+        if order.time_in_force() != TimeInForce::Ioc && self.awaits_acceptance(order) {
+            self.generate_order_rejected(
+                order,
+                format!("No market for {}", order.instrument_id()).into(),
+            );
+        } else {
+            self.cancel_order(order, None);
         }
 
         true
@@ -6134,7 +6201,9 @@ impl OrderMatchingEngine {
                     let was_released = child.filled_qty().non_zero()
                         || (child.is_open() && !Self::is_awaiting_release(&child));
 
-                    self.contingent_order_is_closed(&child)
+                    // An exit sized to zero is still working, but it protects nothing
+                    self.order_has_ended(&child)
+                        || child.leaves_qty().is_zero()
                         || (child.instrument_id() == self.instrument.id()
                             && was_released
                             && !self.is_resting_market_to_limit(&child, exit)
@@ -6242,7 +6311,7 @@ impl OrderMatchingEngine {
         if child.is_closed()
             || child.leaves_qty().is_zero()
             || child.is_active_local()
-            || self.orders.closed_oto_order_ids.borrow().contains(&id)
+            || self.orders.closed_order_ids.borrow().contains(&id)
             || self.inflight_orders.contains(id)
         {
             return Ok(());
@@ -6318,7 +6387,7 @@ impl OrderMatchingEngine {
                 .order_snapshot(*id)
                 .ok_or_else(|| anyhow::anyhow!("Order {id} not found in cache"))?;
 
-            if self.contingent_order_is_closed(&child) || child.is_active_local() {
+            if self.order_has_ended(&child) || child.is_active_local() {
                 continue;
             }
 
@@ -6361,7 +6430,7 @@ impl OrderMatchingEngine {
         excluded: &[ClientOrderId],
     ) {
         if child.is_active_local()
-            || self.contingent_order_is_closed(child)
+            || self.order_has_ended(child)
             || self.inflight_orders.contains(child.client_order_id())
         {
             return;
@@ -6405,7 +6474,10 @@ impl OrderMatchingEngine {
                 cache.order(id).is_some_and(|linked| {
                     linked.strategy_id() == order.strategy_id()
                         && Self::position_id_for_order(&cache, &linked).or_else(|| {
-                            self.position_for_order_in_cache(&cache, &linked)
+                            self.order_snapshot(**id)
+                                .and_then(|linked| {
+                                    self.position_for_order_in_cache(&cache, &linked)
+                                })
                                 .map(|position| position.id)
                         }) == position_id
                 })
@@ -6427,14 +6499,16 @@ impl OrderMatchingEngine {
                 continue;
             };
 
-            if !order.is_reduce_only() || !order.is_open() || !order.is_passive() {
+            // The cache can still show an order in the book as local or submitted
+            if !order.is_reduce_only() || order.is_closed() || !order.is_passive() {
                 continue;
             }
 
             let matches_position = match cache.position_id(&resting.client_order_id) {
                 Some(id) => *id == position_id,
                 None => self
-                    .position_for_order_in_cache(&cache, &order)
+                    .order_snapshot(resting.client_order_id)
+                    .and_then(|order| self.position_for_order_in_cache(&cache, &order))
                     .is_some_and(|position| position.id == position_id),
             };
 
@@ -6517,7 +6591,14 @@ impl OrderMatchingEngine {
     ) -> anyhow::Result<()> {
         let propagate = self.config.support_contingent_orders
             && order.contingency_type() == Some(ContingencyType::Ouo);
-        self.cancel_order(order, Some(!propagate));
+
+        // An OCO order never ends the linked order whose fill ends it
+        let excluded = if order.contingency_type() == Some(ContingencyType::Oco) {
+            slice::from_ref(&filled_order_id)
+        } else {
+            &[]
+        };
+        self.cancel_order_excluding(order, Some(!propagate), excluded);
 
         if propagate {
             self.sync_ouo_leaves(
@@ -6563,7 +6644,7 @@ impl OrderMatchingEngine {
                 continue;
             };
 
-            if sibling.is_closed() || sibling.is_active_local() || !sibling.is_passive() {
+            if sibling.is_closed() || !sibling.is_passive() {
                 continue;
             }
 
@@ -6717,7 +6798,7 @@ impl OrderMatchingEngine {
             && self.orders.pending_updates.borrow().is_empty()
             && self.orders.pending_triggers.borrow().is_empty()
             && self.orders.rejected_oto_parent_ids.borrow().is_empty()
-            && self.orders.closed_oto_order_ids.borrow().is_empty()
+            && self.orders.closed_order_ids.borrow().is_empty()
     }
 
     fn purge_closed_cached_filled_qty(&self) {
@@ -7105,33 +7186,19 @@ impl OrderMatchingEngine {
         cancel_contingencies: Option<bool>,
         excluded: &[ClientOrderId],
     ) {
-        if self.inflight_orders.contains(order.client_order_id()) {
+        if self.inflight_orders.contains(order.client_order_id()) || self.order_has_ended(order) {
             return;
         }
 
         let cancel_contingencies = cancel_contingencies.unwrap_or(true);
 
         if order.instrument_id() != self.instrument.id() && order.parent_order_id().is_some() {
-            let mut commands = self.orders.commands.borrow_mut();
-            if !commands.iter().any(|command| matches!(command,
-                OtoCommand::Cancel { client_order_id, .. } if *client_order_id == order.client_order_id()))
-            {
-                // A sibling fill can cancel a queued release before that release is delivered
-                commands.push_front(OtoCommand::Cancel {
-                    instrument_id: order.instrument_id(),
-                    client_order_id: order.client_order_id(),
-                    cancel_contingencies,
-                    excluded: excluded.to_vec(),
-                    causation_id: self.causation_id.get(),
-                });
-            }
-
+            self.queue_cancel(order, cancel_contingencies, excluded);
             return;
         }
 
-        let is_resting = self.core.order_exists(order.client_order_id());
         if order.is_active_local()
-            && !is_resting
+            && !self.core.order_exists(order.client_order_id())
             && !matches!(
                 (order.status(), order.order_type()),
                 (
@@ -7147,17 +7214,6 @@ impl OrderMatchingEngine {
             return;
         }
 
-        // Check if order exists in OrderMatching core, and delete it if it does
-        if is_resting {
-            self.delete_core_order(order.client_order_id());
-        }
-
-        self.orders
-            .pending_oto_order_ids
-            .borrow_mut()
-            .swap_remove(&order.client_order_id());
-        self.remove_queue_position(order.client_order_id());
-
         let venue_order_id = self.ids_generator.get_venue_order_id(order).unwrap();
         let canceled_event_id = self.generate_order_canceled(order, venue_order_id);
         if self.config.support_contingent_orders
@@ -7172,6 +7228,27 @@ impl OrderMatchingEngine {
         // OTO children are sized from this order's fills, and OTO siblings count them, so keep
         // them until the cache shows the order closed
         self.purge_cached_filled_qty_if_closed(order.client_order_id());
+    }
+
+    fn queue_cancel(
+        &self,
+        order: &OrderAny,
+        cancel_contingencies: bool,
+        excluded: &[ClientOrderId],
+    ) {
+        let mut commands = self.orders.commands.borrow_mut();
+        if !commands.iter().any(|command| matches!(command,
+            OtoCommand::Cancel { client_order_id, .. } if *client_order_id == order.client_order_id()))
+        {
+            // A sibling fill can cancel a queued release before that release is delivered
+            commands.push_front(OtoCommand::Cancel {
+                instrument_id: order.instrument_id(),
+                client_order_id: order.client_order_id(),
+                cancel_contingencies,
+                excluded: excluded.to_vec(),
+                causation_id: self.causation_id.get(),
+            });
+        }
     }
 
     fn update_order(
@@ -7732,9 +7809,7 @@ impl OrderMatchingEngine {
         quantity: Quantity,
         is_quote_quantity: bool,
     ) {
-        if self.contingent_order_is_closed(order)
-            || self.inflight_orders.contains(order.client_order_id())
-        {
+        if self.order_has_ended(order) || self.inflight_orders.contains(order.client_order_id()) {
             return;
         }
 
@@ -7943,7 +8018,7 @@ impl OrderMatchingEngine {
         }
 
         if child.is_active_local()
-            || self.contingent_order_is_closed(&child)
+            || self.order_has_ended(&child)
             || self.inflight_orders.contains(id)
         {
             return false;
@@ -7976,12 +8051,17 @@ impl OrderMatchingEngine {
         self.release_oto_child_after_resize(parent, id, sizing.quantity)
     }
 
-    fn contingent_order_is_closed(&self, order: &OrderAny) -> bool {
+    // Whether `order` has ended, as far as this venue knows: a cache which applies events later
+    // can still show it open. No leaves alone are no end: an order whose quote quantity rounds to
+    // zero in base rests until it is canceled or expires
+    fn order_has_ended(&self, order: &OrderAny) -> bool {
+        let filled_qty = self.engine_filled_qty(order);
+
         order.is_closed()
-            || order.leaves_qty().is_zero()
+            || (filled_qty.non_zero() && filled_qty >= order.quantity())
             || self
                 .orders
-                .closed_oto_order_ids
+                .closed_order_ids
                 .borrow()
                 .contains(&order.client_order_id())
     }
@@ -8206,7 +8286,7 @@ impl OrderMatchingEngine {
                     continue;
                 }
 
-                if !self.contingent_order_is_closed(&contingent_order) {
+                if !self.order_has_ended(&contingent_order) {
                     self.cancel_order(&contingent_order, Some(false));
                 }
             }
@@ -8262,7 +8342,7 @@ impl OrderMatchingEngine {
         OrderEventAny::Rejected(event)
     }
 
-    fn generate_order_rejected(&self, order: &OrderAny, reason: Ustr) {
+    fn generate_order_rejected(&mut self, order: &OrderAny, reason: Ustr) {
         if order.contingency_type() == Some(ContingencyType::Oto) {
             self.orders
                 .rejected_oto_parent_ids
@@ -8271,7 +8351,7 @@ impl OrderMatchingEngine {
         }
 
         let event = self.create_order_rejected(order, reason);
-        self.dispatch_oto_terminal(order, event);
+        self.dispatch_terminal_event(order, event);
     }
 
     fn publish_order_initialized(&self, order: &OrderAny) {
@@ -8424,7 +8504,7 @@ impl OrderMatchingEngine {
         self.dispatch_order_event(OrderEventAny::Updated(event));
     }
 
-    fn generate_order_canceled(&self, order: &OrderAny, venue_order_id: VenueOrderId) -> UUID4 {
+    fn generate_order_canceled(&mut self, order: &OrderAny, venue_order_id: VenueOrderId) -> UUID4 {
         let ts_now = self.clock.borrow().timestamp_ns();
         let account_id = order
             .account_id()
@@ -8446,7 +8526,7 @@ impl OrderMatchingEngine {
             self.causation_id.get(),
         );
 
-        self.dispatch_oto_terminal(order, OrderEventAny::Canceled(event));
+        self.dispatch_terminal_event(order, OrderEventAny::Canceled(event));
         event_id
     }
 
@@ -8468,7 +8548,7 @@ impl OrderMatchingEngine {
         )
     }
 
-    fn generate_order_expired_with_id(&self, order: &OrderAny, event_id: UUID4) {
+    fn generate_order_expired_with_id(&mut self, order: &OrderAny, event_id: UUID4) {
         let ts_now = self.clock.borrow().timestamp_ns();
 
         let event = OrderExpired::new(
@@ -8485,22 +8565,34 @@ impl OrderMatchingEngine {
             self.causation_id.get(),
         );
 
-        self.dispatch_oto_terminal(order, OrderEventAny::Expired(event));
+        self.dispatch_terminal_event(order, OrderEventAny::Expired(event));
     }
 
-    fn dispatch_oto_terminal(&self, order: &OrderAny, event: OrderEventAny) {
-        if self.config.support_contingent_orders && order.parent_order_id().is_some() {
-            self.orders
-                .closed_oto_order_ids
-                .borrow_mut()
-                .insert(order.client_order_id());
+    // Takes the order out of the book first, so that no later match, expiry or command finds it
+    // there while the cache still shows it open. The book of another instrument's engine loses it
+    // when the venue delivers the queued command
+    fn dispatch_terminal_event(&mut self, order: &OrderAny, event: OrderEventAny) {
+        self.delete_core_order(order.client_order_id());
+        self.remove_queue_position(order.client_order_id());
+
+        if order.instrument_id() != self.instrument.id() {
+            self.queue_cancel(order, false, &[]);
         }
+
+        self.orders
+            .pending_oto_order_ids
+            .borrow_mut()
+            .swap_remove(&order.client_order_id());
+        self.orders
+            .closed_order_ids
+            .borrow_mut()
+            .insert(order.client_order_id());
 
         self.dispatch_order_event(event);
 
         if self.cached_order_is_closed(order.client_order_id()) {
             self.orders
-                .closed_oto_order_ids
+                .closed_order_ids
                 .borrow_mut()
                 .swap_remove(&order.client_order_id());
         }
