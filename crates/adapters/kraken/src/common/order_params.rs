@@ -21,6 +21,7 @@ use nautilus_common::messages::execution::{CancelOrder, ModifyOrder, SubmitOrder
 use nautilus_core::{nanos::UnixNanos, string::secret::SecretString};
 use nautilus_model::{
     enums::{OrderSide, OrderType, TimeInForce, TriggerType},
+    identifiers::InstrumentId,
     instruments::{Instrument, InstrumentAny},
     orders::{Order, any::OrderAny},
     types::Price,
@@ -91,7 +92,7 @@ pub fn build_add_order_params(
     leverage: Option<u16>,
 ) -> anyhow::Result<KrakenWsAddOrderParams> {
     build_add_order_params_with_prices(
-        cmd,
+        cmd.instrument_id,
         order,
         order.price(),
         order.trigger_price(),
@@ -101,7 +102,7 @@ pub fn build_add_order_params(
 }
 
 pub(crate) fn build_add_order_params_with_prices(
-    cmd: &SubmitOrder,
+    instrument_id: InstrumentId,
     order: &OrderAny,
     price: Option<Price>,
     trigger_price: Option<Price>,
@@ -186,7 +187,7 @@ pub(crate) fn build_add_order_params_with_prices(
         anyhow::bail!("trigger_price is required for conditional order type {order_type:?}");
     }
 
-    let symbol = cmd.instrument_id.symbol.inner().to_string();
+    let symbol = instrument_id.symbol.inner().to_string();
     let cl_ord_id = Some(truncate_cl_ord_id(&order.client_order_id()));
     let post_only = order.is_post_only().then_some(true);
     let reduce_only = order.is_reduce_only().then_some(true);

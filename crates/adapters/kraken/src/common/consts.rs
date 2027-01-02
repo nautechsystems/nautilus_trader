@@ -143,6 +143,16 @@ pub(crate) const KRAKEN_PAIR_DECIMALS_KEY: &str = "kraken_pair_decimals";
 /// while L2 `book` checksums hash quantities at this wire scale when present.
 pub(crate) const KRAKEN_QTY_DECIMALS_KEY: &str = "kraken_qty_decimals";
 
-/// Instrument `info` key marking a tokenized asset whose price and quantity scales have been
-/// confirmed from the Spot WebSocket v2 `instrument` channel.
-pub(crate) const KRAKEN_WS_PRECISION_KEY: &str = "kraken_ws_precision";
+/// Instrument `info` key storing the nanosecond timestamp of the latest Spot WebSocket v2
+/// `instrument` confirmation for a tokenized asset's price display scale.
+///
+/// Kept independent of REST `ts_init` / `ts_event` so execution preserves newer WebSocket price
+/// precision across REST refreshes without overwriting unconfirmed quantity fields.
+pub(crate) const KRAKEN_WS_PRICE_TS_KEY: &str = "kraken_ws_price_ts";
+
+/// Instrument `info` key storing the nanosecond timestamp of the latest Spot WebSocket v2
+/// `instrument` confirmation for a tokenized asset's quantity precision/increment.
+///
+/// Kept independent of REST `ts_init` / `ts_event` so execution preserves newer WebSocket quantity
+/// precision across REST refreshes without overwriting unconfirmed price fields.
+pub(crate) const KRAKEN_WS_QTY_TS_KEY: &str = "kraken_ws_qty_ts";
