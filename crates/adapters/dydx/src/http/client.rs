@@ -68,6 +68,7 @@ use nautilus_core::{
 use nautilus_model::{
     data::{
         Bar, BarType, BookOrder, FundingRateUpdate, OrderBookDelta, OrderBookDeltas, TradeTick,
+        bar::get_bar_interval_ns,
     },
     enums::{
         AggregationSource, BarAggregation, BookAction, OrderSide as NautilusOrderSide, PriceType,
@@ -1060,8 +1061,15 @@ impl DydxHttpClient {
     /// `Bar` objects. Supports time-chunked pagination for large date ranges.
     ///
     /// The resolution is derived internally from `bar_type` (no need to pass
-    /// `DydxCandleResolution`). Incomplete bars (where `ts_event >= now`) are
-    /// filtered out.
+    /// `DydxCandleResolution`). `start` and `end` bound the bar close, and bars which
+    /// are still forming are left out.
+    ///
+    /// With both bounds, the request pages from `start`, through windows without bars,
+    /// and `limit` keeps the first bars. It makes one request for each 1000 intervals,
+    /// so a `start` long before the first candle costs many requests, which the rate
+    /// limit paces. Otherwise it makes one request, which returns the newest bars in
+    /// the window: at most `limit`, and never more than 1000. Equal bounds return the
+    /// bar which closes then, if any, and an `end` before `start` returns no bars.
     ///
     /// Results are returned in chronological order (oldest first).
     ///
@@ -1071,6 +1079,7 @@ impl DydxHttpClient {
     /// - The bar type uses unsupported aggregation/price type.
     /// - The HTTP request fails or response cannot be parsed.
     /// - The instrument is not found in the cache.
+    /// - A bound is too close to the limits of a timestamp to apply the bar interval.
     pub async fn request_bars(
         &self,
         bar_type: BarType,
@@ -1089,9 +1098,6 @@ impl DydxHttpClient {
         let ticker = extract_raw_symbol(instrument_id.symbol.as_str());
         let price_precision = instrument.price_precision();
         let size_precision = instrument.size_precision();
-        let ts_init = self.generate_ts_init();
-
-        let mut all_bars: Vec<Bar> = Vec::new();
 
         // Determine bar duration in seconds for pagination chunking
         let spec = bar_type.spec();
@@ -1102,86 +1108,132 @@ impl DydxHttpClient {
             _ => anyhow::bail!("Unsupported aggregation: {:?}", spec.aggregation),
         };
 
-        match (start, end) {
-            // Time-chunked pagination for date ranges
-            (Some(range_start), Some(range_end)) if range_end > range_start => {
-                let overall_limit = limit.unwrap_or(u32::MAX);
-                let mut remaining = overall_limit;
-                let bars_per_call = DYDX_MAX_BARS_PER_REQUEST.min(remaining);
-                let chunk_duration =
-                    jiff::SignedDuration::from_secs(bar_secs * bars_per_call as i64);
-                let mut chunk_start = range_start;
+        // The data engine trims responses on `ts_init`, the close, while dYdX selects candles on
+        // their open: `fromISO` is inclusive, `toISO` exclusive, and `limit` keeps the newest.
+        // A close after now marks a candle which is still forming.
+        let interval = jiff::SignedDuration::from_secs(bar_secs);
+        let now = self.generate_ts_init().to_datetime_utc();
+        let latest_close = end.map_or(now, |end| end.min(now));
 
-                while chunk_start < range_end && remaining > 0 {
-                    let chunk_end = (chunk_start + chunk_duration).min(range_end);
-                    let per_call_limit = remaining.min(DYDX_MAX_BARS_PER_REQUEST);
+        if start.zip(end).is_some_and(|(start, end)| end < start) {
+            return Ok(Vec::new());
+        }
+
+        let from = start
+            .map(|start| start.checked_sub(interval))
+            .transpose()
+            .map_err(|_| anyhow::anyhow!("`start` out of range for {bar_type}"))?;
+        let to = latest_close
+            .checked_sub(interval)
+            .and_then(|to| Timestamp::from_millisecond(to.as_millisecond() + 1))
+            .map_err(|_| anyhow::anyhow!("`end` out of range for {bar_type}"))?;
+        let limit = limit.map(|limit| limit as usize);
+        let interval_ns = get_bar_interval_ns(&bar_type);
+
+        // The bounds apply before `limit`, so that it counts only bars which stay
+        let bars_within_bounds = |candles: &[super::models::Candle]| -> Vec<Bar> {
+            let mut bars = Vec::with_capacity(candles.len());
+
+            for candle in candles {
+                let mut bar = match super::parse::parse_bar(
+                    candle,
+                    bar_type,
+                    price_precision,
+                    size_precision,
+                    timestamp_on_close,
+                    UnixNanos::default(),
+                ) {
+                    Ok(bar) => bar,
+                    Err(e) => {
+                        log::warn!("Failed to parse candle for {instrument_id}: {e}");
+                        continue;
+                    }
+                };
+
+                // The data engine trims responses on `ts_init`, so each bar carries its close time
+                let Some(ts_close) = (if timestamp_on_close {
+                    Some(bar.ts_event)
+                } else {
+                    bar.ts_event.checked_add(interval_ns)
+                }) else {
+                    log::warn!("Candle close out of range for {instrument_id}");
+                    continue;
+                };
+                bar.ts_init = ts_close;
+
+                let close = ts_close.to_datetime_utc();
+                if close <= latest_close && start.is_none_or(|start| close >= start) {
+                    bars.push(bar);
+                }
+            }
+
+            bars
+        };
+
+        let bars = match from.zip(end) {
+            // Time-chunked pagination from `start` to `end`
+            Some((range_start, _)) => {
+                // A chunk spans as many opens as one request returns, whatever `limit` is
+                let chunk_duration = jiff::SignedDuration::from_secs(
+                    bar_secs.saturating_mul(i64::from(DYDX_MAX_BARS_PER_REQUEST)),
+                );
+                let mut chunk_start = range_start;
+                let mut bars: Vec<Bar> = Vec::new();
+
+                // An empty chunk is a gap, so only the end of the range or `limit` stops the loop
+                while chunk_start < to && limit.is_none_or(|limit| bars.len() < limit) {
+                    let chunk_end = chunk_start
+                        .checked_add(chunk_duration)
+                        .map_or(to, |chunk_end| chunk_end.min(to));
 
                     let response = self
                         .inner
                         .get_candles(
                             ticker,
                             resolution,
-                            Some(per_call_limit),
+                            Some(DYDX_MAX_BARS_PER_REQUEST),
                             Some(chunk_start),
                             Some(chunk_end),
                         )
                         .await?;
 
-                    let count = response.candles.len() as u32;
-                    if count == 0 {
-                        break;
-                    }
-
-                    for candle in &response.candles {
-                        match super::parse::parse_bar(
-                            candle,
-                            bar_type,
-                            price_precision,
-                            size_precision,
-                            timestamp_on_close,
-                            ts_init,
-                        ) {
-                            Ok(bar) => all_bars.push(bar),
-                            Err(e) => log::warn!("Failed to parse candle for {instrument_id}: {e}"),
-                        }
-                    }
-
-                    if remaining <= count {
-                        break;
-                    }
-                    remaining -= count;
-                    chunk_start += chunk_duration;
+                    bars.extend(bars_within_bounds(&response.candles));
+                    chunk_start = chunk_end;
                 }
+
+                // Candles arrive newest first
+                bars.sort_by_key(|bar| bar.ts_event);
+
+                if let Some(limit) = limit {
+                    bars.truncate(limit);
+                }
+                bars
             }
-            // Single request (no date range or invalid range)
-            _ => {
-                let req_limit = limit.unwrap_or(DYDX_MAX_BARS_PER_REQUEST);
+            // Single request for the newest bars in the window
+            None => {
+                // Ask for all one response holds, so that a rejected candle does not cost a bar
                 let response = self
                     .inner
-                    .get_candles(ticker, resolution, Some(req_limit), None, None)
+                    .get_candles(
+                        ticker,
+                        resolution,
+                        Some(DYDX_MAX_BARS_PER_REQUEST),
+                        from,
+                        Some(to),
+                    )
                     .await?;
 
-                for candle in &response.candles {
-                    match super::parse::parse_bar(
-                        candle,
-                        bar_type,
-                        price_precision,
-                        size_precision,
-                        timestamp_on_close,
-                        ts_init,
-                    ) {
-                        Ok(bar) => all_bars.push(bar),
-                        Err(e) => log::warn!("Failed to parse candle for {instrument_id}: {e}"),
-                    }
+                let mut bars = bars_within_bounds(&response.candles);
+                bars.sort_by_key(|bar| bar.ts_event);
+
+                if let Some(limit) = limit {
+                    bars.drain(..bars.len().saturating_sub(limit));
                 }
+                bars
             }
-        }
+        };
 
-        // Filter incomplete bars (ts_event >= current time)
-        let current_time_ns = self.generate_ts_init();
-        all_bars.retain(|bar| bar.ts_event < current_time_ns);
-
-        Ok(all_bars)
+        Ok(bars)
     }
 
     /// Requests historical trade ticks for an instrument with optional pagination.
@@ -1222,7 +1274,6 @@ impl DydxHttpClient {
         let ticker = extract_raw_symbol(instrument_id.symbol.as_str());
         let price_precision = instrument.price_precision();
         let size_precision = instrument.size_precision();
-        let ts_init = self.generate_ts_init();
 
         // We always start pagination from the chain head (cursor = None). An earlier
         // version used `DEFAULT_BLOCK_TIME_SECS` with `get_height()` to skip directly
@@ -1231,8 +1282,7 @@ impl DydxHttpClient {
         // block and silently drops the trades in the skipped window. Walking back
         // from head costs a few extra round-trips for stale `end` times but is
         // always correct. Per-call trades above `end` are filtered inside the loop.
-        let overall_limit = limit.unwrap_or(u32::MAX);
-        let mut remaining = overall_limit;
+        let limit = limit.map(|limit| limit as usize);
         let mut cursor_height: Option<u64> = None;
         let mut all_trades = Vec::new();
         // Global trade-id dedup across pages. Using a set prevents non-adjacent duplicates
@@ -1240,10 +1290,11 @@ impl DydxHttpClient {
         let mut seen_trade_ids: ahash::AHashSet<String> = ahash::AHashSet::new();
 
         loop {
-            let page_limit = remaining.min(DYDX_MAX_TRADES_PER_REQUEST);
+            // Full pages whatever `limit` is: the next page starts below the oldest block of
+            // this one, so a short page would lose the rest of that block
             let response = self
                 .inner
-                .get_trades(ticker, Some(page_limit), cursor_height)
+                .get_trades(ticker, Some(DYDX_MAX_TRADES_PER_REQUEST), cursor_height)
                 .await?;
 
             let page_count = response.trades.len() as u32;
@@ -1275,13 +1326,16 @@ impl DydxHttpClient {
                     continue;
                 }
 
-                all_trades.push(super::parse::parse_trade_tick(
+                let mut tick = super::parse::parse_trade_tick(
                     trade,
                     instrument_id,
                     price_precision,
                     size_precision,
-                    ts_init,
-                )?);
+                    UnixNanos::default(),
+                )?;
+                // The data engine trims responses on `ts_init`
+                tick.ts_init = tick.ts_event;
+                all_trades.push(tick);
                 new_trades_this_page += 1;
             }
 
@@ -1309,10 +1363,10 @@ impl DydxHttpClient {
             }
             cursor_height = next_cursor;
 
-            remaining = remaining.saturating_sub(new_trades_this_page as u32);
-
             // Break on partial page (no more data) or limit reached
-            if page_count < page_limit || remaining == 0 {
+            if page_count < DYDX_MAX_TRADES_PER_REQUEST
+                || limit.is_some_and(|limit| all_trades.len() >= limit)
+            {
                 break;
             }
         }
@@ -1320,9 +1374,9 @@ impl DydxHttpClient {
         // Reverse to chronological order (oldest first)
         all_trades.reverse();
 
-        // Truncate to requested limit
-        if let Some(lim) = limit {
-            all_trades.truncate(lim as usize);
+        // `limit` keeps the newest trades
+        if let Some(limit) = limit {
+            all_trades.drain(..all_trades.len().saturating_sub(limit));
         }
 
         Ok(all_trades)
@@ -1347,7 +1401,6 @@ impl DydxHttpClient {
         limit: Option<u32>,
     ) -> anyhow::Result<Vec<FundingRateUpdate>> {
         let ticker = extract_raw_symbol(instrument_id.symbol.as_str());
-        let ts_init = self.generate_ts_init();
 
         let response = self
             .inner
@@ -1373,7 +1426,8 @@ impl DydxHttpClient {
                 Some(60),
                 None,
                 ts_event,
-                ts_init,
+                // The data engine trims responses on `ts_init`
+                ts_event,
             ));
         }
 

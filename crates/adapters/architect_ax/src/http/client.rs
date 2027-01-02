@@ -37,7 +37,9 @@ use nautilus_core::{
     time::get_atomic_clock_realtime,
 };
 use nautilus_model::{
-    data::{Bar, BookOrder, FundingRateUpdate, IndexPriceUpdate, TradeTick},
+    data::{
+        Bar, BookOrder, FundingRateUpdate, IndexPriceUpdate, TradeTick, bar::get_bar_interval_ns,
+    },
     enums::{BookType, OrderSide, OrderStatus, OrderType, TimeInForce},
     events::AccountState,
     fees::MakerTakerFeeRates,
@@ -1707,6 +1709,7 @@ impl AxHttpClient {
     ///
     /// The AX trades endpoint does not accept time range parameters, so
     /// `start` and `end` are applied as client-side filters after fetching.
+    /// `limit` keeps the newest of the trades within them.
     ///
     /// Requires the instrument to be cached.
     ///
@@ -1723,22 +1726,27 @@ impl AxHttpClient {
         start: Option<UnixNanos>,
         end: Option<UnixNanos>,
     ) -> anyhow::Result<Vec<TradeTick>> {
+        const MAX_TRADES: i32 = 100;
+
         let instrument = self
             .get_instrument(&symbol)
             .ok_or_else(|| anyhow::anyhow!("Instrument {symbol} not found in cache"))?;
 
+        // AX takes no time range, so ask for the most it returns and apply `limit` after the bounds
         let resp = self
             .inner
-            .get_trades(symbol, limit)
+            .get_trades(symbol, Some(MAX_TRADES))
             .await
             .map_err(|e| anyhow::anyhow!(e))?;
 
-        let ts_init = self.generate_ts_init();
         let mut ticks = Vec::with_capacity(resp.trades.len());
 
         for trade in &resp.trades {
-            match parse_trade_tick(trade, &instrument, ts_init) {
-                Ok(tick) => {
+            match parse_trade_tick(trade, &instrument, UnixNanos::default()) {
+                Ok(mut tick) => {
+                    // The data engine trims responses on `ts_init`
+                    tick.ts_init = tick.ts_event;
+
                     if start.is_some_and(|s| tick.ts_event < s) {
                         continue;
                     }
@@ -1752,6 +1760,14 @@ impl AxHttpClient {
                     log::warn!("Failed to parse trade for {symbol}: {e}");
                 }
             }
+        }
+
+        ticks.sort_by_key(|tick| tick.ts_event);
+
+        if let Some(limit) = limit.and_then(|n| usize::try_from(n).ok())
+            && ticks.len() > limit
+        {
+            ticks.drain(..ticks.len() - limit);
         }
 
         Ok(ticks)
@@ -1790,17 +1806,27 @@ impl AxHttpClient {
             .await
             .map_err(|e| anyhow::anyhow!(e))?;
 
-        let ts_init = self.generate_ts_init();
         let mut bars = Vec::with_capacity(resp.candles.len());
 
         for candle in &resp.candles {
-            match parse_bar(candle, &instrument, ts_init) {
-                Ok(bar) => bars.push(bar),
+            match parse_bar(candle, &instrument, UnixNanos::default()) {
+                Ok(mut bar) => {
+                    // The data engine trims responses on `ts_init`
+                    let interval_ns = get_bar_interval_ns(&bar.bar_type);
+                    let Some(ts_close) = bar.ts_event.checked_add(interval_ns) else {
+                        log::warn!("Bar close out of range for {symbol}");
+                        continue;
+                    };
+                    bar.ts_init = ts_close;
+                    bars.push(bar);
+                }
                 Err(e) => {
                     log::warn!("Failed to parse bar for {symbol}: {e}");
                 }
             }
         }
+
+        bars.sort_by_key(|bar| bar.ts_event);
 
         Ok(bars)
     }
@@ -1848,6 +1874,8 @@ impl AxHttpClient {
     }
 
     /// Requests funding rates from Ax and parses them to Nautilus types.
+    ///
+    /// Returns the updates in ascending order of `ts_event`.
     ///
     /// Traverses the provider's cursor chain. This is a best-effort historical
     /// read, not an atomic snapshot if AX corrects rows during the traversal.
@@ -1992,12 +2020,19 @@ impl AxHttpClient {
             .into());
         }
 
-        let ts_init = self.generate_ts_init();
-        let updates = funding_rates
+        let mut updates = funding_rates
             .iter()
-            .map(|r| parse_funding_rate(r, instrument_id, ts_init))
+            .map(|r| parse_funding_rate(r, instrument_id, UnixNanos::default()))
             .collect::<anyhow::Result<Vec<_>>>()
             .map_err(|e| AxHttpError::from(e.to_string()))?;
+
+        // The data engine trims responses on `ts_init`
+        for update in &mut updates {
+            update.ts_init = update.ts_event;
+        }
+
+        // AX pages newest first
+        updates.sort_by_key(|update| update.ts_event);
 
         Ok(updates)
     }

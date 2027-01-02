@@ -19,6 +19,7 @@ use std::{
     collections::HashMap,
     future::pending,
     net::SocketAddr,
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -34,7 +35,12 @@ use axum::{
     routing::get,
 };
 use jiff::{SignedDuration, Timestamp, tz::Offset};
-use nautilus_common::{live::get_runtime, testing::wait_until_async};
+use nautilus_common::{
+    live::get_runtime,
+    messages::data::{BarsResponse, DataResponse},
+    testing::wait_until_async,
+};
+use nautilus_core::{UUID4, UnixNanos, datetime::datetime_to_unix_nanos};
 use nautilus_dydx::{
     common::{
         consts::DYDX_VENUE,
@@ -46,7 +52,8 @@ use nautilus_dydx::{
     },
 };
 use nautilus_model::{
-    identifiers::{InstrumentId, Symbol},
+    data::BarType,
+    identifiers::{ClientId, InstrumentId, Symbol},
     instruments::Instrument,
 };
 use nautilus_network::{
@@ -2489,6 +2496,90 @@ async fn handle_saturating_trades(
     Json(json!({"trades": page}))
 }
 
+fn load_fixture(filename: &str) -> Value {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("test_data")
+        .join(filename);
+    let json: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    json.get("result").cloned().unwrap_or(json)
+}
+
+#[rstest]
+#[case::open_time(false)]
+#[case::close_time(true)]
+#[tokio::test]
+async fn test_history_rows_carry_their_own_time(#[case] timestamp_on_close: bool) {
+    let router = Router::new()
+        .route(
+            "/v4/candles/perpetualMarkets/{ticker}",
+            get(|| async { Json(load_fixture("http_get_candles.json")) }),
+        )
+        .route(
+            "/v4/trades/perpetualMarket/{ticker}",
+            get(|| async {
+                Json(json!({"trades": [
+                    make_trade("t-2", 110, "2025-12-08T16:11:30.590Z", "1.0", "0.1"),
+                    make_trade("t-1", 109, "2025-12-08T16:11:29.425Z", "1.0", "0.1"),
+                ]}))
+            }),
+        )
+        .route(
+            "/v4/historicalFunding/{ticker}",
+            get(|| async { Json(load_fixture("http_get_historical_funding.json")) }),
+        )
+        .route("/v4/perpetualMarkets", get(mock_markets_pagination));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    wait_for_server(addr, "/v4/perpetualMarkets").await;
+
+    let base_url = format!("http://{addr}");
+    let client = DydxHttpClient::new(Some(base_url), 30, None, DydxNetwork::Mainnet, None).unwrap();
+    let instruments = client.request_instruments(None).await.unwrap();
+    client.cache_instruments(instruments);
+    let instrument_id = InstrumentId::new(Symbol::new("BTC-USD-PERP"), *DYDX_VENUE);
+
+    // Rows carry their own time, so a past `end` keeps them in the response window
+    let end = "2025-12-08T16:12:00.000Z".parse::<Timestamp>().unwrap();
+    let bars = client
+        .request_bars(
+            BarType::from("BTC-USD-PERP.DYDX-1-MINUTE-LAST-EXTERNAL"),
+            None,
+            Some(end),
+            None,
+            timestamp_on_close,
+        )
+        .await
+        .unwrap();
+    let trades = client
+        .request_trade_ticks(instrument_id, None, Some(end), None)
+        .await
+        .unwrap();
+    let rates = client
+        .request_funding_rates(instrument_id, None, Some(end), None)
+        .await
+        .unwrap();
+
+    // Opens at 16:09, 16:10, and 16:11
+    let offset = if timestamp_on_close { 60 } else { 0 };
+    let bar_times: Vec<_> = bars.iter().map(|b| (b.ts_event, b.ts_init)).collect();
+    assert_eq!(
+        bar_times,
+        [1_765_210_140, 1_765_210_200, 1_765_210_260].map(|open: u64| {
+            (
+                UnixNanos::from((open + offset) * 1_000_000_000),
+                UnixNanos::from((open + 60) * 1_000_000_000),
+            )
+        })
+    );
+    assert_eq!(trades.len(), 2);
+    assert!(trades.iter().all(|t| t.ts_init == t.ts_event));
+    assert_eq!(rates.len(), 3);
+    assert!(rates.iter().all(|r| r.ts_init == r.ts_event));
+}
+
 #[rstest]
 #[tokio::test]
 async fn test_request_trade_ticks_paginates_across_blocks() {
@@ -2652,4 +2743,406 @@ async fn test_request_trade_ticks_respects_start_boundary() {
     assert!(ids.iter().any(|i: &String| i == "t-3"));
     assert!(!ids.iter().any(|i: &String| i == "t-4"));
     assert!(!ids.iter().any(|i: &String| i == "t-5"));
+}
+
+/// Serves candles as the indexer does: `fromISO` inclusive and `toISO` exclusive on the open,
+/// newest first, with `limit` keeping the newest. The candles opening at `rejected` do not parse
+fn create_candles_router(opens: Vec<i64>, rejected: Vec<i64>) -> Router {
+    Router::new()
+        .route(
+            "/v4/candles/perpetualMarkets/{ticker}",
+            get(
+                move |Query(params): Query<HashMap<String, String>>| async move {
+                    let bound = |name: &str| {
+                        params
+                            .get(name)
+                            .map(|value| value.parse::<Timestamp>().unwrap())
+                    };
+                    let (from, to) = (bound("fromISO"), bound("toISO"));
+                    let limit = params
+                        .get("limit")
+                        .map_or(1000, |value| value.parse::<usize>().unwrap());
+                    let template = load_fixture("http_get_candles.json")["candles"][0].clone();
+                    let candles: Vec<_> = opens
+                        .iter()
+                        .rev()
+                        .map(|open| Timestamp::from_second(*open).unwrap())
+                        .filter(|open| from.is_none_or(|from| *open >= from))
+                        .filter(|open| to.is_none_or(|to| *open < to))
+                        .take(limit)
+                        .map(|open| {
+                            let mut candle = template.clone();
+                            candle["startedAt"] = json!(open.to_string());
+
+                            if rejected.contains(&open.as_second()) {
+                                // Beyond the range of a `Price`
+                                candle["open"] = json!("999999999999999999");
+                            }
+                            candle
+                        })
+                        .collect();
+                    Json(json!({"candles": candles}))
+                },
+            ),
+        )
+        .route("/v4/perpetualMarkets", get(mock_markets_pagination))
+}
+
+/// Returns a client of a venue holding `opens`, with its instruments cached
+async fn start_candles_client(opens: Vec<i64>, rejected: Vec<i64>) -> DydxHttpClient {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = create_candles_router(opens, rejected);
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    wait_for_server(addr, "/v4/perpetualMarkets").await;
+
+    let base_url = format!("http://{addr}");
+    let client = DydxHttpClient::new(Some(base_url), 30, None, DydxNetwork::Mainnet, None).unwrap();
+    let instruments = client.request_instruments(None).await.unwrap();
+    client.cache_instruments(instruments);
+    client
+}
+
+/// Requests bars from a venue holding `opens`, then trims them as the data engine does
+async fn request_trimmed_bars(
+    opens: Vec<i64>,
+    bar_type: &str,
+    start: Option<i64>,
+    end: Option<i64>,
+    limit: Option<u32>,
+    timestamp_on_close: bool,
+) -> Vec<(u64, u64)> {
+    let client = start_candles_client(opens, Vec::new()).await;
+
+    request_trimmed_bars_from(client, bar_type, start, end, limit, timestamp_on_close).await
+}
+
+async fn request_trimmed_bars_from(
+    client: DydxHttpClient,
+    bar_type: &str,
+    start: Option<i64>,
+    end: Option<i64>,
+    limit: Option<u32>,
+    timestamp_on_close: bool,
+) -> Vec<(u64, u64)> {
+    let bar_type = BarType::from(bar_type);
+    let start = start.map(|secs| Timestamp::from_second(secs).unwrap());
+    let end = end.map(|secs| Timestamp::from_second(secs).unwrap());
+
+    let bars = client
+        .request_bars(bar_type, start, end, limit, timestamp_on_close)
+        .await
+        .unwrap();
+
+    let mut response = DataResponse::Bars(BarsResponse::new(
+        UUID4::new(),
+        ClientId::from("DYDX"),
+        bar_type,
+        bars,
+        datetime_to_unix_nanos(start),
+        datetime_to_unix_nanos(end),
+        UnixNanos::default(),
+        None,
+    ));
+    response.trim_to_bounds();
+
+    let DataResponse::Bars(response) = response else {
+        unreachable!();
+    };
+    response
+        .data
+        .iter()
+        .map(|bar| (bar.ts_event.as_u64(), bar.ts_init.as_u64()))
+        .collect()
+}
+
+fn bar_rows(opens: &[i64], interval_secs: i64, timestamp_on_close: bool) -> Vec<(u64, u64)> {
+    opens
+        .iter()
+        .map(|open| {
+            let close = (open + interval_secs) as u64 * 1_000_000_000;
+            let open = *open as u64 * 1_000_000_000;
+            (if timestamp_on_close { close } else { open }, close)
+        })
+        .collect()
+}
+
+// One-minute candles opening at 1765210140 and every minute after it for four more
+#[rstest]
+#[case::start_and_end(
+    Some(1_765_210_260),
+    Some(1_765_210_380),
+    None,
+    &[1_765_210_200, 1_765_210_260, 1_765_210_320]
+)]
+#[case::start_with_limit(Some(1_765_210_260), None, Some(2), &[1_765_210_320, 1_765_210_380])]
+#[case::start_and_end_with_limit(
+    Some(1_765_210_260),
+    Some(1_765_210_440),
+    Some(2),
+    &[1_765_210_200, 1_765_210_260]
+)]
+#[case::end_inside_a_bar(None, Some(1_765_210_350), Some(2), &[1_765_210_200, 1_765_210_260])]
+#[tokio::test]
+async fn test_request_bars_selects_by_close_before_the_limit(
+    #[case] start: Option<i64>,
+    #[case] end: Option<i64>,
+    #[case] limit: Option<u32>,
+    #[case] expected: &[i64],
+) {
+    let opens = (0..5).map(|i| 1_765_210_140 + i * 60).collect();
+
+    let rows = request_trimmed_bars(
+        opens,
+        "BTC-USD-PERP.DYDX-1-MINUTE-LAST-EXTERNAL",
+        start,
+        end,
+        limit,
+        true,
+    )
+    .await;
+
+    assert_eq!(rows, bar_rows(expected, 60, true));
+}
+
+#[rstest]
+#[case::unlimited(None, 500)]
+#[case::with_limit(Some(2), 1_498)]
+#[tokio::test]
+async fn test_request_bars_without_end_returns_the_newest_bars(
+    #[case] limit: Option<u32>,
+    #[case] oldest: usize,
+) {
+    let first = 1_765_210_140;
+    let opens: Vec<i64> = (0..1_500).map(|i| first + i * 60).collect();
+    let expected = opens[oldest..].to_vec();
+
+    // A `start` more than one chunk before the first candle
+    let rows = request_trimmed_bars(
+        opens,
+        "BTC-USD-PERP.DYDX-1-MINUTE-LAST-EXTERNAL",
+        Some(first - 30 * 86_400),
+        None,
+        limit,
+        true,
+    )
+    .await;
+
+    assert_eq!(rows, bar_rows(&expected, 60, true));
+}
+
+#[rstest]
+#[case::equal_to_a_close(1_765_210_260, 1_765_210_260, &[1_765_210_200])]
+#[case::equal_between_two_closes(1_765_210_290, 1_765_210_290, &[])]
+#[case::end_before_start(1_765_210_380, 1_765_210_260, &[])]
+#[tokio::test]
+async fn test_request_bars_with_end_not_after_start(
+    #[case] start: i64,
+    #[case] end: i64,
+    #[case] expected: &[i64],
+) {
+    let opens = (0..5).map(|i| 1_765_210_140 + i * 60).collect();
+    let client = start_candles_client(opens, Vec::new()).await;
+
+    let bars = client
+        .request_bars(
+            BarType::from("BTC-USD-PERP.DYDX-1-MINUTE-LAST-EXTERNAL"),
+            Some(Timestamp::from_second(start).unwrap()),
+            Some(Timestamp::from_second(end).unwrap()),
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+
+    let rows: Vec<_> = bars
+        .iter()
+        .map(|bar| (bar.ts_event.as_u64(), bar.ts_init.as_u64()))
+        .collect();
+    assert_eq!(rows, bar_rows(expected, 60, true));
+}
+
+#[rstest]
+#[case::open_time(false)]
+#[case::close_time(true)]
+#[tokio::test]
+async fn test_request_bars_drops_the_forming_candle_before_the_limit(
+    #[case] timestamp_on_close: bool,
+) {
+    const DAY: i64 = 86_400;
+    let today = Timestamp::now().as_second() / DAY * DAY;
+    let closed = [today - 2 * DAY, today - DAY];
+
+    // The candle of tomorrow stands for the forming one, also when midnight passes during the test
+    let rows = request_trimmed_bars(
+        vec![closed[0], closed[1], today + DAY],
+        "BTC-USD-PERP.DYDX-1-DAY-LAST-EXTERNAL",
+        None,
+        None,
+        Some(2),
+        timestamp_on_close,
+    )
+    .await;
+
+    assert_eq!(rows, bar_rows(&closed, DAY, timestamp_on_close));
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_request_bars_keeps_the_oldest_rows_of_a_later_chunk() {
+    let first = 1_765_210_140;
+    let opens = (0..3_000).map(|i| first + i * 60).collect();
+    let expected: Vec<i64> = (0..1_001).map(|i| first + i * 60).collect();
+
+    let rows = request_trimmed_bars(
+        opens,
+        "BTC-USD-PERP.DYDX-1-MINUTE-LAST-EXTERNAL",
+        Some(first + 60),
+        Some(first + 3_000 * 60),
+        Some(1_001),
+        true,
+    )
+    .await;
+
+    assert_eq!(rows, bar_rows(&expected, 60, true));
+}
+
+// Candles open at `opens` minutes after `start`, and the window before `start` is empty
+#[rstest]
+#[case::empty_lookback_window(&[0, 1], &[], Some(1), &[0])]
+#[case::empty_windows_after_the_start(&[2_500, 2_501], &[], None, &[2_500, 2_501])]
+#[case::rejected_candle_in_an_earlier_window(&[0, 2_500], &[0], Some(1), &[2_500])]
+#[tokio::test]
+async fn test_request_bars_pages_past_windows_without_bars(
+    #[case] opens: &[i64],
+    #[case] rejected: &[i64],
+    #[case] limit: Option<u32>,
+    #[case] expected: &[i64],
+) {
+    let start = 1_765_210_140;
+    let seconds = |minutes: &[i64]| -> Vec<i64> {
+        minutes.iter().map(|minutes| start + minutes * 60).collect()
+    };
+    let client = start_candles_client(seconds(opens), seconds(rejected)).await;
+
+    let rows = request_trimmed_bars_from(
+        client,
+        "BTC-USD-PERP.DYDX-1-MINUTE-LAST-EXTERNAL",
+        Some(start),
+        seconds(opens).last().map(|open| open + 60),
+        limit,
+        true,
+    )
+    .await;
+
+    assert_eq!(rows, bar_rows(&seconds(expected), 60, true));
+}
+
+// Candles opening at 1765210140 and the two minutes after it
+#[rstest]
+#[case::in_the_lookback_window(Some(1_765_210_200), Some(1_765_210_320), 0, 1_765_210_200)]
+#[case::newest_before_an_end(None, Some(1_765_210_320), 2, 1_765_210_200)]
+#[tokio::test]
+async fn test_request_bars_counts_only_parsed_bars_towards_the_limit(
+    #[case] start: Option<i64>,
+    #[case] end: Option<i64>,
+    #[case] rejected: usize,
+    #[case] expected: i64,
+) {
+    let opens: Vec<i64> = (0..3).map(|i| 1_765_210_140 + i * 60).collect();
+    let client = start_candles_client(opens.clone(), vec![opens[rejected]]).await;
+
+    let rows = request_trimmed_bars_from(
+        client,
+        "BTC-USD-PERP.DYDX-1-MINUTE-LAST-EXTERNAL",
+        start,
+        end,
+        Some(1),
+        true,
+    )
+    .await;
+
+    assert_eq!(rows, bar_rows(&[expected], 60, true));
+}
+
+#[rstest]
+#[case::start(Some(Timestamp::MIN), None, "`start` out of range")]
+#[case::end(None, Some(Timestamp::MIN), "`end` out of range")]
+#[tokio::test]
+async fn test_request_bars_rejects_a_bound_out_of_range(
+    #[case] start: Option<Timestamp>,
+    #[case] end: Option<Timestamp>,
+    #[case] expected: &str,
+) {
+    let client = start_candles_client(Vec::new(), Vec::new()).await;
+    let bar_type = BarType::from("BTC-USD-PERP.DYDX-1-MINUTE-LAST-EXTERNAL");
+
+    let error = client
+        .request_bars(bar_type, start, end, None, true)
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.to_string(), format!("{expected} for {bar_type}"));
+}
+
+// Block 10 is past `end`, and `limit` ends inside block 9
+#[rstest]
+#[tokio::test]
+async fn test_request_trade_ticks_keeps_the_newest_of_a_block_cut_by_the_limit() {
+    let trades = [
+        ("t-4", 10, "2025-12-08T16:11:40.000Z"),
+        ("t-3", 9, "2025-12-08T16:11:30.000Z"),
+        ("t-2", 9, "2025-12-08T16:11:30.000Z"),
+        ("t-1", 9, "2025-12-08T16:11:30.000Z"),
+        ("t-0", 8, "2025-12-08T16:11:20.000Z"),
+    ];
+    let router = Router::new()
+        .route(
+            "/v4/trades/perpetualMarket/{ticker}",
+            get(
+                move |Query(params): Query<HashMap<String, String>>| async move {
+                    let height = params
+                        .get("createdBeforeOrAtHeight")
+                        .map_or(u64::MAX, |value| value.parse().unwrap());
+                    let limit = params
+                        .get("limit")
+                        .map_or(1000, |value| value.parse::<usize>().unwrap());
+                    let page: Vec<_> = trades
+                        .iter()
+                        .filter(|(_, block, _)| *block <= height)
+                        .take(limit)
+                        .map(|(id, block, time)| make_trade(id, *block, time, "1.0", "0.1"))
+                        .collect();
+                    Json(json!({"trades": page}))
+                },
+            ),
+        )
+        .route("/v4/perpetualMarkets", get(mock_markets_pagination));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    wait_for_server(addr, "/v4/perpetualMarkets").await;
+
+    let base_url = format!("http://{addr}");
+    let client = DydxHttpClient::new(Some(base_url), 30, None, DydxNetwork::Mainnet, None).unwrap();
+    let instruments = client.request_instruments(None).await.unwrap();
+    client.cache_instruments(instruments);
+    let end = "2025-12-08T16:11:30.000Z".parse::<Timestamp>().unwrap();
+
+    let ticks = client
+        .request_trade_ticks(
+            InstrumentId::new(Symbol::new("BTC-USD-PERP"), *DYDX_VENUE),
+            None,
+            Some(end),
+            Some(2),
+        )
+        .await
+        .unwrap();
+
+    let ids: Vec<_> = ticks.iter().map(|tick| tick.trade_id.to_string()).collect();
+    assert_eq!(ids, ["t-2", "t-3"]);
 }
