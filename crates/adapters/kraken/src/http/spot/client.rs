@@ -31,11 +31,13 @@ use indexmap::IndexMap;
 use jiff::Timestamp;
 use nautilus_common::cache::InstrumentLookupError;
 use nautilus_core::{
-    AtomicMap, AtomicTime, Params, UUID4, datetime::NANOSECONDS_IN_SECOND, nanos::UnixNanos,
+    AtomicMap, AtomicTime, Params, UUID4,
+    datetime::{NANOSECONDS_IN_MICROSECOND, NANOSECONDS_IN_SECOND},
+    nanos::UnixNanos,
     time::get_atomic_clock_realtime,
 };
 use nautilus_model::{
-    data::{Bar, BarType, BookOrder, TradeTick},
+    data::{Bar, BarType, BookOrder, TradeTick, bar::get_bar_interval_ns},
     enums::{
         AccountType, AvgPxReconciliation, BookType, CurrencyType, MarketStatusAction, OrderSide,
         OrderType, PositionSide, TimeInForce, TriggerType,
@@ -76,10 +78,10 @@ use crate::{
         },
         order_params::trailing_stop_prices,
         parse::{
-            bar_type_to_spot_interval, normalize_currency_code, normalize_spot_symbol, parse_bar,
-            parse_fill_report, parse_order_status_report, parse_spot_instrument,
-            parse_tokenized_instrument, parse_trade_tick_from_array, parse_venue_order_id,
-            truncate_cl_ord_id,
+            bar_type_to_spot_interval, normalize_currency_code, normalize_spot_symbol,
+            parse_fill_report, parse_historical_bar, parse_order_status_report,
+            parse_spot_instrument, parse_tokenized_instrument, parse_trade_tick_from_array,
+            parse_venue_order_id, truncate_cl_ord_id,
         },
         urls::get_kraken_http_base_url,
     },
@@ -90,6 +92,7 @@ use crate::{
             KrakenBatchOrderError, KrakenHttpError, KrakenSubmitOrderError,
             kraken_http_should_retry,
         },
+        unix_nanos_bounds,
     },
 };
 
@@ -110,6 +113,9 @@ const BATCH_CANCEL_LIMIT: usize = 50;
 
 /// Maximum orders per batch submit request for Kraken Spot API.
 const BATCH_SUBMIT_LIMIT: usize = 15;
+
+// The most trades Kraken returns for one `Trades` request
+const TRADES_PAGE_SIZE: usize = 1_000;
 
 /// Raw HTTP client for low-level Kraken Spot API operations.
 ///
@@ -1968,7 +1974,11 @@ impl KrakenSpotHttpClient {
         Ok(statuses)
     }
 
-    /// Requests historical trades for an instrument.
+    /// Returns historical trades in chronological order with `ts_init` set to the trade time.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the instrument is missing from the cache or a request fails.
     pub async fn request_trades(
         &self,
         instrument_id: InstrumentId,
@@ -1976,6 +1986,20 @@ impl KrakenSpotHttpClient {
         end: Option<Timestamp>,
         limit: Option<u64>,
     ) -> anyhow::Result<Vec<TradeTick>, KrakenHttpError> {
+        let mut trades = Vec::new();
+        self.collect_trades(instrument_id, start, end, limit, &mut trades)
+            .await?;
+        Ok(trades)
+    }
+
+    pub(crate) async fn collect_trades(
+        &self,
+        instrument_id: InstrumentId,
+        start: Option<Timestamp>,
+        end: Option<Timestamp>,
+        limit: Option<u64>,
+        trades: &mut Vec<TradeTick>,
+    ) -> Result<(), KrakenHttpError> {
         let instrument = self
             .get_cached_instrument(&instrument_id.symbol.inner())
             .ok_or_else(|| {
@@ -1986,44 +2010,78 @@ impl KrakenSpotHttpClient {
 
         let raw_symbol = instrument.raw_symbol().to_string();
         let asset_class = Self::asset_class_for(&instrument);
-        let ts_init = self.generate_ts_init();
 
-        // Kraken trades API expects nanoseconds since epoch as string
-        let since = start.map(|dt| u64::try_from(dt.as_nanosecond()).unwrap_or(0).to_string());
+        let (start_ns, end_ns) = unix_nanos_bounds(start, end);
+
+        // Kraken matches `since` against a finer time than the one it sends with a trade, so ask
+        // from 1 microsecond earlier and filter on the sent time
+        let since = start.map(|_| {
+            start_ns
+                .saturating_sub(NANOSECONDS_IN_MICROSECOND)
+                .to_string()
+        });
+
+        let parse = |row: &Vec<serde_json::Value>| {
+            let mut trade = parse_trade_tick_from_array(row, &instrument, UnixNanos::default())
+                .inspect_err(|e| log::warn!("Failed to parse trade tick: {e}"))
+                .ok()?;
+            trade.ts_init = trade.ts_event;
+            Some(trade)
+        };
+
         let response = self
             .inner
             .get_trades(&raw_symbol, since, asset_class)
             .await?;
+        let mut before_start = false;
+        let mut past_end = false;
 
-        let end_ns = end.map(|dt| u64::try_from(dt.as_nanosecond()).unwrap_or(0));
-        let mut trades = Vec::new();
-
-        for (_pair_name, trade_arrays) in &response.data {
-            for trade_array in trade_arrays {
-                match parse_trade_tick_from_array(trade_array, &instrument, ts_init) {
-                    Ok(trade_tick) => {
-                        if let Some(end_nanos) = end_ns
-                            && trade_tick.ts_event.as_u64() > end_nanos
-                        {
-                            continue;
-                        }
-
-                        trades.push(trade_tick);
-                    }
-                    Err(e) => {
-                        log::warn!("Failed to parse trade tick: {e}");
-                    }
-                }
+        for trade in response.data.values().flatten().filter_map(parse) {
+            if trade.ts_event.as_u64() < start_ns {
+                before_start = true;
+            } else if trade.ts_event.as_u64() > end_ns {
+                past_end = true;
+                break;
+            } else {
+                trades.push(trade);
             }
         }
 
-        // Count-only keeps the most recent `limit` trades, not the oldest
-        apply_count_limit(&mut trades, start, limit);
+        let full = response.data.values().map(Vec::len).sum::<usize>() >= TRADES_PAGE_SIZE;
+        let wanted = limit.unwrap_or(u64::MAX).min(TRADES_PAGE_SIZE as u64) as usize;
+        if full && before_start && !past_end && trades.len() < wanted {
+            let next = self
+                .inner
+                .get_trades(&raw_symbol, Some(response.last), asset_class)
+                .await?;
+            // Kraken repeats the trade at the page boundary.
+            let held: AHashSet<_> = trades.iter().map(|trade| trade.trade_id).collect();
+            let missing = wanted - trades.len();
+            trades.extend(
+                next.data
+                    .values()
+                    .flatten()
+                    .filter_map(parse)
+                    .filter(|trade| {
+                        !held.contains(&trade.trade_id)
+                            && (start_ns..=end_ns).contains(&trade.ts_event.as_u64())
+                    })
+                    .take(missing),
+            );
+        }
 
-        Ok(trades)
+        apply_count_limit(trades, start, limit);
+        Ok(())
     }
 
-    /// Requests historical bars/OHLC data for an instrument.
+    /// Returns completed bars whose close times fall within the inclusive bounds.
+    ///
+    /// `ts_event` marks the open and `ts_init` marks the close.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the instrument is missing from the cache, the interval is
+    /// unsupported, or the request fails.
     pub async fn request_bars(
         &self,
         bar_type: BarType,
@@ -2043,16 +2101,22 @@ impl KrakenSpotHttpClient {
 
         let raw_symbol = instrument.raw_symbol().to_string();
         let asset_class = Self::asset_class_for(&instrument);
-        let ts_init = self.generate_ts_init();
 
         let interval = Some(
             bar_type_to_spot_interval(bar_type)
                 .map_err(|e| KrakenHttpError::ParseError(e.to_string()))?,
         );
+        let interval_ns = get_bar_interval_ns(&bar_type);
 
-        // Kraken OHLC API expects Unix timestamp in seconds
-        let since = start.map(|dt| dt.as_second());
-        let end_ns = end.map(|dt| u64::try_from(dt.as_nanosecond()).unwrap_or(0));
+        // Kraken OHLC API expects Unix timestamp in seconds. The candle closing at the inclusive
+        // `start` opens one interval earlier
+        let since = start.map(|dt| {
+            dt.as_second()
+                .saturating_sub(interval_ns.as_secs().cast_signed())
+                .max(0)
+        });
+
+        let (start_ns, end_ns) = unix_nanos_bounds(start, end);
         let response = self
             .inner
             .get_ohlc(&raw_symbol, interval, since, asset_class)
@@ -2079,16 +2143,16 @@ impl KrakenSpotHttpClient {
                     count: ohlc_array[7].as_i64().unwrap_or(0),
                 };
 
-                match parse_bar(&ohlc, &instrument, bar_type, ts_init) {
-                    Ok(bar) => {
-                        if let Some(end_nanos) = end_ns
-                            && bar.ts_event.as_u64() > end_nanos
-                        {
-                            continue;
-                        }
+                // `last` opens the newest committed candle: a later one is still forming
+                if ohlc.time > response.last {
+                    continue;
+                }
 
+                match parse_historical_bar(&ohlc, &instrument, bar_type, interval_ns) {
+                    Ok(bar) if (start_ns..=end_ns).contains(&bar.ts_init.as_u64()) => {
                         bars.push(bar);
                     }
+                    Ok(_) => {}
                     Err(e) => {
                         log::warn!("Failed to parse bar: {e}");
                     }

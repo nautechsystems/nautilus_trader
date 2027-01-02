@@ -1827,9 +1827,9 @@ mod tests {
         assert_eq!(response.rates.len(), 3);
 
         let rate = &response.rates[0];
-        assert_eq!(rate.timestamp, "2025-07-11T08:00:00.000Z");
-        assert_eq!(rate.relative_funding_rate, dec!(0.0001));
-        assert_eq!(rate.funding_rate, dec!(0.00005));
+        assert_eq!(rate.timestamp, "2025-07-10T16:00:00.000Z");
+        assert_eq!(rate.relative_funding_rate, dec!(0.00015));
+        assert_eq!(rate.funding_rate, dec!(0.000075));
 
         let negative_rate = &response.rates[1];
         assert_eq!(negative_rate.relative_funding_rate, dec!(-0.00005));

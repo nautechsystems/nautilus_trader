@@ -39,9 +39,9 @@ use nautilus_common::{
             RequestInstrument, RequestInstruments, RequestTrades, SubscribeBars,
             SubscribeBookDeltas, SubscribeFundingRates, SubscribeIndexPrices, SubscribeInstrument,
             SubscribeInstrumentStatus, SubscribeInstruments, SubscribeMarkPrices, SubscribeQuotes,
-            SubscribeTrades, TradesResponse, UnsubscribeBars, UnsubscribeBookDeltas,
-            UnsubscribeFundingRates, UnsubscribeIndexPrices, UnsubscribeInstrumentStatus,
-            UnsubscribeMarkPrices, UnsubscribeQuotes, UnsubscribeTrades,
+            SubscribeTrades, UnsubscribeBars, UnsubscribeBookDeltas, UnsubscribeFundingRates,
+            UnsubscribeIndexPrices, UnsubscribeInstrumentStatus, UnsubscribeMarkPrices,
+            UnsubscribeQuotes, UnsubscribeTrades,
         },
     },
 };
@@ -67,7 +67,7 @@ use rust_decimal_macros::dec;
 use tokio_util::sync::CancellationToken;
 
 use self::unified::FuturesFeed;
-use super::apply_instrument_definitions;
+use super::{apply_instrument_definitions, send_trades_response};
 use crate::{
     book::sync::{BookSyncTracker, spawn_recovery},
     common::{
@@ -75,7 +75,8 @@ use crate::{
     },
     config::KrakenDataClientConfig,
     http::{
-        KrakenFuturesHttpClient, futures::client::KRAKEN_FUTURES_DEFAULT_RATE_LIMIT_PER_SECOND,
+        KrakenFuturesHttpClient,
+        futures::client::{KRAKEN_FUTURES_DEFAULT_RATE_LIMIT_PER_SECOND, finalize_trades},
     },
     websocket::{
         error::KrakenWsError,
@@ -1364,46 +1365,44 @@ impl DataClient for KrakenFuturesDataClient {
         let sender = self.data_sender.clone();
         let start = request.start;
         let end = request.end;
-        let limit = request.limit.map(|n| n.get() as u64);
-        let request_id = request.request_id;
+        let mut limit = request.limit.map(|n| n.get() as u64);
         let client_id = request.client_id.unwrap_or(self.client_id);
-        let params = request.params;
         let clock = self.clock;
-        let start_nanos = datetime_to_unix_nanos(start);
-        let end_nanos = datetime_to_unix_nanos(end);
         let unified = matches!(self.ws, FuturesFeed::Unified(_));
         let requested_at = clock.get_time_ns();
-        self.spawn_command(async move {
-            match http.request_trades(instrument_id, start, end, limit).await {
-                Ok(mut trades) => {
-                    if unified {
-                        unified::match_trades_to_feed(
-                            &http,
-                            instrument_id,
-                            &mut trades,
-                            requested_at,
-                        )
-                        .await;
-                    }
 
-                    let response = DataResponse::Trades(TradesResponse::new(
-                        request_id,
-                        client_id,
-                        instrument_id,
-                        trades,
-                        start_nanos,
-                        end_nanos,
-                        clock.get_time_ns(),
-                        params,
-                    ));
+        let tasks = self.command_tasks.spawner()?;
+        let cancel = tasks.cancellation_token();
 
-                    if let Err(e) = sender.send(DataEvent::Response(response)) {
-                        log::error!("Failed to send trades response: {e}");
-                    }
-                }
-                Err(e) => log::error!("Trades request failed: {e:?}"),
-            }
-        });
+        tasks.spawn(async move {
+            let mut trades = Vec::new();
+
+            let result = cancel
+                .run_until_cancelled(http.collect_trades(
+                    instrument_id,
+                    start,
+                    end,
+                    &mut limit,
+                    &mut trades,
+                    async move |http, page| {
+                        if unified {
+                            unified::match_trades_to_feed(http, instrument_id, page, requested_at)
+                                .await;
+                        }
+                    },
+                ))
+                .await;
+
+            finalize_trades(&mut trades, start, end, limit);
+            send_trades_response(
+                &sender,
+                request,
+                client_id,
+                trades,
+                result,
+                clock.get_time_ns(),
+            );
+        })?;
 
         Ok(())
     }

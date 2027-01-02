@@ -38,9 +38,9 @@ use nautilus_common::{
             RequestBars, RequestBookSnapshot, RequestInstrument, RequestInstruments, RequestTrades,
             SubscribeBars, SubscribeBookDeltas, SubscribeIndexPrices, SubscribeInstrument,
             SubscribeInstrumentStatus, SubscribeInstruments, SubscribeMarkPrices, SubscribeQuotes,
-            SubscribeTrades, TradesResponse, UnsubscribeBars, UnsubscribeBookDeltas,
-            UnsubscribeIndexPrices, UnsubscribeInstrumentStatus, UnsubscribeMarkPrices,
-            UnsubscribeQuotes, UnsubscribeTrades,
+            SubscribeTrades, UnsubscribeBars, UnsubscribeBookDeltas, UnsubscribeIndexPrices,
+            UnsubscribeInstrumentStatus, UnsubscribeMarkPrices, UnsubscribeQuotes,
+            UnsubscribeTrades,
         },
     },
 };
@@ -66,7 +66,7 @@ use ustr::Ustr;
 
 use super::{
     apply_instrument_definitions, held_l2_subscriptions, instrument_refresh_interval,
-    spawn_l2_resyncs,
+    send_trades_response, spawn_l2_resyncs,
 };
 use crate::{
     book::sync::{BookSyncTracker, spawn_recovery},
@@ -1420,33 +1420,32 @@ impl DataClient for KrakenSpotDataClient {
         let start = request.start;
         let end = request.end;
         let limit = request.limit.map(|n| n.get() as u64);
-        let request_id = request.request_id;
         let client_id = request.client_id.unwrap_or(self.client_id);
-        let params = request.params;
         let clock = self.clock;
-        let start_nanos = datetime_to_unix_nanos(start);
-        let end_nanos = datetime_to_unix_nanos(end);
-        self.spawn_command(async move {
-            match http.request_trades(instrument_id, start, end, limit).await {
-                Ok(trades) => {
-                    let response = DataResponse::Trades(TradesResponse::new(
-                        request_id,
-                        client_id,
-                        instrument_id,
-                        trades,
-                        start_nanos,
-                        end_nanos,
-                        clock.get_time_ns(),
-                        params,
-                    ));
 
-                    if let Err(e) = sender.send(DataEvent::Response(response)) {
-                        log::error!("Failed to send trades response: {e}");
-                    }
-                }
-                Err(e) => log::error!("Trades request failed: {e:?}"),
-            }
-        });
+        let tasks = self.command_tasks.spawner()?;
+        let cancel = tasks.cancellation_token();
+
+        tasks.spawn(async move {
+            let mut trades = Vec::new();
+            let result = cancel
+                .run_until_cancelled(http.collect_trades(
+                    instrument_id,
+                    start,
+                    end,
+                    limit,
+                    &mut trades,
+                ))
+                .await;
+            send_trades_response(
+                &sender,
+                request,
+                client_id,
+                trades,
+                result,
+                clock.get_time_ns(),
+            );
+        })?;
 
         Ok(())
     }

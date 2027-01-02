@@ -29,6 +29,11 @@ pub mod spot;
 
 pub(crate) mod coverage;
 
+fn unix_nanos_bounds(start: Option<Timestamp>, end: Option<Timestamp>) -> (u64, u64) {
+    let nanos = |dt: Timestamp| dt.as_nanosecond().clamp(0, i128::from(u64::MAX)) as u64;
+    (start.map_or(0, nanos), end.map_or(u64::MAX, nanos))
+}
+
 /// Applies a count `limit` to `items` returned oldest-first by Kraken.
 ///
 /// Kraken's historical endpoints return their page in ascending (oldest-first)
