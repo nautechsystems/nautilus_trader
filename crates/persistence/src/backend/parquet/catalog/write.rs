@@ -577,6 +577,7 @@ impl ParquetDataCatalog {
                 || self.file_matches_rows(
                     &object_path,
                     batches,
+                    schema,
                     MAX_CATALOG_DATA_BYTES,
                     MAX_CATALOG_ARRAY_BYTES,
                 )?
@@ -918,27 +919,22 @@ mod tests {
     #[cfg(feature = "cloud")]
     use std::{
         io::{BufRead, BufReader, Read, Write},
-        net::TcpListener,
-        sync::mpsc,
+        net::{SocketAddr, TcpListener, TcpStream},
+        thread::JoinHandle,
     };
 
     #[cfg(feature = "cloud")]
     use ahash::AHashMap;
-    #[cfg(feature = "cloud")]
     use arrow::{
         array::{ArrayRef, Int64Array, StringArray, StringViewArray, UInt64Array},
         datatypes::{DataType, Field, Schema},
         record_batch::RecordBatch,
     };
     use futures::{StreamExt, TryStreamExt, stream::BoxStream};
-    #[cfg(feature = "cloud")]
-    use nautilus_core::Params;
-    use nautilus_core::UnixNanos;
-    #[cfg(feature = "cloud")]
-    use nautilus_model::data::NautilusRecordType;
+    use nautilus_core::{Params, UnixNanos};
     use nautilus_model::{
         data::{
-            NautilusDataType, OrderBookDelta, OrderBookDepth, QuoteTick,
+            NautilusDataType, NautilusRecordType, OrderBookDelta, OrderBookDepth, QuoteTick,
             stubs::{stub_delta, stub_depth10},
         },
         identifiers::InstrumentId,
@@ -946,9 +942,8 @@ mod tests {
     };
     use nautilus_serialization::arrow::{
         DecodeFromRecordBatch, KEY_IDENTIFIER, KEY_PRICE_PRECISION, KEY_SIZE_PRECISION,
+        json_string_field, timestamp_array, timestamp_data_type,
     };
-    #[cfg(feature = "cloud")]
-    use nautilus_serialization::arrow::{timestamp_array, timestamp_data_type};
     use object_store::{
         CopyOptions, GetOptions, GetRange, GetResult, ListResult, MultipartUpload, ObjectMeta,
         ObjectStore, ObjectStoreExt, PutMode, PutMultipartOptions, PutOptions, PutPayload,
@@ -1224,13 +1219,14 @@ mod tests {
         ))
     }
 
-    // A compressed file passes the limit for the stored bytes and fails the one for the decoded
-    // bytes. The last row group is damaged, so a read which goes past the limit fails
+    // Damage a row group so decoding past the limit fails.
     #[rstest]
-    #[case::stored_bytes(Compression::UNCOMPRESSED)]
-    #[case::decoded_bytes(Compression::ZSTD(ZstdLevel::default()))]
+    #[case::stored_bytes(Compression::UNCOMPRESSED, 1)]
+    #[case::decoded_bytes(Compression::ZSTD(ZstdLevel::default()), 1)]
+    #[case::before_first_decode(Compression::ZSTD(ZstdLevel::default()), 0)]
     fn stored_rows_far_larger_than_the_incoming_ones_are_not_read(
         #[case] compression: Compression,
+        #[case] damaged_group: usize,
     ) {
         let directory = TempDir::new().unwrap();
         let catalog = ParquetDataCatalog::builder()
@@ -1252,7 +1248,7 @@ mod tests {
         let (start, length) = ParquetRecordBatchReaderBuilder::try_new(File::open(&path).unwrap())
             .unwrap()
             .metadata()
-            .row_group(1)
+            .row_group(damaged_group)
             .column(1)
             .byte_range();
         let start = usize::try_from(start).unwrap();
@@ -1260,11 +1256,170 @@ mod tests {
         std::fs::write(&path, bytes).unwrap();
         let object_path = catalog.to_object_path(&path.to_string_lossy()).unwrap();
 
-        let matches = catalog.file_matches_rows(&object_path, &incoming, 65_536, 65_536);
-        let unbounded = catalog.file_matches_rows(&object_path, &incoming, u64::MAX, usize::MAX);
+        let matches = catalog.file_matches_rows(&object_path, &incoming, None, 65_536, 65_536);
+        let unbounded =
+            catalog.file_matches_rows(&object_path, &incoming, None, u64::MAX, usize::MAX);
+        let other_type = rows_of(vec![
+            ("ts_init", timestamps(3_000)),
+            ("value", timestamps(3_000)),
+        ]);
+        let mismatch =
+            catalog.file_matches_rows(&object_path, &other_type, None, u64::MAX, usize::MAX);
 
         assert!(!matches.unwrap());
+        assert!(!mismatch.unwrap());
         assert!(unbounded.is_err());
+    }
+
+    #[rstest]
+    #[case::added(None, Some((KEY_IDENTIFIER, texts(2, 4))))]
+    #[case::removed(Some((KEY_IDENTIFIER, texts(2, 4))), None)]
+    #[case::changed_type(Some((KEY_IDENTIFIER, timestamps(2))), Some((KEY_IDENTIFIER, texts(2, 4))))]
+    #[case::duplicate_name(Some(("value", texts(2, 4))), Some(("value", texts(2, 5))))]
+    fn record_retry_rejects_changed_columns(
+        #[case] stored: Option<(&str, ArrayRef)>,
+        #[case] incoming: Option<(&str, ArrayRef)>,
+    ) {
+        let directory = TempDir::new().unwrap();
+        let mut catalog = ParquetDataCatalog::builder()
+            .uri(directory.path())
+            .build()
+            .unwrap();
+        let mut write = |extra: Option<(&str, ArrayRef)>| {
+            let mut columns = vec![
+                (
+                    "ts_init",
+                    Arc::new(timestamp_array([1, 2]).unwrap()) as ArrayRef,
+                ),
+                ("value", texts(2, 3)),
+            ];
+            columns.extend(extra);
+            catalog.write_record_batches(
+                &NautilusRecordType::AccountState,
+                Some("AUD/USD.SIM"),
+                &rows_of(columns),
+                &Params::default(),
+            )
+        };
+        write(stored).unwrap();
+
+        let error = write(incoming).unwrap_err();
+
+        assert!(error.is::<CatalogOverlapError>(), "{error:#}");
+    }
+
+    #[rstest]
+    #[case::second_batch_adds_identifier(false)]
+    #[case::plain_text_becomes_json(true)]
+    fn record_retry_checks_batch_fields(#[case] json: bool) {
+        let directory = TempDir::new().unwrap();
+        let mut catalog = ParquetDataCatalog::builder()
+            .uri(directory.path())
+            .build()
+            .unwrap();
+        let stored = rows_of(vec![
+            ("ts_init", Arc::new(timestamp_array([1, 2]).unwrap())),
+            (
+                "payload",
+                Arc::new(StringArray::from(vec![r#""first""#, r#"{"a":1}"#])),
+            ),
+        ]);
+        let mut write = |rows: &[RecordBatch]| {
+            catalog.write_record_batches(
+                &NautilusRecordType::AccountState,
+                None,
+                rows,
+                &Params::default(),
+            )
+        };
+        write(&stored).unwrap();
+        let incoming = if json {
+            let schema = Schema::new(vec![
+                Field::new("ts_init", timestamp_data_type(), false),
+                json_string_field("payload", false),
+            ]);
+            vec![
+                RecordBatch::try_new(
+                    Arc::new(schema),
+                    vec![
+                        stored[0].column(0).clone(),
+                        Arc::new(StringArray::from(vec![r#""first""#, r#"{ "a": 1 }"#])),
+                    ],
+                )
+                .unwrap(),
+            ]
+        } else {
+            let mut batches = vec![stored[0].slice(0, 1)];
+            batches.extend(rows_of(vec![
+                ("ts_init", Arc::new(timestamp_array([2]).unwrap())),
+                ("payload", Arc::new(StringArray::from(vec![r#"{"a":1}"#]))),
+                (KEY_IDENTIFIER, Arc::new(StringArray::from(vec!["other"]))),
+            ]));
+            batches
+        };
+
+        let error = write(&incoming).unwrap_err();
+
+        assert!(error.is::<CatalogOverlapError>(), "{error:#}");
+    }
+
+    #[rstest]
+    fn record_retry_ignores_empty_trailing_batch_fields() {
+        let directory = TempDir::new().unwrap();
+        let mut catalog = ParquetDataCatalog::builder()
+            .uri(directory.path())
+            .build()
+            .unwrap();
+        let mut rows = rows_of(vec![
+            ("ts_init", Arc::new(timestamp_array([1, 2]).unwrap())),
+            ("value", texts(2, 3)),
+        ]);
+        rows.push(RecordBatch::new_empty(Arc::new(Schema::new(vec![
+            Field::new("ts_init", timestamp_data_type(), false),
+            Field::new(KEY_IDENTIFIER, DataType::Utf8, false),
+        ]))));
+        let mut write = || {
+            catalog.write_record_batches(
+                &NautilusRecordType::AccountState,
+                None,
+                &rows,
+                &Params::default(),
+            )
+        };
+        write().unwrap();
+
+        write().unwrap();
+    }
+
+    #[rstest]
+    fn record_retry_checks_identity_from_empty_first_batch() {
+        let directory = TempDir::new().unwrap();
+        let mut catalog = ParquetDataCatalog::builder()
+            .uri(directory.path())
+            .build()
+            .unwrap();
+        let rows = rows_of(vec![(
+            "ts_init",
+            Arc::new(timestamp_array([1, 2]).unwrap()),
+        )]);
+        let mut write = |rows: &[RecordBatch]| {
+            catalog.write_record_batches(
+                &NautilusRecordType::AccountState,
+                None,
+                rows,
+                &Params::default(),
+            )
+        };
+        write(&rows).unwrap();
+        let schema = Schema::new_with_metadata(
+            rows[0].schema().fields().clone(),
+            HashMap::from([("instrument_id".to_string(), "AUD/USD.SIM".to_string())]),
+        );
+        let empty = RecordBatch::new_empty(Arc::new(schema));
+
+        let error = write(&[empty, rows[0].clone()]).unwrap_err();
+
+        assert!(error.is::<CatalogOverlapError>(), "{error:#}");
     }
 
     // The floors of one byte leave the limits to the incoming rows alone
@@ -1313,7 +1468,7 @@ mod tests {
         let path = directory.path().join(write_rows_file(&catalog, &stored));
         let object_path = catalog.to_object_path(&path.to_string_lossy()).unwrap();
 
-        let matches = catalog.file_matches_rows(&object_path, &incoming, 1, 1);
+        let matches = catalog.file_matches_rows(&object_path, &incoming, None, 1, 1);
 
         assert!(matches.unwrap());
     }
@@ -1548,9 +1703,9 @@ mod tests {
         #[case] expected_create_only: &[bool],
         #[values(false, true)] record_write: bool,
     ) {
-        let (endpoint, puts) = serve_s3(create_status);
+        let (address, server) = serve_s3(create_status);
         let options = AHashMap::from([
-            ("aws_endpoint".to_string(), endpoint),
+            ("aws_endpoint".to_string(), format!("http://{address}")),
             ("aws_allow_http".to_string(), "true".to_string()),
             ("aws_access_key_id".to_string(), "TESTKEYID".to_string()),
             (
@@ -1597,7 +1752,8 @@ mod tests {
                 .write_to_parquet(&[quote], None, None, None)
                 .map(|_| ())
         };
-        let puts = puts.try_iter().collect::<Vec<_>>();
+        drop(TcpStream::connect(address).unwrap());
+        let puts = server.join().unwrap();
         let create_only = puts.iter().map(|put| put.0).collect::<Vec<_>>();
 
         match result {
@@ -1627,15 +1783,19 @@ mod tests {
         }
     }
 
-    // Serves an empty S3 bucket which answers a create-only PUT with `create_status` and any other
-    // PUT with success. Sends whether each PUT is create-only, with its body
     #[cfg(feature = "cloud")]
-    fn serve_s3(create_status: &'static str) -> (String, mpsc::Receiver<(bool, Vec<u8>)>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let endpoint = format!("http://{}", listener.local_addr().unwrap());
-        let (sender, puts) = mpsc::channel();
+    type S3Puts = Vec<(bool, Vec<u8>)>;
 
-        std::thread::spawn(move || {
+    // Serves an empty S3 bucket which answers a create-only PUT with `create_status` and any other
+    // PUT with success. An empty connection stops the server.
+    #[cfg(feature = "cloud")]
+    fn serve_s3(create_status: &'static str) -> (SocketAddr, JoinHandle<S3Puts>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+
+        let server = std::thread::spawn(move || {
+            let mut puts = Vec::new();
+
             for stream in listener.incoming() {
                 let mut stream = stream.unwrap();
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
@@ -1650,6 +1810,10 @@ mod tests {
                     }
                     head.push_str(&line.to_ascii_lowercase());
                 }
+
+                if head.is_empty() {
+                    break;
+                }
                 let length = head
                     .lines()
                     .find_map(|line| line.strip_prefix("content-length: "))
@@ -1659,7 +1823,7 @@ mod tests {
 
                 let (status, content) = if head.starts_with("put ") {
                     let create_only = head.contains("\r\nif-none-match: *");
-                    sender.send((create_only, body)).unwrap();
+                    puts.push((create_only, body));
                     let status = if create_only { create_status } else { "200 OK" };
                     (status, "")
                 } else if head.contains("list-type=2") {
@@ -1675,8 +1839,9 @@ mod tests {
                 )
                 .unwrap();
             }
+            puts
         });
-        (endpoint, puts)
+        (address, server)
     }
 
     #[rstest]

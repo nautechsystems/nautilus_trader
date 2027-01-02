@@ -191,7 +191,7 @@ pub(super) async fn read_parquet_sized_within_limits(
     path: &ObjectPath,
     max_data_bytes: u64,
     max_array_bytes: usize,
-    batch_size: fn(&RecordBatch) -> anyhow::Result<usize>,
+    mut batch_size: impl FnMut(&RecordBatch) -> anyhow::Result<usize>,
 ) -> anyhow::Result<(Vec<RecordBatch>, Arc<Schema>)> {
     let object = get_bounded_object(
         object_store.as_ref(),
